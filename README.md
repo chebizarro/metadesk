@@ -4,7 +4,7 @@ FIPS-native remote desktop with native accessibility trees for AI agents and H.2
 
 ## What is this?
 
-metadesk lets AI agents and humans control remote desktops over the [FIPS](https://github.com/nickolasgogo/fips) encrypted mesh network. Unlike traditional remote desktop tools, it gives AI agents direct access to the platform's native accessibility tree — the same semantic structure used by screen readers — so agents can read UI elements and interact by ID instead of parsing pixels.
+metadesk lets AI agents and humans control remote desktops over the FIPS encrypted mesh network, using [nostrc's `fipsd`](https://github.com/chebizarro/nostrc/tree/master/fipsd), the C implementation of FIPS. Unlike traditional remote desktop tools, it gives AI agents direct access to the platform's native accessibility tree — the same semantic structure used by screen readers — so agents can read UI elements and interact by ID instead of parsing pixels.
 
 **Two client modes, one host:**
 
@@ -53,7 +53,7 @@ Both modes connect to the same host daemon and can run simultaneously.
 
 **All platforms:** FFmpeg (≥6.0), libyuv, libsecp256k1, libwebsockets, cJSON, libb2, [nostrc](https://github.com/chebizarro/nostrc) (minimum `6f7a8d025`)
 
-**FIPS runtime:** A current external FIPS daemon, tested against FIPS v0.3.x and v0.4.0, with TUN enabled, `.fips` DNS/address derivation available, the control socket enabled, and peer discovery/reachability owned by FIPS.
+**FIPS runtime:** nostrc's `fipsd` (0.1.0 or later), running as an external daemon with TUN enabled, `.fips` DNS/address derivation available, the control socket enabled, and peer discovery/reachability owned by FIPS. This is the only FIPS implementation metadesk targets; the pin used for the container mesh reference is recorded in [mesh-validation.md](deploy/containers/reference/mesh-validation.md).
 
 **Linux additionally:** PipeWire (≥0.3.65), AT-SPI2 (≥2.48), libudev (≥252), D-Bus  
 **macOS additionally:** ScreenCaptureKit (macOS 13+), Xcode command line tools
@@ -86,16 +86,16 @@ meson test -C build
 
 ## FIPS Runtime Setup
 
-metadesk does not run or manage FIPS. Start and configure the upstream FIPS daemon before starting `metadesk-host` or connecting with `metadesk-client`. See [Connecting by host identity](docs/host-resolution.md) for address forms, pins, and relay selection.
+metadesk does not run or manage FIPS. Install nostrc's `fipsd` (its packages also ship `fipsctl`), then start and configure it before starting `metadesk-host` or connecting with `metadesk-client`. See [Connecting by host identity](docs/host-resolution.md) for address forms, pins, and relay selection.
 
 Required daemon capabilities for the current metadesk path:
 
 - TUN adapter routing for `fd00::/8` and `.fips` address resolution.
 - Control socket enabled for `show_status`, `show_peers`, and `show_sessions` readiness checks.
-- Peer reachability configured in FIPS, either through static peers or Nostr overlay discovery (`node.discovery.nostr.enabled`, relay lists, `peers[].via_nostr`, and advertised UDP/TCP/Tor transports as appropriate).
+- Peer reachability configured in FIPS, either through static peers or Nostr rendezvous (`node.rendezvous.nostr.enabled`, `node.rendezvous.nostr.advert_relays` and `node.rendezvous.nostr.dm_relays`, `peers[].via_nostr`, and advertised UDP/TCP/Tor transports as appropriate).
 - STUN, traversal signaling, relay adverts, retry/cooldown, ACLs, and mesh route maintenance handled by FIPS, not metadesk.
 
-On Linux and macOS, metadesk looks for the daemon control socket in the FIPS client order unless overridden by metadesk configuration: `/run/fips/control.sock`, then `$XDG_RUNTIME_DIR/fips/control.sock`, then `/tmp/fips-control.sock`. The socket is normally mode `0770` and group `fips`; add the user running metadesk to that group and re-login if needed.
+On Linux and macOS, metadesk looks for the daemon control socket in the `fipsd` client order unless overridden by metadesk configuration: `/run/fips/control.sock`, then `/var/run/fips/control.sock` on macOS, then `$XDG_RUNTIME_DIR/fips/control.sock`, then `/tmp/fips-control.sock`. The socket is normally mode `0770` and group `fips`; add the user running metadesk to that group and re-login if needed.
 
 Readiness failures are reported before the TCP stream is opened:
 
@@ -108,9 +108,9 @@ The FIPS daemon control socket is the supported integration path for NAT travers
 
 ### Optional `fips-gateway`
 
-`fips-gateway` is optional FIPS-owned infrastructure for Linux LAN bridge deployments. It lets non-FIPS LAN hosts reach mesh destinations through a DNS proxy, virtual IPv6 pool, and nftables/proxy-NDP NAT rules managed by the FIPS gateway service. It is Linux-only, runs outside metadesk, reads FIPS `gateway.*` configuration, and has its own gateway control socket. metadesk does not start, stop, configure, or supervise `fips-gateway`, and does not assume ownership of its nftables or proxy-NDP lifecycle.
+`fips-gateway` is optional infrastructure for Linux LAN bridge deployments, shipped with nostrc's `fipsd` packages. It lets non-FIPS LAN hosts reach mesh destinations through a DNS proxy, virtual IPv6 pool, and nftables/proxy-NDP NAT rules managed by the FIPS gateway service. It is Linux-only, runs outside metadesk, reads FIPS `gateway.*` configuration, and has its own gateway control socket. metadesk does not start, stop, configure, or supervise `fips-gateway`, and does not assume ownership of its nftables or proxy-NDP lifecycle.
 
-For normal metadesk host/client sessions, run FIPS on each participating Linux or macOS machine and let metadesk open TCP over the daemon-managed FIPS route. Use `fips-gateway` only when an operator intentionally wants a LAN segment bridged into the mesh.
+For normal metadesk host/client sessions, run `fipsd` on each participating Linux or macOS machine and let metadesk open TCP over the daemon-managed FIPS route. Use `fips-gateway` only when an operator intentionally wants a LAN segment bridged into the mesh.
 
 ## Usage
 

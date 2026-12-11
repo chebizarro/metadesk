@@ -8,7 +8,8 @@ is created. Capture/input must run in the logged-in user's interactive session.
 Automatic logon startup is deliberately deferred until a credential/configuration
 and opt-in lifecycle is available; a shortcut alone does not configure a host.
 FIPS daemon is not bundled: mesh transport requires a separately installed and
-configured Windows FIPS implementation. No authenticated/capture acceptance is
+configured nostrc `fipsd` for Windows, and metadesk's control-socket client is
+not yet implemented on Windows (md-m1we). No authenticated/capture acceptance is
 implied by `--help` smoke tests.
 
 ## Inputs and build

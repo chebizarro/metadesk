@@ -44,7 +44,7 @@ client/manager (future manager dependencies apply only when it is included).
 | GTK4/libadwaita; GdkPixbuf (Linux Manager) | — | — | S | — | R |
 | libqrencode; ZBar (Linux Manager) | — | — | S if built | — | — |
 | OpenH264 binary | **—** | **—** | **—** | **—** | **—** |
-| FIPS daemon, GPU driver runtimes | **—** | **—** | separate packages | host integration | host integration |
+| FIPS daemon (nostrc `fipsd`), GPU driver runtimes | **—** | **—** | separate packages | host integration | host integration |
 
 For each actual release, expand all B/P/base rows into an **exact version/hash,
 license-file and source URL inventory**, including transitive libraries and

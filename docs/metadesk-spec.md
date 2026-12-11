@@ -85,15 +85,15 @@ The normal runtime uses an external FIPS daemon plus metadesk host/client proces
 
 | Process | Role | Key Dependencies |
 |---|---|---|
-| `fips` | External FIPS mesh daemon; owns TUN, `.fips` DNS/addressing, overlay discovery, STUN/NAT traversal, peer ACLs, retry/cooldown, and routes | Upstream FIPS v0.6.x runtime, run as system service or operator-managed process |
+| `fipsd` | External FIPS mesh daemon (nostrc's C implementation); owns TUN, `.fips` DNS/addressing, overlay discovery, STUN/NAT traversal, peer ACLs, retry/cooldown, and routes | nostrc `fipsd` 0.1.0 or later, run as system service or operator-managed process |
 | `metadesk-host` | Capture, encode, a11y walk, session auth | FFmpeg + platform capture/a11y/input backends; local FIPS control socket access |
 | `metadesk-client` | Human video client and/or agent transport endpoint | SDL2/ImGui for video; local FIPS control socket access |
 
 ### 2.2.1 External FIPS Runtime Contract
 
-The first supported migration scope is Linux and macOS. Both platforms use a Unix-domain FIPS control socket; Windows and OpenWrt are outside this first-pass metadesk integration scope even though upstream FIPS supports them.
+The first supported migration scope is Linux and macOS. Both platforms use a Unix-domain FIPS control socket; Windows and OpenWrt are outside this first-pass metadesk integration scope, even though nostrc's `fipsd` ships a Windows ARM64 build.
 
-metadesk requires an upstream FIPS v0.6.x daemon with these capabilities enabled or available:
+metadesk requires nostrc's `fipsd` (0.1.0 or later), the only FIPS implementation it targets, with these capabilities enabled or available:
 
 - TUN adapter routing for `fd00::/8` and `.fips` DNS/address derivation.
 - Control socket enabled, with `show_status`, `show_peers`, and `show_sessions` available for readiness checks.
@@ -428,7 +428,7 @@ Client                                    Host
 |---|---|---|
 | 7700 | TCP over FIPS | Frame channel (video + agent tree + actions) |
 | 7701 | UDP over FIPS | Reserved for future low-latency action channel |
-| 2121 | UDP | FIPS daemon transport (upstream default) |
+| 2121 | UDP | FIPS daemon transport (`fipsd` default) |
 
 ---
 
