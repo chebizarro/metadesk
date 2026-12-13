@@ -11,22 +11,44 @@
  * sleeps: every wait is a poll on a descriptor or a bounded library call.
  */
 #include "fips_embed.h"
+#include "md_socket.h"
 #include "md_test.h"
 #include "packet.h"
 
 #include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
+/* The client runs as a second process: the library allows one node each. */
+#ifdef _WIN32
+#include <process.h>
+typedef intptr_t ChildProc;
+static ChildProc spawn_client(const char *self, char *const argv[]) {
+    return _spawnv(_P_NOWAIT, self, (const char *const *)argv);   /* -1 on failure */
+}
+/* The child's exit status, or -1. */
+static int wait_client(ChildProc child) {
+    int status = -1;
+    return _cwait(&status, child, 0) == -1 ? -1 : status;
+}
+#else
 #include <spawn.h>
-#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
 extern char **environ;
+typedef pid_t ChildProc;
+static ChildProc spawn_client(const char *self, char *const argv[]) {
+    pid_t pid;
+    return posix_spawn(&pid, self, NULL, NULL, argv, environ) == 0 ? pid : -1;
+}
+static int wait_client(ChildProc child) {
+    int status = -1;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status)) return -1;
+    return WEXITSTATUS(status);
+}
+#endif
 
 #define STREAM_PORT 7700
 #define WAIT_MS 30000u
@@ -42,15 +64,16 @@ static void fill(uint8_t *buf, uint32_t len, uint8_t seed) {
 
 /* A UDP port that was free a moment ago, for the host node's transport. */
 static int free_udp_port(void) {
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (md_socket_init() != 0) return -1;
+    MdSocket fd = md_socket_open(AF_INET, SOCK_DGRAM, 0);
     struct sockaddr_in a = { .sin_family = AF_INET };
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     socklen_t len = sizeof(a);
     int port = -1;
-    if (fd >= 0 && bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0 &&
-        getsockname(fd, (struct sockaddr *)&a, &len) == 0)
+    if (fd >= 0 && md_socket_bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0 &&
+        md_socket_getname(fd, (struct sockaddr *)&a, &len) == 0)
         port = ntohs(a.sin_port);
-    if (fd >= 0) close(fd);
+    if (fd >= 0) md_socket_close(fd);
     return port;
 }
 
@@ -161,11 +184,12 @@ static void test_two_process_session(const char *self) {
     /* The port is taken on this node now. */
     MD_CHECK(md_fips_embed_listen(node, STREAM_PORT, &tls) == NULL);
 
-    pid_t child = -1;
-    char *argv[] = { (char *)self, "client", npub, port_arg, pin, NULL };
-    MD_CHECK(srv && posix_spawn(&child, self, NULL, NULL, argv, environ) == 0);
+    /* A fixed argv[0]: _spawnv does not quote, and the path may hold spaces. */
+    char *argv[] = { "test_fips_embed", "client", npub, port_arg, pin, NULL };
+    ChildProc child = srv ? spawn_client(self, argv) : -1;
+    MD_CHECK(child != -1);
 
-    MdStream *s = child > 0 ? md_stream_server_accept(srv, WAIT_MS) : NULL;
+    MdStream *s = child != -1 ? md_stream_server_accept(srv, WAIT_MS) : NULL;
     MD_CHECK(s != NULL);
     uint8_t *expect = malloc(PAYLOAD_LEN), *got = NULL;
     if (s) {
@@ -180,9 +204,7 @@ static void test_two_process_session(const char *self) {
     }
     /* The client exits 0 only after it has read and verified the reply, so
      * its exit is also the proof that the reply crossed the mesh. */
-    int status = -1;
-    MD_CHECK(child > 0 && waitpid(child, &status, 0) == child);
-    MD_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    MD_CHECK(child != -1 && wait_client(child) == 0);
 
     free(got);
     free(expect);
@@ -192,6 +214,13 @@ static void test_two_process_session(const char *self) {
 }
 
 int main(int argc, char **argv) {
+#ifndef _WIN32
+    /* As metadesk-host and metadesk-client do: a peer that has gone is an
+     * EPIPE from the write, not a signal. TLS writes (the close_notify sent
+     * when a stream is destroyed, here) do not suppress it themselves on
+     * Linux; md-yqcl.8. */
+    signal(SIGPIPE, SIG_IGN);
+#endif
     if (argc == 5 && strcmp(argv[1], "client") == 0)
         return run_client(argv[2], argv[3], argv[4]);
 

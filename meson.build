@@ -1312,13 +1312,11 @@ test('FIPS control socket client seam', test_fips_control, timeout : 10)
 
 # Two unprivileged processes, each with an embedded node, linked over UDP on
 # loopback. Exits 77 (skip) when the build has no embedded node.
-if host_os != 'windows'
-  test_fips_embed = executable('test_fips_embed',
-    files('tests/test_fips_embed.c'),
-    dependencies : [dep_metadesk, dep_threads],
-  )
-  test('FIPS embedded node stream', test_fips_embed, timeout : 60, is_parallel : false)
-endif
+test_fips_embed = executable('test_fips_embed',
+  files('tests/test_fips_embed.c'),
+  dependencies : [dep_metadesk, dep_threads],
+)
+test('FIPS embedded node stream', test_fips_embed, timeout : 60, is_parallel : false)
 
 test_secrets = executable('test_secrets',
   files('tests/test_secrets.c'),
