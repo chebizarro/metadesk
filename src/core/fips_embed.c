@@ -6,6 +6,7 @@
 
 #include "fips_embed.h"
 #include "fips_node_key.h"
+#include "log.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -51,6 +52,7 @@ MdFipsEmbed *md_fips_embed_open(const char *role, const char *config_path,
     const char *dir = state_dir ? state_dir : default_dir;
     char *yaml = NULL;
     uint8_t key[MD_FIPS_NODE_KEY_LEN];
+    MdFipsNodeKeyInfo key_info = {0};
     MdFipsEmbed *node = NULL;
     int saved = EINVAL;
     if (!dir) {
@@ -60,9 +62,17 @@ MdFipsEmbed *md_fips_embed_open(const char *role, const char *config_path,
         saved = errno;
         if (err && err_len)
             snprintf(err, err_len, "cannot read %s: %s", config_path, strerror(saved));
-    } else if (md_fips_node_key_load(dir, key, err, err_len) != 0) {
+    } else if (md_fips_node_key_open(role, dir, key, &key_info, err, err_len) != 0) {
         saved = EACCES;
     } else {
+        if (key_info.source == MD_FIPS_NODE_KEY_SECURE_STORE)
+            MD_LOG_I("%s node key: OS secure store", role);
+        else if (key_info.source == MD_FIPS_NODE_KEY_FILE)
+            MD_LOG_I("%s node key: owner-only file in %s", role, dir);
+        else
+            MD_LOG_W("%s node key: owner-only file in %s (OS secure store %s; a key kept "
+                     "there is a different node identity)", role, dir,
+                     key_info.store_error == MD_CREDENTIAL_LOCKED ? "is locked" : "is not available");
         MdFipsEmbedConfig config = { .secret_key = key, .yaml = yaml, .state_dir = dir };
         node = md_fips_embed_start(&config, err, err_len);
         saved = errno;

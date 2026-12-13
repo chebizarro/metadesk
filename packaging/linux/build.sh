@@ -7,10 +7,14 @@ mode=$1 src=$(realpath "$2") nostrc=$(realpath "$3") nb=$(realpath "$4") build=$
 manager=false
 case "$mode" in
   native) prefix=/usr; libdir=lib/metadesk; client=true; native_rpath=true
+    # Installed by the OS package manager: local secrets go to the OS secure
+    # store, with the owner-only file as fallback on hosts without one.
+    storage=native
     manager=${MD_NATIVE_MANAGER:-false}
     case "$manager" in true|false) ;; *) exit 2 ;; esac
     ;;
   oci) prefix=/opt/metadesk; libdir=lib; client=false; native_rpath=false
+    storage=portable
     : "${MD_FFMPEG_PREFIX:?OCI requires private minimal LGPL FFmpeg}"
     export PKG_CONFIG_PATH="$MD_FFMPEG_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
     export LD_LIBRARY_PATH="$MD_FFMPEG_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -37,7 +41,7 @@ PYCODE
 esac
 meson setup "$build" "$src" --prefix="$prefix" --libdir="$libdir" \
   --buildtype=release -Dclient="$client" -Dmanager="$manager" -Dsigner_nip5f=true -Dsigner_nip46=true \
-  -Dlinux_package_rpath="$native_rpath" -Dnostrc_discovery=build-tree -Dnostrc_root="$nostrc" -Dnostrc_build_dir="$nb"
+  -Dlinux_package_rpath="$native_rpath" -Dstorage_profile="$storage" -Dnostrc_discovery=build-tree -Dnostrc_root="$nostrc" -Dnostrc_build_dir="$nb"
 if [ "$client" = true ]; then
     set -- metadesk-host metadesk-client
     if [ "$manager" = true ]; then set -- "$@" metadesk-manager; fi

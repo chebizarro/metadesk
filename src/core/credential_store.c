@@ -1,5 +1,6 @@
 #include "credential_store.h"
 #include <cjson/cJSON.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
@@ -31,6 +32,26 @@ static bool valid(const MdNip46Credentials *c) {
             if (*p <= 32 || *p == 127) return false;
     }
     return true;
+}
+bool md_credential_key_is_pubkey(const char *key) { return hexkey(key); }
+static bool secret_name(const char *s) {
+    size_t n = s ? strnlen(s, 49) : 0;
+    return n && n <= 48 && strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789-") == n && strchr(s, '-');
+}
+int md_credential_store_get_secret(MdCredentialStore *s, const char *name, char **payload) {
+    if (!payload) return MD_CREDENTIAL_INVALID;
+    *payload = NULL;
+    if (!secret_name(name)) return MD_CREDENTIAL_INVALID;
+    return s ? s->ops.get(s->context, name, payload) : MD_CREDENTIAL_UNAVAILABLE;
+}
+int md_credential_store_put_secret(MdCredentialStore *s, const char *name, const char *payload) {
+    if (!secret_name(name) || !payload || !*payload || strlen(payload) > 65536)
+        return MD_CREDENTIAL_INVALID;
+    return s ? s->ops.put(s->context, name, payload) : MD_CREDENTIAL_UNAVAILABLE;
+}
+int md_credential_store_remove_secret(MdCredentialStore *s, const char *name) {
+    if (!secret_name(name)) return MD_CREDENTIAL_INVALID;
+    return s ? s->ops.remove(s->context, name) : MD_CREDENTIAL_UNAVAILABLE;
 }
 void md_nip46_credentials_free(MdNip46Credentials *c) {
     if (!c) return;
@@ -165,7 +186,8 @@ static int memory_put(void *ctx, const char *pk, const char *payload) {
     if (!e) return MD_CREDENTIAL_FAILED;
     e->payload = strdup(payload);
     if (!e->payload) { free(e); return MD_CREDENTIAL_FAILED; }
-    memcpy(e->pk, pk, 65); memory_remove(ctx, pk);
+    /* A key is a 64-character public key or a shorter secret name. */
+    snprintf(e->pk, sizeof(e->pk), "%s", pk); memory_remove(ctx, pk);
     e->next = ((Memory *)ctx)->head; ((Memory *)ctx)->head = e; return 0;
 }
 static void memory_destroy(void *ctx) {

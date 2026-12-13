@@ -804,6 +804,10 @@ core_sources += files(
   'src/core/win_private.c',
 )
 accounts_c_args = []
+storage_c_args = []
+if get_option('storage_profile') == 'native'
+  storage_c_args += '-DMD_STORAGE_NATIVE'
+endif
 if host_os == 'linux'
   core_deps += dependency('libsecret-1', version : '>=0.20')
   accounts_c_args += '-DMD_HAVE_LIBSECRET'
@@ -845,7 +849,7 @@ summary('embedded FIPS node',
 libmetadesk = shared_library('metadesk', core_sources,
   include_directories : core_inc,
   dependencies : core_deps + core_private_deps,
-  c_args : signer_c_args + mcp_c_args + accounts_c_args + fips_embed_c_args,
+  c_args : signer_c_args + mcp_c_args + accounts_c_args + fips_embed_c_args + storage_c_args,
   install : true,
   install_rpath : _darwin_lib_rpath,
   version : meson.project_version(),
@@ -889,12 +893,14 @@ if host_os == 'linux' or host_os == 'darwin' or host_os == 'windows'
   if host_os == 'darwin'
     test('account_keychain', accounts_python, args : [files('tests/run_account_keychain.py'), test_accounts],
       timeout : 30, is_parallel : false)
+    node_key_native_test = ['keychain', files('tests/run_account_keychain.py')]
   elif host_os == 'linux'
     accounts_dbus = find_program('dbus-run-session', required : false)
     accounts_keyring = find_program('gnome-keyring-daemon', required : false)
     if accounts_dbus.found() and accounts_keyring.found()
       test('account_secret_service', accounts_python,
         args : [files('tests/test_account_keyring.py'), test_accounts], timeout : 45)
+      node_key_native_test = ['Secret Service', files('tests/test_account_keyring.py')]
     else
       message('Private account Secret Service test unavailable: install dbus-run-session and gnome-keyring-daemon')
     endif
@@ -1318,9 +1324,15 @@ test_fips_embed = executable('test_fips_embed',
   dependencies : [dep_metadesk, dep_threads],
 )
 test('FIPS embedded node stream', test_fips_embed, timeout : 60, is_parallel : false)
-test('FIPS embedded node key storage',
-  executable('test_fips_node_key', files('tests/test_fips_node_key.c'),
-    dependencies : [dep_metadesk, dep_threads]))
+test_fips_node_key = executable('test_fips_node_key', files('tests/test_fips_node_key.c'),
+  dependencies : [dep_metadesk, dep_threads])
+test('FIPS embedded node key storage', test_fips_node_key)
+# The native storage profile against the real OS store, inside the same
+# private fixtures the account tests use (never the user's own keyring).
+if is_variable('node_key_native_test')
+  test('FIPS embedded node key in the OS ' + node_key_native_test[0], accounts_python,
+    args : [node_key_native_test[1], test_fips_node_key], timeout : 45, is_parallel : false)
+endif
 
 test_secrets = executable('test_secrets',
   files('tests/test_secrets.c'),

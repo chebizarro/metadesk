@@ -121,6 +121,10 @@ def run(host, client, crypto, intruder):
             host_node = node_of(hp, "host")
             assert host_node != HOST_NPUB
             assert not any("FIPS daemon" in line for line in hp.lines), hp.lines
+            # Either profile says where the key lives. This environment has
+            # no session keyring, so a native-profile build must have fallen
+            # back to the owner-only file rather than refuse to start.
+            assert sum("host node key: owner-only file" in line for line in hp.lines) == 1, hp.lines
             host_key = private_key_file(state, "host")
             print("PASS: host starts an embedded node with its own owner-only key and asks no daemon")
 
@@ -145,6 +149,7 @@ def run(host, client, crypto, intruder):
             assert client_node not in (host_node, HOST_NPUB)
             assert not any("FIPS daemon" in line for line in cp.lines), cp.lines
             assert any("TLS" in line for line in cp.lines), cp.lines
+            assert sum("client node key: owner-only file" in line for line in cp.lines) == 1, cp.lines
             client_key = private_key_file(state, "client")
             assert client_key != host_key
             with seen_lock:

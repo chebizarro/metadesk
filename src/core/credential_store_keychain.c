@@ -14,7 +14,10 @@ static CFMutableDictionaryRef query(Keychain *k, const char *pk, int add) {
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     CFStringRef account = CFStringCreateWithCString(NULL, pk, kCFStringEncodingUTF8);
     CFDictionarySetValue(q, kSecClass, kSecClassGenericPassword);
-    CFDictionarySetValue(q, kSecAttrService, CFSTR("org.metadesk.Nip46Credential"));
+    /* Secrets that are not signer credentials are their own service, so
+     * Keychain Access does not list them as remote signers. */
+    CFDictionarySetValue(q, kSecAttrService, md_credential_key_is_pubkey(pk)
+        ? CFSTR("org.metadesk.Nip46Credential") : CFSTR("org.metadesk.Secret"));
     CFDictionarySetValue(q, kSecAttrAccount, account); CFRelease(account);
     CFDictionarySetValue(q, kSecAttrSynchronizable, kCFBooleanFalse);
     CFDictionarySetValue(q, kSecUseAuthenticationUI, kSecUseAuthenticationUIFail);
@@ -66,7 +69,8 @@ static int kc_put(void *ctx, const char *pk, const char *payload) {
     if (status == errSecItemNotFound) {
         q = query(ctx, pk, 1);
         CFDictionarySetValue(q, kSecValueData, data);
-        CFDictionarySetValue(q, kSecAttrLabel, CFSTR("Metadesk remote signer"));
+        CFDictionarySetValue(q, kSecAttrLabel, md_credential_key_is_pubkey(pk)
+            ? CFSTR("Metadesk remote signer") : CFSTR("Metadesk secret"));
         status = SecItemAdd(q, NULL); CFRelease(q);
     }
     CFRelease(values); CFRelease(data); return status_error(status);

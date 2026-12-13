@@ -70,6 +70,21 @@ static int read_key(MdWinDirectory *d, uint8_t key[MD_FIPS_NODE_KEY_LEN]) {
     return ok ? 0 : -1;
 }
 
+/* The file key if one is already there; never creates anything.
+ * 0: read. 1: none. -1: present but unusable. */
+static int peek_file_key(const char *dir, uint8_t key[MD_FIPS_NODE_KEY_LEN]) {
+    MdWinDirectory *d = md_win_directory(dir, false);
+    if (!d) return GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND ? 1 : -1;
+    int rc = read_key(d, key);
+    md_win_directory_close(d);
+    return rc;
+}
+
+static void remove_file_key(const char *dir) {
+    MdWinDirectory *d = md_win_directory(dir, false);
+    if (d) { md_win_remove(d, KEY_FILE); md_win_directory_close(d); }
+}
+
 int md_fips_node_key_load(const char *dir, uint8_t key[MD_FIPS_NODE_KEY_LEN],
                           char *err, size_t err_len) {
     if (!dir || !key) { fail(err, err_len, "no node key directory"); return -1; }
@@ -113,11 +128,11 @@ int md_fips_node_key_load(const char *dir, uint8_t key[MD_FIPS_NODE_KEY_LEN],
 
 /* Create missing components owner-only, then require the final directory to
  * be ours and closed to group and others. Returns its descriptor or -1. */
-static int open_private_dir(const char *dir) {
+static int open_private_dir(const char *dir, bool create) {
     if (dir[0] != '/') { errno = EINVAL; return -1; }
-    char *copy = strdup(dir);
-    if (!copy) return -1;
-    for (char *p = copy + 1;; p++) {
+    char *copy = create ? strdup(dir) : NULL;
+    if (create && !copy) return -1;
+    for (char *p = copy ? copy + 1 : NULL; p; p++) {
         if (*p && *p != '/') continue;
         char saved = *p;
         *p = '\0';
@@ -153,10 +168,25 @@ static int read_key(int dirfd, uint8_t key[MD_FIPS_NODE_KEY_LEN]) {
     return rc;
 }
 
+/* The file key if one is already there; never creates anything.
+ * 0: read. 1: none. -1: present but unusable. */
+static int peek_file_key(const char *dir, uint8_t key[MD_FIPS_NODE_KEY_LEN]) {
+    int dirfd = open_private_dir(dir, false);
+    if (dirfd < 0) return errno == ENOENT ? 1 : -1;
+    int rc = read_key(dirfd, key);
+    close(dirfd);
+    return rc;
+}
+
+static void remove_file_key(const char *dir) {
+    int dirfd = open_private_dir(dir, false);
+    if (dirfd >= 0) { unlinkat(dirfd, KEY_FILE, 0); fsync(dirfd); close(dirfd); }
+}
+
 int md_fips_node_key_load(const char *dir, uint8_t key[MD_FIPS_NODE_KEY_LEN],
                           char *err, size_t err_len) {
     if (!dir || !key) { fail(err, err_len, "no node key directory"); return -1; }
-    int dirfd = open_private_dir(dir);
+    int dirfd = open_private_dir(dir, true);
     if (dirfd < 0) {
         fail(err, err_len, "%s is not a directory private to this user (%s)",
              dir, strerror(errno));
@@ -198,3 +228,121 @@ int md_fips_node_key_load(const char *dir, uint8_t key[MD_FIPS_NODE_KEY_LEN],
 }
 
 #endif
+
+/* ── Storage profiles ────────────────────────────────────────── */
+
+bool md_fips_node_key_native_profile(void) {
+#ifdef MD_STORAGE_NATIVE
+    return true;
+#else
+    return false;
+#endif
+}
+
+static bool role_name(const char *role) {
+    return role && *role && strlen(role) <= 16 &&
+           strspn(role, "abcdefghijklmnopqrstuvwxyz") == strlen(role);
+}
+
+static void to_hex(const uint8_t key[MD_FIPS_NODE_KEY_LEN], char hex[2 * MD_FIPS_NODE_KEY_LEN + 1]) {
+    static const char digits[] = "0123456789abcdef";
+    for (size_t i = 0; i < MD_FIPS_NODE_KEY_LEN; i++) {
+        hex[2 * i] = digits[key[i] >> 4];
+        hex[2 * i + 1] = digits[key[i] & 15];
+    }
+    hex[2 * MD_FIPS_NODE_KEY_LEN] = '\0';
+}
+
+static bool from_hex(const char *hex, uint8_t key[MD_FIPS_NODE_KEY_LEN]) {
+    if (strlen(hex) != 2 * MD_FIPS_NODE_KEY_LEN) return false;
+    for (size_t i = 0; i < 2 * MD_FIPS_NODE_KEY_LEN; i++) {
+        char c = hex[i];
+        unsigned nibble = c >= '0' && c <= '9' ? (unsigned)(c - '0')
+                        : c >= 'a' && c <= 'f' ? (unsigned)(c - 'a') + 10u : 16u;
+        if (nibble > 15u) return false;
+        key[i / 2] = (uint8_t)(i % 2 ? key[i / 2] | nibble : nibble << 4);
+    }
+    return true;
+}
+
+/* 0: read into key. Otherwise the store's error code. */
+static int stored_key(MdCredentialStore *store, const char *name, uint8_t key[MD_FIPS_NODE_KEY_LEN]) {
+    char *payload = NULL;
+    int rc = md_credential_store_get_secret(store, name, &payload);
+    if (!rc && !from_hex(payload, key)) rc = MD_CREDENTIAL_INVALID;
+    md_credential_free(payload);
+    return rc;
+}
+
+int md_fips_node_key_load_native(MdCredentialStore *store, const char *role, const char *dir,
+                                 uint8_t key[MD_FIPS_NODE_KEY_LEN],
+                                 MdFipsNodeKeyInfo *info, char *err, size_t err_len) {
+    MdFipsNodeKeyInfo local = { .source = MD_FIPS_NODE_KEY_SECURE_STORE };
+    if (!info) info = &local;
+    *info = local;
+    if (!role_name(role) || !dir || !key) { fail(err, err_len, "no node role or key directory"); return -1; }
+    char name[32];
+    snprintf(name, sizeof(name), "fips-node-%s", role);
+
+    uint8_t file_key[MD_FIPS_NODE_KEY_LEN];
+    int rc = stored_key(store, name, key);
+    if (rc == MD_CREDENTIAL_NOT_FOUND) {
+        /* First use of the store. A key left by an earlier fallback moves
+         * in, so the node keeps its identity; otherwise make one. */
+        char hex[2 * MD_FIPS_NODE_KEY_LEN + 1];
+        int had_file = peek_file_key(dir, file_key);
+        if (had_file < 0) {
+            OPENSSL_cleanse(file_key, sizeof(file_key));
+            fail(err, err_len, "node key file in %s is unreadable, not private, or the wrong size", dir);
+            return -1;
+        }
+        if (had_file == 1 && RAND_bytes(file_key, sizeof(file_key)) != 1) {
+            OPENSSL_cleanse(file_key, sizeof(file_key));
+            fail(err, err_len, "no random bytes for a node key");
+            return -1;
+        }
+        to_hex(file_key, hex);
+        rc = md_credential_store_put_secret(store, name, hex);
+        OPENSSL_cleanse(hex, sizeof(hex));
+        /* Read back what the store now holds: if another start stored a key
+         * at the same moment, the later reader uses the one that stayed. */
+        if (!rc) rc = stored_key(store, name, key);
+    }
+    if (!rc) {
+        /* The store has the key. An owner-only file holding that same key
+         * is a leftover of a move that did not finish (now or on an earlier
+         * run): remove it. A file holding a different key is the identity
+         * used while the store was out of reach, and stays for the next
+         * time that happens. */
+        if (peek_file_key(dir, file_key) == 0 && CRYPTO_memcmp(file_key, key, sizeof(file_key)) == 0)
+            remove_file_key(dir);
+        OPENSSL_cleanse(file_key, sizeof(file_key));
+        return 0;
+    }
+    OPENSSL_cleanse(file_key, sizeof(file_key));
+    if (rc == MD_CREDENTIAL_LOCKED || rc == MD_CREDENTIAL_UNAVAILABLE) {
+        info->source = MD_FIPS_NODE_KEY_FILE_FALLBACK;
+        info->store_error = rc;
+        return md_fips_node_key_load(dir, key, err, err_len);
+    }
+    if (rc == MD_CREDENTIAL_INVALID || rc == MD_CREDENTIAL_AMBIGUOUS)
+        fail(err, err_len, "node key in the OS secure store is unusable (%s); "
+             "remove the 'Metadesk secret' item %s there to start over",
+             rc == MD_CREDENTIAL_INVALID ? "malformed" : "more than one item", name);
+    else
+        fail(err, err_len, "the OS secure store failed while reading or saving the node key %s", name);
+    return -1;
+}
+
+int md_fips_node_key_open(const char *role, const char *dir,
+                          uint8_t key[MD_FIPS_NODE_KEY_LEN],
+                          MdFipsNodeKeyInfo *info, char *err, size_t err_len) {
+    if (!md_fips_node_key_native_profile()) {
+        if (info) *info = (MdFipsNodeKeyInfo){ .source = MD_FIPS_NODE_KEY_FILE };
+        return md_fips_node_key_load(dir, key, err, err_len);
+    }
+    MdCredentialStore *store = md_credential_store_default();
+    int rc = md_fips_node_key_load_native(store, role, dir, key, info, err, err_len);
+    md_credential_store_destroy(store);
+    return rc;
+}

@@ -83,6 +83,7 @@ meson test -C build
 | `signer_nip5f` | `false` | NIP-5F Unix socket signer |
 | `nostrc_discovery` | `auto` | Use installed nostrc pkg-config packages, or select `build-tree` and supply source/build paths |
 | `nostrc_root` | `""` | Path to nostrc source tree (for uninstalled components) |
+| `storage_profile` | `portable` | Where local secrets such as the embedded FIPS node key live: `portable` keeps owner-only files; `native` uses the OS secure store and falls back to the file where none is usable. Packaging scripts for OS packages set `native` |
 | `fips_embedded` | `auto` | In-process FIPS node from nostrc's `libfipsnode` (found with pkg-config). Enables `--fips-mode embedded` in `metadesk-host` and `metadesk-client`; without it they use the external daemon for FIPS sessions |
 
 ## FIPS Runtime Setup
@@ -117,7 +118,11 @@ metadesk-client --fips-mode embedded --fips-config client-fips.yaml --npub <host
 ```
 
 - `--fips-config` is a `fipsd` YAML file and is required for now: it says how the node reaches others (`transports`, `peers`, `node.rendezvous`). Its `tun`, `dns`, `node.control` and `node.native_api` sections are ignored. There is no built-in discovery default yet, so a node with no peers or rendezvous configured reaches nobody.
-- The node has its own key, not the account key, so it works with every signer including remote ones. It is created on first use and kept in an owner-only file, one per role: `fips-host/node.key` and `fips-client/node.key` under metadesk's state directory (`$XDG_STATE_HOME/metadesk` or `~/.local/state/metadesk`; `%LOCALAPPDATA%\metadesk` on Windows). The same directory may hold the node's `peers.allow`, `peers.deny` and `hosts` files. Deleting `node.key` gives that role a new node identity.
+- The node has its own key, not the account key, so it works with every signer including remote ones. It is created on first use, one per role (host, client). Where it is kept depends on how metadesk was installed:
+  - **OS packages** (`.deb`, the macOS app, the Windows installer; built with `-Dstorage_profile=native`): the OS secure store (Secret Service, Keychain, or DPAPI-protected storage) as a "Metadesk secret" item. On a machine with no usable secure store, such as a headless host with no unlocked keyring, it falls back to the owner-only file below and logs a warning saying so. If the store has no key yet when it becomes usable, that key moves into it and the file is removed. If the store already holds a key (a desktop machine where the host is sometimes started over SSH, say), the file is a second node identity used only while the store is out of reach; sessions work with either, but a peer that allow-lists the node by key sees two nodes.
+  - **One-click installs** (AppImage, Flatpak, plain builds; `-Dstorage_profile=portable`, the default): an owner-only file, `fips-host/node.key` or `fips-client/node.key` under metadesk's state directory (`$XDG_STATE_HOME/metadesk` or `~/.local/state/metadesk`; `%LOCALAPPDATA%\metadesk` on Windows).
+
+  The start-up log names the location used. The state directory may also hold the node's `peers.allow`, `peers.deny` and `hosts` files. Removing the key (the file, or the store item) gives that role a new node identity.
 - Each side's account names its node in the encrypted session request and acceptance (`fips_node`). The client dials the node the host named; the host admits only the node the client named. The pinned TLS certificate and the one-use token are required as in every other mode.
 - `--fips-mode daemon` (the default) is the daemon path described above. Both sides of a session currently have to use the same mode. `--fips-mode embedded` excludes `--bind`/`--host` and `--fips-control`.
 

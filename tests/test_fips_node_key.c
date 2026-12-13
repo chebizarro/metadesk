@@ -9,6 +9,8 @@
 #include "md_test.h"
 
 #include <pthread.h>
+#include <stdbool.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -168,8 +170,208 @@ static void test_concurrent_first_use(void) {
     }
 }
 
-int main(void) {
+/* ── Native storage profile (md-yqcl.10) ─────────────────────── */
+
+static bool file_key_exists(const char *dir) {
+    char key[700];
+    snprintf(key, sizeof(key), "%s" SEP "node.key", dir);
+    FILE *f = fopen(key, "rb");
+    if (f) fclose(f);
+    return f != NULL;
+}
+
+/* A store that answers every call with one error, like a locked keyring. */
+static int refuse_get(void *ctx, const char *k, char **out) { (void)k; (void)out; return *(int *)ctx; }
+static int refuse_put(void *ctx, const char *k, const char *p) { (void)k; (void)p; return *(int *)ctx; }
+static int refuse_remove(void *ctx, const char *k) { (void)k; return *(int *)ctx; }
+static const MdCredentialStoreOps refuse_ops = { refuse_get, refuse_put, refuse_remove, NULL };
+
+/* A store that has no item and cannot take one: an unlocked service whose
+ * default collection is locked. */
+static int empty_get(void *ctx, const char *k, char **out) { (void)ctx; (void)k; (void)out; return MD_CREDENTIAL_NOT_FOUND; }
+static const MdCredentialStoreOps readonly_ops = { empty_get, refuse_put, refuse_remove, NULL };
+
+static void native_roundtrip(MdCredentialStore *store, const char *dir_name) {
+    char dir[600], err[256] = "";
+    path_in(dir, sizeof(dir), dir_name);
+    uint8_t first[MD_FIPS_NODE_KEY_LEN] = {0}, again[MD_FIPS_NODE_KEY_LEN] = {0},
+            client[MD_FIPS_NODE_KEY_LEN] = {0}, zero[MD_FIPS_NODE_KEY_LEN] = {0};
+    MdFipsNodeKeyInfo info = { .source = MD_FIPS_NODE_KEY_FILE, .store_error = 99 };
+    MD_CHECK(store != NULL);
+    MD_CHECK(md_credential_store_remove_secret(store, "fips-node-host") == 0);
+    MD_CHECK(md_credential_store_remove_secret(store, "fips-node-client") == 0);
+    MD_CHECK(md_fips_node_key_load_native(store, "host", dir, first, &info, err, sizeof(err)) == 0);
+    if (err[0]) fprintf(stderr, "  native load: %s\n", err);
+    MD_CHECK(info.source == MD_FIPS_NODE_KEY_SECURE_STORE && info.store_error == 0);
+    MD_CHECK(memcmp(first, zero, sizeof(zero)) != 0);
+    MD_CHECK(!file_key_exists(dir)); /* nothing on disk when the store has it */
+    MD_CHECK(md_fips_node_key_load_native(store, "host", dir, again, &info, err, sizeof(err)) == 0);
+    MD_CHECK(memcmp(first, again, sizeof(first)) == 0);
+    /* Each role is its own item. */
+    MD_CHECK(md_fips_node_key_load_native(store, "client", dir, client, &info, err, sizeof(err)) == 0);
+    MD_CHECK(memcmp(first, client, sizeof(first)) != 0);
+    MD_CHECK(md_fips_node_key_load_native(store, "host", dir, again, NULL, err, sizeof(err)) == 0);
+    MD_CHECK(memcmp(first, again, sizeof(first)) == 0);
+    MD_CHECK(md_credential_store_remove_secret(store, "fips-node-host") == 0);
+    MD_CHECK(md_credential_store_remove_secret(store, "fips-node-client") == 0);
+}
+
+static void test_native_profile(void) {
+    char err[256];
+    uint8_t key[MD_FIPS_NODE_KEY_LEN], other[MD_FIPS_NODE_KEY_LEN];
+    MdFipsNodeKeyInfo info;
+
+    /* Secret names can never collide with an account's public key. */
+    MdCredentialStore *memory = md_credential_store_memory();
+    char *payload = NULL;
+    MD_CHECK(md_credential_store_put_secret(memory,
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798", "x") == MD_CREDENTIAL_INVALID);
+    MD_CHECK(md_credential_store_put_secret(memory, "nodash", "x") == MD_CREDENTIAL_INVALID);
+    MD_CHECK(md_credential_store_put_secret(memory, "Fips-Node", "x") == MD_CREDENTIAL_INVALID);
+    MD_CHECK(md_credential_store_put_secret(memory, "fips-node-host", "") == MD_CREDENTIAL_INVALID);
+    MD_CHECK(md_credential_store_get_secret(memory, "fips-node-host", &payload) == MD_CREDENTIAL_NOT_FOUND);
+    MD_CHECK(md_credential_store_get_secret(NULL, "fips-node-host", &payload) == MD_CREDENTIAL_UNAVAILABLE);
+
+    native_roundtrip(memory, "native-memory");
+    MD_CHECK(md_fips_node_key_load_native(memory, "../host", g_root, key, &info, err, sizeof(err)) != 0);
+    MD_CHECK(md_fips_node_key_load_native(memory, NULL, g_root, key, &info, err, sizeof(err)) != 0);
+
+    /* No usable store (a headless host): the owner-only file, and it says so. */
+    char dir[600];
+    path_in(dir, sizeof(dir), "native-fallback");
+    MD_CHECK(md_fips_node_key_load_native(NULL, "host", dir, key, &info, err, sizeof(err)) == 0);
+    MD_CHECK(info.source == MD_FIPS_NODE_KEY_FILE_FALLBACK && info.store_error == MD_CREDENTIAL_UNAVAILABLE);
+    MD_CHECK(file_key_exists(dir));
+    int locked_error = MD_CREDENTIAL_LOCKED;
+    MdCredentialStore *locked = md_credential_store_custom(&refuse_ops, &locked_error);
+    MD_CHECK(md_fips_node_key_load_native(locked, "host", dir, other, &info, err, sizeof(err)) == 0);
+    MD_CHECK(info.source == MD_FIPS_NODE_KEY_FILE_FALLBACK && info.store_error == MD_CREDENTIAL_LOCKED);
+    MD_CHECK(memcmp(key, other, sizeof(key)) == 0); /* the same fallback identity each time */
+    MdCredentialStore *readonly = md_credential_store_custom(&readonly_ops, &locked_error);
+    MD_CHECK(md_fips_node_key_load_native(readonly, "host", dir, other, &info, err, sizeof(err)) == 0);
+    MD_CHECK(info.source == MD_FIPS_NODE_KEY_FILE_FALLBACK && memcmp(key, other, sizeof(key)) == 0);
+    MD_CHECK(file_key_exists(dir)); /* a failed move leaves the file in place */
+
+    /* The store becomes usable later: the fallback key moves in, the node
+     * keeps its identity, and the file is gone. */
+    MD_CHECK(md_fips_node_key_load_native(memory, "host", dir, other, &info, err, sizeof(err)) == 0);
+    MD_CHECK(info.source == MD_FIPS_NODE_KEY_SECURE_STORE && memcmp(key, other, sizeof(key)) == 0);
+    MD_CHECK(!file_key_exists(dir));
+    MD_CHECK(md_fips_node_key_load_native(memory, "host", dir, other, &info, err, sizeof(err)) == 0);
+    MD_CHECK(memcmp(key, other, sizeof(key)) == 0);
+
+    /* A move that was interrupted after the store took the key leaves the
+     * same key on disk: the next start with a working store removes it. */
+    char leftover[600];
+    uint8_t planted[MD_FIPS_NODE_KEY_LEN];
+    path_in(leftover, sizeof(leftover), "native-leftover");
+    MD_CHECK(md_fips_node_key_load(leftover, planted, err, sizeof(err)) == 0);
+    MD_CHECK(md_credential_store_remove_secret(memory, "fips-node-client") == 0);
+    MD_CHECK(md_fips_node_key_load_native(memory, "client", leftover, other, &info, err, sizeof(err)) == 0);
+    MD_CHECK(memcmp(planted, other, sizeof(planted)) == 0 && !file_key_exists(leftover));
+    MD_CHECK(md_fips_node_key_load(leftover, planted, err, sizeof(err)) == 0); /* the file is gone, so this makes a new key */
+    MD_CHECK(memcmp(planted, other, sizeof(planted)) != 0);
+    /* That file now holds a different key (what a start without the store
+     * would have made): it is that fallback's identity and is left alone. */
+    MD_CHECK(md_fips_node_key_load_native(memory, "client", leftover, key, &info, err, sizeof(err)) == 0);
+    MD_CHECK(memcmp(key, other, sizeof(key)) == 0 && file_key_exists(leftover));
+    MD_CHECK(md_fips_node_key_load_native(NULL, "client", leftover, key, &info, err, sizeof(err)) == 0);
+    MD_CHECK(info.source == MD_FIPS_NODE_KEY_FILE_FALLBACK && memcmp(key, planted, sizeof(key)) == 0);
+
+    /* A damaged item is an error, not a reason to mint or fall back. */
+    const char *damaged[] = { "not-hex", "00", "79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798",
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179800" };
+    path_in(dir, sizeof(dir), "native-damaged");
+    for (unsigned i = 0; i < sizeof(damaged) / sizeof(damaged[0]); i++) {
+        MD_CHECK(md_credential_store_put_secret(memory, "fips-node-host", damaged[i]) == 0);
+        err[0] = '\0';
+        MD_CHECK(md_fips_node_key_load_native(memory, "host", dir, other, &info, err, sizeof(err)) != 0 && err[0]);
+        MD_CHECK(!file_key_exists(dir));
+        MD_CHECK(md_credential_store_get_secret(memory, "fips-node-host", &payload) == 0 &&
+                 payload && !strcmp(payload, damaged[i]));
+        md_credential_free(payload);
+        payload = NULL;
+    }
+    int failed_error = MD_CREDENTIAL_FAILED;
+    MdCredentialStore *broken = md_credential_store_custom(&refuse_ops, &failed_error);
+    MD_CHECK(md_fips_node_key_load_native(broken, "host", dir, other, &info, err, sizeof(err)) != 0);
+    MD_CHECK(!file_key_exists(dir));
+
+    /* The profile entry point: this build's profile decides. */
+    path_in(dir, sizeof(dir), "profile");
+    if (!md_fips_node_key_native_profile()) {
+        MD_CHECK(md_fips_node_key_open("host", dir, key, &info, err, sizeof(err)) == 0);
+        MD_CHECK(info.source == MD_FIPS_NODE_KEY_FILE && file_key_exists(dir));
+    }
+    md_credential_store_destroy(broken);
+    md_credential_store_destroy(readonly);
+    md_credential_store_destroy(locked);
+    md_credential_store_destroy(memory);
+}
+
+#ifdef __APPLE__
+#include <Security/Security.h>
+#include <dirent.h>
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+/* The real Keychain backend, against a private keychain file that is never
+ * added to the user's search list (as tests/test_accounts.c does). */
+static void test_keychain(void) {
+    char dir[] = "/private/tmp/md-node-keychain-XXXXXX";
+    char path[sizeof(dir) + sizeof("/fixture.keychain")];
+    if (!mkdtemp(dir)) { MD_CHECK(false); return; }
+    snprintf(path, sizeof(path), "%s/fixture.keychain", dir);
+    SecKeychainRef kc = NULL;
+    OSStatus status = SecKeychainCreate(path, 4, "test", false, NULL, &kc);
+    MD_CHECK(status == errSecSuccess && kc);
+    if (!status && kc) {
+        MdCredentialStore *store = md_credential_store_keychain(path);
+        native_roundtrip(store, "native-keychain");
+        md_credential_store_destroy(store);
+    }
+    if (kc) CFRelease(kc);
+    DIR *files = opendir(dir);
+    struct dirent *entry;
+    while (files && (entry = readdir(files))) {
+        char file[600];
+        if (entry->d_name[0] == '.' && (!entry->d_name[1] || !strcmp(entry->d_name, ".."))) continue;
+        snprintf(file, sizeof(file), "%s/%s", dir, entry->d_name);
+        unlink(file);
+    }
+    if (files) closedir(files);
+    MD_CHECK(rmdir(dir) == 0);
+}
+#pragma clang diagnostic pop
+#endif
+
+int main(int argc, char **argv) {
     make_root();
+    if (argc == 2 && !strcmp(argv[1], "--secret-service")) {
+        /* Only ever against tests/test_account_keyring.py's private bus. */
+        if (!getenv("MD_PRIVATE_KEYRING_FIXTURE")) { fprintf(stderr, "Private fixture required\n"); return 1; }
+        MdCredentialStore *store = md_credential_store_secret_service();
+        native_roundtrip(store, "native-secret-service");
+        md_credential_store_destroy(store);
+        return md_test_report();
+    }
+#ifdef __APPLE__
+    if (argc == 2 && !strcmp(argv[1], "--keychain")) {
+        test_keychain();
+        return md_test_report();
+    }
+#endif
+#ifdef _WIN32
+    if (argc == 2 && !strcmp(argv[1], "--dpapi")) {
+        /* The real DPAPI backend in a private directory of its own. Needs an
+         * interactive logon: DPAPI has no user key in a network logon. */
+        char dir[600];
+        path_in(dir, sizeof(dir), "credentials");
+        MdCredentialStore *store = md_credential_store_windows(dir);
+        native_roundtrip(store, "native-dpapi");
+        md_credential_store_destroy(store);
+        return md_test_report();
+    }
+#endif
     MD_CHECK(g_root[0] != '\0');
     test_default_dir();
     test_create_and_reload();
@@ -177,5 +379,6 @@ int main(void) {
     test_unsafe_storage_refused();
 #endif
     test_concurrent_first_use();
+    test_native_profile();
     return md_test_report();
 }

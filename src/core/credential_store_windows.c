@@ -16,7 +16,7 @@ static int win_get(void *ctx, const char *pk, char **out) {
     unsigned char *bytes = NULL; size_t size = 0;
     bool ok = md_win_read(h, &bytes, &size, 131072); CloseHandle(h);
     if (!ok) return MD_CREDENTIAL_FAILED;
-    DATA_BLOB encrypted = {(DWORD)size, bytes}, plain = {0}, entropy = {64, (BYTE *)pk};
+    DATA_BLOB encrypted = {(DWORD)size, bytes}, plain = {0}, entropy = {(DWORD)strlen(pk), (BYTE *)pk};
     int rc = MD_CREDENTIAL_LOCKED;
     if (CryptUnprotectData(&encrypted, NULL, &entropy, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &plain)) {
         rc = MD_CREDENTIAL_INVALID;
@@ -30,8 +30,9 @@ static int win_get(void *ctx, const char *pk, char **out) {
     md_credential_wipe(bytes, size); free(bytes); return rc;
 }
 static int win_put(void *ctx, const char *pk, const char *payload) {
-    DATA_BLOB plain = {(DWORD)strlen(payload), (BYTE *)payload}, encrypted = {0}, entropy = {64, (BYTE *)pk};
-    if (!CryptProtectData(&plain, L"Metadesk NIP-46", &entropy, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &encrypted))
+    DATA_BLOB plain = {(DWORD)strlen(payload), (BYTE *)payload}, encrypted = {0}, entropy = {(DWORD)strlen(pk), (BYTE *)pk};
+    if (!CryptProtectData(&plain, md_credential_key_is_pubkey(pk) ? L"Metadesk NIP-46" : L"Metadesk secret",
+                          &entropy, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &encrypted))
         return MD_CREDENTIAL_LOCKED;
     char name[80]; filename(pk, name);
     bool ok = md_win_replace(ctx, name, encrypted.pbData, encrypted.cbData);
