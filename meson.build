@@ -505,7 +505,11 @@ core_deps += [
   dep_threads,
 ] + platform_hal_deps
 
-if host_os != 'windows'
+if host_os != 'windows' and host_os != 'darwin'
+  # Not on macOS: dlopen lives in libSystem there and libdl is only another
+  # name for it. Naming libSystem a second time, after libnsync, leaves ld's
+  # choice between the two for clock_gettime unstable (md-5aua): it then
+  # depends on how many other libraries are on the line.
   core_deps += cc.find_library('dl', required : false)
 endif
 if host_os == 'linux'
@@ -751,6 +755,7 @@ core_sources = files(
   'src/core/action.c',
   'src/core/fips_addr.c',
   'src/core/fips_control.c',
+  'src/core/fips_embed.c',
   'src/core/signer.c',
   'src/core/capture.c',
   'src/core/encode.c',
@@ -817,10 +822,29 @@ core_sources += platform_hal_sources
 
 mcp_c_args = ['-DMD_MCP_BRIDGE_VERSION="' + meson.project_version() + '"']
 
+# ── Embedded FIPS node (md-yqcl.2) ──────────────────────────────────────────
+# nostrc's libfipsnode: a FIPS node inside the process, so the FIPS path needs
+# no fipsd daemon, TUN device or privilege. It is found on its own through
+# pkg-config, independent of the nostrc discovery above: the library carries
+# its own private copies of the nostrc runtime. Without it fips_embed.c
+# compiles to stubs and the daemon (TUN) and direct TCP paths are unchanged.
+# Shared library only for now; linking the static archive (libfipsnode-static)
+# is packaging work, md-yqcl.5.
+fips_embed_c_args = []
+_fips_embed_pc = 'libfipsnode'
+dep_fipsnode = dependency(_fips_embed_pc, method : 'pkg-config', required : get_option('fips_embedded'))
+if dep_fipsnode.found()
+  core_private_deps += dep_fipsnode
+  fips_embed_c_args += '-DMD_HAVE_FIPS_EMBED'
+endif
+summary('embedded FIPS node',
+  dep_fipsnode.found() ? _fips_embed_pc + ' ' + dep_fipsnode.version() : 'no (daemon/TUN and direct TCP only)',
+  section : 'Transport')
+
 libmetadesk = shared_library('metadesk', core_sources,
   include_directories : core_inc,
   dependencies : core_deps + core_private_deps,
-  c_args : signer_c_args + mcp_c_args + accounts_c_args,
+  c_args : signer_c_args + mcp_c_args + accounts_c_args + fips_embed_c_args,
   install : true,
   install_rpath : _darwin_lib_rpath,
   version : meson.project_version(),
@@ -1285,6 +1309,16 @@ test_fips_control = executable('test_fips_control',
   dependencies : [dep_metadesk, dependency('threads')],
 )
 test('FIPS control socket client seam', test_fips_control, timeout : 10)
+
+# Two unprivileged processes, each with an embedded node, linked over UDP on
+# loopback. Exits 77 (skip) when the build has no embedded node.
+if host_os != 'windows'
+  test_fips_embed = executable('test_fips_embed',
+    files('tests/test_fips_embed.c'),
+    dependencies : [dep_metadesk, dep_threads],
+  )
+  test('FIPS embedded node stream', test_fips_embed, timeout : 60, is_parallel : false)
+endif
 
 test_secrets = executable('test_secrets',
   files('tests/test_secrets.c'),

@@ -83,6 +83,7 @@ meson test -C build
 | `signer_nip5f` | `false` | NIP-5F Unix socket signer |
 | `nostrc_discovery` | `auto` | Use installed nostrc pkg-config packages, or select `build-tree` and supply source/build paths |
 | `nostrc_root` | `""` | Path to nostrc source tree (for uninstalled components) |
+| `fips_embedded` | `auto` | In-process FIPS node from nostrc's `libfipsnode` (found with pkg-config). Transport layer only so far: `metadesk-host` and `metadesk-client` still use the external daemon for FIPS sessions |
 
 ## FIPS Runtime Setup
 

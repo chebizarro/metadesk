@@ -1,0 +1,311 @@
+/*
+ * metadesk — fips_embed.c
+ * In-process FIPS node over nostrc's libfipsnode. See fips_embed.h.
+ */
+#define MD_LOG_TAG "fips-embed"
+
+#include "fips_embed.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef MD_HAVE_FIPS_EMBED
+
+bool md_fips_embed_supported(void) { return false; }
+
+MdFipsEmbed *md_fips_embed_start(const MdFipsEmbedConfig *config,
+                                 char *err, size_t err_len) {
+    (void)config;
+    if (err && err_len)
+        snprintf(err, err_len, "this build has no embedded FIPS node");
+    errno = ENOTSUP;
+    return NULL;
+}
+
+void md_fips_embed_stop(MdFipsEmbed *node) { (void)node; }
+
+int md_fips_embed_identity(MdFipsEmbed *node,
+                           char npub[MD_FIPS_EMBED_NPUB_MAX],
+                           char ipv6[MD_FIPS_EMBED_IPV6_MAX]) {
+    (void)node; (void)npub; (void)ipv6;
+    return -1;
+}
+
+MdFipsPeerReadinessState md_fips_embed_wait_peer_ready(MdFipsEmbed *node,
+                                                       const char *peer_npub,
+                                                       uint32_t timeout_ms,
+                                                       MdFipsPeerReadiness *out) {
+    (void)node; (void)peer_npub; (void)timeout_ms;
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        out->state = MD_FIPS_PEER_ERROR;
+        out->control_result = MD_FIPS_CONTROL_UNSUPPORTED;
+        snprintf(out->detail, sizeof(out->detail), "this build has no embedded FIPS node");
+    }
+    return MD_FIPS_PEER_ERROR;
+}
+
+MdStream *md_fips_embed_connect(MdFipsEmbed *node, const char *npub,
+                                uint16_t port, uint32_t timeout_ms) {
+    (void)node; (void)npub; (void)port; (void)timeout_ms;
+    errno = ENOTSUP;
+    return NULL;
+}
+
+MdStreamServer *md_fips_embed_listen(MdFipsEmbed *node, uint16_t port,
+                                     const MdStreamTlsConfig *tls) {
+    (void)node; (void)port; (void)tls;
+    errno = ENOTSUP;
+    return NULL;
+}
+
+#else /* MD_HAVE_FIPS_EMBED */
+
+#include <fips/node.h>
+#include <pthread.h>
+
+#include "log.h"
+#include "md_socket.h"
+#include "md_time.h"
+
+#ifdef _WIN32
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#endif
+
+struct MdFipsEmbed {
+    fips_node *node;
+    fips_socket_t event_fd;
+    /* The node has one event queue. Waiters take turns as its reader: two
+     * at once could each consume the wake-up the other was waiting for. */
+    pthread_mutex_t wait_mu;
+};
+
+bool md_fips_embed_supported(void) { return true; }
+
+static void embed_log(void *ctx, fips_log_level level, const char *module,
+                      const char *message) {
+    (void)ctx;
+    /* The node narrates its own lifecycle at info; for a metadesk session
+     * that is debugging detail. Warnings and errors pass through. */
+    MdLogLevel md = level == FIPS_LOG_ERROR ? MD_LOG_ERROR
+                  : level == FIPS_LOG_WARN  ? MD_LOG_WARN : MD_LOG_DEBUG;
+    md_log_emit(md, MD_LOG_TAG, "%s: %s", module ? module : "node", message ? message : "");
+}
+
+static void set_err(char *err, size_t err_len, const char *step, int code,
+                    const char *detail) {
+    if (!err || !err_len) return;
+    snprintf(err, err_len, "%s: %s%s%s", step, strerror(code),
+             detail && detail[0] ? ": " : "", detail ? detail : "");
+}
+
+MdFipsEmbed *md_fips_embed_start(const MdFipsEmbedConfig *config,
+                                 char *err, size_t err_len) {
+    if (err && err_len) err[0] = '\0';
+    if (!config || !config->yaml) {
+        set_err(err, err_len, "configure", EINVAL, "no node configuration");
+        errno = EINVAL;
+        return NULL;
+    }
+    if (fips_node_abi_version() < FIPS_NODE_ABI_VERSION) {
+        set_err(err, err_len, "load", ENOTSUP, "libfipsnode is older than this build expects");
+        errno = ENOTSUP;
+        return NULL;
+    }
+    MdFipsEmbed *e = calloc(1, sizeof(*e));
+    if (!e || pthread_mutex_init(&e->wait_mu, NULL) != 0) {
+        free(e);
+        set_err(err, err_len, "allocate", ENOMEM, NULL);
+        errno = ENOMEM;
+        return NULL;
+    }
+    e->event_fd = FIPS_INVALID_SOCKET;
+
+    char detail[256] = "";
+    const char *step = "configure";
+    fips_node_config *cfg = NULL;
+    int r = fips_node_config_new(&cfg);
+    if (!r) r = fips_node_config_set_yaml(cfg, config->yaml, 0);
+    if (!r && config->secret_key) r = fips_node_config_set_secret_key(cfg, config->secret_key);
+    if (!r && config->state_dir) r = fips_node_config_set_state_dir(cfg, config->state_dir);
+    if (!r) r = fips_node_config_set_log(cfg, embed_log, NULL, FIPS_LOG_INFO);
+    if (!r && (r = fips_node_create(cfg, &e->node, detail, sizeof(detail)))) step = "create";
+    fips_node_config_free(cfg);
+    if (!r && (r = fips_node_event_fd(e->node, &e->event_fd))) step = "event descriptor";
+    if (!r && (r = fips_node_start(e->node))) step = "start";
+    if (r) {
+        set_err(err, err_len, step, r, detail);
+        fips_node_destroy(e->node);
+        pthread_mutex_destroy(&e->wait_mu);
+        free(e);
+        errno = r;
+        return NULL;
+    }
+    fips_node_status st;
+    if (fips_node_status_get(e->node, &st) == 0) {
+        if (st.state == FIPS_NODE_DEGRADED)
+            MD_LOG_W("node running degraded: a configured transport is missing");
+        MD_LOG_I("embedded FIPS node running as %.12s...", st.npub);
+    }
+    return e;
+}
+
+void md_fips_embed_stop(MdFipsEmbed *e) {
+    if (!e) return;
+    fips_node_stop(e->node, FIPS_NODE_STOP_GRACEFUL);
+    fips_node_destroy(e->node);
+    pthread_mutex_destroy(&e->wait_mu);
+    free(e);
+}
+
+int md_fips_embed_identity(MdFipsEmbed *e,
+                           char npub[MD_FIPS_EMBED_NPUB_MAX],
+                           char ipv6[MD_FIPS_EMBED_IPV6_MAX]) {
+    fips_node_status st;
+    if (!e || fips_node_status_get(e->node, &st) != 0 || !st.npub[0]) return -1;
+    if (npub) snprintf(npub, MD_FIPS_EMBED_NPUB_MAX, "%s", st.npub);
+    if (ipv6 && !inet_ntop(AF_INET6, st.ipv6, ipv6, MD_FIPS_EMBED_IPV6_MAX)) return -1;
+    return 0;
+}
+
+static MdFipsPeerReadinessState ready_result(MdFipsPeerReadiness *out,
+                                             MdFipsPeerReadinessState state,
+                                             const char *fmt, const char *arg) {
+    if (out) {
+        out->state = state;
+        snprintf(out->detail, sizeof(out->detail), fmt, arg);
+    }
+    return state;
+}
+
+/* Takes a bounded batch of queued events, so a busy node cannot keep a
+ * waiter from re-reading the state and its deadline; the descriptor stays
+ * readable while more are queued. Events are hints: the status calls tell
+ * the state. */
+#define EMBED_EVENT_BATCH 64
+static void drain_events(MdFipsEmbed *e) {
+    fips_event ev;
+    for (int i = 0; i < EMBED_EVENT_BATCH && fips_node_next_event(e->node, &ev) == 0; i++) {
+        if (ev.kind == FIPS_EVENT_HANDSHAKE_FAILED)
+            MD_LOG_W("link handshake failed with %.12s...", ev.npub[0] ? ev.npub : "unknown peer");
+        else if (ev.kind == FIPS_EVENT_OVERFLOW)
+            MD_LOG_D("%u node events dropped", (unsigned)ev.value);
+    }
+}
+
+MdFipsPeerReadinessState md_fips_embed_wait_peer_ready(MdFipsEmbed *e,
+                                                       const char *peer_npub,
+                                                       uint32_t timeout_ms,
+                                                       MdFipsPeerReadiness *out) {
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        out->control_result = MD_FIPS_CONTROL_OK;
+    }
+    if (!e || !peer_npub)
+        return ready_result(out, MD_FIPS_PEER_ERROR, "%s", "no embedded node or peer");
+
+    uint64_t deadline = md_monotonic_ns() / 1000000u + timeout_ms;
+    MdFipsPeerReadinessState result;
+    /* A snapshot neither waits nor reads events, so it needs no turn. */
+    bool waiting = timeout_ms > 0;
+    if (waiting) pthread_mutex_lock(&e->wait_mu);
+    for (;;) {
+        /* Read the state before waiting: the event descriptor is
+         * level-triggered, so a change that lands after this read still
+         * wakes the poll below. */
+        fips_peer_status ps;
+        fips_node_status st;
+        if (fips_node_peer_status(e->node, peer_npub, &ps) != 0) {
+            result = ready_result(out, MD_FIPS_PEER_ERROR, "%s", "not a valid npub");
+            break;
+        }
+        if (ps.route_usable) {
+            result = ready_result(out, MD_FIPS_PEER_READY, "embedded node has a usable %s",
+                                  ps.session_up ? "session" : "direct link");
+            break;
+        }
+        if (fips_node_status_get(e->node, &st) != 0 ||
+            (st.state != FIPS_NODE_RUNNING && st.state != FIPS_NODE_DEGRADED)) {
+            result = ready_result(out, MD_FIPS_PEER_ERROR, "%s", "embedded node is not running");
+            break;
+        }
+        uint64_t now = md_monotonic_ns() / 1000000u;
+        if (now >= deadline) {
+            bool known = ps.configured || ps.link_up || ps.session_up;
+            result = known
+                ? ready_result(out, MD_FIPS_PEER_CONVERGING, "peer %s but no usable route yet",
+                               ps.link_up ? "linked" : "configured")
+                : ready_result(out, MD_FIPS_PEER_NOT_FOUND, "%s",
+                               "peer not configured in or discovered by the embedded node");
+            break;
+        }
+        uint64_t left = deadline - now;
+        MdPollFd pfd = { .fd = (MdSocket)e->event_fd, .events = POLLIN };
+        int ready = md_socket_poll(&pfd, 1, left > INT32_MAX ? INT32_MAX : (int)left);
+        if (ready < 0 && errno != EINTR) {
+            result = ready_result(out, MD_FIPS_PEER_ERROR, "waiting on node events: %s",
+                                  strerror(errno));
+            break;
+        }
+        if (ready > 0) drain_events(e);
+    }
+    if (waiting) pthread_mutex_unlock(&e->wait_mu);
+    return result;
+}
+
+MdStream *md_fips_embed_connect(MdFipsEmbed *e, const char *npub,
+                                uint16_t port, uint32_t timeout_ms) {
+    if (!e || !npub || !port) { errno = EINVAL; return NULL; }
+    fips_socket_t fd = FIPS_INVALID_SOCKET;
+    int r = fips_stream_connect(e->node, npub, port, timeout_ms, &fd);
+    if (r) {
+        MD_LOG_E("embedded FIPS connect to %.12s... port %u failed: %s", npub, port, strerror(r));
+        errno = r;
+        return NULL;
+    }
+    errno = 0;
+    MdStream *s = md_stream_adopt((MdSocket)fd);
+    if (!s && !errno) errno = ENOMEM;
+    return s;
+}
+
+static MdSocket embed_accept(void *ctx, uint32_t timeout_ms, char *peer, size_t peer_len) {
+    fips_socket_t fd = FIPS_INVALID_SOCKET;
+    char npub[FIPS_NPUB_MAX] = "";
+    int r = fips_stream_accept(ctx, timeout_ms, &fd, npub, NULL);
+    if (r) { errno = r; return -1; }
+    if (peer && peer_len) snprintf(peer, peer_len, "%s", npub);
+    return (MdSocket)fd;
+}
+
+static void embed_listener_close(void *ctx) { fips_listener_close(ctx); }
+
+MdStreamServer *md_fips_embed_listen(MdFipsEmbed *e, uint16_t port,
+                                     const MdStreamTlsConfig *tls) {
+    if (!e) { errno = EINVAL; return NULL; }
+    fips_listener *listener = NULL;
+    int r = fips_stream_listen(e->node, port, &listener);
+    if (r) {
+        MD_LOG_E("embedded FIPS listen on port %u failed: %s", port, strerror(r));
+        errno = r;
+        return NULL;
+    }
+    MdStreamAcceptor acceptor = { .accept = embed_accept, .close = embed_listener_close,
+                                  .ctx = listener };
+    errno = 0;
+    MdStreamServer *srv = md_stream_server_create_acceptor(&acceptor,
+                                                           fips_listener_port(listener), tls);
+    if (!srv) {
+        /* Out of memory, or the TLS certificate could not be set up (logged). */
+        int saved = errno ? errno : EIO;
+        fips_listener_close(listener);
+        errno = saved;
+    }
+    return srv;
+}
+
+#endif /* MD_HAVE_FIPS_EMBED */

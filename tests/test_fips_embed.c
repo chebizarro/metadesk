@@ -1,0 +1,210 @@
+/*
+ * test_fips_embed.c — embedded FIPS node stream backend (md-yqcl.2).
+ *
+ * Two unprivileged processes, each running its own in-process node (the
+ * library allows one node per process), linked over UDP on loopback with no
+ * fipsd and no TUN. The host listens through md_fips_embed_listen() with the
+ * usual pinned TLS; the client waits for the route on the node's events,
+ * connects, upgrades to TLS against the pin and exchanges framed packets.
+ *
+ * Exits 77 (skipped) when the build has no embedded node. Nothing here
+ * sleeps: every wait is a poll on a descriptor or a bounded library call.
+ */
+#include "fips_embed.h"
+#include "md_test.h"
+#include "packet.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char **environ;
+
+#define STREAM_PORT 7700
+#define WAIT_MS 30000u
+#define PAYLOAD_LEN (192u * 1024u)   /* several TCP windows, many TLS records */
+
+static void fill(uint8_t *buf, uint32_t len, uint8_t seed) {
+    uint32_t x = 2166136261u ^ seed;
+    for (uint32_t i = 0; i < len; i++) {
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        buf[i] = (uint8_t)(x >> 24);
+    }
+}
+
+/* A UDP port that was free a moment ago, for the host node's transport. */
+static int free_udp_port(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = { .sin_family = AF_INET };
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(a);
+    int port = -1;
+    if (fd >= 0 && bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0 &&
+        getsockname(fd, (struct sockaddr *)&a, &len) == 0)
+        port = ntohs(a.sin_port);
+    if (fd >= 0) close(fd);
+    return port;
+}
+
+/* ── client process ──────────────────────────────────────────── */
+
+static int run_client(const char *host_npub, const char *udp_port, const char *pin) {
+    char yaml[512], err[256];
+    snprintf(yaml, sizeof(yaml),
+             "transports:\n  udp: {bind_addr: '127.0.0.1:0'}\n"
+             "peers:\n  - npub: '%s'\n    addresses: [{transport: udp, addr: '127.0.0.1:%s'}]\n",
+             host_npub, udp_port);
+    MdFipsEmbedConfig cfg = { .yaml = yaml };
+    MdFipsEmbed *node = md_fips_embed_start(&cfg, err, sizeof(err));
+    if (!node) { fprintf(stderr, "client: start: %s\n", err); return 1; }
+
+    int rc = 1;
+    MdStream *s = NULL;
+    uint8_t *expect = malloc(PAYLOAD_LEN), *got = NULL;
+    MdFipsPeerReadiness ready;
+    if (md_fips_embed_wait_peer_ready(node, host_npub, WAIT_MS, &ready) != MD_FIPS_PEER_READY) {
+        fprintf(stderr, "client: host route not ready: %s\n", ready.detail);
+        goto out;
+    }
+    s = md_fips_embed_connect(node, host_npub, STREAM_PORT, WAIT_MS);
+    if (!s) { fprintf(stderr, "client: connect: %s\n", strerror(errno)); goto out; }
+
+    MdStreamTlsConfig tls = { .enabled = true, .cert_sha256 = pin };
+    if (md_stream_start_tls(s, WAIT_MS, &tls) != 0 || !md_stream_is_tls(s)) {
+        fprintf(stderr, "client: pinned TLS failed\n");
+        goto out;
+    }
+    fill(expect, PAYLOAD_LEN, 1);
+    if (md_stream_send(s, MD_PKT_SCREENSHOT, 7, expect, PAYLOAD_LEN) != 0) {
+        fprintf(stderr, "client: send failed\n");
+        goto out;
+    }
+    MdPacketHeader hdr;
+    fill(expect, PAYLOAD_LEN, 2);
+    if (md_stream_recv(s, &hdr, &got, WAIT_MS) != 0 || hdr.type != MD_PKT_UI_TREE ||
+        hdr.sequence != 8 || hdr.payload_len != PAYLOAD_LEN ||
+        memcmp(got, expect, PAYLOAD_LEN) != 0) {
+        fprintf(stderr, "client: reply missing or corrupt\n");
+        goto out;
+    }
+    rc = 0;
+out:
+    free(got);
+    free(expect);
+    md_stream_destroy(s);
+    md_fips_embed_stop(node);
+    return rc;
+}
+
+/* ── host process (the test) ─────────────────────────────────── */
+
+static void test_invalid_arguments(void) {
+    char err[128] = "";
+    MD_CHECK(md_fips_embed_start(NULL, err, sizeof(err)) == NULL);
+    MD_CHECK(err[0] != '\0');
+    if (md_fips_embed_supported()) {
+        /* A configuration the node refuses is reported, with its reason. */
+        MdFipsEmbedConfig bad = { .yaml = "transports: [this is not a mapping\n" };
+        errno = 0;
+        err[0] = '\0';
+        MD_CHECK(md_fips_embed_start(&bad, err, sizeof(err)) == NULL);
+        MD_CHECK(errno == EINVAL);
+        MD_CHECK(err[0] != '\0');
+    }
+    MD_CHECK(md_fips_embed_connect(NULL, "npub1x", STREAM_PORT, 1) == NULL);
+    MD_CHECK(md_fips_embed_listen(NULL, STREAM_PORT, NULL) == NULL);
+    MdFipsPeerReadiness r;
+    MD_CHECK(md_fips_embed_wait_peer_ready(NULL, "npub1x", 0, &r) == MD_FIPS_PEER_ERROR);
+    md_fips_embed_stop(NULL);
+}
+
+static void test_two_process_session(const char *self) {
+    int udp_port = free_udp_port();
+    MD_CHECK(udp_port > 0);
+    char yaml[128], err[256], port_arg[16];
+    snprintf(yaml, sizeof(yaml), "transports:\n  udp: {bind_addr: '127.0.0.1:%d'}\n", udp_port);
+    snprintf(port_arg, sizeof(port_arg), "%d", udp_port);
+
+    MdFipsEmbedConfig cfg = { .yaml = yaml };
+    MdFipsEmbed *node = md_fips_embed_start(&cfg, err, sizeof(err));
+    MD_CHECK_MSG(node != NULL, err);
+    if (!node) return;
+
+    /* One node per process. */
+    errno = 0;
+    MD_CHECK(md_fips_embed_start(&cfg, err, sizeof(err)) == NULL);
+    MD_CHECK(errno == EBUSY);
+
+    char npub[MD_FIPS_EMBED_NPUB_MAX] = "", ipv6[MD_FIPS_EMBED_IPV6_MAX] = "";
+    MD_CHECK(md_fips_embed_identity(node, npub, ipv6) == 0);
+    MD_CHECK(strncmp(npub, "npub1", 5) == 0);
+    MD_CHECK(strncmp(ipv6, "fd", 2) == 0);
+
+    /* Readiness snapshots: a bad npub is an error, not "not found". */
+    MdFipsPeerReadiness r;
+    MD_CHECK(md_fips_embed_wait_peer_ready(node, "not-an-npub", 0, &r) == MD_FIPS_PEER_ERROR);
+
+    MdStreamTlsConfig tls = { .enabled = true };
+    MdStreamServer *srv = md_fips_embed_listen(node, STREAM_PORT, &tls);
+    MD_CHECK(srv != NULL);
+    char pin[65] = "";
+    MD_CHECK(srv && md_stream_server_tls_fingerprint(srv, pin) == 0);
+    MD_CHECK(srv && md_stream_server_port(srv) == STREAM_PORT);
+    /* The port is taken on this node now. */
+    MD_CHECK(md_fips_embed_listen(node, STREAM_PORT, &tls) == NULL);
+
+    pid_t child = -1;
+    char *argv[] = { (char *)self, "client", npub, port_arg, pin, NULL };
+    MD_CHECK(srv && posix_spawn(&child, self, NULL, NULL, argv, environ) == 0);
+
+    MdStream *s = child > 0 ? md_stream_server_accept(srv, WAIT_MS) : NULL;
+    MD_CHECK(s != NULL);
+    uint8_t *expect = malloc(PAYLOAD_LEN), *got = NULL;
+    if (s) {
+        MD_CHECK(md_stream_is_tls(s));
+        MdPacketHeader hdr;
+        fill(expect, PAYLOAD_LEN, 1);
+        MD_CHECK(md_stream_recv(s, &hdr, &got, WAIT_MS) == 0);
+        MD_CHECK(got && hdr.type == MD_PKT_SCREENSHOT && hdr.sequence == 7 &&
+                 hdr.payload_len == PAYLOAD_LEN && memcmp(got, expect, PAYLOAD_LEN) == 0);
+        fill(expect, PAYLOAD_LEN, 2);
+        MD_CHECK(md_stream_send(s, MD_PKT_UI_TREE, 8, expect, PAYLOAD_LEN) == 0);
+    }
+    /* The client exits 0 only after it has read and verified the reply, so
+     * its exit is also the proof that the reply crossed the mesh. */
+    int status = -1;
+    MD_CHECK(child > 0 && waitpid(child, &status, 0) == child);
+    MD_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    free(got);
+    free(expect);
+    md_stream_destroy(s);
+    md_stream_server_destroy(srv);
+    md_fips_embed_stop(node);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 5 && strcmp(argv[1], "client") == 0)
+        return run_client(argv[2], argv[3], argv[4]);
+
+    test_invalid_arguments();
+    if (!md_fips_embed_supported()) {
+        MdFipsEmbedConfig cfg = { .yaml = "transports: {}\n" };
+        errno = 0;
+        MD_CHECK(md_fips_embed_start(&cfg, NULL, 0) == NULL && errno == ENOTSUP);
+        int failed = md_test_report();
+        if (failed) return failed;
+        printf("SKIP: built without the embedded FIPS node\n");
+        return 77;
+    }
+    test_two_process_session(argv[0]);
+    return md_test_report();
+}

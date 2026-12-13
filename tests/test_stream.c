@@ -794,6 +794,107 @@ static int test_tls_concurrent_duplex(void) {
 
 /* ── Main ───────────────────────────────────────────────────── */
 
+/* ── Test: acceptor-backed server and adopted sockets (md-yqcl.2) ── */
+
+#ifndef _WIN32
+#include <sys/socket.h>
+
+typedef struct {
+    int next;        /* handed out by the next accept; -1 once taken */
+    int accepts;
+    int closed;
+} PairAcceptor;
+
+static MdSocket pair_accept(void *ctx, uint32_t timeout_ms, char *peer, size_t peer_len) {
+    PairAcceptor *a = ctx;
+    (void)timeout_ms;
+    a->accepts++;
+    int fd = a->next;
+    a->next = -1;
+    if (fd >= 0) snprintf(peer, peer_len, "pair-peer");
+    return fd;
+}
+
+static void pair_close(void *ctx) { ((PairAcceptor *)ctx)->closed++; }
+
+/* A server fed by an acceptor instead of a TCP listener, and a client stream
+ * adopted from a connected local socket: the same pinned TLS and framing as
+ * over TCP. This is the path the embedded FIPS node's streams take. */
+static int test_acceptor_and_adopt(void) {
+    printf("  test_acceptor_and_adopt... ");
+    int sv[2];
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    PairAcceptor pa = { .next = sv[0] };
+    MdStreamAcceptor acceptor = { .accept = pair_accept, .close = pair_close, .ctx = &pa };
+    MdStreamTlsConfig cfg = { .enabled = true };
+
+    /* A create that fails leaves the acceptor with the caller. */
+    MdStreamAcceptor none = { .close = pair_close, .ctx = &pa };
+    REQUIRE(md_stream_server_create_acceptor(&none, 7700, &cfg) == NULL);
+    REQUIRE(md_stream_server_create_acceptor(NULL, 7700, &cfg) == NULL);
+    REQUIRE(pa.closed == 0);
+
+    MdStreamServer *srv = md_stream_server_create_acceptor(&acceptor, 7700, &cfg);
+    REQUIRE(srv != NULL);
+    REQUIRE(md_stream_server_port(srv) == 7700);
+    char pin[65];
+    REQUIRE(md_stream_server_tls_fingerprint(srv, pin) == 0);
+
+    ServerThread st = { .srv = srv };
+    pthread_t tid;
+    REQUIRE(pthread_create(&tid, NULL, server_thread, &st) == 0);
+    MdStream *client = md_stream_adopt(sv[1]);
+    REQUIRE(client != NULL);
+    REQUIRE(!md_stream_is_tls(client));
+    cfg.cert_sha256 = pin;
+    REQUIRE(md_stream_start_tls(client, 5000, &cfg) == 0);
+    REQUIRE(pthread_join(tid, NULL) == 0);
+    REQUIRE(st.client != NULL);
+    REQUIRE(md_stream_is_tls(client) && md_stream_is_tls(st.client));
+
+    uint8_t out[4096];
+    for (size_t i = 0; i < sizeof(out); i++) out[i] = (uint8_t)(i * 31u);
+    REQUIRE(md_stream_send(client, MD_PKT_UI_TREE, 3, out, sizeof(out)) == 0);
+    MdPacketHeader hdr;
+    uint8_t *in = NULL;
+    REQUIRE(md_stream_recv(st.client, &hdr, &in, 5000) == 0);
+    REQUIRE(hdr.type == MD_PKT_UI_TREE && hdr.sequence == 3 &&
+            hdr.payload_len == sizeof(out) && memcmp(in, out, sizeof(out)) == 0);
+    free(in);
+
+    /* Nothing more to accept: the acceptor's refusal is a NULL stream. */
+    REQUIRE(md_stream_server_accept(srv, 10) == NULL);
+    REQUIRE(pa.accepts == 2);
+
+    md_stream_destroy(client);
+    md_stream_destroy(st.client);
+    md_stream_server_destroy(srv);
+    REQUIRE(pa.closed == 1);
+
+    /* Plaintext over a local pair: a frame written just before the writer
+     * closed is still delivered (the reader sees POLLIN with POLLHUP), and
+     * only then the end of stream. A socket handed over non-blocking works. */
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    REQUIRE(md_socket_nonblocking(sv[1], true) == 0);
+    MdStream *writer = md_stream_adopt(sv[0]);
+    MdStream *reader = md_stream_adopt(sv[1]);
+    REQUIRE(writer && reader);
+    REQUIRE(md_stream_send(writer, MD_PKT_UI_TREE, 9, out, sizeof(out)) == 0);
+    md_stream_destroy(writer);
+    in = NULL;
+    REQUIRE(md_stream_recv(reader, &hdr, &in, 5000) == 0);
+    REQUIRE(hdr.sequence == 9 && hdr.payload_len == sizeof(out) &&
+            memcmp(in, out, sizeof(out)) == 0);
+    free(in);
+    in = NULL;
+    REQUIRE(md_stream_recv(reader, &hdr, &in, 5000) < 0);
+    REQUIRE(in == NULL);
+    md_stream_destroy(reader);
+    PASS();
+    return 0;
+}
+#endif
+
 int main(void) {
     /* Ignore SIGPIPE — normal for socket tests where peers disconnect */
 #ifndef _WIN32
@@ -816,6 +917,9 @@ int main(void) {
     failures += test_concurrent_send_recv_peer_close(false);
     failures += test_concurrent_send_recv_peer_close(true);
     failures += test_tls_concurrent_duplex();
+#ifndef _WIN32
+    failures += test_acceptor_and_adopt();
+#endif
 
     md_test_failures += failures;
     return md_test_report();

@@ -80,6 +80,29 @@ MdStreamServer *md_stream_server_create_tls(const char *bind_addr, uint16_t port
 /* Convenience: create a plaintext TCP server (no TLS). */
 MdStreamServer *md_stream_server_create(const char *bind_addr, uint16_t port);
 
+/* A source of already-connected stream sockets that is not a TCP listener
+ * (an embedded FIPS node's listener, for example). */
+#define MD_STREAM_PEER_MAX 96
+typedef struct {
+    /* Wait up to timeout_ms (0: until one arrives) for the next connection.
+     * Returns its connected socket, which the server then owns, or -1 on
+     * timeout or failure. May write a NUL-terminated peer label, for
+     * diagnostics only, into peer[peer_len]. */
+    MdSocket (*accept)(void *ctx, uint32_t timeout_ms, char *peer, size_t peer_len);
+    /* Releases ctx when the server is destroyed; may be NULL. */
+    void (*close)(void *ctx);
+    void *ctx;
+} MdStreamAcceptor;
+
+/* Create a server whose connections come from `acceptor` (copied) instead of
+ * a TCP listener. `port` is only what md_stream_server_port() reports. TLS is
+ * as for md_stream_server_create_tls(). On failure returns NULL and does not
+ * call acceptor->close. As with a TCP server, md_stream_server_destroy() must
+ * not run while an accept is in progress. */
+MdStreamServer *md_stream_server_create_acceptor(const MdStreamAcceptor *acceptor,
+                                                 uint16_t port,
+                                                 const MdStreamTlsConfig *tls);
+
 /* Accept a single client connection (blocking).
  * timeout_ms: 0 = block forever, >0 = timeout in milliseconds.
  * Returns a connected MdStream, or NULL on timeout/error. */
@@ -101,6 +124,12 @@ void md_stream_server_destroy(MdStreamServer *srv);
  * timeout_ms: 0 = OS default, >0 = connect timeout.
  * Returns a connected MdStream, or NULL on failure. */
 MdStream *md_stream_connect(const char *host, uint16_t port, uint32_t timeout_ms);
+
+/* Wrap an already-connected stream socket that is not a TCP socket (one end
+ * of a local stream pair), in either blocking mode. The stream owns fd from
+ * here on; on failure fd is closed and NULL returned with errno set. Upgrade
+ * with md_stream_start_tls(). */
+MdStream *md_stream_adopt(MdSocket fd);
 
 /* Connect to a host with TLS.
  * tls: TLS configuration (must have enabled=true).

@@ -95,9 +95,10 @@ struct MdStream {
 };
 
 struct MdStreamServer {
-    MdSocket          fd;
+    MdSocket          fd;        /* -1 when connections come from an acceptor */
     uint16_t     port;
     SSL_CTX     *ssl_ctx;        /* NULL when plaintext */
+    MdStreamAcceptor acceptor;   /* .accept NULL for a TCP listener */
 };
 
 /* ── Timestamp utility ───────────────────────────────────────── */
@@ -261,7 +262,11 @@ static int read_exact_progress(MdStream *s, uint8_t *buf, size_t n,
                 if (errno == EINTR) continue;
                 return -1;
             }
-            if (revents & (POLLERR | POLLHUP | POLLNVAL))
+            /* A peer that wrote and then closed reports POLLIN with POLLHUP
+             * (always so on a local stream pair): read what is queued and let
+             * recv() report the end of stream after it. */
+            if ((revents & (POLLERR | POLLNVAL)) ||
+                ((revents & POLLHUP) && !(revents & POLLIN)))
                 return -1;
         }
 
@@ -343,7 +348,16 @@ static int set_nonblocking(MdSocket fd) {
 
 /* Create an MdStream from a connected fd (optionally with TLS, its handshake
  * done and fd already non-blocking). */
-static MdStream *stream_from_fd(MdSocket fd, SSL *ssl) {
+static MdStream *stream_from_socket(MdSocket fd, SSL *ssl, bool tcp) {
+    /* Plaintext I/O blocks in send/recv; a TLS socket was already made
+     * non-blocking by its handshake. A handed-over socket may be in either
+     * mode, so settle it here. */
+    if (!tcp && !ssl && md_socket_nonblocking(fd, false) != 0) {
+        int saved = errno;
+        md_socket_close(fd);
+        errno = saved;
+        return NULL;
+    }
     MdStream *s = calloc(1, sizeof(MdStream));
     if (!s || pthread_mutex_init(&s->ssl_mu, NULL) != 0) {
         free(s);
@@ -363,12 +377,21 @@ static MdStream *stream_from_fd(MdSocket fd, SSL *ssl) {
         return NULL;
     }
 #endif
-    set_tcp_nodelay(fd);
+    if (tcp) set_tcp_nodelay(fd);
 #ifdef SO_NOSIGPIPE
     int one = 1;
     md_socket_setopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
     return s;
+}
+
+static MdStream *stream_from_fd(MdSocket fd, SSL *ssl) {
+    return stream_from_socket(fd, ssl, true);
+}
+
+MdStream *md_stream_adopt(MdSocket fd) {
+    if (fd < 0) return NULL;
+    return stream_from_socket(fd, NULL, false);
 }
 
 /* OpenSSL's socket BIO API takes int even on native Windows. Refuse a
@@ -508,6 +531,24 @@ MdStreamServer *md_stream_server_create(const char *bind_addr, uint16_t port) {
     return md_stream_server_create_tls(bind_addr, port, NULL);
 }
 
+/* Set up the TLS context if requested; 0, or -1 with nothing held. */
+static int server_tls_init(MdStreamServer *srv, const MdStreamTlsConfig *tls) {
+    if (!tls || !tls->enabled) return 0;
+    if (tls->cert_path && tls->key_path) {
+        srv->ssl_ctx = tls_server_ctx_from_files(tls->cert_path, tls->key_path);
+    } else {
+        srv->ssl_ctx = tls_server_ctx_self_signed();
+        if (srv->ssl_ctx)
+            MD_LOG_I("using ephemeral self-signed TLS cert");
+    }
+    if (!srv->ssl_ctx) {
+        MD_LOG_E("ERROR — failed to initialize TLS context");
+        return -1;
+    }
+    MD_LOG_I("TLS enabled (TLS 1.3)");
+    return 0;
+}
+
 MdStreamServer *md_stream_server_create_tls(const char *bind_addr, uint16_t port,
                                             const MdStreamTlsConfig *tls) {
     /* Create IPv6 socket with dual-stack (accepts IPv4 too) */
@@ -572,47 +613,59 @@ MdStreamServer *md_stream_server_create_tls(const char *bind_addr, uint16_t port
     }
     srv->port = ntohs(addr.sin6_port);
 
-    /* Set up TLS context if requested */
-    if (tls && tls->enabled) {
-        if (tls->cert_path && tls->key_path) {
-            srv->ssl_ctx = tls_server_ctx_from_files(tls->cert_path,
-                                                     tls->key_path);
-        } else {
-            srv->ssl_ctx = tls_server_ctx_self_signed();
-            if (srv->ssl_ctx)
-                MD_LOG_I("using ephemeral self-signed TLS cert");
-        }
-        if (!srv->ssl_ctx) {
-            MD_LOG_E("ERROR — failed to initialize TLS context");
-            md_socket_close(fd);
-            free(srv);
-            return NULL;
-        }
-        MD_LOG_I("TLS enabled (TLS 1.3)");
+    if (server_tls_init(srv, tls) != 0) {
+        md_socket_close(fd);
+        free(srv);
+        return NULL;
     }
+    return srv;
+}
 
+MdStreamServer *md_stream_server_create_acceptor(const MdStreamAcceptor *acceptor,
+                                                 uint16_t port,
+                                                 const MdStreamTlsConfig *tls) {
+    if (!acceptor || !acceptor->accept) return NULL;
+    MdStreamServer *srv = calloc(1, sizeof(MdStreamServer));
+    if (!srv) return NULL;
+    srv->fd = -1;
+    srv->port = port;
+    if (server_tls_init(srv, tls) != 0) {
+        free(srv);
+        return NULL;
+    }
+    /* Only now does the server own the acceptor: a failed create leaves
+     * the caller to release its context. */
+    srv->acceptor = *acceptor;
     return srv;
 }
 
 MdStream *md_stream_server_accept(MdStreamServer *srv, uint32_t timeout_ms) {
     if (!srv) return NULL;
 
-    if (timeout_ms > 0) {
-        MdPollFd pfd = { .fd = srv->fd, .events = POLLIN };
-        int ret = md_socket_poll(&pfd, 1, (int)timeout_ms);
-        if (ret <= 0)
+    MdSocket client_fd;
+    char addr_str[MD_STREAM_PEER_MAX] = "";
+    bool tcp = !srv->acceptor.accept;
+    if (!tcp) {
+        client_fd = srv->acceptor.accept(srv->acceptor.ctx, timeout_ms,
+                                         addr_str, sizeof(addr_str));
+        if (client_fd < 0)
             return NULL;
+    } else {
+        if (timeout_ms > 0) {
+            MdPollFd pfd = { .fd = srv->fd, .events = POLLIN };
+            int ret = md_socket_poll(&pfd, 1, (int)timeout_ms);
+            if (ret <= 0)
+                return NULL;
+        }
+
+        struct sockaddr_in6 client_addr;
+        socklen_t addr_len = sizeof(client_addr);
+        client_fd = md_socket_accept(srv->fd, (struct sockaddr *)&client_addr, &addr_len);
+        if (client_fd < 0)
+            return NULL;
+        inet_ntop(AF_INET6, &client_addr.sin6_addr, addr_str, sizeof(addr_str));
     }
-
-    struct sockaddr_in6 client_addr;
-    socklen_t addr_len = sizeof(client_addr);
-    MdSocket client_fd = md_socket_accept(srv->fd, (struct sockaddr *)&client_addr, &addr_len);
-    if (client_fd < 0)
-        return NULL;
-
-    char addr_str[INET6_ADDRSTRLEN];
-    inet_ntop(AF_INET6, &client_addr.sin6_addr, addr_str, sizeof(addr_str));
-    MD_LOG_I("accepted connection from %s", addr_str);
+    MD_LOG_I("accepted connection from %s", addr_str[0] ? addr_str : "unnamed peer");
 
     /* TLS handshake if server has a TLS context */
     SSL *ssl = NULL;
@@ -632,7 +685,7 @@ MdStream *md_stream_server_accept(MdStreamServer *srv, uint32_t timeout_ms) {
         MD_LOG_I("TLS handshake complete (%s)", SSL_get_version(ssl));
     }
 
-    return stream_from_fd(client_fd, ssl);
+    return stream_from_socket(client_fd, ssl, tcp);
 }
 
 int md_stream_server_tls_fingerprint(const MdStreamServer *srv, char out[65]) {
@@ -650,7 +703,10 @@ void md_stream_server_destroy(MdStreamServer *srv) {
     if (!srv) return;
     if (srv->ssl_ctx)
         SSL_CTX_free(srv->ssl_ctx);
-    md_socket_close(srv->fd);
+    if (srv->acceptor.close)
+        srv->acceptor.close(srv->acceptor.ctx);
+    if (srv->fd >= 0)
+        md_socket_close(srv->fd);
     free(srv);
 }
 
