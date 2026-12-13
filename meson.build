@@ -756,6 +756,7 @@ core_sources = files(
   'src/core/fips_addr.c',
   'src/core/fips_control.c',
   'src/core/fips_embed.c',
+  'src/core/fips_node_key.c',
   'src/core/signer.c',
   'src/core/capture.c',
   'src/core/encode.c',
@@ -1317,6 +1318,9 @@ test_fips_embed = executable('test_fips_embed',
   dependencies : [dep_metadesk, dep_threads],
 )
 test('FIPS embedded node stream', test_fips_embed, timeout : 60, is_parallel : false)
+test('FIPS embedded node key storage',
+  executable('test_fips_node_key', files('tests/test_fips_node_key.c'),
+    dependencies : [dep_metadesk, dep_threads]))
 
 test_secrets = executable('test_secrets',
   files('tests/test_secrets.c'),
@@ -1344,6 +1348,14 @@ if enable_nip5f and enable_client and (host_os == 'linux' or host_os == 'darwin'
   test('private allowlist real host/client loopback', accounts_python,
     args : [files('tests/access_private_session.py'), metadesk_host, metadesk_client, access_signer_fixture],
     timeout : 90)
+endif
+# Real host and client, each with its own embedded FIPS node, over a private
+# relay and loopback UDP: no daemon, TUN or privileges.
+if dep_fipsnode.found() and enable_nip5f and enable_client and (host_os == 'linux' or host_os == 'darwin')
+  test('embedded FIPS real host/client session', accounts_python,
+    args : [files('tests/fips_embed_session.py'), metadesk_host, metadesk_client,
+            access_signer_fixture, test_fips_embed],
+    timeout : 120, is_parallel : false)
 endif
 test('session correlation retaining private relay', find_program('python3'),
   args : [files('tests/test_session_history.py'), test_host_binding],

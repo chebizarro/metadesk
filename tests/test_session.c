@@ -658,8 +658,67 @@ static void test_tls_signaling(void) {
     }
 }
 
+/* fips_node (md-yqcl.7): optional, a bech32 npub, strict when present. */
+static void test_fips_node_field(void) {
+    const char *node = "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6";
+    MD_CHECK(md_session_fips_node_valid(node));
+    MD_CHECK(!md_session_fips_node_valid(NULL) && !md_session_fips_node_valid(""));
+    MD_CHECK(!md_session_fips_node_valid("npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w7"));
+    MD_CHECK(!md_session_fips_node_valid(
+        "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"));
+
+    MdSessionRequest req = {0}, parsed_req;
+    MD_CHECK(md_session_request_prepare(&req, 1000, 30) == 0);
+    char *json = md_session_request_to_json(&req);
+    MD_CHECK(json && !strstr(json, "fips_node")); /* absent: the account's own node */
+    MD_CHECK(md_session_request_from_json(json, &parsed_req) == 0 && !parsed_req.fips_node[0]);
+    free(json);
+    snprintf(req.fips_node, sizeof(req.fips_node), "%s", node);
+    json = md_session_request_to_json(&req);
+    MD_CHECK(json && md_session_request_from_json(json, &parsed_req) == 0);
+    MD_CHECK(!strcmp(parsed_req.fips_node, node));
+    MD_CHECK(!strcmp(parsed_req.request_id, req.request_id));
+    free(json);
+    snprintf(req.fips_node, sizeof(req.fips_node), "not-a-node");
+    MD_CHECK(md_session_request_to_json(&req) == NULL); /* never sealed */
+
+    MdSessionAccept acc = {.session_id = "node-test"}, parsed_acc;
+    memset(acc.tls_cert_sha256, 'a', 64);
+    json = md_session_accept_to_json(&acc);
+    MD_CHECK(json && !strstr(json, "fips_node"));
+    MD_CHECK(md_session_accept_from_json(json, &parsed_acc) == 0 && !parsed_acc.fips_node[0]);
+    free(json);
+    snprintf(acc.fips_node, sizeof(acc.fips_node), "%s", node);
+    json = md_session_accept_to_json(&acc);
+    MD_CHECK(json && md_session_accept_from_json(json, &parsed_acc) == 0);
+    MD_CHECK(!strcmp(parsed_acc.fips_node, node));
+    MD_CHECK(!strcmp(parsed_acc.tls_cert_sha256, acc.tls_cert_sha256));
+    free(json);
+    snprintf(acc.fips_node, sizeof(acc.fips_node), "npub1short");
+    MD_CHECK(md_session_accept_to_json(&acc) == NULL);
+
+    /* A present but malformed node fails the whole message: the dialled
+     * peer is never guessed. */
+    const char *bad[] = {"null", "true", "7", "\"\"", "\"npub1short\"",
+        "\"3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d\"",
+        "\"npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w7\"",
+        "[\"npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6\"]"};
+    for (unsigned i = 0; i < sizeof(bad)/sizeof(bad[0]); i++) {
+        char input[512];
+        snprintf(input, sizeof(input),
+                 "{\"type\":\"session_accept\",\"session_id\":\"x\",\"fips_node\":%s}", bad[i]);
+        MD_CHECK(md_session_accept_from_json(input, &parsed_acc) < 0);
+        MD_CHECK(!parsed_acc.session_id[0] && !parsed_acc.fips_node[0]);
+        snprintf(input, sizeof(input),
+                 "{\"type\":\"session_request\",\"capabilities\":[],\"fips_node\":%s}", bad[i]);
+        MD_CHECK(md_session_request_from_json(input, &parsed_req) < 0);
+        MD_CHECK(!parsed_req.fips_node[0]);
+    }
+}
+
 int main(void) {
     test_tls_signaling();
+    test_fips_node_field();
     printf("test_session (JSON + state machine):\n");
 
     /* JSON serialization tests */

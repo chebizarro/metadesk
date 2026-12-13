@@ -5,11 +5,75 @@
 #define MD_LOG_TAG "fips-embed"
 
 #include "fips_embed.h"
+#include "fips_node_key.h"
 
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <openssl/crypto.h>
+
+#define MD_FIPS_EMBED_YAML_MAX (64 * 1024)
+
+/* The whole file as a NUL-terminated string, or NULL with errno set. */
+static char *read_config(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    char *text = malloc(MD_FIPS_EMBED_YAML_MAX + 1);
+    size_t n = text ? fread(text, 1, MD_FIPS_EMBED_YAML_MAX + 1, f) : 0;
+    /* A NUL would end the text early and hide the rest from the parser. */
+    int saved = !text ? ENOMEM : ferror(f) ? EIO : n > MD_FIPS_EMBED_YAML_MAX ? EFBIG
+              : memchr(text, '\0', n) ? EINVAL : 0;
+    fclose(f);
+    if (saved) {
+        if (text) OPENSSL_cleanse(text, MD_FIPS_EMBED_YAML_MAX + 1);
+        free(text);
+        errno = saved;
+        return NULL;
+    }
+    text[n] = '\0';
+    return text;
+}
+
+MdFipsEmbed *md_fips_embed_open(const char *role, const char *config_path,
+                                const char *state_dir, char *err, size_t err_len) {
+    if (err && err_len) err[0] = '\0';
+    if (!md_fips_embed_supported())
+        return md_fips_embed_start(NULL, err, err_len);
+    if (!config_path) {
+        if (err && err_len)
+            snprintf(err, err_len, "embedded FIPS mode needs --fips-config FILE "
+                     "(fipsd YAML: transports, peers, node.rendezvous)");
+        errno = EINVAL;
+        return NULL;
+    }
+    char *default_dir = state_dir ? NULL : md_fips_node_default_dir(role);
+    const char *dir = state_dir ? state_dir : default_dir;
+    char *yaml = NULL;
+    uint8_t key[MD_FIPS_NODE_KEY_LEN];
+    MdFipsEmbed *node = NULL;
+    int saved = EINVAL;
+    if (!dir) {
+        if (err && err_len) snprintf(err, err_len, "no state directory for the %s node",
+                                     role ? role : "embedded");
+    } else if (!(yaml = read_config(config_path))) {
+        saved = errno;
+        if (err && err_len)
+            snprintf(err, err_len, "cannot read %s: %s", config_path, strerror(saved));
+    } else if (md_fips_node_key_load(dir, key, err, err_len) != 0) {
+        saved = EACCES;
+    } else {
+        MdFipsEmbedConfig config = { .secret_key = key, .yaml = yaml, .state_dir = dir };
+        node = md_fips_embed_start(&config, err, err_len);
+        saved = errno;
+    }
+    OPENSSL_cleanse(key, sizeof(key));
+    if (yaml) OPENSSL_cleanse(yaml, strlen(yaml)); /* may carry a node.identity.nsec */
+    free(yaml);
+    free(default_dir);
+    if (!node) errno = saved;
+    return node;
+}
 
 #ifndef MD_HAVE_FIPS_EMBED
 
@@ -249,6 +313,11 @@ MdFipsPeerReadinessState md_fips_embed_wait_peer_ready(MdFipsEmbed *e,
         if (ready < 0 && errno != EINTR) {
             result = ready_result(out, MD_FIPS_PEER_ERROR, "waiting on node events: %s",
                                   strerror(errno));
+            break;
+        }
+        if (ready > 0 && !(pfd.revents & POLLIN)) {
+            /* Error or hangup without data would otherwise spin here. */
+            result = ready_result(out, MD_FIPS_PEER_ERROR, "%s", "node event channel closed");
             break;
         }
         if (ready > 0) drain_events(e);

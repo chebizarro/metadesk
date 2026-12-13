@@ -851,6 +851,9 @@ static int test_acceptor_and_adopt(void) {
     REQUIRE(pthread_join(tid, NULL) == 0);
     REQUIRE(st.client != NULL);
     REQUIRE(md_stream_is_tls(client) && md_stream_is_tls(st.client));
+    /* The acceptor's label names the accepted peer; an outbound stream has none. */
+    REQUIRE(strcmp(md_stream_peer(st.client), "pair-peer") == 0);
+    REQUIRE(md_stream_peer(client)[0] == '\0' && md_stream_peer(NULL)[0] == '\0');
 
     uint8_t out[4096];
     for (size_t i = 0; i < sizeof(out); i++) out[i] = (uint8_t)(i * 31u);

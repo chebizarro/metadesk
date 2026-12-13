@@ -227,6 +227,23 @@ static bool replace_file(MdWinDirectory *d, const char *name, const void *data, 
     if (!ok && src) DeleteFileW(src);
     free(src); free(dst); return ok;
 }
+bool md_win_create(MdWinDirectory *d, const char *name, const void *data, size_t size) {
+    static LONG serial;
+    char tmp[80];
+    snprintf(tmp, sizeof(tmp), ".create.%lu.%ld.tmp", GetCurrentProcessId(), InterlockedIncrement(&serial));
+    HANDLE h = md_win_file(d, tmp, GENERIC_WRITE, CREATE_NEW, 0);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD wrote = 0;
+    bool ok = size <= MAXDWORD && WriteFile(h, data, (DWORD)size, &wrote, NULL) && wrote == size && FlushFileBuffers(h);
+    DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(h);
+    wchar_t *src = child(d, tmp), *dst = child(d, name);
+    if (ok && !(src && dst)) { ok = false; error = ERROR_OUTOFMEMORY; }
+    /* No MOVEFILE_REPLACE_EXISTING: an existing destination wins. */
+    if (ok && !MoveFileExW(src, dst, MOVEFILE_WRITE_THROUGH)) { ok = false; error = GetLastError(); }
+    if (!ok && src) DeleteFileW(src);
+    free(src); free(dst); SetLastError(error); return ok;
+}
 bool md_win_replace(MdWinDirectory *d, const char *name, const void *data, size_t size) {
     return replace_file(d, name, data, size, false);
 }

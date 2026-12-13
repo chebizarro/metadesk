@@ -55,6 +55,16 @@ bool md_fips_embed_supported(void);
 MdFipsEmbed *md_fips_embed_start(const MdFipsEmbedConfig *config,
                                  char *err, size_t err_len);
 
+/* Start the node this user runs for `role` ("host" or "client"): its own
+ * key from md_fips_node_key_load() in state_dir (NULL: the default
+ * md_fips_node_default_dir(role), which also holds the node's peer ACL
+ * files), configured by the fipsd YAML file at config_path. Required for
+ * now: with no peers or rendezvous configured a node can reach nobody, and
+ * the built-in discovery defaults are md-yqcl.3. Any node.identity in the
+ * file is overridden by the stored key. Returns as md_fips_embed_start(). */
+MdFipsEmbed *md_fips_embed_open(const char *role, const char *config_path,
+                                const char *state_dir, char *err, size_t err_len);
+
 /* Stop gracefully (data already written on open streams is delivered first)
  * and free the node. Before calling it, destroy the servers from
  * md_fips_embed_listen() and make sure no other thread is still inside a

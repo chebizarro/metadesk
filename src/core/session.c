@@ -3,6 +3,7 @@
  * Session state machine + signaling JSON payloads. See spec §4.
  */
 #include "session.h"
+#include "fips_addr.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -258,6 +259,21 @@ static int parse_request_id(cJSON *root, char out[MD_SESSION_REQUEST_ID_LEN + 1]
     return 1;
 }
 
+bool md_session_fips_node_valid(const char *npub) {
+    char hex[65];
+    return npub && strlen(npub) < MD_SESSION_FIPS_NODE_MAX &&
+           md_fips_npub_to_pubkey_hex(npub, hex, sizeof(hex)) == 0;
+}
+
+/* Absent: 0. Present and a valid npub: 1. Present and invalid: -1. */
+static int parse_fips_node(cJSON *root, char out[MD_SESSION_FIPS_NODE_MAX]) {
+    cJSON *node = cJSON_GetObjectItemCaseSensitive(root, "fips_node");
+    if (!node) return 0;
+    if (!cJSON_IsString(node) || !md_session_fips_node_valid(node->valuestring)) return -1;
+    snprintf(out, MD_SESSION_FIPS_NODE_MAX, "%s", node->valuestring);
+    return 1;
+}
+
 /* Integral unix seconds within the exactly representable JSON range. */
 static int parse_unix_time(cJSON *root, const char *key, int64_t *out) {
     cJSON *t = cJSON_GetObjectItemCaseSensitive(root, key);
@@ -412,6 +428,11 @@ char *md_session_request_to_json(const MdSessionRequest *req) {
         !cJSON_AddStringToObject(root, "fips_addr", req->fips_addr))
         goto fail;
 
+    if (req->fips_node[0] &&
+        (!md_session_fips_node_valid(req->fips_node) ||
+         !cJSON_AddStringToObject(root, "fips_node", req->fips_node)))
+        goto fail;
+
     json = cJSON_PrintUnformatted(root);
 
 fail:
@@ -485,6 +506,12 @@ int md_session_request_from_json(const char *json, MdSessionRequest *out) {
         out->fips_addr[sizeof(out->fips_addr) - 1] = '\0';
     }
 
+    if (parse_fips_node(root, out->fips_node) < 0) {
+        cJSON_Delete(root);
+        memset(out, 0, sizeof(*out));
+        return -1;
+    }
+
     cJSON_Delete(root);
     return 0;
 }
@@ -516,6 +543,11 @@ char *md_session_accept_to_json(const MdSessionAccept *acc) {
 
     if (acc->tls_cert_sha256[0] &&
         !cJSON_AddStringToObject(root, "tls_cert_sha256", acc->tls_cert_sha256))
+        goto fail;
+
+    if (acc->fips_node[0] &&
+        (!md_session_fips_node_valid(acc->fips_node) ||
+         !cJSON_AddStringToObject(root, "fips_node", acc->fips_node)))
         goto fail;
 
     if (acc->clipboard_directions && (acc->clipboard_directions>3 ||
@@ -610,6 +642,12 @@ int md_session_accept_from_json(const char *json, MdSessionAccept *out) {
             return -1;
         }
         memcpy(out->tls_cert_sha256, pin->valuestring, 65);
+    }
+
+    if (parse_fips_node(root, out->fips_node) < 0) {
+        cJSON_Delete(root);
+        OPENSSL_cleanse(out, sizeof(*out));
+        return -1;
     }
 
     /* granted */

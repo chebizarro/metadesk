@@ -86,8 +86,8 @@ MdStreamServer *md_stream_server_create(const char *bind_addr, uint16_t port);
 typedef struct {
     /* Wait up to timeout_ms (0: until one arrives) for the next connection.
      * Returns its connected socket, which the server then owns, or -1 on
-     * timeout or failure. May write a NUL-terminated peer label, for
-     * diagnostics only, into peer[peer_len]. */
+     * timeout or failure. May write a NUL-terminated peer label into
+     * peer[peer_len]; md_stream_peer() reports it. */
     MdSocket (*accept)(void *ctx, uint32_t timeout_ms, char *peer, size_t peer_len);
     /* Releases ctx when the server is destroyed; may be NULL. */
     void (*close)(void *ctx);
@@ -107,6 +107,12 @@ MdStreamServer *md_stream_server_create_acceptor(const MdStreamAcceptor *accepto
  * timeout_ms: 0 = block forever, >0 = timeout in milliseconds.
  * Returns a connected MdStream, or NULL on timeout/error. */
 MdStream *md_stream_server_accept(MdStreamServer *srv, uint32_t timeout_ms);
+
+/* Where an accepted stream came from: the remote address for a TCP server,
+ * the acceptor's label otherwise (the peer node's npub for an embedded FIPS
+ * listener, where the mesh session has authenticated it). "" for an
+ * outbound stream or an unlabelled peer. Valid for the stream's lifetime. */
+const char *md_stream_peer(const MdStream *s);
 
 /* Copy the server certificate SHA-256 digest (64 lowercase hex + NUL).
  * Returns -1 for plaintext servers. Safe while the server is alive. */

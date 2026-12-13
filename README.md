@@ -83,7 +83,7 @@ meson test -C build
 | `signer_nip5f` | `false` | NIP-5F Unix socket signer |
 | `nostrc_discovery` | `auto` | Use installed nostrc pkg-config packages, or select `build-tree` and supply source/build paths |
 | `nostrc_root` | `""` | Path to nostrc source tree (for uninstalled components) |
-| `fips_embedded` | `auto` | In-process FIPS node from nostrc's `libfipsnode` (found with pkg-config). Transport layer only so far: `metadesk-host` and `metadesk-client` still use the external daemon for FIPS sessions |
+| `fips_embedded` | `auto` | In-process FIPS node from nostrc's `libfipsnode` (found with pkg-config). Enables `--fips-mode embedded` in `metadesk-host` and `metadesk-client`; without it they use the external daemon for FIPS sessions |
 
 ## FIPS Runtime Setup
 
@@ -106,6 +106,20 @@ Readiness failures are reported before the TCP stream is opened:
 - peer present but route/session still converging before the bounded retry expires.
 
 The FIPS daemon control socket is the supported integration path for NAT traversal and discovery.
+
+### Embedded node (no daemon)
+
+Built with `libfipsnode`, `metadesk-host` and `metadesk-client` can carry the FIPS node in their own process: no `fipsd`, no TUN adapter, no root or administrator rights.
+
+```
+metadesk-host   --fips-mode embedded --fips-config host-fips.yaml   [signer and relay options]
+metadesk-client --fips-mode embedded --fips-config client-fips.yaml --npub <host account npub>
+```
+
+- `--fips-config` is a `fipsd` YAML file and is required for now: it says how the node reaches others (`transports`, `peers`, `node.rendezvous`). Its `tun`, `dns`, `node.control` and `node.native_api` sections are ignored. There is no built-in discovery default yet, so a node with no peers or rendezvous configured reaches nobody.
+- The node has its own key, not the account key, so it works with every signer including remote ones. It is created on first use and kept in an owner-only file, one per role: `fips-host/node.key` and `fips-client/node.key` under metadesk's state directory (`$XDG_STATE_HOME/metadesk` or `~/.local/state/metadesk`; `%LOCALAPPDATA%\metadesk` on Windows). The same directory may hold the node's `peers.allow`, `peers.deny` and `hosts` files. Deleting `node.key` gives that role a new node identity.
+- Each side's account names its node in the encrypted session request and acceptance (`fips_node`). The client dials the node the host named; the host admits only the node the client named. The pinned TLS certificate and the one-use token are required as in every other mode.
+- `--fips-mode daemon` (the default) is the daemon path described above. Both sides of a session currently have to use the same mode. `--fips-mode embedded` excludes `--bind`/`--host` and `--fips-control`.
 
 ### Optional `fips-gateway`
 

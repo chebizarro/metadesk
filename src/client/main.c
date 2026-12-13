@@ -15,6 +15,7 @@
  */
 #include "fips_addr.h"
 #include "fips_control.h"
+#include "fips_embed.h"
 #include "session.h"
 #include <openssl/crypto.h>
 #include "packet.h"
@@ -251,6 +252,7 @@ typedef struct {
     int           request_pending;    /* accepting an answer to pending_req */
     char          accepted_session_id[64]; /* from session_accept DM     */
     char          tls_cert_sha256[65]; /* authenticated DM pin, never an address-derived identity */
+    char          host_fips_node[MD_SESSION_FIPS_NODE_MAX]; /* host's embedded node, from the same DM */
     char          stream_token[65];       /* ephemeral DM-only proof    */
     atomic_uint   granted_caps;       /* from session_accept DM          */
     MdTreeFormat  accepted_tree_format; /* confirmed tree format          */
@@ -388,6 +390,7 @@ static void on_session_dm(const char *sender_pubkey_hex, const char *content,
         ctx->quality_supported = acc.quality_present;
         ctx->effective_quality = acc.quality;
         memcpy(ctx->tls_cert_sha256, acc.tls_cert_sha256, sizeof(ctx->tls_cert_sha256));
+        memcpy(ctx->host_fips_node, acc.fips_node, sizeof(ctx->host_fips_node));
         memcpy(ctx->stream_token, acc.stream_token, sizeof(ctx->stream_token));
         snprintf(ctx->accepted_session_id, sizeof(ctx->accepted_session_id),
                  "%s", acc.session_id);
@@ -454,6 +457,10 @@ static void usage(const char *argv0) {
     fprintf(stderr, "  --no-display       Decode only, no SDL2 window\n");
     fprintf(stderr, "  --timeout MS       Connect/readiness timeout (default: 5000)\n");
     fprintf(stderr, "  --fips-control PATH  FIPS daemon control socket override\n");
+    fprintf(stderr, "  --fips-mode MODE     daemon (default: external fipsd and its TUN) or\n");
+    fprintf(stderr, "                       embedded (in-process node, no daemon or privileges)\n");
+    fprintf(stderr, "  --fips-config FILE   fipsd YAML for the embedded node (transports, peers,\n");
+    fprintf(stderr, "                       node.rendezvous); required with --fips-mode embedded\n");
     fprintf(stderr, "\nSigner options (choose one):\n");
     fprintf(stderr, "  --bunker URI       NIP-46 Nostr Connect bunker URI\n");
     fprintf(stderr, "  --dbus-signer      Use NIP-55L D-Bus signer daemon\n");
@@ -476,6 +483,10 @@ static int64_t now_us(void) {
     return (int64_t)(md_monotonic_ns() / 1000u);
 }
 
+
+/* This process's embedded FIPS node (--fips-mode embedded), or NULL. Started
+ * once in client_run and stopped in main after every stream is gone. */
+static MdFipsEmbed *g_fips_node;
 
 static void print_fips_setup_guidance(const char *prefix, const char *npub,
                                       const MdFipsPeerReadiness *ready) {
@@ -541,6 +552,7 @@ static void reset_session_accept_state(ClientCtx *ctx) {
     ctx->request_pending = 0;
     memset(&ctx->pending_req, 0, sizeof(ctx->pending_req));
     ctx->tls_cert_sha256[0] = '\0';
+    ctx->host_fips_node[0] = '\0';
     ctx->accepted_session_id[0] = '\0';
     OPENSSL_cleanse(ctx->stream_token, sizeof(ctx->stream_token));
     ctx->granted_caps = 0;
@@ -568,6 +580,12 @@ static int negotiate_session(MdNostr *nostr, ClientCtx *ctx,
     const char *our_pk = md_nostr_get_npub(nostr);
     if (our_pk)
         strncpy(req.fips_addr, our_pk, sizeof(req.fips_addr) - 1);
+    /* Our embedded node has its own key: name it under the account's seal
+     * so the host admits exactly that node (md-yqcl.7). */
+    if (g_fips_node && md_fips_embed_identity(g_fips_node, req.fips_node, NULL) != 0) {
+        fprintf(stderr, "ERROR: embedded FIPS node has no identity\n");
+        return -1;
+    }
 
     /* A fresh id per negotiation (including reconnects); its authenticated
      * validity window is this client's own wait for the answer. */
@@ -794,6 +812,47 @@ static MdStream *dial_fips_session(const char *npub, const char *control,
     return NULL;
 }
 
+/* Dial the host's embedded node, named in its acceptance. The node need not
+ * know that peer beforehand: the dial itself makes the mesh look it up, so
+ * dial first and let the node's own events, not a timer, say when a failed
+ * route is worth retrying. A refusal on a usable route is a real dial
+ * failure and backs off like the daemon path. Bounded by the token's life. */
+static MdStream *dial_embed_session(const char *node_npub, uint16_t port,
+                                    uint32_t timeout_ms, ClientCtx *ctx) {
+    int64_t deadline = ctx->request_started_us +
+        (int64_t)MD_SESSION_TOKEN_LIFETIME_MS * 1000;
+    uint32_t backoff = 100;
+    while (client_owner_current(ctx)) {
+        int64_t left_ms = (deadline - now_us()) / 1000;
+        if (left_ms <= 0) break;
+        uint32_t budget = left_ms > 1000 ? 1000 : (uint32_t)left_ms;
+        if (timeout_ms && budget > timeout_ms) budget = timeout_ms;
+        MdStream *stream = md_fips_embed_connect(g_fips_node, node_npub, port, budget);
+        if (stream) {
+            if (now_us() < deadline && client_owner_current(ctx)) return stream;
+            md_stream_destroy(stream);
+            break;
+        }
+        if (errno == EINVAL || errno == ENETDOWN || errno == ECANCELED ||
+            !client_owner_current(ctx)) break;
+        left_ms = (deadline - now_us()) / 1000;
+        if (left_ms <= 0) break;
+        uint32_t delay = backoff < (uint32_t)left_ms ? backoff : (uint32_t)left_ms;
+        MdFipsPeerReadiness ready;
+        MdFipsPeerReadinessState state =
+            md_fips_embed_wait_peer_ready(g_fips_node, node_npub, 0, &ready);
+        if (state == MD_FIPS_PEER_READY) {
+            if (wait_client_backoff(ctx, delay) != 0) break;
+        } else if (state == MD_FIPS_PEER_ERROR ||
+                   md_fips_embed_wait_peer_ready(g_fips_node, node_npub, delay, &ready) ==
+                       MD_FIPS_PEER_ERROR) {
+            break;
+        }
+        if (backoff < 1000) backoff = backoff * 2 > 1000 ? 1000 : backoff * 2;
+    }
+    return NULL;
+}
+
 static MdStream *connect_client_stream(const char *host, const char *npub,
                                        const char *fips_control_socket,
                                        uint16_t port, uint32_t timeout_ms,
@@ -810,7 +869,7 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
     }
 
     ctx->error = MD_CLIENT_ERROR_NONE;
-    if (!host) {
+    if (!host && !g_fips_node) {
         ctx->phase = MD_CLIENT_FIPS;
         launch_status(MD_LAUNCH_FIPS);
         printf("client: checking FIPS daemon health...\n");
@@ -865,6 +924,17 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
         printf("client: connecting to %s:%u...\n", host, port);
         stream = md_stream_connect(host, port,
                                    timeout_ms && timeout_ms < 1000 ? timeout_ms : 1000);
+    } else if (g_fips_node) {
+        /* The host's node is whatever its account just named, never a
+         * guess from the account key. */
+        if (!ctx->host_fips_node[0]) {
+            fprintf(stderr, "ERROR: host acceptance names no embedded FIPS node; the host is not in "
+                            "--fips-mode embedded (use --fips-mode daemon or --host for it)\n");
+            OPENSSL_cleanse(ctx->stream_token, sizeof(ctx->stream_token));
+            return NULL;
+        }
+        printf("client: connecting via embedded FIPS node to %.*s...\n", 12, ctx->host_fips_node);
+        stream = dial_embed_session(ctx->host_fips_node, port, timeout_ms, ctx);
     } else {
         printf("client: connecting via FIPS to %.*s...\n", 12, npub);
         stream = dial_fips_session(npub, fips_control_socket, port, timeout_ms, ctx);
@@ -1491,6 +1561,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
     const char *bunker_uri = NULL;
     const char *socket_path = NULL;
     const char *fips_control_socket = NULL;
+    const char *fips_mode = "daemon", *fips_config = NULL;
     bool use_dbus_signer = false;
     bool auto_signer = false;
     bool use_socket_signer = false;
@@ -1551,6 +1622,10 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             timeout_ms = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--fips-control") == 0 && i + 1 < argc)
             fips_control_socket = argv[++i];
+        else if (strcmp(argv[i], "--fips-mode") == 0 && i + 1 < argc)
+            fips_mode = argv[++i];
+        else if (strcmp(argv[i], "--fips-config") == 0 && i + 1 < argc)
+            fips_config = argv[++i];
         else if (strcmp(argv[i], "--host") == 0) {
             if (host || i + 1 >= argc || argv[i + 1][0] == '-' || !argv[i + 1][0]) {
                 fprintf(stderr, "ERROR: --host requires one address (port via --port)\n");
@@ -1642,9 +1717,17 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
     }
     npub = *canonical_npub;
 
+    bool fips_embedded = !strcmp(fips_mode, "embedded");
+    if ((!fips_embedded && strcmp(fips_mode, "daemon")) || (fips_config && !fips_embedded) ||
+        (fips_embedded && (host || fips_control_socket || !fips_config))) {
+        fprintf(stderr, "ERROR: --fips-mode is daemon or embedded; embedded needs --fips-config FILE "
+                        "and excludes --host and --fips-control\n");
+        return 1;
+    }
+
     printf("metadesk-client v0.1.0\n");
     if (!host) {
-        printf("  fips:      %.*s...\n", 12, npub);
+        printf("  fips:      %.*s...%s\n", 12, npub, fips_embedded ? " (embedded node)" : "");
     } else {
         printf("  host:      %s:%u\n", host, port);
     }
@@ -1723,6 +1806,19 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
         md_signer_destroy(signer);
         md_account_startup_clear(&account);
         return 1;
+    }
+    if (fips_embedded) {
+        char fips_err[256], node_npub[MD_FIPS_EMBED_NPUB_MAX] = "";
+        g_fips_node = md_fips_embed_open("client", fips_config, NULL, fips_err, sizeof(fips_err));
+        if (!g_fips_node || md_fips_embed_identity(g_fips_node, node_npub, NULL) != 0) {
+            fprintf(stderr, "ERROR: embedded FIPS node failed to start: %s\n",
+                    g_fips_node ? "no identity" : fips_err);
+            cleanup_session_nostr(NULL, &ctx);
+            md_signer_destroy(signer);
+            md_account_startup_clear(&account);
+            return 1;
+        }
+        printf("client: embedded FIPS node %s\n", node_npub);
     }
     if (account.binding) {
         ctx.owner_watch = md_account_binding_watch(account.binding, client_owner_revoked, &ctx);
@@ -2239,6 +2335,8 @@ int main(int argc, char **argv) {
     }
 #endif
     int status = client_run(argc, argv, &identity, &bootstrap, &npub, launch);
+    md_fips_embed_stop(g_fips_node);
+    g_fips_node = NULL;
 #if defined(__linux__) || defined(__APPLE__)
     if (launch) {
         pthread_mutex_lock(&launch_mu);

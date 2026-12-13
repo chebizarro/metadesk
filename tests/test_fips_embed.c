@@ -99,6 +99,9 @@ static int run_client(const char *host_npub, const char *udp_port, const char *p
     }
     s = md_fips_embed_connect(node, host_npub, STREAM_PORT, WAIT_MS);
     if (!s) { fprintf(stderr, "client: connect: %s\n", strerror(errno)); goto out; }
+    /* A marker for fips_embed_session.py, which runs this client as a node
+     * the host's session never named. */
+    fprintf(stderr, "client: connected\n");
 
     MdStreamTlsConfig tls = { .enabled = true, .cert_sha256 = pin };
     if (md_stream_start_tls(s, WAIT_MS, &tls) != 0 || !md_stream_is_tls(s)) {

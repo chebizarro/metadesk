@@ -13,6 +13,9 @@ char *md_win_default_directory(const char *suffix);
 HANDLE md_win_file(MdWinDirectory *, const char *name, DWORD access, DWORD creation, DWORD share);
 bool md_win_read(HANDLE, unsigned char **out, size_t *size, size_t max);
 bool md_win_replace(MdWinDirectory *, const char *name, const void *, size_t);
+/* Publish a complete new file in one step and never replace: readers see no
+ * file or all of it. False with ERROR_ALREADY_EXISTS when `name` exists. */
+bool md_win_create(MdWinDirectory *, const char *name, const void *, size_t);
 /* Replace a snapshot while readers with delete-sharing hold its old version. */
 bool md_win_replace_snapshot(MdWinDirectory *, const char *name, const void *, size_t);
 bool md_win_remove(MdWinDirectory *, const char *name);

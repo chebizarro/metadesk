@@ -105,13 +105,24 @@ bool md_session_is_timed_out(const MdSession *s, uint64_t now_ms);
  *   {"type":"session_request","v":1,"request_id":"<32 hex>",
  *    "issued_at":<unix s>,"expires_at":<unix s>,
  *    "stream_tls":"tls13-sha256","capabilities":["video","agent","input"],
- *    "tree_format":"compact","fips_addr":"npub1..."}
+ *    "tree_format":"compact","fips_addr":"npub1...",
+ *    "fips_node":"npub1..."}
  *
  * Accept (host → client DM):
  *   {"type":"session_accept","v":1,"request_id":"<32 hex>",
  *    "session_id":"<uuid>","stream_token":"<64 hex>",
  *    "tls_cert_sha256":"<64 lowercase hex>",
- *    "granted":["video","agent"],"tree_format":"compact"}
+ *    "granted":["video","agent"],"tree_format":"compact",
+ *    "fips_node":"npub1..."}
+ *
+ * fips_node (md-yqcl.7) is optional and names the sender's FIPS mesh node
+ * when that node has its own key instead of the account key: an embedded
+ * node. The DM is sealed by the account signer, so the field is that
+ * account's statement of which node speaks for it in this session. The
+ * client dials the host's fips_node; the host admits only a stream arriving
+ * from the client's. Absent means the node identity is the account identity
+ * (an external daemon), as before. Present but not a valid npub fails the
+ * parse.
  *
  * request_id/issued_at/expires_at are the request-correlation extension
  * (md-6ns, docs/stream-binding.md). Names and shapes match session-v2
@@ -123,6 +134,10 @@ bool md_session_is_timed_out(const MdSession *s, uint64_t now_ms);
 #define MD_SESSION_REQUEST_ID_LEN 32
 #define MD_SESSION_REQUEST_MAX_LIFETIME_S 180
 #define MD_SESSION_CLOCK_SKEW_S 30
+#define MD_SESSION_FIPS_NODE_MAX 64 /* bech32 npub plus NUL */
+
+/* True for a well-formed bech32 npub that fits a fips_node field. */
+bool md_session_fips_node_valid(const char *npub);
 
 /* Parsed session request from client */
 typedef struct {
@@ -134,6 +149,7 @@ typedef struct {
     MdTreeFormat tree_format;
     bool         stream_tls;       /* supports pinned TLS 1.3 */
     char         fips_addr[128];   /* client's npub / FIPS addr  */
+    char         fips_node[MD_SESSION_FIPS_NODE_MAX]; /* client's embedded node npub; "" if absent */
     char         request_id[MD_SESSION_REQUEST_ID_LEN + 1]; /* "" if absent */
     int64_t      issued_at;        /* unix seconds; 0 if absent  */
     int64_t      expires_at;       /* unix seconds; 0 if absent  */
@@ -151,6 +167,7 @@ typedef struct {
     MdTreeFormat tree_format;      /* confirmed tree format       */
     char         stream_token[65]; /* DM-only 256-bit binding secret */
     char         tls_cert_sha256[65]; /* DM-only lowercase DER certificate digest */
+    char         fips_node[MD_SESSION_FIPS_NODE_MAX]; /* host's embedded node npub; "" if absent */
     char         request_id[MD_SESSION_REQUEST_ID_LEN + 1]; /* echoed; "" if absent */
 } MdSessionAccept;
 

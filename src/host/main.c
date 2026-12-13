@@ -26,6 +26,7 @@
 #include "agent.h"
 #include "fips_addr.h"
 #include "fips_control.h"
+#include "fips_embed.h"
 #include "nostr.h"
 #include "secrets.h"
 #include "signer.h"
@@ -68,6 +69,9 @@ typedef struct {
 
 typedef struct {
     char          tls_cert_sha256[65]; /* listener cert, bound into each acceptance DM */
+    /* Embedded FIPS node this host listens on, named in each acceptance DM;
+     * "" when streams arrive some other way (TUN daemon, direct TCP). */
+    char          fips_node[MD_SESSION_FIPS_NODE_MAX];
     MdStream     *client;
     pthread_mutex_t client_mu;  /* protects client pointer lifetime */
     MdAgent      *agent;
@@ -709,6 +713,7 @@ static int host_publish_session_accept(HostCtx *ctx, MdAccountBinding *owner) {
     acc.quality_present = ctx->session->quality_present;
     memcpy(acc.request_id, ctx->pending_req.request_id, sizeof(acc.request_id));
     memcpy(acc.tls_cert_sha256, ctx->tls_cert_sha256, sizeof(acc.tls_cert_sha256));
+    memcpy(acc.fips_node, ctx->fips_node, sizeof(acc.fips_node));
     char *json = md_session_accept_to_json(&acc);
     OPENSSL_cleanse(acc.stream_token, sizeof(acc.stream_token));
     if (!json) return -1;
@@ -728,9 +733,30 @@ static int host_publish_session_accept(HostCtx *ctx, MdAccountBinding *owner) {
 
 /* Candidate ownership stays on the host thread. It is never published here;
  * capture sees it only after the bind has consumed the reservation and ACKed. */
+/* On the embedded node's listener the mesh has authenticated which node is
+ * calling. Admit only the node the granted request named: its fips_node, or
+ * the requesting account's own key for a client behind an external daemon.
+ * The token and the pinned certificate still have to prove the session. */
+static bool host_fips_peer_expected(const HostCtx *ctx, const MdStream *candidate) {
+    if (!ctx->fips_node[0]) return true;
+    char peer_pk[65], want_pk[65];
+    if (md_fips_npub_to_pubkey_hex(md_stream_peer(candidate), peer_pk, sizeof(peer_pk)) != 0)
+        return false;
+    if (!ctx->pending_req.fips_node[0])
+        return strcmp(peer_pk, ctx->pending_client_pk) == 0;
+    return md_fips_npub_to_pubkey_hex(ctx->pending_req.fips_node, want_pk, sizeof(want_pk)) == 0 &&
+           strcmp(peer_pk, want_pk) == 0;
+}
+
 static int host_bind_candidate(HostCtx *ctx, MdStream *candidate) {
     if (ctx->client || (ctx->access &&
         !md_host_access_valid(ctx->access, ctx->pending_req.request_id))) {
+        md_stream_close(candidate);
+        return -1;
+    }
+    if (!host_fips_peer_expected(ctx, candidate)) {
+        fprintf(stderr, "host: FIPS node %.12s... is not the node the session request named\n",
+                md_stream_peer(candidate));
         md_stream_close(candidate);
         return -1;
     }
@@ -942,6 +968,10 @@ static void usage(const char *argv0) {
                     "                   0 = unbounded, e.g. 1920x0), e.g. the display's point size\n");
     fprintf(stderr, "  --npub NPUB      Require FIPS client npub for auth\n");
     fprintf(stderr, "  --fips-control PATH  FIPS daemon control socket override\n");
+    fprintf(stderr, "  --fips-mode MODE     daemon (default: external fipsd and its TUN) or\n");
+    fprintf(stderr, "                       embedded (in-process node, no daemon or privileges)\n");
+    fprintf(stderr, "  --fips-config FILE   fipsd YAML for the embedded node (transports, peers,\n");
+    fprintf(stderr, "                       node.rendezvous); required with --fips-mode embedded\n");
     fprintf(stderr, "  --fips-ready-timeout MS  Peer readiness timeout (default: 10000)\n");
     fprintf(stderr, "\nSigner options (choose one):\n");
     fprintf(stderr, "  --bunker URI     NIP-46 Nostr Connect bunker URI\n");
@@ -1321,6 +1351,8 @@ static int host_run(int argc, char **argv) {
     const char *bunker_uri = NULL;
     const char *socket_path = NULL;
     const char *fips_control_socket = NULL;
+    const char *fips_mode = "daemon";
+    const char *fips_config = NULL;
     bool use_dbus_signer = false;
     bool auto_signer = false;
     bool use_socket_signer = false;
@@ -1361,7 +1393,8 @@ static int host_run(int argc, char **argv) {
         if (strcmp(argv[i], "--npub") == 0 ||
             strcmp(argv[i], "--bunker") == 0 || strcmp(argv[i], "--dbus-signer") == 0 ||
             strcmp(argv[i], "--socket-signer") == 0 || strcmp(argv[i], "--auto-signer") == 0 ||
-            strcmp(argv[i], "--fips-control") == 0 || strcmp(argv[i], "--fips-ready-timeout") == 0)
+            strcmp(argv[i], "--fips-control") == 0 || strcmp(argv[i], "--fips-ready-timeout") == 0 ||
+            strcmp(argv[i], "--fips-mode") == 0 || strcmp(argv[i], "--fips-config") == 0)
             signaling_option = true;
         if (strcmp(argv[i], "--port") == 0 && i + 1 < argc)
             port = (uint16_t)atoi(argv[++i]);
@@ -1452,6 +1485,10 @@ static int host_run(int argc, char **argv) {
             fips_npub = argv[++i];
         else if (strcmp(argv[i], "--fips-control") == 0 && i + 1 < argc)
             fips_control_socket = argv[++i];
+        else if (strcmp(argv[i], "--fips-mode") == 0 && i + 1 < argc)
+            fips_mode = argv[++i];
+        else if (strcmp(argv[i], "--fips-config") == 0 && i + 1 < argc)
+            fips_config = argv[++i];
         else if (strcmp(argv[i], "--fips-ready-timeout") == 0 && i + 1 < argc)
             fips_ready_timeout_ms = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--bunker") == 0 && i + 1 < argc)
@@ -1678,6 +1715,20 @@ static int host_run(int argc, char **argv) {
         fprintf(stderr, "ERROR: requested signer backend not available\n");
         return 1;
     }
+    bool fips_embedded = !strcmp(fips_mode, "embedded");
+    if ((!fips_embedded && strcmp(fips_mode, "daemon")) || (fips_config && !fips_embedded) ||
+        (fips_embedded && (bind_addr || fips_control_socket || !fips_config))) {
+        fprintf(stderr, "ERROR: --fips-mode is daemon or embedded; embedded needs --fips-config FILE "
+                        "and excludes --bind and --fips-control\n");
+        md_signer_destroy(signer);
+        md_account_startup_clear(&account);
+        return 1;
+    }
+    if (fips_embedded && !signer) {
+        fprintf(stderr, "ERROR: --fips-mode embedded requires a signer for Nostr session authorization\n");
+        md_account_startup_clear(&account);
+        return 1;
+    }
     if (fips_npub && !signer) {
         fprintf(stderr, "ERROR: host --npub requires a signer for Nostr session authorization\n");
         fprintf(stderr, "  Bind a host account or use --auto-signer, --socket-signer, --dbus-signer, or --bunker.\n");
@@ -1693,7 +1744,11 @@ static int host_run(int argc, char **argv) {
             md_account_startup_clear(&account);
             return 1;
         }
-
+    }
+    /* The identity rule below is the external daemon's: its node key is the
+     * host account key. An embedded node has its own key (md-yqcl.7), named
+     * to each client in the sealed acceptance instead. */
+    if (fips_npub && !fips_embedded) {
         if (!bind_addr)
             printf("host: FIPS mode — accepting connections via fips0 TUN\n");
 
@@ -1782,6 +1837,17 @@ static int host_run(int argc, char **argv) {
 
     /* ── Nostr bridge (if signer available) ───────────────── */
     MdNostr *nostr = NULL;
+    MdFipsEmbed *fips_node = NULL;
+    if (fips_embedded) {
+        char fips_err[256];
+        fips_node = md_fips_embed_open("host", fips_config, NULL, fips_err, sizeof(fips_err));
+        if (!fips_node || md_fips_embed_identity(fips_node, ctx.fips_node, NULL) != 0) {
+            fprintf(stderr, "ERROR: embedded FIPS node failed to start: %s\n",
+                    fips_node ? "no identity" : fips_err);
+            goto signaling_failed;
+        }
+        printf("host: embedded FIPS node %s\n", ctx.fips_node);
+    }
     if (signer) {
         if (relay_count == 0) {
             relay_urls[0] = MD_DEFAULT_RELAY;
@@ -1844,7 +1910,7 @@ static int host_run(int argc, char **argv) {
 
             while (host_wait_request(&ctx) &&
                 (!account.binding || md_account_binding_is_current(account.binding))) {
-                if (fips_npub) {
+                if (fips_npub && !fips_embedded) {
                     printf("host: waiting for FIPS peer readiness for %.*s...\n",
                            12, fips_npub);
                     MdFipsPeerReadiness ready;
@@ -1888,6 +1954,7 @@ signaling_failed:
     md_session_log_set_nostr(session_log, NULL);
     md_management_stop(management);
     md_nostr_destroy(nostr);
+    md_fips_embed_stop(fips_node);
     if (ctx.session_req_ch) {
         go_channel_close(ctx.session_req_ch);
         go_channel_unref(ctx.session_req_ch);
@@ -1903,9 +1970,12 @@ signaling_ready:
     ;
     /* Create TCP server */
     MdStreamTlsConfig stream_tls = { .enabled = true };
-    MdStreamServer *srv = md_stream_server_create_tls(bind_addr, port, &stream_tls);
+    MdStreamServer *srv = fips_node
+        ? md_fips_embed_listen(fips_node, port, &stream_tls)
+        : md_stream_server_create_tls(bind_addr, port, &stream_tls);
     if (!srv) {
-        fprintf(stderr, "ERROR: failed to bind TCP server on port %u\n", port);
+        fprintf(stderr, "ERROR: failed to %s on port %u\n",
+                fips_node ? "listen on the embedded FIPS node" : "bind TCP server", port);
         goto signaling_failed;
     }
     if (md_stream_server_tls_fingerprint(srv, ctx.tls_cert_sha256) != 0) {
@@ -1913,7 +1983,8 @@ signaling_ready:
         goto signaling_failed;
     }
     md_host_access_lifecycle(&access, managed, "serving");
-    printf("host: listening on port %u (pinned TLS 1.3 required)\n", port);
+    printf("host: listening on %sport %u (pinned TLS 1.3 required)\n",
+           fips_node ? "embedded FIPS node, " : "", port);
 
     /* Start capture first so encoder/input dimensions match the negotiated
      * capture size instead of assuming a fixed desktop resolution. */
@@ -2424,6 +2495,7 @@ signaling_ready:
         md_input_destroy(input);
 
     md_stream_server_destroy(srv);
+    md_fips_embed_stop(fips_node);
 
     md_nostr_stop(nostr);
     md_session_log_set_nostr(session_log, NULL);

@@ -82,6 +82,9 @@ struct MdStream {
     SSL         *ssl;
     pthread_mutex_t ssl_mu;
 
+    /* Where an accepted stream came from; "" for outbound streams. */
+    char         peer[MD_STREAM_PEER_MAX];
+
     /* Latency tracking */
     uint32_t     ping_send_ms;   /* timestamp when last ping was sent      */
     uint32_t     last_rtt_ms;
@@ -685,8 +688,12 @@ MdStream *md_stream_server_accept(MdStreamServer *srv, uint32_t timeout_ms) {
         MD_LOG_I("TLS handshake complete (%s)", SSL_get_version(ssl));
     }
 
-    return stream_from_socket(client_fd, ssl, tcp);
+    MdStream *s = stream_from_socket(client_fd, ssl, tcp);
+    if (s) snprintf(s->peer, sizeof(s->peer), "%s", addr_str);
+    return s;
 }
+
+const char *md_stream_peer(const MdStream *s) { return s ? s->peer : ""; }
 
 int md_stream_server_tls_fingerprint(const MdStreamServer *srv, char out[65]) {
     if (!out) return -1;
