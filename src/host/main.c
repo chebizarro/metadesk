@@ -996,8 +996,9 @@ static void usage(const char *argv0) {
                     "                   0 = unbounded, e.g. 1920x0), e.g. the display's point size\n");
     fprintf(stderr, "  --npub NPUB      Require FIPS client npub for auth\n");
     fprintf(stderr, "  --fips-control PATH  FIPS daemon control socket override\n");
-    fprintf(stderr, "  --fips-mode MODE     daemon (default: external fipsd and its TUN) or\n");
-    fprintf(stderr, "                       embedded (in-process node, no daemon or privileges)\n");
+    fprintf(stderr, "  --fips-mode MODE     daemon (default: external fipsd and its TUN),\n");
+    fprintf(stderr, "                       embedded (in-process node, no daemon or privileges) or\n");
+    fprintf(stderr, "                       auto (the daemon if one is running, else embedded)\n");
     fprintf(stderr, "  --fips-stun URL      With --fips-mode embedded: stun:HOST:PORT server the node\n");
     fprintf(stderr, "                       asks for its public address (repeatable). It then meets\n");
     fprintf(stderr, "                       each session's client node through the --relay relays\n");
@@ -1756,10 +1757,36 @@ static int host_run(int argc, char **argv) {
         fprintf(stderr, "ERROR: requested signer backend not available\n");
         return 1;
     }
+    /* auto: an answering fipsd is the user's choice of transport and wins;
+     * otherwise the embedded node, if it was given a way to be found. The
+     * rest of start-up then runs exactly as for the mode chosen. */
+    if (!strcmp(fips_mode, "auto")) {
+        char why[512];
+        bool embed = false;
+        if (bind_addr) {
+            snprintf(why, sizeof(why), "--bind asks for direct TCP");
+        } else if (!fips_config && !fips_stun_count) {
+            snprintf(why, sizeof(why), "no --fips-stun or --fips-config for an embedded node");
+        } else if (fips_config && fips_stun_count) {
+            fips_mode = "both"; /* refused below with the usage line */
+        } else {
+            embed = md_fips_embed_auto(fips_control_socket, 2000, why, sizeof(why));
+        }
+        if (strcmp(fips_mode, "both")) {
+            printf("host: FIPS mode auto: %s (%s)\n", embed ? "embedded node" : "daemon", why);
+            fips_mode = embed ? "embedded" : "daemon";
+            if (embed) {
+                fips_control_socket = NULL;
+            } else {
+                fips_config = NULL;
+                fips_stun_count = 0;
+            }
+        }
+    }
     bool fips_embedded = !strcmp(fips_mode, "embedded");
     if ((!fips_embedded && (strcmp(fips_mode, "daemon") || fips_config || fips_stun_count)) ||
         (fips_embedded && (bind_addr || fips_control_socket || !fips_config == !fips_stun_count))) {
-        fprintf(stderr, "ERROR: --fips-mode is daemon or embedded; embedded needs --fips-stun URL or "
+        fprintf(stderr, "ERROR: --fips-mode is daemon, embedded or auto; embedded needs --fips-stun URL or "
                         "--fips-config FILE (not both) and excludes --bind and --fips-control\n");
         md_signer_destroy(signer);
         md_account_startup_clear(&account);

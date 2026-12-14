@@ -103,6 +103,14 @@ class RendezvousRelay(Relay):
         self.ephemeral = 0
 
 
+class FakeDaemon(socketserver.StreamRequestHandler):
+    """A fipsd control socket that answers any one-line request with ok."""
+
+    def handle(self):
+        if self.rfile.readline(4096):
+            self.wfile.write(b'{"status":"ok","data":{"state":"running"}}\n')
+
+
 class Stun(socketserver.ThreadingUDPServer):
     """Answers RFC 8489 binding requests with the sender's own address."""
     daemon_threads = True
@@ -144,7 +152,7 @@ def rendezvous(host, client, root, state, env, relay, url, seen, seen_lock, serv
     for bad, why in ((["--fips-mode", "embedded", "--fips-stun", stun_url, "--fips-config", str(yaml)], "both"),
                      (["--fips-stun", stun_url], "stun without embedded")):
         refused = subprocess.run([host, *base, *bad], env=env, capture_output=True, text=True, timeout=20)
-        assert refused.returncode == 1 and "--fips-mode is daemon or embedded" in refused.stderr, (why, refused)
+        assert refused.returncode == 1 and "--fips-mode is daemon, embedded or auto" in refused.stderr, (why, refused)
     for bad, text in (("stun:127.0.0.1:1' #", "not a stun:HOST:PORT server"),
                       ("turn:127.0.0.1:1", "not a stun:HOST:PORT server")):
         refused = subprocess.run([host, *base, "--fips-mode", "embedded", "--fips-stun", bad],
@@ -153,11 +161,32 @@ def rendezvous(host, client, root, state, env, relay, url, seen, seen_lock, serv
     assert not (state / "metadesk").exists(), "a refused start created node state"
     print("PASS: --fips-stun is refused with --fips-config, without embedded mode, and when it is not a STUN URL")
 
-    stun_args = ["--fips-mode", "embedded", "--fips-stun", stun_url]
+    # --fips-mode auto (md-yqcl.15), against a control socket path of our own
+    # so that a fipsd running on this machine cannot decide the test.
+    control = str(root / "fipsd-control.sock")
+    daemon = PrivateUnixServer(control, FakeDaemon)
+    servers.append(daemon)
+    threads.append(threading.Thread(target=daemon.serve_forever))
+    threads[-1].start()
+    chosen = Process([host, *base, "--fips-mode", "auto", "--fips-control", control, "--fips-stun", stun_url], env)
+    children.append(chosen)
+    chosen.wait(f"host: FIPS mode auto: daemon (a FIPS daemon answers on {control})")
+    chosen.wait("nostr bridge ready, waiting for session requests")
+    assert not any("embedded FIPS node" in line for line in chosen.lines), chosen.lines
+    chosen.stop()
+    unconfigured = Process([host, *base, "--fips-mode", "auto", "--fips-control", str(root / "absent.sock")], env)
+    children.append(unconfigured)
+    unconfigured.wait("host: FIPS mode auto: daemon (no --fips-stun or --fips-config for an embedded node)")
+    unconfigured.stop()
+    assert not (state / "metadesk").exists(), "a daemon-mode start created node state"
+    print("PASS: --fips-mode auto uses an answering daemon, and the daemon path when no embedded node is configured")
+
+    stun_args = ["--fips-mode", "auto", "--fips-control", str(root / "absent.sock"), "--fips-stun", stun_url]
     hp = Process([host, *base, *stun_args], env)
     children.append(hp)
     hp.wait("nostr bridge ready, waiting for session requests")
     host_node = node_of(hp, "host")
+    assert any("host: FIPS mode auto: embedded node (no FIPS daemon answers on " in line for line in hp.lines), hp.lines
     assert any("meets each session's client node over the relays" in line for line in hp.lines)
     client_args = [client, "--npub", HOST_NPUB, "--no-display", "--relay", url, "--timeout", "20000",
                    "--socket-signer", str(root / "client.sock"), *stun_args]
@@ -165,6 +194,7 @@ def rendezvous(host, client, root, state, env, relay, url, seen, seen_lock, serv
     children.append(cp)
     cp.wait("client: receiving stream")
     hp.wait("host: streaming to client #1")
+    assert any("client: FIPS mode auto: embedded node (no FIPS daemon answers on " in line for line in cp.lines), cp.lines
     client_node = node_of(cp, "client")
     assert len({host_node, client_node, HOST_NPUB}) == 3
     with seen_lock:
@@ -201,7 +231,7 @@ def rendezvous(host, client, root, state, env, relay, url, seen, seen_lock, serv
     assert connected == [client_node, second_node], connected
     for process in (hp, cp, cp2):
         assert not any("still answers" in line or "cannot admit" in line for line in process.lines), process.lines
-        assert not any("FIPS daemon" in line for line in process.lines), process.lines
+        assert not any("checking FIPS daemon" in line for line in process.lines), process.lines
     assert cp2.p.poll() is None and hp.p.poll() is None
     print("PASS: after the first session's node is released, the next request's node is admitted in its place")
     print(f"Private relay: {relay.reqs} REQ, {relay.eoses} EOSE, {relay.oks} OK; loopback STUN served "
@@ -285,7 +315,7 @@ def run(host, client, crypto, intruder, mode="static"):
                              (["--fips-config", str(host_yaml)], "config without embedded")):
                 refused = subprocess.run([host, *base, "--socket-signer", str(root / "host.sock"), *bad],
                                          env=env, capture_output=True, text=True, timeout=20)
-                assert refused.returncode == 1 and "--fips-mode is daemon or embedded" in refused.stderr, (why, refused)
+                assert refused.returncode == 1 and "--fips-mode is daemon, embedded or auto" in refused.stderr, (why, refused)
             assert not (state / "metadesk").exists(), "a refused start created node state"
             print("PASS: host refuses inconsistent --fips-mode/--fips-config before creating any node state")
 
@@ -312,7 +342,7 @@ def run(host, client, crypto, intruder, mode="static"):
                            "--fips-mode", "embedded", "--fips-config", str(client_yaml)]
             refused = subprocess.run([*client_args, "--host", "127.0.0.1"], env=env,
                                      capture_output=True, text=True, timeout=20)
-            assert refused.returncode == 1 and "--fips-mode is daemon or embedded" in refused.stderr, refused
+            assert refused.returncode == 1 and "--fips-mode is daemon, embedded or auto" in refused.stderr, refused
 
             cp = Process(client_args, env)
             children.append(cp)
@@ -386,8 +416,9 @@ def run(host, client, crypto, intruder, mode="static"):
             for thread in threads:
                 thread.join(timeout=5)
                 assert not thread.is_alive()
-            for name, child in zip(("host", "client", "intruder", "client-2"), children):
-                print(f"--- {name} ---\n{''.join(child.lines)}")
+            for child in children:
+                print(f"--- {os.path.basename(child.p.args[0])} {' '.join(child.p.args[1:])} ---\n"
+                      f"{''.join(child.lines)}")
 
 
 if __name__ == "__main__":

@@ -48,6 +48,15 @@ typedef struct {
 /* Whether this build carries the embedded node. */
 bool md_fips_embed_supported(void);
 
+/* The choice --fips-mode auto makes: true to run the embedded node, false to
+ * use the external daemon. The daemon wins when one answers show_status on
+ * its control socket (control_socket NULL: the default path) within
+ * timeout_ms: a user who runs fipsd, with its TUN, has chosen it. Otherwise
+ * the embedded node is used if this build has one. `why` receives one line
+ * saying which and why. The embedded node has its own key (md-yqcl.7), so
+ * neither choice puts an identity on the mesh twice. */
+bool md_fips_embed_auto(const char *control_socket, uint32_t timeout_ms, char *why, size_t why_len);
+
 /* Create and start a node. Returns it running (possibly degraded: a
  * configured transport is missing; see the log), or NULL with errno set and a
  * description in err when err_len is not 0. EBUSY: this process already runs

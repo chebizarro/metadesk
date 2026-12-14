@@ -2,6 +2,7 @@
  * test_fips_control.c — FIPS control socket client seam tests.
  */
 #include "fips_control.h"
+#include "fips_embed.h"
 #include "md_test.h"
 
 #include <stdio.h>
@@ -286,6 +287,38 @@ static void test_one_shot_request(void)
     PASS("one-shot line-delimited request");
 }
 
+/* --fips-mode auto (md-yqcl.15): an answering daemon wins; otherwise the
+ * embedded node, when the build has one. */
+static void test_auto_mode_choice(void)
+{
+    char path[108], why[512] = "";
+    snprintf(path, sizeof(path), "/tmp/metadesk-fips-auto-%d.sock", (int)getpid());
+    unlink(path);
+    MD_CHECK(md_fips_embed_auto(path, 200, why, sizeof(why)) == md_fips_embed_supported());
+    MD_CHECK(strstr(why, "no FIPS daemon answers on ") != NULL && strstr(why, path) != NULL);
+    MD_CHECK((strstr(why, "this build has no embedded node") == NULL) == md_fips_embed_supported());
+
+    FakeServer srv = {
+        .srv_fd = make_fake_listener(path),
+        .response = "{\"status\":\"ok\",\"data\":{\"state\":\"running\"}}\n",
+    };
+    pthread_t tid;
+    MD_CHECK(pthread_create(&tid, NULL, fake_server_thread, &srv) == 0);
+    MD_CHECK(!md_fips_embed_auto(path, 1000, why, sizeof(why)));
+    MD_CHECK(strstr(why, "a FIPS daemon answers on ") != NULL && strstr(why, path) != NULL);
+    MD_CHECK(pthread_join(tid, NULL) == 0);
+    MD_CHECK(strstr(srv.request, "\"command\":\"show_status\"") != NULL);
+
+    /* A socket that answers with a daemon error is not a usable daemon. */
+    srv.response = "{\"status\":\"error\",\"message\":\"starting\"}\n";
+    MD_CHECK(pthread_create(&tid, NULL, fake_server_thread, &srv) == 0);
+    MD_CHECK(md_fips_embed_auto(path, 1000, NULL, 0) == md_fips_embed_supported());
+    MD_CHECK(pthread_join(tid, NULL) == 0);
+    close(srv.srv_fd);
+    unlink(path);
+    PASS("auto mode prefers an answering daemon");
+}
+
 static void test_daemon_unavailable(void)
 {
     char path[108];
@@ -379,6 +412,7 @@ int main(void)
     test_params_must_be_object();
     test_one_shot_request();
     test_daemon_unavailable();
+    test_auto_mode_choice();
     test_peer_ready_from_show_peers();
 #ifndef _WIN32
     test_stale_session_not_ready();

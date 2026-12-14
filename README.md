@@ -129,6 +129,7 @@ Neither side needs to know the other's address or node beforehand: the two nodes
 
   The start-up log names the location used. The state directory may also hold the node's `peers.allow`, `peers.deny` and `hosts` files. Removing the key (the file, or the store item) gives that role a new node identity.
 - Each side's account names its node in the encrypted session request and acceptance (`fips_node`). The client dials the node the host named; the host admits only the node the client named. The pinned TLS certificate and the one-use token are required as in every other mode.
+- `--fips-mode auto` chooses at start-up and prints the choice: if a `fipsd` answers on its control socket (the default path, or `--fips-control`), it uses the daemon; otherwise it starts the embedded node, provided `--fips-stun` or `--fips-config` was given and the build has it. With `--bind`/`--host`, or with neither of those two options, it stays on the daemon path. Because both sides must use the same mode for now, `auto` is not the default.
 - `--fips-mode daemon` (the default) is the daemon path described above. Both sides of a session currently have to use the same mode. `--fips-mode embedded` excludes `--bind`/`--host` and `--fips-control`.
 
 ### Optional `fips-gateway`

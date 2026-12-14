@@ -179,6 +179,25 @@ MdFipsEmbed *md_fips_embed_open(const MdFipsEmbedOpen *open, char *err, size_t e
     return node;
 }
 
+bool md_fips_embed_auto(const char *control_socket, uint32_t timeout_ms, char *why, size_t why_len) {
+    MdFipsControlResponse status;
+    md_fips_control_response_init(&status);
+    MdFipsControlResult result = md_fips_control_request(control_socket, "show_status", NULL,
+                                                         timeout_ms, &status);
+    bool daemon = result == MD_FIPS_CONTROL_OK;
+    bool embedded = !daemon && md_fips_embed_supported();
+    if (why && why_len) {
+        if (daemon)
+            snprintf(why, why_len, "a FIPS daemon answers on %s", status.socket_path);
+        else
+            snprintf(why, why_len, "no FIPS daemon answers on %s (%s)%s", status.socket_path,
+                     md_fips_control_result_string(result),
+                     embedded ? "" : ", and this build has no embedded node");
+    }
+    md_fips_control_response_free(&status);
+    return embedded;
+}
+
 #ifndef MD_HAVE_FIPS_EMBED
 
 bool md_fips_embed_supported(void) { return false; }
