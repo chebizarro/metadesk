@@ -722,11 +722,20 @@ static int host_publish_session_accept(HostCtx *ctx, MdAccountBinding *owner) {
     memcpy(acc.fips_node, ctx->fips_node, sizeof(acc.fips_node));
     /* Before the client can read the acceptance, answer the node it named,
      * and only that one: this also releases a node an earlier release left
-     * behind. A client behind an external daemon names none; its node is
-     * reachable only through the peers this node's configuration lists
-     * (md-yqcl.4). */
-    int admitted = md_fips_embed_admit(ctx->fips_embed,
-        ctx->pending_req.fips_node[0] ? ctx->pending_req.fips_node : NULL);
+     * behind. A client behind an external daemon names none: its node is the
+     * daemon's, which carries the requesting account's own key, the same key
+     * host_fips_peer_expected() then asks of the caller (md-yqcl.4). */
+    char client_node[MD_SESSION_FIPS_NODE_MAX] = "";
+    if (ctx->fips_embed && !ctx->pending_req.fips_node[0] &&
+        md_fips_pubkey_hex_to_npub(ctx->pending_client_pk, client_node, sizeof(client_node)) != 0) {
+        fprintf(stderr, "host: the client account's key cannot be written as a FIPS node\n");
+        OPENSSL_cleanse(acc.stream_token, sizeof(acc.stream_token));
+        return -1;
+    }
+    /* A host behind a daemon has no node to admit anyone on: the node an
+     * embedded client names reaches it through that daemon's own peers. */
+    int admitted = !ctx->fips_embed ? 0 : md_fips_embed_admit(ctx->fips_embed,
+        ctx->pending_req.fips_node[0] ? ctx->pending_req.fips_node : client_node);
     if (admitted) {
         fprintf(stderr, "host: embedded FIPS node cannot admit the client's node: %s\n", strerror(admitted));
         OPENSSL_cleanse(acc.stream_token, sizeof(acc.stream_token));

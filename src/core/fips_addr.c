@@ -321,6 +321,42 @@ int md_fips_npub_to_pubkey_hex(const char *npub,
     return 0;
 }
 
+int md_fips_pubkey_hex_to_npub(const char *pk_hex, char *npub_out, size_t npub_len) {
+    /* "npub1" + 52 data characters + 6 checksum characters + NUL */
+    if (!pk_hex || !npub_out || npub_len < 64 || strlen(pk_hex) != 64)
+        return -1;
+    uint8_t values[52 + 6] = {0};
+    size_t count = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (size_t i = 0; i < 64; i += 2) {
+        int hi = isxdigit((unsigned char)pk_hex[i]) ? pk_hex[i] : -1;
+        int lo = isxdigit((unsigned char)pk_hex[i + 1]) ? pk_hex[i + 1] : -1;
+        if (hi < 0 || lo < 0) return -1;
+        hi = isdigit(hi) ? hi - '0' : tolower(hi) - 'a' + 10;
+        lo = isdigit(lo) ? lo - '0' : tolower(lo) - 'a' + 10;
+        acc = (acc << 8) | (uint32_t)(hi << 4 | lo);
+        for (bits += 8; bits >= 5; bits -= 5)
+            values[count++] = (uint8_t)((acc >> (bits - 5)) & 31u);
+    }
+    if (bits) values[count++] = (uint8_t)((acc << (5 - bits)) & 31u); /* 256 bits: 51 groups and one of a single bit */
+    if (count != 52) return -1;
+
+    static const char hrp[] = "npub";
+    uint32_t chk = 1;
+    for (size_t i = 0; hrp[i]; i++) chk = bech32_polymod_step(chk, (uint8_t)(hrp[i] >> 5));
+    chk = bech32_polymod_step(chk, 0);
+    for (size_t i = 0; hrp[i]; i++) chk = bech32_polymod_step(chk, (uint8_t)(hrp[i] & 31));
+    for (size_t i = 0; i < 52 + 6; i++) chk = bech32_polymod_step(chk, values[i]); /* six zeros stand for the checksum */
+    chk ^= 1; /* original Bech32, as NIP-19 */
+    for (size_t i = 0; i < 6; i++) values[52 + i] = (uint8_t)((chk >> (5 * (5 - i))) & 31u);
+
+    memcpy(npub_out, "npub1", 5);
+    for (size_t i = 0; i < sizeof(values); i++) npub_out[5 + i] = BECH32_CHARSET[values[i]];
+    npub_out[5 + sizeof(values)] = '\0';
+    return 0;
+}
+
 int md_fips_dns_name(const char *npub, char *dns_out, size_t dns_len) {
     if (!npub || !dns_out)
         return -1;

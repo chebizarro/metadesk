@@ -81,6 +81,10 @@ int md_fips_addr_from_pubkey_hex(const char *pk_hex,
 int md_fips_npub_to_pubkey_hex(const char *npub,
                                char *hex_out, size_t hex_len);
 
+/* The reverse: a 64-character hex public key as a bech32 npub. npub_len is
+ * at least 64. Returns 0 on success, -1 on error. */
+int md_fips_pubkey_hex_to_npub(const char *pk_hex, char *npub_out, size_t npub_len);
+
 /*
  * Derive FIPS address from raw 32-byte x-only public key.
  * Writes 16 bytes into addr_out.

@@ -27,7 +27,7 @@ import time
 sys.dont_write_bytecode = True
 from account_startup_fixture import Relay, Peer, PrivateUnixServer, matches
 from direct_ip_session import Process
-from test_access_cli import Signer, HOST_PK, CLIENT_PK, HOST_NPUB
+from test_access_cli import Signer, HOST_PK, CLIENT_PK, HOST_NPUB, CLIENT_NPUB
 from test_client_startup import env_for
 
 
@@ -104,11 +104,106 @@ class RendezvousRelay(Relay):
 
 
 class FakeDaemon(socketserver.StreamRequestHandler):
-    """A fipsd control socket that answers any one-line request with ok."""
+    """A fipsd control socket that answers any one-line request with ok: a
+    running daemon that has no peers."""
 
     def handle(self):
         if self.rfile.readline(4096):
-            self.wfile.write(b'{"status":"ok","data":{"state":"running"}}\n')
+            self.wfile.write(b'{"status":"ok","data":{"state":"running","peers":[]}}\n')
+
+
+def free_tcp_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def mixed(host, client, standin, root, state, env, url, seen, seen_lock, servers, threads, children):
+    """One side embedded, the other behind a FIPS daemon (md-yqcl.4)."""
+    def sealed():
+        with seen_lock:
+            return list(seen["session_request"]), list(seen["session_accept"])
+
+    control = str(root / "fipsd-control.sock")
+    daemon = PrivateUnixServer(control, FakeDaemon)
+    servers.append(daemon)
+    threads.append(threading.Thread(target=daemon.serve_forever))
+    threads[-1].start()
+    base = ["--no-capture", "--no-input", "--relay", url, "--socket-signer", str(root / "host.sock")]
+    client_base = [client, "--npub", HOST_NPUB, "--no-display", "--relay", url,
+                   "--socket-signer", str(root / "client.sock")]
+
+    # Embedded client, daemon-mode host. The host listens on TCP as it would
+    # on its daemon's TUN address; the stand-in is that daemon's mesh node.
+    port, udp = free_tcp_port(), free_udp_port()
+    hp = Process([host, *base, "--bind", "127.0.0.1", "--port", str(port)], env)
+    children.append(hp)
+    hp.wait("nostr bridge ready, waiting for session requests")
+    assert not any("embedded FIPS node" in line for line in hp.lines), hp.lines
+    node = Process([standin, "%064x" % 1, str(udp), str(port), str(port)], env)
+    children.append(node)
+    node.wait("standin: ready")
+    assert any(f"standin: ready {HOST_NPUB}" in line for line in node.lines), node.lines
+    client_yaml = root / "client-fips.yaml"
+    client_yaml.write_text(
+        "transports:\n  udp: {bind_addr: '127.0.0.1:0'}\n"
+        f"peers:\n  - npub: '{HOST_NPUB}'\n"
+        f"    addresses: [{{transport: udp, addr: '127.0.0.1:{udp}'}}]\n")
+    cp = Process([*client_base, "--timeout", "5000", "--port", str(port),
+                  "--fips-mode", "embedded", "--fips-config", str(client_yaml)], env)
+    children.append(cp)
+    cp.wait("client: receiving stream")
+    hp.wait("host: streaming to client #1")
+    node.wait("standin: carrying a connection")
+    client_node = node_of(cp, "client")
+    requests, accepts = sealed()
+    assert len(requests) == 1 and len(accepts) == 1, (requests, accepts)
+    assert requests[0]["fips_node"] == client_node and client_node != CLIENT_NPUB
+    assert not accepts[0].get("fips_node"), accepts[0]
+    assert any(f"connecting via embedded FIPS node to {HOST_NPUB[:12]}... (the host's FIPS daemon)" in line
+               for line in cp.lines), cp.lines
+    assert any("TLS" in line for line in cp.lines), cp.lines
+    assert cp.p.poll() is None and hp.p.poll() is None
+    cp.stop()
+    hp.wait("ready for next authorized session request")
+    print("PASS: an embedded client reaches a daemon-mode host at the host account's own node, over pinned TLS")
+
+    # Daemon-mode client whose daemon has no node for that host, and a host
+    # that names none: the setup guidance, once the host has answered.
+    lost = Process([*client_base, "--timeout", "1500", "--port", str(port), "--fips-control", control], env)
+    children.append(lost)
+    lost.wait("asking the host for its own node")
+    lost.wait("FIPS peer not configured or not discovered by local daemon")
+    assert lost.p.wait(timeout=20) != 0
+    assert not any("connecting via FIPS" in line for line in lost.lines), lost.lines
+    requests, accepts = sealed()
+    assert len(requests) == 2 and not requests[1].get("fips_node"), requests
+    lost.stop()
+    hp.stop()
+    node.stop()
+    print("PASS: a daemon-mode client with no route to a daemon-mode host is told to set the peer up")
+
+    # Daemon-mode client, embedded host: the client's daemon is asked for the
+    # node the host named, and the host answers the client account's own key.
+    # (The dial itself needs a real daemon and its TUN device.)
+    host_udp = free_udp_port()
+    host_yaml = root / "host-fips.yaml"
+    host_yaml.write_text(f"transports:\n  udp: {{bind_addr: '127.0.0.1:{host_udp}'}}\n")
+    eh = Process([host, *base, "--fips-mode", "embedded", "--fips-config", str(host_yaml)], env)
+    children.append(eh)
+    eh.wait("nostr bridge ready, waiting for session requests")
+    host_node = node_of(eh, "host")
+    dc = Process([*client_base, "--timeout", "1500", "--fips-control", control], env)
+    children.append(dc)
+    dc.wait("asking the host for its own node")
+    dc.wait(f"client: connecting via FIPS to {host_node[:12]}... (the host's embedded node)")
+    requests, accepts = sealed()
+    assert not requests[-1].get("fips_node"), requests[-1]
+    assert accepts[-1]["fips_node"] == host_node, accepts[-1]
+    assert not any("FIPS peer not configured" in line for line in dc.lines), dc.lines
+    dc.stop()
+    eh.stop()
+    print("PASS: a daemon-mode client asks its daemon for the node an embedded host named")
 
 
 class Stun(socketserver.ThreadingUDPServer):
@@ -246,7 +341,7 @@ def private_key_file(state, role):
     return key.read_bytes()
 
 
-def run(host, client, crypto, intruder, mode="static"):
+def run(host, client, crypto, intruder, mode="static", standin=None):
     with tempfile.TemporaryDirectory(prefix="md-yqcl-embed-") as tmp:
         root = Path(tmp).resolve()
         config = "Library/Application Support" if sys.platform == "darwin" else ".config"
@@ -297,6 +392,10 @@ def run(host, client, crypto, intruder, mode="static"):
         for thread in threads:
             thread.start()
         try:
+            if mode == "mixed":
+                mixed(host, client, os.path.abspath(standin), root, state, env, url, seen, seen_lock,
+                      servers, threads, children)
+                return
             if mode == "rendezvous":
                 rendezvous(host, client, root, state, env, relay, url, seen, seen_lock,
                            servers, threads, children)
@@ -422,4 +521,4 @@ def run(host, client, crypto, intruder, mode="static"):
 
 
 if __name__ == "__main__":
-    run(*map(os.path.abspath, sys.argv[1:5]), *sys.argv[5:6])
+    run(*map(os.path.abspath, sys.argv[1:5]), *sys.argv[5:7])

@@ -13,6 +13,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <string.h>
 #include "md_socket.h"
 #include "md_test.h"
@@ -127,6 +128,25 @@ static void test_bech32_decode_vectors(void) {
         if (md_fips_npub_to_pubkey_hex(FIPS_ADDR_VECTORS[i].npub, hex, sizeof(hex)) != 0 ||
             strcmp(hex, FIPS_ADDR_VECTORS[i].pk_hex) != 0) {
             FAIL("known npub decoded incorrectly"); return;
+        }
+        /* And back: the encoder gives the very string, from either case. */
+        char npub[64], upper[65];
+        for (size_t j = 0; j < 65; j++) upper[j] = (char)toupper((unsigned char)hex[j]);
+        if (md_fips_pubkey_hex_to_npub(hex, npub, sizeof(npub)) != 0 ||
+            strcmp(npub, FIPS_ADDR_VECTORS[i].npub) != 0 ||
+            md_fips_pubkey_hex_to_npub(upper, npub, sizeof(npub)) != 0 ||
+            strcmp(npub, FIPS_ADDR_VECTORS[i].npub) != 0) {
+            FAIL("known key encoded incorrectly"); return;
+        }
+    }
+    {
+        char npub[64], small[63];
+        if (md_fips_pubkey_hex_to_npub(NULL, npub, sizeof(npub)) == 0 ||
+            md_fips_pubkey_hex_to_npub("abcd", npub, sizeof(npub)) == 0 ||
+            md_fips_pubkey_hex_to_npub("zz00000000000000000000000000000000000000000000000000000000000001",
+                                       npub, sizeof(npub)) == 0 ||
+            md_fips_pubkey_hex_to_npub(FIPS_ADDR_VECTORS[0].pk_hex, small, sizeof(small)) == 0) {
+            FAIL("bad key or short buffer encoded"); return;
         }
     }
 

@@ -27,7 +27,11 @@ framing remains version 1. Both host and client must be upgraded together.
    A host listening on an embedded node closes, before starting the TLS
    handshake, a candidate whose authenticated mesh peer is not the
    request's `fips_node` (or, for a request without one, the requesting
-   account's own key). A present but malformed `fips_node` fails the parse.
+   account's own key). A present but malformed `fips_node` fails the parse. The
+   modes may differ between the two sides: a client with an embedded node
+   whose host names no `fips_node` dials the node carrying the host
+   account's own key (the host's daemon), and a daemon-mode client dials the
+   `fips_node` an embedded host names instead of the host account's key.
    The field replaces no other check: token, pin and deadlines all apply.
 3. A candidate TCP connection's first application packet must be
    `MD_PKT_SESSION_INFO` with exactly

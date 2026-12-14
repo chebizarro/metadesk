@@ -1394,6 +1394,14 @@ if dep_fipsnode.found() and enable_nip5f and enable_client and (host_os == 'linu
     args : [files('tests/fips_embed_session.py'), metadesk_host, metadesk_client,
             access_signer_fixture, test_fips_embed, 'rendezvous'],
     timeout : 180, is_parallel : false)
+  # One side embedded, the other in daemon mode (md-yqcl.4). The daemon is a
+  # stand-in: a node with the account's key that delivers to a TCP listener.
+  fips_daemon_standin = executable('fips_daemon_standin', files('tests/fips_daemon_standin.c'),
+    dependencies : [dep_fipsnode, dep_threads])
+  test('embedded and daemon FIPS modes in one session', accounts_python,
+    args : [files('tests/fips_embed_session.py'), metadesk_host, metadesk_client,
+            access_signer_fixture, test_fips_embed, 'mixed', fips_daemon_standin],
+    timeout : 120, is_parallel : false)
 endif
 test('session correlation retaining private relay', find_program('python3'),
   args : [files('tests/test_session_history.py'), test_host_binding],

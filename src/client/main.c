@@ -878,6 +878,11 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
     }
 
     ctx->error = MD_CLIENT_ERROR_NONE;
+    /* Daemon mode: whether the local daemon has a route to a node carrying
+     * the host account's key. It has none when the host runs an embedded
+     * node, which has a key of its own that only the acceptance names. */
+    bool account_route = true;
+    MdFipsPeerReadiness account_ready = {0};
     if (!host && !g_fips_node) {
         ctx->phase = MD_CLIENT_FIPS;
         launch_status(MD_LAUNCH_FIPS);
@@ -902,15 +907,20 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
                 backoff < (uint32_t)left ? backoff : (uint32_t)left) != 0) break;
             if (backoff < 2000) backoff = backoff * 2 > 2000 ? 2000 : backoff * 2;
         }
-        if (rstate != MD_FIPS_PEER_READY) {
-            if (rstate == MD_FIPS_PEER_NOT_FOUND)
-                print_fips_setup_guidance("client", npub, &ready);
-            else
-                fprintf(stderr, "ERROR: FIPS route not ready (%s): %s\n",
-                        md_fips_peer_readiness_string(rstate), ready.detail);
+        if (rstate == MD_FIPS_PEER_NOT_FOUND && client_owner_current(ctx)) {
+            /* Not a failure yet: the host says in its acceptance whether it
+             * has a node of its own. Without one, this is reported then. */
+            account_route = false;
+            account_ready = ready;
+            printf("client: the FIPS daemon knows no node with the host account's key; "
+                   "asking the host for its own node\n");
+        } else if (rstate != MD_FIPS_PEER_READY) {
+            fprintf(stderr, "ERROR: FIPS route not ready (%s): %s\n",
+                    md_fips_peer_readiness_string(rstate), ready.detail);
             return NULL;
+        } else {
+            printf("client: FIPS peer ready: %s\n", ready.detail);
         }
-        printf("client: FIPS peer ready: %s\n", ready.detail);
 
     }
 
@@ -934,26 +944,36 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
         stream = md_stream_connect(host, port,
                                    timeout_ms && timeout_ms < 1000 ? timeout_ms : 1000);
     } else if (g_fips_node) {
-        /* The host's node is whatever its account just named, never a
-         * guess from the account key. */
-        if (!ctx->host_fips_node[0]) {
-            fprintf(stderr, "ERROR: host acceptance names no embedded FIPS node; the host is not in "
-                            "--fips-mode embedded (use --fips-mode daemon or --host for it)\n");
-            OPENSSL_cleanse(ctx->stream_token, sizeof(ctx->stream_token));
-            return NULL;
-        }
+        /* The host's node is the one its account just named. A host that
+         * names none is behind a FIPS daemon, whose node carries the host
+         * account's own key: the pinned identity this session was asked of. */
+        const char *node = ctx->host_fips_node[0] ? ctx->host_fips_node : npub;
         /* Meet that node, and only that one, over the rendezvous. */
-        int admitted = md_fips_embed_admit(g_fips_node, ctx->host_fips_node);
+        int admitted = md_fips_embed_admit(g_fips_node, node);
         if (admitted) {
             fprintf(stderr, "ERROR: embedded FIPS node cannot admit the host's node: %s\n", strerror(admitted));
             OPENSSL_cleanse(ctx->stream_token, sizeof(ctx->stream_token));
             return NULL;
         }
-        printf("client: connecting via embedded FIPS node to %.*s...\n", 12, ctx->host_fips_node);
-        stream = dial_embed_session(ctx->host_fips_node, port, timeout_ms, ctx);
+        printf("client: connecting via embedded FIPS node to %.*s...%s\n", 12, node,
+               ctx->host_fips_node[0] ? "" : " (the host's FIPS daemon)");
+        stream = dial_embed_session(node, port, timeout_ms, ctx);
     } else {
-        printf("client: connecting via FIPS to %.*s...\n", 12, npub);
-        stream = dial_fips_session(npub, fips_control_socket, port, timeout_ms, ctx);
+        /* Through the daemon, to the host's embedded node when it named one. */
+        const char *node = ctx->host_fips_node[0] ? ctx->host_fips_node : npub;
+        if (!ctx->host_fips_node[0] && !account_route) {
+            print_fips_setup_guidance("client", npub, &account_ready);
+            OPENSSL_cleanse(ctx->stream_token, sizeof(ctx->stream_token));
+            return NULL;
+        }
+        printf("client: connecting via FIPS to %.*s...%s\n", 12, node,
+               ctx->host_fips_node[0] ? " (the host's embedded node)" : "");
+        stream = dial_fips_session(node, fips_control_socket, port, timeout_ms, ctx);
+        if (!stream && ctx->host_fips_node[0])
+            fprintf(stderr, "  The host runs an embedded FIPS node (%s). The local FIPS daemon reaches it only\n"
+                            "  if it can discover that node: Nostr rendezvous on a relay the host also uses, with a\n"
+                            "  discovery policy that admits it, or the node listed as a peer.\n",
+                    ctx->host_fips_node);
     }
     if (!stream) {
         fprintf(stderr, "ERROR: %s connect failed\n", host ? "direct TCP" : "FIPS");
