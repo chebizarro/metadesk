@@ -411,6 +411,89 @@ static int ssl_socket_fd(MdSocket fd) {
     return (int)fd;
 }
 
+#if defined(MSG_NOSIGNAL) && !defined(_WIN32)
+/* OpenSSL's socket BIO writes with write(), which raises SIGPIPE when the
+ * peer has gone: in the handshake, in SSL_write and in the close_notify of
+ * SSL_shutdown. A library must not depend on its host ignoring that signal,
+ * so TLS gets a BIO over the same socket that sends with MSG_NOSIGNAL. The
+ * socket stays the stream's: the BIO never closes it. */
+static int nosig_fd(BIO *b) { return (int)(intptr_t)BIO_get_data(b); }
+
+static int nosig_retry(BIO *b, ssize_t n, bool writing) {
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        if (writing) BIO_set_retry_write(b);
+        else BIO_set_retry_read(b);
+    }
+    return (int)n;
+}
+
+static int nosig_write(BIO *b, const char *buf, int len) {
+    BIO_clear_retry_flags(b);
+    if (!buf || len <= 0) return 0;
+    return nosig_retry(b, send(nosig_fd(b), buf, (size_t)len, MSG_NOSIGNAL), true);
+}
+
+static int nosig_read(BIO *b, char *buf, int len) {
+    BIO_clear_retry_flags(b);
+    if (!buf || len <= 0) return 0;
+    return nosig_retry(b, recv(nosig_fd(b), buf, (size_t)len, 0), false);
+}
+
+static long nosig_ctrl(BIO *b, int cmd, long num, void *ptr) {
+    (void)num;
+    switch (cmd) {
+    case BIO_CTRL_FLUSH:
+    case BIO_CTRL_DUP:
+        return 1;
+    case BIO_C_GET_FD:
+        if (ptr) *(int *)ptr = nosig_fd(b);
+        return nosig_fd(b);
+    default:
+        return 0;
+    }
+}
+
+static int nosig_create(BIO *b) {
+    BIO_set_init(b, 1);
+    return 1;
+}
+
+static BIO_METHOD *g_nosig_method;
+static pthread_once_t g_nosig_once = PTHREAD_ONCE_INIT;
+
+static void nosig_method_init(void) {
+    BIO_METHOD *m = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK | BIO_TYPE_DESCRIPTOR,
+                                 "metadesk socket");
+    if (m && BIO_meth_set_write(m, nosig_write) && BIO_meth_set_read(m, nosig_read) &&
+        BIO_meth_set_ctrl(m, nosig_ctrl) && BIO_meth_set_create(m, nosig_create)) {
+        g_nosig_method = m;
+    } else if (m) {
+        BIO_meth_free(m);
+    }
+}
+#endif
+
+/* Give `ssl` the socket to read and write. 0, or -1. */
+static int ssl_attach(SSL *ssl, MdSocket fd) {
+    int ssl_fd = ssl_socket_fd(fd);
+    if (ssl_fd < 0) return -1;
+#ifdef SO_NOSIGPIPE
+    /* Before the handshake, which already writes. */
+    int one = 1;
+    md_socket_setopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+#if defined(MSG_NOSIGNAL) && !defined(_WIN32)
+    pthread_once(&g_nosig_once, nosig_method_init);
+    BIO *bio = g_nosig_method ? BIO_new(g_nosig_method) : NULL;
+    if (!bio) return -1;
+    BIO_set_data(bio, (void *)(intptr_t)ssl_fd);
+    SSL_set_bio(ssl, bio, bio);
+    return 0;
+#else
+    return SSL_set_fd(ssl, ssl_fd) == 1 ? 0 : -1;
+#endif
+}
+
 /* ── TLS helpers ─────────────────────────────────────────────── */
 
 /* Generate a self-signed EC certificate + key for ephemeral TLS.
@@ -686,8 +769,7 @@ MdStream *md_stream_server_accept(MdStreamServer *srv, uint32_t timeout_ms) {
             md_socket_close(client_fd);
             return NULL;
         }
-        int ssl_fd = ssl_socket_fd(client_fd);
-        if (ssl_fd < 0 || SSL_set_fd(ssl, ssl_fd) != 1 || tls_handshake(ssl, client_fd, true, timeout_ms) != 0) {
+        if (ssl_attach(ssl, client_fd) != 0 || tls_handshake(ssl, client_fd, true, timeout_ms) != 0) {
             MD_LOG_E("TLS handshake failed for %s", addr_str);
             SSL_free(ssl);
             md_socket_close(client_fd);
@@ -870,8 +952,7 @@ static int stream_start_tls(MdStream *s, const char *host, uint32_t timeout_ms,
         return -1;
     }
 
-    int ssl_fd = ssl_socket_fd(s->fd);
-    if (ssl_fd < 0 || SSL_set_fd(ssl, ssl_fd) != 1) {
+    if (ssl_attach(ssl, s->fd) != 0) {
         SSL_free(ssl);
         md_stream_close(s);
         return -1;

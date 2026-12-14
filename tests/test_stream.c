@@ -898,6 +898,79 @@ static int test_acceptor_and_adopt(void) {
 }
 #endif
 
+#ifndef _WIN32
+#include <sys/wait.h>
+
+/* What a process that has NOT ignored SIGPIPE must survive (md-yqcl.8): the
+ * library's TLS writes go to a peer that has gone. Returns only if no
+ * signal killed it; the number says which step failed. */
+static int sigpipe_child(void) {
+    signal(SIGPIPE, SIG_DFL);
+    MdStreamTlsConfig cfg = { .enabled = true };
+
+    /* A handshake toward a peer that is already closed. */
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 10;
+    close(sv[0]);
+    MdStream *orphan = md_stream_adopt(sv[1]);
+    if (!orphan) return 11;
+    if (md_stream_start_tls(orphan, 2000, &cfg) == 0) return 12;
+    md_stream_destroy(orphan);
+
+    /* An established TLS stream whose peer goes away: data, then the
+     * close_notify that md_stream_destroy() writes. */
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 20;
+    PairAcceptor pa = { .next = sv[0] };
+    MdStreamAcceptor acceptor = { .accept = pair_accept, .close = pair_close, .ctx = &pa };
+    MdStreamServer *srv = md_stream_server_create_acceptor(&acceptor, 7700, &cfg);
+    char pin[65];
+    if (!srv || md_stream_server_tls_fingerprint(srv, pin) != 0) return 21;
+    ServerThread st = { .srv = srv };
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, server_thread, &st) != 0) return 22;
+    MdStream *client = md_stream_adopt(sv[1]);
+    cfg.cert_sha256 = pin;
+    if (!client || md_stream_start_tls(client, 5000, &cfg) != 0) return 23;
+    if (pthread_join(tid, NULL) != 0 || !st.client) return 24;
+    /* The peer closes; its socket is gone when the writes below happen. */
+    md_stream_destroy(client);
+    uint8_t out[4096] = {0};
+    int failed = 0;
+    for (int i = 0; i < 64 && !failed; i++)
+        failed = md_stream_send(st.client, MD_PKT_UI_TREE, (uint32_t)i, out, sizeof(out)) != 0;
+    if (!failed) return 25;
+    md_stream_destroy(st.client);
+
+    /* And the side that is closed first while its peer already hung up. */
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 30;
+    pa = (PairAcceptor){ .next = sv[0] };
+    st = (ServerThread){ .srv = srv };
+    if (pthread_create(&tid, NULL, server_thread, &st) != 0) return 31;
+    MdStream *second = md_stream_adopt(sv[1]);
+    if (!second || md_stream_start_tls(second, 5000, &cfg) != 0) return 32;
+    if (pthread_join(tid, NULL) != 0 || !st.client) return 33;
+    md_stream_destroy(st.client);
+    md_stream_destroy(second);   /* close_notify into a closed peer */
+    md_stream_server_destroy(srv);
+    return 0;
+}
+
+static int test_tls_writes_raise_no_sigpipe(void) {
+    printf("  test_tls_writes_raise_no_sigpipe... ");
+    fflush(stdout);
+    pid_t pid = fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) _exit(sigpipe_child());
+    int status = 0;
+    REQUIRE(waitpid(pid, &status, 0) == pid);
+    if (WIFSIGNALED(status)) printf("killed by signal %d ", WTERMSIG(status));
+    else if (WEXITSTATUS(status)) printf("child step %d ", WEXITSTATUS(status));
+    REQUIRE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    PASS();
+    return 0;
+}
+#endif
+
 int main(void) {
     /* Ignore SIGPIPE — normal for socket tests where peers disconnect */
 #ifndef _WIN32
@@ -922,6 +995,7 @@ int main(void) {
     failures += test_tls_concurrent_duplex();
 #ifndef _WIN32
     failures += test_acceptor_and_adopt();
+    failures += test_tls_writes_raise_no_sigpipe();
 #endif
 
     md_test_failures += failures;

@@ -228,13 +228,9 @@ static void test_two_process_session(const char *self) {
 }
 
 int main(int argc, char **argv) {
-#ifndef _WIN32
-    /* As metadesk-host and metadesk-client do: a peer that has gone is an
-     * EPIPE from the write, not a signal. TLS writes (the close_notify sent
-     * when a stream is destroyed, here) do not suppress it themselves on
-     * Linux; md-yqcl.8. */
-    signal(SIGPIPE, SIG_IGN);
-#endif
+    /* SIGPIPE keeps its default disposition on purpose: the library's own
+     * writes, TLS included, must not raise it when the peer has gone
+     * (md-yqcl.8). */
     if (argc == 5 && strcmp(argv[1], "client") == 0)
         return run_client(argv[2], argv[3], argv[4]);
 
