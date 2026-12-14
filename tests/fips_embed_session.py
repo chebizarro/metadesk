@@ -339,12 +339,12 @@ def run(host, client, crypto, intruder, mode="static"):
             # negotiation is needed for a new stream.
             cp.stop()
             hp.wait("ready for next authorized session request")
-            # A third node that knows the host node, its port and even the
-            # certificate pin queues a connection ahead of the next session.
-            # The host takes it first and must refuse it as a node no request
-            # named, then still serve the client that was named.
-            intruder_proc = Process([intruder, "client", host_node, str(host_udp),
-                                     accepts[0]["tls_cert_sha256"]], env)
+            # A third node that knows the host node and its port queues a
+            # connection ahead of the next session and never starts its TLS
+            # handshake. The host takes it first and must hang up on it as a
+            # node no request named, without waiting for a handshake, then
+            # still serve the client that was named (md-yqcl.9).
+            intruder_proc = Process([intruder, "client", host_node, str(host_udp), "stall"], env)
             children.append(intruder_proc)
             intruder_proc.wait("client: connected")
             cp2 = Process(client_args, env)
@@ -360,13 +360,21 @@ def run(host, client, crypto, intruder, mode="static"):
             assert cp2.p.poll() is None and hp.p.poll() is None
             print("PASS: node identity persists across runs; a restarted client renegotiates a fresh token")
             hp.wait("is not the node the session request named")
-            assert intruder_proc.p.wait(timeout=30) != 0
+            intruder_proc.wait("client: host closed the connection")
+            assert intruder_proc.p.wait(timeout=30) == 3
             connected = [line.split("accepted connection from ", 1)[1].strip()
                          for line in hp.lines if "accepted connection from " in line]
             assert len(connected) == 3 and connected[0] == connected[2] == client_node, connected
             assert connected[1] not in (client_node, host_node), connected
             assert sum("host: streaming to client" in line for line in hp.lines) == 2
-            print("PASS: a node the request did not name is refused before the token is read, pin or not")
+            # It never got as far as a handshake the host would have waited on.
+            refused = [i for i, line in enumerate(hp.lines)
+                       if f"closed connection from {connected[1]} before any handshake" in line]
+            assert len(refused) == 1, hp.lines
+            assert not any("TLS handshake failed" in line for line in hp.lines), hp.lines
+            assert sum("TLS handshake complete" in line for line in hp.lines) == 2, hp.lines
+            print("PASS: a node the request did not name is hung up on before any TLS handshake, "
+                  "and the named client is served")
             assert relay.reqs == relay.eoses
             print(f"Private relay: {relay.reqs} REQ/EOSE, {relay.oks} OK; loopback UDP between nodes; no public relays")
         finally:

@@ -24,8 +24,8 @@ framing remains version 1. Both host and client must be upgraded together.
    also carry `fips_node`: the npub of the sender's node, which has its own
    key rather than the account key. The account's seal on the DM is what
    ties that node to the account. The client dials the host's `fips_node`.
-   A host listening on an embedded node closes, before reading any
-   application byte, a candidate whose authenticated mesh peer is not the
+   A host listening on an embedded node closes, before starting the TLS
+   handshake, a candidate whose authenticated mesh peer is not the
    request's `fips_node` (or, for a request without one, the requesting
    account's own key). A present but malformed `fips_node` fails the parse.
    The field replaces no other check: token, pin and deadlines all apply.

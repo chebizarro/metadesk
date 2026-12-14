@@ -103,6 +103,17 @@ MdStreamServer *md_stream_server_create_acceptor(const MdStreamAcceptor *accepto
                                                  uint16_t port,
                                                  const MdStreamTlsConfig *tls);
 
+/* Decides from a connection's origin alone (the label md_stream_peer() will
+ * report) whether it may go on. Runs on the accepting thread, before any TLS
+ * handshake, so a caller that is not wanted cannot occupy the accept loop
+ * with one. */
+typedef bool (*MdStreamPeerFilter)(void *ctx, const char *peer);
+
+/* Install `filter` (NULL: none) for later accepts. Call it only while no
+ * accept is in progress. A refused connection is closed and the accept
+ * returns NULL with errno EACCES. */
+void md_stream_server_set_peer_filter(MdStreamServer *srv, MdStreamPeerFilter filter, void *ctx);
+
 /* Accept a single client connection (blocking).
  * timeout_ms: 0 = block forever, >0 = timeout in milliseconds.
  * Returns a connected MdStream, or NULL on timeout/error. */

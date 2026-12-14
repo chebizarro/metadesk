@@ -103,6 +103,17 @@ static int run_client(const char *host_npub, const char *udp_port, const char *p
      * the host's session never named. */
     fprintf(stderr, "client: connected\n");
 
+    if (!strcmp(pin, "stall")) {
+        /* A caller that never starts its handshake: it only learns that the
+         * host hung up. 3 tells that apart from every other failure. */
+        MdPacketHeader none;
+        if (md_stream_recv(s, &none, &got, WAIT_MS) != 0) {
+            fprintf(stderr, "client: host closed the connection\n");
+            rc = 3;
+        }
+        goto out;
+    }
+
     MdStreamTlsConfig tls = { .enabled = true, .cert_sha256 = pin };
     if (md_stream_start_tls(s, WAIT_MS, &tls) != 0 || !md_stream_is_tls(s)) {
         fprintf(stderr, "client: pinned TLS failed\n");

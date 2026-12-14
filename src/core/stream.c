@@ -102,6 +102,8 @@ struct MdStreamServer {
     uint16_t     port;
     SSL_CTX     *ssl_ctx;        /* NULL when plaintext */
     MdStreamAcceptor acceptor;   /* .accept NULL for a TCP listener */
+    MdStreamPeerFilter filter;   /* NULL: every origin may handshake */
+    void        *filter_ctx;
 };
 
 /* ── Timestamp utility ───────────────────────────────────────── */
@@ -669,6 +671,12 @@ MdStream *md_stream_server_accept(MdStreamServer *srv, uint32_t timeout_ms) {
         inet_ntop(AF_INET6, &client_addr.sin6_addr, addr_str, sizeof(addr_str));
     }
     MD_LOG_I("accepted connection from %s", addr_str[0] ? addr_str : "unnamed peer");
+    if (srv->filter && !srv->filter(srv->filter_ctx, addr_str)) {
+        MD_LOG_W("closed connection from %s before any handshake", addr_str[0] ? addr_str : "unnamed peer");
+        md_socket_close(client_fd);
+        errno = EACCES;
+        return NULL;
+    }
 
     /* TLS handshake if server has a TLS context */
     SSL *ssl = NULL;
@@ -691,6 +699,12 @@ MdStream *md_stream_server_accept(MdStreamServer *srv, uint32_t timeout_ms) {
     MdStream *s = stream_from_socket(client_fd, ssl, tcp);
     if (s) snprintf(s->peer, sizeof(s->peer), "%s", addr_str);
     return s;
+}
+
+void md_stream_server_set_peer_filter(MdStreamServer *srv, MdStreamPeerFilter filter, void *ctx) {
+    if (!srv) return;
+    srv->filter = filter;
+    srv->filter_ctx = ctx;
 }
 
 const char *md_stream_peer(const MdStream *s) { return s ? s->peer : ""; }

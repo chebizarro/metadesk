@@ -755,15 +755,25 @@ static int host_publish_session_accept(HostCtx *ctx, MdAccountBinding *owner) {
  * calling. Admit only the node the granted request named: its fips_node, or
  * the requesting account's own key for a client behind an external daemon.
  * The token and the pinned certificate still have to prove the session. */
-static bool host_fips_peer_expected(const HostCtx *ctx, const MdStream *candidate) {
+static bool host_fips_peer_expected(const HostCtx *ctx, const char *peer) {
     if (!ctx->fips_node[0]) return true;
     char peer_pk[65], want_pk[65];
-    if (md_fips_npub_to_pubkey_hex(md_stream_peer(candidate), peer_pk, sizeof(peer_pk)) != 0)
+    if (md_fips_npub_to_pubkey_hex(peer, peer_pk, sizeof(peer_pk)) != 0)
         return false;
     if (!ctx->pending_req.fips_node[0])
         return strcmp(peer_pk, ctx->pending_client_pk) == 0;
     return md_fips_npub_to_pubkey_hex(ctx->pending_req.fips_node, want_pk, sizeof(want_pk)) == 0 &&
            strcmp(peer_pk, want_pk) == 0;
+}
+
+/* The embedded listener's filter: the same question, asked on the accepting
+ * (host) thread before the TLS handshake, so a node no request named cannot
+ * hold the accept loop while the named client's token runs out. */
+static bool host_fips_peer_filter(void *user, const char *peer) {
+    const HostCtx *ctx = user;
+    if (host_fips_peer_expected(ctx, peer)) return true;
+    fprintf(stderr, "host: FIPS node %.12s... is not the node the session request named\n", peer);
+    return false;
 }
 
 static int host_bind_candidate(HostCtx *ctx, MdStream *candidate) {
@@ -772,7 +782,7 @@ static int host_bind_candidate(HostCtx *ctx, MdStream *candidate) {
         md_stream_close(candidate);
         return -1;
     }
-    if (!host_fips_peer_expected(ctx, candidate)) {
+    if (!host_fips_peer_expected(ctx, md_stream_peer(candidate))) {
         fprintf(stderr, "host: FIPS node %.12s... is not the node the session request named\n",
                 md_stream_peer(candidate));
         md_stream_close(candidate);
@@ -2016,6 +2026,7 @@ signaling_ready:
                 fips_node ? "listen on the embedded FIPS node" : "bind TCP server", port);
         goto signaling_failed;
     }
+    if (fips_node) md_stream_server_set_peer_filter(srv, host_fips_peer_filter, &ctx);
     if (md_stream_server_tls_fingerprint(srv, ctx.tls_cert_sha256) != 0) {
         md_stream_server_destroy(srv);
         goto signaling_failed;
