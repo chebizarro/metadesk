@@ -838,6 +838,20 @@ mcp_c_args = ['-DMD_MCP_BRIDGE_VERSION="' + meson.project_version() + '"']
 fips_embed_c_args = []
 _fips_embed_pc = 'libfipsnode'
 dep_fipsnode = dependency(_fips_embed_pc, method : 'pkg-config', required : get_option('fips_embedded'))
+# Runtime peers (fips_node_peer_add) arrived with ABI 3; an older library is
+# treated as absent, or as an error when the option demands the node.
+if dep_fipsnode.found() and not meson.get_compiler('c').compiles('''
+    #include <fips/node.h>
+    #if FIPS_NODE_ABI_VERSION < 3
+    #error "too old"
+    #endif
+    int main(void) { return 0; }''', dependencies : dep_fipsnode, name : 'libfipsnode ABI 3 or newer')
+  if get_option('fips_embedded').enabled()
+    error('fips_embedded is enabled, but the libfipsnode found is older than ABI 3')
+  endif
+  warning('libfipsnode is older than ABI 3; building without the embedded FIPS node')
+  dep_fipsnode = dependency('', required : false)
+endif
 if dep_fipsnode.found()
   core_private_deps += dep_fipsnode
   fips_embed_c_args += '-DMD_HAVE_FIPS_EMBED'
