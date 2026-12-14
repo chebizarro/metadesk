@@ -136,7 +136,7 @@ Neither side needs to know the other's address or node beforehand: the two nodes
   - **Embedded client, daemon host.** A host behind `fipsd` names no node, so the client dials the node that carries the host account's own key, which is the daemon's. With the built-in configuration the client looks for it over the relays, so the host's daemon has to run Nostr rendezvous on one of them and accept the client's node (its discovery policy decides; the client's node key is not its account key). With `--fips-config`, list the daemon as a peer.
   - **Daemon client, embedded host.** The client first asks its daemon for a node with the host account's key, for up to `--timeout`; finding none, it sends the request anyway and dials the node the host's acceptance names. The host answers only a node carrying the client account's key, so the client's daemon must run with that key. The daemon must also be able to find the host's node: by rendezvous on a shared relay, or with the node listed as a peer. If the host names no node either, the client stops with the usual peer set-up guidance.
 
-  Both are tested with a stand-in for the daemon's mesh node (an unprivileged node with the account key that delivers to a TCP listener); see the e2e matrix for which pairings have run against a real `fipsd`.
+  Both run in `meson test` against a stand-in for the daemon's mesh node, and have passed against a real `fipsd` and TUN device with statically listed peers on Linux (`tools/e2e/fips-mixed-daemon.sh`; see `docs/testing/e2e-matrix.md`). A daemon and an embedded node finding each other by relay rendezvous has not been run.
 
 ### Optional `fips-gateway`
 

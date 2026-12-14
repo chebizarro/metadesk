@@ -109,7 +109,11 @@ class FakeDaemon(socketserver.StreamRequestHandler):
 
     def handle(self):
         if self.rfile.readline(4096):
-            self.wfile.write(b'{"status":"ok","data":{"state":"running","peers":[]}}\n')
+            # server.peers: the npubs this daemon reports a usable link to.
+            peers = [{"npub": npub, "connectivity": "connected", "link_id": 1}
+                     for npub in getattr(self.server, "peers", ())]
+            answer = {"status": "ok", "data": {"state": "running", "peers": peers}}
+            self.wfile.write(json.dumps(answer).encode() + b"\n")
 
 
 def free_tcp_port():
@@ -118,11 +122,126 @@ def free_tcp_port():
         return s.getsockname()[1]
 
 
-def mixed(host, client, standin, root, state, env, url, seen, seen_lock, servers, threads, children):
+def nsec(secret):
+    """NIP-19 nsec of a 32-byte secret key (throwaway test keys only)."""
+    charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+    def polymod(values):
+        chk = 1
+        for value in values:
+            top = chk >> 25
+            chk = (chk & 0x1ffffff) << 5 ^ value
+            for i, gen in enumerate((0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3)):
+                if (top >> i) & 1:
+                    chk ^= gen
+        return chk
+    acc = bits = 0
+    data = []
+    for byte in secret:
+        acc, bits = acc << 8 | byte, bits + 8
+        while bits >= 5:
+            bits -= 5
+            data.append(acc >> bits & 31)
+    if bits:
+        data.append(acc << (5 - bits) & 31)
+    hrp = [ord(c) >> 5 for c in "nsec"] + [0] + [ord(c) & 31 for c in "nsec"]
+    check = polymod(hrp + data + [0] * 6) ^ 1
+    return "nsec1" + "".join(charset[v] for v in data + [check >> 5 * (5 - i) & 31 for i in range(6)])
+
+
+def start_fipsd(fipsd, root, name, key, udp, peers, env, children):
+    """A real fipsd with its own TUN device: needs CAP_NET_ADMIN, so only in
+    the mixed-daemon mode, inside a private network namespace."""
+    directory = root / name
+    directory.mkdir(mode=0o700)
+    key_file = directory / "fips.key"
+    key_file.touch(mode=0o600)
+    key_file.write_text(nsec(key.to_bytes(32, "big")) + "\n")
+    control = directory / "control.sock"
+    (directory / "fips.yaml").write_text(
+        "node:\n  identity: {persistent: true}\n"
+        f"  control: {{enabled: true, socket_path: '{control}'}}\n"
+        "tun: {enabled: true, name: fips0}\ndns: {enabled: false}\n"
+        f"transports:\n  udp: {{bind_addr: '127.0.0.1:{udp}'}}\n"
+        f"peers: {peers}\n")
+    process = Process([fipsd, "-c", str(directory / "fips.yaml")], env)
+    children.append(process)
+    process.wait("main: fipsd running")
+    return process, str(control)
+
+
+def mixed_daemon(host, client, fipsd, root, env, url, sealed, children):
+    """The two mixed pairings against a real fipsd and its TUN device."""
+    base = ["--no-capture", "--no-input", "--relay", url, "--socket-signer", str(root / "host.sock")]
+    client_base = [client, "--npub", HOST_NPUB, "--no-display", "--relay", url,
+                   "--socket-signer", str(root / "client.sock")]
+
+    # Embedded client, host behind fipsd: the daemon runs with the host
+    # account's key and delivers to the host's listener through fips0.
+    port, udp = free_tcp_port(), free_udp_port()
+    daemon, control = start_fipsd(fipsd, root, "host-daemon", 1, udp, "[]", env, children)
+    assert any(f"({HOST_NPUB})" in line for line in daemon.lines), daemon.lines
+    hp = Process([host, *base, "--port", str(port), "--fips-control", control], env)
+    children.append(hp)
+    hp.wait("nostr bridge ready, waiting for session requests")
+    client_yaml = root / "client-fips.yaml"
+    client_yaml.write_text(
+        "transports:\n  udp: {bind_addr: '127.0.0.1:0'}\n"
+        f"peers:\n  - npub: '{HOST_NPUB}'\n"
+        f"    addresses: [{{transport: udp, addr: '127.0.0.1:{udp}'}}]\n")
+    cp = Process([*client_base, "--timeout", "5000", "--port", str(port),
+                  "--fips-mode", "embedded", "--fips-config", str(client_yaml)], env)
+    children.append(cp)
+    cp.wait("client: receiving stream")
+    hp.wait("host: streaming to client #1")
+    requests, accepts = sealed()
+    assert requests[-1]["fips_node"] == node_of(cp, "client") and not accepts[-1].get("fips_node")
+    assert any(f"connecting via embedded FIPS node to {HOST_NPUB[:12]}... (the host's FIPS daemon)" in line
+               for line in cp.lines), cp.lines
+    # The host's peer is the client node's mesh address, arriving through the
+    # TUN device: nothing here used a loopback or underlay TCP connection.
+    assert any("accepted connection from fd" in line for line in hp.lines), hp.lines
+    cp.stop()
+    hp.stop()
+    daemon.stop()
+    print("PASS: embedded client to a host behind a real fipsd and TUN device")
+
+    # Client behind fipsd, embedded host: the daemon runs with the client
+    # account's key and lists the host's node, whose key it learns first.
+    host_udp = free_udp_port()
+    host_yaml = root / "host-fips.yaml"
+    host_yaml.write_text(f"transports:\n  udp: {{bind_addr: '127.0.0.1:{host_udp}'}}\n")
+    eh = Process([host, *base, "--fips-mode", "embedded", "--fips-config", str(host_yaml)], env)
+    children.append(eh)
+    eh.wait("nostr bridge ready, waiting for session requests")
+    host_node = node_of(eh, "host")
+    peers = f"[{{npub: '{host_node}', addresses: [{{transport: udp, addr: '127.0.0.1:{host_udp}'}}]}}]"
+    daemon, control = start_fipsd(fipsd, root, "client-daemon", 2, free_udp_port(), peers, env, children)
+    assert any(f"({CLIENT_NPUB})" in line for line in daemon.lines), daemon.lines
+    dc = Process([*client_base, "--timeout", "3000", "--fips-control", control], env)
+    children.append(dc)
+    dc.wait("asking the host for its own node")
+    dc.wait(f"client: connecting via FIPS to {host_node[:12]}... (the host's embedded node)")
+    dc.wait("client: receiving stream")
+    eh.wait("host: streaming to client #1")
+    requests, accepts = sealed()
+    assert not requests[-1].get("fips_node") and accepts[-1]["fips_node"] == host_node
+    assert any(f"accepted connection from {CLIENT_NPUB}" in line for line in eh.lines), eh.lines
+    dc.stop()
+    eh.stop()
+    daemon.stop()
+    print("PASS: client behind a real fipsd and TUN device to an embedded host")
+
+
+def mixed(host, client, standin, root, state, env, url, seen, seen_lock, servers, threads, children,
+          real_daemon=False):
     """One side embedded, the other behind a FIPS daemon (md-yqcl.4)."""
     def sealed():
         with seen_lock:
             return list(seen["session_request"]), list(seen["session_accept"])
+    if real_daemon:
+        mixed_daemon(host, client, standin, root, env, url, sealed, children)
+        return
 
     control = str(root / "fipsd-control.sock")
     daemon = PrivateUnixServer(control, FakeDaemon)
@@ -204,6 +323,25 @@ def mixed(host, client, standin, root, state, env, url, seen, seen_lock, servers
     dc.stop()
     eh.stop()
     print("PASS: a daemon-mode client asks its daemon for the node an embedded host named")
+
+    # The node the host names comes first even when the daemon does have a
+    # node with the host account's key: the host listens on the named one.
+    # (A new host process: the first still holds its unused token's slot.)
+    eh = Process([host, *base, "--fips-mode", "embedded", "--fips-config", str(host_yaml)], env)
+    children.append(eh)
+    eh.wait("nostr bridge ready, waiting for session requests")
+    assert node_of(eh, "host") == host_node
+    daemon.peers = [HOST_NPUB]
+    both = Process([*client_base, "--timeout", "1500", "--fips-control", control], env)
+    children.append(both)
+    both.wait("client: FIPS peer ready")
+    both.wait(f"client: connecting via FIPS to {host_node[:12]}... (the host's embedded node)")
+    assert not any("asking the host for its own node" in line for line in both.lines), both.lines
+    assert not any(f"connecting via FIPS to {HOST_NPUB[:12]}" in line for line in both.lines), both.lines
+    both.stop()
+    eh.stop()
+    daemon.peers = []
+    print("PASS: the node an embedded host names is dialled even when the daemon knows the account's key")
 
 
 class Stun(socketserver.ThreadingUDPServer):
@@ -392,9 +530,11 @@ def run(host, client, crypto, intruder, mode="static", standin=None):
         for thread in threads:
             thread.start()
         try:
-            if mode == "mixed":
+            if mode in ("mixed", "mixed-daemon"):
+                assert standin and os.access(standin, os.X_OK), \
+                    f"{mode} needs the {'fipsd' if mode == 'mixed-daemon' else 'stand-in'} executable: {standin}"
                 mixed(host, client, os.path.abspath(standin), root, state, env, url, seen, seen_lock,
-                      servers, threads, children)
+                      servers, threads, children, real_daemon=mode == "mixed-daemon")
                 return
             if mode == "rendezvous":
                 rendezvous(host, client, root, state, env, relay, url, seen, seen_lock,

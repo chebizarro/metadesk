@@ -882,7 +882,6 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
      * the host account's key. It has none when the host runs an embedded
      * node, which has a key of its own that only the acceptance names. */
     bool account_route = true;
-    MdFipsPeerReadiness account_ready = {0};
     if (!host && !g_fips_node) {
         ctx->phase = MD_CLIENT_FIPS;
         launch_status(MD_LAUNCH_FIPS);
@@ -911,7 +910,6 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
             /* Not a failure yet: the host says in its acceptance whether it
              * has a node of its own. Without one, this is reported then. */
             account_route = false;
-            account_ready = ready;
             printf("client: the FIPS daemon knows no node with the host account's key; "
                    "asking the host for its own node\n");
         } else if (rstate != MD_FIPS_PEER_READY) {
@@ -962,9 +960,16 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
         /* Through the daemon, to the host's embedded node when it named one. */
         const char *node = ctx->host_fips_node[0] ? ctx->host_fips_node : npub;
         if (!ctx->host_fips_node[0] && !account_route) {
-            print_fips_setup_guidance("client", npub, &account_ready);
-            OPENSSL_cleanse(ctx->stream_token, sizeof(ctx->stream_token));
-            return NULL;
+            /* The host has no node of its own after all. What the daemon
+             * said before the request may be out of date by now (an approval
+             * can take a while), so ask it again before giving up. */
+            MdFipsPeerReadiness now_ready = {0};
+            if (md_fips_control_check_peer_ready(fips_control_socket, npub,
+                    timeout_ms && timeout_ms < 1000 ? timeout_ms : 1000, &now_ready) == MD_FIPS_PEER_NOT_FOUND) {
+                print_fips_setup_guidance("client", npub, &now_ready);
+                OPENSSL_cleanse(ctx->stream_token, sizeof(ctx->stream_token));
+                return NULL;
+            }
         }
         printf("client: connecting via FIPS to %.*s...%s\n", 12, node,
                ctx->host_fips_node[0] ? " (the host's embedded node)" : "");

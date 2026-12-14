@@ -77,6 +77,44 @@ General platform runs remain md-5zi work. Container FIPS cells are pending
 **md-ah9.5**; its results doc is **to be added by md-ah9.5**. Future container
 qualification must not be extrapolated to all platform pairings.
 
+### FIPS mode pairings (embedded node / fipsd) — md-yqcl.4
+
+Which FIPS mode each side of one session uses. These are transport and
+session-binding runs on one Linux machine: `--no-capture`/`--no-display`, so
+they prove negotiation, the mesh path, pinned TLS 1.3 and the token bind up
+to "host: streaming" / "client: receiving stream". **Video decode, input and
+cross-machine or NAT paths are NOT RUN**, and they do not qualify any cell of
+the platform tables above.
+
+| Host / Client | Embedded node | fipsd + TUN |
+|---|---|---|
+| Embedded node | PASS, static peers and relay rendezvous (`embedded FIPS real host/client session`, `embedded FIPS session by relay rendezvous`; macOS and Linux) | PASS, real fipsd, static peer (Linux container, below) |
+| fipsd + TUN | PASS, real fipsd, static peer (Linux container, below) | not run here (the platform tables above) |
+
+Real-daemon cells: 2026-12-14, Linux VM (Ubuntu 24.04 aarch64, kernel
+`7.0.0-42-generic`), rootless Podman 4.9.3 with `--network none`,
+`NET_ADMIN` and `/dev/net/tun` inside the container's own network namespace;
+image `docker.io/library/ubuntu@sha256:73b999393d07f2bf65a40373778a44dc9a6d54ad7718d29247d8ff9413c4d6a8`
+(only `/etc` and `/tmp`; `/usr` is the VM's, read-only). nostrc `26507056f`
+(`fipsd 0.2.0`, libfipsnode ABI 3), metadesk branch of md-yqcl.4. 5 runs,
+5 passes, with `tools/e2e/fips-mixed-daemon.sh BUILD FIPSD LIBDIR`.
+
+- Embedded client → host behind fipsd: fipsd runs with the host account's
+  key and owns `fips0`; the client's node lists it as a UDP peer on loopback.
+  The host accepted the connection from the client node's `fd00::/8` address
+  (through the TUN device) and bound the session.
+- Client behind fipsd → embedded host: fipsd runs with the client account's
+  key and lists the host's node as a peer; the client found no node for the
+  host account, asked the host, and dialled the node the acceptance named
+  through `fips0`. The host's node reported the caller as the client
+  account's npub.
+
+Not covered: a daemon and an embedded node meeting by relay rendezvous (the
+daemon's discovery policy has to admit a node it does not list; md-yqcl.17),
+macOS and Windows daemons, two machines. Without privileges the same pairings
+run in `meson test` against a stand-in for the daemon's mesh node (`embedded
+and daemon FIPS modes in one session`).
+
 ### Required checks for every general cell
 
 Record pass/fail and notes for each check, not just connection success:
