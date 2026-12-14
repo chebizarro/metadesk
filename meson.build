@@ -1070,6 +1070,12 @@ if enable_client and host_os == 'linux'
     args : [files('tests/test_managed_launch.py'), metadesk_client, '--switch-seam', test_client_session], timeout : 45)
 endif
 
+if host_os == 'linux' or host_os == 'darwin'
+  test_managed_launch_fips = executable('test_managed_launch_fips', files('tests/test_managed_launch_fips.c'),
+    include_directories : core_inc, dependencies : dep_metadesk)
+  test('managed launch FIPS preferences', test_managed_launch_fips)
+endif
+
 if host_os == 'darwin'
   test_launch_spawn = executable('test_launch_spawn_macos', files('tests/test_launch_spawn_macos.c'),
     include_directories : core_inc, dependencies : dep_metadesk)

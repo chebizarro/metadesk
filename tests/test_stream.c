@@ -14,6 +14,7 @@
 #include <string.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <poll.h>
 #include <signal.h>
 #include <errno.h>
 #include "md_test.h"
@@ -955,6 +956,42 @@ static int sigpipe_child(void) {
     return 0;
 }
 
+/* A peer that takes the ClientHello and hangs up. The client has by then
+ * been told "nothing to read yet" once, and the close that follows must
+ * still read as a close: at once, not when the handshake timeout runs out. */
+static void *swallow_and_close(void *arg) {
+    int fd = *(int *)arg;
+    char byte;
+    if (read(fd, &byte, 1) == 1) {
+        /* Let the client's first read find nothing before the close. */
+        struct pollfd idle = { .fd = fd, .events = POLLOUT };
+        poll(&idle, 1, 0);
+        usleep(100 * 1000);
+    }
+    close(fd);
+    return NULL;
+}
+
+static int test_tls_handshake_sees_peer_close(void) {
+    printf("  test_tls_handshake_sees_peer_close... ");
+    int sv[2];
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    pthread_t tid;
+    REQUIRE(pthread_create(&tid, NULL, swallow_and_close, &sv[0]) == 0);
+    MdStream *client = md_stream_adopt(sv[1]);
+    REQUIRE(client != NULL);
+    MdStreamTlsConfig cfg = { .enabled = true };
+    uint32_t start = md_stream_now_ms();
+    REQUIRE(md_stream_start_tls(client, 8000, &cfg) != 0);
+    uint32_t took = md_stream_now_ms() - start;
+    REQUIRE(pthread_join(tid, NULL) == 0);
+    if (took >= 4000) printf("took %u ms ", took);
+    REQUIRE(took < 4000);
+    md_stream_destroy(client);
+    PASS();
+    return 0;
+}
+
 static int test_tls_writes_raise_no_sigpipe(void) {
     printf("  test_tls_writes_raise_no_sigpipe... ");
     fflush(stdout);
@@ -995,6 +1032,7 @@ int main(void) {
     failures += test_tls_concurrent_duplex();
 #ifndef _WIN32
     failures += test_acceptor_and_adopt();
+    failures += test_tls_handshake_sees_peer_close();
     failures += test_tls_writes_raise_no_sigpipe();
 #endif
 

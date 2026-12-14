@@ -11,7 +11,8 @@
 
 /* A public address plus the largest allowed explicit relay set, including
  * room for JSON escapes. A truncated configuration is never parsed. */
-#define WIRE_MAX (3u * (MD_MANAGED_ADDRESS_MAX + MD_RELAY_TARGET_MAX * (MD_RELAY_URL_MAX + 1)) + 1024u)
+#define WIRE_MAX (3u * (MD_MANAGED_ADDRESS_MAX + MD_RELAY_TARGET_MAX * (MD_RELAY_URL_MAX + 1) + \
+                        MD_MANAGED_FIPS_STUN_MAX * (MD_MANAGED_FIPS_URL_MAX + 1) + MD_MANAGED_FIPS_PATH_MAX) + 1024u)
 
 #ifdef __linux__
 static bool send_packet(int fd, const void *data, size_t len) {
@@ -77,6 +78,38 @@ static bool full_key(const char *s) {
     return s && strlen(s) == 64 && strspn(s, "0123456789abcdef") == 64;
 }
 
+/* stun:HOST:PORT as the embedded node's built-in configuration takes it: a
+ * name, an IPv4 address or a bracketed IPv6 address, and a decimal port. */
+bool md_managed_fips_stun_valid(const char *url) {
+    if (!url || strncmp(url, "stun:", 5) || strlen(url) > MD_MANAGED_FIPS_URL_MAX) return false;
+    const char *host = url + 5, *colon = strrchr(host, ':');
+    if (!colon || colon == host) return false;
+    size_t digits = strlen(colon + 1);
+    if (!digits || digits > 5 || strspn(colon + 1, "0123456789") != digits) return false;
+    long port = strtol(colon + 1, NULL, 10);
+    if (port < 1 || port > 65535) return false;
+    size_t len = (size_t)(colon - host);
+    if (host[0] == '[') {
+        if (len < 4 || host[len - 1] != ']') return false;
+        return strspn(host + 1, "0123456789abcdefABCDEF:.") == len - 2;
+    }
+    return strspn(host, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_") == len;
+}
+
+bool md_managed_launch_fips_valid(const MdManagedLaunch *c) {
+    if (!c || !memchr(c->fips_mode, 0, sizeof(c->fips_mode)) ||
+        !memchr(c->fips_config, 0, sizeof(c->fips_config)) ||
+        c->fips_stun_count > MD_MANAGED_FIPS_STUN_MAX) return false;
+    for (size_t i = 0; i < c->fips_stun_count; ++i)
+        if (!memchr(c->fips_stun[i], 0, sizeof(c->fips_stun[i])) ||
+            !md_managed_fips_stun_valid(c->fips_stun[i])) return false;
+    bool config = *c->fips_config, stun = c->fips_stun_count > 0;
+    if (config && (c->fips_config[0] != '/' || stun)) return false;
+    if (!strcmp(c->fips_mode, "embedded")) return config || stun;
+    if (!strcmp(c->fips_mode, "auto")) return true;
+    return (!*c->fips_mode || !strcmp(c->fips_mode, "daemon")) && !config && !stun;
+}
+
 static bool launch_valid(const MdManagedLaunch *c) {
     unsigned char ip[16];
     const uint8_t allowed = MD_CAP_VIDEO | MD_CAP_INPUT | MD_CAP_AGENT;
@@ -85,6 +118,8 @@ static bool launch_valid(const MdManagedLaunch *c) {
         !memchr(c->route, 0, sizeof(c->route)) || !full_key(c->pin) || !full_key(c->signer) || !c->port ||
         !c->relay_count || c->relay_count > MD_RELAY_TARGET_MAX ||
         !(c->capabilities & MD_CAP_VIDEO) || (c->capabilities & ~allowed) ||
+        !md_managed_launch_fips_valid(c) ||
+        (*c->route && !strcmp(c->fips_mode, "embedded")) || /* a direct route is not a mesh session */
         (*c->route && inet_pton(AF_INET, c->route, ip) != 1 &&
                       inet_pton(AF_INET6, c->route, ip) != 1)) return false;
     /* Parent resolves NIP-05 before review. Do not perform a second lookup,
@@ -105,10 +140,16 @@ bool md_managed_launch_write(int fd, const MdManagedLaunch *c) {
     for (size_t i = 0; i < c->relay_count && ok; ++i)
         ok = *c->relays[i] && memchr(c->relays[i], 0, sizeof(c->relays[i])) &&
              json_array_append_new(relays, json_string(c->relays[i])) == 0;
-    json_t *j = ok ? json_pack("{s:i,s:s,s:s,s:s,s:s,s:i,s:i,s:O}",
+    json_t *stun = json_array();
+    ok = ok && stun;
+    for (size_t i = 0; i < c->fips_stun_count && ok; ++i)
+        ok = json_array_append_new(stun, json_string(c->fips_stun[i])) == 0;
+    json_t *j = ok ? json_pack("{s:i,s:s,s:s,s:s,s:s,s:i,s:i,s:O,s:{s:s,s:O,s:s}}",
         "v", MD_MANAGED_LAUNCH_VERSION, "address", c->address, "pin", c->pin,
-        "signer", c->signer, "route", c->route, "port", c->port, "caps", c->capabilities, "relays", relays) : NULL;
+        "signer", c->signer, "route", c->route, "port", c->port, "caps", c->capabilities, "relays", relays,
+        "fips", "mode", c->fips_mode, "stun", stun, "config", c->fips_config) : NULL;
     json_decref(relays);
+    json_decref(stun);
     char *wire = j ? json_dumps(j, JSON_COMPACT) : NULL;
     json_decref(j);
     ok = wire && strlen(wire) <= WIRE_MAX && send_packet(fd, wire, strlen(wire));
@@ -136,7 +177,13 @@ bool md_managed_launch_read(int fd, MdManagedLaunch *out) {
     json_int_t port = json_integer_value(json_object_get(j, "port"));
     out->relay_count = json_array_size(relays);
     json_int_t caps = json_integer_value(json_object_get(j, "caps"));
-    bool ok = json_object_size(j) == 8 && caps > 0 && caps <= UINT8_MAX &&
+    json_t *fips = json_object_get(j, "fips"), *stun = json_object_get(fips, "stun");
+    out->fips_stun_count = json_array_size(stun);
+    bool ok = json_object_size(j) == 9 && caps > 0 && caps <= UINT8_MAX &&
+        json_object_size(fips) == 3 && json_is_array(stun) &&
+        out->fips_stun_count <= MD_MANAGED_FIPS_STUN_MAX &&
+        copy_string(json_object_get(fips, "mode"), out->fips_mode, sizeof(out->fips_mode)) &&
+        copy_string(json_object_get(fips, "config"), out->fips_config, sizeof(out->fips_config)) &&
         json_integer_value(json_object_get(j, "v")) == MD_MANAGED_LAUNCH_VERSION &&
         port > 0 && port <= UINT16_MAX && out->relay_count <= MD_RELAY_TARGET_MAX &&
         copy_string(json_object_get(j, "address"), out->address, sizeof(out->address)) &&
@@ -146,6 +193,8 @@ bool md_managed_launch_read(int fd, MdManagedLaunch *out) {
     if (ok) { out->port = (uint16_t)port; out->capabilities = (uint8_t)caps; }
     for (size_t i = 0; i < out->relay_count && ok; ++i)
         ok = copy_string(json_array_get(relays, i), out->relays[i], sizeof(out->relays[i])) && *out->relays[i];
+    for (size_t i = 0; i < out->fips_stun_count && ok; ++i)
+        ok = copy_string(json_array_get(stun, i), out->fips_stun[i], sizeof(out->fips_stun[i]));
     json_decref(j);
     if (ok && launch_valid(out)) return true;
     memset(out, 0, sizeof(*out));

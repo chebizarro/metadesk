@@ -82,6 +82,7 @@ LD_LIBRARY_PATH="../native-output/tree/usr/lib/metadesk" ../native-output/tree/u
 %if %{with manager}
 /usr/bin/metadesk-manager
 /usr/share/applications/org.metadesk.Manager.desktop
+/usr/share/glib-2.0/schemas/org.metadesk.Manager.gschema.xml
 %endif
 /usr/lib/metadesk/
 /usr/lib/systemd/user/metadesk-host.service

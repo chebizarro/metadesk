@@ -1,4 +1,5 @@
 #include "hosts-page.h"
+#include "prefs.h"
 #ifdef MD_HAVE_MANAGER_QR
 #include "host-qr.h"
 #endif
@@ -618,6 +619,16 @@ static void start_launch(Hosts *p, Review *r) {
         ++c->relay_count;
     }
     g_autoptr(GError) error = NULL;
+    /* How this session reaches the mesh is the user's stored preference. One
+     * that cannot be read or used stops the launch here, with the reason. A
+     * direct route is plain TCP and takes none: nothing is read for it. */
+    gboolean usable = TRUE;
+    if (!*c->route) {
+        MdManagerFipsPrefs fips;
+        usable = md_manager_fips_prefs_load(&fips, &error) && md_manager_fips_prefs_apply(&fips, c, &error);
+        md_manager_fips_prefs_clear(&fips);
+    }
+    if (!usable) { gtk_label_set_text(p->error, error->message); g_free(c); return; }
     md_manager_launch_free(p->launch);
     g_autofree char *self = g_file_read_link("/proc/self/exe", NULL);
     g_autofree char *directory = self ? g_path_get_dirname(self) : NULL;

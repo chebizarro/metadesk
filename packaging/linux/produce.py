@@ -122,6 +122,11 @@ def main():
         applications = prefix / 'share/applications'
         applications.mkdir(parents=True)
         shutil.copy2(installed / 'share/applications/org.metadesk.Manager.desktop', applications)
+        # The manager's preferences schema (md-yqcl.11). The distribution's
+        # own glib trigger compiles it when the package is installed.
+        schemas = prefix / 'share/glib-2.0/schemas'
+        schemas.mkdir(parents=True)
+        shutil.copy2(installed / 'share/glib-2.0/schemas/org.metadesk.Manager.gschema.xml', schemas)
     for name in names:
         shutil.copy2(installed / 'bin' / name, prefix / 'bin' / name)
     libs = list(installed.rglob('libmetadesk.so*'))

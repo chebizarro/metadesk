@@ -1702,6 +1702,10 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
         host = *launch->route ? launch->route : NULL;
         port = launch->port;
         for (size_t i = 0; i < launch->relay_count; ++i) relay_urls[relay_count++] = launch->relays[i];
+        /* The manager's FIPS preferences stand in for the command line's. */
+        if (*launch->fips_mode) fips_mode = launch->fips_mode;
+        if (*launch->fips_config) fips_config = launch->fips_config;
+        for (size_t i = 0; i < launch->fips_stun_count; ++i) fips_stun[fips_stun_count++] = launch->fips_stun[i];
     }
     if (!npub && host && !explicit_host &&
         (strchr(host, '@') || strlen(host) == 64 || !strncmp(host, "nostr:", 6) ||

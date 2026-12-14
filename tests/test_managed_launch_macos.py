@@ -11,10 +11,12 @@ import tempfile
 CLIENT = sys.argv[1]
 KEY = 'ab' * 32
 SIGNER = 'cd' * 32
-CONFIG = dict(v=1, address=KEY, pin=KEY, signer=SIGNER, route='127.0.0.1',
-              port=7700, caps=1, relays=['ws://127.0.0.1:1'])
-FAILED = b'\x2a'
-RESOLVE = b'\x21'
+NO_FIPS = dict(mode='', stun=[], config='')
+CONFIG = dict(v=2, address=KEY, pin=KEY, signer=SIGNER, route='127.0.0.1',
+              port=7700, caps=1, relays=['ws://127.0.0.1:1'], fips=NO_FIPS)
+MESH = dict(CONFIG, route='')  # a session over the mesh, where the FIPS preferences apply
+FAILED = b'\x4a'   # version 2 in the top three bits
+RESOLVE = b'\x41'
 
 
 def frame(config):
@@ -41,6 +43,7 @@ def managed(env, segments, expected, diagnostic, *, eof=False):
             assert proc.returncode == 1, (proc.returncode, stdout, stderr)
             assert observed == expected, (observed, stdout, stderr)
             assert diagnostic in stderr, (stdout, stderr)
+            return stdout
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -53,7 +56,33 @@ with tempfile.TemporaryDirectory(prefix='md-launch-darwin-') as home:
     managed(env, frame(CONFIG), RESOLVE + FAILED, b'no usable display')
     managed(env, frame(dict(CONFIG, pin=SIGNER)), FAILED, bad)
     managed(env, frame(dict(CONFIG, address='127.0.0.1')), FAILED, bad)
-    managed(env, frame(dict(CONFIG, v=2)), FAILED, bad)
+    managed(env, frame(dict(CONFIG, v=1)), FAILED, bad)   # an older manager
+    managed(env, frame(dict(CONFIG, v=3)), FAILED, bad)
+    v1 = dict(CONFIG)
+    del v1['fips']
+    managed(env, frame(v1), FAILED, bad)
+    # The manager's FIPS preferences (md-yqcl.11): the client takes them as
+    # it would take --fips-mode, --fips-stun and --fips-config.
+    stun = ['stun:stun.example:3478']
+    out = managed(env, frame(MESH), RESOLVE + FAILED, b'no usable display')
+    assert b'(embedded node)' not in out, out
+    out = managed(env, frame(dict(MESH, fips=dict(mode='embedded', stun=stun, config=''))),
+                  RESOLVE + FAILED, b'no usable display')
+    assert b'(embedded node)' in out, out
+    out = managed(env, frame(dict(MESH, fips=dict(mode='daemon', stun=[], config=''))),
+                  RESOLVE + FAILED, b'no usable display')
+    assert b'(embedded node)' not in out, out
+    for refused in (dict(mode='embedded', stun=[], config=''),
+                    dict(mode='embedded', stun=stun, config='/etc/fips.yaml'),
+                    dict(mode='embedded', stun=['turn:x:1'], config=''),
+                    dict(mode='embedded', stun=[], config='relative.yaml'),
+                    dict(mode='daemon', stun=stun, config=''),
+                    dict(mode='sideways', stun=[], config=''),
+                    dict(mode='auto', stun=stun, config='', extra=1),
+                    dict(mode='auto', stun='stun:x:1', config='')):
+        managed(env, frame(dict(MESH, fips=refused)), FAILED, bad)
+    # A direct route is plain TCP: never an embedded-node session.
+    managed(env, frame(dict(CONFIG, fips=dict(mode='embedded', stun=stun, config=''))), FAILED, bad)
     managed(env, (struct.pack('!I', 0xffffffff),), FAILED, bad)
     managed(env, (struct.pack('!I', 128), b'{'), FAILED, bad, eof=True)
     managed(env, (b'\x00',), FAILED, bad, eof=True)

@@ -14,9 +14,9 @@ manager_inc = include_directories('.')
 dep_manager_core = declare_dependency(link_with : libmetadesk,
   include_directories : core_inc)
 manager_model_deps = [dep_manager_core, dep_manager_relay_store, dep_nip19, dep_cjson, cc.find_library('m')] + manager_status_deps
-manager_model = static_library('metadesk-manager-model', ['model.c', 'signer-status.c', 'host-client.c', 'launch.c'],
+manager_model = static_library('metadesk-manager-model', ['model.c', 'signer-status.c', 'host-client.c', 'launch.c', 'prefs.c'],
   dependencies : manager_model_deps,
-  c_args : manager_status_args)
+  c_args : manager_status_args + storage_c_args)
 dep_manager_model = declare_dependency(link_with : manager_model,
   include_directories : manager_inc,
   dependencies : manager_model_deps,
@@ -60,6 +60,18 @@ if not manager_qr_enabled
 endif
 install_data('org.metadesk.Manager.desktop',
   install_dir : get_option('datadir') / 'applications')
+# Preferences of native-profile installs (md-yqcl.11). The portable profile
+# keeps them in a key file and never opens the schema.
+install_data('org.metadesk.Manager.gschema.xml',
+  install_dir : get_option('datadir') / 'glib-2.0' / 'schemas')
+gnome.post_install(glib_compile_schemas : true)
+manager_schemas = gnome.compile_schemas(build_by_default : true,
+  depend_files : files('org.metadesk.Manager.gschema.xml'))
+manager_prefs_test = executable('test_manager_prefs', '../../tests/test_manager_prefs.c',
+  dependencies : dep_manager_model)
+test('manager-fips-preferences', manager_prefs_test, suite : 'manager', timeout : 30,
+  depends : manager_schemas,
+  env : {'GSETTINGS_BACKEND' : 'memory', 'GSETTINGS_SCHEMA_DIR' : meson.current_build_dir()})
 manager_test = executable('test_manager_model', '../../tests/test_manager_model.c',
   dependencies : dep_manager_model)
 test('manager-model', manager_test, suite : 'manager', timeout : 30)

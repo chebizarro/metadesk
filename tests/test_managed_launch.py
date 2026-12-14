@@ -12,8 +12,10 @@ from pathlib import Path
 CLIENT = sys.argv[1]
 KEY = "ab" * 32
 SIGNER = "cd" * 32
-BASE = dict(v=1, address=KEY, pin=KEY, signer=SIGNER, route="127.0.0.1",
-            port=7700, caps=1, relays=["ws://127.0.0.1:1"])
+NO_FIPS = dict(mode="", stun=[], config="")
+BASE = dict(v=2, address=KEY, pin=KEY, signer=SIGNER, route="127.0.0.1",
+            port=7700, caps=1, relays=["ws://127.0.0.1:1"], fips=NO_FIPS)
+MESH = dict(BASE, route="")  # a session over the mesh, where the FIPS preferences apply
 
 
 def managed(payload, expected):
@@ -35,18 +37,43 @@ def managed(payload, expected):
             stdout, stderr = proc.communicate(timeout=8)
             assert proc.returncode == 1, (proc.returncode, stdout, stderr)
             assert observed == expected, (observed, stdout, stderr)
-            return stderr
+            return stderr + stdout
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=8)
 
 
-resolve, failed = b"\x01\x01", b"\x01\x0a"
+resolve, failed = b"\x02\x01", b"\x02\x0a"  # channel version, then the message
 assert b"no usable display" in managed(json.dumps(BASE).encode(), [resolve, failed])
 assert b"invalid private Manager launch" in managed(json.dumps(dict(BASE, pin=SIGNER)).encode(), [failed])
 assert b"invalid private Manager launch" in managed(json.dumps(dict(BASE, address="127.0.0.1")).encode(), [failed])
-assert b"invalid private Manager launch" in managed(json.dumps(dict(BASE, v=2)).encode(), [failed])
+assert b"invalid private Manager launch" in managed(json.dumps(dict(BASE, v=1)).encode(), [failed])
+assert b"invalid private Manager launch" in managed(json.dumps(dict(BASE, v=3)).encode(), [failed])
+v1 = dict(BASE)
+del v1["fips"]
+assert b"invalid private Manager launch" in managed(json.dumps(v1).encode(), [failed])
+# The manager's FIPS preferences (md-yqcl.11): the client takes them as it
+# would take --fips-mode, --fips-stun and --fips-config.
+stun = ["stun:stun.example:3478"]
+out = managed(json.dumps(MESH).encode(), [resolve, failed])
+assert b"no usable display" in out and b"(embedded node)" not in out, out
+out = managed(json.dumps(dict(MESH, fips=dict(mode="embedded", stun=stun, config=""))).encode(), [resolve, failed])
+assert b"no usable display" in out and b"(embedded node)" in out, out
+out = managed(json.dumps(dict(MESH, fips=dict(mode="daemon", stun=[], config=""))).encode(), [resolve, failed])
+assert b"no usable display" in out and b"(embedded node)" not in out, out
+for refused in (dict(mode="embedded", stun=[], config=""),
+                dict(mode="embedded", stun=stun, config="/etc/fips.yaml"),
+                dict(mode="embedded", stun=["turn:x:1"], config=""),
+                dict(mode="embedded", stun=[], config="relative.yaml"),
+                dict(mode="daemon", stun=stun, config=""),
+                dict(mode="sideways", stun=[], config=""),
+                dict(mode="auto", stun=stun, config="", extra=1),
+                dict(mode="auto", stun="stun:x:1", config="")):
+    assert b"invalid private Manager launch" in managed(json.dumps(dict(MESH, fips=refused)).encode(), [failed]), refused
+# A direct route is plain TCP: never an embedded-node session.
+assert b"invalid private Manager launch" in managed(
+    json.dumps(dict(BASE, fips=dict(mode="embedded", stun=stun, config=""))).encode(), [failed])
 assert b"invalid private Manager launch" in managed(None, [failed])
 result = subprocess.run([CLIENT, "--managed-session-fd", "0"], check=False,
                         capture_output=True, timeout=8)
@@ -90,14 +117,14 @@ def cancel_after_display(crypto):
                         try:
                             parent.sendall(json.dumps(dict(BASE, signer=CLIENT_PK)).encode())
                             assert parent.recv(64) == resolve
-                            assert parent.recv(64) == b"\x01\x02"  # signer phase follows display initialization
+                            assert parent.recv(64) == b"\x02\x02"  # signer phase follows display initialization
                             assert seen.wait(8), "client never reached the real signer adapter"
                             if use_eof:
                                 # EOF in the child, but keep reading the outcome on our half.
                                 parent.shutdown(socket.SHUT_WR)
                             else:
-                                parent.sendall(b"\x01\x0c")  # CANCEL
-                            assert parent.recv(64) == b"\x01\x0b"  # CANCELLED, before releasing signer
+                                parent.sendall(b"\x02\x0c")  # CANCEL
+                            assert parent.recv(64) == b"\x02\x0b"  # CANCELLED, before releasing signer
                             release.set()
                             assert parent.recv(64) == b""
                             stdout, stderr = proc.communicate(timeout=8)

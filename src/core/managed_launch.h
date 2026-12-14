@@ -2,13 +2,20 @@
 #define MD_MANAGED_LAUNCH_H
 
 #include "identity_resolver.h"
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
-/* Private local channel. Only the client endpoint is inherited. Version 1
- * carries public configuration, never signer credentials: the child
- * restores the OS-backed client binding and verifies its public key. */
-#define MD_MANAGED_LAUNCH_VERSION 1
+/* Private local channel. Only the client endpoint is inherited. It carries
+ * public configuration, never signer credentials: the child restores the
+ * OS-backed client binding and verifies its public key. Version 2 adds the
+ * manager's FIPS preferences (md-yqcl.11); manager and client ship together,
+ * so a reader accepts its own version only. */
+#define MD_MANAGED_LAUNCH_VERSION 2
 #define MD_MANAGED_ADDRESS_MAX 8192
+#define MD_MANAGED_FIPS_STUN_MAX 8      /* MD_FIPS_EMBED_STUN_MAX */
+#define MD_MANAGED_FIPS_URL_MAX 255
+#define MD_MANAGED_FIPS_PATH_MAX 1023
 
 typedef struct {
     char address[MD_MANAGED_ADDRESS_MAX + 1];
@@ -19,7 +26,21 @@ typedef struct {
     size_t relay_count;
     uint16_t port;
     uint8_t capabilities; /* video is required; input and accessibility are opt-in */
+    /* How the client reaches the mesh, as --fips-mode, --fips-stun and
+     * --fips-config would say it. "" is the client's default (daemon).
+     * "embedded" needs STUN servers or a configuration file, never both;
+     * "auto" may carry either or neither. The configuration file is an
+     * absolute path. */
+    char fips_mode[12];
+    char fips_stun[MD_MANAGED_FIPS_STUN_MAX][MD_MANAGED_FIPS_URL_MAX + 1];
+    size_t fips_stun_count;
+    char fips_config[MD_MANAGED_FIPS_PATH_MAX + 1];
 } MdManagedLaunch;
+
+/* Whether the FIPS fields above are a combination the client accepts. */
+bool md_managed_launch_fips_valid(const MdManagedLaunch *);
+/* One STUN server, written stun:HOST:PORT (IPv6 hosts in brackets). */
+bool md_managed_fips_stun_valid(const char *url);
 
 typedef enum {
     MD_LAUNCH_RESOLVE = 1, MD_LAUNCH_SIGNER, MD_LAUNCH_RELAY,

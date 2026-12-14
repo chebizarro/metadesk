@@ -419,10 +419,20 @@ static int ssl_socket_fd(MdSocket fd) {
  * socket stays the stream's: the BIO never closes it. */
 static int nosig_fd(BIO *b) { return (int)(intptr_t)BIO_get_data(b); }
 
+/* A failed call asks for a retry on the transient errors OpenSSL's own
+ * socket BIO accepts (not only EAGAIN: a socket whose connect has just
+ * completed can still answer ENOTCONN). A read of 0 is the end of the stream
+ * whatever errno still holds from an earlier call: only a result below zero
+ * makes errno mean anything, and reading a leftover EAGAIN as "try again"
+ * would have the caller wait on a peer that has already hung up. */
 static int nosig_retry(BIO *b, ssize_t n, bool writing) {
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-        if (writing) BIO_set_retry_write(b);
-        else BIO_set_retry_read(b);
+    if (n < 0) {
+        if (BIO_sock_should_retry(-1)) {
+            if (writing) BIO_set_retry_write(b);
+            else BIO_set_retry_read(b);
+        }
+    } else if (n == 0 && !writing) {
+        BIO_set_flags(b, BIO_FLAGS_IN_EOF);
     }
     return (int)n;
 }
@@ -448,6 +458,8 @@ static long nosig_ctrl(BIO *b, int cmd, long num, void *ptr) {
     case BIO_C_GET_FD:
         if (ptr) *(int *)ptr = nosig_fd(b);
         return nosig_fd(b);
+    case BIO_CTRL_EOF:
+        return BIO_test_flags(b, BIO_FLAGS_IN_EOF) != 0;
     default:
         return 0;
     }
@@ -598,12 +610,26 @@ static int tls_handshake(SSL *ssl, MdSocket fd, bool server, uint32_t timeout_ms
         (timeout_ms ? timeout_ms : MD_SESSION_BIND_TIMEOUT_MS);
     for (;;) {
         ERR_clear_error();
+        errno = 0;
         int rc = server ? SSL_accept(ssl) : SSL_connect(ssl);
         if (rc == 1) return 0;
+        int saved = errno;
         int err = SSL_get_error(ssl, rc);
-        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) return -1;
+        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+            /* Say why: the callers only know that it failed. */
+            unsigned long code = ERR_peek_last_error();
+            const char *reason = code ? ERR_reason_error_string(code) : NULL;
+            if (!reason) {
+                if (err == SSL_ERROR_SYSCALL && saved) reason = strerror(saved);
+                else if (err == SSL_ERROR_SYSCALL || err == SSL_ERROR_ZERO_RETURN)
+                    reason = "the connection ended";
+                else reason = "no reason given";
+            }
+            MD_LOG_W("TLS handshake stopped: %s", reason);
+            return -1;
+        }
         uint64_t now = md_monotonic_ns() / 1000000u;
-        if (now >= deadline) return -1;
+        if (now >= deadline) { MD_LOG_W("TLS handshake stopped: timed out"); return -1; }
         uint64_t left = deadline - now;
         MdPollFd pfd = { .fd = fd,
             .events = err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT };

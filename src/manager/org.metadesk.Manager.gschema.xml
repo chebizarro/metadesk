@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.metadesk.Manager" path="/org/metadesk/Manager/">
+    <key name="fips-mode" type="s">
+      <choices>
+        <choice value="daemon"/>
+        <choice value="embedded"/>
+        <choice value="auto"/>
+      </choices>
+      <default>'daemon'</default>
+      <summary>How sessions reach the FIPS mesh</summary>
+      <description>daemon: the fipsd service and its network adapter. embedded: a node inside Metadesk itself, which needs no service or administrator rights. auto: the service if it is running, otherwise the embedded node.</description>
+    </key>
+    <key name="fips-stun-servers" type="as">
+      <default>[]</default>
+      <summary>STUN servers for the embedded node</summary>
+      <description>Servers (stun:HOST:PORT) the embedded node asks for this computer's public address so that the other side can find it. Each server sees this computer's IP address. None is used unless listed here.</description>
+    </key>
+    <key name="fips-config" type="s">
+      <default>''</default>
+      <summary>Configuration file for the embedded node</summary>
+      <description>Absolute path of a fipsd YAML file that replaces the built-in configuration, for listed peers or other transports. It cannot be combined with STUN servers.</description>
+    </key>
+  </schema>
+</schemalist>
