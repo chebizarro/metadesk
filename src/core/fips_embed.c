@@ -36,32 +36,126 @@ static char *read_config(const char *path) {
     return text;
 }
 
-MdFipsEmbed *md_fips_embed_open(const char *role, const char *config_path,
-                                const char *state_dir, char *err, size_t err_len) {
-    if (err && err_len) err[0] = '\0';
-    if (!md_fips_embed_supported())
-        return md_fips_embed_start(NULL, err, err_len);
-    if (!config_path) {
-        if (err && err_len)
-            snprintf(err, err_len, "embedded FIPS mode needs --fips-config FILE "
-                     "(fipsd YAML: transports, peers, node.rendezvous)");
+/* A URL that can sit inside a single-quoted YAML scalar unchanged. */
+static bool plain_url(const char *url, const char *const *schemes) {
+    if (!url) return false;
+    size_t n = strlen(url), skip = 0;
+    for (; *schemes; ++schemes)
+        if (!strncmp(url, *schemes, strlen(*schemes))) skip = strlen(*schemes);
+    if (!skip || n == skip || n > 255) return false;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)url[i];
+        bool alnum = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        if (!alnum && !strchr(".:/-_[]%@~+=?&", c)) return false;
+    }
+    return true;
+}
+
+static bool yaml_list(char *out, size_t cap, size_t *used, const char *key,
+                      const char *const *urls, size_t count) {
+    int n = snprintf(out + *used, cap - *used, "      %s: [", key);
+    for (size_t i = 0; n >= 0 && (size_t)n < cap - *used && i <= count; ++i) {
+        *used += (size_t)n;
+        n = i < count ? snprintf(out + *used, cap - *used, "%s'%s'", i ? ", " : "", urls[i])
+                      : snprintf(out + *used, cap - *used, "]\n");
+    }
+    if (n < 0 || (size_t)n >= cap - *used) return false;
+    *used += (size_t)n;
+    return true;
+}
+
+char *md_fips_embed_default_yaml(const char *const *relays, size_t relay_count,
+                                 const char *const *stun, size_t stun_count,
+                                 char *err, size_t err_len) {
+    static const char *const relay_schemes[] = { "wss://", "ws://", NULL };
+    static const char *const stun_schemes[] = { "stun:", NULL };
+    const char *why = NULL, *bad = "";
+    if (!relays || !relay_count) why = "the embedded FIPS node needs a relay to meet its counterpart on";
+    else if (!stun || !stun_count)
+        why = "the embedded FIPS node needs --fips-stun stun:HOST:PORT to learn the address it "
+              "advertises (none is built in), or --fips-config FILE";
+    else if (relay_count > MD_FIPS_EMBED_RELAYS_MAX || stun_count > MD_FIPS_EMBED_STUN_MAX)
+        why = "too many relays or STUN servers for the embedded FIPS node";
+    for (size_t i = 0; !why && i < relay_count; ++i)
+        if (!plain_url(relays[i], relay_schemes)) { why = "not a ws:// or wss:// relay URL: "; bad = relays[i] ? relays[i] : ""; }
+    for (size_t i = 0; !why && i < stun_count; ++i)
+        if (!plain_url(stun[i], stun_schemes)) { why = "not a stun:HOST:PORT server: "; bad = stun[i] ? stun[i] : ""; }
+    size_t cap = 512 + (relay_count * 2 + stun_count) * 260, used = 0;
+    char *yaml = why ? NULL : malloc(cap);
+    if (!yaml) {
+        if (err && err_len) snprintf(err, err_len, "%s%.200s", why ? why : "out of memory", bad);
+        errno = why ? EINVAL : ENOMEM;
+        return NULL;
+    }
+    /* policy configured_only with no peers: nobody is answered until
+     * md_fips_embed_admit() names the session's counterpart. Every list is
+     * written out, because fipsd's own defaults name public servers.
+     * share_local_candidates lets two nodes behind one NAT meet directly. */
+    int n = snprintf(yaml, cap,
+                     "node:\n"
+                     "  rendezvous:\n"
+                     "    nostr:\n"
+                     "      enabled: true\n"
+                     "      policy: configured_only\n"
+                     "      advertise: true\n"
+                     "      share_local_candidates: true\n");
+    bool ok = n > 0 && (size_t)n < cap;
+    if (ok) used = (size_t)n;
+    ok = ok && yaml_list(yaml, cap, &used, "advert_relays", relays, relay_count) &&
+         yaml_list(yaml, cap, &used, "dm_relays", relays, relay_count) &&
+         yaml_list(yaml, cap, &used, "stun_servers", stun, stun_count);
+    if (ok) {
+        n = snprintf(yaml + used, cap - used,
+                     "transports:\n  udp: {bind_addr: '0.0.0.0:0', advertise_on_nostr: true}\n");
+        ok = n > 0 && (size_t)n < cap - used;
+    }
+    if (!ok) {
+        free(yaml);
+        if (err && err_len) snprintf(err, err_len, "embedded FIPS node configuration too long");
         errno = EINVAL;
         return NULL;
     }
-    char *default_dir = state_dir ? NULL : md_fips_node_default_dir(role);
-    const char *dir = state_dir ? state_dir : default_dir;
+    return yaml;
+}
+
+MdFipsEmbed *md_fips_embed_open(const MdFipsEmbedOpen *open, char *err, size_t err_len) {
+    if (err && err_len) err[0] = '\0';
+    if (!md_fips_embed_supported())
+        return md_fips_embed_start(NULL, err, err_len);
+    if (!open || !open->role) {
+        if (err && err_len) snprintf(err, err_len, "no role for the embedded FIPS node");
+        errno = EINVAL;
+        return NULL;
+    }
+    const char *role = open->role, *config_path = open->config_path;
+#ifdef _WIN32
+    /* libfipsnode has no relay rendezvous on Windows yet: the built-in
+     * configuration would start a node that can meet nobody. */
+    if (!config_path) {
+        if (err && err_len)
+            snprintf(err, err_len, "the embedded FIPS node cannot find peers through relays on Windows "
+                     "yet; give it --fips-config FILE with the peers listed");
+        errno = ENOTSUP;
+        return NULL;
+    }
+#endif
+    char *default_dir = open->state_dir ? NULL : md_fips_node_default_dir(role);
+    const char *dir = open->state_dir ? open->state_dir : default_dir;
     char *yaml = NULL;
     uint8_t key[MD_FIPS_NODE_KEY_LEN];
     MdFipsNodeKeyInfo key_info = {0};
     MdFipsEmbed *node = NULL;
     int saved = EINVAL;
     if (!dir) {
-        if (err && err_len) snprintf(err, err_len, "no state directory for the %s node",
-                                     role ? role : "embedded");
-    } else if (!(yaml = read_config(config_path))) {
+        if (err && err_len) snprintf(err, err_len, "no state directory for the %s node", role);
+    } else if (config_path && !(yaml = read_config(config_path))) {
         saved = errno;
         if (err && err_len)
             snprintf(err, err_len, "cannot read %s: %s", config_path, strerror(saved));
+    } else if (!config_path &&
+               !(yaml = md_fips_embed_default_yaml(open->relays, open->relay_count, open->stun_servers,
+                                                   open->stun_count, err, err_len))) {
+        saved = errno;
     } else if (md_fips_node_key_open(role, dir, key, &key_info, err, err_len) != 0) {
         saved = EACCES;
     } else {
@@ -99,6 +193,11 @@ MdFipsEmbed *md_fips_embed_start(const MdFipsEmbedConfig *config,
 }
 
 void md_fips_embed_stop(MdFipsEmbed *node) { (void)node; }
+
+int md_fips_embed_admit(MdFipsEmbed *node, const char *npub) {
+    (void)node;
+    return npub ? ENOTSUP : 0;
+}
 
 int md_fips_embed_identity(MdFipsEmbed *node,
                            char npub[MD_FIPS_EMBED_NPUB_MAX],
@@ -138,6 +237,9 @@ MdStreamServer *md_fips_embed_listen(MdFipsEmbed *node, uint16_t port,
 #else /* MD_HAVE_FIPS_EMBED */
 
 #include <fips/node.h>
+#if FIPS_NODE_ABI_VERSION < 3
+#error "libfipsnode with ABI 3 (fips_node_peer_add) or newer is required"
+#endif
 #include <pthread.h>
 
 #include "log.h"
@@ -148,6 +250,7 @@ MdStreamServer *md_fips_embed_listen(MdFipsEmbed *node, uint16_t port,
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <time.h>
 #endif
 
 struct MdFipsEmbed {
@@ -156,6 +259,9 @@ struct MdFipsEmbed {
     /* The node has one event queue. Waiters take turns as its reader: two
      * at once could each consume the wake-up the other was waiting for. */
     pthread_mutex_t wait_mu;
+    /* The runtime peer named by md_fips_embed_admit(), or "". */
+    pthread_mutex_t admit_mu;
+    char admitted[MD_FIPS_EMBED_NPUB_MAX];
 };
 
 bool md_fips_embed_supported(void) { return true; }
@@ -193,6 +299,13 @@ MdFipsEmbed *md_fips_embed_start(const MdFipsEmbedConfig *config,
     MdFipsEmbed *e = calloc(1, sizeof(*e));
     if (!e || pthread_mutex_init(&e->wait_mu, NULL) != 0) {
         free(e);
+        e = NULL;
+    } else if (pthread_mutex_init(&e->admit_mu, NULL) != 0) {
+        pthread_mutex_destroy(&e->wait_mu);
+        free(e);
+        e = NULL;
+    }
+    if (!e) {
         set_err(err, err_len, "allocate", ENOMEM, NULL);
         errno = ENOMEM;
         return NULL;
@@ -206,7 +319,7 @@ MdFipsEmbed *md_fips_embed_start(const MdFipsEmbedConfig *config,
     if (!r) r = fips_node_config_set_yaml(cfg, config->yaml, 0);
     if (!r && config->secret_key) r = fips_node_config_set_secret_key(cfg, config->secret_key);
     if (!r && config->state_dir) r = fips_node_config_set_state_dir(cfg, config->state_dir);
-    if (!r) r = fips_node_config_set_log(cfg, embed_log, NULL, FIPS_LOG_INFO);
+    if (!r) r = fips_node_config_set_log(cfg, embed_log, NULL, md_log_level() >= MD_LOG_DEBUG ? FIPS_LOG_DEBUG : FIPS_LOG_INFO);
     if (!r && (r = fips_node_create(cfg, &e->node, detail, sizeof(detail)))) step = "create";
     fips_node_config_free(cfg);
     if (!r && (r = fips_node_event_fd(e->node, &e->event_fd))) step = "event descriptor";
@@ -215,6 +328,7 @@ MdFipsEmbed *md_fips_embed_start(const MdFipsEmbedConfig *config,
         set_err(err, err_len, step, r, detail);
         fips_node_destroy(e->node);
         pthread_mutex_destroy(&e->wait_mu);
+        pthread_mutex_destroy(&e->admit_mu);
         free(e);
         errno = r;
         return NULL;
@@ -233,7 +347,46 @@ void md_fips_embed_stop(MdFipsEmbed *e) {
     fips_node_stop(e->node, FIPS_NODE_STOP_GRACEFUL);
     fips_node_destroy(e->node);
     pthread_mutex_destroy(&e->wait_mu);
+    pthread_mutex_destroy(&e->admit_mu);
     free(e);
+}
+
+static void pause_ms(unsigned ms) {
+#ifdef _WIN32
+    Sleep(ms);
+#else
+    struct timespec t = { .tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000L };
+    while (nanosleep(&t, &t) != 0 && errno == EINTR) {}
+#endif
+}
+
+int md_fips_embed_admit(MdFipsEmbed *e, const char *npub) {
+    if (!e) return npub ? EINVAL : 0;
+    if (npub && (!npub[0] || strlen(npub) >= MD_FIPS_EMBED_NPUB_MAX)) return EINVAL;
+    pthread_mutex_lock(&e->admit_mu);
+    int r = 0;
+    if (e->admitted[0] && (!npub || strcmp(npub, e->admitted))) {
+        /* EAGAIN: the node's command queue is full, which its own thread
+         * clears in moments. A release must not be lost to that, so ask
+         * again for up to a second before giving up. */
+        for (int attempt = 0; (r = fips_node_peer_remove(e->node, e->admitted)) == EAGAIN && attempt < 20; ++attempt)
+            pause_ms(50);
+        if (!r) {
+            MD_LOG_I("released node %.12s...", e->admitted);
+            e->admitted[0] = '\0';
+        }
+    }
+    if (!r && npub && !e->admitted[0]) {
+        r = fips_node_peer_add(e->node, npub, 0);
+        if (!r) {
+            snprintf(e->admitted, sizeof(e->admitted), "%s", npub);
+            MD_LOG_I("admitted node %.12s...", npub);
+        } else if (r == ENOTSUP) {
+            r = 0; /* no rendezvous: the configuration's peers are all there is */
+        }
+    }
+    pthread_mutex_unlock(&e->admit_mu);
+    return r;
 }
 
 int md_fips_embed_identity(MdFipsEmbed *e,

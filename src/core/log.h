@@ -35,6 +35,8 @@ void md_log_set_sink(MdLogSink sink, void *userdata);
 /* Minimum level emitted (default: MD_LOG_INFO; MD_LOG_LEVEL env var
  * overrides at first emit: error/warn/info/debug). */
 void md_log_set_level(MdLogLevel level);
+/* The minimum level in effect. */
+MdLogLevel md_log_level(void);
 
 void md_log_emit(MdLogLevel level, const char *tag, const char *fmt, ...)
 #if defined(__GNUC__)

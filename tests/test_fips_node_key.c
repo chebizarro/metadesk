@@ -5,10 +5,12 @@
  * stable across loads, and refused rather than replaced when its storage is
  * not private.
  */
+#include "fips_embed.h"
 #include "fips_node_key.h"
 #include "md_test.h"
 
 #include <pthread.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -46,6 +48,65 @@ static void make_root(void) {
 
 static void path_in(char *out, size_t len, const char *name) {
     snprintf(out, len, "%s" SEP "%s", g_root, name);
+}
+
+/* The built-in node configuration (md-yqcl.3): answers nobody by itself, and
+ * names only the servers it was given. */
+static void test_default_config(void) {
+    const char *relays[] = { "wss://relay.example/path", "ws://127.0.0.1:7777" };
+    const char *stun[] = { "stun:stun.example:3478" };
+    char err[256] = "x";
+    char *yaml = md_fips_embed_default_yaml(relays, 2, stun, 1, err, sizeof(err));
+    MD_CHECK(yaml != NULL);
+    if (yaml) {
+        MD_CHECK(strstr(yaml, "      policy: configured_only\n") != NULL);
+        MD_CHECK(strstr(yaml, "      enabled: true\n") != NULL);
+        MD_CHECK(strstr(yaml, "      advert_relays: ['wss://relay.example/path', 'ws://127.0.0.1:7777']\n") != NULL);
+        MD_CHECK(strstr(yaml, "      dm_relays: ['wss://relay.example/path', 'ws://127.0.0.1:7777']\n") != NULL);
+        MD_CHECK(strstr(yaml, "      stun_servers: ['stun:stun.example:3478']\n") != NULL);
+        MD_CHECK(strstr(yaml, "advertise_on_nostr: true") != NULL);
+        MD_CHECK(!strstr(yaml, "peers") && !strstr(yaml, "open") && !strstr(yaml, "identity"));
+        /* Nothing metadesk was not given: fipsd's defaults name public servers. */
+        MD_CHECK(!strstr(yaml, "nos.lol") && !strstr(yaml, "google") && !strstr(yaml, "cloudflare"));
+    }
+    free(yaml);
+
+    struct { const char *relay, *stun; size_t relays, stuns; const char *why; } bad[] = {
+        { "wss://relay.example", "stun:s:1", 0, 1, "needs a relay" },
+        { "wss://relay.example", "stun:s:1", 1, 0, "--fips-stun" },
+        { "https://relay.example", "stun:s:1", 1, 1, "not a ws:// or wss:// relay URL" },
+        { "wss://", "stun:s:1", 1, 1, "not a ws:// or wss:// relay URL" },
+        { "wss://relay.example', 'wss://other", "stun:s:1", 1, 1, "not a ws:// or wss:// relay URL" },
+        { "wss://relay.example\npeers: []", "stun:s:1", 1, 1, "not a ws:// or wss:// relay URL" },
+        { "wss://relay.example", "turn:s:1", 1, 1, "not a stun:HOST:PORT server" },
+        { "wss://relay.example", "stun:s:1 #", 1, 1, "not a stun:HOST:PORT server" },
+        { "wss://relay.example", "stun:", 1, 1, "not a stun:HOST:PORT server" },
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        errno = 0;
+        err[0] = '\0';
+        yaml = md_fips_embed_default_yaml(&bad[i].relay, bad[i].relays, &bad[i].stun, bad[i].stuns,
+                                          err, sizeof(err));
+        MD_CHECK_MSG(yaml == NULL && errno == EINVAL && strstr(err, bad[i].why) != NULL, bad[i].why);
+        free(yaml);
+    }
+    const char *many[MD_FIPS_EMBED_STUN_MAX + 1];
+    for (size_t i = 0; i <= MD_FIPS_EMBED_STUN_MAX; ++i) many[i] = "stun:s:1";
+    MD_CHECK(md_fips_embed_default_yaml(relays, 1, many, MD_FIPS_EMBED_STUN_MAX + 1, err, sizeof(err)) == NULL);
+    yaml = md_fips_embed_default_yaml(relays, 1, many, MD_FIPS_EMBED_STUN_MAX, NULL, 0);
+    MD_CHECK(yaml != NULL);
+    free(yaml);
+#ifdef _WIN32
+    /* No relay rendezvous on Windows yet: the built-in configuration is
+     * refused before any node state is created. */
+    MdFipsEmbedOpen open = { .role = "host", .state_dir = "Z:\\nowhere\\md-yqcl", .relays = relays,
+                             .relay_count = 1, .stun_servers = stun, .stun_count = 1 };
+    errno = 0;
+    MD_CHECK(md_fips_embed_open(&open, err, sizeof(err)) == NULL && errno == ENOTSUP);
+#endif
+    /* Releasing a node that was never started is nothing to do. */
+    MD_CHECK(md_fips_embed_admit(NULL, NULL) == 0);
+    MD_CHECK(md_fips_embed_admit(NULL, "npub1x") != 0);
 }
 
 static void test_default_dir(void) {
@@ -373,6 +434,7 @@ int main(int argc, char **argv) {
     }
 #endif
     MD_CHECK(g_root[0] != '\0');
+    test_default_config();
     test_default_dir();
     test_create_and_reload();
 #ifndef _WIN32

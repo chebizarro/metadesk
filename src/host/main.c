@@ -72,6 +72,7 @@ typedef struct {
     /* Embedded FIPS node this host listens on, named in each acceptance DM;
      * "" when streams arrive some other way (TUN daemon, direct TCP). */
     char          fips_node[MD_SESSION_FIPS_NODE_MAX];
+    MdFipsEmbed  *fips_embed;  /* that node, or NULL; outlives every use here */
     MdStream     *client;
     pthread_mutex_t client_mu;  /* protects client pointer lifetime */
     MdAgent      *agent;
@@ -221,6 +222,11 @@ static void host_rearm_request(HostCtx *ctx) {
     md_session_reset(ctx->session);
     ctx->session_requested = 0;
     pthread_mutex_unlock(&g_host_request_mu);
+    /* The negotiation or session is over: stop answering its node. If the
+     * node cannot take that now, the next acceptance does it first. */
+    int released = md_fips_embed_admit(ctx->fips_embed, NULL);
+    if (released) fprintf(stderr, "host: embedded FIPS node still answers the last client node: %s\n",
+                          strerror(released));
 }
 
 /* Caller holds g_host_request_mu. Remember every admitted ID, including
@@ -714,6 +720,18 @@ static int host_publish_session_accept(HostCtx *ctx, MdAccountBinding *owner) {
     memcpy(acc.request_id, ctx->pending_req.request_id, sizeof(acc.request_id));
     memcpy(acc.tls_cert_sha256, ctx->tls_cert_sha256, sizeof(acc.tls_cert_sha256));
     memcpy(acc.fips_node, ctx->fips_node, sizeof(acc.fips_node));
+    /* Before the client can read the acceptance, answer the node it named,
+     * and only that one: this also releases a node an earlier release left
+     * behind. A client behind an external daemon names none; its node is
+     * reachable only through the peers this node's configuration lists
+     * (md-yqcl.4). */
+    int admitted = md_fips_embed_admit(ctx->fips_embed,
+        ctx->pending_req.fips_node[0] ? ctx->pending_req.fips_node : NULL);
+    if (admitted) {
+        fprintf(stderr, "host: embedded FIPS node cannot admit the client's node: %s\n", strerror(admitted));
+        OPENSSL_cleanse(acc.stream_token, sizeof(acc.stream_token));
+        return -1;
+    }
     char *json = md_session_accept_to_json(&acc);
     OPENSSL_cleanse(acc.stream_token, sizeof(acc.stream_token));
     if (!json) return -1;
@@ -970,8 +988,11 @@ static void usage(const char *argv0) {
     fprintf(stderr, "  --fips-control PATH  FIPS daemon control socket override\n");
     fprintf(stderr, "  --fips-mode MODE     daemon (default: external fipsd and its TUN) or\n");
     fprintf(stderr, "                       embedded (in-process node, no daemon or privileges)\n");
-    fprintf(stderr, "  --fips-config FILE   fipsd YAML for the embedded node (transports, peers,\n");
-    fprintf(stderr, "                       node.rendezvous); required with --fips-mode embedded\n");
+    fprintf(stderr, "  --fips-stun URL      With --fips-mode embedded: stun:HOST:PORT server the node\n");
+    fprintf(stderr, "                       asks for its public address (repeatable). It then meets\n");
+    fprintf(stderr, "                       each session's client node through the --relay relays\n");
+    fprintf(stderr, "  --fips-config FILE   fipsd YAML for the embedded node instead of --fips-stun\n");
+    fprintf(stderr, "                       (transports, peers, node.rendezvous)\n");
     fprintf(stderr, "  --fips-ready-timeout MS  Peer readiness timeout (default: 10000)\n");
     fprintf(stderr, "\nSigner options (choose one):\n");
     fprintf(stderr, "  --bunker URI     NIP-46 Nostr Connect bunker URI\n");
@@ -1353,6 +1374,8 @@ static int host_run(int argc, char **argv) {
     const char *fips_control_socket = NULL;
     const char *fips_mode = "daemon";
     const char *fips_config = NULL;
+    const char *fips_stun[MD_FIPS_EMBED_STUN_MAX];
+    size_t fips_stun_count = 0;
     bool use_dbus_signer = false;
     bool auto_signer = false;
     bool use_socket_signer = false;
@@ -1394,7 +1417,8 @@ static int host_run(int argc, char **argv) {
             strcmp(argv[i], "--bunker") == 0 || strcmp(argv[i], "--dbus-signer") == 0 ||
             strcmp(argv[i], "--socket-signer") == 0 || strcmp(argv[i], "--auto-signer") == 0 ||
             strcmp(argv[i], "--fips-control") == 0 || strcmp(argv[i], "--fips-ready-timeout") == 0 ||
-            strcmp(argv[i], "--fips-mode") == 0 || strcmp(argv[i], "--fips-config") == 0)
+            strcmp(argv[i], "--fips-mode") == 0 || strcmp(argv[i], "--fips-config") == 0 ||
+            strcmp(argv[i], "--fips-stun") == 0)
             signaling_option = true;
         if (strcmp(argv[i], "--port") == 0 && i + 1 < argc)
             port = (uint16_t)atoi(argv[++i]);
@@ -1489,6 +1513,13 @@ static int host_run(int argc, char **argv) {
             fips_mode = argv[++i];
         else if (strcmp(argv[i], "--fips-config") == 0 && i + 1 < argc)
             fips_config = argv[++i];
+        else if (strcmp(argv[i], "--fips-stun") == 0 && i + 1 < argc) {
+            if (fips_stun_count == MD_FIPS_EMBED_STUN_MAX) {
+                fprintf(stderr, "ERROR: at most %d --fips-stun servers\n", MD_FIPS_EMBED_STUN_MAX);
+                return 1;
+            }
+            fips_stun[fips_stun_count++] = argv[++i];
+        }
         else if (strcmp(argv[i], "--fips-ready-timeout") == 0 && i + 1 < argc)
             fips_ready_timeout_ms = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--bunker") == 0 && i + 1 < argc)
@@ -1716,10 +1747,10 @@ static int host_run(int argc, char **argv) {
         return 1;
     }
     bool fips_embedded = !strcmp(fips_mode, "embedded");
-    if ((!fips_embedded && strcmp(fips_mode, "daemon")) || (fips_config && !fips_embedded) ||
-        (fips_embedded && (bind_addr || fips_control_socket || !fips_config))) {
-        fprintf(stderr, "ERROR: --fips-mode is daemon or embedded; embedded needs --fips-config FILE "
-                        "and excludes --bind and --fips-control\n");
+    if ((!fips_embedded && (strcmp(fips_mode, "daemon") || fips_config || fips_stun_count)) ||
+        (fips_embedded && (bind_addr || fips_control_socket || !fips_config == !fips_stun_count))) {
+        fprintf(stderr, "ERROR: --fips-mode is daemon or embedded; embedded needs --fips-stun URL or "
+                        "--fips-config FILE (not both) and excludes --bind and --fips-control\n");
         md_signer_destroy(signer);
         md_account_startup_clear(&account);
         return 1;
@@ -1840,13 +1871,20 @@ static int host_run(int argc, char **argv) {
     MdFipsEmbed *fips_node = NULL;
     if (fips_embedded) {
         char fips_err[256];
-        fips_node = md_fips_embed_open("host", fips_config, NULL, fips_err, sizeof(fips_err));
+        /* The node meets its counterparts on the relays signaling uses. */
+        if (relay_count == 0) relay_urls[relay_count++] = MD_DEFAULT_RELAY;
+        MdFipsEmbedOpen open = { .role = "host", .config_path = fips_config,
+                                 .relays = relay_urls, .relay_count = (size_t)relay_count,
+                                 .stun_servers = fips_stun, .stun_count = fips_stun_count };
+        fips_node = md_fips_embed_open(&open, fips_err, sizeof(fips_err));
         if (!fips_node || md_fips_embed_identity(fips_node, ctx.fips_node, NULL) != 0) {
             fprintf(stderr, "ERROR: embedded FIPS node failed to start: %s\n",
                     fips_node ? "no identity" : fips_err);
             goto signaling_failed;
         }
-        printf("host: embedded FIPS node %s\n", ctx.fips_node);
+        ctx.fips_embed = fips_node;
+        printf("host: embedded FIPS node %s (%s)\n", ctx.fips_node,
+               fips_config ? "configured by --fips-config" : "meets each session's client node over the relays");
     }
     if (signer) {
         if (relay_count == 0) {

@@ -35,6 +35,11 @@ void md_log_set_level(MdLogLevel level) {
     g_level = level;
 }
 
+MdLogLevel md_log_level(void) {
+    init_level_from_env();
+    return g_level;
+}
+
 static void default_sink(MdLogLevel level, const char *tag,
                          const char *message, void *userdata) {
     (void)userdata;

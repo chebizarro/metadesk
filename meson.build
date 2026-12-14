@@ -1368,6 +1368,12 @@ if dep_fipsnode.found() and enable_nip5f and enable_client and (host_os == 'linu
     args : [files('tests/fips_embed_session.py'), metadesk_host, metadesk_client,
             access_signer_fixture, test_fips_embed],
     timeout : 120, is_parallel : false)
+  # The same pair with no node configuration: only a STUN server (a loopback
+  # responder here), meeting through the private relay.
+  test('embedded FIPS session by relay rendezvous', accounts_python,
+    args : [files('tests/fips_embed_session.py'), metadesk_host, metadesk_client,
+            access_signer_fixture, test_fips_embed, 'rendezvous'],
+    timeout : 180, is_parallel : false)
 endif
 test('session correlation retaining private relay', find_program('python3'),
   args : [files('tests/test_session_history.py'), test_host_binding],

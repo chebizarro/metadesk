@@ -88,7 +88,8 @@ class Peer(socketserver.StreamRequestHandler):
                 k, v = line.decode().split(":", 1)
                 headers[k.lower()] = v.strip()
             if "sec-websocket-key" not in headers:
-                body = json.dumps({"supported_nips": [1, 4, 11, 46], "name": "private-md70v3"}).encode()
+                body = json.dumps({"supported_nips": getattr(self.server, "supported_nips", [1, 4, 11, 46]),
+                                   "name": "private-md70v3"}).encode()
                 self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/nostr+json\r\nContent-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
                 return
             gate = getattr(self.server, "handshake_gate", None)

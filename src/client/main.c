@@ -459,8 +459,11 @@ static void usage(const char *argv0) {
     fprintf(stderr, "  --fips-control PATH  FIPS daemon control socket override\n");
     fprintf(stderr, "  --fips-mode MODE     daemon (default: external fipsd and its TUN) or\n");
     fprintf(stderr, "                       embedded (in-process node, no daemon or privileges)\n");
-    fprintf(stderr, "  --fips-config FILE   fipsd YAML for the embedded node (transports, peers,\n");
-    fprintf(stderr, "                       node.rendezvous); required with --fips-mode embedded\n");
+    fprintf(stderr, "  --fips-stun URL      With --fips-mode embedded: stun:HOST:PORT server the node\n");
+    fprintf(stderr, "                       asks for its public address (repeatable). It then meets\n");
+    fprintf(stderr, "                       the host's node through the --relay relays\n");
+    fprintf(stderr, "  --fips-config FILE   fipsd YAML for the embedded node instead of --fips-stun\n");
+    fprintf(stderr, "                       (transports, peers, node.rendezvous)\n");
     fprintf(stderr, "\nSigner options (choose one):\n");
     fprintf(stderr, "  --bunker URI       NIP-46 Nostr Connect bunker URI\n");
     fprintf(stderr, "  --dbus-signer      Use NIP-55L D-Bus signer daemon\n");
@@ -553,6 +556,11 @@ static void reset_session_accept_state(ClientCtx *ctx) {
     memset(&ctx->pending_req, 0, sizeof(ctx->pending_req));
     ctx->tls_cert_sha256[0] = '\0';
     ctx->host_fips_node[0] = '\0';
+    /* The session or negotiation is over: stop answering the host's node. If
+     * the node cannot take that now, the next acceptance does it first. */
+    int released = md_fips_embed_admit(g_fips_node, NULL);
+    if (released) fprintf(stderr, "client: embedded FIPS node still answers the last host node: %s\n",
+                          strerror(released));
     ctx->accepted_session_id[0] = '\0';
     OPENSSL_cleanse(ctx->stream_token, sizeof(ctx->stream_token));
     ctx->granted_caps = 0;
@@ -930,6 +938,13 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
         if (!ctx->host_fips_node[0]) {
             fprintf(stderr, "ERROR: host acceptance names no embedded FIPS node; the host is not in "
                             "--fips-mode embedded (use --fips-mode daemon or --host for it)\n");
+            OPENSSL_cleanse(ctx->stream_token, sizeof(ctx->stream_token));
+            return NULL;
+        }
+        /* Meet that node, and only that one, over the rendezvous. */
+        int admitted = md_fips_embed_admit(g_fips_node, ctx->host_fips_node);
+        if (admitted) {
+            fprintf(stderr, "ERROR: embedded FIPS node cannot admit the host's node: %s\n", strerror(admitted));
             OPENSSL_cleanse(ctx->stream_token, sizeof(ctx->stream_token));
             return NULL;
         }
@@ -1562,6 +1577,8 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
     const char *socket_path = NULL;
     const char *fips_control_socket = NULL;
     const char *fips_mode = "daemon", *fips_config = NULL;
+    const char *fips_stun[MD_FIPS_EMBED_STUN_MAX];
+    size_t fips_stun_count = 0;
     bool use_dbus_signer = false;
     bool auto_signer = false;
     bool use_socket_signer = false;
@@ -1626,6 +1643,13 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             fips_mode = argv[++i];
         else if (strcmp(argv[i], "--fips-config") == 0 && i + 1 < argc)
             fips_config = argv[++i];
+        else if (strcmp(argv[i], "--fips-stun") == 0 && i + 1 < argc) {
+            if (fips_stun_count == MD_FIPS_EMBED_STUN_MAX) {
+                fprintf(stderr, "ERROR: at most %d --fips-stun servers\n", MD_FIPS_EMBED_STUN_MAX);
+                return 1;
+            }
+            fips_stun[fips_stun_count++] = argv[++i];
+        }
         else if (strcmp(argv[i], "--host") == 0) {
             if (host || i + 1 >= argc || argv[i + 1][0] == '-' || !argv[i + 1][0]) {
                 fprintf(stderr, "ERROR: --host requires one address (port via --port)\n");
@@ -1718,10 +1742,10 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
     npub = *canonical_npub;
 
     bool fips_embedded = !strcmp(fips_mode, "embedded");
-    if ((!fips_embedded && strcmp(fips_mode, "daemon")) || (fips_config && !fips_embedded) ||
-        (fips_embedded && (host || fips_control_socket || !fips_config))) {
-        fprintf(stderr, "ERROR: --fips-mode is daemon or embedded; embedded needs --fips-config FILE "
-                        "and excludes --host and --fips-control\n");
+    if ((!fips_embedded && (strcmp(fips_mode, "daemon") || fips_config || fips_stun_count)) ||
+        (fips_embedded && (host || fips_control_socket || !fips_config == !fips_stun_count))) {
+        fprintf(stderr, "ERROR: --fips-mode is daemon or embedded; embedded needs --fips-stun URL or "
+                        "--fips-config FILE (not both) and excludes --host and --fips-control\n");
         return 1;
     }
 
@@ -1809,7 +1833,10 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
     }
     if (fips_embedded) {
         char fips_err[256], node_npub[MD_FIPS_EMBED_NPUB_MAX] = "";
-        g_fips_node = md_fips_embed_open("client", fips_config, NULL, fips_err, sizeof(fips_err));
+        MdFipsEmbedOpen open = { .role = "client", .config_path = fips_config,
+                                 .relays = relay_urls, .relay_count = (size_t)relay_count,
+                                 .stun_servers = fips_stun, .stun_count = fips_stun_count };
+        g_fips_node = md_fips_embed_open(&open, fips_err, sizeof(fips_err));
         if (!g_fips_node || md_fips_embed_identity(g_fips_node, node_npub, NULL) != 0) {
             fprintf(stderr, "ERROR: embedded FIPS node failed to start: %s\n",
                     g_fips_node ? "no identity" : fips_err);

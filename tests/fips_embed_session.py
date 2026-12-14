@@ -4,21 +4,28 @@
 Private NIP-17 relay and socket signers as in direct_ip_session.py; the stream
 runs between two in-process nodes peered over loopback UDP. No fipsd, TUN,
 privileges, public relay, keyring, capture or input.
-Run: fips_embed_session.py HOST CLIENT CRYPTO TEST_FIPS_EMBED
+Run: fips_embed_session.py HOST CLIENT CRYPTO TEST_FIPS_EMBED [rendezvous]
 (TEST_FIPS_EMBED's client mode is the uninvited third node.)
+
+With `rendezvous` (md-yqcl.3) neither node has a configuration file or knows
+the other's address: each gets only --fips-stun, pointing at a loopback STUN
+responder here, and they meet through the private relay once the sealed
+request and acceptance have named them to each other.
 """
 import json
 import os
 from pathlib import Path
 import socket
+import socketserver
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 sys.dont_write_bytecode = True
-from account_startup_fixture import Relay, PrivateUnixServer
+from account_startup_fixture import Relay, Peer, PrivateUnixServer, matches
 from direct_ip_session import Process
 from test_access_cli import Signer, HOST_PK, CLIENT_PK, HOST_NPUB
 from test_client_startup import env_for
@@ -33,9 +40,172 @@ def free_udp_port():
 def node_of(process, role):
     """The node npub a process announced, exactly once."""
     marker = f"{role}: embedded FIPS node "
-    found = [line.split(marker, 1)[1].strip() for line in process.lines if marker in line]
+    found = [line.split(marker, 1)[1].split()[0] for line in process.lines if marker in line]
     assert len(found) == 1 and found[0].startswith("npub1") and len(found[0]) == 63, found
     return found[0]
+
+
+def expired(event):
+    return any(len(tag) > 1 and tag[0] == "expiration" and int(tag[1]) <= time.time()
+               for tag in event.get("tags", []))
+
+
+def address(event):
+    d = next((tag[1] for tag in event.get("tags", []) if len(tag) > 1 and tag[0] == "d"), "")
+    return event.get("kind"), event.get("pubkey"), d
+
+
+class RendezvousPeer(Peer):
+    """The fixture relay plus what the node's rendezvous asks of a relay:
+    NIP-40 expiry, and NIP-01 ephemeral kinds delivered but never stored."""
+
+    def dispatch(self, msg):
+        with self.server.lock:
+            for event_id in [i for i, e in self.server.events.items() if expired(e)]:
+                del self.server.events[event_id]
+            if msg[0] == "EVENT" and expired(msg[1]):
+                self.send(["OK", msg[1]["id"], False, "invalid: expired"])
+                return
+            if msg[0] != "EVENT" or not 20000 <= msg[1].get("kind", 0) < 30000:
+                if msg[0] == "EVENT" and 30000 <= msg[1].get("kind", 0) < 40000:
+                    # Addressable: the relay keeps only the newest per author and d tag.
+                    new, key = msg[1], address(msg[1])
+                    older = [i for i, e in self.server.events.items() if address(e) == key]
+                    # NIP-01: on equal timestamps the lowest id is kept.
+                    if any((self.server.events[i]["created_at"], new["id"]) > (new["created_at"], i)
+                           for i in older):
+                        self.send(["OK", new["id"], False, "duplicate: have a newer event"])
+                        return
+                    for event_id in older:
+                        if event_id != new["id"]:
+                            del self.server.events[event_id]
+                super().dispatch(msg)
+                return
+            event = msg[1]
+            self.send(["OK", event["id"], True, ""])
+            self.server.oks += 1
+            self.server.ephemeral += 1
+            for peer in list(self.server.peers):
+                for sid, filters in peer.subs.items():
+                    if any(matches(event, f) for f in filters):
+                        try:
+                            peer.send(["EVENT", sid, event])
+                        except OSError:
+                            pass
+
+
+class RendezvousRelay(Relay):
+    supported_nips = [1, 11, 40]
+
+    def __init__(self):
+        super().__init__()
+        self.RequestHandlerClass = RendezvousPeer
+        self.ephemeral = 0
+
+
+class Stun(socketserver.ThreadingUDPServer):
+    """Answers RFC 8489 binding requests with the sender's own address."""
+    daemon_threads = True
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), StunRequest)
+        self.clients = set()
+
+
+class StunRequest(socketserver.BaseRequestHandler):
+    COOKIE = 0x2112A442
+
+    def handle(self):
+        data, sock = self.request
+        if len(data) < 20:
+            return
+        kind, _, cookie = struct.unpack("!HHI", data[:8])
+        if kind != 0x0001 or cookie != self.COOKIE:
+            return
+        ip, port = self.client_address
+        self.server.clients.add(port)
+        address = struct.unpack("!I", socket.inet_aton(ip))[0] ^ self.COOKIE
+        mapped = struct.pack("!HHBBHI", 0x0020, 8, 0, 1, port ^ (self.COOKIE >> 16), address)
+        sock.sendto(struct.pack("!HHI", 0x0101, len(mapped), self.COOKIE) + data[8:20] + mapped,
+                    self.client_address)
+
+
+def rendezvous(host, client, root, state, env, relay, url, seen, seen_lock, servers, threads, children):
+    if os.environ.get("FIPS_EMBED_TEST_DEBUG"):  # the nodes' own narration, for a failing run
+        env = dict(env, MD_LOG_LEVEL="debug")
+    stun = Stun()
+    servers.append(stun)
+    threads.append(threading.Thread(target=stun.serve_forever))
+    threads[-1].start()
+    stun_url = f"stun:127.0.0.1:{stun.server_address[1]}"
+    yaml = root / "unused.yaml"
+    yaml.write_text("transports:\n  udp: {bind_addr: '127.0.0.1:0'}\n")
+    base = ["--no-capture", "--no-input", "--relay", url, "--socket-signer", str(root / "host.sock")]
+    for bad, why in ((["--fips-mode", "embedded", "--fips-stun", stun_url, "--fips-config", str(yaml)], "both"),
+                     (["--fips-stun", stun_url], "stun without embedded")):
+        refused = subprocess.run([host, *base, *bad], env=env, capture_output=True, text=True, timeout=20)
+        assert refused.returncode == 1 and "--fips-mode is daemon or embedded" in refused.stderr, (why, refused)
+    for bad, text in (("stun:127.0.0.1:1' #", "not a stun:HOST:PORT server"),
+                      ("turn:127.0.0.1:1", "not a stun:HOST:PORT server")):
+        refused = subprocess.run([host, *base, "--fips-mode", "embedded", "--fips-stun", bad],
+                                 env=env, capture_output=True, text=True, timeout=20)
+        assert refused.returncode == 1 and text in refused.stderr, (bad, refused)
+    assert not (state / "metadesk").exists(), "a refused start created node state"
+    print("PASS: --fips-stun is refused with --fips-config, without embedded mode, and when it is not a STUN URL")
+
+    stun_args = ["--fips-mode", "embedded", "--fips-stun", stun_url]
+    hp = Process([host, *base, *stun_args], env)
+    children.append(hp)
+    hp.wait("nostr bridge ready, waiting for session requests")
+    host_node = node_of(hp, "host")
+    assert any("meets each session's client node over the relays" in line for line in hp.lines)
+    client_args = [client, "--npub", HOST_NPUB, "--no-display", "--relay", url, "--timeout", "20000",
+                   "--socket-signer", str(root / "client.sock"), *stun_args]
+    cp = Process(client_args, env)
+    children.append(cp)
+    cp.wait("client: receiving stream")
+    hp.wait("host: streaming to client #1")
+    client_node = node_of(cp, "client")
+    assert len({host_node, client_node, HOST_NPUB}) == 3
+    with seen_lock:
+        requests, accepts = list(seen["session_request"]), list(seen["session_accept"])
+    assert len(requests) == 1 and requests[0]["fips_node"] == client_node, requests
+    assert len(accepts) == 1 and accepts[0]["fips_node"] == host_node, accepts
+    connected = [line.split("accepted connection from ", 1)[1].strip()
+                 for line in hp.lines if "accepted connection from " in line]
+    assert connected == [client_node], connected
+    assert len(stun.clients) >= 2, stun.clients
+    print("PASS: two nodes with no peer configuration meet over the relay once the sealed "
+          "request and acceptance name them, and stream over pinned TLS")
+
+    # The session ends: the host stops answering that node, and the next
+    # negotiation names another.
+    cp.stop()
+    hp.wait("ready for next authorized session request")
+    assert [line for line in hp.lines if "fips-embed: admitted node" in line or "fips-embed: released node" in line] == [
+        f"INFO: fips-embed: admitted node {client_node[:12]}...\n",
+        f"INFO: fips-embed: released node {client_node[:12]}...\n"], hp.lines
+    assert any(f"fips-embed: admitted node {host_node[:12]}..." in line for line in cp.lines), cp.lines
+    # A second install of the same account: a new node key. (The same node
+    # restarted at once does not re-link over the rendezvous yet; that is
+    # nostrc's to fix and md-yqcl.13 here.)
+    (state / "metadesk" / "fips-client" / "node.key").unlink()
+    cp2 = Process(client_args, env)
+    children.append(cp2)
+    cp2.wait("client: receiving stream")
+    hp.wait("host: streaming to client #", count=2)
+    second_node = node_of(cp2, "client")
+    assert second_node not in (client_node, host_node, HOST_NPUB)
+    connected = [line.split("accepted connection from ", 1)[1].strip()
+                 for line in hp.lines if "accepted connection from " in line]
+    assert connected == [client_node, second_node], connected
+    for process in (hp, cp, cp2):
+        assert not any("still answers" in line or "cannot admit" in line for line in process.lines), process.lines
+        assert not any("FIPS daemon" in line for line in process.lines), process.lines
+    assert cp2.p.poll() is None and hp.p.poll() is None
+    print("PASS: after the first session's node is released, the next request's node is admitted in its place")
+    print(f"Private relay: {relay.reqs} REQ, {relay.eoses} EOSE, {relay.oks} OK; loopback STUN served "
+          f"{len(stun.clients)} sockets; no public relay or STUN server")
 
 
 def private_key_file(state, role):
@@ -46,7 +216,7 @@ def private_key_file(state, role):
     return key.read_bytes()
 
 
-def run(host, client, crypto, intruder):
+def run(host, client, crypto, intruder, mode="static"):
     with tempfile.TemporaryDirectory(prefix="md-yqcl-embed-") as tmp:
         root = Path(tmp).resolve()
         config = "Library/Application Support" if sys.platform == "darwin" else ".config"
@@ -55,7 +225,7 @@ def run(host, client, crypto, intruder):
         state = root / "state"
         env = env_for(str(root))
         env["XDG_STATE_HOME"] = str(state)  # node keys stay inside the temporary HOME
-        relay = Relay()
+        relay = RendezvousRelay() if mode == "rendezvous" else Relay()
         url = f"ws://127.0.0.1:{relay.server_address[1]}"
         items = [["p", CLIENT_PK], ["metadesk-caps", CLIENT_PK, "v1:video"]]
         encrypted = subprocess.run([crypto, "host"], input=json.dumps(
@@ -97,6 +267,10 @@ def run(host, client, crypto, intruder):
         for thread in threads:
             thread.start()
         try:
+            if mode == "rendezvous":
+                rendezvous(host, client, root, state, env, relay, url, seen, seen_lock,
+                           servers, threads, children)
+                return
             host_udp = free_udp_port()
             host_yaml = root / "host-fips.yaml"
             host_yaml.write_text(f"transports:\n  udp: {{bind_addr: '127.0.0.1:{host_udp}'}}\n")
@@ -209,4 +383,4 @@ def run(host, client, crypto, intruder):
 
 
 if __name__ == "__main__":
-    run(*map(os.path.abspath, sys.argv[1:5]))
+    run(*map(os.path.abspath, sys.argv[1:5]), *sys.argv[5:6])

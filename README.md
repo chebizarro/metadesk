@@ -113,11 +113,16 @@ The FIPS daemon control socket is the supported integration path for NAT travers
 Built with `libfipsnode`, `metadesk-host` and `metadesk-client` can carry the FIPS node in their own process: no `fipsd`, no TUN adapter, no root or administrator rights.
 
 ```
-metadesk-host   --fips-mode embedded --fips-config host-fips.yaml   [signer and relay options]
-metadesk-client --fips-mode embedded --fips-config client-fips.yaml --npub <host account npub>
+metadesk-host   --fips-mode embedded --fips-stun stun:stun.example:3478   [signer and relay options]
+metadesk-client --fips-mode embedded --fips-stun stun:stun.example:3478 --npub <host account npub>
 ```
 
-- `--fips-config` is a `fipsd` YAML file and is required for now: it says how the node reaches others (`transports`, `peers`, `node.rendezvous`). Its `tun`, `dns`, `node.control` and `node.native_api` sections are ignored. There is no built-in discovery default yet, so a node with no peers or rendezvous configured reaches nobody.
+Neither side needs to know the other's address or node beforehand: the two nodes meet through the relays metadesk already uses for this account's signaling (`--relay`).
+
+- `--fips-stun URL` (repeatable, at least one) names the STUN server the node asks for its public address, which it needs in order to be found behind a NAT. None is built in: pick one you trust to see your IP address. The node then publishes a small advert under its own key on the `--relay` relays and accepts connection offers only from the one node named in the session being set up: the host admits the client's node when it accepts the session request, the client admits the host's node when it reads the acceptance, and each releases it when the session ends. Until then the node answers nobody. Two nodes behind the same NAT exchange their local addresses with each other so they can connect directly.
+- The relays must support NIP-40 (event expiration) and say so in their NIP-11 document, and must not require payment or proof of work. If none does, the node logs `rendezvous startup failed` and sessions time out.
+- `--fips-config FILE` replaces all of that with a `fipsd` YAML file (`transports`, `peers`, `node.rendezvous`) for static peers, other transports or LAN discovery; it cannot be combined with `--fips-stun`. Its `tun`, `dns`, `node.control` and `node.native_api` sections are ignored.
+- Known limits: the relay rendezvous is not available on Windows yet (use `--fips-config` with listed peers there), and a client closed and reopened within about half a minute can fail to reconnect on its first try.
 - The node has its own key, not the account key, so it works with every signer including remote ones. It is created on first use, one per role (host, client). Where it is kept depends on how metadesk was installed:
   - **OS packages** (`.deb`, the macOS app, the Windows installer; built with `-Dstorage_profile=native`): the OS secure store (Secret Service, Keychain, or DPAPI-protected storage) as a "Metadesk secret" item. On a machine with no usable secure store, such as a headless host with no unlocked keyring, it falls back to the owner-only file below and logs a warning saying so. If the store has no key yet when it becomes usable, that key moves into it and the file is removed. If the store already holds a key (a desktop machine where the host is sometimes started over SSH, say), the file is a second node identity used only while the store is out of reach; sessions work with either, but a peer that allow-lists the node by key sees two nodes.
   - **One-click installs** (AppImage, Flatpak, plain builds; `-Dstorage_profile=portable`, the default): an owner-only file, `fips-host/node.key` or `fips-client/node.key` under metadesk's state directory (`$XDG_STATE_HOME/metadesk` or `~/.local/state/metadesk`; `%LOCALAPPDATA%\metadesk` on Windows).

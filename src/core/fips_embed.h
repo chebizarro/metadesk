@@ -55,15 +55,60 @@ bool md_fips_embed_supported(void);
 MdFipsEmbed *md_fips_embed_start(const MdFipsEmbedConfig *config,
                                  char *err, size_t err_len);
 
-/* Start the node this user runs for `role` ("host" or "client"): its own
- * key from md_fips_node_key_load() in state_dir (NULL: the default
- * md_fips_node_default_dir(role), which also holds the node's peer ACL
- * files), configured by the fipsd YAML file at config_path. Required for
- * now: with no peers or rendezvous configured a node can reach nobody, and
- * the built-in discovery defaults are md-yqcl.3. Any node.identity in the
- * file is overridden by the stored key. Returns as md_fips_embed_start(). */
-MdFipsEmbed *md_fips_embed_open(const char *role, const char *config_path,
-                                const char *state_dir, char *err, size_t err_len);
+/* How md_fips_embed_open() finds the node's key and configuration. */
+typedef struct {
+    /* "host" or "client": names the node's key and its default state
+     * directory. Required. */
+    const char *role;
+    /* A fipsd YAML file that replaces the built-in configuration (static
+     * peers, other transports, LAN discovery). NULL: the built-in one, from
+     * md_fips_embed_default_yaml() and the lists below. Any node.identity in
+     * the file is overridden by the stored key. */
+    const char *config_path;
+    /* Holds the node key and the peer ACL files. NULL: the default
+     * md_fips_node_default_dir(role). */
+    const char *state_dir;
+    /* For the built-in configuration only: the relays metadesk already uses
+     * for this account's signaling, and the STUN servers the user chose. */
+    const char *const *relays;
+    size_t relay_count;
+    const char *const *stun_servers;
+    size_t stun_count;
+} MdFipsEmbedOpen;
+
+#define MD_FIPS_EMBED_RELAYS_MAX 16
+#define MD_FIPS_EMBED_STUN_MAX 8
+
+/* The built-in configuration: one UDP transport on any free port, found by
+ * its counterpart through the Nostr rendezvous on `relays`, with policy
+ * configured_only and no peers. Such a node links with nobody until
+ * md_fips_embed_admit() names a counterpart. `stun` is how the node learns
+ * the address it advertises; without one it has nothing to advertise, so at
+ * least one is required, and none is built in. Returns the YAML (free()), or
+ * NULL with errno EINVAL and the reason in err: no relay, no STUN server, too
+ * many, or a URL that is not ws://, wss:// or stun: followed by plain URL
+ * characters. */
+char *md_fips_embed_default_yaml(const char *const *relays, size_t relay_count,
+                                 const char *const *stun, size_t stun_count,
+                                 char *err, size_t err_len);
+
+/* Start the node this user runs for open->role, with its own key from
+ * md_fips_node_key_open(). Returns as md_fips_embed_start(). */
+MdFipsEmbed *md_fips_embed_open(const MdFipsEmbedOpen *open, char *err, size_t err_len);
+
+/* Name the one node this node meets over the rendezvous: the counterpart of
+ * the session being set up. It replaces the node named before; NULL names
+ * nobody. The node then follows that peer's advert and answers its traversal
+ * offers, and stops answering the previous peer's (a link already up is not
+ * cut; it is not redialled once lost). In effect on return. 0, or an errno
+ * value: EINVAL (not an npub, or this node's own), EAGAIN (the node stayed
+ * busy for a second), ENETDOWN, ENOSPC, ENOMEM. A failure never admits
+ * anyone: either the previous node is still the one named (its release
+ * failed, and the next call tries that again first) or nobody is.
+ * A node without the Nostr rendezvous (a --fips-config that does not enable
+ * it, or Windows, where libfipsnode has none yet) reaches only the peers its
+ * configuration lists: there this returns 0 and changes nothing. */
+int md_fips_embed_admit(MdFipsEmbed *node, const char *npub);
 
 /* Stop gracefully (data already written on open streams is delivered first)
  * and free the node. Before calling it, destroy the servers from
