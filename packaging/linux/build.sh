@@ -48,6 +48,11 @@ if [ -n "${MD_FIPSNODE_PREFIX:-}" ]; then
     [ -f "$fips_pc/libfipsnode-static.pc" ] || { echo 'MD_FIPSNODE_PREFIX has no libfipsnode-static.pc' >&2; exit 2; }
     export PKG_CONFIG_PATH="$fips_pc${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
     fips=enabled
+    # The archive must be the one build-fipsnode.sh stamped.
+    fips_stamp=$(realpath "$MD_FIPSNODE_PREFIX")/share/fipsnode
+    fips_archive=$(realpath "$MD_FIPSNODE_PREFIX")/$(cat "$fips_stamp/archive-path")
+    (cd "$(dirname "$fips_archive")" && sha256sum -c --status "$fips_stamp/archive.sha256") ||
+        { echo 'node archive does not match its provenance stamp' >&2; exit 2; }
 elif [ "$mode" = native ]; then
     echo 'native packages need MD_FIPSNODE_PREFIX (packaging/linux/build-fipsnode.sh)' >&2; exit 2
 fi
@@ -55,6 +60,16 @@ meson setup "$build" "$src" --prefix="$prefix" --libdir="$libdir" \
   --buildtype=release -Dclient="$client" -Dmanager="$manager" -Dsigner_nip5f=true -Dsigner_nip46=true \
   -Dfips_embedded="$fips" -Dfips_embedded_link=static \
   -Dlinux_package_rpath="$native_rpath" -Dstorage_profile="$storage" -Dnostrc_discovery=build-tree -Dnostrc_root="$nostrc" -Dnostrc_build_dir="$nb"
+if [ "$fips" = enabled ]; then
+    # produce.py takes the node's revision and notices from here.
+    cp -R "$fips_stamp" "$build/fipsnode-provenance"
+    # Linked by path, not merely found: the stamped archive is on the link line.
+    linked=$(grep -o '[^ ]*/libfipsnode\.a' "$build/build.ninja" | sort -u)
+    [ -n "$linked" ] || { echo 'libmetadesk does not link a node archive' >&2; exit 1; }
+    for a in $linked; do
+        [ "$(realpath "$a")" = "$fips_archive" ] || { echo "links another node archive: $a" >&2; exit 1; }
+    done
+fi
 if [ "$client" = true ]; then
     set -- metadesk-host metadesk-client
     if [ "$manager" = true ]; then set -- "$@" metadesk-manager; fi

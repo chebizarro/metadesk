@@ -78,7 +78,10 @@ record_asset() {
     local asset=$1 platform=$2 arch=$3 signing=$4 manifest=$5
     jq -n --arg asset "$asset" --arg platform "$platform" --arg arch "$arch" \
         --arg signing "$signing" --arg revision "$(git rev-parse HEAD)" \
-        --arg nostrc "$NOSTRC_REVISION" --arg fipsnode "${NOSTRC_FIPS_REVISION:-}" --slurpfile inventory "$manifest" \
+        --arg nostrc "$NOSTRC_REVISION" --slurpfile inventory "$manifest" \
         '{asset:$asset, platform:$platform, arch:$arch, signing:$signing, revision:$revision,
-          nostrc:$nostrc, nostrc_fipsnode:$fipsnode, inventory:$inventory[0]}' > "$upload/$asset.json"
+          nostrc:$nostrc, inventory:$inventory[0]}
+         # Only what the asset itself verified it carries (produce.py).
+         + ($inventory[0].fips.fipsnode_nostrc_revision // null
+            | if . then {nostrc_fipsnode: .} else {} end)' > "$upload/$asset.json"
 }

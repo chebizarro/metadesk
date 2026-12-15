@@ -72,8 +72,8 @@ def main():
     p.add_argument('--base', help='OCI matching-architecture ubuntu@sha256 digest')
     p.add_argument('--ffmpeg-prefix', type=Path)
     p.add_argument('--legal', type=Path, help='curated dependency licenses + source/relink offer tree')
-    p.add_argument('--fipsnode-source', type=Path,
-                   help='the nostrc source the embedded FIPS node was built from (build-fipsnode.sh); required for native')
+    p.add_argument('--fipsnode-revision',
+                   help='the nostrc revision the embedded FIPS node must have been built from')
     a = p.parse_args()
     src, build, nostrc, out = [x.resolve() for x in (a.source, a.build, a.nostrc, a.output)]
     if out.exists() or any(out == r or r in out.parents for r in (src, build, nostrc)):
@@ -82,9 +82,13 @@ def main():
         p.error('Linux only')
     source_rev = revision(src, '.metadesk-commit')
     nostrc_rev = revision(nostrc, '.nostrc-commit')
-    if a.mode == 'native' and not a.fipsnode_source:
-        p.error('native packages carry the embedded FIPS node: --fipsnode-source is required')
-    fipsnode_rev = revision(a.fipsnode_source.resolve(), '.nostrc-commit') if a.fipsnode_source else None
+    # Written by build.sh from the prefix it linked (build-fipsnode.sh's stamp).
+    node = build / 'fipsnode-provenance'
+    fipsnode_rev = revision(node, 'nostrc-revision') if node.is_dir() else None
+    if a.mode == 'native' and not fipsnode_rev:
+        p.error('native packages carry the embedded FIPS node: the build has none (MD_FIPSNODE_PREFIX)')
+    if a.fipsnode_revision and a.fipsnode_revision != fipsnode_rev:
+        p.error(f'embedded FIPS node was built from {fipsnode_rev}, not {a.fipsnode_revision}')
     if a.mode == 'oci' and a.keep_debug:
         p.error('--keep-debug is native-only')
     if a.mode == 'native' and a.ffmpeg_prefix:
@@ -145,7 +149,7 @@ def main():
         soname = re.search(r'\(SONAME\).*\[(.*?)\]', run('readelf', '-d', str(real))).group(1)
         if soname != real.name:
             (lib / soname).symlink_to(real.name)
-    if a.fipsnode_source:
+    if fipsnode_rev:
         # The node is in the library, not left as stubs: say so from the
         # shipped binary itself.
         shipped = next(f for f in lib.glob('libmetadesk.so.*') if not f.is_symlink())
@@ -197,12 +201,12 @@ def main():
     shutil.copy2(src / 'imgui_vendor/LICENSE.txt', doc / 'imgui-LICENSE.txt')
     shutil.copy2(nostrc / 'LICENSE', doc / 'nostrc-LICENSE')
     shutil.copy2(nostrc / 'third_party/nsync/LICENSE', doc / 'nsync-LICENSE')
-    if a.fipsnode_source:
+    if fipsnode_rev:
         # What the node's archive puts into libmetadesk beyond nostrc's own
-        # code: the lwIP TCP/IP stack (BSD-3-Clause).
-        node = a.fipsnode_source.resolve()
-        shutil.copy2(node / 'LICENSE', doc / 'nostrc-fipsnode-LICENSE')
-        shutil.copy2(node / 'third_party/lwip/COPYING', doc / 'lwip-COPYING')
+        # code: the lwIP TCP/IP stack (BSD-3-Clause) and libfips-core, a C
+        # port of github.com/jmcorgan/fips (MIT).
+        for name in ('nostrc-fipsnode-LICENSE', 'lwip-COPYING', 'fips-upstream-LICENSE'):
+            shutil.copy2(node / name, doc / name)
     if a.legal:
         shutil.copytree(a.legal, doc / 'dependencies')
     if a.mode == 'native':

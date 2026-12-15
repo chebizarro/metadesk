@@ -56,10 +56,15 @@ workflow, `nostrc_fips_revision` in the spec; the export carries
 `.nostrc-commit` like the other). The archive holds private copies of the
 nostrc runtime it needs, so that revision is independent of the nostrc pin
 above; it must provide libfipsnode ABI 3 or newer. `build.sh native` takes the
-prefix in `MD_FIPSNODE_PREFIX` and refuses to build without it; `produce.py
-native` takes `--fipsnode-source`, checks that the shipped `libmetadesk` really
-contains the node and links no `libfipsnode.so`, ships `nostrc-fipsnode-LICENSE`
-and `lwip-COPYING`, and records the revision under `fips` in the manifest. The
+prefix in `MD_FIPSNODE_PREFIX` and refuses to build without it.
+`build-fipsnode.sh` stamps the prefix (`share/fipsnode`: revision, archive
+hash, licence texts); `build.sh` checks the archive against the stamp, checks
+it is the one on the link line and copies the stamp into the build as
+`fipsnode-provenance`. `produce.py native` reads the revision and notices from
+there (`--fipsnode-revision REV` makes it refuse any other revision), checks
+that the shipped `libmetadesk` really contains the node and links no
+`libfipsnode.so`, ships `nostrc-fipsnode-LICENSE`, `lwip-COPYING` and
+`fips-upstream-LICENSE`, and records the revision under `fips` in the manifest. The
 node adds libyaml to the build prerequisites; its other libraries were needed
 already. OCI images build without it unless `MD_FIPSNODE_PREFIX` is set.
 
@@ -82,7 +87,7 @@ FFmpeg prefix). Then:
 MD_FIPSNODE_PREFIX="$WORK/fipsnode-prefix" \
   "$SRC/packaging/linux/build.sh" native "$SRC" "$NOSTRC" "$WORK/nostrc-static" "$WORK/build"
 "$SRC/packaging/linux/produce.py" native "$SRC" "$WORK/build" "$NOSTRC" "$WORK/native" \
-  --fipsnode-source "$NOSTRC_FIPS"
+  --fipsnode-revision "$(cat "$NOSTRC_FIPS/.nostrc-commit")"
 "$SRC/packaging/linux/debian/build-deb.sh" "$WORK/native/tree" 0.1.0-1 "$WORK/deb"
 lintian "$WORK/deb/"*.deb
 "$SRC/packaging/linux/debian/apt-repo.sh" "$WORK/deb/"*.deb noble arm64 "$WORK/apt"

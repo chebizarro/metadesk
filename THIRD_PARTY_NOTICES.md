@@ -22,14 +22,15 @@ revision (`NOSTRC_FIPS_REVISION`, currently
 and carries private copies of the nostrc runtime it needs (libnostr, libgo,
 libfips-core, the fipsd node) together with the lwIP TCP/IP stack
 (`third_party/lwip`, BSD-3-Clause, Swedish Institute of Computer Science and
-contributors). Packages that carry it ship `nostrc-fipsnode-LICENSE` and
-`lwip-COPYING` and record the revision in `metadesk-bundle.json`. Its other
+contributors) and `libfips-core`, a C port of
+<https://github.com/jmcorgan/fips> (MIT, Copyright (c) 2026 Johnathan Corgan;
+nostrc keeps that notice as `tools/fips-vectors/LICENSE.upstream`). Packages
+that carry the node ship `nostrc-fipsnode-LICENSE`, `lwip-COPYING` and
+`fips-upstream-LICENSE` and record the revision in `metadesk-bundle.json`; all
+three and the revision come from the stamp `build-fipsnode.sh` leaves in the
+node's install prefix, so they describe the archive that was linked. Its other
 dependencies are system libraries on native Linux packages: libsodium, libyaml,
 libsecp256k1, libwebsockets, OpenSSL, jansson, libcurl, GLib/GIO and nsync.
-`libfips-core` is a C port of <https://github.com/jmcorgan/fips>; **the
-licence terms of that upstream as they apply to the port have not been
-checked here and need the owner's confirmation before a release that ships
-the node.**
 
 The [macOS prototype](packaging/macos/bundle_app.py) writes
 `Contents/Resources/metadesk-bundle.json`: `private_libraries` records origins,

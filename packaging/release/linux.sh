@@ -52,7 +52,7 @@ build_deb() {
     MD_FIPSNODE_PREFIX="$work/fipsnode-prefix" \
         packaging/linux/build.sh native "$src" "$work/nostrc" "$work/nostrc-static" "$work/build"
     packaging/linux/produce.py native "$src" "$work/build" "$work/nostrc" "$work/native" \
-        --fipsnode-source "$work/nostrc-fips"
+        --fipsnode-revision "$NOSTRC_FIPS_REVISION"
     packaging/linux/debian/build-deb.sh "$work/native/tree" "$version-1" "$work/deb"
     local deb=("$work/deb/"*.deb) name
     [[ ${#deb[@]} == 1 && -f ${deb[0]} ]]
@@ -68,12 +68,12 @@ build_deb() {
         metadesk-host --help
         metadesk-client --help
         ldd /usr/bin/metadesk-host > /tmp/closure
-        ! grep -q "not found" /tmp/closure
+        if grep "not found" /tmp/closure; then exit 1; fi
         # The embedded node is in the package: asked for, the host gets as
         # far as wanting a signer; a build without the node refuses the mode.
         metadesk-host --no-capture --no-input --fips-mode embedded --fips-stun stun:192.0.2.1:3478 > /tmp/embedded 2>&1 || true
         grep -F "requires a signer" /tmp/embedded
-        ! grep -F "no embedded FIPS node" /tmp/embedded'
+        if grep -F "no embedded FIPS node" /tmp/embedded; then exit 1; fi'
     name=$(basename "${deb[0]}")
     dpkg-deb -f "${deb[0]}" Depends > "$work/requires.txt"
     jq --rawfile requires "$work/requires.txt" '. + {system_dependencies: $requires}' \
@@ -117,7 +117,7 @@ build_rpm() {
         metadesk-client --help
         metadesk-host --no-capture --no-input --fips-mode embedded --fips-stun stun:192.0.2.1:3478 > /tmp/embedded 2>&1 || true
         grep -F "requires a signer" /tmp/embedded
-        ! grep -F "no embedded FIPS node" /tmp/embedded'
+        if grep -F "no embedded FIPS node" /tmp/embedded; then exit 1; fi'
     name=$(basename "${rpm[0]}")
     jq --rawfile requires "$work/requires.txt" '. + {system_dependencies: $requires}' \
         "$work/rpm-manifest.json" \

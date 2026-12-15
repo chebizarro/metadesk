@@ -11,7 +11,7 @@ Name:           metadesk
 Version:        0.1.0
 Release:        1%{?dist}
 Summary:        Authenticated desktop host and video client
-License:        MIT AND Apache-2.0
+License:        MIT AND Apache-2.0 AND BSD-3-Clause
 URL:            https://github.com/chebizarro/metadesk
 Source0:        metadesk-%{version}.tar.gz
 Source1:        nostrc-%{nostrc_revision}.tar.gz
@@ -71,7 +71,7 @@ export MD_NATIVE_MANAGER=true
 export MD_FIPSNODE_PREFIX="$work/fipsnode-prefix"
 ./packaging/linux/build.sh native "$PWD" "$work/nostrc" "$work/nostrc-static" "$work/native-build"
 ./packaging/linux/produce.py native "$PWD" "$work/native-build" "$work/nostrc" "$work/native-output" --keep-debug \
-  --fipsnode-source "$work/nostrc-fips"
+  --fipsnode-revision "%{nostrc_fips_revision}"
 
 %install
 mkdir -p %{buildroot}
@@ -85,6 +85,7 @@ LD_LIBRARY_PATH="../native-output/tree/usr/lib/metadesk" ../native-output/tree/u
 %license /usr/share/doc/metadesk/LICENSE
 %doc /usr/share/doc/metadesk/THIRD_PARTY_NOTICES.md
 %license /usr/share/doc/metadesk/*-LICENSE*
+%license /usr/share/doc/metadesk/lwip-COPYING
 %{_mandir}/man1/metadesk-*.1*
 /usr/bin/metadesk-host
 /usr/bin/metadesk-client
