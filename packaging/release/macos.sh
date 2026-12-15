@@ -3,6 +3,7 @@
 source "$(dirname "$0")/common.sh"
 [[ $(uname -m) == arm64 ]]
 [[ $(jq -er '.[] | select(.name=="nostrc").commit' packaging/macos/deps.lock.json) == "$NOSTRC_REVISION" ]]
+[[ $(jq -er '.[] | select(.name=="nostrc-fips").commit' packaging/macos/deps.lock.json) == "$NOSTRC_FIPS_REVISION" ]]
 export MD_CODESIGN_IDENTITY=- MD_DMG=1 MD_DEPS_DOWNLOADS="$RUNNER_TEMP/md-downloads"
 export MD_RELEASE_DEPS_DIR="$RUNNER_TEMP/md-macos-deps"
 signing=ad-hoc
@@ -41,6 +42,8 @@ notary_id=${APPLE_NOTARY_KEY_ID:-} notary_issuer=${APPLE_NOTARY_ISSUER:-}
 unset APPLE_NOTARY_KEY_ID APPLE_NOTARY_ISSUER APPLE_SIGN_IDENTITY
 
 fetch_nostrc "$work/nostrc"
+# The embedded node's revision, into the same repository the build reads.
+git -C "$work/nostrc" fetch --depth=1 https://github.com/chebizarro/nostrc.git "$NOSTRC_FIPS_REVISION"
 packaging/macos/build-release.sh "$work/nostrc" "$work/build"
 name=Metadesk-$TAG-macos-arm64.dmg
 if [[ $signing == ad-hoc ]]; then name=Metadesk-$TAG-macos-arm64-adhoc.dmg; fi

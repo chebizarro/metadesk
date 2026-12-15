@@ -31,7 +31,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('output', type=Path)
     ap.add_argument('--downloads', type=Path)
-    ap.add_argument('--nostrc-repo', type=Path, required=True, help='read-only git repository containing the pinned nostrc commit')
+    ap.add_argument('--nostrc-repo', type=Path, required=True, help='read-only git repository containing the pinned nostrc and nostrc-fips commits')
     a = ap.parse_args()
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         ap.error('this profile is native arm64 macOS only; x86_64/universal2 is follow-up work')
@@ -79,7 +79,7 @@ def main():
         name = pin['name']
         dest = out / 'sources' / name
         if pin['type'] == 'git':
-            export_git_source(pin, dest, local_repo=a.nostrc_repo if name == 'nostrc' else None)
+            export_git_source(pin, dest, local_repo=a.nostrc_repo if name in ('nostrc', 'nostrc-fips') else None)
         elif pin['type'] == 'archive':
             archive = downloads / pin['archive']
             if not archive.exists():
@@ -101,7 +101,7 @@ def main():
         legal = out / 'licenses' / name
         legal.mkdir()
         for f in dest.iterdir():
-            if f.is_file() and f.name.upper().startswith(('LICENSE', 'COPYING', 'NOTICE', 'PATENTS', 'AUTHORS')):
+            if f.is_file() and f.name.upper().startswith(('LICENSE', 'LICENCE', 'COPYING', 'NOTICE', 'PATENTS', 'AUTHORS')):
                 shutil.copy2(f, legal / f.name)
         if not list(legal.iterdir()):
             raise SystemExit('missing upstream license files: ' + name)
@@ -146,7 +146,15 @@ Cflags: -I{sdk}/usr/include
                    'no-tests', 'no-module', '--prefix=' + str(prefix), '--libdir=lib'], build)
     run('openssl', ['make', '-j', jobs], build)
     run('openssl', ['make', 'install_sw'], build)
-    configure('libsodium')
+    # Apple clang 21 compiles this configure probe (a deliberate wild write
+    # under a SIGSEGV handler) into a program that never returns. The answer
+    # on macOS is yes.
+    configure('libsodium', 'ax_cv_check_cCATCHABLE_SEGV=yes')
+    # Apple's libffi and zlib, as with libcurl: GLib's build asks pkg-config.
+    for pc, description, version, flags in (
+            ('libffi', 'Apple SDK libffi (OS-owned, not redistributed)', '3.4', f'Libs: -lffi\nCflags: -I{sdk}/usr/include/ffi'),
+            ('zlib', 'Apple SDK zlib (OS-owned, not redistributed)', '1.2.12', f'Libs: -lz\nCflags: -I{sdk}/usr/include')):
+        (prefix / f'lib/pkgconfig/{pc}.pc').write_text(f'Name: {pc}\nDescription: {description}\nVersion: {version}\n{flags}\n')
     configure('libb2', '--disable-native', '--disable-openmp')
     cmake('cjson', '-DENABLE_CJSON_TEST=OFF', '-DENABLE_CJSON_UTILS=OFF')
     cmake('jansson', '-DJANSSON_BUILD_DOCS=OFF', '-DJANSSON_BUILD_SHARED_LIBS=ON', '-DJANSSON_WITHOUT_TESTS=ON')
@@ -204,6 +212,64 @@ Cflags: -I${{includedir}}
           targets=['nostr', 'nostr_json', 'nostrgo', 'go_fiber', 'nip04', 'nip06', 'nip19',
                    'nip11', 'nostr_nip44_core', 'nostr_nip46_core', 'nostr_nip5f_core',
                    'nostr_nip51_core', 'nostr_nip78_core', 'nostr_nip98', 'nostr_nip17_core', 'nip05', 'nip65'], install=False)
+    # The embedded FIPS node (md-yqcl.19): nostrc's libfipsnode as one static
+    # archive from its own pinned revision, linked into libmetadesk. It needs
+    # libyaml, libsodium and libglib-2.0 (g_uri_*, g_utf8_validate) on top of
+    # what the prefix already holds; GLib brings PCRE2 and, with no libintl in
+    # macOS, the proxy-libintl stub its own build falls back to.
+    cmake('libyaml', '-DBUILD_TESTING=OFF')
+    (prefix / 'lib/pkgconfig/yaml-0.1.pc').write_text(f'''prefix={prefix}
+libdir=${{prefix}}/lib
+includedir=${{prefix}}/include
+Name: LibYAML
+Description: pinned libyaml
+Version: {next(p['version'] for p in pins if p['name'] == 'libyaml')}
+Libs: -L${{libdir}} -lyaml
+Cflags: -I${{includedir}}
+''')
+    cmake('pcre2', '-DPCRE2_BUILD_PCRE2GREP=OFF', '-DPCRE2_BUILD_TESTS=OFF', '-DBUILD_STATIC_LIBS=OFF',
+          '-DPCRE2_SUPPORT_JIT=OFF')
+    # GLib's wrap names this directory; with --wrap-mode=nodownload the pinned
+    # export is the only source it can use.
+    shutil.copytree(sources['proxy-libintl'], sources['glib'] / 'subprojects/proxy-libintl-0.5')
+    glib_build = out / 'build/glib'
+    run('glib', ['meson', 'setup', glib_build, sources['glib'], '--prefix', prefix, '--libdir', 'lib',
+                 '--buildtype', 'release', '--wrap-mode', 'nodownload', '--default-library', 'shared',
+                 '-Dproxy-libintl:default_library=static', '-Dtests=false', '-Dintrospection=disabled',
+                 '-Dnls=disabled', '-Dman-pages=disabled', '-Ddocumentation=false', '-Ddtrace=disabled',
+                 '-Dsystemtap=disabled', '-Dsysprof=disabled', '-Dselinux=disabled', '-Dxattr=false',
+                 '-Dlibmount=disabled', '-Dlibelf=disabled'])
+    run('glib', ['meson', 'compile', '-C', glib_build, '-j', jobs])
+    run('glib', ['meson', 'install', '-C', glib_build, '--no-rebuild'])
+    # The node's build writes its pkg-config Libs from what its shared library
+    # loads and refuses @rpath names it cannot place: give the CMake-built
+    # libraries it links their installed path as install name.
+    for lib in ('libyaml.dylib', 'libjansson.dylib', 'libnsync.dylib', 'libnsync_cpp.dylib', 'libsecp256k1.dylib'):
+        real = (prefix / 'lib' / lib).resolve(strict=True)
+        run('nostrc-fips', ['install_name_tool', '-id', real, real])
+    node = next(p for p in pins if p['name'] == 'nostrc-fips')
+    (sources['nostrc-fips'] / '.nostrc-commit').write_text(node['commit'] + '\n')
+    # No nostrdb and the prefix's nsync: nothing from nostrc's submodules.
+    cmake('nostrc-fips', '-DBUILD_SHARED_LIBS=OFF', '-DCMAKE_POSITION_INDEPENDENT_CODE=ON',
+          '-DNOSTR_USE_SYSTEM_NSYNC=ON', '-DWITH_NOSTRDB=OFF', '-DLIBNOSTR_WITH_NOSTRDB=OFF',
+          '-DBUILD_FIPS=ON', '-DBUILD_APPS=OFF', '-DBUILD_NOSTR_GOBJECT=OFF', '-DBUILD_NOSTR_GTK=OFF',
+          '-DBUILD_TESTING=OFF', '-DBUILD_TESTING_FRAMEWORK=OFF', '-DBUILD_BENCHMARKS=OFF',
+          '-DBUILD_RELAYD=OFF', '-DBUILD_GROUNDHOG=OFF', '-DBUILD_LIBHANAMI=OFF', '-DBUILD_LIBBLOSSOM=OFF',
+          '-DBUILD_LIBMARMOT=OFF', '-DBUILD_LIBPORTHOME=OFF', '-DBUILD_LIBVAULT=OFF',
+          '-DBUILD_LIBVAULT_MARMOT=OFF', '-DBUILD_MARMOT_GOBJECT=OFF', '-DBUILD_VAULTCTL=OFF',
+          '-DSIGNET_ENABLE=OFF', '-DNOSTR_ENABLE_GI=OFF', '-DOPENSSL_ROOT_DIR=' + str(prefix),
+          targets=['fipsnode', 'fipsnode_static_archive'], install=False)
+    run('nostrc-fips', ['cmake', '--install', out / 'build/nostrc-fips/fipsd', '--component', 'fipsnode',
+                        '--prefix', prefix])
+    # Apps link the archive only: no shared node library to ship or to find.
+    for stale in [*(prefix / 'lib').glob('libfipsnode*.dylib'), prefix / 'lib/pkgconfig/libfipsnode.pc']:
+        stale.unlink(missing_ok=True)
+    if not (prefix / 'lib/pkgconfig/libfipsnode-static.pc').is_file():
+        raise SystemExit('nostrc-fips installed no libfipsnode-static.pc')
+    # What the archive contains beyond nostrc's own code.
+    shutil.copy2(sources['nostrc-fips'] / 'third_party/lwip/COPYING', out / 'licenses/nostrc-fips/lwip-COPYING')
+    shutil.copy2(sources['nostrc-fips'] / 'tools/fips-vectors/LICENSE.upstream',
+                 out / 'licenses/nostrc-fips/fips-upstream-LICENSE')
     run('minimum-os', ['python3', HERE / 'macho.py', '13.0', prefix, out / 'build/nostrc/libjson'])
     print(f'Built {prefix}; nostrc source={sources["nostrc"]}, build={out / "build/nostrc"}')
 

@@ -27,6 +27,9 @@ DMG = {
     'libjansson': ('jansson', 'MIT'), 'libnostr-json': ('nostrc', 'MIT'), 'libnsync': ('nsync', 'Apache-2.0'),
     'libsecp256k1': ('secp256k1', 'MIT'), 'libssl': ('openssl', 'Apache-2.0'), 'libwebsockets': ('libwebsockets', 'MIT'),
     'libyuv': ('libyuv', 'BSD-3-Clause'),
+    # Brought in by the embedded FIPS node (md-yqcl.19).
+    'libyaml': ('libyaml', 'MIT'), 'libsodium': ('libsodium', 'ISC'),
+    'libglib-2.0': ('glib', 'LGPL-2.1-or-later'), 'libpcre2-8': ('pcre2', 'BSD-3-Clause'),
 }
 
 
@@ -190,6 +193,8 @@ def collect_appimage(appdir, offers, runtime):
 def stem(name):
     if name == 'libSDL2-2.0.0.dylib':
         return 'libSDL2-2.0'
+    if name == 'libglib-2.0.0.dylib':
+        return 'libglib-2.0'
     return re.sub(r'(\.so(?:\.\d+)*|(?:\.\d+)*\.dylib)$', '', Path(name).name)
 
 

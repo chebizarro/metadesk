@@ -31,6 +31,13 @@ three and the revision come from the stamp `build-fipsnode.sh` leaves in the
 node's install prefix, so they describe the archive that was linked. Its other
 dependencies are system libraries on native Linux packages: libsodium, libyaml,
 libsecp256k1, libwebsockets, OpenSSL, jansson, libcurl, GLib/GIO and nsync.
+The macOS DMG builds the same archive from the `nostrc-fips` pin in
+`packaging/macos/deps.lock.json` and ships, as private dylibs, what it adds to
+the bundle: libyaml (MIT), libsodium (ISC), libglib-2.0 (LGPL-2.1-or-later)
+and GLib's PCRE2 (BSD-3-Clause). GLib's `libintl` there is the proxy-libintl
+stub (LGPL, `frida/proxy-libintl`), linked statically into the GLib dylib;
+libffi and zlib are Apple's. The notices are in `Contents/Resources/licenses/`
+and the revisions in `Contents/Resources/deps.lock.json`.
 
 The [macOS prototype](packaging/macos/bundle_app.py) writes
 `Contents/Resources/metadesk-bundle.json`: `private_libraries` records origins,
@@ -56,13 +63,13 @@ client/manager (future manager dependencies apply only when it is included).
 | cJSON, jansson, libb2 | B/P | B/P | S or P | B/P | B/P |
 | libwebsockets, OpenSSL, libcurl and enabled closure | B/P | B/P | S | B/P or base | B/P or R |
 | uuid | OS | OS | S | S | R |
-| GLib/GObject/GIO and their closure | B if linked | — unless linked | S | B or base | R |
+| GLib/GObject/GIO and their closure | B (libglib, PCRE2, for the embedded FIPS node) | — unless linked | S | B or base | R |
 | PipeWire/SPA, AT-SPI2, D-Bus, udev/systemd | — | — | S | base/host integration | R/host services |
 | GTK4/libadwaita; GdkPixbuf (Linux Manager) | — | — | S | — | R |
 | libqrencode; ZBar (Linux Manager) | — | — | S if built | — | — |
 | OpenH264 binary | **—** | **—** | **—** | **—** | **—** |
-| Embedded FIPS node (nostrc `libfipsnode`, static; with lwIP) | not yet | not yet | P | not yet | not yet |
-| libyaml (the embedded node's configuration) | — | — | S | — | — |
+| Embedded FIPS node (nostrc `libfipsnode`, static; with lwIP) | P | not yet | P | not yet | not yet |
+| libyaml (the embedded node's configuration) | B | — | S | — | — |
 | FIPS daemon (nostrc `fipsd`), GPU driver runtimes | **—** | **—** | separate packages (optional: only for `--fips-mode daemon`) | host integration | host integration |
 
 For each actual release, expand all B/P/base rows into an **exact version/hash,

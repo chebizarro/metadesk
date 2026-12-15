@@ -35,7 +35,7 @@ static int status_error(OSStatus s) {
     if (s == errSecItemNotFound) return MD_CREDENTIAL_NOT_FOUND;
     if (s == errSecInteractionNotAllowed || s == errSecAuthFailed || s == errSecUserCanceled)
         return MD_CREDENTIAL_LOCKED;
-    if (s == errSecNotAvailable) return MD_CREDENTIAL_UNAVAILABLE;
+    if (s == errSecNotAvailable || s == errSecNoDefaultKeychain) return MD_CREDENTIAL_UNAVAILABLE;
     return MD_CREDENTIAL_FAILED;
 }
 static int kc_get(void *ctx, const char *pk, char **out) {
@@ -66,6 +66,15 @@ static int kc_put(void *ctx, const char *pk, const char *payload) {
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     CFDictionarySetValue(values, kSecValueData, data);
     OSStatus status = SecItemUpdate(q, values); CFRelease(q);
+    if (status == errSecItemNotFound && !((Keychain *)ctx)->keychain) {
+        /* No default keychain (an account that never had a login session,
+         * such as a service user): nothing to add to. SecItemAdd would ask
+         * to create one and report only that the request was cancelled. */
+        SecKeychainRef def = NULL;
+        OSStatus found = SecKeychainCopyDefault(&def);
+        if (def) CFRelease(def);
+        if (found == errSecNoDefaultKeychain) status = found;
+    }
     if (status == errSecItemNotFound) {
         q = query(ctx, pk, 1);
         CFDictionarySetValue(q, kSecValueData, data);

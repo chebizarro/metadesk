@@ -402,6 +402,30 @@ static void test_keychain(void) {
     if (files) closedir(files);
     MD_CHECK(rmdir(dir) == 0);
 }
+
+/* An account with no default keychain gets the owner-only file, not an
+ * error. Runs with HOME pointing at an empty directory (meson.build) and
+ * touches the default store only after the system says there is none, so it
+ * can never reach the user's login keychain. */
+static void test_no_default_keychain(void) {
+    SecKeychainRef kc = NULL;
+    OSStatus status = SecKeychainCopyDefault(&kc);
+    if (kc) CFRelease(kc);
+    MD_CHECK(status == errSecNoDefaultKeychain);
+    if (status != errSecNoDefaultKeychain) return;
+    char dir[600];
+    uint8_t key[MD_FIPS_NODE_KEY_LEN], again[MD_FIPS_NODE_KEY_LEN];
+    char err[256] = "";
+    MdFipsNodeKeyInfo info;
+    path_in(dir, sizeof(dir), "no-default-keychain");
+    MdCredentialStore *store = md_credential_store_keychain(NULL);
+    MD_CHECK(md_fips_node_key_load_native(store, "host", dir, key, &info, err, sizeof(err)) == 0);
+    MD_CHECK(info.source == MD_FIPS_NODE_KEY_FILE_FALLBACK && info.store_error == MD_CREDENTIAL_UNAVAILABLE);
+    MD_CHECK(file_key_exists(dir));
+    MD_CHECK(md_fips_node_key_load_native(store, "host", dir, again, &info, err, sizeof(err)) == 0);
+    MD_CHECK(memcmp(key, again, sizeof(key)) == 0);
+    md_credential_store_destroy(store);
+}
 #pragma clang diagnostic pop
 #endif
 
@@ -418,6 +442,10 @@ int main(int argc, char **argv) {
 #ifdef __APPLE__
     if (argc == 2 && !strcmp(argv[1], "--keychain")) {
         test_keychain();
+        return md_test_report();
+    }
+    if (argc == 2 && !strcmp(argv[1], "--no-default-keychain")) {
+        test_no_default_keychain();
         return md_test_report();
     }
 #endif

@@ -87,10 +87,49 @@
     "tree": "09ab97e196a687fda0c8157000ff2ab7353ca8bd"
   },
   {
+    "name": "libyaml",
+    "version": "0.2.5",
+    "type": "git",
+    "url": "https://github.com/yaml/libyaml.git",
+    "commit": "2c891fc7a770e8ba2fec34fc6b545c672beb37e6",
+    "tree": "2425bd5c19e2fae007cf12fed7991c066d9b47f6"
+  },
+  {
+    "name": "pcre2",
+    "version": "10.49",
+    "type": "archive",
+    "url": "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.bz2",
+    "archive": "pcre2.tar.bz2",
+    "sha256": "53c156e1ba416a20da8e65395daa132da0d80e76910424caca3fcdae7831d384"
+  },
+  {
+    "name": "proxy-libintl",
+    "version": "0.5",
+    "type": "git",
+    "url": "https://github.com/frida/proxy-libintl.git",
+    "commit": "33934de09af6a6627eb44e310a8079df009abdbb",
+    "tree": "648201782867384df841d7cd735d4757e8152047"
+  },
+  {
+    "name": "glib",
+    "version": "2.90.2",
+    "type": "archive",
+    "url": "https://download.gnome.org/sources/glib/2.90/glib-2.90.2.tar.xz",
+    "archive": "glib.tar.xz",
+    "sha256": "edf473b4f5ee70a31d2410622ee605dc4a2c8c46dbc0ec53c9abbaf3960232fd"
+  },
+  {
     "name": "nostrc",
     "type": "git",
     "url": "https://github.com/chebizarro/nostrc.git",
     "commit": "6f7a8d025768d497bef700fe55eea1c687dac328",
     "tree": "a1d397b194616cf10689f60e0ae8261ca83a717e"
+  },
+  {
+    "name": "nostrc-fips",
+    "type": "git",
+    "url": "https://github.com/chebizarro/nostrc.git",
+    "commit": "0d990723e4448b36de175f4e317ad2b772ca161d",
+    "tree": "8ec438d9e90b66ab8561e87b59f68b2a61107352"
   }
 ]

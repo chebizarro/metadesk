@@ -32,3 +32,17 @@ for binary do
     esac
     echo "PASS: installed $binary $arg (exit $rc, no dyld overrides)"
 done
+# With the embedded FIPS node in the build, the host gets as far as wanting a
+# signer; a build without the node refuses the mode outright.
+if [ "${MD_EXPECT_FIPS_NODE:-0}" = 1 ]; then
+    # The host keeps account state under HOME and refuses a path through a
+    # symlink (/var/folders/... is one): give it the resolved directory.
+    real=$(cd "$home" && pwd -P)
+    env -i HOME="$real" CFFIXED_USER_HOME="$real" TMPDIR="$real" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+        /usr/bin/perl -e 'alarm shift; exec @ARGV or die' 20 \
+        "$prefix/bin/metadesk-host" --no-capture --no-input --fips-mode embedded \
+        --fips-stun stun:192.0.2.1:3478 >"$home/embedded.out" 2>&1 || true
+    grep -F 'requires a signer' "$home/embedded.out" || { cat "$home/embedded.out"; exit 1; }
+    if grep -F 'no embedded FIPS node' "$home/embedded.out"; then exit 1; fi
+    echo 'PASS: installed metadesk-host carries the embedded FIPS node'
+fi

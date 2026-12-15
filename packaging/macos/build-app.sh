@@ -36,6 +36,12 @@ if [ -n "${MD_DEPS_PREFIX:-}" ]; then
     export OBJCFLAGS="$CFLAGS"
     export LDFLAGS="-L$MD_DEPS_PREFIX/lib"
     set -- "-Dmacos_deps_prefix=$MD_DEPS_PREFIX" "$@"
+    # The embedded FIPS node (md-yqcl.19): static in libmetadesk when the
+    # private closure carries it, so the apps run FIPS sessions with no fipsd.
+    if [ -f "$MD_DEPS_PREFIX/lib/pkgconfig/libfipsnode-static.pc" ]; then
+        set -- -Dfips_embedded=enabled -Dfips_embedded_link=static "$@"
+        fips_node=1
+    fi
 fi
 if [ -n "${MD_FFMPEG_PREFIX:-}" ]; then
     MD_FFMPEG_PREFIX=$(cd "$MD_FFMPEG_PREFIX" && pwd -P)
@@ -61,7 +67,7 @@ meson setup "$out/build" "$src" --buildtype=release --prefix=/opt/metadesk \
     -Dnostrc_discovery=build-tree -Dnostrc_root="$nostrc" -Dnostrc_build_dir="$nostrc_build" "$@"
 meson compile -C "$out/build"
 meson install -C "$out/build" --destdir "$out/stage" --quiet
-"$here/check-install.sh" "$out/stage/opt/metadesk"
+MD_EXPECT_FIPS_NODE=${fips_node:-0} "$here/check-install.sh" "$out/stage/opt/metadesk"
 
 # Homebrew's sdl2 is sdl2-compat, which dlopens SDL3 at SDL_Init time. The
 # link closure cannot see it, so it is declared explicitly (contract: enumerate

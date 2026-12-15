@@ -1351,6 +1351,11 @@ test('FIPS embedded node stream', test_fips_embed, timeout : 60, is_parallel : f
 test_fips_node_key = executable('test_fips_node_key', files('tests/test_fips_node_key.c'),
   dependencies : [dep_metadesk, dep_threads])
 test('FIPS embedded node key storage', test_fips_node_key)
+if host_os == 'darwin'
+  test('FIPS embedded node key without a default keychain', test_fips_node_key,
+    args : ['--no-default-keychain'],
+    env : ['HOME=/var/empty', 'CFFIXED_USER_HOME=/var/empty'])
+endif
 # The native storage profile against the real OS store, inside the same
 # private fixtures the account tests use (never the user's own keyring).
 if is_variable('node_key_native_test')

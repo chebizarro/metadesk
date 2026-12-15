@@ -27,9 +27,19 @@ both IDs before exporting a clean source tree with local `git archive`; the
 archive bytes are not part of the lock. For nostrc it reads the objects from
 the supplied repository without modifying it or using its working tree. The
 current nostrc pin is `6f7a8d025768d497bef700fe55eea1c687dac328`. Submodules
-are not fetched. GLib-free builds keep explicit build-tree discovery: upstream's
-full install at this revision also builds NIP-55L, whose macOS Keychain code
-needs GLib headers.
+are not fetched. The nostrc libraries stay GLib-free and keep explicit
+build-tree discovery: upstream's full install at this revision also builds
+NIP-55L, whose macOS Keychain code needs GLib headers.
+
+The embedded FIPS node comes from a second nostrc pin, `nostrc-fips` (the same
+revision as `NOSTRC_FIPS_REVISION` in the release workflow), so the supplied
+repository must contain both commits. `build-deps.py` builds it as one static
+archive (`libfipsnode-static.pc`), without nostrdb and therefore without
+nostrc's submodules, and `build-app.sh` links it into `libmetadesk` when the
+prefix has it. It is the only user of libyaml, libsodium and GLib here; GLib
+is built with PCRE2 and the proxy-libintl stub from their own pins, and no
+wrap downloads (`--wrap-mode=nodownload`). `check-install.sh` checks that the
+staged host really carries the node.
 
 `type: archive` is reserved for published release assets, with an `archive`
 cache filename and `sha256`. `build-deps.py OUTPUT --downloads CACHE
@@ -50,7 +60,7 @@ No target libraries are installed system-wide. Tools may be Homebrew
 executables, but target pkg-config discovery is isolated, CMake ignores host
 package prefixes, and Meson receives `macos_deps_prefix`. Apple SDK libcurl,
 uuid, zlib and frameworks remain OS-owned. The profile uses real SDL2, libyuv
-without JPEG, OpenSSL 3 and GLib-free nostrc with NIP-46/NIP-5F. NIP-55L is off.
+without JPEG, OpenSSL 3 and nostrc built without GLib, with NIP-46/NIP-5F. NIP-55L is off.
 OpenH264 is neither downloaded nor bundled. FFmpeg uses the existing shared
 `packaging/ffmpeg/build-minimal-lgpl.sh macos` interface unchanged.
 
