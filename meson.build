@@ -833,10 +833,11 @@ mcp_c_args = ['-DMD_MCP_BRIDGE_VERSION="' + meson.project_version() + '"']
 # pkg-config, independent of the nostrc discovery above: the library carries
 # its own private copies of the nostrc runtime. Without it fips_embed.c
 # compiles to stubs and the daemon (TUN) and direct TCP paths are unchanged.
-# Shared library only for now; linking the static archive (libfipsnode-static)
-# is packaging work, md-yqcl.5.
+# -Dfips_embedded_link=static takes libfipsnode-static instead: one archive
+# with the node and its private runtime, so that a package ships no separate
+# node library (md-yqcl.5).
 fips_embed_c_args = []
-_fips_embed_pc = 'libfipsnode'
+_fips_embed_pc = get_option('fips_embedded_link') == 'static' ? 'libfipsnode-static' : 'libfipsnode'
 dep_fipsnode = dependency(_fips_embed_pc, method : 'pkg-config', required : get_option('fips_embedded'))
 # Runtime peers (fips_node_peer_add) arrived with ABI 3; an older library is
 # treated as absent, or as an error when the option demands the node.
