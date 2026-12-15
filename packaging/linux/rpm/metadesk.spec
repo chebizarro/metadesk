@@ -67,7 +67,14 @@ export CMAKE_PREFIX_PATH="$work/nsync-prefix"
 %if %{with manager}
 export MD_NATIVE_MANAGER=true
 %endif
+# The node's archive is one partially linked object; with LTO objects that
+# link leaves libgo's assembly context switch undefined. Build it without.
+(
+nolto() { printf '%s\n' "$1" | sed -E 's/-flto(=[^ ]*)?//g; s/-ffat-lto-objects//g'; }
+CFLAGS=$(nolto "$CFLAGS"); CXXFLAGS=$(nolto "$CXXFLAGS"); LDFLAGS=$(nolto "$LDFLAGS")
+export CFLAGS CXXFLAGS LDFLAGS
 ./packaging/linux/build-fipsnode.sh "$work/nostrc-fips" "$work/fipsnode-build" "$work/fipsnode-prefix"
+)
 export MD_FIPSNODE_PREFIX="$work/fipsnode-prefix"
 ./packaging/linux/build.sh native "$PWD" "$work/nostrc" "$work/nostrc-static" "$work/native-build"
 ./packaging/linux/produce.py native "$PWD" "$work/native-build" "$work/nostrc" "$work/native-output" --keep-debug \
