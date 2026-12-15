@@ -120,6 +120,9 @@ jobs:
         run: |
           git init "$RUNNER_TEMP/nostrc"
           git -C "$RUNNER_TEMP/nostrc" fetch --depth=1 https://github.com/chebizarro/nostrc.git "$NOSTRC_REVISION"
+          # build-deps.py also builds the embedded FIPS node from its own pin.
+          test "$(jq -er '.[] | select(.name=="nostrc-fips").commit' packaging/macos/deps.lock.json)" = "$NOSTRC_FIPS_REVISION"
+          git -C "$RUNNER_TEMP/nostrc" fetch --depth=1 https://github.com/chebizarro/nostrc.git "$NOSTRC_FIPS_REVISION"
           # Use the documented GLib-free macOS build-tree profile.
           python3 packaging/macos/build-deps.py "$RUNNER_TEMP/md-deps" --nostrc-repo "$RUNNER_TEMP/nostrc" || {
             tail -n 30 "$RUNNER_TEMP"/md-deps/logs/*.log
@@ -135,7 +138,8 @@ jobs:
           export LDFLAGS="-L$prefix/lib"
           meson setup build -Dmacos_deps_prefix="$prefix" \
             -Dnostrc_root="$deps/sources/nostrc" -Dnostrc_build_dir="$deps/build/nostrc" \
-            -Dsigner_nip5f=true -Dmacos_manager=true
+            -Dsigner_nip5f=true -Dmacos_manager=true \
+            -Dfips_embedded=enabled -Dfips_embedded_link=static
       - name: Compile
         run: meson compile -C build
       - name: Test
