@@ -250,7 +250,11 @@ Cflags: -I${{includedir}}
     node = next(p for p in pins if p['name'] == 'nostrc-fips')
     (sources['nostrc-fips'] / '.nostrc-commit').write_text(node['commit'] + '\n')
     # No nostrdb and the prefix's nsync: nothing from nostrc's submodules.
-    cmake('nostrc-fips', '-DBUILD_SHARED_LIBS=OFF', '-DCMAKE_POSITION_INDEPENDENT_CODE=ON',
+    # -fno-common: Apple clang makes lwIP's tentative globals common symbols,
+    # ar's index omits those, and Xcode 26's ld -r then leaves the member that
+    # defines ip_data out of the node archive.
+    cmake('nostrc-fips', '-DCMAKE_C_FLAGS=' + env['CFLAGS'] + ' -fno-common',
+          '-DBUILD_SHARED_LIBS=OFF', '-DCMAKE_POSITION_INDEPENDENT_CODE=ON',
           '-DNOSTR_USE_SYSTEM_NSYNC=ON', '-DWITH_NOSTRDB=OFF', '-DLIBNOSTR_WITH_NOSTRDB=OFF',
           '-DBUILD_FIPS=ON', '-DBUILD_APPS=OFF', '-DBUILD_NOSTR_GOBJECT=OFF', '-DBUILD_NOSTR_GTK=OFF',
           '-DBUILD_TESTING=OFF', '-DBUILD_TESTING_FRAMEWORK=OFF', '-DBUILD_BENCHMARKS=OFF',
