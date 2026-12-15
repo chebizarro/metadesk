@@ -922,6 +922,25 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
 
     }
 
+    /* An embedded node that cannot be found is said before the host is asked
+     * for anything (md-yqcl.14), not left for the dial to time out on. */
+    if (g_fips_node) {
+        MdFipsRendezvous meeting;
+        char text[320];
+        uint32_t wait_ms = timeout_ms && timeout_ms < 10000 ? timeout_ms : 10000;
+        MdFipsRendezvousState met = md_fips_embed_wait_rendezvous(g_fips_node, wait_ms, &meeting);
+        md_fips_rendezvous_describe(&meeting, text, sizeof(text));
+        if (met == MD_FIPS_RENDEZVOUS_FAILED) {
+            fprintf(stderr, "ERROR: embedded FIPS node cannot meet the host's node: %s\n", text);
+            return NULL;
+        }
+        if (!client_owner_current(ctx)) return NULL;
+        if (md_fips_rendezvous_reachable(&meeting))
+            printf("client: FIPS node rendezvous: %s\n", text);
+        else if (met == MD_FIPS_RENDEZVOUS_UP || met == MD_FIPS_RENDEZVOUS_CONNECTING)
+            fprintf(stderr, "WARNING: embedded FIPS node cannot be found yet: %s\n", text);
+    }
+
     /* Endpoint selection never bypasses identity-pinned Nostr admission. */
     ctx->phase = MD_CLIENT_NEGOTIATING;
     launch_status(MD_LAUNCH_APPROVAL);
@@ -982,6 +1001,13 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
     }
     if (!stream) {
         fprintf(stderr, "ERROR: %s connect failed\n", host ? "direct TCP" : "FIPS");
+        MdFipsRendezvous meeting;
+        char text[320];
+        MdFipsRendezvousState met = md_fips_embed_wait_rendezvous(g_fips_node, 0, &meeting);
+        if (met != MD_FIPS_RENDEZVOUS_UNKNOWN && met != MD_FIPS_RENDEZVOUS_NONE &&
+            !md_fips_rendezvous_reachable(&meeting))
+            fprintf(stderr, "  This side's embedded FIPS node: %s\n",
+                    md_fips_rendezvous_describe(&meeting, text, sizeof(text)));
         return NULL;
     }
     MdStreamTlsConfig tls = { .enabled = true, .cert_sha256 = ctx->tls_cert_sha256 };

@@ -737,7 +737,13 @@ static int host_publish_session_accept(HostCtx *ctx, MdAccountBinding *owner) {
     int admitted = !ctx->fips_embed ? 0 : md_fips_embed_admit(ctx->fips_embed,
         ctx->pending_req.fips_node[0] ? ctx->pending_req.fips_node : client_node);
     if (admitted) {
-        fprintf(stderr, "host: embedded FIPS node cannot admit the client's node: %s\n", strerror(admitted));
+        MdFipsRendezvous meeting;
+        char meeting_text[320] = "";
+        if (admitted == ENETDOWN &&
+            md_fips_embed_wait_rendezvous(ctx->fips_embed, 0, &meeting) == MD_FIPS_RENDEZVOUS_FAILED)
+            md_fips_rendezvous_describe(&meeting, meeting_text, sizeof(meeting_text));
+        fprintf(stderr, "host: embedded FIPS node cannot admit the client's node: %s\n",
+                meeting_text[0] ? meeting_text : strerror(admitted));
         OPENSSL_cleanse(acc.stream_token, sizeof(acc.stream_token));
         return -1;
     }
@@ -1931,6 +1937,20 @@ static int host_run(int argc, char **argv) {
         ctx.fips_embed = fips_node;
         printf("host: embedded FIPS node %s (%s)\n", ctx.fips_node,
                fips_config ? "configured by --fips-config" : "meets each session's client node over the relays");
+        /* Whether clients can find it (md-yqcl.14): said now, not left for a
+         * client's connect to time out on. The node's events end the wait. */
+        MdFipsRendezvous meeting;
+        char meeting_text[320];
+        MdFipsRendezvousState met = md_fips_embed_wait_rendezvous(fips_node, 10000, &meeting);
+        md_fips_rendezvous_describe(&meeting, meeting_text, sizeof(meeting_text));
+        if (met == MD_FIPS_RENDEZVOUS_FAILED) {
+            fprintf(stderr, "ERROR: embedded FIPS node cannot be found by clients: %s\n", meeting_text);
+            goto signaling_failed;
+        } else if (md_fips_rendezvous_reachable(&meeting)) {
+            printf("host: FIPS node rendezvous: %s\n", meeting_text);
+        } else if (met == MD_FIPS_RENDEZVOUS_UP || met == MD_FIPS_RENDEZVOUS_CONNECTING) {
+            fprintf(stderr, "WARNING: embedded FIPS node cannot be found by clients yet: %s\n", meeting_text);
+        }
     }
     if (signer) {
         if (relay_count == 0) {

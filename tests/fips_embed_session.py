@@ -371,9 +371,13 @@ class StunRequest(socketserver.BaseRequestHandler):
                     self.client_address)
 
 
-def rendezvous(host, client, root, state, env, relay, url, seen, seen_lock, servers, threads, children):
+def rendezvous(host, client, helper, root, state, env, relay, url, seen, seen_lock, servers, threads, children):
     if os.environ.get("FIPS_EMBED_TEST_DEBUG"):  # the nodes' own narration, for a failing run
         env = dict(env, MD_LOG_LEVEL="debug")
+    # What the node library this build links can do: rendezvous health and a
+    # prompt same-key re-link came with ABI 5 (nostrc-edu77, nostrc-89qiv).
+    abi = int(subprocess.run([helper, "abi"], env=env, capture_output=True, text=True, timeout=20,
+                             check=True).stdout)
     stun = Stun()
     servers.append(stun)
     threads.append(threading.Thread(target=stun.serve_forever))
@@ -415,18 +419,45 @@ def rendezvous(host, client, root, state, env, relay, url, seen, seen_lock, serv
     print("PASS: --fips-mode auto uses an answering daemon, and the daemon path when no embedded node is configured")
 
     stun_args = ["--fips-mode", "auto", "--fips-control", str(root / "absent.sock"), "--fips-stun", stun_url]
+    client_args = [client, "--npub", HOST_NPUB, "--no-display", "--relay", url, "--timeout", "20000",
+                   "--socket-signer", str(root / "client.sock"), *stun_args]
+    if abi >= 5:
+        # A relay that cannot carry the rendezvous (no NIP-40 in its NIP-11
+        # document): both sides say so at once, and name what a relay needs,
+        # instead of a connect timing out later (md-yqcl.14).
+        plain = Relay()
+        servers.append(plain)
+        threads.append(threading.Thread(target=plain.serve_forever))
+        threads[-1].start()
+        plain_url = f"ws://127.0.0.1:{plain.server_address[1]}"
+        swap = lambda args: [plain_url if a == url else a for a in args]
+        for command, text in ((swap([host, *base, *stun_args]), "cannot be found by clients"),
+                              (swap(client_args), "cannot meet the host's node")):
+            lost = subprocess.run(command, env=env, capture_output=True, text=True, timeout=30)
+            out = lost.stdout + lost.stderr
+            assert lost.returncode != 0 and text in out, (command, out)
+            assert "none of the 1 configured relay can carry the node rendezvous" in out and "NIP-40" in out, out
+            assert "sending session request" not in out and "waiting for session requests" not in out, out
+        for role in ("host", "client"):  # those two starts made the node keys; start the sessions clean
+            (state / "metadesk" / f"fips-{role}" / "node.key").unlink()
+        print("PASS: with a relay that cannot carry the rendezvous, host and client stop at once and say what a relay needs")
+    else:
+        print(f"SKIP: rendezvous health needs libfipsnode ABI 5 (this build: {abi})")
+
     hp = Process([host, *base, *stun_args], env)
     children.append(hp)
     hp.wait("nostr bridge ready, waiting for session requests")
     host_node = node_of(hp, "host")
+    if abi >= 5:
+        assert any("host: FIPS node rendezvous: reachable through 1 of 1 relay" in line for line in hp.lines), hp.lines
     assert any("host: FIPS mode auto: embedded node (no FIPS daemon answers on " in line for line in hp.lines), hp.lines
     assert any("meets each session's client node over the relays" in line for line in hp.lines)
-    client_args = [client, "--npub", HOST_NPUB, "--no-display", "--relay", url, "--timeout", "20000",
-                   "--socket-signer", str(root / "client.sock"), *stun_args]
     cp = Process(client_args, env)
     children.append(cp)
     cp.wait("client: receiving stream")
     hp.wait("host: streaming to client #1")
+    if abi >= 5:
+        assert any("client: FIPS node rendezvous: reachable through 1 of 1 relay" in line for line in cp.lines), cp.lines
     assert any("client: FIPS mode auto: embedded node (no FIPS daemon answers on " in line for line in cp.lines), cp.lines
     client_node = node_of(cp, "client")
     assert len({host_node, client_node, HOST_NPUB}) == 3
@@ -449,20 +480,41 @@ def rendezvous(host, client, root, state, env, relay, url, seen, seen_lock, serv
         f"INFO: fips-embed: admitted node {client_node[:12]}...\n",
         f"INFO: fips-embed: released node {client_node[:12]}...\n"], hp.lines
     assert any(f"fips-embed: admitted node {host_node[:12]}..." in line for line in cp.lines), cp.lines
-    # A second install of the same account: a new node key. (The same node
-    # restarted at once does not re-link over the rendezvous yet; that is
-    # nostrc's to fix and md-yqcl.13 here.)
+    sessions, nodes, clients = 1, [client_node], [cp]
+    if abi >= 5:
+        # The same install again, at once: the same node key re-links without
+        # waiting for anything to expire (md-yqcl.13).
+        started = time.monotonic()
+        again = Process(client_args, env)
+        children.append(again)
+        clients.append(again)
+        again.wait("client: receiving stream")
+        relinked = time.monotonic() - started
+        sessions += 1
+        hp.wait("host: streaming to client #", count=sessions)
+        assert node_of(again, "client") == client_node
+        nodes.append(client_node)
+        again.stop()
+        hp.wait("ready for next authorized session request", count=sessions)
+        print(f"PASS: the same client node, restarted at once, meets the host again over the relay "
+              f"({relinked:.1f} s from start to stream)")
+    else:
+        print(f"SKIP: a prompt same-key re-link needs libfipsnode ABI 5 (this build: {abi})")
+    # A second install of the same account: a new node key.
     (state / "metadesk" / "fips-client" / "node.key").unlink()
     cp2 = Process(client_args, env)
     children.append(cp2)
+    clients.append(cp2)
     cp2.wait("client: receiving stream")
-    hp.wait("host: streaming to client #", count=2)
+    sessions += 1
+    hp.wait("host: streaming to client #", count=sessions)
     second_node = node_of(cp2, "client")
     assert second_node not in (client_node, host_node, HOST_NPUB)
+    nodes.append(second_node)
     connected = [line.split("accepted connection from ", 1)[1].strip()
                  for line in hp.lines if "accepted connection from " in line]
-    assert connected == [client_node, second_node], connected
-    for process in (hp, cp, cp2):
+    assert connected == nodes, (connected, nodes)
+    for process in (hp, *clients):
         assert not any("still answers" in line or "cannot admit" in line for line in process.lines), process.lines
         assert not any("checking FIPS daemon" in line for line in process.lines), process.lines
     assert cp2.p.poll() is None and hp.p.poll() is None
@@ -537,7 +589,7 @@ def run(host, client, crypto, intruder, mode="static", standin=None):
                       servers, threads, children, real_daemon=mode == "mixed-daemon")
                 return
             if mode == "rendezvous":
-                rendezvous(host, client, root, state, env, relay, url, seen, seen_lock,
+                rendezvous(host, client, intruder, root, state, env, relay, url, seen, seen_lock,
                            servers, threads, children)
                 return
             host_udp = free_udp_port()

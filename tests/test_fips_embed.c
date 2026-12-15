@@ -160,6 +160,25 @@ static void test_invalid_arguments(void) {
     MD_CHECK(md_fips_embed_listen(NULL, STREAM_PORT, NULL) == NULL);
     MdFipsPeerReadiness r;
     MD_CHECK(md_fips_embed_wait_peer_ready(NULL, "npub1x", 0, &r) == MD_FIPS_PEER_ERROR);
+    /* Rendezvous health without a node, and what the user is told. */
+    MdFipsRendezvous m = { .state = MD_FIPS_RENDEZVOUS_UP };
+    MD_CHECK(md_fips_embed_wait_rendezvous(NULL, 0, &m) == MD_FIPS_RENDEZVOUS_UNKNOWN &&
+             m.state == MD_FIPS_RENDEZVOUS_UNKNOWN);
+    MD_CHECK(!md_fips_rendezvous_reachable(NULL) && !md_fips_rendezvous_reachable(&m));
+    char text[320];
+    m = (MdFipsRendezvous){ .state = MD_FIPS_RENDEZVOUS_UP, .relays = 2, .relays_usable = 2, .relays_live = 1 };
+    MD_CHECK(!md_fips_rendezvous_reachable(&m));
+    MD_CHECK(strstr(md_fips_rendezvous_describe(&m, text, sizeof(text)), "STUN") != NULL);
+    m.advert_published = true;
+    MD_CHECK(md_fips_rendezvous_reachable(&m));
+    MD_CHECK(strcmp(md_fips_rendezvous_describe(&m, text, sizeof(text)), "reachable through 1 of 2 relays") == 0);
+    m = (MdFipsRendezvous){ .state = MD_FIPS_RENDEZVOUS_FAILED, .relays = 1 };
+    MD_CHECK(strstr(md_fips_rendezvous_describe(&m, text, sizeof(text)), "NIP-40") != NULL);
+    m.state = MD_FIPS_RENDEZVOUS_CONNECTING;
+    MD_CHECK(strstr(md_fips_rendezvous_describe(&m, text, sizeof(text)), "not on any relay yet") != NULL);
+    char tiny[8];
+    MD_CHECK(strlen(md_fips_rendezvous_describe(&m, tiny, sizeof(tiny))) == 7);
+    MD_CHECK(md_fips_rendezvous_describe(NULL, text, sizeof(text))[0] != '\0');
     md_fips_embed_stop(NULL);
 }
 
@@ -184,6 +203,13 @@ static void test_two_process_session(const char *self) {
     MD_CHECK(md_fips_embed_identity(node, npub, ipv6) == 0);
     MD_CHECK(strncmp(npub, "npub1", 5) == 0);
     MD_CHECK(strncmp(ipv6, "fd", 2) == 0);
+
+    /* A node configured with peers only has no rendezvous to report on, and
+     * a wait on it returns at once. An older library cannot say. */
+    MdFipsRendezvous meeting;
+    MD_CHECK(md_fips_embed_wait_rendezvous(node, 5000, &meeting) ==
+             (md_fips_embed_abi() >= 5 ? MD_FIPS_RENDEZVOUS_NONE : MD_FIPS_RENDEZVOUS_UNKNOWN));
+    MD_CHECK(!md_fips_rendezvous_reachable(&meeting));
 
     /* Readiness snapshots: a bad npub is an error, not "not found". */
     MdFipsPeerReadiness r;
@@ -231,6 +257,10 @@ int main(int argc, char **argv) {
     /* SIGPIPE keeps its default disposition on purpose: the library's own
      * writes, TLS included, must not raise it when the peer has gone
      * (md-yqcl.8). */
+    if (argc == 2 && strcmp(argv[1], "abi") == 0) { /* for the session tests: what the library can do */
+        printf("%u\n", md_fips_embed_abi());
+        return 0;
+    }
     if (argc == 5 && strcmp(argv[1], "client") == 0)
         return run_client(argv[2], argv[3], argv[4]);
 

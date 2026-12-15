@@ -198,9 +198,55 @@ bool md_fips_embed_auto(const char *control_socket, uint32_t timeout_ms, char *w
     return embedded;
 }
 
+bool md_fips_rendezvous_reachable(const MdFipsRendezvous *r) {
+    return r && r->state == MD_FIPS_RENDEZVOUS_UP && r->advert_published;
+}
+
+const char *md_fips_rendezvous_describe(const MdFipsRendezvous *r, char *buf, size_t len) {
+    if (!buf || !len) return "";
+    MdFipsRendezvous none = {0};
+    if (!r) r = &none;
+    switch (r->state) {
+    case MD_FIPS_RENDEZVOUS_UP:
+        if (r->advert_published)
+            snprintf(buf, len, "reachable through %u of %u relay%s", r->relays_live, r->relays,
+                     r->relays == 1 ? "" : "s");
+        else
+            snprintf(buf, len, "on %u of %u relay%s, but no relay has accepted the node's address yet: "
+                     "it may have none to give (check that the STUN server answers)",
+                     r->relays_live, r->relays, r->relays == 1 ? "" : "s");
+        break;
+    case MD_FIPS_RENDEZVOUS_CONNECTING:
+        snprintf(buf, len, "not on any relay yet (%u of %u usable, %u live): check that the relay%s can be reached",
+                 r->relays_usable, r->relays, r->relays_live, r->relays == 1 ? "" : "s");
+        break;
+    case MD_FIPS_RENDEZVOUS_FAILED:
+        snprintf(buf, len, "none of the %u configured relay%s can carry the node rendezvous. A relay must list "
+                 "NIP-1 and NIP-40 in its NIP-11 document and require neither payment nor proof of work; "
+                 "add such a relay with --relay", r->relays, r->relays == 1 ? "" : "s");
+        break;
+    case MD_FIPS_RENDEZVOUS_NONE:
+        snprintf(buf, len, "the node's configuration has no relay rendezvous; it reaches only the peers it lists");
+        break;
+    default:
+        snprintf(buf, len, "the rendezvous state is not known");
+        break;
+    }
+    return buf;
+}
+
 #ifndef MD_HAVE_FIPS_EMBED
 
 bool md_fips_embed_supported(void) { return false; }
+
+unsigned md_fips_embed_abi(void) { return 0; }
+
+MdFipsRendezvousState md_fips_embed_wait_rendezvous(MdFipsEmbed *node, uint32_t timeout_ms,
+                                                    MdFipsRendezvous *out) {
+    (void)node; (void)timeout_ms;
+    if (out) memset(out, 0, sizeof(*out));
+    return MD_FIPS_RENDEZVOUS_UNKNOWN;
+}
 
 MdFipsEmbed *md_fips_embed_start(const MdFipsEmbedConfig *config,
                                  char *err, size_t err_len) {
@@ -506,6 +552,63 @@ MdFipsPeerReadinessState md_fips_embed_wait_peer_ready(MdFipsEmbed *e,
     }
     if (waiting) pthread_mutex_unlock(&e->wait_mu);
     return result;
+}
+
+unsigned md_fips_embed_abi(void) { return FIPS_NODE_ABI_VERSION; }
+
+/* One reading of the rendezvous; false when the node cannot be asked. */
+static bool rendezvous_now(MdFipsEmbed *e, MdFipsRendezvous *r) {
+    memset(r, 0, sizeof(*r));
+#if FIPS_NODE_ABI_VERSION >= 5
+    fips_node_status st;
+    if (fips_node_status_get(e->node, &st) != 0) return false;
+    switch (st.rendezvous) {
+    case FIPS_RENDEZVOUS_NONE: r->state = MD_FIPS_RENDEZVOUS_NONE; break;
+    case FIPS_RENDEZVOUS_CONNECTING: r->state = MD_FIPS_RENDEZVOUS_CONNECTING; break;
+    case FIPS_RENDEZVOUS_UP: r->state = MD_FIPS_RENDEZVOUS_UP; break;
+    case FIPS_RENDEZVOUS_FAILED: r->state = MD_FIPS_RENDEZVOUS_FAILED; break;
+    default: return true; /* a state this build does not know: UNKNOWN */
+    }
+    r->relays = st.relays;
+    r->relays_usable = st.relays_usable;
+    r->relays_live = st.relays_live;
+    r->advert_published = st.advert_published != 0;
+    /* A node that has stopped answers CONNECTING for ever. */
+    if (st.state != FIPS_NODE_RUNNING && st.state != FIPS_NODE_DEGRADED &&
+        r->state == MD_FIPS_RENDEZVOUS_CONNECTING)
+        return false;
+#else
+    (void)e;
+#endif
+    return true;
+}
+
+MdFipsRendezvousState md_fips_embed_wait_rendezvous(MdFipsEmbed *e, uint32_t timeout_ms,
+                                                    MdFipsRendezvous *out) {
+    MdFipsRendezvous r = {0};
+    if (!e) { if (out) *out = r; return MD_FIPS_RENDEZVOUS_UNKNOWN; }
+    uint64_t deadline = md_monotonic_ns() / 1000000u + timeout_ms;
+    bool waiting = timeout_ms > 0;
+    if (waiting) pthread_mutex_lock(&e->wait_mu);
+    for (;;) {
+        /* State first, then wait: the descriptor is level-triggered. */
+        /* Still to come: a relay going live, or the advert being accepted. */
+        bool pending = rendezvous_now(e, &r) &&
+            (r.state == MD_FIPS_RENDEZVOUS_CONNECTING ||
+             (r.state == MD_FIPS_RENDEZVOUS_UP && !r.advert_published));
+        if (!pending) break;
+        uint64_t now = md_monotonic_ns() / 1000000u;
+        if (now >= deadline) break;
+        uint64_t left = deadline - now;
+        MdPollFd pfd = { .fd = (MdSocket)e->event_fd, .events = POLLIN };
+        int ready = md_socket_poll(&pfd, 1, left > INT32_MAX ? INT32_MAX : (int)left);
+        if (ready < 0 && errno != EINTR) break;
+        if (ready > 0 && !(pfd.revents & POLLIN)) break; /* the event channel closed */
+        if (ready > 0) drain_events(e);
+    }
+    if (waiting) pthread_mutex_unlock(&e->wait_mu);
+    if (out) *out = r;
+    return r.state;
 }
 
 MdStream *md_fips_embed_connect(MdFipsEmbed *e, const char *npub,

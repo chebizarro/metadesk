@@ -111,7 +111,8 @@ MdFipsEmbed *md_fips_embed_open(const MdFipsEmbedOpen *open, char *err, size_t e
  * offers, and stops answering the previous peer's (a link already up is not
  * cut; it is not redialled once lost). In effect on return. 0, or an errno
  * value: EINVAL (not an npub, or this node's own), EAGAIN (the node stayed
- * busy for a second), ENETDOWN, ENOSPC, ENOMEM. A failure never admits
+ * busy for a second), ENETDOWN (the node is stopping, or its rendezvous has
+ * failed: see md_fips_embed_wait_rendezvous()), ENOSPC, ENOMEM. A failure never admits
  * anyone: either the previous node is still the one named (its release
  * failed, and the next call tries that again first) or nobody is.
  * A node without the Nostr rendezvous (a --fips-config that does not enable
@@ -144,6 +145,43 @@ MdFipsPeerReadinessState md_fips_embed_wait_peer_ready(MdFipsEmbed *node,
                                                        const char *peer_npub,
                                                        uint32_t timeout_ms,
                                                        MdFipsPeerReadiness *out);
+
+/* How the node's Nostr rendezvous is doing (md-yqcl.14): whether the node
+ * built from the built-in configuration can be found at all. */
+typedef enum {
+    MD_FIPS_RENDEZVOUS_UNKNOWN = 0, /* no node, or a libfipsnode that does not say (before ABI 5) */
+    MD_FIPS_RENDEZVOUS_NONE,        /* the node's configuration has no Nostr rendezvous */
+    MD_FIPS_RENDEZVOUS_CONNECTING,  /* no relay is live yet or now; one may become so */
+    MD_FIPS_RENDEZVOUS_UP,          /* live on a relay */
+    MD_FIPS_RENDEZVOUS_FAILED,      /* not for this run: no configured relay can serve it */
+} MdFipsRendezvousState;
+
+typedef struct {
+    MdFipsRendezvousState state;
+    unsigned relays;        /* configured */
+    unsigned relays_usable; /* ... whose NIP-11 document allows the rendezvous */
+    unsigned relays_live;   /* ... connected and subscribed */
+    bool advert_published;  /* a relay accepted the node's address advert */
+} MdFipsRendezvous;
+
+/* True when counterparts can find and reach this node now: live on a relay
+ * with its advert accepted. */
+bool md_fips_rendezvous_reachable(const MdFipsRendezvous *r);
+
+/* Wait, for at most timeout_ms (0: one snapshot), until the rendezvous is
+ * reachable or has failed; NONE and UNKNOWN return at once. Woken by the
+ * node's events; shares md_fips_embed_wait_peer_ready()'s one-waiter rule.
+ * Returns the state, with the counts in *out when it is not NULL. */
+MdFipsRendezvousState md_fips_embed_wait_rendezvous(MdFipsEmbed *node, uint32_t timeout_ms,
+                                                    MdFipsRendezvous *out);
+
+/* One sentence for the user about *r, with what to do about it when it is
+ * not working. Returns buf. */
+const char *md_fips_rendezvous_describe(const MdFipsRendezvous *r, char *buf, size_t len);
+
+/* The libfipsnode ABI this build was compiled against; 0 without the
+ * embedded node. */
+unsigned md_fips_embed_abi(void);
 
 /* Open a stream to `port` on the node `npub` (plaintext; upgrade with
  * md_stream_start_tls()). timeout_ms 0: TCP's own SYN retries bound it.
