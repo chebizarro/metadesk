@@ -10,6 +10,8 @@ import threading
 from pathlib import Path
 
 CLIENT = sys.argv[1]
+# Set by meson: whether this build carries the embedded FIPS node.
+NODE = os.environ.get("MD_TEST_FIPS_NODE", "1") == "1"
 KEY = "ab" * 32
 SIGNER = "cd" * 32
 NO_FIPS = dict(mode="", stun=[], config="")
@@ -58,8 +60,13 @@ assert b"invalid private Manager launch" in managed(json.dumps(v1).encode(), [fa
 stun = ["stun:stun.example:3478"]
 out = managed(json.dumps(MESH).encode(), [resolve, failed])
 assert b"no usable display" in out and b"(embedded node)" not in out, out
-out = managed(json.dumps(dict(MESH, fips=dict(mode="embedded", stun=stun, config=""))).encode(), [resolve, failed])
-assert b"no usable display" in out and b"(embedded node)" in out, out
+out = managed(json.dumps(dict(MESH, fips=dict(mode="embedded", stun=stun, config=""))).encode(),
+              [resolve, failed])
+if NODE:
+    assert b"no usable display" in out and b"(embedded node)" in out, out
+else:
+    # A build without the node says so, and the Manager hears the failure.
+    assert b"this build has no embedded FIPS node" in out, out
 out = managed(json.dumps(dict(MESH, fips=dict(mode="daemon", stun=[], config=""))).encode(), [resolve, failed])
 assert b"no usable display" in out and b"(embedded node)" not in out, out
 for refused in (dict(mode="embedded", stun=[], config=""),

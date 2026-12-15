@@ -1068,7 +1068,8 @@ endif
 
 if enable_client and host_os == 'linux'
   test('client private managed launch', accounts_python,
-    args : [files('tests/test_managed_launch.py'), metadesk_client, '--switch-seam', test_client_session], timeout : 45)
+    args : [files('tests/test_managed_launch.py'), metadesk_client, '--switch-seam', test_client_session],
+    env : ['MD_TEST_FIPS_NODE=' + (dep_fipsnode.found() ? '1' : '0')], timeout : 45)
 endif
 
 if host_os == 'linux' or host_os == 'darwin'
@@ -1083,7 +1084,8 @@ if host_os == 'darwin'
   test('macOS managed launch spawn', test_launch_spawn)
   if enable_client
     test('macOS client private managed launch', accounts_python,
-      args : [files('tests/test_managed_launch_macos.py'), metadesk_client], timeout : 35)
+      args : [files('tests/test_managed_launch_macos.py'), metadesk_client,
+              dep_fipsnode.found() ? 'node' : 'no-node'], timeout : 35)
   endif
 endif
 
@@ -1094,7 +1096,8 @@ if enable_client and host_os == 'linux'
     test('client managed launch cancellation with private display', accounts_python,
       args : [files('tests/run_manager_ui.py'), launch_dbus.full_path(), launch_xvfb.full_path(),
               accounts_python.full_path(), files('tests/test_managed_launch.py'), metadesk_client,
-              access_signer_fixture], timeout : 45)
+              access_signer_fixture],
+      env : ['MD_TEST_FIPS_NODE=' + (dep_fipsnode.found() ? '1' : '0')], timeout : 45)
   endif
 endif
 

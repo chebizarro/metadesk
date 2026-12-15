@@ -66,9 +66,14 @@ with tempfile.TemporaryDirectory(prefix='md-launch-darwin-') as home:
     stun = ['stun:stun.example:3478']
     out = managed(env, frame(MESH), RESOLVE + FAILED, b'no usable display')
     assert b'(embedded node)' not in out, out
-    out = managed(env, frame(dict(MESH, fips=dict(mode='embedded', stun=stun, config=''))),
-                  RESOLVE + FAILED, b'no usable display')
-    assert b'(embedded node)' in out, out
+    if sys.argv[2] == 'node':
+        out = managed(env, frame(dict(MESH, fips=dict(mode='embedded', stun=stun, config=''))),
+                      RESOLVE + FAILED, b'no usable display')
+        assert b'(embedded node)' in out, out
+    else:
+        # A build without the node says so, and the Manager hears the failure.
+        managed(env, frame(dict(MESH, fips=dict(mode='embedded', stun=stun, config=''))),
+                RESOLVE + FAILED, b'this build has no embedded FIPS node')
     out = managed(env, frame(dict(MESH, fips=dict(mode='daemon', stun=[], config=''))),
                   RESOLVE + FAILED, b'no usable display')
     assert b'(embedded node)' not in out, out
