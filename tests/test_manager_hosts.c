@@ -163,7 +163,9 @@ static AdwAlertDialog *dialog(GtkWindow *window) {
     return ADW_ALERT_DIALOG(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)));
 }
 static void submit(GtkWidget *address, GtkWidget *button, const char *value) {
-    g_assert_true(gtk_widget_is_sensitive(button));
+    /* Any store change, a relay reconnecting included, starts a refresh that
+     * keeps the button insensitive until it is done (md-2tl2). */
+    WAIT_UNTIL(gtk_widget_is_sensitive(button));
     gtk_editable_set_text(GTK_EDITABLE(address), value);
     g_signal_emit_by_name(button, "clicked");
 }
@@ -384,6 +386,7 @@ int main(void) {
     g_assert_null(dialog(window));
     /* A signer refusal arriving during a review invalidates the metadata.
      * Do not let the refreshed projection treat an unknown pin as absent. */
+    WAIT_UNTIL(gtk_widget_is_sensitive(connect)); /* no refresh under way that would see the flag first */
     g_atomic_int_set(&unreadable_meta, TRUE);
     submit(address, connect, HOST);
     WAIT_UNTIL(find(page, NULL, "The saved hosts or their details could not be read. Host review is unavailable."));
