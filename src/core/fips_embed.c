@@ -209,7 +209,7 @@ const char *md_fips_rendezvous_describe(const MdFipsRendezvous *r, char *buf, si
     switch (r->state) {
     case MD_FIPS_RENDEZVOUS_UP:
         if (r->advert_published)
-            snprintf(buf, len, "reachable through %u of %u relay%s", r->relays_live, r->relays,
+            snprintf(buf, len, "on %u of %u relay%s, address advert accepted", r->relays_live, r->relays,
                      r->relays == 1 ? "" : "s");
         else
             snprintf(buf, len, "on %u of %u relay%s, but no relay has accepted the node's address yet: "
@@ -562,6 +562,9 @@ static bool rendezvous_now(MdFipsEmbed *e, MdFipsRendezvous *r) {
 #if FIPS_NODE_ABI_VERSION >= 5
     fips_node_status st;
     if (fips_node_status_get(e->node, &st) != 0) return false;
+    /* A node that is not running has no rendezvous to speak of, whatever
+     * its last snapshot said: UNKNOWN, not "connecting" or "up". */
+    if (st.state != FIPS_NODE_RUNNING && st.state != FIPS_NODE_DEGRADED) return false;
     switch (st.rendezvous) {
     case FIPS_RENDEZVOUS_NONE: r->state = MD_FIPS_RENDEZVOUS_NONE; break;
     case FIPS_RENDEZVOUS_CONNECTING: r->state = MD_FIPS_RENDEZVOUS_CONNECTING; break;
@@ -573,10 +576,6 @@ static bool rendezvous_now(MdFipsEmbed *e, MdFipsRendezvous *r) {
     r->relays_usable = st.relays_usable;
     r->relays_live = st.relays_live;
     r->advert_published = st.advert_published != 0;
-    /* A node that has stopped answers CONNECTING for ever. */
-    if (st.state != FIPS_NODE_RUNNING && st.state != FIPS_NODE_DEGRADED &&
-        r->state == MD_FIPS_RENDEZVOUS_CONNECTING)
-        return false;
 #else
     (void)e;
 #endif
@@ -602,8 +601,13 @@ MdFipsRendezvousState md_fips_embed_wait_rendezvous(MdFipsEmbed *e, uint32_t tim
         uint64_t left = deadline - now;
         MdPollFd pfd = { .fd = (MdSocket)e->event_fd, .events = POLLIN };
         int ready = md_socket_poll(&pfd, 1, left > INT32_MAX ? INT32_MAX : (int)left);
-        if (ready < 0 && errno != EINTR) break;
-        if (ready > 0 && !(pfd.revents & POLLIN)) break; /* the event channel closed */
+        if ((ready < 0 && errno != EINTR) || (ready > 0 && !(pfd.revents & POLLIN))) {
+            /* The wait itself broke (or the event channel closed): that is
+             * not "still connecting". */
+            MD_LOG_W("waiting on the embedded node's events failed");
+            memset(&r, 0, sizeof(r));
+            break;
+        }
         if (ready > 0) drain_events(e);
     }
     if (waiting) pthread_mutex_unlock(&e->wait_mu);

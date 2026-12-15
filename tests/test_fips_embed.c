@@ -171,7 +171,7 @@ static void test_invalid_arguments(void) {
     MD_CHECK(strstr(md_fips_rendezvous_describe(&m, text, sizeof(text)), "STUN") != NULL);
     m.advert_published = true;
     MD_CHECK(md_fips_rendezvous_reachable(&m));
-    MD_CHECK(strcmp(md_fips_rendezvous_describe(&m, text, sizeof(text)), "reachable through 1 of 2 relays") == 0);
+    MD_CHECK(strcmp(md_fips_rendezvous_describe(&m, text, sizeof(text)), "on 1 of 2 relays, address advert accepted") == 0);
     m = (MdFipsRendezvous){ .state = MD_FIPS_RENDEZVOUS_FAILED, .relays = 1 };
     MD_CHECK(strstr(md_fips_rendezvous_describe(&m, text, sizeof(text)), "NIP-40") != NULL);
     m.state = MD_FIPS_RENDEZVOUS_CONNECTING;

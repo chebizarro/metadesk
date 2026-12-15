@@ -491,6 +491,7 @@ static int64_t now_us(void) {
 /* This process's embedded FIPS node (--fips-mode embedded), or NULL. Started
  * once in client_run and stopped in main after every stream is gone. */
 static MdFipsEmbed *g_fips_node;
+static bool g_fips_builtin; /* the node runs the built-in configuration, not a --fips-config file */
 
 static void print_fips_setup_guidance(const char *prefix, const char *npub,
                                       const MdFipsPeerReadiness *ready) {
@@ -925,18 +926,29 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
     /* An embedded node that cannot be found is said before the host is asked
      * for anything (md-yqcl.14), not left for the dial to time out on. */
     if (g_fips_node) {
-        MdFipsRendezvous meeting;
+        MdFipsRendezvous meeting = {0};
         char text[320];
         uint32_t wait_ms = timeout_ms && timeout_ms < 10000 ? timeout_ms : 10000;
-        MdFipsRendezvousState met = md_fips_embed_wait_rendezvous(g_fips_node, wait_ms, &meeting);
+        int64_t until = now_us() + (int64_t)wait_ms * 1000;
+        MdFipsRendezvousState met = MD_FIPS_RENDEZVOUS_UNKNOWN;
+        /* In short turns, so that a cancelled launch is not kept waiting. */
+        while (client_owner_current(ctx)) {
+            int64_t left = (until - now_us()) / 1000;
+            met = md_fips_embed_wait_rendezvous(g_fips_node, left <= 0 ? 0 : left < 250 ? (uint32_t)left : 250, &meeting);
+            if (left <= 0 || (met != MD_FIPS_RENDEZVOUS_CONNECTING &&
+                              (met != MD_FIPS_RENDEZVOUS_UP || meeting.advert_published))) break;
+        }
+        if (!client_owner_current(ctx)) return NULL;
         md_fips_rendezvous_describe(&meeting, text, sizeof(text));
-        if (met == MD_FIPS_RENDEZVOUS_FAILED) {
+        if (met == MD_FIPS_RENDEZVOUS_FAILED && g_fips_builtin) {
+            /* The built-in configuration has no other way to meet anyone. */
             fprintf(stderr, "ERROR: embedded FIPS node cannot meet the host's node: %s\n", text);
             return NULL;
         }
-        if (!client_owner_current(ctx)) return NULL;
         if (md_fips_rendezvous_reachable(&meeting))
             printf("client: FIPS node rendezvous: %s\n", text);
+        else if (met == MD_FIPS_RENDEZVOUS_FAILED)
+            fprintf(stderr, "WARNING: embedded FIPS node has no relay rendezvous (only the peers --fips-config lists): %s\n", text);
         else if (met == MD_FIPS_RENDEZVOUS_UP || met == MD_FIPS_RENDEZVOUS_CONNECTING)
             fprintf(stderr, "WARNING: embedded FIPS node cannot be found yet: %s\n", text);
     }
@@ -1919,6 +1931,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
                                  .relays = relay_urls, .relay_count = (size_t)relay_count,
                                  .stun_servers = fips_stun, .stun_count = fips_stun_count };
         g_fips_node = md_fips_embed_open(&open, fips_err, sizeof(fips_err));
+        g_fips_builtin = !fips_config;
         if (!g_fips_node || md_fips_embed_identity(g_fips_node, node_npub, NULL) != 0) {
             fprintf(stderr, "ERROR: embedded FIPS node failed to start: %s\n",
                     g_fips_node ? "no identity" : fips_err);

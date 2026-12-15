@@ -1939,15 +1939,26 @@ static int host_run(int argc, char **argv) {
                fips_config ? "configured by --fips-config" : "meets each session's client node over the relays");
         /* Whether clients can find it (md-yqcl.14): said now, not left for a
          * client's connect to time out on. The node's events end the wait. */
-        MdFipsRendezvous meeting;
+        MdFipsRendezvous meeting = {0};
         char meeting_text[320];
-        MdFipsRendezvousState met = md_fips_embed_wait_rendezvous(fips_node, 10000, &meeting);
+        MdFipsRendezvousState met = MD_FIPS_RENDEZVOUS_UNKNOWN;
+        /* In short turns, so that a stop request is not kept waiting. */
+        for (int turn = 0; turn < 40 && host_running(); ++turn) {
+            met = md_fips_embed_wait_rendezvous(fips_node, 250, &meeting);
+            if (met != MD_FIPS_RENDEZVOUS_CONNECTING &&
+                (met != MD_FIPS_RENDEZVOUS_UP || meeting.advert_published)) break;
+        }
         md_fips_rendezvous_describe(&meeting, meeting_text, sizeof(meeting_text));
-        if (met == MD_FIPS_RENDEZVOUS_FAILED) {
+        if (met == MD_FIPS_RENDEZVOUS_FAILED && !fips_config) {
+            /* The built-in configuration has no other way to meet anyone. */
             fprintf(stderr, "ERROR: embedded FIPS node cannot be found by clients: %s\n", meeting_text);
             goto signaling_failed;
         } else if (md_fips_rendezvous_reachable(&meeting)) {
             printf("host: FIPS node rendezvous: %s\n", meeting_text);
+        } else if (met == MD_FIPS_RENDEZVOUS_FAILED) {
+            /* A file may list peers as well: those are still worth trying. */
+            fprintf(stderr, "WARNING: embedded FIPS node has no relay rendezvous (only the peers --fips-config lists): %s\n",
+                    meeting_text);
         } else if (met == MD_FIPS_RENDEZVOUS_UP || met == MD_FIPS_RENDEZVOUS_CONNECTING) {
             fprintf(stderr, "WARNING: embedded FIPS node cannot be found by clients yet: %s\n", meeting_text);
         }

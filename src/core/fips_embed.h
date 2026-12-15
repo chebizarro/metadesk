@@ -164,13 +164,18 @@ typedef struct {
     bool advert_published;  /* a relay accepted the node's address advert */
 } MdFipsRendezvous;
 
-/* True when counterparts can find and reach this node now: live on a relay
- * with its advert accepted. */
+/* True when counterparts can find this node now: it is live on a relay and
+ * a relay has accepted its address advert. That is discoverability, not
+ * proof that a given peer can connect. */
 bool md_fips_rendezvous_reachable(const MdFipsRendezvous *r);
 
 /* Wait, for at most timeout_ms (0: one snapshot), until the rendezvous is
- * reachable or has failed; NONE and UNKNOWN return at once. Woken by the
- * node's events; shares md_fips_embed_wait_peer_ready()'s one-waiter rule.
+ * reachable or has failed; NONE and UNKNOWN return at once, and UNKNOWN is
+ * also the answer for a node that is not running or whose events cannot be
+ * waited on. Woken by the node's events. Waiting callers take turns with
+ * those of md_fips_embed_wait_peer_ready(): the timeout starts counting
+ * before the turn is had, but a turn held by another caller is not cut
+ * short, so keep waits short where another thread may be waiting.
  * Returns the state, with the counts in *out when it is not NULL. */
 MdFipsRendezvousState md_fips_embed_wait_rendezvous(MdFipsEmbed *node, uint32_t timeout_ms,
                                                     MdFipsRendezvous *out);

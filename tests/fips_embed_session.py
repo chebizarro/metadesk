@@ -431,15 +431,31 @@ def rendezvous(host, client, helper, root, state, env, relay, url, seen, seen_lo
         threads[-1].start()
         plain_url = f"ws://127.0.0.1:{plain.server_address[1]}"
         swap = lambda args: [plain_url if a == url else a for a in args]
+        # (Node state of their own: these two starts are not the installs the
+        # sessions below belong to.)
+        apart = dict(env, XDG_STATE_HOME=str(root / "state-plain-relay"))
         for command, text in ((swap([host, *base, *stun_args]), "cannot be found by clients"),
                               (swap(client_args), "cannot meet the host's node")):
-            lost = subprocess.run(command, env=env, capture_output=True, text=True, timeout=30)
+            lost = subprocess.run(command, env=apart, capture_output=True, text=True, timeout=30)
             out = lost.stdout + lost.stderr
             assert lost.returncode != 0 and text in out, (command, out)
             assert "none of the 1 configured relay can carry the node rendezvous" in out and "NIP-40" in out, out
             assert "sending session request" not in out and "waiting for session requests" not in out, out
-        for role in ("host", "client"):  # those two starts made the node keys; start the sessions clean
-            (state / "metadesk" / f"fips-{role}" / "node.key").unlink()
+        assert not (state / "metadesk").exists()
+        # A configuration file may list peers too, so there a relay that
+        # cannot carry the rendezvous is a warning, not the end.
+        both_yaml = root / "relay-and-peers.yaml"
+        both_yaml.write_text(
+            "node:\n  rendezvous:\n    nostr:\n      enabled: true\n      policy: configured_only\n"
+            f"      advert_relays: ['{plain_url}']\n      dm_relays: ['{plain_url}']\n"
+            f"      stun_servers: ['{stun_url}']\n"
+            "transports:\n  udp: {bind_addr: '127.0.0.1:0', advertise_on_nostr: true}\n")
+        custom = Process([host, *base, "--fips-mode", "embedded", "--fips-config", str(both_yaml)], apart)
+        children.append(custom)
+        custom.wait("nostr bridge ready, waiting for session requests")
+        assert any("WARNING: embedded FIPS node has no relay rendezvous (only the peers --fips-config lists)" in line
+                   for line in custom.lines), custom.lines
+        custom.stop()
         print("PASS: with a relay that cannot carry the rendezvous, host and client stop at once and say what a relay needs")
     else:
         print(f"SKIP: rendezvous health needs libfipsnode ABI 5 (this build: {abi})")
@@ -449,7 +465,7 @@ def rendezvous(host, client, helper, root, state, env, relay, url, seen, seen_lo
     hp.wait("nostr bridge ready, waiting for session requests")
     host_node = node_of(hp, "host")
     if abi >= 5:
-        assert any("host: FIPS node rendezvous: reachable through 1 of 1 relay" in line for line in hp.lines), hp.lines
+        assert any("host: FIPS node rendezvous: on 1 of 1 relay, address advert accepted" in line for line in hp.lines), hp.lines
     assert any("host: FIPS mode auto: embedded node (no FIPS daemon answers on " in line for line in hp.lines), hp.lines
     assert any("meets each session's client node over the relays" in line for line in hp.lines)
     cp = Process(client_args, env)
@@ -457,7 +473,7 @@ def rendezvous(host, client, helper, root, state, env, relay, url, seen, seen_lo
     cp.wait("client: receiving stream")
     hp.wait("host: streaming to client #1")
     if abi >= 5:
-        assert any("client: FIPS node rendezvous: reachable through 1 of 1 relay" in line for line in cp.lines), cp.lines
+        assert any("client: FIPS node rendezvous: on 1 of 1 relay, address advert accepted" in line for line in cp.lines), cp.lines
     assert any("client: FIPS mode auto: embedded node (no FIPS daemon answers on " in line for line in cp.lines), cp.lines
     client_node = node_of(cp, "client")
     assert len({host_node, client_node, HOST_NPUB}) == 3
@@ -490,6 +506,8 @@ def rendezvous(host, client, helper, root, state, env, relay, url, seen, seen_lo
         clients.append(again)
         again.wait("client: receiving stream")
         relinked = time.monotonic() - started
+        # Before the fix this took the old link's expiry, over half a minute.
+        assert relinked < 20, relinked
         sessions += 1
         hp.wait("host: streaming to client #", count=sessions)
         assert node_of(again, "client") == client_node
