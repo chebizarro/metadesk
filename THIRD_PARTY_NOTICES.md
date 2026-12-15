@@ -18,7 +18,7 @@ Current producers pin `6f7a8d025768d497bef700fe55eea1c687dac328`. Its root
 The embedded FIPS node (md-yqcl.5) is nostrc's `libfipsnode`, linked as one
 static archive into `libmetadesk`. It is built from its own pinned nostrc
 revision (`NOSTRC_FIPS_REVISION`, currently
-`3a82eabadd2e4c8c79b9178d1366dad888dfd5cb`), apart from the revision above,
+`0d990723e4448b36de175f4e317ad2b772ca161d`), apart from the revision above,
 and carries private copies of the nostrc runtime it needs (libnostr, libgo,
 libfips-core, the fipsd node) together with the lwIP TCP/IP stack
 (`third_party/lwip`, BSD-3-Clause, Swedish Institute of Computer Science and

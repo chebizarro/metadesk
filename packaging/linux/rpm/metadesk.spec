@@ -5,7 +5,7 @@
 %global _smp_mflags -j2
 %global _lto_cflags -flto=2 -ffat-lto-objects
 %global nostrc_revision 6f7a8d025768d497bef700fe55eea1c687dac328
-%global nostrc_fips_revision 3a82eabadd2e4c8c79b9178d1366dad888dfd5cb
+%global nostrc_fips_revision 0d990723e4448b36de175f4e317ad2b772ca161d
 %bcond_with manager
 Name:           metadesk
 Version:        0.1.0

@@ -55,7 +55,7 @@ from **its own nostrc revision** (`NOSTRC_FIPS_REVISION` in the release
 workflow, `nostrc_fips_revision` in the spec; the export carries
 `.nostrc-commit` like the other). The archive holds private copies of the
 nostrc runtime it needs, so that revision is independent of the nostrc pin
-above; it must provide libfipsnode ABI 3 or newer. `build.sh native` takes the
+above; it provides libfipsnode ABI 5 (metadesk needs 3 or newer). `build.sh native` takes the
 prefix in `MD_FIPSNODE_PREFIX` and refuses to build without it.
 `build-fipsnode.sh` stamps the prefix (`share/fipsnode`: revision, archive
 hash, licence texts); `build.sh` checks the archive against the stamp, checks
