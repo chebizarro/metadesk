@@ -47,6 +47,22 @@ Makefiles generator, which `build-nostrc.sh` selects for the two-argument
 native/OCI profile. Portable producers can pass a third argument (a new
 absolute install prefix) for the installed pkg-config SDK instead.
 
+**Embedded FIPS node (md-yqcl.5).** Native packages carry nostrc's
+`libfipsnode`, so FIPS sessions need no `fipsd`, TUN device or privilege;
+`fipsd` stays a `Suggests`/optional dependency for `--fips-mode daemon`.
+`build-fipsnode.sh SOURCE NEW_BUILD NEW_PREFIX` builds it as one static archive
+from **its own nostrc revision** (`NOSTRC_FIPS_REVISION` in the release
+workflow, `nostrc_fips_revision` in the spec; the export carries
+`.nostrc-commit` like the other). The archive holds private copies of the
+nostrc runtime it needs, so that revision is independent of the nostrc pin
+above; it must provide libfipsnode ABI 3 or newer. `build.sh native` takes the
+prefix in `MD_FIPSNODE_PREFIX` and refuses to build without it; `produce.py
+native` takes `--fipsnode-source`, checks that the shipped `libmetadesk` really
+contains the node and links no `libfipsnode.so`, ships `nostrc-fipsnode-LICENSE`
+and `lwip-COPYING`, and records the revision under `fips` in the manifest. The
+node adds libyaml to the build prerequisites; its other libraries were needed
+already. OCI images build without it unless `MD_FIPSNODE_PREFIX` is set.
+
 Ubuntu/Debian provide nsync; Fedora 44 aarch64 did not resolve `nsync-devel`.
 The RPM builds pinned `third_party/nsync` 1.30.0 statically (commit
 `5b420ef6b16532a4fad4be1fde8e483b6b7bd8f4`) with its Apache-2.0 notice and
@@ -62,8 +78,11 @@ FFmpeg prefix). Then:
 ```sh
 "$SRC/packaging/linux/build-nostrc.sh" "$NOSTRC" "$WORK/nostrc-build"
 "$SRC/packaging/linux/static-json.py" "$WORK/nostrc-build" "$WORK/nostrc-static"
-"$SRC/packaging/linux/build.sh" native "$SRC" "$NOSTRC" "$WORK/nostrc-static" "$WORK/build"
-"$SRC/packaging/linux/produce.py" native "$SRC" "$WORK/build" "$NOSTRC" "$WORK/native"
+"$SRC/packaging/linux/build-fipsnode.sh" "$NOSTRC_FIPS" "$WORK/fipsnode-build" "$WORK/fipsnode-prefix"
+MD_FIPSNODE_PREFIX="$WORK/fipsnode-prefix" \
+  "$SRC/packaging/linux/build.sh" native "$SRC" "$NOSTRC" "$WORK/nostrc-static" "$WORK/build"
+"$SRC/packaging/linux/produce.py" native "$SRC" "$WORK/build" "$NOSTRC" "$WORK/native" \
+  --fipsnode-source "$NOSTRC_FIPS"
 "$SRC/packaging/linux/debian/build-deb.sh" "$WORK/native/tree" 0.1.0-1 "$WORK/deb"
 lintian "$WORK/deb/"*.deb
 "$SRC/packaging/linux/debian/apt-repo.sh" "$WORK/deb/"*.deb noble arm64 "$WORK/apt"

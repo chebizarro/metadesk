@@ -12,10 +12,21 @@ version=$(sed -nE 's/^Version:[[:space:]]+([^[:space:]]+).*$/\1/p' "$src/packagi
 [[ ${TAG#v} == "$version" || ${TAG#v} == "$version-"* ]]
 
 fetch_nostrc() {
-    local repo=$1
+    local repo=$1 revision=${2:-$NOSTRC_REVISION}
     git init -q "$repo"
-    git -C "$repo" fetch --depth=1 https://github.com/chebizarro/nostrc.git "$NOSTRC_REVISION"
-    git -C "$repo" checkout -q --detach "$NOSTRC_REVISION"
+    git -C "$repo" fetch --depth=1 https://github.com/chebizarro/nostrc.git "$revision"
+    git -C "$repo" checkout -q --detach "$revision"
+}
+
+# The nostrc revision the embedded FIPS node is built from (md-yqcl.5). It is
+# pinned apart from NOSTRC_REVISION: the node's archive carries its own copy
+# of the nostrc runtime.
+fetch_fipsnode_source() {
+    local repo=$1
+    [[ ${NOSTRC_FIPS_REVISION:?} =~ ^[0-9a-f]{40}$ ]]
+    fetch_nostrc "$repo" "$NOSTRC_FIPS_REVISION"
+    git -C "$repo" submodule update --init --recursive --depth=1
+    printf '%s\n' "$NOSTRC_FIPS_REVISION" > "$repo/.nostrc-commit"
 }
 
 # Fetch only bytes matching an existing producer lock. The caller chooses the
@@ -67,7 +78,7 @@ record_asset() {
     local asset=$1 platform=$2 arch=$3 signing=$4 manifest=$5
     jq -n --arg asset "$asset" --arg platform "$platform" --arg arch "$arch" \
         --arg signing "$signing" --arg revision "$(git rev-parse HEAD)" \
-        --arg nostrc "$NOSTRC_REVISION" --slurpfile inventory "$manifest" \
+        --arg nostrc "$NOSTRC_REVISION" --arg fipsnode "${NOSTRC_FIPS_REVISION:-}" --slurpfile inventory "$manifest" \
         '{asset:$asset, platform:$platform, arch:$arch, signing:$signing, revision:$revision,
-          nostrc:$nostrc, inventory:$inventory[0]}' > "$upload/$asset.json"
+          nostrc:$nostrc, nostrc_fipsnode:$fipsnode, inventory:$inventory[0]}' > "$upload/$asset.json"
 }

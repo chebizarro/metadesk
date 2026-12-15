@@ -15,6 +15,22 @@ nostrc is an external dependency (installed SDK or separate build tree).
 Current producers pin `6f7a8d025768d497bef700fe55eea1c687dac328`. Its root
 `LICENSE` is MIT (Chris Daley); `third_party/nsync/LICENSE` is Apache-2.0.
 
+The embedded FIPS node (md-yqcl.5) is nostrc's `libfipsnode`, linked as one
+static archive into `libmetadesk`. It is built from its own pinned nostrc
+revision (`NOSTRC_FIPS_REVISION`, currently
+`3a82eabadd2e4c8c79b9178d1366dad888dfd5cb`), apart from the revision above,
+and carries private copies of the nostrc runtime it needs (libnostr, libgo,
+libfips-core, the fipsd node) together with the lwIP TCP/IP stack
+(`third_party/lwip`, BSD-3-Clause, Swedish Institute of Computer Science and
+contributors). Packages that carry it ship `nostrc-fipsnode-LICENSE` and
+`lwip-COPYING` and record the revision in `metadesk-bundle.json`. Its other
+dependencies are system libraries on native Linux packages: libsodium, libyaml,
+libsecp256k1, libwebsockets, OpenSSL, jansson, libcurl, GLib/GIO and nsync.
+`libfips-core` is a C port of <https://github.com/jmcorgan/fips>; **the
+licence terms of that upstream as they apply to the port have not been
+checked here and need the owner's confirmation before a release that ships
+the node.**
+
 The [macOS prototype](packaging/macos/bundle_app.py) writes
 `Contents/Resources/metadesk-bundle.json`: `private_libraries` records origins,
 `dlopen_bundled` records extra runtime libraries, and `image_minos` records all
@@ -44,7 +60,9 @@ client/manager (future manager dependencies apply only when it is included).
 | GTK4/libadwaita; GdkPixbuf (Linux Manager) | — | — | S | — | R |
 | libqrencode; ZBar (Linux Manager) | — | — | S if built | — | — |
 | OpenH264 binary | **—** | **—** | **—** | **—** | **—** |
-| FIPS daemon (nostrc `fipsd`), GPU driver runtimes | **—** | **—** | separate packages | host integration | host integration |
+| Embedded FIPS node (nostrc `libfipsnode`, static; with lwIP) | not yet | not yet | P | not yet | not yet |
+| libyaml (the embedded node's configuration) | — | — | S | — | — |
+| FIPS daemon (nostrc `fipsd`), GPU driver runtimes | **—** | **—** | separate packages (optional: only for `--fips-mode daemon`) | host integration | host integration |
 
 For each actual release, expand all B/P/base rows into an **exact version/hash,
 license-file and source URL inventory**, including transitive libraries and

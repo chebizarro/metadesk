@@ -7,6 +7,8 @@ permissions:
 
 env:
   NOSTRC_REVISION: 6f7a8d025768d497bef700fe55eea1c687dac328
+  # nostrc revision of the embedded FIPS node (libfipsnode); as in release.yml.
+  NOSTRC_FIPS_REVISION: 3a82eabadd2e4c8c79b9178d1366dad888dfd5cb
   NOSTRC_TEST_ISOLATION: '1'
 
 jobs:
@@ -34,7 +36,7 @@ jobs:
             libpipewire-0.3-dev libatspi2.0-dev libudev-dev libdbus-1-dev \
             libxcb-xinput-dev libxcb1-dev libxau-dev libx11-dev libei-dev libeis-dev libxkbcommon-dev \
             uuid-dev libcurl4-openssl-dev libwebsockets-dev libssl-dev libsecp256k1-dev \
-            libjansson-dev libbz2-dev libcjson-dev libb2-dev libnsync-dev libsodium-dev \
+            libjansson-dev libbz2-dev libcjson-dev libb2-dev libnsync-dev libsodium-dev libyaml-dev \
             libevent-dev dbus-x11 xvfb xauth xdotool at-spi2-core pipewire-bin gnome-keyring
       - name: Cache nostrc SDK
         id: nostrc
@@ -49,13 +51,30 @@ jobs:
           git -C "$RUNNER_TEMP/nostrc" fetch --depth=1 https://github.com/chebizarro/nostrc.git "$NOSTRC_REVISION"
           git -C "$RUNNER_TEMP/nostrc" checkout --detach FETCH_HEAD
           packaging/linux/build-nostrc.sh "$RUNNER_TEMP/nostrc" "$RUNNER_TEMP/nostrc-build" "$RUNNER_TEMP/nostrc-sdk"
+      - name: Cache embedded FIPS node
+        id: fipsnode
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/fipsnode-prefix
+          key: fipsnode-ubuntu-24.04-${{ runner.arch }}-${{ env.NOSTRC_FIPS_REVISION }}-${{ hashFiles('packaging/linux/build-fipsnode.sh') }}
+      - name: Build pinned embedded FIPS node
+        if: steps.fipsnode.outputs.cache-hit != 'true'
+        run: |
+          git init "$RUNNER_TEMP/nostrc-fips"
+          git -C "$RUNNER_TEMP/nostrc-fips" fetch --depth=1 https://github.com/chebizarro/nostrc.git "$NOSTRC_FIPS_REVISION"
+          git -C "$RUNNER_TEMP/nostrc-fips" checkout --detach FETCH_HEAD
+          git -C "$RUNNER_TEMP/nostrc-fips" submodule update --init --recursive --depth=1
+          packaging/linux/build-fipsnode.sh "$RUNNER_TEMP/nostrc-fips" "$RUNNER_TEMP/fipsnode-build" "$RUNNER_TEMP/fipsnode-prefix"
       - name: Configure
         run: |
-          export PKG_CONFIG_PATH="$RUNNER_TEMP/nostrc-sdk/lib/pkgconfig"
+          export PKG_CONFIG_PATH="$RUNNER_TEMP/nostrc-sdk/lib/pkgconfig:$RUNNER_TEMP/fipsnode-prefix/lib/pkgconfig"
           test -f "$RUNNER_TEMP/nostrc-sdk/lib/libnip05.a"
           test -f "$RUNNER_TEMP/nostrc-sdk/lib/libnip65.a"
           pkg-config --exists nip78
-          meson setup build -Dnostrc_discovery=installed -Dsigner_nip5f=true -Dmanager=true
+          pkg-config --exists libfipsnode-static
+          meson setup build -Dnostrc_discovery=installed -Dsigner_nip5f=true -Dmanager=true \
+            -Dfips_embedded=enabled -Dfips_embedded_link=static
+          meson test -C build --list | grep -F 'embedded FIPS session by relay rendezvous'
           meson test -C build --list | grep -F 'input portal private bus + EIS'
           meson test -C build --list | grep -F 'account_secret_service'
       - name: Compile

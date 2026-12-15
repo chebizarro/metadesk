@@ -1807,6 +1807,12 @@ static int host_run(int argc, char **argv) {
         md_account_startup_clear(&account);
         return 1;
     }
+    if (fips_embedded && !md_fips_embed_supported()) {
+        fprintf(stderr, "ERROR: this build has no embedded FIPS node; use --fips-mode daemon or --bind\n");
+        md_signer_destroy(signer);
+        md_account_startup_clear(&account);
+        return 1;
+    }
     if (fips_embedded && !signer) {
         fprintf(stderr, "ERROR: --fips-mode embedded requires a signer for Nostr session authorization\n");
         md_account_startup_clear(&account);

@@ -1842,6 +1842,10 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
                         "--fips-config FILE (not both) and excludes --host and --fips-control\n");
         return 1;
     }
+    if (fips_embedded && !md_fips_embed_supported()) {
+        fprintf(stderr, "ERROR: this build has no embedded FIPS node; use --fips-mode daemon or --host\n");
+        return 1;
+    }
 
     printf("metadesk-client v0.1.0\n");
     if (!host) {

@@ -11,7 +11,7 @@ ffmpeg_archive=$work/$(jq -er '.url | split("/") | last' <<< "$ffmpeg_pin")
 
 install_tools() {
     local apt_options=(-o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
-    local packages=(build-essential cmake meson ninja-build pkg-config patchelf
+    local packages=(build-essential cmake meson ninja-build pkg-config patchelf libyaml-dev
         libavcodec-dev libavutil-dev libyuv-dev libsdl2-dev libpipewire-0.3-dev libatspi2.0-dev
         libudev-dev libdbus-1-dev libxcb-xinput-dev libxcb1-dev libxau-dev libx11-dev
         libglib2.0-dev libsecret-1-dev uuid-dev libcurl4-openssl-dev libwebsockets-dev libssl-dev
@@ -47,8 +47,12 @@ build_deb() {
     export_nostrc
     packaging/linux/build-nostrc.sh "$work/nostrc" "$work/nostrc-build"
     packaging/linux/static-json.py "$work/nostrc-build" "$work/nostrc-static"
-    packaging/linux/build.sh native "$src" "$work/nostrc" "$work/nostrc-static" "$work/build"
-    packaging/linux/produce.py native "$src" "$work/build" "$work/nostrc" "$work/native"
+    fetch_fipsnode_source "$work/nostrc-fips"
+    packaging/linux/build-fipsnode.sh "$work/nostrc-fips" "$work/fipsnode-build" "$work/fipsnode-prefix"
+    MD_FIPSNODE_PREFIX="$work/fipsnode-prefix" \
+        packaging/linux/build.sh native "$src" "$work/nostrc" "$work/nostrc-static" "$work/build"
+    packaging/linux/produce.py native "$src" "$work/build" "$work/nostrc" "$work/native" \
+        --fipsnode-source "$work/nostrc-fips"
     packaging/linux/debian/build-deb.sh "$work/native/tree" "$version-1" "$work/deb"
     local deb=("$work/deb/"*.deb) name
     [[ ${#deb[@]} == 1 && -f ${deb[0]} ]]
@@ -64,7 +68,12 @@ build_deb() {
         metadesk-host --help
         metadesk-client --help
         ldd /usr/bin/metadesk-host > /tmp/closure
-        ! grep -q "not found" /tmp/closure'
+        ! grep -q "not found" /tmp/closure
+        # The embedded node is in the package: asked for, the host gets as
+        # far as wanting a signer; a build without the node refuses the mode.
+        metadesk-host --no-capture --no-input --fips-mode embedded --fips-stun stun:192.0.2.1:3478 > /tmp/embedded 2>&1 || true
+        grep -F "requires a signer" /tmp/embedded
+        ! grep -F "no embedded FIPS node" /tmp/embedded'
     name=$(basename "${deb[0]}")
     dpkg-deb -f "${deb[0]}" Depends > "$work/requires.txt"
     jq --rawfile requires "$work/requires.txt" '. + {system_dependencies: $requires}' \
@@ -80,6 +89,9 @@ build_rpm() {
     git archive --format=tar --prefix="metadesk-$version/" --add-file="$work/.metadesk-commit" HEAD | \
         gzip -n > "$work/rpmbuild/SOURCES/metadesk-$version.tar.gz"
     tar -C "$work" --exclude=.git -czf "$work/rpmbuild/SOURCES/nostrc-$NOSTRC_REVISION.tar.gz" nostrc
+    fetch_fipsnode_source "$work/nostrc-fips"
+    grep -qx "%global nostrc_fips_revision $NOSTRC_FIPS_REVISION" "$src/packaging/linux/rpm/metadesk.spec"
+    tar -C "$work" --exclude=.git -czf "$work/rpmbuild/SOURCES/nostrc-fips-$NOSTRC_FIPS_REVISION.tar.gz" nostrc-fips
     docker run --rm -e SOURCE_DATE_EPOCH -v "$work:/work" -v "$src/packaging/linux/rpm:/spec:ro" "$FEDORA" bash -eu -o pipefail -c '
         dnf -y install rpm-build rpmlint dnf5-plugins cpio
         dnf -y builddep /spec/metadesk.spec
@@ -102,7 +114,10 @@ build_rpm() {
         dnf -y --setopt=install_weak_deps=False install /packages/metadesk.rpm
         rpm -V metadesk
         metadesk-host --help
-        metadesk-client --help'
+        metadesk-client --help
+        metadesk-host --no-capture --no-input --fips-mode embedded --fips-stun stun:192.0.2.1:3478 > /tmp/embedded 2>&1 || true
+        grep -F "requires a signer" /tmp/embedded
+        ! grep -F "no embedded FIPS node" /tmp/embedded'
     name=$(basename "${rpm[0]}")
     jq --rawfile requires "$work/requires.txt" '. + {system_dependencies: $requires}' \
         "$work/rpm-manifest.json" \

@@ -39,8 +39,21 @@ PYCODE
     ;;
   *) exit 2 ;;
 esac
+# The embedded FIPS node (md-yqcl.5): the static archive from
+# build-fipsnode.sh, linked into libmetadesk, so the package runs FIPS
+# sessions with no fipsd. Native packages always carry it.
+fips=disabled
+if [ -n "${MD_FIPSNODE_PREFIX:-}" ]; then
+    fips_pc=$(dirname "$(find "$(realpath "$MD_FIPSNODE_PREFIX")" -name libfipsnode-static.pc | head -n 1)")
+    [ -f "$fips_pc/libfipsnode-static.pc" ] || { echo 'MD_FIPSNODE_PREFIX has no libfipsnode-static.pc' >&2; exit 2; }
+    export PKG_CONFIG_PATH="$fips_pc${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    fips=enabled
+elif [ "$mode" = native ]; then
+    echo 'native packages need MD_FIPSNODE_PREFIX (packaging/linux/build-fipsnode.sh)' >&2; exit 2
+fi
 meson setup "$build" "$src" --prefix="$prefix" --libdir="$libdir" \
   --buildtype=release -Dclient="$client" -Dmanager="$manager" -Dsigner_nip5f=true -Dsigner_nip46=true \
+  -Dfips_embedded="$fips" -Dfips_embedded_link=static \
   -Dlinux_package_rpath="$native_rpath" -Dstorage_profile="$storage" -Dnostrc_discovery=build-tree -Dnostrc_root="$nostrc" -Dnostrc_build_dir="$nb"
 if [ "$client" = true ]; then
     set -- metadesk-host metadesk-client

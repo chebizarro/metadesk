@@ -5,6 +5,7 @@
 %global _smp_mflags -j2
 %global _lto_cflags -flto=2 -ffat-lto-objects
 %global nostrc_revision 6f7a8d025768d497bef700fe55eea1c687dac328
+%global nostrc_fips_revision 3a82eabadd2e4c8c79b9178d1366dad888dfd5cb
 %bcond_with manager
 Name:           metadesk
 Version:        0.1.0
@@ -14,6 +15,8 @@ License:        MIT AND Apache-2.0
 URL:            https://github.com/chebizarro/metadesk
 Source0:        metadesk-%{version}.tar.gz
 Source1:        nostrc-%{nostrc_revision}.tar.gz
+# The nostrc revision the embedded FIPS node (libfipsnode) is built from.
+Source2:        nostrc-fips-%{nostrc_fips_revision}.tar.gz
 BuildRequires:  gcc gcc-c++ cmake meson ninja-build python3 binutils patchelf
 BuildRequires:  pkgconfig(libavcodec) >= 60
 BuildRequires:  pkgconfig(libavutil) >= 58
@@ -26,6 +29,7 @@ BuildRequires:  pkgconfig(libudev) pkgconfig(dbus-1) pkgconfig(uuid)
 BuildRequires:  pkgconfig(libcurl) pkgconfig(libwebsockets) pkgconfig(openssl)
 BuildRequires:  pkgconfig(libsecp256k1) pkgconfig(jansson) pkgconfig(libcjson)
 BuildRequires:  pkgconfig(libb2) libyuv-devel libsodium-devel bzip2-devel
+BuildRequires:  pkgconfig(yaml-0.1)
 BuildRequires:  systemd-rpm-macros
 %if %{with manager}
 BuildRequires:  pkgconfig(gtk4) >= 4.14
@@ -46,6 +50,8 @@ OpenH264 is never bundled.
 %{__tar} -xf %{SOURCE1} -C ..
 # Supplied source archive must identify the exact upstream revision.
 test "$(cat ../nostrc/.nostrc-commit)" = "%{nostrc_revision}"
+%{__tar} -xf %{SOURCE2} -C ..
+test "$(cat ../nostrc-fips/.nostrc-commit)" = "%{nostrc_fips_revision}"
 
 %build
 work=$(realpath ..)
@@ -61,8 +67,11 @@ export CMAKE_PREFIX_PATH="$work/nsync-prefix"
 %if %{with manager}
 export MD_NATIVE_MANAGER=true
 %endif
+./packaging/linux/build-fipsnode.sh "$work/nostrc-fips" "$work/fipsnode-build" "$work/fipsnode-prefix"
+export MD_FIPSNODE_PREFIX="$work/fipsnode-prefix"
 ./packaging/linux/build.sh native "$PWD" "$work/nostrc" "$work/nostrc-static" "$work/native-build"
-./packaging/linux/produce.py native "$PWD" "$work/native-build" "$work/nostrc" "$work/native-output" --keep-debug
+./packaging/linux/produce.py native "$PWD" "$work/native-build" "$work/nostrc" "$work/native-output" --keep-debug \
+  --fipsnode-source "$work/nostrc-fips"
 
 %install
 mkdir -p %{buildroot}
