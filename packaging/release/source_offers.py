@@ -32,6 +32,8 @@ DMG = {
     'libglib-2.0': ('glib', 'LGPL-2.1-or-later'), 'libpcre2-8': ('pcre2', 'BSD-3-Clause'),
 }
 
+DMG_STATIC = {'libglib-2.0': ('proxy-libintl', 'LGPL-2.0-or-later')}
+
 
 def digest(path, algorithm='sha256'):
     with path.open('rb') as stream:
@@ -259,6 +261,15 @@ def verify_libraries(receipt, inventory, offers, ffmpeg_name):
                 raise ValueError(f'{name}: unreviewed private DMG source pin')
             result[name] = {'license': license_id, 'module': module, 'source': pin,
                             'notices': 'Contents/Resources/licenses/'}
+            if library in DMG_STATIC:
+                # Code linked into this dylib from another source: no file of
+                # its own in the payload, so the gate asks for it by name.
+                inner, inner_license = DMG_STATIC[library]
+                inner_pin, = (p for p in inventory['pins'] if p['name'] == inner)
+                if inner_pin.get('commit', inner_pin.get('sha256')) != pins['dmg'][inner]:
+                    raise ValueError(f'{name}: unreviewed source pin for statically linked {inner}')
+                result[name]['statically_linked'] = [
+                    {'module': inner, 'license': inner_license, 'source': inner_pin}]
         else:
             raise ValueError(f'{platform}: no reviewed source/license route for {name}')
     if platform == 'appimage':

@@ -12,6 +12,7 @@
     "nsync": "5b420ef6b16532a4fad4be1fde8e483b6b7bd8f4",
     "openssl": "603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a",
     "pcre2": "53c156e1ba416a20da8e65395daa132da0d80e76910424caca3fcdae7831d384",
+    "proxy-libintl": "33934de09af6a6627eb44e310a8079df009abdbb",
     "sdl2": "5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165",
     "secp256k1": "6e2c8bc4ecdc6e71dbe7a368f360d8d453ce435d"
   },

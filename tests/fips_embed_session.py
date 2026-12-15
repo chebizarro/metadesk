@@ -3,7 +3,9 @@
 
 Private NIP-17 relay and socket signers as in direct_ip_session.py; the stream
 runs between two in-process nodes peered over loopback UDP. No fipsd, TUN,
-privileges, public relay, keyring, capture or input.
+privileges, public relay, capture or input. On macOS the temporary HOME has its
+own empty login Keychain, never the user's, for builds with
+-Dstorage_profile=native (the DMG's), which keep their node keys there.
 Run: fips_embed_session.py HOST CLIENT CRYPTO TEST_FIPS_EMBED [rendezvous]
 (TEST_FIPS_EMBED's client mode is the uninvited third node.)
 
@@ -519,7 +521,7 @@ def rendezvous(host, client, helper, root, state, env, relay, url, seen, seen_lo
     else:
         print(f"SKIP: a prompt same-key re-link needs libfipsnode ABI 5 (this build: {abi})")
     # A second install of the same account: a new node key.
-    (state / "metadesk" / "fips-client" / "node.key").unlink()
+    forget_node_key(cp, "client", state, env)
     cp2 = Process(client_args, env)
     children.append(cp2)
     clients.append(cp2)
@@ -541,12 +543,64 @@ def rendezvous(host, client, helper, root, state, env, relay, url, seen, seen_lo
           f"{len(stun.clients)} sockets; no public relay or STUN server")
 
 
-def private_key_file(state, role):
+def security(env, *args):
+    return subprocess.run(["/usr/bin/security", *args], env=env, capture_output=True, text=True, timeout=20)
+
+
+def keychain_path(env):
+    return str(Path(env["HOME"]) / "Library/Keychains/login.keychain-db")
+
+
+def private_keychain(root, env):
+    """A login Keychain of its own for the temporary HOME, which macOS then
+    finds by HOME as the default. Stops before host or client starts unless
+    that is the only user Keychain this environment can see."""
+    path = Path(keychain_path(env))
+    assert path.is_relative_to(root), path
+    path.parent.mkdir(mode=0o700, parents=True)
+    (root / "Library/Preferences").mkdir(mode=0o700, parents=True)
+    before = security(env, "default-keychain")
+    assert before.returncode != 0 and "default keychain could not be found" in before.stderr, before
+    made = security(env, "create-keychain", "-p", "test", str(path))
+    assert made.returncode == 0, made
+    found = security(env, "default-keychain")
+    assert found.stdout.strip() == f'"{path}"', found
+    listed = security(env, "list-keychains")
+    assert listed.returncode == 0, listed
+    assert {line.strip().strip('"') for line in listed.stdout.splitlines()} <= {
+        str(path), "/Library/Keychains/System.keychain"}, listed
+
+
+def node_key(process, role, state, env):
+    """Where this start's node key lives, as announced and as found there:
+    comparable between runs. Never reads a Keychain item's secret."""
+    marker = f"{role} node key: "
+    said = [line.split(marker, 1)[1].strip() for line in process.lines if marker in line]
+    assert len(said) == 1, process.lines
     directory = state / "metadesk" / f"fips-{role}"
     key = directory / "node.key"
+    if said[0] == "OS secure store":
+        assert sys.platform == "darwin", said
+        assert not key.exists(), "a key in the secure store left a file behind"
+        item = security(env, "find-generic-password", "-s", "org.metadesk.Secret", "-a", f"fips-node-{role}",
+                        keychain_path(env))
+        assert item.returncode == 0, item
+        return item.stdout
+    # A native-profile build with no session keyring falls back to this too.
+    assert said[0].startswith("owner-only file"), said
     assert stat.S_IMODE(directory.stat().st_mode) == 0o700, oct(directory.stat().st_mode)
     assert stat.S_IMODE(key.stat().st_mode) == 0o600 and key.stat().st_size == 32
     return key.read_bytes()
+
+
+def forget_node_key(process, role, state, env):
+    """What a new install of the same account starts from."""
+    if any(f"{role} node key: OS secure store" in line for line in process.lines):
+        gone = security(env, "delete-generic-password", "-s", "org.metadesk.Secret", "-a", f"fips-node-{role}",
+                        keychain_path(env))
+        assert gone.returncode == 0, gone
+    else:
+        (state / "metadesk" / f"fips-{role}" / "node.key").unlink()
 
 
 def run(host, client, crypto, intruder, mode="static", standin=None):
@@ -558,6 +612,8 @@ def run(host, client, crypto, intruder, mode="static", standin=None):
         state = root / "state"
         env = env_for(str(root))
         env["XDG_STATE_HOME"] = str(state)  # node keys stay inside the temporary HOME
+        if sys.platform == "darwin":
+            private_keychain(root, env)
         relay = RendezvousRelay() if mode == "rendezvous" else Relay()
         url = f"ws://127.0.0.1:{relay.server_address[1]}"
         items = [["p", CLIENT_PK], ["metadesk-caps", CLIENT_PK, "v1:video"]]
@@ -634,12 +690,9 @@ def run(host, client, crypto, intruder, mode="static", standin=None):
             host_node = node_of(hp, "host")
             assert host_node != HOST_NPUB
             assert not any("FIPS daemon" in line for line in hp.lines), hp.lines
-            # Either profile says where the key lives. This environment has
-            # no session keyring, so a native-profile build must have fallen
-            # back to the owner-only file rather than refuse to start.
-            assert sum("host node key: owner-only file" in line for line in hp.lines) == 1, hp.lines
-            host_key = private_key_file(state, "host")
-            print("PASS: host starts an embedded node with its own owner-only key and asks no daemon")
+            host_key = node_key(hp, "host", state, env)
+            where = "owner-only file" if isinstance(host_key, bytes) else "Keychain item"
+            print(f"PASS: host starts an embedded node with its own key ({where}) and asks no daemon")
 
             client_yaml = root / "client-fips.yaml"
             client_yaml.write_text(
@@ -662,8 +715,7 @@ def run(host, client, crypto, intruder, mode="static", standin=None):
             assert client_node not in (host_node, HOST_NPUB)
             assert not any("FIPS daemon" in line for line in cp.lines), cp.lines
             assert any("TLS" in line for line in cp.lines), cp.lines
-            assert sum("client node key: owner-only file" in line for line in cp.lines) == 1, cp.lines
-            client_key = private_key_file(state, "client")
+            client_key = node_key(cp, "client", state, env)
             assert client_key != host_key
             with seen_lock:
                 requests, accepts = list(seen["session_request"]), list(seen["session_accept"])
@@ -691,8 +743,8 @@ def run(host, client, crypto, intruder, mode="static", standin=None):
             cp2.wait("client: receiving stream")
             hp.wait("host: streaming to client #", count=2)
             assert node_of(cp2, "client") == client_node
-            assert private_key_file(state, "client") == client_key
-            assert private_key_file(state, "host") == host_key
+            assert node_key(cp2, "client", state, env) == client_key
+            assert node_key(hp, "host", state, env) == host_key
             with seen_lock:
                 accepts = list(seen["session_accept"])
             assert len(accepts) == 2 and accepts[0]["stream_token"] != accepts[1]["stream_token"]
