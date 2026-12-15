@@ -65,6 +65,9 @@ for bundle in Metadesk.app 'Metadesk Manager.app'; do
     MD_MACOS_MIN=13.0 packaging/macos/verify-app.sh "$app"
     fw=$app/Contents/Frameworks
     reject_codecs "$fw"
+    # build-app.sh leaves the node out when its prefix has none; a release may not.
+    grep -aq 'embedded FIPS node running as' "$fw/libmetadesk.0.dylib" || {
+        echo "$bundle was built without the embedded FIPS node" >&2; exit 1; }
     # Enumerate both copies from the mounted DMG, not the producer prefix.
     clang -I"$deps/prefix/include" packaging/ffmpeg/verify-codecs.c \
         "$fw"/libavcodec.*.dylib "$fw"/libavutil.*.dylib -Wl,-rpath,"$fw" -o "$work/verify-codecs"
