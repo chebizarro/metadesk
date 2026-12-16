@@ -188,6 +188,8 @@ def assemble(packages, out):
             'uses a running daemon if there is one. The daemon stays the default, and daemon and direct TCP '
             'connections work as before.\n'
             '- Native host and client packages for Ubuntu 26.04 and Debian 13, beside Ubuntu 24.04 and Fedora 44.\n'
+            '- The Linux host can be controlled in Wayland sessions, through the desktop’s remote-control prompt. '
+            'Earlier packages were built without that support and were view-only there.\n'
             '- `install.sh` installs the right package for your system.\n'
             '- The AppImage client connects to `wss://` relays on distributions other than Ubuntu; earlier ones '
             'rejected every certificate there.\n'

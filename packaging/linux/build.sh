@@ -10,11 +10,15 @@ case "$mode" in
     # Installed by the OS package manager: local secrets go to the OS secure
     # store, with the owner-only file as fallback on hosts without one.
     storage=native
+    # Without libei a host cannot be controlled in a Wayland session. Left on
+    # auto, a producer that lacks it would drop that without a word.
+    portal_input=enabled
     manager=${MD_NATIVE_MANAGER:-false}
     case "$manager" in true|false) ;; *) exit 2 ;; esac
     ;;
   oci) prefix=/opt/metadesk; libdir=lib; client=false; native_rpath=false
     storage=portable
+    portal_input=auto
     : "${MD_FFMPEG_PREFIX:?OCI requires private minimal LGPL FFmpeg}"
     export PKG_CONFIG_PATH="$MD_FFMPEG_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
     export LD_LIBRARY_PATH="$MD_FFMPEG_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -53,7 +57,7 @@ elif [ "$mode" = native ]; then
 fi
 meson setup "$build" "$src" --prefix="$prefix" --libdir="$libdir" \
   --buildtype=release -Dclient="$client" -Dmanager="$manager" -Dsigner_nip5f=true -Dsigner_nip46=true \
-  -Dfips_embedded="$fips" -Dfips_embedded_link=static \
+  -Dfips_embedded="$fips" -Dfips_embedded_link=static -Dportal_input="$portal_input" \
   -Dlinux_package_rpath="$native_rpath" -Dstorage_profile="$storage" -Dnostrc_discovery=build-tree -Dnostrc_root="$nostrc" -Dnostrc_build_dir="$nb"
 # produce.py takes the node's revision and notices from what this leaves.
 [ "$fips" = disabled ] || keep_fipsnode_provenance "$build"

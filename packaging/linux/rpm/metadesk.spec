@@ -27,6 +27,8 @@ BuildRequires:  pkgconfig(glib-2.0) pkgconfig(gio-unix-2.0) pkgconfig(libsecret-
 BuildRequires:  pkgconfig(xcb-xinput) >= 1.15
 BuildRequires:  pkgconfig(xcb) >= 1.15
 BuildRequires:  pkgconfig(xau)
+BuildRequires:  pkgconfig(libei-1.0) >= 1.2
+BuildRequires:  pkgconfig(xkbcommon) >= 1.0
 BuildRequires:  pkgconfig(libudev) pkgconfig(dbus-1) pkgconfig(uuid)
 BuildRequires:  pkgconfig(libcurl) pkgconfig(libwebsockets) pkgconfig(openssl)
 BuildRequires:  pkgconfig(libsecp256k1) pkgconfig(jansson) pkgconfig(libcjson)
