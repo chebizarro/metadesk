@@ -49,6 +49,14 @@ static int Removed;
 static int ReadPair(void *p,const char *key,char **payload) { (void)p; (void)key; *payload=NULL; return MD_CREDENTIAL_NOT_FOUND; }
 static int NoWrite(void *p,const char *key,const char *payload) { (void)p; (void)key; (void)payload; MD_CHECK(false); return MD_CREDENTIAL_FAILED; }
 static int RemoveOnly(void *unused,const char *key) { (void)unused; MD_CHECK(!strcmp(key,KEY)); ++Removed; return 0; }
+#define SECRET "0000000000000000000000000000000000000000000000000000000000000001"
+#define PAIRER(name) static int name(MdNip46Pairing *p,const char *link,const char *const *relays,size_t count,MdNip46ShowCode show,void *data,MdNip46Credentials **out)
+PAIRER(RefusePair) { (void)p; (void)link; (void)relays; (void)count; (void)show; (void)data; (void)out; return MD_SIGNER_ERR_DENIED; }
+PAIRER(UnusedPair) { (void)p; (void)link; (void)relays; (void)count; (void)show; (void)data; (void)out; MD_CHECK(false); return MD_SIGNER_ERR_INTERNAL; }
+PAIRER(AcceptPair) {
+    (void)p; (void)link; (void)relays; (void)count; (void)show; (void)data;
+    return md_nip46_credentials_parse("{\"version\":1,\"user_pubkey\":\"" KEY "\",\"remote_pubkey\":\"" OTHER "\",\"client_secret\":\"" SECRET "\",\"relays\":[\"wss://fixture.invalid/\"]}",out);
+}
 static int Metadata(void) {
     NSString *directory = [@(getenv("HOME")) stringByAppendingPathComponent:@"meta-edits"];
     CHECK(MDIdentityAdd(directory,MD_SIGNER_DIRECT_KEY,@KEY,@"Direct").length);
@@ -69,27 +77,33 @@ static int Metadata(void) {
 
         MdCredentialStore *store = md_credential_store_memory();
         CHECK(store);
-        const char *secret = "0000000000000000000000000000000000000000000000000000000000000001";
-        char json[512];
-        size_t len = (size_t)snprintf(json,sizeof(json),"{\"version\":1,\"user_pubkey\":\"%s\",\"remote_pubkey\":\"%s\",\"client_secret\":\"%s\",\"relays\":[\"wss://fixture.invalid/\"]}",KEY,OTHER,secret)+1;
-        CHECK(len < sizeof(json));
-        const char malformed[] = "nsec1fixture-not-a-key";
-        CHECK(MDIdentityImportPairing(directory,store,account,malformed,sizeof(malformed),NULL,NULL).length);
-        CHECK(MDIdentityImportPairing(directory,store,account,json,len-1,NULL,NULL).length);
-        CHECK(MDIdentityImportPairing(directory,store,account,json,len,Cancel,NULL).length);
-        NSDictionary *wrong = @{@"key":@OTHER,@"backend":@(MD_SIGNER_NIP46)};
-        CHECK([MDIdentityImportPairing(directory,store,wrong,json,len,NULL,NULL) containsString:@"different public key"]);
+        MdNip46Pairing *pairing = md_nip46_pairing_new();
+        CHECK(pairing);
+        NSString *saved = nil;
+        NSString *link = @"bunker://unused";
+        /* Without a pairing, a label that can't be stored, a relay for the
+         * code or a store, nothing is written. */
+        CHECK(MDIdentityPair(directory,store,pairing,link,nil,@"",NULL,RefusePair,&saved).length);
+        CHECK(MDIdentityPair(directory,store,pairing,link,nil,@"nostrconnect://x",NULL,UnusedPair,&saved).length);
+        CHECK([MDIdentityPair(directory,store,pairing,nil,@[],@"",NULL,UnusedPair,&saved) containsString:@"Add one in Relays"]);
+        CHECK(MDIdentityPair(directory,NULL,pairing,link,nil,@"",NULL,AcceptPair,&saved).length);
         MdNip46Credentials *restored = NULL;
-        CHECK(md_credential_store_get(store,KEY,&restored)==MD_CREDENTIAL_NOT_FOUND && !restored);
-        CHECK(MDIdentityImportPairing(directory,NULL,account,json,len,NULL,NULL).length);
-        CHECK(MDIdentityImportPairing(directory,store,account,json,len,NULL,NULL).length == 0);
-        md_credential_wipe(json,sizeof(json));
-        CHECK(!md_credential_store_get(store,KEY,&restored) && restored && !strcmp(restored->client_secret,secret));
+        CHECK(!saved && md_credential_store_get(store,KEY,&restored)==MD_CREDENTIAL_NOT_FOUND && !restored);
+        CHECK(!MDIdentityPair(directory,store,pairing,link,nil,@"",NULL,AcceptPair,&saved).length);
+        CHECK([saved isEqual:account[@"id"]]);
+        CHECK(!md_credential_store_get(store,KEY,&restored) && restored && !strcmp(restored->client_secret,SECRET));
         md_nip46_credentials_free(restored);
+        account = MDIdentityAccounts(directory,NULL).lastObject;
+        CHECK([account[@"label"] isEqual:@"Office Mac"]);
         NSString *metadata = [NSString stringWithContentsOfFile:[directory stringByAppendingPathComponent:@"management.json"] encoding:NSUTF8StringEncoding error:NULL];
-        CHECK(metadata.length && ![metadata containsString:@(secret)] && ![metadata containsString:@"client_secret"]);
-        CHECK(![MDIdentityAccounts(directory,NULL).lastObject[@"host"] boolValue]);
-        CHECK(![MDIdentityAccounts(directory,NULL).lastObject[@"client"] boolValue]);
+        CHECK(metadata.length && ![metadata containsString:@SECRET] && ![metadata containsString:@"client_secret"]);
+        CHECK(![account[@"host"] boolValue] && ![account[@"client"] boolValue]);
+        /* Cancelled at the last moment: still nothing saved. */
+        md_credential_store_remove(store,KEY);
+        md_nip46_pairing_cancel(pairing);
+        CHECK([MDIdentityPair(directory,store,pairing,link,nil,@"",NULL,AcceptPair,&saved) containsString:@"cancelled"]);
+        CHECK(md_credential_store_get(store,KEY,&restored)==MD_CREDENTIAL_NOT_FOUND);
+        md_nip46_pairing_free(pairing);
         md_credential_store_destroy(store);
     }
     return 0;

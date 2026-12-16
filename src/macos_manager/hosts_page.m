@@ -467,7 +467,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
                 primary:MDProminentButton(@"Try Again", self, @selector(refresh:)) secondary:[self step:@"Open Identity" action:@selector(openIdentity:)] working:NO]; break;
         case MDHostsCredentialFailed:
             [_setup showSymbol:@"key" title:@"Remote Signer Pairing Unavailable"
-                text:[detail stringByAppendingString:@" If the pairing is missing, import it again in Identity."]
+                text:[detail stringByAppendingString:@" If the pairing is missing, pair the signer again in Identity."]
                 primary:MDProminentButton(@"Open Identity", self, @selector(openIdentity:)) secondary:[self step:@"Try Again" action:@selector(refresh:)] working:NO]; break;
         case MDHostsCacheUnavailable:
             [_setup showSymbol:@"externaldrive.badge.exclamationmark" title:@"Can’t Open Your Host List"

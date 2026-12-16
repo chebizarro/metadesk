@@ -2,10 +2,6 @@
 #import "hosts_model.h"
 #include "fips_control.h"
 #include "fips_addr.h"
-#include <errno.h>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <nostr/nip19/nip19.h>
 
 static NSString *AccountID(const MdAccount *a) {
@@ -28,7 +24,7 @@ NSString *MDIdentityError(int rc, MdSignerType backend) {
     switch (rc) {
         case MD_SIGNER_ERR_CANCELLED: return @"Verification cancelled. The saved role was not changed.";
         case MD_CREDENTIAL_LOCKED: return @"Keychain is locked. Unlock it externally and retry. Metadesk will not prompt or change the role.";
-        case MD_CREDENTIAL_NOT_FOUND: return @"No saved NIP-46 pairing in Keychain. Import the saved pairing in Identity or with the account CLI.";
+        case MD_CREDENTIAL_NOT_FOUND: return @"No pairing for this remote signer in Keychain. Choose Pair Remote Signer in Identity to pair it again.";
         case MD_CREDENTIAL_AMBIGUOUS: return @"More than one pairing matches in Keychain. Review or remove the stored pairing before retrying.";
         case MD_CREDENTIAL_INVALID: case MD_CREDENTIAL_FAILED: case MD_CREDENTIAL_UNAVAILABLE:
             return @"The local credential store could not complete the operation. No plaintext fallback is available.";
@@ -142,64 +138,33 @@ NSString *MDIdentityLabel(NSString *directory, NSDictionary *account, NSString *
     if (!account) return @"Choose a saved signer account.";
     return SaveMetadata(directory, [account[@"backend"] intValue], PublicKey(account[@"key"]), label, NO);
 }
-NSString *MDIdentityImportPairing(NSString *directory, MdCredentialStore *store, NSDictionary *account,
-    const char *json, size_t length, MDIdentityCancelled cancelled, void *context) {
-    NSString *key = PublicKey(account[@"key"]);
-    if (!key || [account[@"backend"] intValue] != MD_SIGNER_NIP46 || !MDIdentitySupportsBackend(MD_SIGNER_NIP46))
-        return @"Choose a saved NIP-46 signer account.";
-    if (!json || length < 2 || length > MDIdentityPairingMax + 1 || memchr(json, '\0', length) != json + length - 1)
-        return @"Enter valid saved NIP-46 pairing JSON.";
-    MdNip46Credentials *credential = NULL;
-    int rc = md_nip46_credentials_parse(json, &credential);
-    if (rc == MD_CREDENTIAL_INVALID) return @"Enter valid saved NIP-46 pairing JSON.";
-    if (!rc && strcmp(credential->user_pubkey,key.UTF8String)) {
-        md_nip46_credentials_free(credential);
-        return @"The pairing is for a different public key. Nothing was imported.";
-    }
-    MdAccounts *a = NULL;
-    if (!rc) rc = md_accounts_open(directory.fileSystemRepresentation, NULL, &a);
-    if (!rc) {
-        BOOL exists = NO;
-        for (size_t i = 0; i < md_accounts_count(a); ++i) {
-            const MdAccount *item = md_accounts_at(a,i);
-            if (item->backend == MD_SIGNER_NIP46 && !strcmp(item->pubkey,key.UTF8String)) { exists = YES; break; }
-        }
-        if (!exists) rc = MD_ACCOUNTS_NOT_FOUND;
-    }
-    if (!rc && cancelled && cancelled(context)) rc = MD_SIGNER_ERR_CANCELLED;
-    if (!rc) rc = md_credential_store_put(store,credential);
-    md_accounts_destroy(a);
-    md_nip46_credentials_free(credential);
-    return rc ? MDIdentityError(rc,MD_SIGNER_NIP46) : @"";
+static void ShowCode(const char *code, void *data) { ((__bridge void (^)(NSString *))data)(@(code)); }
+static int PairSigner(MdNip46Pairing *pairing, const char *link, const char *const *relays, size_t count,
+    MdNip46ShowCode show, void *data, MdNip46Credentials **out) {
+    return link ? md_nip46_pair_link(pairing, link, out) : md_nip46_pair_code(pairing, relays, count, show, data, out);
 }
-NSString *MDIdentityImportPairingFile(NSString *directory, MdCredentialStore *store, NSDictionary *account,
-    NSURL *url, MDIdentityCancelled cancelled, void *context) {
-    NSString *invalid = @"Choose a nonempty regular pairing JSON file (up to 64 KiB), not a symbolic link.";
-    if (!url.isFileURL) return invalid;
-    int fd = open(url.fileSystemRepresentation, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return invalid;
-    struct stat st;
-    char *buffer = NULL;
-    const size_t capacity = MDIdentityPairingMax + 1;
-    if (!fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= MDIdentityPairingMax)
-        buffer = malloc(capacity);
-    size_t used = 0;
-    BOOL complete = NO;
-    if (buffer) while (used < capacity) {
-        ssize_t n = read(fd,buffer+used,capacity-used);
-        if (n < 0 && errno == EINTR) continue;
-        if (!n) complete = YES;
-        if (n <= 0) break;
-        used += (size_t)n;
+NSString *MDIdentityPair(NSString *directory, MdCredentialStore *store, MdNip46Pairing *pairing,
+    NSString *link, NSArray<NSString *> *relays, NSString *label, void (^show)(NSString *),
+    MDIdentityPairer pair, NSString **account) {
+    /* Checked first: a one-time link must not be spent on a pairing that can't be saved. */
+    if (!PublicLabel(label)) return @"Enter a short public label (up to 128 UTF-8 bytes), not credentials.";
+    /* A few relays are enough, and keep the code easy to scan. */
+    enum { CodeRelays = 3 };
+    const char *urls[CodeRelays];
+    size_t count = 0;
+    if (!link) {
+        for (NSString *url in relays) if (count < CodeRelays) urls[count++] = url.UTF8String;
+        if (!count) return @"A code needs a relay that your signer can reach too. Add one in Relays, then try again, or paste a bunker:// link instead.";
     }
-    close(fd);
-    NSString *result = invalid;
-    if (complete && used) {
-        buffer[used] = 0;
-        result = MDIdentityImportPairing(directory,store,account,buffer,used+1,cancelled,context);
-    }
-    if (buffer) { md_credential_wipe(buffer,capacity); free(buffer); }
-    return result;
+    MdNip46Credentials *credential = NULL;
+    int rc = (pair ?: PairSigner)(pairing, link.UTF8String, urls, count, ShowCode, (__bridge void *)show, &credential);
+    if (!rc && md_nip46_pairing_cancelled(pairing)) rc = MD_SIGNER_ERR_CANCELLED;
+    NSString *error = rc ? @(md_nip46_pair_error_string(rc)) : @"";
+    if (!rc && (rc = md_accounts_save_pairing(directory.fileSystemRepresentation, store, credential, label.UTF8String)))
+        error = MDIdentityError(rc, MD_SIGNER_NIP46);
+    if (!rc && account) *account = [NSString stringWithFormat:@"%d:%s", (int)MD_SIGNER_NIP46, credential->user_pubkey];
+    md_nip46_credentials_free(credential);
+    return error;
 }
 NSString *MDIdentityRemove(NSString *directory, MdCredentialStore *store, NSDictionary *account) {
     NSString *key = account[@"key"];

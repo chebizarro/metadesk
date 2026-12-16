@@ -2,6 +2,8 @@
 #import "identity_model.h"
 #import "hosts_page.h"
 #import "hosts_model.h"
+#import "host_qr.h"
+#import "native_relay_store.h"
 #import "ui.h"
 #include <stdatomic.h>
 
@@ -9,13 +11,15 @@ static NSString *const HostSaved = @"Host role saved. Restart the host to use it
 static NSString *const ClientSaved = @"Client role saved. Hosts is reloading with the new client key.";
 static NSString *const AccountAdded = @"Account added. Select it to assign a role.";
 static NSString *const LabelSaved = @"Label saved.";
-static NSString *const PairingSaved = @"Pairing saved in Keychain. Assigning a role will still ask the signer to prove the key.";
+static NSString *const PairingSaved = @"Remote signer paired. Check that the public key is yours, then assign a role.";
 static NSString *const AccountRemoved = @"Account removed. Restart a running host if it used this account.";
 /* Worker results are either the model's error message or one of these. */
 static BOOL success(NSString *message) {
     return [@[HostSaved, ClientSaved, AccountAdded, LabelSaved, PairingSaved, AccountRemoved] containsObject:message];
 }
 static const MdSignerType ExternalBackends[] = {MD_SIGNER_NIP5F, MD_SIGNER_NIP46, MD_SIGNER_NIP55L};
+/* Accounts added by public key. A remote signer tells its key when it is paired. */
+static BOOL AnyLocalBackend(void) { return MDIdentitySupportsBackend(MD_SIGNER_NIP5F) || MDIdentitySupportsBackend(MD_SIGNER_NIP55L); }
 static NSString *BackendTitle(MdSignerType backend) {
     switch (backend) {
         case MD_SIGNER_NIP5F: return @"Local socket signer (NIP-5F)";
@@ -49,6 +53,10 @@ static NSString *MissingSupport(MdSignerType backend) {
     NSView *_empty;
     NSString *_selectedID;
     NSButton *_client, *_host, *_unbindClient, *_unbindHost, *_remove, *_fips, *_cancel, *_add, *_label, *_pair;
+    MdNip46Pairing *_pairing; /* main queue; while a pairing runs */
+    MDSheet *_code;           /* the code being shown for it */
+    NSString *_codeText;
+    dispatch_block_t _finished; /* main queue, before the result is rendered */
     BOOL _closed, _busy, _cancellable, _pendingAdd, _reloading;
 }
 - (BOOL)cancelled;
@@ -101,10 +109,12 @@ static BOOL Cancelled(void *context) { return [(__bridge MDIdentityPage *)contex
     _remove = MDButton(@"Remove…", self, @selector(remove:));
     _add.toolTip = @"Add the public key of an account in your external signer";
     _label = MDButton(@"Edit Label…", self, @selector(editLabel:));
-    _pair = MDButton(@"Import Pairing…", self, @selector(importPairing:));
-    _pair.toolTip = @"Restore a saved NIP-46 pairing for the selected remote signer account";
+    _pair = MDButton(@"Pair Remote Signer…", self, @selector(pair:));
+    _pair.toolTip = @"Add an account whose key is in a signer on another device (NIP-46), or pair it again";
+    _pair.hidden = !MDIdentitySupportsBackend(MD_SIGNER_NIP46);
+    _add.hidden = !AnyLocalBackend() && !_pair.hidden;
     NSStackView *listActions = MDRow(@[]); listActions.alignment = NSLayoutAttributeCenterY;
-    for (NSView *v in @[_add, _label, _pair]) [listActions addView:v inGravity:NSStackViewGravityLeading];
+    for (NSView *v in @[_add, _pair, _label]) [listActions addView:v inGravity:NSStackViewGravityLeading];
     [listActions addView:_remove inGravity:NSStackViewGravityTrailing];
     _details = MDValue(@""); _details.font = [NSFont monospacedSystemFontOfSize:NSFont.systemFontSize weight:NSFontWeightRegular];
     _details.accessibilityLabel = @"Selected account public key";
@@ -193,7 +203,9 @@ static NSString *SignerTitle(NSDictionary *a) {
     _reloading = NO;
     _empty.hidden = _accounts.count != 0;
     _emptyTitle.stringValue = _accounts ? @"No Signer Accounts" : @"Accounts Not Loaded";
-    _emptyDetail.stringValue = _accounts ? @"Choose Add Account to save the public key of an account in your external signer." : @"Saved accounts load when this page opens.";
+    _emptyDetail.stringValue = _accounts ? _pair.hidden ?
+        @"Choose Add Account to save the public key of an account in your external signer." :
+        @"Choose Pair Remote Signer to use a signer on another device, or Add Account for a signer on this Mac." : @"Saved accounts load when this page opens.";
     NSDictionary *client = [self accountInRole:MD_ACCOUNT_CLIENT], *host = [self accountInRole:MD_ACCOUNT_HOST];
     _clientRole.stringValue = client ? [NSString stringWithFormat:@"%@ — %@", AccountTitle(client), MDHostNpub(client[@"key"])] : @"Not assigned";
     _hostRole.stringValue = host ? [NSString stringWithFormat:@"%@ — %@", AccountTitle(host), MDHostNpub(host[@"key"])] : @"Not assigned";
@@ -215,15 +227,10 @@ static NSString *SignerTitle(NSDictionary *a) {
     BOOL ready=!_closed && !_busy;
     MdSignerType backend = [a[@"backend"] intValue];
     BOOL bindable=a && MDIdentitySupportsBackend(backend);
-    BOOL any=NO;
-    for (size_t i=0; i<sizeof(ExternalBackends)/sizeof(*ExternalBackends); ++i)
-        any |= MDIdentitySupportsBackend(ExternalBackends[i]);
-    _add.enabled=ready && any; _label.enabled=ready && a;
-    /* A signer type this build doesn't include is never offered: Import
-     * Pairing appears only for NIP-46 accounts in a build with NIP-46, and
-     * the note says why roles can't be assigned to such an account. */
-    _pair.enabled=ready && bindable && backend==MD_SIGNER_NIP46;
-    _pair.hidden=!a || backend!=MD_SIGNER_NIP46 || !MDIdentitySupportsBackend(MD_SIGNER_NIP46);
+    /* A signer type this build doesn't include is never offered, and the note
+     * says why roles can't be assigned to an account that needs one. */
+    _add.enabled=ready && AnyLocalBackend(); _label.enabled=ready && a;
+    _pair.enabled=ready && !_pair.hidden;
     _unsupported.stringValue = a && !bindable ? [NSString stringWithFormat:
         @"This copy of Metadesk Manager was built without support for %@, so it can’t assign a role to this account.", MissingSupport(backend)] : @"";
     MDSetRowHidden(_unsupported, !_unsupported.stringValue.length);
@@ -233,6 +240,7 @@ static NSString *SignerTitle(NSDictionary *a) {
     _unbindHost.enabled=ready && [self accountInRole:MD_ACCOUNT_HOST]!=nil;
     _fips.enabled=ready; _remove.enabled=ready && a;
     _cancel.hidden=!_busy || !_cancellable; _cancel.enabled=!self.cancelled;
+    _cancel.title=_pairing ? @"Cancel Pairing" : @"Cancel Verification";
 }
 - (void)run:(NSString *)notice suspend:(BOOL)suspend cancellable:(BOOL)cancellable work:(NSString *(^)(void))work {
     if (_closed || _busy) return;
@@ -245,13 +253,15 @@ static NSString *SignerTitle(NSDictionary *a) {
             NSString *readError=nil;
             NSArray *accounts=MDIdentityAccounts(self->_directory,&readError);
             dispatch_async(dispatch_get_main_queue(), ^{
+                dispatch_block_t finished=self->_finished; self->_finished=nil;
+                if (finished) finished();
                 if (!self->_closed) {
                     self->_accounts=accounts; self->_busy=NO;
                     BOOL failed = readError.length || (result.length && !success(result));
                     [self->_status setText:result.length ? result : readError ?: @"Saved accounts loaded." kind:failed ? MDStatusError : MDStatusOK];
                     [self render];
                     if (suspend) [self->_hosts resumeAfterRoleEdit];
-                    if (self->_pendingAdd) { self->_pendingAdd = NO; [self add:nil]; }
+                    if (self->_pendingAdd) { self->_pendingAdd = NO; [self addOrPair]; }
                     if (self.accountsChanged) self.accountsChanged();
                 }
                 dispatch_group_leave(self->_drain);
@@ -260,9 +270,10 @@ static NSString *SignerTitle(NSDictionary *a) {
     };
     if (suspend) [_hosts suspendForRoleEdit:begin]; else begin();
 }
+- (void)addOrPair { if (_add.hidden) [self pair:nil]; else [self add:nil]; }
 - (void)beginAddAccount {
     if (_closed) return;
-    if (!_busy && self.view.window && !self.view.window.attachedSheet && _accounts) [self add:nil];
+    if (!_busy && self.view.window && !self.view.window.attachedSheet && _accounts) [self addOrPair];
     else { _pendingAdd = YES; [self activate]; }
 }
 - (void)refresh:(id)sender { (void)sender; [self run:@"Loading accounts…" suspend:NO cancellable:NO work:nil]; }
@@ -289,7 +300,12 @@ static NSString *SignerTitle(NSDictionary *a) {
 - (void)bindHost:(id)sender { (void)sender; if (_host.enabled) [self bind:MD_ACCOUNT_HOST account:self.selected]; }
 - (void)unbindClient:(id)sender { (void)sender; [self bind:MD_ACCOUNT_CLIENT account:nil]; }
 - (void)unbindHost:(id)sender { (void)sender; [self bind:MD_ACCOUNT_HOST account:nil]; }
-- (void)cancel:(id)sender { (void)sender; atomic_store(&_cancelled,true); [_status setText:@"Cancelling verification. Waiting for the signer to finish…" kind:MDStatusWorking]; [self selection:nil]; }
+- (void)cancel:(id)sender {
+    (void)sender; atomic_store(&_cancelled,true);
+    md_nip46_pairing_cancel(_pairing);
+    [_status setText:_pairing ? @"Cancelling the pairing…" : @"Cancelling verification. Waiting for the signer to finish…" kind:MDStatusWorking];
+    [self selection:nil];
+}
 - (NSWindow *)sheetWindow {
     NSWindow *window = self.view.window;
     return !_busy && !_closed && !window.attachedSheet ? window : nil;
@@ -301,7 +317,7 @@ static NSString *SignerTitle(NSDictionary *a) {
     NSPopUpButton *backend = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     for (size_t i=0; i<sizeof(ExternalBackends)/sizeof(*ExternalBackends); ++i) {
         MdSignerType choice = ExternalBackends[i];
-        if (!MDIdentitySupportsBackend(choice)) continue;
+        if (choice == MD_SIGNER_NIP46 || !MDIdentitySupportsBackend(choice)) continue;
         [backend addItemWithTitle:BackendTitle(choice)]; backend.lastItem.tag = choice;
     }
     backend.accessibilityLabel = @"Signer";
@@ -316,6 +332,7 @@ static NSString *SignerTitle(NSDictionary *a) {
     sheet.initialFirstResponder = key;
     NSButton *addButton = [sheet addButton:@"Add Account" role:MDSheetDefault response:NSAlertFirstButtonReturn];
     [sheet addButton:@"Cancel" role:MDSheetCancel response:NSAlertSecondButtonReturn];
+    if (!_pair.hidden) [sheet addButton:@"Pair Remote Signer…" role:MDSheetOther response:NSAlertThirdButtonReturn];
     addButton.enabled = NO;
     __weak NSButton *weakAdd = addButton; __weak MDStatusView *weakProblem = problem;
     id refused = [NSNotificationCenter.defaultCenter addObserverForName:MDSecretRefusedNotification object:key queue:nil usingBlock:^(NSNotification *note) {
@@ -339,6 +356,7 @@ static NSString *SignerTitle(NSDictionary *a) {
         [NSNotificationCenter.defaultCenter removeObserver:refused];
         NSString *publicKey=key.stringValue, *publicLabel=label.stringValue;
         key.stringValue=@""; label.stringValue=@"";
+        if (result==NSAlertThirdButtonReturn) { [self pair:nil]; return; }
         if (result!=NSAlertFirstButtonReturn || self->_closed || MDContainsSecretKey(publicKey)) return;
         MdSignerType type = (MdSignerType)backend.selectedTag;
         [self run:@"Adding the account…" suspend:NO cancellable:NO work:^NSString *{
@@ -371,43 +389,123 @@ static NSString *SignerTitle(NSDictionary *a) {
         }];
     }];
 }
-- (void)choosePairingFile:(NSWindow *)window completion:(void (^)(NSURL *))completion {
-    NSOpenPanel *panel = [NSOpenPanel openPanel];
-    panel.canChooseDirectories = NO;
-    panel.allowsMultipleSelection = NO;
-    panel.resolvesAliases = NO;
-    panel.message = @"Choose a pairing JSON file (at most 64 KB). Symbolic links aren’t accepted.";
-    panel.prompt = @"Import";
-    [panel beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
-        completion(response == NSModalResponseOK ? panel.URL : nil);
+- (void)pair:(id)sender {
+    (void)sender;
+    NSWindow *window = [self sheetWindow];
+    if (!window || !_pair.enabled) return;
+    NSTextField *link = MDKeyField(@"bunker://…", @"Connection link");
+    NSTextField *label = MDKeyField(@"Optional", @"Public label");
+    MDStatusView *problem = [MDStatusView new];
+    MDSheet *sheet = [[MDSheet alloc] initWithTitle:@"Pair Remote Signer"
+        message:@"In your signer, create a connection link that starts with bunker:// and paste it here. If your signer can scan codes instead, choose Show QR Code. "
+                @"Your key stays in the signer."
+          width:520];
+    sheet.accessory = MDForm(@[@[@"Link", link], @[@"Label", label], @[NSNull.null, problem]]);
+    [problem setText:nil kind:MDStatusNone];
+    sheet.initialFirstResponder = link;
+    NSButton *pairButton = [sheet addButton:@"Pair" role:MDSheetDefault response:NSAlertFirstButtonReturn];
+    [sheet addButton:@"Cancel" role:MDSheetCancel response:NSAlertSecondButtonReturn];
+    [sheet addButton:@"Show QR Code" role:MDSheetOther response:NSAlertThirdButtonReturn];
+    pairButton.enabled = NO;
+    __weak NSButton *weakPair = pairButton; __weak MDStatusView *weakProblem = problem;
+    id refused = [NSNotificationCenter.defaultCenter addObserverForName:MDSecretRefusedNotification object:link queue:nil usingBlock:^(NSNotification *note) {
+        (void)note;
+        [weakProblem setText:@"That’s a private key, so it wasn’t entered. Paste the bunker:// link from your signer." kind:MDStatusError];
+    }];
+    id observer = [NSNotificationCenter.defaultCenter addObserverForName:NSControlTextDidChangeNotification object:link queue:nil usingBlock:^(NSNotification *note) {
+        NSTextField *field = note.object;
+        BOOL usable = md_nip46_is_link(field.stringValue.UTF8String);
+        weakPair.enabled = usable;
+        if (usable || !MDHostTrim(field.stringValue).length) [weakProblem setText:nil kind:MDStatusNone];
+        else [weakProblem setText:@"This isn’t a complete bunker:// link yet." kind:MDStatusInfo];
+    }];
+    __weak NSWindow *sheetWindow = sheet.window;
+    [sheet beginSheetModalForWindow:window completionHandler:^(NSModalResponse result) {
+        [NSNotificationCenter.defaultCenter removeObserver:observer];
+        [NSNotificationCenter.defaultCenter removeObserver:refused];
+        NSString *pasted=link.stringValue, *publicLabel=label.stringValue;
+        /* The link holds a one-time secret: leave it in neither the field nor undo. */
+        link.stringValue=@""; label.stringValue=@"";
+        [sheetWindow.undoManager removeAllActions];
+        if (self->_closed) return;
+        if (result==NSAlertFirstButtonReturn && md_nip46_is_link(pasted.UTF8String)) [self pairWithLink:pasted label:publicLabel];
+        else if (result==NSAlertThirdButtonReturn) [self pairWithLink:nil label:publicLabel];
     }];
 }
-- (void)importPairing:(id)sender {
-    (void)sender;
-    NSDictionary *account=self.selected;
-    NSWindow *window = [self sheetWindow];
-    if (!window || !_pair.enabled || !account) return;
-    MDSheet *alert = [[MDSheet alloc] initWithTitle:@"Import Remote Signer Pairing"
-        message:@"Choose the pairing file your remote signer saved for this account. It replaces the pairing stored in Keychain; it doesn’t change the signing key or assign a role. "
-                @"The file contains credentials: keep it safe. Metadesk reads it once and doesn’t change or delete it."
-          width:500];
-    NSTextField *npub = MDKeyValue(MDHostNpub(account[@"key"]) ?: @"");
-    npub.font = [NSFont monospacedSystemFontOfSize:NSFont.smallSystemFontSize weight:NSFontWeightRegular];
-    alert.accessory = MDDetails(@[@[@"Account", npub]]);
-    [alert addButton:@"Choose File…" role:MDSheetDefault response:NSAlertFirstButtonReturn];
-    [alert addButton:@"Cancel" role:MDSheetCancel response:NSAlertSecondButtonReturn];
-    [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse result) {
-        if (result!=NSAlertFirstButtonReturn || self->_closed || self->_busy) return;
-        [self choosePairingFile:window completion:^(NSURL *url) {
-            if (!url || self->_closed || self->_busy) return;
-            [self run:@"Importing the pairing into Keychain…" suspend:[account[@"client"] boolValue] cancellable:NO work:^NSString *{
-                MdCredentialStore *store=self->_credentials();
-                NSString *error=MDIdentityImportPairingFile(self->_directory,store,account,url,Cancelled,(__bridge void *)self);
-                md_credential_store_destroy(store);
-                return error.length ? error : PairingSaved;
-            }];
-        }];
+/* A nil link shows a code for the signer to scan. */
+- (void)pairWithLink:(NSString *)link label:(NSString *)label {
+    if (_busy || _closed || _pairing || !(_pairing = md_nip46_pairing_new())) return;
+    MdNip46Pairing *pairing = _pairing;
+    MDIdentityPairer pairer = self.pairer;
+    __block NSString *saved = nil;
+    dispatch_block_t finished = ^{
+        self->_pairing = NULL; md_nip46_pairing_free(pairing);
+        [self closeCode];
+        if (!saved) return;
+        self->_selectedID = saved;
+        /* Hosts may be connected through the pairing that was just replaced. */
+        MDHostsPage *hosts = self->_hosts;
+        if (!self->_closed && [[self accountInRole:MD_ACCOUNT_CLIENT][@"id"] isEqual:saved])
+            [hosts suspendForRoleEdit:^{ [hosts resumeAfterRoleEdit]; }];
+    };
+    _finished = finished;
+    [self run:link ? @"Waiting for your signer. Open it and approve Metadesk." : @"Preparing a code for your signer…"
+        suspend:NO cancellable:YES work:^NSString *{
+        NSArray *relays = link ? nil : MDRelayLoad(self->_directory ?: MDRelayConfigDirectory());
+        MdCredentialStore *store = self->_credentials();
+        NSString *account = nil;
+        NSString *error = MDIdentityPair(self->_directory, store, pairing, link, relays, label, ^(NSString *code) {
+            id pixels = CFBridgingRelease(MDCreateHostQR(code));
+            dispatch_async(dispatch_get_main_queue(), ^{ [self showCode:code pixels:pixels]; });
+        }, pairer, &account);
+        md_credential_store_destroy(store);
+        if (error.length) return error;
+        saved = account;
+        return PairingSaved;
     }];
+}
+- (void)showCode:(NSString *)code pixels:(id)pixels {
+    NSWindow *window = self.view.window;
+    if (_closed || !_pairing || self.cancelled) return;
+    if (!window || window.attachedSheet || !pixels) { [self cancel:nil]; return; }
+    [_status setText:@"Waiting for your signer to scan the code." kind:MDStatusWorking];
+    MDSheet *sheet = [[MDSheet alloc] initWithTitle:@"Scan With Your Signer"
+        message:@"Scan this code with the signer that holds your key, then approve Metadesk there. If it can’t scan, copy the code and paste it into the signer. "
+                @"The code works once: don’t share it."
+          width:440];
+    CGImageRef bitmap = (__bridge CGImageRef)pixels;
+    NSSize size = NSMakeSize(CGImageGetWidth(bitmap), CGImageGetHeight(bitmap));
+    NSImageView *view = [NSImageView imageViewWithImage:[[NSImage alloc] initWithCGImage:bitmap size:size]];
+    view.imageScaling = NSImageScaleProportionallyUpOrDown;
+    view.accessibilityLabel = @"QR code for pairing your signer";
+    [view.widthAnchor constraintEqualToConstant:MIN(size.width, 320)].active = YES;
+    [view.heightAnchor constraintEqualToAnchor:view.widthAnchor].active = YES;
+    MDStatusView *waiting = [MDStatusView new];
+    [waiting setText:@"Waiting for your signer…" kind:MDStatusWorking];
+    NSStackView *center = [NSStackView stackViewWithViews:@[view, MDButton(@"Copy Code", self, @selector(copyCode:))]];
+    center.alignment = NSLayoutAttributeCenterX; center.orientation = NSUserInterfaceLayoutOrientationVertical;
+    sheet.accessory = MDColumn(@[center, waiting], MDGroupSpacing);
+    [sheet addButton:@"Cancel" role:MDSheetCancel response:NSAlertSecondButtonReturn];
+    _code = sheet; _codeText = code;
+    [sheet beginSheetModalForWindow:window completionHandler:^(NSModalResponse result) {
+        if (self->_code != sheet) return; /* paired, or given up by closeCode */
+        self->_code = nil; self->_codeText = nil;
+        if (result == NSAlertSecondButtonReturn && self->_pairing) [self cancel:nil];
+    }];
+}
+- (void)closeCode {
+    NSWindow *shown = _code.window;
+    _code = nil; _codeText = nil;
+    if (shown.sheetParent) [shown.sheetParent endSheet:shown returnCode:NSModalResponseStop];
+}
+- (void)copyCode:(id)sender {
+    (void)sender;
+    if (!_codeText) return;
+    NSPasteboard *pasteboard = NSPasteboard.generalPasteboard;
+    [pasteboard clearContents];
+    [pasteboard setString:_codeText forType:NSPasteboardTypeString];
+    /* Asks clipboard managers not to keep the one-time secret. */
+    [pasteboard setString:@"" forType:@"org.nspasteboard.ConcealedType"];
 }
 - (void)remove:(id)sender {
     (void)sender; NSDictionary *account=self.selected;
@@ -428,6 +526,7 @@ static NSString *SignerTitle(NSDictionary *a) {
 }
 - (void)close:(dispatch_block_t)drained {
     _closed=YES; atomic_store(&_cancelled,true);
+    md_nip46_pairing_cancel(_pairing);
     dispatch_group_notify(_drain,dispatch_get_main_queue(),drained);
 }
 @end

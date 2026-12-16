@@ -3,6 +3,7 @@
 #import "hosts_model.h"
 #import "access_page.h"
 #import "identity_page.h"
+#import "native_relay_store.h"
 #import "main_window.h"
 #import "ui.h"
 #include "md_test.h"
@@ -702,14 +703,30 @@ static int PutPair(void *unused,const char *key,const char *payload) {
     return rc;
 }
 static int RemovePair(void *unused,const char *key) { (void)unused; (void)key; return 0; }
-@interface FixtureIdentity : MDIdentityPage
-@property(strong) NSURL *pairingFile;
-@end
-@implementation FixtureIdentity
-- (void)choosePairingFile:(NSWindow *)window completion:(void (^)(NSURL *))completion {
-    (void)window; completion(self.pairingFile);
+/* Stands in for the remote signer. A link is answered at once; a code waits
+ * until the test scans or cancels it. */
+static NSString *pairedLink, *pairedCode;
+static NSArray *pairedRelays;
+static int pairAnswer;
+static dispatch_semaphore_t codeScanned;
+#define LINK "bunker://" KEY "?relay=wss%3A%2F%2Ffixture.invalid&secret=one-time"
+#define CODE "nostrconnect://" THIRD "?relay=wss%3A%2F%2Ffixture.invalid&secret=one-time"
+static int Pairer(MdNip46Pairing *pairing,const char *link,const char *const *relays,size_t count,
+        MdNip46ShowCode show,void *data,MdNip46Credentials **out) {
+    pairedLink=link ? @(link) : nil;
+    NSMutableArray *urls=[NSMutableArray array];
+    for (size_t i=0;i<count;++i) [urls addObject:@(relays[i])];
+    pairedRelays=urls;
+    if (!link) {
+        show(CODE,data);
+        dispatch_semaphore_wait(codeScanned,DISPATCH_TIME_FOREVER);
+        if (md_nip46_pairing_cancelled(pairing)) return MD_SIGNER_ERR_CANCELLED;
+    }
+    if (pairAnswer) return pairAnswer;
+    char json[512];
+    snprintf(json,sizeof(json),"{\"version\":1,\"user_pubkey\":\"%s\",\"remote_pubkey\":\"%s\",\"client_secret\":\"%064d\",\"relays\":[\"wss://fixture.invalid/\"]}",OTHER,KEY,1);
+    return md_nip46_credentials_parse(json,out) ? MD_SIGNER_ERR_INTERNAL : 0;
 }
-@end
 static int FixtureKey(MdSigner *s,char **key) { (void)s; *key=strdup(KEY); return *key?0:MD_SIGNER_ERR_INTERNAL; }
 static int Connect(MdSignerType backend,const char *key,MdCredentialStore *store,MdSigner **out) {
     if (!store || strcmp(key,OTHER)) return MD_SIGNER_ERR_CONNECT;
@@ -717,17 +734,87 @@ static int Connect(MdSignerType backend,const char *key,MdCredentialStore *store
     atomic_fetch_add(&connectCalls,1);
     *out=md_signer_create_custom(backend,&ops,NULL); return *out?0:MD_SIGNER_ERR_INTERNAL;
 }
-static BOOL Identity(FixtureIdentity *page, NSString *directory, MdSignerType backend) {
+static MdSignerType LocalBackend(void) { return MDIdentitySupportsBackend(MD_SIGNER_NIP5F) ? MD_SIGNER_NIP5F : MD_SIGNER_NIP55L; }
+/* Opens the pairing sheet and returns its content view. */
+static NSView *PairSheet(MDIdentityPage *page) {
+    NSWindow *window=page.view.window;
+    NSButton *pair=Button(page.view,@"Pair Remote Signer…");
+    if (!Await(^BOOL{ return pair.enabled; }) || !Send(pair) || !Await(^BOOL{ return window.attachedSheet!=nil; })) return nil;
+    return window.attachedSheet.contentView;
+}
+/* A remote signer is paired with its link or by scanning a code; the account
+ * it answers for is saved, and nothing else changes. */
+static BOOL Pairing(MDIdentityPage *page, NSString *directory) {
+    NSView *view=page.view; NSWindow *window=view.window;
+    page.pairer=Pairer; codeScanned=dispatch_semaphore_create(0);
+    NSView *form=PairSheet(page); CHECK(form);
+    NSTextField *link=Field(form,@"Connection link"), *label=Field(form,@"Public label");
+    NSButton *pair=Button(form,@"Pair");
+    CHECK(link && label && pair && !pair.enabled);
+    CHECK(Refuses(window.attachedSheet,link,form,@"That’s a private key"));
+    Typed(link,@"bunker://" KEY); /* names no relay */
+    CHECK(!pair.enabled && LabelContains(form,@"complete bunker:// link"));
+    Typed(link,@LINK);
+    CHECK(pair.enabled && !LabelContains(form,@"complete bunker:// link"));
+    /* Refused: the reason is shown and nothing is saved. */
+    pairAnswer=MD_SIGNER_ERR_DENIED;
+    [pair performClick:nil];
+    CHECK(Await(^BOOL{ return LabelContains(view,@"did not accept the pairing"); }));
+    CHECK(!link.stringValue.length && [pairedLink isEqual:@LINK]);
+    CHECK(!MDIdentityAccounts(directory,NULL).count && !atomic_load(&pairWrites));
+    pairAnswer=0;
+    /* A label that can't be saved is refused before the one-time link is used. */
+    pairedLink=nil;
+    form=PairSheet(page); CHECK(form);
+    Typed(Field(form,@"Connection link"),@LINK); Field(form,@"Public label").stringValue=@"bunker://x";
+    [Button(form,@"Pair") performClick:nil];
+    CHECK(Await(^BOOL{ return LabelContains(view,@"not credentials"); }) && !pairedLink);
+    /* A code needs a relay of the user's choice. */
+    CHECK(MDRelaySave(directory,@[]));
+    CHECK(PairSheet(page) && EndSheet(window,NSAlertThirdButtonReturn));
+    CHECK(Await(^BOOL{ return LabelContains(view,@"Add one in Relays"); }) && !pairedRelays.count);
+    CHECK(MDRelaySave(directory,@[@"wss://a.fixture.invalid/",@"wss://b.fixture.invalid/",@"wss://c.fixture.invalid/",@"wss://d.fixture.invalid/"]));
+    /* Cancelled while the code is shown. */
+    CHECK(PairSheet(page));
+    [Button(window.attachedSheet.contentView,@"Show QR Code") performClick:nil];
+    CHECK(Await(^BOOL{ return LabelContains(window.attachedSheet.contentView,@"Waiting for your signer"); }));
+    CHECK(Button(window.attachedSheet.contentView,@"Copy Code") && pairedRelays.count==3 && !pairedLink);
+    CHECK(EndSheet(window,NSAlertSecondButtonReturn));
+    dispatch_semaphore_signal(codeScanned);
+    CHECK(Await(^BOOL{ return LabelContains(view,@"Pairing cancelled"); }) && !atomic_load(&pairWrites));
+    CHECK(!MDIdentityAccounts(directory,NULL).count);
+    /* Scanned: the sheet closes by itself. */
+    form=PairSheet(page); CHECK(form);
+    Field(form,@"Public label").stringValue=@"Candidate";
+    [Button(form,@"Show QR Code") performClick:nil];
+    CHECK(Await(^BOOL{ return LabelContains(window.attachedSheet.contentView,@"Waiting for your signer"); }));
+    dispatch_semaphore_signal(codeScanned);
+    CHECK(Await(^BOOL{ return window.attachedSheet==nil && LabelContains(view,@"Remote signer paired"); }));
+    CHECK(atomic_load(&pairWrites)==1 && LabelContains(view,MDHostNpub(@OTHER)));
+    /* Paired again with a link: still one account, its label kept. */
+    form=PairSheet(page); CHECK(form);
+    Typed(Field(form,@"Connection link"),@" " LINK "\n");
+    [Button(form,@"Pair") performClick:nil];
+    CHECK(Await(^BOOL{ return atomic_load(&pairWrites)==2 && LabelContains(view,@"Remote signer paired"); }));
+    NSArray *saved=MDIdentityAccounts(directory,NULL);
+    CHECK(saved.count==1 && [saved[0][@"label"] isEqual:@"Candidate"]);
+    CHECK([saved[0][@"backend"] intValue]==MD_SIGNER_NIP46 && ![saved[0][@"client"] boolValue] && ![saved[0][@"host"] boolValue]);
+    return YES;
+}
+static BOOL Identity(MDIdentityPage *page, NSString *directory, MdSignerType backend) {
     NSView *view=page.view;
     NSWindow *window=view.window;
     NSButton *bind=Button(view,@"Use for Client"), *add=Button(view,@"Add Account…");
     CHECK(bind && !bind.enabled);
-    [page activate]; CHECK(Await(^BOOL{ return add.enabled; }));
+    [page activate];
+    if (MDIdentitySupportsBackend(LocalBackend())) {
+    CHECK(Await(^BOOL{ return add.enabled; }));
     CHECK(Send(add) && Await(^BOOL{ return window.attachedSheet!=nil; }));
     NSView *form=window.attachedSheet.contentView;
     NSPopUpButton *picker=(NSPopUpButton *)Find(form,^BOOL(NSView *v){ return [v isKindOfClass:NSPopUpButton.class]; });
     NSTextField *key=Field(form,@"Public key"), *label=Field(form,@"Public label");
-    CHECK(picker && key && label && [picker selectItemWithTag:backend]);
+    CHECK(picker && key && label && [picker selectItemWithTag:LocalBackend()]);
+    CHECK([picker indexOfItemWithTag:MD_SIGNER_NIP46]==-1); /* paired, never typed in */
     NSWindow *sheetWindow=window.attachedSheet;
     CHECK(Refuses(sheetWindow, key, form, @"That’s a private key"));
     Typed(key,@"");
@@ -737,35 +824,23 @@ static BOOL Identity(FixtureIdentity *page, NSString *directory, MdSignerType ba
     [(NSTextView *)key.currentEditor insertText:@OTHER replacementRange:NSMakeRange(0,0)];
     CHECK(addButton.enabled);
     label.stringValue=@"Candidate";
-    [addButton performClick:nil];
+    if (backend==MD_SIGNER_NIP46) CHECK(EndSheet(window,NSAlertSecondButtonReturn));
+    else {
+        [addButton performClick:nil];
+        CHECK(Await(^BOOL{ return LabelContains(view,@"Account added"); }));
+    }
+    } else CHECK(!Visible(add));
+    if (backend==MD_SIGNER_NIP46) CHECK(Pairing(page,directory));
     CHECK(Await(^BOOL{ return window.attachedSheet==nil; }));
     KeyWindowOverride=window;
-    CHECK(Await(^BOOL{ return bind.enabled && LabelContains(view,@"Account added"); }));
+    CHECK(Await(^BOOL{ return bind.enabled; }));
     CHECK([MDIdentityAccounts(directory,NULL).firstObject[@"key"] isEqual:@OTHER]);
     CHECK(Send(Button(view,@"Edit Label…")) && Await(^BOOL{ return window.attachedSheet!=nil; }));
-    label=Field(window.attachedSheet.contentView,@"Public label"); CHECK(label);
-    label.stringValue=@"Renamed";
+    NSTextField *renamed=Field(window.attachedSheet.contentView,@"Public label"); CHECK(renamed);
+    renamed.stringValue=@"Renamed";
     CHECK(EndSheet(window,NSAlertFirstButtonReturn));
     CHECK(Await(^BOOL{ return LabelContains(view,@"Label saved"); }));
     CHECK([MDIdentityAccounts(directory,NULL).firstObject[@"label"] isEqual:@"Renamed"]);
-    if (backend==MD_SIGNER_NIP46) {
-        NSURL *file=[NSURL fileURLWithPath:[directory stringByAppendingPathComponent:@"fixture-pairing.json"]];
-        NSString *json=[NSString stringWithFormat:@"{\"version\":1,\"user_pubkey\":\"%s\",\"remote_pubkey\":\"%s\",\"client_secret\":\"%064d\",\"relays\":[\"wss://fixture.invalid/\"]}",OTHER,KEY,1];
-        CHECK([json writeToURL:file atomically:NO encoding:NSUTF8StringEncoding error:NULL]);
-        NSURL *link=[NSURL fileURLWithPath:[directory stringByAppendingPathComponent:@"fixture-link.json"]];
-        CHECK(!symlink(file.fileSystemRepresentation,link.fileSystemRepresentation));
-        page.pairingFile=link;
-        NSButton *pair=Button(view,@"Import Pairing…");
-        CHECK(Send(pair) && Await(^BOOL{ return window.attachedSheet!=nil; }));
-        CHECK(EndSheet(window,NSAlertFirstButtonReturn));
-        CHECK(Await(^BOOL{ return LabelContains(view,@"not a symbolic link"); }) && !atomic_load(&pairWrites));
-        page.pairingFile=file;
-        CHECK(Send(pair) && Await(^BOOL{ return window.attachedSheet!=nil; }));
-        CHECK(EndSheet(window,NSAlertFirstButtonReturn));
-        CHECK(Await(^BOOL{ return LabelContains(view,@"Pairing saved in Keychain"); }));
-        CHECK(atomic_load(&pairWrites)==1 && ![MDIdentityAccounts(directory,NULL).firstObject[@"client"] boolValue]);
-        CHECK(!unlink(link.fileSystemRepresentation) && !unlink(file.fileSystemRepresentation));
-    }
     /* S5: another writer puts an account ahead of the selected one; after a
      * reload the selection and Use for Client still mean the same account. */
     static const MdCredentialStoreOps ops={.get=GetPair,.put=PutPair,.remove=RemovePair};
@@ -795,7 +870,7 @@ static BOOL Identity(FixtureIdentity *page, NSString *directory, MdSignerType ba
 }
 /* An account whose signer type this build doesn't include (saved by another
  * build) is shown, but nothing the build can't do is offered: no Use for
- * Client/Host, no Import Pairing, and a note saying why. */
+ * Client/Host, and a note saying why. */
 static BOOL UnbuiltSigner(MDIdentityPage *page, NSString *directory) {
     MdSignerType types[]={MD_SIGNER_NIP46, MD_SIGNER_NIP5F, MD_SIGNER_NIP55L}, missing=MD_SIGNER_DIRECT_KEY;
     for (size_t i=0;i<3;++i) if (!MDIdentitySupportsBackend(types[i])) { missing=types[i]; break; }
@@ -817,7 +892,7 @@ static BOOL UnbuiltSigner(MDIdentityPage *page, NSString *directory) {
     [table selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
     NSView *view=page.view;
     CHECK(![Button(view,@"Use for Client") isEnabled] && ![Button(view,@"Use for Host") isEnabled]);
-    CHECK(!Visible(Button(view,@"Import Pairing…")));
+    CHECK(Visible(Button(view,@"Pair Remote Signer…"))==MDIdentitySupportsBackend(MD_SIGNER_NIP46));
     CHECK(LabelContains(view,@"built without support for"));
     /* A supported account selected again: the note goes away. */
     [table selectRowIndexes:[NSIndexSet indexSetWithIndex:row ? 0 : 1] byExtendingSelection:NO];
@@ -1787,21 +1862,18 @@ static BOOL JourneySigner(NSString *root, MdSignerType backend) {
     return CloseJourney(j);
 }
 static BOOL Journeys(NSString *directory, MdSignerType backend) {
-    if (!MDIdentitySupportsBackend(backend)) { puts("SKIP: no compiled external signer adapter for the journey fixtures"); return YES; }
+    if (!MDIdentitySupportsBackend(backend)) { puts("SKIP: no compiled local signer adapter for the journey fixtures"); return YES; }
     CHECK(JourneyInApp(directory,backend));
     CHECK(JourneyOutside(directory,backend));
     CHECK(JourneySigner(directory,backend));
     CHECK(JourneyReconcile(directory,backend));
     return YES;
 }
-static MdSignerType JourneyBackend(void) {
-    return MDIdentitySupportsBackend(MD_SIGNER_NIP46) ? MD_SIGNER_NIP46 : MDIdentitySupportsBackend(MD_SIGNER_NIP5F) ? MD_SIGNER_NIP5F : MD_SIGNER_NIP55L;
-}
 static BOOL RunJourneys(NSString *directory) {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     [MDManagerApp installMainMenu:NSApp];
     [NSFileManager.defaultManager createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:NULL];
-    return Journeys(directory,JourneyBackend());
+    return Journeys(directory,LocalBackend());
 }
 static BOOL Run(NSString *directory) {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
@@ -1813,7 +1885,7 @@ static BOOL Run(NSString *directory) {
         link.push=update; return link;
     }];
     access.discover=^NSString *(NSString **hostKey) { *hostKey=nil; return nil; };
-    FixtureIdentity *identity=[[FixtureIdentity alloc] initWithHosts:hosts directory:directory connect:Connect credentials:^{
+    MDIdentityPage *identity=[[MDIdentityPage alloc] initWithHosts:hosts directory:directory connect:Connect credentials:^{
         static const MdCredentialStoreOps ops={.get=GetPair,.put=PutPair,.remove=RemovePair};
         return md_credential_store_custom(&ops,NULL);
     }];
@@ -1856,7 +1928,7 @@ static BOOL Run(NSString *directory) {
     CHECK(RelaysFirst());
     CHECK(LaunchOnHosts());
     CHECK(HostCommands());
-    CHECK(Journeys(directory,backend));
+    CHECK(Journeys(directory,LocalBackend()));
     return YES;
 }
 int main(int argc,char **argv) {

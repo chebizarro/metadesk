@@ -39,10 +39,10 @@ options = {o['name']: o['value'] for o in json.loads((build / 'meson-info' / 'in
 nip46 = bool(options.get('signer_nip46'))
 any_signer = nip46 or bool(options.get('signer_nip5f')) or bool(options.get('signer_nip55l'))
 # CHECK_RENDERER: light, default size: 2 disconnected + 5 sections + 1
-# connecting + 18 sheets + 2 This Computer states + 13 Hosts states, + menu.txt.
-NOT_BUILT = (['sheet-identity-pairing-light.png'] if not nip46 else []) + \
+# connecting + 19 sheets + 2 This Computer states + 13 Hosts states, + menu.txt.
+NOT_BUILT = (['sheet-identity-pairing-light.png', 'sheet-identity-code-light.png'] if not nip46 else []) + \
             (['sheet-identity-add-light.png'] if not any_signer else [])
-EXPECTED = 2 + 5 + 1 + 18 + 2 + 13 + 1 - len(NOT_BUILT)
+EXPECTED = 2 + 5 + 1 + 19 + 2 + 13 + 1 - len(NOT_BUILT)
 
 
 def state(path):
@@ -166,7 +166,7 @@ try:
             assert required in files, required
         # Scenes follow the configuration: present when built, otherwise
         # reported as skipped and absent.
-        for name in ('sheet-identity-pairing-light.png', 'sheet-identity-add-light.png'):
+        for name in ('sheet-identity-pairing-light.png', 'sheet-identity-code-light.png', 'sheet-identity-add-light.png'):
             reported = f'SKIP: {name[:-4]} ' in result.stdout
             if name in NOT_BUILT:
                 assert reported and name not in files, (name, result.stdout[-1000:])

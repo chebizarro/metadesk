@@ -12,6 +12,8 @@
 - (void)refresh:(id)sender;
 /* Opens Add Signer Account now, or as soon as accounts have loaded. */
 - (void)beginAddAccount;
+/* Test seam: how a remote signer is paired. NULL asks a real one. */
+@property(nonatomic) MDIdentityPairer pairer;
 /* Called on the main queue after any accounts or roles reload. */
 @property(nonatomic, copy) dispatch_block_t accountsChanged;
 /* Keys (hex) holding each role after the last reload: "" when unassigned,

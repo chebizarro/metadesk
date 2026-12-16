@@ -12,6 +12,7 @@
 #import "hosts_model.h"
 #import "access_page.h"
 #import "identity_page.h"
+#import "native_relay_store.h"
 #import "ui.h"
 #include <stdatomic.h>
 #include <objc/message.h>
@@ -402,6 +403,30 @@ static NSTableView *Table(NSView *root, NSString *label) {
     return (NSTableView *)Find(root, ^BOOL(NSView *v) { return [v isKindOfClass:NSTableView.class] && [v.accessibilityLabel isEqual:label]; });
 }
 
+/* The code a remote signer scans, from a stand-in that waits for the sheet to
+ * be closed. */
+@interface MDIdentityPage (Pairing)
+- (void)pairWithLink:(NSString *)link label:(NSString *)label;
+@end
+static dispatch_semaphore_t CodeClosed;
+static int SnapPairer(MdNip46Pairing *pairing, const char *link, const char *const *relays, size_t count,
+        MdNip46ShowCode show, void *data, MdNip46Credentials **out) {
+    (void)pairing; (void)link; (void)relays; (void)count; (void)out;
+    show("nostrconnect://" KEY1 "?relay=wss%3A%2F%2Frelay.example.invalid%2F&perms=get_public_key%2Cnip44_encrypt%2Cnip44_decrypt%2Csign_event%3A13%2Csign_event%3A22242&name=Metadesk&secret=fixture-not-a-secret", data);
+    dispatch_semaphore_wait(CodeClosed, DISPATCH_TIME_FOREVER);
+    return MD_SIGNER_ERR_CANCELLED;
+}
+static void CodeSheet(Scene *s, NSString *name) {
+    CodeClosed = dispatch_semaphore_create(0);
+    s->identity.pairer = SnapPairer;
+    NSString *directory = MDRelayConfigDirectory();
+    if (!MDRelaySave(directory, @[@"wss://relay.example.invalid/"])) { fprintf(stderr, "FAIL: %s: no fixture relay\n", name.UTF8String); ++Failures; return; }
+    CaptureSheet(s, name, ^{ [s->identity pairWithLink:nil label:@""]; });
+    dispatch_semaphore_signal(CodeClosed);
+    Await(^BOOL{ return [s->identity validateMenuItem:[[NSMenuItem alloc] initWithTitle:@"" action:@selector(refresh:) keyEquivalent:@""]]; });
+    [NSFileManager.defaultManager removeItemAtPath:[directory stringByAppendingPathComponent:@"manager-relays.ini"] error:NULL];
+}
+
 static void Sheets(Scene *s, NSString *suffix) {
     MDHostsPage *hosts = s->hosts;
     ShowSection(s, @"Hosts");
@@ -453,10 +478,14 @@ static void Sheets(Scene *s, NSString *suffix) {
     if (anySigner) Try(s, n(@"sheet-identity-add-"), s->identity, @selector(add:));
     else Skip(n(@"sheet-identity-add-"), "no external signer type is built");
     Try(s, n(@"sheet-identity-label-"), s->identity, @selector(editLabel:));
-    /* Import Pairing exists only with remote (NIP-46) signers; the seeded
-     * NIP-46 account is selected for it. */
-    if (MDIdentitySupportsBackend(MD_SIGNER_NIP46)) Try(s, n(@"sheet-identity-pairing-"), s->identity, @selector(importPairing:));
-    else Skip(n(@"sheet-identity-pairing-"), "remote (NIP-46) signers are not built");
+    /* Pairing exists only with remote (NIP-46) signers. */
+    if (MDIdentitySupportsBackend(MD_SIGNER_NIP46)) {
+        Try(s, n(@"sheet-identity-pairing-"), s->identity, @selector(pair:));
+        CodeSheet(s, n(@"sheet-identity-code-"));
+    } else {
+        Skip(n(@"sheet-identity-pairing-"), "remote (NIP-46) signers are not built");
+        Skip(n(@"sheet-identity-code-"), "remote (NIP-46) signers are not built");
+    }
     Try(s, n(@"sheet-identity-remove-"), s->identity, @selector(remove:));
 }
 
@@ -695,10 +724,10 @@ int main(int argc, char **argv) {
             if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) [files addObject:@(e->d_name)];
         if (listing) closedir(listing); else ++Failures;
         /* Per appearance: 2 disconnected + 5 sections per size + 1 connecting
-         * + 18 sheets + 2 This Computer states + 13 Hosts states + 2 minimum
+         * + 19 sheets + 2 This Computer states + 13 Hosts states + 2 minimum
          * Hosts states (minimum size only); less the scenes not built. */
         const NSUInteger appearances = CheckOnly ? 1 : 2, sizes = CheckOnly ? 1 : 2;
-        const NSUInteger expected = appearances * (2 + 5 * sizes + 1 + 18 + 2 + 13 + (sizes == 2 ? 2 : 0)) + 1 - Skipped;
+        const NSUInteger expected = appearances * (2 + 5 * sizes + 1 + 19 + 2 + 13 + (sizes == 2 ? 2 : 0)) + 1 - Skipped;
         if (files.count != Written.count || files.count != expected) {
             fprintf(stderr, "FAIL: %lu files, %lu written, %lu expected\n", (unsigned long)files.count, (unsigned long)Written.count, (unsigned long)expected); ++Failures;
         }
