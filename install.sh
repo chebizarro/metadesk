@@ -274,7 +274,13 @@ linux() {
         fi
     fi
     say "To remove it: $remove"
-    [ -z "$manager_deb" ] || say 'Manager: Metadesk Manager in your applications, or metadesk-manager'
+    if [ -n "$manager_deb" ]; then
+        say 'Manager: Metadesk Manager in your applications, or metadesk-manager'
+        if have flatpak && flatpak info org.metadesk.Manager > /dev/null 2>&1; then
+            say 'The Flatpak Manager is installed too, and your applications may open that one. To remove it:'
+            say '  flatpak uninstall org.metadesk.Manager'
+        fi
+    fi
     if [ "$manager_flatpak" = yes ]; then
         say 'Manager: flatpak run org.metadesk.Manager'
         say 'To remove it: flatpak uninstall --user org.metadesk.Manager'
