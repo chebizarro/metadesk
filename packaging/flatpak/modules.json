@@ -167,6 +167,24 @@
       ]
     },
     {
+      "name": "libyaml",
+      "post-install": [
+        "install -Dm644 \"$FLATPAK_BUILDER_BUILDDIR/License\" /app/share/licenses/libyaml/LICENSE"
+      ],
+      "buildsystem": "autotools",
+      "sources": [
+        {
+          "type": "git",
+          "url": "https://github.com/yaml/libyaml.git",
+          "commit": "2c891fc7a770e8ba2fec34fc6b545c672beb37e6",
+          "disable-submodules": true
+        }
+      ],
+      "config-opts": [
+        "--disable-static"
+      ]
+    },
+    {
       "name": "libyuv",
       "post-install": [
         "install -Dm644 \"$FLATPAK_BUILDER_BUILDDIR/LICENSE\" /app/share/licenses/libyuv/LICENSE",

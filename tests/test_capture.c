@@ -914,12 +914,25 @@ static void test_stalled_bus(void) {
     PASS("stalled private bus authentication consumes consent budget");
 }
 
+/* Opens the address in the environment now, as the backend does.
+ * dbus_bus_get_private() would reuse the address libdbus cached when PipeWire
+ * (1.2 and later) first looked for a session bus in this process. */
+static DBusConnection *fixture_bus(void) {
+    const char *address = getenv("DBUS_SESSION_BUS_ADDRESS");
+    DBusConnection *bus = address ? dbus_connection_open_private(address, NULL) : NULL;
+    if (!bus) return NULL;
+    dbus_connection_set_exit_on_disconnect(bus, FALSE);
+    if (dbus_bus_register(bus, NULL)) return bus;
+    dbus_connection_close(bus);
+    dbus_connection_unref(bus);
+    return NULL;
+}
+
 /* Minimal portal fixture on a new private dbus-daemon, never the desktop bus. */
 static void mock_portal(int ready, int mode) {
-    DBusConnection *bus = dbus_bus_get_private(DBUS_BUS_SESSION, NULL);
+    DBusConnection *bus = fixture_bus();
     if (!bus || dbus_bus_request_name(bus, "org.freedesktop.portal.Desktop", 0, NULL) != DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER)
         _exit(20);
-    dbus_connection_set_exit_on_disconnect(bus, FALSE);
     pid_t noise = -1;
     bool locked = mode == 6;
     if ((mode == 6 || mode == 7) && dbus_bus_request_name(bus, "org.gnome.ScreenSaver", 0, NULL) != DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER)
@@ -1002,8 +1015,7 @@ static void mock_portal(int ready, int mode) {
                 if (mode == 5) noise = fork();
                 if (noise == 0) {
                     close(ready);
-                    DBusConnection *other_bus = dbus_bus_get_private(DBUS_BUS_SESSION, NULL);
-                    if (other_bus) dbus_connection_set_exit_on_disconnect(other_bus, FALSE);
+                    DBusConnection *other_bus = fixture_bus();
                     for (int i = 0; other_bus && i < 300 && dbus_connection_get_is_connected(other_bus); i++) {
                         char other[600];
                         snprintf(other, sizeof(other), "%s_other%d", path, i);

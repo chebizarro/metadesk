@@ -1292,6 +1292,8 @@ static void edit_host(GtkWidget *button, gpointer data) {
     g_object_set_data_full(G_OBJECT(dialog), "favorite-rev", g_strdup(p->view->doc[FAVORITES].revision), g_free);
     g_object_set_data(G_OBJECT(dialog), "generation", GUINT_TO_POINTER(p->generation));
     g_signal_connect(dialog, "response", G_CALLBACK(edit_response), p);
+    /* libadwaita 1.7 and later would start on a response button instead. */
+    if (gtk_widget_get_sensitive(name)) adw_dialog_set_focus(ADW_DIALOG(dialog), name);
     adw_dialog_present(ADW_DIALOG(dialog), p->page);
 }
 
