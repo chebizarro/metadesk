@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # shellcheck source=packaging/release/common.sh
 source "$(dirname "$0")/common.sh"
-[[ $(uname -m) == arm64 ]]
-[[ $(jq -er '.[] | select(.name=="nostrc").commit' packaging/macos/deps.lock.json) == "$NOSTRC_REVISION" ]]
-[[ $(jq -er '.[] | select(.name=="nostrc-fips").commit' packaging/macos/deps.lock.json) == "$NOSTRC_FIPS_REVISION" ]]
+[[ $(uname -m) == arm64 ]] || { echo 'needs Apple silicon' >&2; exit 1; }
+[[ $(jq -er '.[] | select(.name=="nostrc").commit' packaging/macos/deps.lock.json) == "$NOSTRC_REVISION" ]] || { echo 'the macOS source pins differ from the workflow' >&2; exit 1; }
+[[ $(jq -er '.[] | select(.name=="nostrc-fips").commit' packaging/macos/deps.lock.json) == "$NOSTRC_FIPS_REVISION" ]] || { echo 'the macOS source pins differ from the workflow' >&2; exit 1; }
 export MD_CODESIGN_IDENTITY=- MD_DMG=1 MD_DEPS_DOWNLOADS="$RUNNER_TEMP/md-downloads"
 export MD_RELEASE_DEPS_DIR="$RUNNER_TEMP/md-macos-deps"
 signing=ad-hoc

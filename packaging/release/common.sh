@@ -8,9 +8,11 @@ mkdir -p "$upload"
 export SOURCE_DATE_EPOCH
 SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
 version=$(sed -nE 's/^%global base_version ([^[:space:]]+)$/\1/p' "$src/packaging/linux/rpm/metadesk.spec")
+# Explicit: macOS's bash 3.2 does not stop at a failed [[ ]] under set -e.
+bad_tag() { echo "release tag $TAG does not fit version $version" >&2; exit 1; }
 # One spelling per version: alpha-5 and alpha.5 would be the same package.
-[[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]
-[[ ${TAG#v} == "$version" || ${TAG#v} == "$version-"* ]]
+[[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]] || bad_tag
+[[ ${TAG#v} == "$version" || ${TAG#v} == "$version-"* ]] || bad_tag
 # v0.1.0-alpha.5 is package version 0.1.0~alpha.5: newer than alpha.4, older
 # than 0.1.0 itself, in both dpkg's and rpm's order (md-cn3o).
 prerelease=${TAG#"v$version"}
