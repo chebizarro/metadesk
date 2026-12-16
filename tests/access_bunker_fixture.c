@@ -7,11 +7,19 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct { MdSigner *signer; char *client_pk; } State;
+#define SECRET "fixture-connect-secret"
+typedef struct { MdSigner *signer; char *client_pk; } State; /* client_pk: who paired */
 static void request(NostrNip46BunkerRequest *request, void *data) {
     State *s = data;
     const NostrNip46Request *rpc = nostr_nip46_bunker_request_rpc(request);
-    if (strcmp(nostr_nip46_bunker_request_client(request), s->client_pk)) {
+    const char *client = nostr_nip46_bunker_request_client(request);
+    if (!strcmp(rpc->method, "connect")) {
+        bool ok = !s->client_pk && rpc->n_params >= 2 && !strcmp(rpc->params[1], SECRET);
+        if (ok) s->client_pk = strdup(client);
+        nostr_nip46_bunker_request_complete(request, ok ? "\"ack\"" : NULL, ok ? NULL : "connect refused");
+        return;
+    }
+    if (!s->client_pk || strcmp(client, s->client_pk)) {
         nostr_nip46_bunker_request_complete(request, NULL, "wrong fixture transport owner");
         return;
     }
@@ -33,14 +41,13 @@ static void request(NostrNip46BunkerRequest *request, void *data) {
 int main(int argc, char **argv) {
     if (argc != 3 || (strcmp(argv[1], "host") && strcmp(argv[1], "client"))) return 2;
     int role = !strcmp(argv[1], "host") ? 1 : 2;
-    char user_sk[65], client_sk[65];
+    char user_sk[65];
     snprintf(user_sk, sizeof(user_sk), "%064d", role);
-    snprintf(client_sk, sizeof(client_sk), "%064d", role + 4);
     unsigned char remote_sk[32] = {0}; remote_sk[31] = (unsigned char)(role + 2);
-    State s = {.signer = md_signer_create_direct(user_sk), .client_pk = md_nostr_get_pubkey(client_sk)};
+    State s = {.signer = md_signer_create_direct(user_sk)};
     NostrNip46Session *bunker = nostr_nip46_bunker_new(NULL);
     const char *relays[] = {argv[2]};
-    if (!s.signer || !s.client_pk || !bunker ||
+    if (!s.signer || !bunker ||
         nostr_nip46_bunker_set_transport_key(bunker, remote_sk) ||
         nostr_nip46_bunker_set_request_handler(bunker, request, &s) ||
         nostr_nip46_bunker_listen(bunker, relays, 1)) return 1;
@@ -49,10 +56,10 @@ int main(int argc, char **argv) {
         md_signer_get_pubkey(s.signer, &user_pk)) return 1;
     char address[MD_FIPS_IPV6_STRLEN];
     if (md_fips_addr_from_pubkey_hex(user_pk, address, sizeof(address))) return 1;
-    /* Only deterministic throwaway transport credentials; consumed on stdin by
-     * account credentials-stdin, never a user's keyring or a public relay. */
-    printf("{\"version\":1,\"user_pubkey\":\"%s\",\"remote_pubkey\":\"%s\",\"client_secret\":\"%s\",\"relays\":[\"%s\"]}\n%s\n",
-           user_pk, remote_pk, client_sk, argv[2], address);
+    char *link = NULL;
+    if (nostr_nip46_bunker_issue_bunker_uri(bunker, remote_pk, relays, 1, SECRET, &link)) return 1;
+    printf("%s\n%s\n%s\n", link, user_pk, address);
+    free(link);
     fflush(stdout);
     (void)getchar();
     nostr_nip46_bunker_stop(bunker);

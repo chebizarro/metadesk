@@ -771,6 +771,7 @@ core_sources = files(
 # ── Signer accounts + OS credential storage (independent of signer discovery) ──
 core_sources += files(
   'src/core/accounts.c',
+  'src/core/nip46_pair.c',
   'src/core/accounts_signer.c',
   'src/core/managed_store.c',
   'src/core/managed_store_controller.c',
@@ -1525,6 +1526,12 @@ if enable_nip46
     c_args : ['-DMD_SIGNER_ENABLE_NIP46'],
   )
   test('NIP-46 signer integration', test_signer_nip46)
+  if host_os == 'linux' or host_os == 'darwin'
+    test_nip46_pair = executable('test_nip46_pair',
+      files('tests/test_nip46_pair.c'), dependencies : [dep_metadesk, dep_nip46])
+    test('NIP-46 pairing', accounts_python,
+      args : [files('tests/nip46_pair_fixture.py'), test_nip46_pair], timeout : 120)
+  endif
 endif
 
 test_bitrate_ctrl = executable('test_bitrate_ctrl',

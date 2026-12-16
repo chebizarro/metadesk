@@ -59,21 +59,20 @@ def inside(host, client, bunker, root):
     logs = {}
     try:
         url = f"ws://127.0.0.1:{relay.server_address[1]}"
-        credentials, addresses = {}, {}
+        links, addresses = {}, {}
         for role in ("host", "client"):
             p = subprocess.Popen([bunker, role, url], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, text=True, env=env)
             children.append(p)
-            credentials[role] = p.stdout.readline().strip()
-            addresses[role] = p.stdout.readline().strip()
-            assert json.loads(credentials[role])["user_pubkey"] == (HOST_PK if role == "host" else CLIENT_PK)
+            links[role], pk, addresses[role] = (p.stdout.readline().strip() for _ in range(3))
+            assert pk == (HOST_PK if role == "host" else CLIENT_PK)
         configs = {}
         for role, pk in (("host", HOST_PK), ("client", CLIENT_PK)):
             configs[role] = root / role
             configs[role].mkdir(mode=0o700)
             cmd = [host, "account", "--config-dir", str(configs[role])]
-            checked([*cmd, "add", "nip46", pk, "Private session test"], env)
-            checked([*cmd, "credentials-stdin", pk], env, input=credentials[role])
+            paired = checked([*cmd, "pair", "Private session test"], env, input=links[role])
+            assert paired.stdout == f"nip46\t{pk}\tPrivate session test\n", paired.stdout
             checked([*cmd, "bind-role", role, "nip46", pk], env)
         cmd = [host, "access", "--config-dir", str(configs["host"]), "--relay", url]
         checked([*cmd, "add", CLIENT_NPUB], env)
@@ -123,7 +122,7 @@ def inside(host, client, bunker, root):
         assert connected.wait(45), "".join(logs["host"] + logs["client"])
         assert hp.poll() is None and cp.poll() is None, logs
         assert any("client #1 connected" in line for line in logs["host"]), logs
-        print("PASS: account add/credentials-stdin/bind-role -> access add/list -> real host/client NIP-17 negotiation -> one-use TCP session_bind ACK")
+        print("PASS: account pair/bind-role -> access add/list -> real host/client NIP-17 negotiation -> one-use TCP session_bind ACK")
         # md-6ns: a second negotiation by new host/client processes on the same
         # relay, which retains the first session's request and acceptance.
         for p in (cp, hp):

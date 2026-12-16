@@ -54,8 +54,11 @@ with tempfile.TemporaryDirectory(prefix="md-account-cli-") as root:
     run("add", "bogus", pk, success=False)
     run("add", "nip55l", "bad", success=False)
     run("add", "nip46", pk, "Remote")
-    # Refuse credentials for the wrong account before reaching the OS store.
-    payload = json.dumps(dict(version=1, user_pubkey=other, remote_pubkey=other,
-                              client_secret=sk, relays=["wss://relay.example.test"]))
-    run("credentials-stdin", pk, data=payload, success=False)
+    # A link is checked before any network or OS store is touched, and neither
+    # it nor its secret may appear in argv or in our output.
+    for link in ("", "npub1nothing", f"bunker://{other}", f"nostrconnect://{other}?relay=wss://relay.example.test",
+                 f"bunker://short?relay=wss://relay.example.test&secret={sk}"):
+        run("pair", "Remote", data=link, success=False)
+    run("pair", f"bunker://{other}?relay=wss://relay.example.test", success=False)
+    assert "credentials-stdin" not in usage and "bunker://" in usage, usage
 print("account CLI contract passed")

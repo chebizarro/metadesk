@@ -1,4 +1,4 @@
-#include "accounts.h"
+#include "nip46_pair.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,7 +17,8 @@ static int usage(void) {
         "  add BACKEND PUBKEY [LABEL]\n"
         "  label BACKEND PUBKEY LABEL\n"
         "  remove BACKEND PUBKEY\n"
-        "  credentials-stdin PUBKEY     (import saved NIP-46 pairing JSON)\n"
+        "  pair [LABEL]                 (NIP-46: reads your signer's bunker:// link from stdin)\n"
+        "  pair --relay URL... [LABEL]  (NIP-46: prints a nostrconnect:// code for your signer)\n"
         "  bind-role client|host BACKEND PUBKEY [--secret-stdin] [--fips-node PUBKEY]\n"
         "  unbind-role client|host\n"
         "  check-fips-host NODE_PUBKEY\n"
@@ -34,9 +35,9 @@ static int parse_role(const char *s, MdAccountRole *role) {
     else return MD_ACCOUNTS_INVALID;
     return 0;
 }
-static int read_private_input(char **out) {
+static int read_private_input(bool terminal, char **out) {
     *out = NULL;
-    if (isatty(fileno(stdin))) {
+    if (!terminal && isatty(fileno(stdin))) {
         fprintf(stderr, "Pipe private input from a trusted source; terminal echo and argv are not allowed.\n");
         return MD_ACCOUNTS_INVALID;
     }
@@ -51,10 +52,54 @@ static int read_private_input(char **out) {
     }
     md_credential_wipe(buffer, 65538); free(buffer); return rc;
 }
+static void print_code(const char *code, void *data) {
+    (void)data;
+    printf("%s\n", code);
+    fflush(stdout);
+    fprintf(stderr, "Open this code in your signer, as text or as a QR code. Waiting up to 5 minutes...\n");
+}
+/* Without the accounts lock: a person is approving on another device. */
+static int pair(const char *dir, int argc, char **argv) {
+    const char *relays[16], *label = NULL;
+    size_t count = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--relay") && i + 1 < argc && count < 16) relays[count++] = argv[++i];
+        else if (!label && argv[i][0] != '-' && !strstr(argv[i], "://")) label = argv[i];
+        else return usage();
+    }
+    MdNip46Pairing *pairing = md_nip46_pairing_new();
+    MdNip46Credentials *credentials = NULL;
+    int rc = pairing ? 0 : MD_SIGNER_ERR_INTERNAL;
+    if (!rc && count) rc = md_nip46_pair_code(pairing, relays, count, print_code, NULL, &credentials);
+    else if (!rc) {
+        char *link = NULL;
+        bool terminal = isatty(fileno(stdin));
+        /* A link is good for one pairing, which happens right now. */
+        if (terminal) fprintf(stderr, "Paste the bunker:// link from your signer, then press Enter and Ctrl-D:\n");
+        rc = read_private_input(terminal, &link) ? MD_SIGNER_ERR_INVALID : 0;
+        if (!rc) {
+            if (md_nip46_is_link(link)) fprintf(stderr, "Waiting for your signer; approve Metadesk there if it asks...\n");
+            rc = md_nip46_pair_link(pairing, link, &credentials);
+        }
+        md_credential_free(link);
+    }
+    if (rc) fprintf(stderr, "account: %s\n", md_nip46_pair_error_string(rc));
+    else {
+        MdCredentialStore *store = md_credential_store_default();
+        rc = md_accounts_save_pairing(dir, store, credentials, label);
+        md_credential_store_destroy(store);
+        if (rc) fprintf(stderr, "account: paired, but not saved: %s\n", md_accounts_error_string(rc));
+        else printf("nip46\t%s\t%s\n", credentials->user_pubkey, label ? label : "");
+    }
+    md_nip46_credentials_free(credentials);
+    md_nip46_pairing_free(pairing);
+    return rc ? 1 : 0;
+}
 int md_host_account_cli(int argc, char **argv) {
     const char *dir = NULL;
     if (argc >= 2 && !strcmp(argv[0], "--config-dir")) { dir = argv[1]; argc -= 2; argv += 2; }
     if (!argc || !strcmp(argv[0], "--help")) return usage();
+    if (!strcmp(argv[0], "pair")) return pair(dir, argc, argv);
     MdCredentialStore *store = md_credential_store_default();
     MdAccounts *a = NULL;
     int rc = md_accounts_open(dir, store, &a);
@@ -79,20 +124,6 @@ int md_host_account_cli(int argc, char **argv) {
             else rc = md_accounts_remove(a, type, argv[2]);
             save = !rc;
         }
-    } else if (!strcmp(cmd, "credentials-stdin") && argc == 2) {
-        bool exists = false;
-        for (size_t i = 0; i < md_accounts_count(a); ++i) {
-            const MdAccount *info = md_accounts_at(a, i);
-            if (info->backend == MD_SIGNER_NIP46 && !strcmp(info->pubkey, argv[1])) exists = true;
-        }
-        rc = exists ? 0 : MD_ACCOUNTS_NOT_FOUND;
-        char *json = NULL; MdNip46Credentials *c = NULL;
-        if (!rc) rc = read_private_input(&json);
-        if (!rc) rc = md_nip46_credentials_parse(json, &c);
-        md_credential_free(json);
-        if (!rc && strcmp(c->user_pubkey, argv[1])) rc = MD_SIGNER_ERR_KEY_CHANGED;
-        if (!rc) rc = md_credential_store_put(store, c);
-        md_nip46_credentials_free(c);
     } else if (!strcmp(cmd, "bind-role") && argc >= 4) {
         MdAccountRole role; MdSignerType type;
         rc = parse_role(argv[1], &role);
@@ -110,7 +141,7 @@ int md_host_account_cli(int argc, char **argv) {
         MdSigner *s = NULL;
         if (!rc && type == MD_SIGNER_DIRECT_KEY) {
             char *secret = NULL;
-            rc = secret_stdin ? read_private_input(&secret) : MD_ACCOUNTS_NOT_READY;
+            rc = secret_stdin ? read_private_input(false, &secret) : MD_ACCOUNTS_NOT_READY;
             if (!rc) {
                 size_t n = strlen(secret);
                 while (n && (secret[n - 1] == '\n' || secret[n - 1] == '\r')) secret[--n] = 0;
