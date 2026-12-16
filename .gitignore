@@ -38,3 +38,4 @@ Thumbs.db
 *.db
 .beads-credential-key
 imgui.ini
+__pycache__/

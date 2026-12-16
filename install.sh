@@ -123,7 +123,8 @@ install_deb() {
     [ -z "$manager_deb" ] || get "$manager_deb"
     # Up to v0.1.0-alpha.4 every package was version 0.1.0-1, which sorts after
     # the pre-releases that follow: ask for this file whatever apt thinks of it.
-    set -- install -y --reinstall --allow-downgrades "$tmp/$deb" ${manager_deb:+"$tmp/$manager_deb"}
+    # Never by removing something else.
+    set -- install -y --no-remove --reinstall --allow-downgrades "$tmp/$deb" ${manager_deb:+"$tmp/$manager_deb"}
     if ! apt-get -s "$@" > /dev/null 2>&1; then
         say 'Updating the package lists (needs administrator rights)'
         as_root apt-get update || true
@@ -184,6 +185,14 @@ install_manager() {
     fi
 }
 
+# The Manager as a Flatpak: check that it can be installed before anything is.
+want_flatpak() {
+    manager_flatpak=yes
+    have flatpak || die '--manager needs Flatpak: install the flatpak package first'
+    [ "$(id -u)" != 0 ] || die '--manager installs for one user: run it as that user, not as root'
+    [ -n "$flatpak" ] || die "$release has no Manager for $machine"
+}
+
 linux() {
     [ -z "$app_dir" ] || die '--app-dir is for macOS'
     machine=$(uname -m)
@@ -219,20 +228,16 @@ linux() {
         if [ -n "$deb" ] && have apt-get; then kind=deb
         elif [ -n "$rpm" ] && [ "$os_id" = fedora ] && have dnf; then kind=rpm; fi
     fi
-    manager_deb=
+    manager_deb= manager_here=no
     if [ "$kind" = deb ]; then
-        # The Manager fits only the metadesk it was built with: one that is
-        # already here has to come along, or apt would remove it.
-        case $(dpkg-query -W -f '${db:Status-Abbrev}' metadesk-manager 2> /dev/null || true) in ii*) manager=yes ;; esac
-        [ "$manager" = no ] || manager_deb=$(asset "metadesk-manager-v.*-$base-$debarch\.deb")
+        case $(dpkg-query -W -f '${db:Status-Abbrev}' metadesk-manager 2> /dev/null || true) in ii*) manager_here=yes ;; esac
+        [ "$manager$manager_here" = nono ] || manager_deb=$(asset "metadesk-manager-v.*-$base-$debarch\.deb")
+        # The Manager fits only the metadesk it was built with.
+        [ "$manager_here" = no ] || [ -n "$manager_deb" ] ||
+            die "$release has no Manager package to go with it; first remove the one you have: sudo apt-get remove metadesk-manager"
     fi
     manager_flatpak=no
-    if [ "$manager" = yes ] && [ -z "$manager_deb" ]; then
-        manager_flatpak=yes
-        have flatpak || die '--manager needs Flatpak: install the flatpak package first'
-        [ "$(id -u)" != 0 ] || die '--manager installs for one user: run it as that user, not as root'
-        [ -n "$flatpak" ] || die "$release has no Manager for $machine"
-    fi
+    if [ "$manager" = yes ] && [ -z "$manager_deb" ]; then want_flatpak; fi
     case $kind in
         deb) say "metadesk host and client: $deb from $release" ;;
         rpm) say "metadesk host and client: $rpm from $release" ;;
@@ -248,8 +253,8 @@ linux() {
         say "This system cannot supply what the .deb needs; installing the client in your home directory instead."
         kind=portable
         [ -n "$appimage" ] || die "$release has no client for $machine"
-        [ -z "$manager_deb" ] || say 'The Manager needs the .deb too, so it is not installed. A Flatpak of it is in the release.'
         manager_deb=
+        [ "$manager" = no ] || want_flatpak
     fi
     if [ "$kind" = rpm ]; then install_rpm; fi
     if [ "$kind" = portable ]; then install_portable; fi

@@ -63,6 +63,8 @@ if [ -x "$root/usr/bin/metadesk-manager" ]; then
     pack "$mroot" metadesk-manager <<EOF
 Section: gnome
 Depends: $deps
+Breaks: metadesk (<< 0.1.0~alpha.6~)
+Replaces: metadesk (<< 0.1.0~alpha.6~)
 Description: Graphical manager for Metadesk hosts, accounts and access
  Connect to saved hosts, choose signer accounts and relays, and approve or
  end remote sessions on this computer.

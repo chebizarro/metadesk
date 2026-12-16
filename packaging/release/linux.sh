@@ -94,7 +94,7 @@ build_deb() {
     record_asset "$name" "$format" "$arch" unsigned "$work/inventory.json"
     name=metadesk-manager-${name#metadesk-}
     dpkg-deb -f "${manager[0]}" Depends > "$work/requires.txt"
-    jq --rawfile requires "$work/requires.txt" '.system_dependencies = $requires' \
+    jq --rawfile requires "$work/requires.txt" '.system_dependencies = $requires | del(.fips)' \
         "$work/inventory.json" > "$work/manager-inventory.json"
     cp "${manager[0]}" "$upload/$name"
     record_asset "$name" "$format-manager" "$arch" unsigned "$work/manager-inventory.json"
@@ -137,7 +137,10 @@ build_rpm() {
         metadesk-client --help
         metadesk-host --no-capture --no-input --fips-mode embedded --fips-stun stun:192.0.2.1:3478 > /tmp/embedded 2>&1 || true
         grep -F "requires a signer" /tmp/embedded
-        if grep -F "no embedded FIPS node" /tmp/embedded; then exit 1; fi'
+        if grep -F "no embedded FIPS node" /tmp/embedded; then exit 1; fi
+        timeout 30 metadesk-host --no-capture --no-input --dbus-signer > /tmp/dbus 2>&1 || true
+        grep -F "NIP-55L" /tmp/dbus
+        if grep -F "not compiled" /tmp/dbus; then exit 1; fi'
     name=$(basename "${rpm[0]}")
     [[ $name =~ \.fc([0-9]+)\. ]]
     name=metadesk-$TAG-fedora${BASH_REMATCH[1]}-$arch.rpm
