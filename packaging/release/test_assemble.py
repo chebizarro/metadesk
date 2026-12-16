@@ -27,6 +27,9 @@ class AssemblyTest(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         original = assemble.TEMPLATE.parent
+        root = root / 'packaging'
+        root.mkdir()
+        shutil.copy2(original.parent / 'install.sh', root.parent)
         template = root / assemble.TEMPLATE.name
         shutil.copyfile(assemble.TEMPLATE, template)
         (root / 'macos').mkdir()
@@ -46,7 +49,20 @@ class AssemblyTest(unittest.TestCase):
         source_patch.start()
         self.addCleanup(source_patch.stop)
         (root / 'release').mkdir()
-        (root / 'release/reviewed-source-pins.json').write_text('{}')
+        self.libintl = root.parent / 'libintl'
+        self.libintl.mkdir()
+        (self.libintl / 'libintl.c').write_text('fixture')
+        (self.libintl / 'meson.build').write_text('fixture')
+        git = ['git', '-C', str(self.libintl)]
+        subprocess.run([*git, 'init', '-q'], check=True)
+        subprocess.run([*git, 'add', '.'], check=True)
+        self.tree = subprocess.check_output([*git, 'write-tree'], text=True).strip()
+        # GLib in the DMG: an archive pin, with a Git pin linked into it.
+        self.glib = [{'type': 'archive', 'name': 'glib', 'version': '2.0', 'sha256': pin['sha256']},
+                     {'type': 'git', 'name': 'proxy-libintl', 'version': '0.5', 'commit': self.commit,
+                      'tree': self.tree}]
+        (root / 'release/reviewed-source-pins.json').write_text(json.dumps(
+            {'dmg': {'glib': pin['sha256'], 'proxy-libintl': self.commit}}))
         runtime_tree = {'release': 'fixture', 'additional_notices': {}, 'sources': {
             'runtime.tar.gz': {'sha256': hashlib.sha256(self.source).hexdigest(), 'notices': ['LICENSE']}}}
         (root / 'appimage/runtime-source.lock.json').write_text(json.dumps(runtime_tree))
@@ -63,9 +79,16 @@ class AssemblyTest(unittest.TestCase):
             libraries = {f'{dll}.so.0': {'sha256': 'b' * 64} for dll in source_offers.FFMPEG}
             inventory = {'libraries': libraries}
             if platform == 'dmg':
-                inventory = {'pins': [], 'bundles': {
+                closure = job / (name + '.closure')
+                closure.mkdir()
+                (closure / 'glib-2.0.tar.xz').write_bytes(self.source)
+                subprocess.run(['git', '-C', self.libintl, 'archive', '--format=tar', '-o',
+                                closure / 'proxy-libintl-0.5.tar', self.tree], check=True)
+                for recipe in ('README.md', 'build-deps.py', 'git_source.py', 'deps.lock.json'):
+                    (closure / recipe).write_text('fixture')
+                inventory = {'pins': self.glib, 'bundles': {
                     app: {'private_libraries': {f'{dll}.0.dylib': {'origin': '/fixture', 'sha256': 'b' * 64}
-                                                for dll in source_offers.FFMPEG},
+                                                for dll in (*source_offers.FFMPEG, 'libglib-2.0')},
                           'bundle_identifier': f'fixture.{exe}', 'main_executable': exe}
                     for app, exe in [('Metadesk.app', 'metadesk-client'),
                                      ('Metadesk Manager.app', 'metadesk-macos-manager')]
@@ -132,7 +155,10 @@ class AssemblyTest(unittest.TestCase):
         dmg_receipt = next(c for c in manifest if c['platform'] == 'dmg')
         self.assertIn('libavcodec.0.dylib', dmg_receipt['source_offers']['Metadesk Manager.app'])
         checks = (self.output / 'SHA256SUMS').read_text().splitlines()
-        self.assertEqual(len(checks), 23)
+        self.assertEqual(len(checks), 25)
+        self.assertIn('\ntag=v0.1.0-alpha.1\n', (self.output / 'install.sh').read_text())
+        self.assertIn('/download/v0.1.0-alpha.1/install.sh | sh', notes)
+        self.assertIn('dmg-arm64.fixture.closure-source.tar', notes)
         for row in checks:
             digest, name = row.split('  ', 1)
             self.assertEqual(assemble.sha(self.output / name), digest)
@@ -143,6 +169,19 @@ class AssemblyTest(unittest.TestCase):
     def test_missing_appimage_source_member(self):
         next(self.packages.glob('*/*.closure/ubuntu/*/*.tar.xz')).unlink()
         with self.assertRaisesRegex(ValueError, 'missing source member'):
+            assemble.assemble(self.packages, self.output)
+        self.assertFalse((self.output / 'SHA256SUMS').exists())
+
+    def test_missing_or_wrong_dmg_glib_source(self):
+        libintl = next(self.packages.glob('*/dmg-*.closure/proxy-libintl-*.tar'))
+        # The right files minus one is not the source.
+        (self.libintl / 'libintl.c').unlink()
+        subprocess.run(['tar', '-cf', libintl, '-C', self.libintl, 'meson.build'], check=True)
+        with self.assertRaisesRegex(ValueError, 'source of proxy-libintl does not match its pin'):
+            assemble.assemble(self.packages, self.output)
+        shutil.rmtree(self.output)
+        next(self.packages.glob('*/dmg-*.closure/glib-*')).unlink()
+        with self.assertRaisesRegex(ValueError, 'missing corresponding source of glib'):
             assemble.assemble(self.packages, self.output)
         self.assertFalse((self.output / 'SHA256SUMS').exists())
 

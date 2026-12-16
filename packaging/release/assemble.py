@@ -101,6 +101,10 @@ def assemble(packages, out):
     def link(name):
         return f'[{name}]({base}/releases/download/{tag}/{name})'
 
+    closure_contents = {
+        'appimage': 'exact Ubuntu source packages, distro patches/copyright and AppImage runtime/libfuse '
+                    'source, patch and notices.',
+        'dmg': 'source of the bundled GLib dylib and of proxy-libintl, linked into it, with the build recipe.'}
     seen = set()
     components, manifest, rows, source_rows, closure_rows = [], [], [], [], []
     for path in sorted(packages.glob('*/*.json')):
@@ -130,13 +134,12 @@ def assemble(packages, out):
                                        properties=[prop('encoders', encoders), prop('source-sha256', source_hash)]))
         offers = path.with_name(name + '.closure')
         receipt['source_offers'] = source_offers.verify(receipt, offers, receipt.get('ffmpeg_source'))
-        if platform == 'appimage':
+        if platform in closure_contents:
             closure_name = offers.name + '-source.tar'
             with tarfile.open(out / closure_name, 'w') as archive:
                 archive.add(offers, arcname=offers.name)
             receipt.update(closure_source=closure_name, closure_source_sha256=sha(out / closure_name))
-            closure_rows.append(f'- `{name}`: {link(closure_name)} — exact Ubuntu source packages, '
-                                'distro patches/copyright and AppImage runtime/libfuse source, patch and notices.')
+            closure_rows.append(f'- `{name}`: {link(closure_name)} — {closure_contents[platform]}')
         signing = receipt['signing'] if receipt['signing'] != 'ad-hoc' else 'Unsigned DMG; ad-hoc apps'
         rows.append(f'| {link(name)} | {platform} / {arch} | {asset.stat().st_size:,} | {signing} | PASS | '
                     f'{codec} | `{sha(asset)}` |')
@@ -152,6 +155,13 @@ def assemble(packages, out):
     with (out / source).open('wb') as stream:
         subprocess.run(['git', '-c', 'tar.tar.gz.command=gzip -n', 'archive', '--format=tar.gz',
                         f'--prefix=metadesk-{version}/', commit], stdout=stream, check=True)
+    # The installer script, naming this release instead of looking one up.
+    script = (TEMPLATE.parents[1] / 'install.sh').read_text()
+    unset = 'tag=   # the copy attached to a release names that release here\n'
+    if script.count(unset) != 1:
+        raise ValueError('install.sh has no single release line to fill in')
+    (out / 'install.sh').write_text(script.replace(unset, f'tag={tag}\n'))
+    components.append(component('file', 'install.sh', hashes=hashes(out / 'install.sh')))
     components.append(component('file', source, hashes=hashes(out / source)))
     components.append(component('library', 'nostrc', version=nostrc, externalReferences=[
         {'type': 'vcs', 'url': f'https://github.com/chebizarro/nostrc/tree/{nostrc}'}]))
@@ -174,7 +184,8 @@ def assemble(packages, out):
         'KNOWN_LIMITATIONS': 'No Windows MSI or Intel Mac DMG. QR display and scan are available in native Linux packages, source builds and the macOS Manager, not in the Flatpak manager. Discovered relay addresses are checked before use but not again at connect time. The macOS Manager is ad-hoc signed and has been exercised through fixture tests, offscreen renders of its pages and sheets, and an offline launch-and-quit smoke of the packaged app on the mounted DMG; it has not been qualified by hand on screen, with real signers, VoiceOver or keyboard-only use (md-b9zo, md-8xlg, md-wdi3). Help/codec smokes are not desktop, GPU, or signer qualification, and the cross-platform end-to-end matrix is incomplete.',
         'ARTIFACT_OS_ARCH_URL_AND_SHA256': '\n\n| Download | Target | Bytes | Signing | Smoke | Codec policy | SHA-256 |\n'
             '|---|---|---:|---|---|---|---|\n' + '\n'.join(rows) + '\n\n' +
-            f'{link(source)} · {link("SHA256SUMS")}. Draft assets can be downloaded from the attachments below.',
+            f'{link(source)} · {link("SHA256SUMS")} · {link("install.sh")}. Draft assets can be downloaded from the attachments below.',
+        'INSTALL_COMMAND': f'curl -fsSL {base}/releases/download/{tag}/install.sh | sh',
         'SBOM_AND_MANIFEST_URL': f'{link("metadesk.cdx.json")} and {link("build-manifest.json")}',
         'REPRODUCIBILITY_URL': 'Per-bundle source/records archives below',
         'FFMPEG_SOURCE_TABLE': '\n'.join(source_rows),

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 from urllib.parse import urlencode
 
 PACKAGING = Path(__file__).resolve().parents[1]
@@ -215,6 +216,35 @@ def verify(receipt, offers, ffmpeg_name):
     return verify_libraries(receipt, inventory, offers, ffmpeg_name)
 
 
+def git_tree(path):
+    """The Git tree ID of an archive's contents: every file, not just a label."""
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            with tarfile.open(path) as archive:
+                archive.extractall(tmp, filter='data')
+        except tarfile.TarError:
+            return None
+        git = ['git', '-C', tmp, '-c', 'core.autocrlf=false', '-c', 'core.excludesFile=/dev/null']
+        run(*git, 'init', '-q', '--template=')
+        run(*git, 'add', '--all', '--force')
+        return run(*git, 'write-tree')
+
+
+def verify_dmg_source(pin, offers):
+    """The release carries this module's source itself, as the pin names it."""
+    suffix = '.tar.xz' if pin['type'] == 'archive' else '.tar'
+    path = offers / f"{pin['name']}-{pin['version']}{suffix}" if offers else None
+    if path is None or not path.is_file():
+        raise ValueError(f"dmg: missing corresponding source of {pin['name']}")
+    if pin['type'] == 'archive':
+        matches = digest(path) == pin['sha256']
+    else:
+        matches = git_tree(path) == pin['tree']
+    if not matches:
+        raise ValueError(f"dmg: corresponding source of {pin['name']} does not match its pin")
+    return path.name
+
+
 def verify_libraries(receipt, inventory, offers, ffmpeg_name):
     platform = receipt['platform']
     if platform in {'deb', 'rpm'}:
@@ -271,6 +301,13 @@ def verify_libraries(receipt, inventory, offers, ffmpeg_name):
                     raise ValueError(f'{name}: unreviewed source pin for statically linked {inner}')
                 result[name]['statically_linked'] = [
                     {'module': inner, 'license': inner_license, 'source': inner_pin}]
+                # Both are LGPL: their source is an attachment, not only a link.
+                for source in (pin, inner_pin):
+                    verify_dmg_source(source, offers)
+                for recipe in ('README.md', 'build-deps.py', 'git_source.py', 'deps.lock.json'):
+                    if not (offers / recipe).is_file():
+                        raise ValueError(f'dmg: source attachment lacks {recipe}')
+                result[name]['source_asset'] = offers.name + '-source.tar'
         else:
             raise ValueError(f'{platform}: no reviewed source/license route for {name}')
     if platform == 'appimage':

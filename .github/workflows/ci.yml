@@ -83,6 +83,8 @@ jobs:
         run: meson compile -C build
       - name: Test
         run: dbus-run-session -- xvfb-run -a meson test -C build --print-errorlogs
+      - name: Test the installer script and release assembly
+        run: python3 -B -m unittest discover -s packaging/release
 
   macos:
     name: macOS (arm64)

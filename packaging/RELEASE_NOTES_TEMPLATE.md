@@ -9,6 +9,17 @@
 - <USER_VISIBLE_CHANGES>
 - <KNOWN_LIMITATIONS>
 
+## Install
+
+On Linux, or a Mac with Apple silicon:
+
+```sh
+<INSTALL_COMMAND>
+```
+
+It picks the right package below and checks it against `SHA256SUMS`. Add
+`-s -- --help` after `sh` for the options, such as installing without root.
+
 ## Downloads and provenance
 
 - <ARTIFACT_OS_ARCH_URL_AND_SHA256>

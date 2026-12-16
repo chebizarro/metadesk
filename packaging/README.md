@@ -36,6 +36,12 @@ A tag push builds again from the tag commit; it cannot publish the assets
 from a draft built at a different commit. Check the corresponding-source
 attachments and review transitive licenses before pushing a release tag.
 
+The release also carries [`install.sh`](../install.sh) with its own tag filled
+in, so that copy installs that release; the one in the repository looks up the
+newest. It chooses by file name from `SHA256SUMS`: rename a package and
+`packaging/release/test_install.py` must follow; build the .deb on another
+Ubuntu release and the script's `deb_for` must follow.
+
 Linux installers are unsigned. The unsigned macOS DMG contains two ad-hoc
 signed apps. The Manager has fixture coverage and an offline smoke of the
 packaged AppKit window and normal quit, including on the mounted DMG. The smoke
@@ -87,7 +93,9 @@ packages use distro libraries rather than distributing copies.
 - **DMG:** copy `Metadesk.app` to a writable directory, replace compatible
   codec dylibs in `Contents/Frameworks`, and retain the bundle-relative
   install names. Re-sign the modified dylibs, then the app, with
-  `codesign --force --sign -`. Modified copies are not notarized.
+  `codesign --force --sign -`. Modified copies are not notarized. For GLib,
+  use the DMG's `closure-source.tar`: it holds the GLib and proxy-libintl
+  sources and [the steps](macos/GLIB-SOURCE.md).
 
 The owner must check that the measured manifest maps every redistributed
 library to its license and source where required, and verify all downloaded

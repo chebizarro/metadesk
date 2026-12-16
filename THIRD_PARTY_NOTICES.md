@@ -42,7 +42,8 @@ The macOS DMG builds the same archive from the `nostrc-fips` pin in
 the bundle: libyaml (MIT), libsodium (ISC), libglib-2.0 (LGPL-2.1-or-later)
 and GLib's PCRE2 (BSD-3-Clause). GLib's `libintl` there is the proxy-libintl
 stub (LGPL, `frida/proxy-libintl`), linked statically into the GLib dylib;
-libffi and zlib are Apple's. The notices are in `Contents/Resources/licenses/`
+libffi and zlib are Apple's. The release attaches the source of both, with the
+build recipe, as the DMG's `closure-source.tar`. The notices are in `Contents/Resources/licenses/`
 and the revisions in `Contents/Resources/deps.lock.json`.
 
 The [macOS prototype](packaging/macos/bundle_app.py) writes

@@ -80,14 +80,30 @@ archive=$(jq -er .archive <<< "$pin")
 mkdir -p "$MD_DEPS_DOWNLOADS"
 locked_download "$pin" "$MD_DEPS_DOWNLOADS/$archive"
 ffmpeg_receipt "$MD_DEPS_DOWNLOADS/$archive" "$work/ffmpeg-records" "$deps/licenses/ffmpeg" "$name"
+# The corresponding source of the LGPL GLib dylib, next to the image (md-yqcl.21).
+closure=$upload/$name.closure
+mkdir "$closure"
+pin=$(jq -ce '.[] | select(.name=="glib")' "$deps/deps.lock.json")
+archive=$(jq -er .archive <<< "$pin")
+locked_download "$pin" "$MD_DEPS_DOWNLOADS/$archive"
+cp "$MD_DEPS_DOWNLOADS/$archive" "$closure/glib-$(jq -er .version <<< "$pin").tar.xz"
+pin=$(jq -ce '.[] | select(.name=="proxy-libintl")' "$deps/deps.lock.json")
+commit=$(jq -er .commit <<< "$pin")
+git init -q "$work/proxy-libintl"
+git -C "$work/proxy-libintl" fetch -q --depth=1 "$(jq -er .url <<< "$pin")" "$commit"
+git -C "$work/proxy-libintl" archive --format=tar "$commit" \
+    > "$closure/proxy-libintl-$(jq -er .version <<< "$pin").tar"
+cp packaging/macos/GLIB-SOURCE.md "$closure/README.md"
+cp packaging/macos/build-deps.py packaging/git_source.py "$deps/deps.lock.json" "$closure/"
+
 python3 packaging/macos/measure_dmg.py "$mountpoint" "$deps/deps.lock.json" > "$work/inventory.json"
 # Enforce existing reviewed routes on the measured payload before recording it.
-PYTHONPATH=packaging/release python3 - "$work/inventory.json" "$name" <<'PY'
+PYTHONPATH=packaging/release python3 - "$work/inventory.json" "$name" "$closure" <<'PY'
 import json
 from pathlib import Path
 import sys
 from source_offers import verify
 inventory = json.loads(Path(sys.argv[1]).read_text())
-verify({'platform': 'dmg', 'inventory': inventory}, None, sys.argv[2] + '.ffmpeg-source.tar.gz')
+verify({'platform': 'dmg', 'inventory': inventory}, Path(sys.argv[3]), sys.argv[2] + '.ffmpeg-source.tar.gz')
 PY
 record_asset "$name" dmg arm64 "$signing" "$work/inventory.json"

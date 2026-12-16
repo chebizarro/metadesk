@@ -15,6 +15,25 @@ metadesk lets AI agents and humans control remote desktops over the FIPS encrypt
 
 Both modes connect to the same host daemon and can run simultaneously.
 
+## Install
+
+On Linux, or a Mac with Apple silicon:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/chebizarro/metadesk/master/install.sh | sh
+```
+
+[`install.sh`](install.sh) takes the newest [release](https://github.com/chebizarro/metadesk/releases) and installs what fits:
+
+| System | Installed | Needs |
+|---|---|---|
+| Ubuntu 24.04 and systems based on it | host and client (`.deb`) | `sudo` |
+| Fedora 44 | host and client (`.rpm`) | `sudo` |
+| other Linux with glibc 2.39 or newer | client only, in `~/.local` | nothing |
+| macOS 13 or newer, Apple silicon | `Metadesk.app` and `Metadesk Manager.app` | nothing |
+
+To pass options, add them after `sh -s --`: `--dry-run` only says what it would do, `--portable` installs just the client without root on any Linux, `--manager` adds the graphical Manager on Linux (a Flatpak), `--version TAG` picks a release; `--help` lists the rest. Run it again to update. Downloads are checked against the release's `SHA256SUMS`. The packages are pre-releases and not signed. There is no Windows or Intel Mac package yet.
+
 ## Architecture
 
 ```
