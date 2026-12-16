@@ -3,10 +3,13 @@
 import json
 import os
 from pathlib import Path
+import pty
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import termios
 
 host = sys.argv[1]
 sk = "0" * 63 + "1"
@@ -60,5 +63,31 @@ with tempfile.TemporaryDirectory(prefix="md-account-cli-") as root:
                  f"bunker://short?relay=wss://relay.example.test&secret={sk}"):
         run("pair", "Remote", data=link, success=False)
     run("pair", f"bunker://{other}?relay=wss://relay.example.test", success=False)
+    # At a terminal the pasted link is not echoed, and echo comes back, also
+    # when the user gives up with Ctrl-C.
+    # A parent owns the terminal, as a shell does.
+    for typed, code in ((b"bunker://one-time-secret\n", 1), (b"bunker://one-time-secret\x03", -signal.SIGINT)):
+        child, master = pty.fork()
+        if not child:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            ended = subprocess.run([host, "account", "--config-dir", directory, "pair"],
+                                   preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+            print("ended", ended.returncode, bool(termios.tcgetattr(0)[3] & termios.ECHO), flush=True)
+            os._exit(0)
+        shown, sent = b"", False
+        while True:
+            try:
+                data = os.read(master, 4096)
+            except OSError: # Linux reports the closed terminal this way
+                break
+            if not data:
+                break
+            shown += data
+            if not sent and b"press Enter" in shown:
+                os.write(master, typed)
+                sent = True
+        os.waitpid(child, 0)
+        os.close(master)
+        assert f"ended {code} True".encode() in shown and b"one-time-secret" not in shown, shown
     assert "credentials-stdin" not in usage and "bunker://" in usage, usage
 print("account CLI contract passed")

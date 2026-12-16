@@ -29,22 +29,36 @@ Direct keys are explicit-integration/test only: `bind-role ... direct PUBKEY
 vault is provided, so the key must be supplied again when activating a saved
 selection. Never put secrets in argv, shell history, metadata labels, or files.
 
-For an **already paired** NIP-46 account:
+A remote signer (NIP-46: Amber, nsec.app, a bunker) is **paired**, which also
+adds its account:
 
-1. `account add nip46 USER_PUBKEY "Remote signer"`
-2. Pipe the saved pairing JSON from a trusted source into
-   `account credentials-stdin USER_PUBKEY`.
-3. `account bind-role client nip46 USER_PUBKEY` restores the saved transport
-   session, checks the remote user's key, and persists the selection.
+1. In the signer, create a connection link (`bunker://…`) and run
+   `account pair "Remote signer"`. Paste the link when asked, or pipe it in; it
+   holds a one-time secret, so it is not shown and never taken from the command
+   line.
+   If the signer scans codes instead, run
+   `account pair --relay wss://your.relay "Remote signer"` and give it the
+   `nostrconnect://` code that is printed. The signer has to reach that relay
+   too; Metadesk has no built-in relays.
+2. Approve Metadesk in the signer. It answers with the account's public key,
+   which is printed as `nip46 PUBKEY LABEL`.
+3. `account bind-role client nip46 PUBKEY` restores the pairing, checks the
+   remote user's key, and persists the selection.
 
-The JSON has `version: 1`, `user_pubkey`, `remote_pubkey`, `client_secret` (the
-transport key, not the user's private key), and `relays` (an array of ws/wss
-URLs). Pairing UI/URI generation is not implemented by this CLI. Credentials go
+Pairing asks the signer for `get_public_key`, `nip44_encrypt`, `nip44_decrypt`
+and signing kinds 13 and 22242. Anything else is asked for when it is needed.
+It waits two minutes for an approval and five for a scan; Ctrl-C gives up.
+Pairing an account again replaces its stored pairing and keeps its label and
+roles. The Managers do the same under **Identity**. Signers that answer with a
+web page to approve on (`auth_url`) are not supported yet.
+
+The stored pairing holds a transport key made for this pairing, the signer's
+address and its relays, never the user's private key. It goes
 only to Secret Service on Linux, Keychain on macOS, or current-user DPAPI on
 Windows. There is no plaintext
 fallback. Headless operations do not prompt to unlock a locked OS store; unlock
 it externally and retry. Duplicate Secret Service items fail closed; remove the
-remote account and re-import its pairing to recover. Removal deletes only
+remote account and pair it again to recover. Removal deletes only
 Metadesk's remote credentials, not the remote signer's signing key.
 
 For headless host admission policy and a fresh host/client walkthrough, see

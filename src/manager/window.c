@@ -3,6 +3,7 @@
 #include "signer-status.h"
 #include "access-page.h"
 #include "hosts-page.h"
+#include "pair-dialog.h"
 #ifdef MD_HAVE_MANAGER_QR
 #include "host-qr.h"
 #endif
@@ -26,7 +27,9 @@ struct _MdManagerWindow {
     AdwActionRow *key_status, *session_status, *signing_status, *remote_status;
     AdwComboRow *client_role, *host_role, *backend;
     AdwEntryRow *public_key, *account_label, *relay_url;
-    GtkButton *save_client, *save_host, *add_account, *add_relay;
+    GtkButton *save_client, *save_host, *add_account, *add_relay, *pair_signer;
+    GtkWidget *remote_signer;
+    AdwDialog *pair_dialog; /* weak */
     GtkLabel *account_error, *relay_error;
     MdSignerStatus *status;
     MdManagerAccess *access;
@@ -128,7 +131,7 @@ static void populate_accounts(MdManagerWindow *self) {
             if (item->roles[role]) selected[role] = self->choices->len;
     }
     if (!self->accounts || !self->accounts->len)
-        gtk_list_box_append(self->account_list, action_row("No Accounts", "Add a public key from an external signer below"));
+        gtk_list_box_append(self->account_list, action_row("No Accounts", "Add a public key from an external signer, or pair a remote signer, below"));
     adw_combo_row_set_model(self->client_role, G_LIST_MODEL(names));
     adw_combo_row_set_model(self->host_role, G_LIST_MODEL(names));
     adw_combo_row_set_selected(self->client_role, selected[MD_ACCOUNT_CLIENT]);
@@ -137,7 +140,7 @@ static void populate_accounts(MdManagerWindow *self) {
     gtk_widget_set_sensitive(GTK_WIDGET(self->save_host), self->accounts != NULL);
 }
 
-typedef enum { LOAD, ADD_ACCOUNT, SAVE_ROLE, SAVE_RELAYS, PROBE_RELAY } JobKind;
+typedef enum { LOAD, PAIRED, ADD_ACCOUNT, SAVE_ROLE, SAVE_RELAYS, PROBE_RELAY } JobKind;
 typedef struct {
     JobKind kind;
     MdSignerType backend;
@@ -240,7 +243,10 @@ static void work_done(GObject *source, GAsyncResult *result, gpointer data) {
 #endif
             md_manager_hosts_configure(self->hosts, self->directory, client, (const char *const *)self->relays);
             if (job->kind != LOAD) {
-                const char *message = job->kind == ADD_ACCOUNT ? "Public account metadata saved" :
+                /* Hosts may be connected through the pairing that was just replaced. */
+                if (job->kind == PAIRED && !g_strcmp0(client, job->key)) md_manager_hosts_reload(self->hosts);
+                const char *message = job->kind == PAIRED ? "Signer paired — check its public key, then save a role" :
+                    job->kind == ADD_ACCOUNT ? "Public account metadata saved" :
                     job->kind == SAVE_ROLE ? "Role saved — restart the host or client to apply" : "Relay settings saved locally";
                 adw_toast_overlay_add_toast(self->toasts, adw_toast_new(message));
                 if (job->kind == ADD_ACCOUNT) {
@@ -274,12 +280,26 @@ static void refresh_clicked(GtkButton *button, gpointer data) {
 static void add_account_clicked(GtkButton *button, gpointer data) {
     (void)button;
     MdManagerWindow *self = data;
-    static const MdSignerType backends[] = {MD_SIGNER_NIP55L, MD_SIGNER_NIP5F, MD_SIGNER_NIP46};
+    static const MdSignerType backends[] = {MD_SIGNER_NIP55L, MD_SIGNER_NIP5F};
     Job *job = g_new0(Job, 1); job->kind = ADD_ACCOUNT;
     job->backend = backends[adw_combo_row_get_selected(self->backend)];
     job->key = g_strdup(gtk_editable_get_text(GTK_EDITABLE(self->public_key)));
     job->label = g_strdup(gtk_editable_get_text(GTK_EDITABLE(self->account_label)));
     start_job(self, job);
+}
+static void signer_paired(const char *pubkey, gpointer data) {
+    MdManagerWindow *self = data;
+    Job *job = g_new0(Job, 1); job->kind = PAIRED;
+    job->key = g_strdup(pubkey);
+    start_job(self, job);
+}
+static void pair_signer_clicked(GtkButton *button, gpointer data) {
+    (void)button;
+    MdManagerWindow *self = data;
+    if (self->busy || self->closed || self->pair_dialog) return;
+    AdwDialog *dialog = md_manager_pair_dialog_new(self->directory, (const char *const *)self->relays, signer_paired, self);
+    g_set_weak_pointer(&self->pair_dialog, dialog);
+    adw_dialog_present(dialog, GTK_WIDGET(self));
 }
 static void save_role_clicked(GtkButton *button, gpointer data) {
     MdManagerWindow *self = data;
@@ -369,9 +389,15 @@ static void add_placeholder(MdManagerWindow *self, guint section, const char *ti
 #endif
     gtk_stack_add_named(self->pages, status, sections[section]);
 }
+/* The pairing's worker may outlive the window, but no longer reports to it. */
+static void stop_pairing(MdManagerWindow *self) {
+    if (self->pair_dialog) md_manager_pair_dialog_stop(self->pair_dialog);
+    g_clear_weak_pointer(&self->pair_dialog);
+}
 static gboolean close_requested(GtkWindow *window, gpointer data) {
     (void)data;
     MD_MANAGER_WINDOW(window)->closed = TRUE;
+    stop_pairing(MD_MANAGER_WINDOW(window));
     md_manager_access_stop(MD_MANAGER_WINDOW(window)->access);
     md_manager_hosts_stop(MD_MANAGER_WINDOW(window)->hosts);
     return FALSE;
@@ -383,6 +409,7 @@ static void get_property(GObject *object, guint id, GValue *value, GParamSpec *p
 static void dispose(GObject *object) {
     MdManagerWindow *self = MD_MANAGER_WINDOW(object);
     self->closed = TRUE;
+    stop_pairing(self);
     g_clear_object(&self->access);
     g_clear_object(&self->status);
     if (self->hosts) { md_manager_hosts_stop(self->hosts); self->hosts = NULL; }
@@ -408,6 +435,7 @@ static void md_manager_window_class_init(MdManagerWindowClass *klass) {
     BIND(key_status); BIND(session_status); BIND(signing_status); BIND(remote_status); BIND(client_role); BIND(host_role);
     BIND(backend); BIND(public_key); BIND(account_label); BIND(relay_url); BIND(save_client);
     BIND(save_host); BIND(add_account); BIND(add_relay); BIND(account_error); BIND(relay_error);
+    BIND(pair_signer); BIND(remote_signer);
 #undef BIND
 }
 static void md_manager_window_init(MdManagerWindow *self) {
@@ -427,6 +455,8 @@ static void md_manager_window_init(MdManagerWindow *self) {
     g_signal_connect(self->navigation, "row-activated", G_CALLBACK(navigate), self);
     g_signal_connect(self->refresh, "clicked", G_CALLBACK(refresh_clicked), self);
     g_signal_connect(self->add_account, "clicked", G_CALLBACK(add_account_clicked), self);
+    g_signal_connect(self->pair_signer, "clicked", G_CALLBACK(pair_signer_clicked), self);
+    gtk_widget_set_visible(self->remote_signer, md_nip46_pair_supported());
     g_signal_connect(self->save_client, "clicked", G_CALLBACK(save_role_clicked), self);
     g_signal_connect(self->save_host, "clicked", G_CALLBACK(save_role_clicked), self);
     g_signal_connect(self->add_relay, "clicked", G_CALLBACK(add_relay_clicked), self);

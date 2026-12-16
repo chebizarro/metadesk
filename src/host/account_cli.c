@@ -3,10 +3,13 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
+#include <windows.h>
 #include <io.h>
 #define isatty _isatty
 #define fileno _fileno
 #else
+#include <signal.h>
+#include <termios.h>
 #include <unistd.h>
 #endif
 
@@ -35,9 +38,9 @@ static int parse_role(const char *s, MdAccountRole *role) {
     else return MD_ACCOUNTS_INVALID;
     return 0;
 }
-static int read_private_input(bool terminal, char **out) {
+static int read_private_input(char **out) {
     *out = NULL;
-    if (!terminal && isatty(fileno(stdin))) {
+    if (isatty(fileno(stdin))) {
         fprintf(stderr, "Pipe private input from a trusted source; terminal echo and argv are not allowed.\n");
         return MD_ACCOUNTS_INVALID;
     }
@@ -51,6 +54,41 @@ static int read_private_input(bool terminal, char **out) {
         else rc = MD_ACCOUNTS_IO;
     }
     md_credential_wipe(buffer, 65538); free(buffer); return rc;
+}
+/* A pasted link, not echoed: it holds a one-time secret. The terminal's
+ * settings also come back when the user gives up with Ctrl-C. */
+#ifdef _WIN32
+static int read_hidden_line(char **out) {
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode = 0;
+    if (!GetConsoleMode(in, &mode)) return MD_ACCOUNTS_IO;
+    SetConsoleMode(in, mode & ~(DWORD)ENABLE_ECHO_INPUT);
+#else
+static struct termios shown;
+static void interrupted(int signal_number) {
+    tcsetattr(STDIN_FILENO, TCSANOW, &shown);
+    signal(signal_number, SIG_DFL);
+    raise(signal_number);
+}
+static int read_hidden_line(char **out) {
+    if (tcgetattr(STDIN_FILENO, &shown)) return MD_ACCOUNTS_IO;
+    struct termios hidden = shown;
+    hidden.c_lflag &= ~(tcflag_t)ECHO;
+    void (*on_int)(int) = signal(SIGINT, interrupted), (*on_term)(int) = signal(SIGTERM, interrupted);
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &hidden);
+#endif
+    fprintf(stderr, "Paste the bunker:// link from your signer (it is not shown), then press Enter:\n");
+    char line[4096];
+    *out = fgets(line, sizeof(line), stdin) ? strdup(line) : NULL;
+    md_credential_wipe(line, sizeof(line));
+#ifdef _WIN32
+    SetConsoleMode(in, mode);
+#else
+    tcsetattr(STDIN_FILENO, TCSANOW, &shown);
+    signal(SIGINT, on_int);
+    signal(SIGTERM, on_term);
+#endif
+    return *out ? 0 : MD_ACCOUNTS_INVALID;
 }
 static void print_code(const char *code, void *data) {
     (void)data;
@@ -67,32 +105,44 @@ static int pair(const char *dir, int argc, char **argv) {
         else if (!label && argv[i][0] != '-' && !strstr(argv[i], "://")) label = argv[i];
         else return usage();
     }
+    if (!md_nip46_pair_supported()) { fprintf(stderr, "account: %s\n", md_nip46_pair_error_string(MD_SIGNER_ERR_NOT_INIT)); return 1; }
+    char *link = NULL;
+    if (!count) {
+        int bad = isatty(fileno(stdin)) ? read_hidden_line(&link) : read_private_input(&link);
+        if (bad || !md_nip46_is_link(link)) {
+            fprintf(stderr, "account: %s\n", md_nip46_pair_error_string(MD_SIGNER_ERR_INVALID));
+            md_credential_free(link);
+            return 1;
+        }
+    }
+    /* Before the one-time link is spent. */
+    MdCredentialStore *store = md_credential_store_default();
+    int ready = md_nip46_pair_ready(dir, store, label);
+    if (ready) {
+        fprintf(stderr, "account: a pairing could not be saved: %s\n", !md_nip46_label_valid(label) ?
+            "the label is too long, or holds a link or key" : md_accounts_error_string(ready));
+        md_credential_free(link);
+        md_credential_store_destroy(store);
+        return 1;
+    }
     MdNip46Pairing *pairing = md_nip46_pairing_new();
     MdNip46Credentials *credentials = NULL;
     int rc = pairing ? 0 : MD_SIGNER_ERR_INTERNAL;
     if (!rc && count) rc = md_nip46_pair_code(pairing, relays, count, print_code, NULL, &credentials);
     else if (!rc) {
-        char *link = NULL;
-        bool terminal = isatty(fileno(stdin));
-        /* A link is good for one pairing, which happens right now. */
-        if (terminal) fprintf(stderr, "Paste the bunker:// link from your signer, then press Enter and Ctrl-D:\n");
-        rc = read_private_input(terminal, &link) ? MD_SIGNER_ERR_INVALID : 0;
-        if (!rc) {
-            if (md_nip46_is_link(link)) fprintf(stderr, "Waiting for your signer; approve Metadesk there if it asks...\n");
-            rc = md_nip46_pair_link(pairing, link, &credentials);
-        }
-        md_credential_free(link);
+        fprintf(stderr, "Waiting for your signer; approve Metadesk there if it asks...\n");
+        rc = md_nip46_pair_link(pairing, link, &credentials);
     }
+    md_credential_free(link);
     if (rc) fprintf(stderr, "account: %s\n", md_nip46_pair_error_string(rc));
     else {
-        MdCredentialStore *store = md_credential_store_default();
-        rc = md_accounts_save_pairing(dir, store, credentials, label);
-        md_credential_store_destroy(store);
+        rc = md_accounts_save_pairing(dir, store, pairing, credentials, label);
         if (rc) fprintf(stderr, "account: paired, but not saved: %s\n", md_accounts_error_string(rc));
         else printf("nip46\t%s\t%s\n", credentials->user_pubkey, label ? label : "");
     }
     md_nip46_credentials_free(credentials);
     md_nip46_pairing_free(pairing);
+    md_credential_store_destroy(store);
     return rc ? 1 : 0;
 }
 int md_host_account_cli(int argc, char **argv) {
@@ -141,7 +191,7 @@ int md_host_account_cli(int argc, char **argv) {
         MdSigner *s = NULL;
         if (!rc && type == MD_SIGNER_DIRECT_KEY) {
             char *secret = NULL;
-            rc = secret_stdin ? read_private_input(false, &secret) : MD_ACCOUNTS_NOT_READY;
+            rc = secret_stdin ? read_private_input(&secret) : MD_ACCOUNTS_NOT_READY;
             if (!rc) {
                 size_t n = strlen(secret);
                 while (n && (secret[n - 1] == '\n' || secret[n - 1] == '\r')) secret[--n] = 0;

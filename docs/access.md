@@ -194,19 +194,18 @@ acceptance-DM proof described in [stream binding](stream-binding.md).
 
 Prerequisites: upgraded host/client binaries, an available signer on each side,
 a shared reachable relay, and working FIPS routing to the host's identity.
-Metadesk does not generate signer identities, run a relay/FIPS daemon, or perform
-new NIP-46 pairing. Those transport/signer prerequisites are separate from this
+Metadesk does not generate signer identities or run a relay/FIPS daemon.
+Those prerequisites are separate from this
 walkthrough. No external Nostr tool is needed to edit/publish access policy.
 See [accounts](accounts.md) for supported backends and private credential input.
 
 Starting with no Metadesk account metadata, the validated NIP-46 route below
-assumes each side's trusted signer integration supplies its already-paired JSON
-on a private pipe at file descriptor 3 (not a terminal, argv or plaintext file).
+pairs each side with its own remote signer. `account pair` prints the public key
+the signer answered for: use it as `HOST_HEX` or `CLIENT_HEX`.
 Unlock the OS credential store first. On the **host**:
 
 ```sh
-metadesk-host account add nip46 "$HOST_HEX" "Desktop host"
-metadesk-host account credentials-stdin "$HOST_HEX" <&3
+metadesk-host account pair "Desktop host"     # paste the signer's bunker:// link
 metadesk-host account bind-role host nip46 "$HOST_HEX" --fips-node "$HOST_HEX"
 metadesk-host account list
 metadesk-host access --relay "$RELAY" list
@@ -217,19 +216,16 @@ metadesk-host access --relay "$RELAY" list
 On the **client**, in its own account directory/home:
 
 ```sh
-metadesk-host account add nip46 "$CLIENT_HEX" "Desktop client"
-metadesk-host account credentials-stdin "$CLIENT_HEX" <&3
+metadesk-host account pair "Desktop client"
 metadesk-host account bind-role client nip46 "$CLIENT_HEX"
 metadesk-host account list
 ```
 
-For an available local signer, use `nip55l` or `nip5f` instead of `nip46` in
-`add`/`bind-role` and omit `credentials-stdin`; backend-specific readiness is a
+For an available local signer, use `nip55l` or `nip5f` with
+`account add` instead of `account pair`, and in `bind-role`; backend-specific readiness is a
 prerequisite. `HOST_HEX` must match the host FIPS daemon's node identity. The CLI verifies the
-live signer owner when binding and again when restoring it. For an **already
-paired NIP-46 signer**, substitute `nip46` in the account commands and import
-its saved pairing with `account credentials-stdin PUBKEY` from a trusted pipe
-before `bind-role`; never put credentials/private keys in argv or metadata.
+live signer owner when binding and again when restoring it.
+Never put credentials or private keys in argv or metadata.
 Neither `access` nor startup has a plaintext credential fallback.
 
 Start the host, then connect from the client:

@@ -1652,6 +1652,15 @@ static void show_rotation_guidance(Hosts *p, const char *next_key) {
     gtk_widget_set_visible(p->rotation, show);
 }
 
+void md_manager_hosts_reload(GtkWidget *page) {
+    Hosts *p = g_object_get_data(G_OBJECT(page), HOSTS_DATA);
+    if (g_atomic_int_get(&p->closed) || !p->directory) return;
+    ++p->generation;
+    g_clear_pointer(&p->view, free_view);
+    p->configure_pending = TRUE;
+    render(p);
+    kick(p);
+}
 void md_manager_hosts_configure(GtkWidget *page, const char *directory, const char *key,
     const char *const *relays) {
     Hosts *p = g_object_get_data(G_OBJECT(page), HOSTS_DATA);
@@ -1676,11 +1685,7 @@ void md_manager_hosts_configure(GtkWidget *page, const char *directory, const ch
     g_free(p->directory); p->directory = g_strdup(directory);
     g_free(p->key); p->key = g_strdup(key);
     g_strfreev(p->relays); p->relays = g_strdupv((char **)relays);
-    ++p->generation;
-    g_clear_pointer(&p->view, free_view);
-    p->configure_pending = TRUE;
-    render(p);
-    kick(p);
+    md_manager_hosts_reload(page);
 }
 
 void md_manager_hosts_stop(GtkWidget *page) {

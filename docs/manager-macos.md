@@ -51,7 +51,7 @@ Expect each downloaded app to require its own
 [first-launch approval](https://support.apple.com/en-us/102445). With ad-hoc
 signing, expect Keychain items to be tied to the exact Manager build that
 created them. After an update, macOS may prompt or refuse access, and pairings
-may need to be re-imported. These are expected behaviors, not tested results.
+may need to be made again. These are expected behaviors, not tested results.
 
 Coverage is limited to fixture tests and an offline smoke of the packaged
 `dev.metadesk.Manager` executable. The smoke opens the real AppKit window and
@@ -85,8 +85,8 @@ same relay vectors and exchanges real files between both implementations.
 
 1. Assign a client role in **Identity**, then open **Hosts** to load its encrypted
    cache. Until then Hosts shows what's missing and the next step: add a signer
-   account, assign the client role, unlock the signer, re-import a remote
-   signer pairing, or free the private cache. Relay setup lives in the
+   account, assign the client role, unlock the signer, pair a remote
+   signer again, or free the private cache. Relay setup lives in the
    **Relays** section (Hosts links to it): enter explicit bootstrap relay URLs
    separated by spaces and choose **Save and Sync**. The Relays section shows
    the saved list each time it appears, whether or not Hosts has been opened,
@@ -213,12 +213,13 @@ bootstrap the bundled `BundleProgram` plist.
 Use **Add Account…** under the accounts list (Add Signer Account) to save the
 public key and optional public label of an existing external signer account.
 Use **Edit Label…** to rename it without
-changing either role. The picker offers compiled signer adapters: NIP-5F (local
-socket), NIP-46 (remote), and NIP-55L (D-Bus only in builds that enable it).
+changing either role. The picker offers the local signer adapters in the build:
+NIP-5F (local socket) and NIP-55L (D-Bus, only in builds that enable it). A
+remote signer is paired instead, see below.
 Direct-key accounts are not offered for new managed roles. An account saved by
 a build that includes a signer type this one doesn't (for example a NIP-46
 account in a NIP-5F-only build) is listed, but this build offers nothing it
-can't do: no **Use for Client**, **Use for Host** or **Import Pairing**, and a
+can't do: no **Use for Client** or **Use for Host**, and a
 note under the account says the build lacks that signer type.
 
 Select a saved public account and choose **Use for Client** or **Use for Host**.
@@ -233,14 +234,18 @@ socket signer, or approve verification in the remote signer. Cancelling pending
 verification prevents saving, but the backend call may need to drain. The existing
 Keychain backend restores saved NIP-46 pairing without a prompt; unlock Keychain
 externally if needed. Removing a signer account removes its assignments and any
-Metadesk-held pairing, never the external signer's key. To restore an already
-paired remote signer, select its saved public NIP-46 account and use **Import
-Pairing**. Choose a trusted [pairing JSON](accounts.md#headless-cli) file (regular
-file, at most 64 KiB; symbolic links are refused). Metadesk reads it on a worker,
-wipes its read buffer after use, and does not modify or delete the source file.
-Protect that file as a credential. The pairing
-must match the selected public key. It replaces the account's Keychain pairing
-without binding a role; role assignment still requires live verification.
+Metadesk-held pairing, never the external signer's key. 
+
+**Pair Remote Signer…** adds an account whose key is in a signer on another
+device (NIP-46), or pairs a saved one again. Paste the `bunker://` link the
+signer creates, or choose **Show QR Code** and scan it with the signer (or copy
+the code there). The code is exchanged over up to three relays from **Relays**;
+with none saved, Metadesk asks for one instead of choosing. Approve Metadesk in
+the signer. It tells which account it holds, so there is no key to type: check
+the public key that then appears. The pairing goes to Keychain, replaces an
+earlier one for the same account, and assigns no role. Links and codes contain a
+one-time secret; they are not saved or logged, and the sheet clears them.
+**Cancel Pairing** gives up at once.
 Create and manage signing keys only in the external signer.
 
 ## Differences from the Linux Manager and remaining limits
@@ -312,7 +317,7 @@ for the renderer and for a test-only build of it, then uses that build for
 one isolated render that draws every scene once (light appearance, default
 size) and checks every artifact; without a window server it reports the test
 as skipped. Scenes follow the build's configuration: a scene for a signer
-type the build doesn't include (Import Pairing without NIP-46) is reported as
+type the build doesn't include (Pair Remote Signer without NIP-46) is reported as
 `SKIP` and not expected, while any scene that applies must open. It uses
 no synthetic input or permissions. The separate `account_keychain` test uses
 an explicit private file Keychain and checks it never appears in the search list.

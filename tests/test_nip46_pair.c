@@ -9,6 +9,8 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
 
 static const char USER_SK[] = "0000000000000000000000000000000000000000000000000000000000000001";
 static const char TRANSPORT_SK[] = "0000000000000000000000000000000000000000000000000000000000000003";
@@ -96,6 +98,43 @@ static void test_links(void) {
         MD_CHECK_MSG(md_nip46_is_link(cases[i].text) == cases[i].ok, cases[i].text ? cases[i].text : "(null)");
 }
 
+/* Pairing again must not cost a working pairing when the accounts file can't be
+ * written. The file's directory turns read-only once the credentials are in. */
+static MdCredentialStore *inner;
+static const char *locked_directory;
+static int get_inner(void *p, const char *key, char **out) {
+    (void)p;
+    MdNip46Credentials *c = NULL;
+    int rc = md_credential_store_get(inner, key, &c);
+    if (!rc) rc = md_nip46_credentials_encode(c, out);
+    md_nip46_credentials_free(c);
+    return rc;
+}
+static int put_inner(void *p, const char *key, const char *payload) {
+    (void)p; (void)key;
+    MdNip46Credentials *c = NULL;
+    int rc = md_nip46_credentials_parse(payload, &c);
+    if (!rc) rc = md_credential_store_put(inner, c);
+    md_nip46_credentials_free(c);
+    chmod(locked_directory, 0500);
+    return rc;
+}
+static int remove_inner(void *p, const char *key) { (void)p; return md_credential_store_remove(inner, key); }
+static void check_rollback(const char *directory, MdCredentialStore *store, const MdNip46Credentials *c) {
+    if (geteuid() == 0) return; /* root writes anywhere */
+    static const MdCredentialStoreOps ops = {.get = get_inner, .put = put_inner, .remove = remove_inner};
+    MD_CHECK(md_credential_store_put(store, c) == 0);
+    inner = store; locked_directory = directory;
+    MdCredentialStore *failing = md_credential_store_custom(&ops, NULL);
+    MdNip46Credentials again = *c, *kept = NULL;
+    memset(again.client_secret, '2', 64);
+    int rc = md_accounts_save_pairing(directory, failing, NULL, &again, "New name");
+    chmod(directory, 0700);
+    MD_CHECK(rc != 0);
+    MD_CHECK(md_credential_store_get(store, c->user_pubkey, &kept) == 0 && kept && !strcmp(kept->client_secret, c->client_secret));
+    md_nip46_credentials_free(kept);
+    md_credential_store_destroy(failing);
+}
 static void check_paired(const char *directory, const MdNip46Credentials *c, const char *relay,
                          const char *label, const char *expected_label) {
     char *user = nostr_key_get_public(USER_SK), *transport = nostr_key_get_public(TRANSPORT_SK);
@@ -104,7 +143,7 @@ static void check_paired(const char *directory, const MdNip46Credentials *c, con
         MD_CHECK(!strcmp(c->user_pubkey, user) && !strcmp(c->remote_pubkey, transport));
         MD_CHECK(c->relay_count == 1 && !strcmp(c->relays[0], relay));
         MdCredentialStore *store = md_credential_store_memory();
-        MD_CHECK(md_accounts_save_pairing(directory, store, c, label) == 0);
+        MD_CHECK(md_accounts_save_pairing(directory, store, NULL, c, label) == 0);
         MdAccounts *a = NULL;
         MD_CHECK(md_accounts_open(directory, store, &a) == 0);
         MD_CHECK(md_accounts_count(a) == 1);
@@ -145,9 +184,21 @@ static void test_link(const char *relay, const char *directory) {
     MdAccounts *lock = NULL;
     MdNip46Credentials *kept = NULL;
     MD_CHECK(md_accounts_open(directory, NULL, &lock) == 0);
-    MD_CHECK(c && md_accounts_save_pairing(directory, store, c, NULL) == MD_ACCOUNTS_BUSY);
+    MD_CHECK(c && md_accounts_save_pairing(directory, store, NULL, c, NULL) == MD_ACCOUNTS_BUSY);
+    MD_CHECK(md_nip46_pair_ready(directory, store, "Phone") == MD_ACCOUNTS_BUSY);
     MD_CHECK(c && md_credential_store_get(store, c->user_pubkey, &kept) == MD_CREDENTIAL_NOT_FOUND);
     md_accounts_destroy(lock);
+    /* What would stop saving shows before the signer is asked. */
+    MD_CHECK(md_nip46_pair_ready(directory, store, "Phone") == 0 && md_nip46_pair_ready(directory, store, NULL) == 0);
+    MD_CHECK(md_nip46_pair_ready(directory, NULL, "Phone") != 0);
+    MD_CHECK(md_nip46_pair_ready(directory, store, link) == MD_ACCOUNTS_INVALID);
+    MD_CHECK(md_nip46_pair_ready(directory, store, "my nsec1 key") == MD_ACCOUNTS_INVALID);
+    check_rollback(directory, store, c);
+    /* Cancelled while the answer was on its way: nothing is written. */
+    md_credential_store_remove(store, c->user_pubkey);
+    md_nip46_pairing_cancel(p);
+    MD_CHECK(md_accounts_save_pairing(directory, store, p, c, NULL) == MD_SIGNER_ERR_CANCELLED);
+    MD_CHECK(md_credential_store_get(store, c->user_pubkey, &kept) == MD_CREDENTIAL_NOT_FOUND);
     md_credential_store_destroy(store);
     md_nip46_credentials_free(c);
     md_nip46_pairing_free(p);

@@ -118,11 +118,18 @@
                                             <child>
                                               <object class="AdwPreferencesGroup">
                                                 <property name="title">Add a Signer Account</property>
-                                                <property name="description">Create or import keys in an external signer, then add its public key here. Remote accounts need an existing CLI pairing. Adding metadata does not verify access.</property>
-                                                <child><object class="AdwComboRow" id="backend"><property name="title">Signer transport</property><property name="model"><object class="GtkStringList"><items><item>Local D-Bus (NIP-55L)</item><item>Local Socket (NIP-5F)</item><item>Remote Signer (NIP-46)</item></items></object></property></object></child>
+                                                <property name="description">Create or import keys in an external signer, then add its public key here. Adding metadata does not verify access.</property>
+                                                <child><object class="AdwComboRow" id="backend"><property name="title">Signer transport</property><property name="model"><object class="GtkStringList"><items><item>Local D-Bus (NIP-55L)</item><item>Local Socket (NIP-5F)</item></items></object></property></object></child>
                                                 <child><object class="AdwEntryRow" id="public_key"><property name="title">_Public key (npub or hex)</property><property name="use-underline">True</property></object></child>
                                                 <child><object class="AdwEntryRow" id="account_label"><property name="title">Account _label</property><property name="use-underline">True</property></object></child>
                                                 <child><object class="GtkButton" id="add_account"><property name="label">_Add Account</property><property name="use-underline">True</property><property name="halign">end</property><property name="margin-top">8</property></object></child>
+                                              </object>
+                                            </child>
+                                            <child>
+                                              <object class="AdwPreferencesGroup" id="remote_signer">
+                                                <property name="title">Pair a Remote Signer</property>
+                                                <property name="description">Use a key held by a signer on your phone or another device (NIP-46). Pair it again here if its connection was removed.</property>
+                                                <child><object class="GtkButton" id="pair_signer"><property name="label">_Pair Remote Signer…</property><property name="use-underline">True</property><property name="halign">start</property></object></child>
                                               </object>
                                             </child>
                                             <child><object class="GtkLabel" id="account_error"><property name="wrap">True</property><property name="selectable">True</property><property name="xalign">0</property><style><class name="error"/></style></object></child>

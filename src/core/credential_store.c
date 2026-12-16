@@ -210,7 +210,7 @@ const char *md_credential_error_string(int rc) {
     case MD_CREDENTIAL_LOCKED: return "credential store is locked; unlock it and retry";
     case MD_CREDENTIAL_UNAVAILABLE: return "OS credential store unavailable (no plaintext fallback)";
     case MD_CREDENTIAL_INVALID: return "invalid NIP-46 credentials";
-    case MD_CREDENTIAL_AMBIGUOUS: return "duplicate OS credential items; remove this remote account before re-importing pairing credentials";
+    case MD_CREDENTIAL_AMBIGUOUS: return "duplicate OS credential items; remove this remote account, then pair the signer again";
     default: return "credential store operation failed";
     }
 }

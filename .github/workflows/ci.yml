@@ -74,7 +74,7 @@ jobs:
           test -f "$RUNNER_TEMP/nostrc-sdk/lib/libnip65.a"
           pkg-config --exists nip78
           pkg-config --exists libfipsnode-static
-          meson setup build -Dnostrc_discovery=installed -Dsigner_nip5f=true -Dsigner_nip55l=true -Dmanager=true \
+          meson setup build -Dnostrc_discovery=installed -Dsigner_nip5f=true -Dsigner_nip46=true -Dsigner_nip55l=true -Dmanager=true \
             -Dfips_embedded=enabled -Dfips_embedded_link=static
           meson test -C build --list | grep -F 'embedded FIPS session by relay rendezvous'
           meson test -C build --list | grep -F 'input portal private bus + EIS'
@@ -140,7 +140,7 @@ jobs:
           export LDFLAGS="-L$prefix/lib"
           meson setup build -Dmacos_deps_prefix="$prefix" \
             -Dnostrc_root="$deps/sources/nostrc" -Dnostrc_build_dir="$deps/build/nostrc" \
-            -Dsigner_nip5f=true -Dmacos_manager=true \
+            -Dsigner_nip5f=true -Dsigner_nip46=true -Dmacos_manager=true \
             -Dfips_embedded=enabled -Dfips_embedded_link=static
       - name: Compile
         run: meson compile -C build

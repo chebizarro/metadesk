@@ -41,6 +41,7 @@ int md_accounts_open_snapshot(const char *directory, MdCredentialStore *, MdAcco
 size_t md_accounts_count(const MdAccounts *);
 const MdAccount *md_accounts_at(const MdAccounts *, size_t index);
 int md_accounts_add(MdAccounts *, MdSignerType, const char *pubkey, const char *label);
+bool md_accounts_label_valid(const char *label);
 int md_accounts_label(MdAccounts *, MdSignerType, const char *pubkey, const char *label);
 /* Revokes both roles and removes only metadesk-held NIP-46 credentials.
  * Never deletes a key in an external signer. A credential deletion failure

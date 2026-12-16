@@ -56,6 +56,8 @@ bool md_nip46_pairing_cancelled(const MdNip46Pairing *p) {
 
 static void wipe_free(char *text) { md_credential_free(text); }
 
+bool md_nip46_pair_supported(void) { return true; }
+
 /* Pasted links come with surrounding whitespace. */
 static char *trimmed(const char *text) {
     if (!text) return NULL;
@@ -102,7 +104,7 @@ static int finish(MdNip46Pairing *p, NostrNip46Session *s, MdNip46Credentials **
     relays = NULL;
     /* The store's own rules: canonical keys, plain ws(s) relays. */
     char *payload = NULL;
-    rc = md_nip46_credentials_encode(c, &payload) ? MD_SIGNER_ERR_INVALID : 0;
+    rc = md_nip46_credentials_encode(c, &payload) ? MD_SIGNER_ERR_INTERNAL : 0;
     md_credential_free(payload);
     if (!rc) *out = c; else md_nip46_credentials_free(c);
 done:
@@ -230,6 +232,7 @@ MdNip46Pairing *md_nip46_pairing_new(void) { return calloc(1, sizeof(MdNip46Pair
 void md_nip46_pairing_free(MdNip46Pairing *p) { free(p); }
 void md_nip46_pairing_cancel(MdNip46Pairing *p) { if (p) atomic_store(&p->cancelled, true); }
 bool md_nip46_pairing_cancelled(const MdNip46Pairing *p) { return p && atomic_load(&p->cancelled); }
+bool md_nip46_pair_supported(void) { return false; }
 bool md_nip46_is_link(const char *text) { (void)text; return false; }
 int md_nip46_pair_link(MdNip46Pairing *p, const char *link, MdNip46Credentials **out) {
     (void)p; (void)link;
@@ -257,26 +260,51 @@ const char *md_nip46_pair_error_string(int rc) {
     }
 }
 
-int md_accounts_save_pairing(const char *directory, MdCredentialStore *store,
-    const MdNip46Credentials *c, const char *label) {
-    if (!store || !c) return MD_ACCOUNTS_INVALID;
+bool md_nip46_label_valid(const char *label) {
+    if (!label) return true;
+    /* Labels are public metadata: a link holds a secret. */
+    return md_accounts_label_valid(label) && !strstr(label, "://") &&
+           !strstr(label, "nsec1") && !strstr(label, "NSEC1") &&
+           !strstr(label, "ncryptsec1") && !strstr(label, "client_secret");
+}
+int md_nip46_pair_ready(const char *directory, MdCredentialStore *store, const char *label) {
+    if (!md_nip46_label_valid(label)) return MD_ACCOUNTS_INVALID;
+    if (!store) return MD_CREDENTIAL_UNAVAILABLE;
     MdAccounts *a = NULL;
     int rc = md_accounts_open(directory, store, &a);
+    md_accounts_destroy(a);
     if (rc) return rc;
-    bool exists = false;
+    /* Nobody has this key; a locked or missing store says so. */
+    MdNip46Credentials *none = NULL;
+    rc = md_credential_store_get(store, "0000000000000000000000000000000000000000000000000000000000000000", &none);
+    md_nip46_credentials_free(none);
+    return rc == MD_CREDENTIAL_NOT_FOUND ? 0 : rc;
+}
+int md_accounts_save_pairing(const char *directory, MdCredentialStore *store, MdNip46Pairing *pairing,
+    const MdNip46Credentials *c, const char *label) {
+    if (!store || !c || !md_nip46_label_valid(label)) return MD_ACCOUNTS_INVALID;
+    MdAccounts *a = NULL;
+    MdNip46Credentials *old = NULL;
+    int rc = md_accounts_open(directory, store, &a);
+    if (rc) return rc;
+    bool exists = false, named = label && *label;
     for (size_t i = 0; i < md_accounts_count(a); ++i) {
         const MdAccount *item = md_accounts_at(a, i);
         exists |= item->backend == MD_SIGNER_NIP46 && !strcmp(item->pubkey, c->user_pubkey);
     }
-    if (!exists) rc = md_accounts_add(a, MD_SIGNER_NIP46, c->user_pubkey, label ? label : "");
-    else if (label && *label) rc = md_accounts_label(a, MD_SIGNER_NIP46, c->user_pubkey, label);
-    if (!rc) {
-        rc = md_credential_store_put(store, c);
-        if (!rc && (!exists || (label && *label))) {
-            rc = md_accounts_save(a);
-            if (rc && !exists) md_credential_store_remove(store, c->user_pubkey);
-        }
+    if (!exists) rc = md_accounts_add(a, MD_SIGNER_NIP46, c->user_pubkey, named ? label : "");
+    else if (named) rc = md_accounts_label(a, MD_SIGNER_NIP46, c->user_pubkey, label);
+    if (rc) goto done;
+    int had = md_credential_store_get(store, c->user_pubkey, &old);
+    if (md_nip46_pairing_cancelled(pairing)) { rc = MD_SIGNER_ERR_CANCELLED; goto done; }
+    rc = md_credential_store_put(store, c);
+    if (!rc && (!exists || named) && (rc = md_accounts_save(a))) {
+        int undo = !had ? md_credential_store_put(store, old) :
+                   had == MD_CREDENTIAL_NOT_FOUND ? md_credential_store_remove(store, c->user_pubkey) : 0;
+        if (undo) rc = undo;
     }
+done:
+    md_nip46_credentials_free(old);
     md_accounts_destroy(a);
     return rc;
 }

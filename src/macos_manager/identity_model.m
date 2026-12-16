@@ -156,12 +156,13 @@ NSString *MDIdentityPair(NSString *directory, MdCredentialStore *store, MdNip46P
         for (NSString *url in relays) if (count < CodeRelays) urls[count++] = url.UTF8String;
         if (!count) return @"A code needs a relay that your signer can reach too. Add one in Relays, then try again, or paste a bunker:// link instead.";
     }
+    int rc = md_nip46_pair_ready(directory.fileSystemRepresentation, store, label.UTF8String);
+    if (rc) return MDIdentityError(rc, MD_SIGNER_NIP46);
     MdNip46Credentials *credential = NULL;
-    int rc = (pair ?: PairSigner)(pairing, link.UTF8String, urls, count, ShowCode, (__bridge void *)show, &credential);
-    if (!rc && md_nip46_pairing_cancelled(pairing)) rc = MD_SIGNER_ERR_CANCELLED;
+    rc = (pair ?: PairSigner)(pairing, link.UTF8String, urls, count, ShowCode, (__bridge void *)show, &credential);
     NSString *error = rc ? @(md_nip46_pair_error_string(rc)) : @"";
-    if (!rc && (rc = md_accounts_save_pairing(directory.fileSystemRepresentation, store, credential, label.UTF8String)))
-        error = MDIdentityError(rc, MD_SIGNER_NIP46);
+    if (!rc && (rc = md_accounts_save_pairing(directory.fileSystemRepresentation, store, pairing, credential, label.UTF8String)))
+        error = rc == MD_SIGNER_ERR_CANCELLED ? @(md_nip46_pair_error_string(rc)) : MDIdentityError(rc, MD_SIGNER_NIP46);
     if (!rc && account) *account = [NSString stringWithFormat:@"%d:%s", (int)MD_SIGNER_NIP46, credential->user_pubkey];
     md_nip46_credentials_free(credential);
     return error;

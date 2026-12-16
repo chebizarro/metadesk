@@ -52,7 +52,7 @@ struct MdAccounts {
 static bool key_valid(const char *s) {
     return s && strlen(s) == 64 && strspn(s, "0123456789abcdef") == 64;
 }
-static bool label_valid(const char *s) {
+bool md_accounts_label_valid(const char *s) {
     if (!s || strlen(s) > 128) return false;
     for (const unsigned char *p = (const unsigned char *)s; *p; ++p)
         if (*p < 32 || *p == 127) return false;
@@ -87,7 +87,7 @@ const MdAccount *md_accounts_at(const MdAccounts *a, size_t i) {
 int md_accounts_add(MdAccounts *a, MdSignerType t, const char *pk, const char *label) {
     int i = find(a, t, pk);
     if (i >= 0) return MD_ACCOUNTS_EXISTS;
-    if (i != MD_ACCOUNTS_NOT_FOUND || !label_valid(label) || a->count == MAX_ACCOUNTS)
+    if (i != MD_ACCOUNTS_NOT_FOUND || !md_accounts_label_valid(label) || a->count == MAX_ACCOUNTS)
         return MD_ACCOUNTS_INVALID;
     Record *r = &a->records[a->count++];
     r->info.backend = t; memcpy(r->info.pubkey, pk, 65); strcpy(r->info.label, label);
@@ -96,7 +96,7 @@ int md_accounts_add(MdAccounts *a, MdSignerType t, const char *pk, const char *l
 int md_accounts_label(MdAccounts *a, MdSignerType t, const char *pk, const char *label) {
     int i = find(a, t, pk);
     if (i < 0) return i;
-    if (!label_valid(label)) return MD_ACCOUNTS_INVALID;
+    if (!md_accounts_label_valid(label)) return MD_ACCOUNTS_INVALID;
     strcpy(a->records[i].info.label, label); return 0;
 }
 MdAccountBinding *md_account_binding_ref(MdAccountBinding *b) {

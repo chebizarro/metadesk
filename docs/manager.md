@@ -37,8 +37,15 @@ the window. Standard window decorations are retained.
 - **Identity:** lists real `MdAccounts` metadata with backend, a short
   fingerprint (the first 16 hex digits in four groups), and an expandable, selectable full
   NIP-19 npub. The fingerprint is not an authentication check. Add public
-  metadata from a local D-Bus signer, local socket signer, or an already-paired
-  remote signer; no private-key import or local key vault is provided.
+  metadata from a local D-Bus signer or local socket signer. No private-key
+  import or local key vault is provided.
+- **Pair Remote Signer…** adds an account whose key is in a signer on another
+  device (NIP-46), or pairs it again. Paste the signer's `bunker://` link, or
+  show a code for it to scan or copy, exchanged over up to three of the saved
+  relays (none is built in). The signer answers with the account, so no key is
+  typed. The pairing is stored in the Secret Service keyring and assigns no
+  role. Builds without `-Dsigner_nip46=true` do not show it; builds without
+  `manager_qr` show the code as text to copy only.
 - **Roles:** independently choose client and host accounts, including the same
   account for both. Saving connects to the actual signer, checks its public key,
   then calls `md_accounts_bind_role` and saves. A failed verification cannot

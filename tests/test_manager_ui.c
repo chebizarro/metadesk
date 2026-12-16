@@ -1,5 +1,6 @@
 #include "window.h"
 #include "model.h"
+#include "pair-dialog.h"
 #include "signer-status.h"
 #include "md_test.h"
 #include <glib/gstdio.h>
@@ -181,8 +182,166 @@ static void cleanup(const char *directory) {
     }
     MD_CHECK(!g_rmdir(directory));
 }
+/* Stands in for the remote signer and the keyring. A code waits until the test
+ * scans it, or until the pairing is cancelled. */
+#define USER "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+#define REMOTE "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+#define LINK "bunker://" REMOTE "?relay=wss%3A%2F%2Ffixture.invalid&secret=one-time"
+#define CODE "nostrconnect://" REMOTE "?relay=wss%3A%2F%2Ffixture.invalid&secret=one-time"
+static MdCredentialStore *keyring;
+static gint pair_answer, pair_relays, pair_calls;
+static GAsyncQueue *scans;
+static int get_pair(void *p, const char *key, char **out) {
+    (void)p;
+    MdNip46Credentials *c = NULL;
+    int rc = md_credential_store_get(keyring, key, &c);
+    if (!rc) rc = md_nip46_credentials_encode(c, out);
+    md_nip46_credentials_free(c);
+    return rc;
+}
+static int put_pair(void *p, const char *key, const char *payload) {
+    (void)p; (void)key;
+    MdNip46Credentials *c = NULL;
+    int rc = md_nip46_credentials_parse(payload, &c);
+    if (!rc) rc = md_credential_store_put(keyring, c);
+    md_nip46_credentials_free(c);
+    return rc;
+}
+static int remove_pair(void *p, const char *key) { (void)p; return md_credential_store_remove(keyring, key); }
+static MdCredentialStore *open_keyring(void) {
+    static const MdCredentialStoreOps ops = {.get = get_pair, .put = put_pair, .remove = remove_pair};
+    return md_credential_store_custom(&ops, NULL);
+}
+static int fake_pair(MdNip46Pairing *p, const char *link, const char *const *relays, size_t count,
+    MdNip46ShowCode show, void *data, MdNip46Credentials **out) {
+    (void)relays;
+    g_atomic_int_inc(&pair_calls);
+    g_atomic_int_set(&pair_relays, (gint)count);
+    MD_CHECK(!link || !strcmp(link, LINK));
+    if (!link) { show(CODE, data); g_async_queue_pop(scans); }
+    if (md_nip46_pairing_cancelled(p)) return MD_SIGNER_ERR_CANCELLED;
+    int rc = g_atomic_int_get(&pair_answer);
+    return rc ? rc : md_nip46_credentials_parse("{\"version\":1,\"user_pubkey\":\"" USER "\",\"remote_pubkey\":\"" REMOTE
+        "\",\"client_secret\":\"0000000000000000000000000000000000000000000000000000000000000001\",\"relays\":[\"wss://fixture.invalid/\"]}", out);
+}
+static GtkWidget *named(GtkWidget *root, const char *name) {
+    if (!strcmp(gtk_widget_get_name(root), name)) return root;
+    for (GtkWidget *c = gtk_widget_get_first_child(root); c; c = gtk_widget_get_next_sibling(c)) {
+        GtkWidget *hit = named(c, name);
+        if (hit) return hit;
+    }
+    return NULL;
+}
+static gboolean on_screen(GtkWidget *widget, GtkWindow *window) {
+    graphene_rect_t r;
+    return widget && gtk_widget_get_mapped(widget) && gtk_widget_compute_bounds(widget, GTK_WIDGET(window), &r) &&
+           r.size.height > 0 && r.origin.y >= 0 && r.origin.y + r.size.height <= gtk_widget_get_height(GTK_WIDGET(window));
+}
+static AdwDialog *open_pairing(GtkWindow *window) {
+    g_signal_emit_by_name(child(window, "pair_signer"), "clicked");
+    AdwDialog *d = adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window));
+    MD_CHECK(d != NULL);
+    /* libadwaita ignores a close before the dialog has slid into view. */
+    if (d) WAIT_UNTIL(on_screen(named(GTK_WIDGET(d), "pair-cancel"), window));
+    return d;
+}
+static const char *pair_text(AdwDialog *d, const char *name) { return gtk_label_get_text(GTK_LABEL(named(GTK_WIDGET(d), name))); }
+static gboolean fits(GtkWidget *widget) {
+    int width = 0;
+    gtk_widget_measure(widget, GTK_ORIENTATION_HORIZONTAL, -1, &width, NULL, NULL, NULL);
+    return width <= 350;
+}
+/* Pairing by link and by code, from the Identity page. */
+static void check_pairing(GtkWindow *window, const char *directory) {
+    static const MdManagerPairBackend fake = {fake_pair, open_keyring};
+    if (!md_nip46_pair_supported()) { MD_CHECK(!gtk_widget_get_visible(GTK_WIDGET(child(window, "remote_signer")))); return; }
+    md_manager_pair_set_backend(&fake);
+    keyring = md_credential_store_memory(); scans = g_async_queue_new();
+    AdwDialog *d = open_pairing(window);
+    if (!d) return;
+    GtkWidget *root = GTK_WIDGET(d), *pair = named(root, "pair-start");
+    GtkEditable *link = GTK_EDITABLE(named(root, "pair-link")), *label = GTK_EDITABLE(named(root, "pair-label"));
+    MD_CHECK(!gtk_widget_get_sensitive(pair));
+    gtk_editable_set_text(link, "bunker://" REMOTE); /* names no relay */
+    MD_CHECK(!gtk_widget_get_sensitive(pair));
+    MD_CHECK(fits(root));
+    save_render(window, "fixture-pair-link.png");
+    /* A code needs one of the user's relays; none is made up. */
+    g_signal_emit_by_name(named(root, "pair-show"), "clicked");
+    MD_CHECK(strstr(pair_text(d, "pair-error"), "Add one in Relays") && !pair_calls);
+    /* A label that can't be saved does not cost the one-time link. */
+    gtk_editable_set_text(link, LINK);
+    MD_CHECK(gtk_widget_get_sensitive(pair));
+    g_autofree char *longer = g_strnfill(129, 'x');
+    gtk_editable_set_text(label, longer);
+    g_signal_emit_by_name(pair, "clicked");
+    MD_CHECK(strstr(pair_text(d, "pair-error"), "short public label") && !pair_calls);
+    gtk_editable_set_text(label, LINK);
+    g_signal_emit_by_name(pair, "clicked");
+    MD_CHECK(strstr(pair_text(d, "pair-error"), "not a link") && !pair_calls);
+    gtk_editable_set_text(label, "Phone");
+    /* Refused: says so, forgets the used link, saves nothing. */
+    pair_answer = MD_SIGNER_ERR_DENIED;
+    g_signal_emit_by_name(pair, "clicked");
+    WAIT_UNTIL(strstr(pair_text(d, "pair-error"), "did not accept"));
+    MD_CHECK(!*gtk_editable_get_text(link) && !strcmp(gtk_editable_get_text(label), "Phone"));
+    /* Unreachable: the link is still good. */
+    pair_answer = MD_SIGNER_ERR_CONNECT;
+    gtk_editable_set_text(link, LINK);
+    g_signal_emit_by_name(pair, "clicked");
+    WAIT_UNTIL(strstr(pair_text(d, "pair-error"), "Could not reach"));
+    MD_CHECK(!strcmp(gtk_editable_get_text(link), LINK));
+    pair_answer = 0;
+    g_signal_emit_by_name(pair, "clicked");
+    WAIT_UNTIL(!adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) && !busy(window));
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GPtrArray) saved = md_manager_accounts_load(directory, &error);
+    gboolean found = FALSE;
+    for (guint i = 0; saved && i < saved->len; ++i) {
+        MdManagerAccount *a = g_ptr_array_index(saved, i);
+        found |= a->account.backend == MD_SIGNER_NIP46 && !strcmp(a->account.pubkey, USER) && !strcmp(a->account.label, "Phone") &&
+                 !a->roles[MD_ACCOUNT_CLIENT] && !a->roles[MD_ACCOUNT_HOST];
+    }
+    MD_CHECK(found);
+    MdNip46Credentials *c = NULL;
+    MD_CHECK(!md_credential_store_get(keyring, USER, &c) && c);
+    md_nip46_credentials_free(c);
+}
+/* With relays saved, a code is shown; closing the dialog gives up. */
+static void check_pairing_code(GtkWindow *window) {
+    if (!md_nip46_pair_supported()) return;
+    md_credential_store_remove(keyring, USER);
+    AdwDialog *d = open_pairing(window);
+    if (!d) return;
+    GtkWidget *copy = named(GTK_WIDGET(d), "pair-copy");
+    g_signal_emit_by_name(named(GTK_WIDGET(d), "pair-show"), "clicked");
+    WAIT_UNTIL(gtk_widget_get_visible(copy));
+    MD_CHECK(g_atomic_int_get(&pair_relays) == 1);
+#ifdef MD_HAVE_MANAGER_QR
+    WAIT_UNTIL(on_screen(named(GTK_WIDGET(d), "pair-code"), window));
+#endif
+    MD_CHECK(fits(GTK_WIDGET(d)));
+    save_render(window, "fixture-pair-code.png");
+    g_object_add_weak_pointer(G_OBJECT(d), (gpointer *)&d);
+    g_signal_emit_by_name(named(GTK_WIDGET(d), "pair-cancel"), "clicked");
+    g_async_queue_push(scans, scans);
+    WAIT_UNTIL(d == NULL); /* the worker has let go of it */
+    MdNip46Credentials *c = NULL;
+    MD_CHECK(md_credential_store_get(keyring, USER, &c) == MD_CREDENTIAL_NOT_FOUND);
+    /* Scanned: the dialog closes by itself. */
+    d = open_pairing(window);
+    copy = named(GTK_WIDGET(d), "pair-copy");
+    g_signal_emit_by_name(named(GTK_WIDGET(d), "pair-show"), "clicked");
+    WAIT_UNTIL(gtk_widget_get_visible(copy));
+    g_async_queue_push(scans, scans);
+    WAIT_UNTIL(!adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) && !busy(window));
+    MD_CHECK(!md_credential_store_get(keyring, USER, &c) && c);
+    md_nip46_credentials_free(c);
+}
 int main(void) {
     adw_init();
+    /* Dialogs open and close at once; the tests do not wait for animations. */
+    g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, NULL);
     g_autoptr(GError) error = NULL;
     g_autoptr(AdwApplication) app = adw_application_new("org.metadesk.Manager.Test", G_APPLICATION_NON_UNIQUE);
     MD_CHECK(g_application_register(G_APPLICATION(app), NULL, &error));
@@ -303,6 +462,8 @@ int main(void) {
         !((MdManagerAccount *)g_ptr_array_index(unbound, 0))->roles[MD_ACCOUNT_CLIENT]);
     adw_combo_row_set_selected(role, 0);
     activate_button(window, "save_client"); /* Explicit no-role selection persists. */
+    check_pairing(window, directory);
+    MD_CHECK(adw_combo_row_get_selected(role) == 0); /* Pairing never implicitly binds. */
     check_frame_width(window, GTK_WIDGET(child(window, "identity_form")));
     save_render(window, "fixture-identity-360.png");
     g_signal_emit_by_name(navigation, "row-activated", gtk_list_box_get_row_at_index(navigation, 4));
@@ -317,6 +478,7 @@ int main(void) {
     GtkListBox *relay_list = GTK_LIST_BOX(child(window, "relay_list"));
     AdwActionRow *relay = ADW_ACTION_ROW(gtk_list_box_get_row_at_index(relay_list, 0));
     MD_CHECK(!strcmp(adw_action_row_get_subtitle(relay), "Saved locally — not connected"));
+    check_pairing_code(window);
     check_frame_width(window, GTK_WIDGET(child(window, "relay_form")));
     save_render(window, "fixture-relays-360.png");
     if (g_getenv("MD_MANAGER_SCREENSHOT_DIR")) {
@@ -375,6 +537,31 @@ int main(void) {
     gtk_window_present(window);
     gtk_window_close(window);
     WAIT_UNTIL(window == NULL);
+    if (md_nip46_pair_supported()) {
+        /* Closing the window while a pairing waits first closes the dialog, which
+         * gives up, and then the window. */
+        window = md_manager_window_new(GTK_APPLICATION(app), directory);
+        gtk_window_set_default_size(window, 360, 600);
+        gtk_window_present(window);
+        WAIT_UNTIL(!busy(window) && gtk_widget_get_width(GTK_WIDGET(window)) > 0);
+        AdwDialog *d = open_pairing(window);
+        g_signal_emit_by_name(named(GTK_WIDGET(d), "pair-show"), "clicked");
+        WAIT_UNTIL(gtk_widget_get_visible(named(GTK_WIDGET(d), "pair-copy")));
+        int calls = g_atomic_int_get(&pair_calls);
+        g_object_add_weak_pointer(G_OBJECT(d), (gpointer *)&d);
+        md_credential_store_remove(keyring, USER);
+        gtk_window_close(window);
+        g_async_queue_push(scans, scans);
+        WAIT_UNTIL(d == NULL);
+        g_object_add_weak_pointer(G_OBJECT(window), (gpointer *)&window);
+        gtk_window_close(window);
+        WAIT_UNTIL(window == NULL);
+        MdNip46Credentials *c = NULL;
+        MD_CHECK(md_credential_store_get(keyring, USER, &c) == MD_CREDENTIAL_NOT_FOUND);
+        MD_CHECK(g_atomic_int_get(&pair_calls) == calls);
+        md_manager_pair_set_backend(NULL);
+        md_credential_store_destroy(keyring); g_async_queue_unref(scans);
+    }
     g_dbus_connection_unregister_object(fake.bus, fake.registration);
     g_object_unref(fake.bus);
     cleanup(directory);

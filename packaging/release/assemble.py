@@ -188,7 +188,11 @@ def assemble(packages, out):
             'computer, approve clients of a host running there, and show and scan QR codes.\n'
             '- The .deb and .rpm packages can use a signer app on the same computer over D-Bus (NIP-55L), such as '
             'Grotto: `--dbus-signer` or `--auto-signer`. The app asks you once to allow metadesk. This never worked '
-            'in earlier versions.'),
+            'in earlier versions.\n'
+            '- A signer on your phone or another device (NIP-46) can now be paired in both Managers: paste the '
+            'signer’s `bunker://` link, or let it scan a QR code (Flatpak: copy the code). On the command line it is '
+            '`metadesk-host account pair`. Earlier versions could only import a credentials file that no signer '
+            'produces.'),
         'KNOWN_LIMITATIONS': (
             'On Linux, someone at the host has to accept the desktop’s prompt for screen sharing and Wayland control. '
             'Wayland control was tried on a live GNOME 46 desktop only; on Ubuntu 26.04 and Debian 13 the packages '
@@ -197,7 +201,8 @@ def assemble(packages, out):
             'embedded FIPS node has been tested between processes on one machine, through a private relay; meeting '
             'across real home networks and NATs has not been qualified. Its relays must support event expiration '
             '(NIP-40). The Linux host is in the .deb and .rpm only; the AppImage and Flatpaks contain the client. QR '
-            'display and scan are not in the Flatpak Manager. The .rpm has no Manager; use the Flatpak. Discovered relay addresses are checked before use but '
+            'display and scan are not in the Flatpak Manager. Remote signers that ask for approval on a web page '
+            '(`auth_url`) can’t be paired yet. The .rpm has no Manager; use the Flatpak. Discovered relay addresses are checked before use but '
             'not again at connect time. The macOS Manager has not been qualified by hand with real signers, '
             'VoiceOver or keyboard-only use (md-b9zo, md-8xlg, md-wdi3), and the cross-platform end-to-end matrix is '
             'incomplete.'),

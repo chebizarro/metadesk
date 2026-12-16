@@ -18,7 +18,7 @@ Both apps are ad-hoc signed by default; the DMG is unsigned. Expect a separate
 [first-launch approval](https://support.apple.com/en-us/102445) for each downloaded
 app. With ad-hoc signing, expect Keychain access to be tied to the exact Manager
 build that created an item: an update may prompt or refuse access, and you may
-need to re-import pairings. Download approval and Keychain upgrade behavior have
+need to pair remote signers again. Download approval and Keychain upgrade behavior have
 not been tested. Signed on-screen qualification remains open (`md-8xlg`, `md-wdi3`).
 
 In `deps.lock.json`, `type: git` pins the repository URL and full `commit`
