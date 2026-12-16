@@ -10,7 +10,10 @@ an offline help/decode smoke; see `VALIDATION.md` for the exact matrix.
 
 Use a private directory, a clean metadesk export, and complete nostrc source at
 `6f7a8d025768d497bef700fe55eea1c687dac328` (including its pinned submodules if
-using `packaging/linux/build-nostrc.sh`). Never consume a shared build tree.
+using `packaging/linux/build-nostrc.sh`). The embedded FIPS node comes from a
+second nostrc source at its own revision (`NOSTRC_FIPS_REVISION` in
+`.github/workflows/release.yml`), with that revision written to its
+`.nostrc-commit`; see [the native packages](../linux/README.md). Never consume a shared build tree.
 Ubuntu native build dependencies are listed in `packaging/linux/Containerfile.producer`;
 add VAAPI/DRM, NV codec and AMF **headers**, not vendor GPU runtimes. The canonical
 `container` FFmpeg profile is also the Linux portable-image profile; x86_64
@@ -21,6 +24,8 @@ additionally needs oneVPL, ARM64 must not acquire QSV.
 PKG_CONFIG_PATH="$HEADERS/lib/pkgconfig" MD_FFMPEG_CFLAGS="-I$HEADERS/include" \
   sh "$SRC/packaging/ffmpeg/build-minimal-lgpl.sh" container "$FFMPEG_SOURCE" "$FFMPEG_OUT"
 sh "$SRC/packaging/linux/build-nostrc.sh" "$NOSTRC" "$NOSTRC_BUILD" "$NOSTRC_PREFIX"
+sh "$SRC/packaging/linux/build-fipsnode.sh" "$NOSTRC_FIPS" "$NODE_BUILD" "$NODE_PREFIX"
+export MD_FIPSNODE_PREFIX="$NODE_PREFIX"   # build-product.sh refuses to run without it
 export PKG_CONFIG_PATH="$FFMPEG_OUT/install/lib/pkgconfig"
 export LD_LIBRARY_PATH="$FFMPEG_OUT/install/lib:$NOSTRC_PREFIX/lib"
 sh "$SRC/packaging/flatpak/build-product.sh" "$SRC" "$NOSTRC_PREFIX" "$BUILD" "$PREFIX" client
@@ -39,11 +44,28 @@ FUSE mounting must be checked separately on target desktops.
 
 `assemble.py` verifies the exact codec inventory before walking the dependency
 closure, rejects forbidden codecs and system FFmpeg substitution, removes
-producer RPATHs, and records original and packaged DSO hashes in `bundle.json`.
-Its launcher scopes private libraries to this application. SDL2 from the measured
+producer RPATHs, and records original and packaged DSO hashes in `bundle.json`,
+along with the embedded node's nostrc revision (`fips`).
+Its launcher scopes private libraries to this application. Where Ubuntu's
+CA directory is absent it also points the bundled OpenSSL at the system's own
+certificate bundle, unless `SSL_CERT_FILE` or `SSL_CERT_DIR` is already set. SDL2 from the measured
 Ubuntu build is real SDL2 (not the SDL3 compatibility wrapper).
 
+## Embedded FIPS node
+
+The client runs FIPS sessions in its own process with `--fips-mode embedded`
+(see the [README](../../README.md)): no `fipsd`, TUN device or root. The node
+is static code in `libmetadesk`; its notices are in
+`usr/share/licenses/metadesk/`. Its key is an owner-only file outside the
+image, `$XDG_STATE_HOME/metadesk/fips-client/node.key`, so replacing the
+AppImage keeps it. The daemon and `--host` modes work as before.
+
 ## Smoke and compliance
+
+`verify-container.sh` runs the image offline in another distribution and
+requires the client to start its embedded node there
+(`packaging/linux/verify-client-node.sh`).
+
 
 The image carries `usr/libexec/metadesk/{verify-codecs,decode-smoke}` and a
 643-byte synthetic H.264 frame. The latter calls the actual shipped

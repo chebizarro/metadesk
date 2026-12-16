@@ -81,6 +81,15 @@ def assemble(prefix, ffmpeg, output, arch):
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 export LD_LIBRARY_PATH="$root/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# The bundled OpenSSL looks for CA certificates where its own distribution
+# keeps them. Elsewhere, use this system's bundle, so wss:// relays verify.
+if [ -z "${SSL_CERT_FILE:-}${SSL_CERT_DIR:-}" ] && [ ! -e /usr/lib/ssl/certs ]; then
+    for bundle in /etc/ssl/certs/ca-certificates.crt \\
+                  /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem \\
+                  /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem /etc/ssl/cert.pem; do
+        if [ -r "$bundle" ]; then export SSL_CERT_FILE="$bundle"; break; fi
+    done
+fi
 exec "$root/usr/bin/metadesk-client" "$@"
 ''')
     launcher.chmod(0o755)
