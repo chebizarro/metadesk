@@ -46,4 +46,19 @@ class Packaging(unittest.TestCase):
         self.assertNotIn('meson install', '\n'.join(line for line in script.splitlines() if not line.startswith('#')))
         self.assertNotIn('metadesk-host',script)
         self.assertIn('-j2',script)
+    def test_embedded_node_is_required_and_pinned(self):
+        script = (ROOT/'packaging/flatpak/build-product.sh').read_text()
+        self.assertIn('${MD_FIPSNODE_PREFIX:?',script)
+        for option in ('-Dfips_embedded=enabled','-Dfips_embedded_link=static','-Dstorage_profile=portable'):
+            self.assertIn(option,script)
+        mods = {m['name']: m for m in json.loads((ROOT/'packaging/flatpak/modules.json').read_text())['modules']}
+        pin = mods['nostrc-fips']['sources'][0]['commit']
+        # One node revision everywhere; linux.sh checks it again in a release.
+        for path in ('.github/workflows/release.yml','packaging/linux/rpm/metadesk.spec','THIRD_PARTY_NOTICES.md'):
+            self.assertIn(pin,(ROOT/path).read_text(),path)
+        for product in ('Client','Manager'):
+            manifest = json.loads((ROOT/f'packaging/flatpak/org.metadesk.{product}.json').read_text())
+            prefix = manifest['modules'][-1]['build-options']['env']['MD_FIPSNODE_PREFIX']
+            self.assertIn(prefix,mods['nostrc-fips']['build-commands'][-1])
+            self.assertIn(prefix.removeprefix('/app'),manifest['cleanup'])
 if __name__ == '__main__': unittest.main()

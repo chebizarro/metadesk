@@ -92,7 +92,13 @@ exec "$root/usr/bin/metadesk-client" "$@"
     shutil.copy2(ffmpeg / 'COPYING.LGPLv2.1', output / 'usr/share/licenses/FFmpeg-LGPL-2.1.txt')
     (output / 'usr/share/metadesk').mkdir()
     shutil.copy2(HERE / 'tests/frame.h264', output / 'usr/share/metadesk/frame.h264')
-    receipt = {'arch': arch, 'glibc': 'system, not bundled', 'encoders': encoders, 'libraries': records}
+    revision_file = prefix / 'share/metadesk/fipsnode-nostrc-revision'
+    node_revision = revision_file.read_text().strip()
+    if not re.fullmatch(r'[0-9a-f]{40}', node_revision):
+        raise ValueError('build output names no embedded FIPS node revision')
+    shutil.copy2(revision_file, output / 'usr/share/metadesk')
+    receipt = {'arch': arch, 'glibc': 'system, not bundled', 'encoders': encoders, 'libraries': records,
+               'fips': {'embedded_node': 'static in libmetadesk', 'fipsnode_nostrc_revision': node_revision}}
     (output / 'bundle.json').write_text(json.dumps(receipt, indent=2) + '\n')
     final_env = dict(os.environ, LD_LIBRARY_PATH=str(lib))
     for path in (output / 'usr/bin/metadesk-client', output / 'usr/libexec/metadesk/decode-smoke'):

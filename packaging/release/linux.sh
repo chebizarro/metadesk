@@ -154,11 +154,15 @@ build_appimage() {
             packaging/ffmpeg/build-minimal-lgpl.sh container "$work/ffmpeg-source" "$work/ffmpeg"
     fi
     packaging/linux/build-nostrc.sh "$work/nostrc" "$work/nostrc-build" "$work/nostrc-prefix"
+    fetch_fipsnode_source "$work/nostrc-fips"
+    packaging/linux/build-fipsnode.sh "$work/nostrc-fips" "$work/fipsnode-build" "$work/fipsnode-prefix"
     PKG_CONFIG_PATH="$work/ffmpeg/install/lib/pkgconfig" \
         LD_LIBRARY_PATH="$work/ffmpeg/install/lib:$work/nostrc-prefix/lib" \
+        MD_FIPSNODE_PREFIX="$work/fipsnode-prefix" \
         packaging/flatpak/build-product.sh "$src" "$work/nostrc-prefix" "$work/build" "$work/client" client
     packaging/appimage/assemble.py "$work/client" "$work/ffmpeg/install" "$work/AppDir" --arch "$arch"
     reject_codecs "$work/AppDir"
+    jq -e --arg rev "$NOSTRC_FIPS_REVISION" '.fips.fipsnode_nostrc_revision == $rev' "$work/AppDir/bundle.json"
     local lock=$src/packaging/appimage/tools.lock.json
     pin=$(jq -ce --arg suffix "appimagetool-$arch.AppImage" '.[] | select(.url | endswith($suffix))' "$lock")
     locked_download "$pin" "$work/appimagetool"
@@ -184,6 +188,7 @@ build_appimage() {
 
 build_flatpak() {
     [[ $(jq -er '.modules[] | select(.name=="nostrc").sources[0].commit' "$modules") == "$NOSTRC_REVISION" ]]
+    [[ $(jq -er '.modules[] | select(.name=="nostrc-fips").sources[0].commit' "$modules") == "$NOSTRC_FIPS_REVISION" ]]
     flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
     flatpak install --user --noninteractive --no-related flathub org.gnome.Platform//49 org.gnome.Sdk//49
     locked_download "$ffmpeg_pin" "$ffmpeg_archive"
@@ -201,6 +206,9 @@ build_flatpak() {
         local deployed
         deployed=$(flatpak info --user --show-location "$id")/files
         reject_codecs "$deployed"
+        local node_revision
+        node_revision=$(< "$deployed/share/metadesk/fipsnode-nostrc-revision")
+        [[ $node_revision == "$NOSTRC_FIPS_REVISION" ]]
         name=$id-$TAG-$arch.flatpak
         cp "$root/$id.flatpak" "$upload/$name"
         ffmpeg_receipt "$ffmpeg_archive" "$deployed/share/metadesk/ffmpeg-build" "$deployed/share/licenses/ffmpeg" "$name"
@@ -215,9 +223,11 @@ build_flatpak() {
         # Include the frontend module (which also builds the Manager's client).
         # Keep common module records verbatim for the reviewed-source verifier.
         jq -e --slurpfile common "$modules" --rawfile refs "$work/runtime-refs.txt" \
-            --slurpfile libs "$work/libraries.json" --arg app_commit "$(flatpak info --user --show-commit "$id")" '
+            --slurpfile libs "$work/libraries.json" --arg app_commit "$(flatpak info --user --show-commit "$id")" \
+            --arg node "$node_revision" '
             {modules: [.modules[] | if . == "modules.json" then $common[0].modules[] else . end],
-             flatpak_refs:$refs, app_commit:$app_commit, libraries:$libs[0]}
+             flatpak_refs:$refs, app_commit:$app_commit, libraries:$libs[0],
+             fips:{embedded_node:"static in libmetadesk", fipsnode_nostrc_revision:$node}}
             | if all(.modules[]; type == "object") then . else error("unexpanded Flatpak module include") end
             ' "$manifest" > "$work/inventory.json"
         record_asset "$name" "flatpak-$product" "$arch" unsigned "$work/inventory.json"

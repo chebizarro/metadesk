@@ -20,6 +20,7 @@
     "cjson": "c859b25da02955fef659d658b8f324b5cde87be3",
     "jansson": "684e18c927e89615c2d501737e90018f4930d6c5",
     "libb2": "53626fddce753c454a3fea581cbbc7fe9bbcf0bc70416d48fdbbf5d87ef6c72e",
+    "libsodium": "adbdd8f16149e81ac6078a03aca6fc03b592b89ef7b5ed83841c086191be3349",
     "libwebsockets": "4415e84c095857629863804e941b9e1c2e9347ef",
     "libyuv": "0ec9f68d82634f6f3414aaaf780e03f9edf002b3",
     "nostrc": "6f7a8d025768d497bef700fe55eea1c687dac328",

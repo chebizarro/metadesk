@@ -1,14 +1,22 @@
 #!/bin/sh
 # Build only selected frontends, never install a host into the sandbox.
+# The client always carries the embedded FIPS node (md-yqcl.20):
+# MD_FIPSNODE_PREFIX is the output of packaging/linux/build-fipsnode.sh.
 set -eu
 [ "$#" = 5 ] || { echo 'usage: build-product.sh SOURCE NOSTRC_PREFIX NEW_BUILD PREFIX client|manager' >&2; exit 2; }
 src=$(realpath "$1") nostrc=$(realpath "$2") build=$3 prefix=$4 product=$5
 case "$product" in client) client=true; manager=false ;; manager) client=true; manager=true ;; *) exit 2 ;; esac
 [ ! -e "$build" ] || { echo 'build must be new' >&2; exit 2; }
 export PKG_CONFIG_PATH="$nostrc/lib/pkgconfig:$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+: "${MD_FIPSNODE_PREFIX:?the client needs the embedded FIPS node (packaging/linux/build-fipsnode.sh)}"
+# shellcheck source=packaging/linux/fipsnode-prefix.sh
+. "$src/packaging/linux/fipsnode-prefix.sh"
+use_fipsnode_prefix "$MD_FIPSNODE_PREFIX" || exit 2
 meson setup "$build" "$src" --prefix="$prefix" --libdir=lib --buildtype=release \
   -Dclient="$client" -Dmanager="$manager" -Dmanager_qr=disabled -Dsigner_nip5f=true -Dsigner_nip46=true \
+  -Dfips_embedded=enabled -Dfips_embedded_link=static -Dstorage_profile=portable \
   -Dportal_input=disabled -Dnostrc_discovery=installed
+keep_fipsnode_provenance "$build"
 if [ "$manager" = true ]; then
   meson compile -C "$build" -j2 metadesk-manager metadesk-client
 else
@@ -40,6 +48,11 @@ PYCODE
 cc "$src/packaging/appimage/tests/decode-smoke.c" -I"$src/src/core" -L"$prefix/lib" -lmetadesk \
   -Wl,-rpath-link,"$prefix/lib" -o "$prefix/libexec/metadesk/decode-smoke"
 install -m644 "$src/LICENSE" "$src/THIRD_PARTY_NOTICES.md" "$prefix/share/licenses/metadesk/"
+# The node is static code in libmetadesk: its notices and revision travel along.
+for notice in nostrc-fipsnode-LICENSE lwip-COPYING fips-upstream-LICENSE; do
+  install -m644 "$build/fipsnode-provenance/$notice" "$prefix/share/licenses/metadesk/"
+done
+install -Dm644 "$build/fipsnode-provenance/nostrc-revision" "$prefix/share/metadesk/fipsnode-nostrc-revision"
 # Selective staging bypasses Meson's install-time RPATH removal.
 for file in "$prefix/bin/metadesk-$product" "$prefix/libexec/metadesk/verify-codecs" "$prefix/libexec/metadesk/decode-smoke" "$prefix"/lib/libmetadesk.so.* "$prefix"/lib/libnostr-json.so.*; do
   [ -L "$file" ] || patchelf --remove-rpath "$file"

@@ -21,6 +21,7 @@ FLATPAK = {
     'libnsync_cpp': ('nsync', 'Apache-2.0'), 'libwebsockets': ('libwebsockets', 'MIT'),
     'libyuv': ('libyuv', 'BSD-3-Clause'), 'libnostr-json': ('nostrc', 'MIT'),
     'libvpl': ('onevpl', 'MIT'),
+    'libsodium': ('libsodium', 'ISC'),  # for the embedded FIPS node (md-yqcl.20)
 }
 DMG = {
     'libSDL2-2.0': ('sdl2', 'Zlib'), 'libcjson': ('cjson', 'MIT'), 'libcrypto': ('openssl', 'Apache-2.0'),

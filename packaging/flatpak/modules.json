@@ -148,6 +148,24 @@
       ]
     },
     {
+      "name": "libsodium",
+      "post-install": [
+        "install -Dm644 \"$FLATPAK_BUILDER_BUILDDIR/LICENSE\" /app/share/licenses/libsodium/LICENSE"
+      ],
+      "buildsystem": "autotools",
+      "sources": [
+        {
+          "type": "archive",
+          "url": "https://download.libsodium.org/libsodium/releases/libsodium-1.0.22.tar.gz",
+          "sha256": "adbdd8f16149e81ac6078a03aca6fc03b592b89ef7b5ed83841c086191be3349",
+          "archive-type": "tar-gzip"
+        }
+      ],
+      "config-opts": [
+        "--disable-static"
+      ]
+    },
+    {
       "name": "libyuv",
       "post-install": [
         "install -Dm644 \"$FLATPAK_BUILDER_BUILDDIR/LICENSE\" /app/share/licenses/libyuv/LICENSE",
@@ -312,6 +330,33 @@
           "url": "https://github.com/chebizarro/nostrc.git",
           "commit": "6f7a8d025768d497bef700fe55eea1c687dac328",
           "disable-submodules": true
+        }
+      ]
+    },
+    {
+      "name": "nostrc-fips",
+      "buildsystem": "simple",
+      "build-options": {
+        "cflags": "-I/app/include",
+        "ldflags": "-L/app/lib",
+        "env": {
+          "CMAKE_PREFIX_PATH": "/app",
+          "LIBRARY_PATH": "/app/lib"
+        }
+      },
+      "build-commands": [
+        "git rev-parse HEAD > .nostrc-commit",
+        "sh build-fipsnode.sh \"$PWD\" \"$PWD/_node\" /app/lib/metadesk-fipsnode"
+      ],
+      "sources": [
+        {
+          "type": "git",
+          "url": "https://github.com/chebizarro/nostrc.git",
+          "commit": "0d990723e4448b36de175f4e317ad2b772ca161d"
+        },
+        {
+          "type": "file",
+          "path": "../linux/build-fipsnode.sh"
         }
       ]
     },

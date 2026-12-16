@@ -24,6 +24,7 @@
     "/lib/*.a",
     "/lib/cmake",
     "/lib/metadesk-nostrc",
+    "/lib/metadesk-fipsnode",
     "/share/man",
     "/share/aclocal",
     "/lib/*.la",
@@ -64,7 +65,8 @@
         "cxxflags": "-I/app/include",
         "ldflags": "-L/app/lib",
         "env": {
-          "LIBRARY_PATH": "/app/lib"
+          "LIBRARY_PATH": "/app/lib",
+          "MD_FIPSNODE_PREFIX": "/app/lib/metadesk-fipsnode"
         }
       }
     }
