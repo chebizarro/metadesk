@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=Metadesk
+Name=Metadesk Manager
 Comment=Review desktop access, manage clients and signer accounts
 Exec=metadesk-manager
-Icon=preferences-desktop-remote-desktop
+Icon=org.metadesk.Manager
 Terminal=false
 Categories=Network;RemoteAccess;
 StartupNotify=true

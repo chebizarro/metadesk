@@ -8,17 +8,17 @@ on:
       tag:
         description: Draft release name (this does not create a Git tag)
         type: string
-        default: v0.1.0-alpha.5
+        default: v0.1.0-alpha.6
 
 permissions:
   contents: read
 
 concurrency:
-  group: metadesk-release-${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v0.1.0-alpha.5' }}
+  group: metadesk-release-${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v0.1.0-alpha.6' }}
   cancel-in-progress: false
 
 env:
-  TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v0.1.0-alpha.5' }}
+  TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v0.1.0-alpha.6' }}
   PUBLISH: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
   NOSTRC_REVISION: 6f7a8d025768d497bef700fe55eea1c687dac328
   # nostrc revision of the embedded FIPS node (libfipsnode); see packaging/linux/README.md.

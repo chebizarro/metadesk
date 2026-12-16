@@ -9,14 +9,16 @@ mkdir "$work"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update --error-on=any
 # shellcheck disable=SC2046 # a list of package names
-apt-get install -y --no-install-recommends git python3 dpkg-dev lintian $(cat "$src/packaging/linux/debian/build-packages.txt")
+apt-get install -y --no-install-recommends git python3 dpkg-dev lintian \
+    libgtk-4-dev libadwaita-1-dev libgdk-pixbuf-2.0-dev libqrencode-dev libzbar-dev \
+    $(cat "$src/packaging/linux/debian/build-packages.txt")
 # The checkout belongs to the caller, not to this root.
 git config --global --add safe.directory '*'
 linux=$src/packaging/linux
 "$linux/build-nostrc.sh" "$nostrc" "$work/nostrc-build"
 "$linux/static-json.py" "$work/nostrc-build" "$work/nostrc-static"
 "$linux/build-fipsnode.sh" "$fips" "$work/fipsnode-build" "$work/fipsnode-prefix"
-MD_FIPSNODE_PREFIX="$work/fipsnode-prefix" \
+MD_NATIVE_MANAGER=true MD_FIPSNODE_PREFIX="$work/fipsnode-prefix" \
     "$linux/build.sh" native "$src" "$nostrc" "$work/nostrc-static" "$work/build"
 "$linux/produce.py" native "$src" "$work/build" "$nostrc" "$work/native" --fipsnode-revision "$fips_rev"
 "$linux/debian/build-deb.sh" "$work/native/tree" "$version" "$work/deb"

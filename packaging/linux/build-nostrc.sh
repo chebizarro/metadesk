@@ -26,4 +26,5 @@ cmake -S "$src" -B "$out" -G 'Unix Makefiles' \
   -DBUILD_LIBMARMOT=OFF -DBUILD_LIBPORTHOME=OFF -DBUILD_LIBVAULT=OFF \
   -DBUILD_LIBVAULT_MARMOT=OFF -DBUILD_MARMOT_GOBJECT=OFF -DSIGNET_ENABLE=OFF -DENABLE_NIP78=ON
 cmake --build "$out" -j2 --target nostr nostr_json go_fiber nostr_nip44_core \
-  nostr_nip46_core nostr_nip5f_core nip04 nip19 nostr_nip51_core nostr_nip78_core nostr_nip98 nip11 nostr_nip17_core nip05 nip65
+  nostr_nip46_core nostr_nip5f_core nip04 nip19 nostr_nip51_core nostr_nip78_core nostr_nip98 nip11 nostr_nip17_core nip05 nip65 \
+  nostr_nip55l_core nip06 nostr_nip49_core nostr_nip49_glib gnostr-secret

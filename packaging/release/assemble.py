@@ -14,7 +14,8 @@ import source_offers
 from datetime import datetime, timezone
 
 TEMPLATE = Path(__file__).resolve().parents[1] / 'RELEASE_NOTES_TEMPLATE.md'
-DEBS = ('deb-ubuntu24.04', 'deb-ubuntu26.04', 'deb-debian13')
+DEBS = tuple(f'deb-{distro}{package}' for distro in ('ubuntu24.04', 'ubuntu26.04', 'debian13')
+             for package in ('', '-manager'))
 MATRIX = {(platform, arch) for platform in (*DEBS, 'rpm', 'appimage', 'flatpak-Client', 'flatpak-Manager')
           for arch in ('x86_64', 'aarch64')} | {('dmg', 'arm64')}
 NATIVE = {*DEBS, 'rpm'}
@@ -182,22 +183,11 @@ def assemble(packages, out):
     replacements = {
         'VERSION': version, 'DATE': now.date().isoformat(),
         'USER_VISIBLE_CHANGES': (
-            'FIPS sessions without a separate daemon: host and client now carry nostrc’s FIPS node in their own '
-            'process. With `--fips-mode embedded --fips-stun stun:HOST:PORT` they need no `fipsd`, TUN device or '
-            'administrator rights, and find each other through the Nostr relays you already use. `--fips-mode auto` '
-            'uses a running daemon if there is one. The daemon stays the default, and daemon and direct TCP '
-            'connections work as before.\n'
-            '- Native host and client packages for Ubuntu 26.04 and Debian 13, beside Ubuntu 24.04 and Fedora 44.\n'
-            '- The Linux host can be controlled in Wayland sessions on desktops whose portal offers remote control '
-            '(RemoteDesktop version 2, as in GNOME 46), after someone accepts the prompt. Earlier packages were built '
-            'without that support and were view-only there.\n'
-            '- `install.sh` installs the right package for your system.\n'
-            '- The AppImage client connects to `wss://` relays on distributions other than Ubuntu; earlier ones '
-            'rejected every certificate there.\n'
-            '- Linux packages now carry the pre-release in their version (`0.1.0~alpha.5`), so `apt` and `dnf` see '
-            'later updates. Versions up to alpha.4 were all `0.1.0-1`, which sorts after this one: use `install.sh`, '
-            'or allow the downgrade once.\n'
-            '- Both Flatpaks use the GNOME 51 runtime; GNOME 49 is no longer supported.'),
+            'The Linux Manager is now also a normal package, `metadesk-manager`, for Ubuntu 24.04, Ubuntu 26.04 and '
+            'Debian 13: `install.sh --manager` installs it there. Unlike the Flatpak it can use signers on the same '
+            'computer, approve clients of a host running there, and show and scan QR codes.\n'
+            '- The .deb and .rpm packages include the D-Bus signer (NIP-55L). In earlier ones `--dbus-signer` '
+            'stopped with “not compiled”.'),
         'KNOWN_LIMITATIONS': (
             'On Linux, someone at the host has to accept the desktop’s prompt for screen sharing and Wayland control. '
             'Wayland control was tried on a live GNOME 46 desktop only; on Ubuntu 26.04 and Debian 13 the packages '
@@ -206,7 +196,7 @@ def assemble(packages, out):
             'embedded FIPS node has been tested between processes on one machine, through a private relay; meeting '
             'across real home networks and NATs has not been qualified. Its relays must support event expiration '
             '(NIP-40). The Linux host is in the .deb and .rpm only; the AppImage and Flatpaks contain the client. QR '
-            'display and scan are not in the Flatpak Manager. Discovered relay addresses are checked before use but '
+            'display and scan are not in the Flatpak Manager. The .rpm has no Manager; use the Flatpak. Discovered relay addresses are checked before use but '
             'not again at connect time. The macOS Manager has not been qualified by hand with real signers, '
             'VoiceOver or keyboard-only use (md-b9zo, md-8xlg, md-wdi3), and the cross-platform end-to-end matrix is '
             'incomplete.'),

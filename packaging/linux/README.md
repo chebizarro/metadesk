@@ -8,16 +8,19 @@ here. Do not substitute distro FFmpeg into a production OCI tree.
 
 ## Optional Manager in native packages
 
-The default native artifact remains host + client. Set `MD_NATIVE_MANAGER=true`
-for `build.sh native` to also stage the GTK Manager and its desktop file.
-Debian dependency generation scans that executable when present; install
+Release `.deb` builds (`debian/build-in-container.sh`) set
+`MD_NATIVE_MANAGER=true`, so `build.sh native` also stages the GTK Manager, and
+`debian/build-deb.sh` puts it in a second package, `metadesk-manager`. That one
+depends on exactly the `metadesk` it was built with, because it uses private
+interfaces of `libmetadesk`; the host and client need no GTK. Without the
+variable the artifact is host + client only. The Manager needs
 `libgtk-4-dev libadwaita-1-dev libgdk-pixbuf-2.0-dev libqrencode-dev libzbar-dev`
 on the build system. RPM builders use `--with manager` (the spec declares the
 pkg-config dependencies and RPM derives runtime dependencies). For a signed
 Arch-native archive that includes the Manager, set `_with_manager=true` in the
 AUR template; packaging rejects a mismatch between the archive and that list.
 `xdotool` is only for native keyboard smoke tests; it is not a runtime package
-dependency. The separate Manager Flatpak includes its own video client but
+dependency. The release RPM has no Manager yet (`md-hc59`). The separate Manager Flatpak includes its own video client but
 omits QR support pending `md-rvu4`; it does not start a host.
 
 ## Inputs and ownership

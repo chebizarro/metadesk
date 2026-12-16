@@ -13,12 +13,15 @@ case "$mode" in
     # Without libei a host cannot be controlled in a Wayland session. Left on
     # auto, a producer that lacks it would drop that without a word.
     portal_input=enabled
+    # The session's D-Bus signer (Grotto and others).
+    nip55l=true
     manager=${MD_NATIVE_MANAGER:-false}
     case "$manager" in true|false) ;; *) exit 2 ;; esac
     ;;
   oci) prefix=/opt/metadesk; libdir=lib; client=false; native_rpath=false
     storage=portable
     portal_input=auto
+    nip55l=false
     : "${MD_FFMPEG_PREFIX:?OCI requires private minimal LGPL FFmpeg}"
     export PKG_CONFIG_PATH="$MD_FFMPEG_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
     export LD_LIBRARY_PATH="$MD_FFMPEG_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -56,7 +59,7 @@ elif [ "$mode" = native ]; then
     echo 'native packages need MD_FIPSNODE_PREFIX (packaging/linux/build-fipsnode.sh)' >&2; exit 2
 fi
 meson setup "$build" "$src" --prefix="$prefix" --libdir="$libdir" \
-  --buildtype=release -Dclient="$client" -Dmanager="$manager" -Dsigner_nip5f=true -Dsigner_nip46=true \
+  --buildtype=release -Dclient="$client" -Dmanager="$manager" -Dsigner_nip5f=true -Dsigner_nip46=true -Dsigner_nip55l="$nip55l" \
   -Dfips_embedded="$fips" -Dfips_embedded_link=static -Dportal_input="$portal_input" \
   -Dlinux_package_rpath="$native_rpath" -Dstorage_profile="$storage" -Dnostrc_discovery=build-tree -Dnostrc_root="$nostrc" -Dnostrc_build_dir="$nb"
 # produce.py takes the node's revision and notices from what this leaves.

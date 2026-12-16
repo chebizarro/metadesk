@@ -135,6 +135,11 @@ def main():
         # own glib trigger compiles it when the package is installed.
         schemas = prefix / 'share/glib-2.0/schemas'
         schemas.mkdir(parents=True)
+        assets = src / 'packaging/flatpak/assets'
+        for name, where in (('org.metadesk.Manager.svg', 'icons/hicolor/scalable/apps'),
+                            ('org.metadesk.Manager.metainfo.xml', 'metainfo')):
+            (prefix / 'share' / where).mkdir(parents=True)
+            shutil.copy2(assets / name, prefix / 'share' / where / name)
         shutil.copy2(installed / 'share/glib-2.0/schemas/org.metadesk.Manager.gschema.xml', schemas)
     for name in names:
         shutil.copy2(installed / 'bin' / name, prefix / 'bin' / name)

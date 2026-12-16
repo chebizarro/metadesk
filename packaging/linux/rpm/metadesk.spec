@@ -105,6 +105,8 @@ LD_LIBRARY_PATH="../native-output/tree/usr/lib/metadesk" ../native-output/tree/u
 %if %{with manager}
 /usr/bin/metadesk-manager
 /usr/share/applications/org.metadesk.Manager.desktop
+/usr/share/icons/hicolor/scalable/apps/org.metadesk.Manager.svg
+/usr/share/metainfo/org.metadesk.Manager.metainfo.xml
 /usr/share/glib-2.0/schemas/org.metadesk.Manager.gschema.xml
 %endif
 /usr/lib/metadesk/

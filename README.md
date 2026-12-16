@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/chebizarro/metadesk/master/install.
 | other Linux with glibc 2.39 or newer | client only, in `~/.local` | nothing |
 | macOS 13 or newer, Apple silicon | `Metadesk.app` and `Metadesk Manager.app` | nothing |
 
-To pass options, add them after `sh -s --`: `--dry-run` only says what it would do, `--portable` installs just the client without root on any Linux, `--manager` adds the graphical Manager on Linux (a Flatpak), `--version TAG` picks a release; `--help` lists the rest. Run it again to update. Downloads are checked against the release's `SHA256SUMS`. The packages are pre-releases and not signed. There is no Windows or Intel Mac package yet.
+To pass options, add them after `sh -s --`: `--dry-run` only says what it would do, `--portable` installs just the client without root on any Linux, `--manager` adds the graphical Manager on Linux (the `metadesk-manager` package on Ubuntu and Debian, a Flatpak elsewhere), `--version TAG` picks a release; `--help` lists the rest. Run it again to update. Downloads are checked against the release's `SHA256SUMS`. The packages are pre-releases and not signed. There is no Windows or Intel Mac package yet.
 
 ## Architecture
 

@@ -52,13 +52,16 @@ build_deb() {
     docker run --rm -e SOURCE_DATE_EPOCH -v "$src:/src:ro" -v "$work:/work" "$image" \
         /src/packaging/linux/debian/build-in-container.sh /src /work/nostrc /work/nostrc-fips \
         "$NOSTRC_FIPS_REVISION" "$package_version-1~$distro" /work/deb-build
-    local deb=("$work/deb-build/deb/"*.deb) name
-    [[ ${#deb[@]} == 1 && -f ${deb[0]} ]]
+    local deb=("$work/deb-build/deb/"metadesk_*.deb) manager=("$work/deb-build/deb/"metadesk-manager_*.deb) name
+    [[ ${#deb[@]} == 1 && -f ${deb[0]} && ${#manager[@]} == 1 && -f ${manager[0]} ]]
     dpkg-deb -x "${deb[0]}" "$work/deb-payload"
+    dpkg-deb -x "${manager[0]}" "$work/manager-payload"
+    reject_codecs "$work/manager-payload"
     reject_codecs "$work/deb-payload"
     [[ -z $(find "$work/deb-payload" -iname 'libavcodec*' -o -iname 'libavutil*') ]]
     mkdir "$work/native-smoke"
     cp "${deb[0]}" "$work/native-smoke/metadesk.deb"
+    cp "${manager[0]}" "$work/native-smoke/metadesk-manager.deb"
     docker run --rm -v "$work/native-smoke:/packages:ro" "$image" sh -ec '
         apt-get update --error-on=any
         apt-get install -y --no-install-recommends /packages/metadesk.deb
@@ -70,7 +73,18 @@ build_deb() {
         # far as wanting a signer; a build without the node refuses the mode.
         metadesk-host --no-capture --no-input --fips-mode embedded --fips-stun stun:192.0.2.1:3478 > /tmp/embedded 2>&1 || true
         grep -F "requires a signer" /tmp/embedded
-        if grep -F "no embedded FIPS node" /tmp/embedded; then exit 1; fi'
+        if grep -F "no embedded FIPS node" /tmp/embedded; then exit 1; fi
+        # No bus and no signer here: reaching for one is enough (md-6o3k).
+        timeout 30 metadesk-host --no-capture --no-input --dbus-signer > /tmp/dbus 2>&1 || true
+        grep -F "NIP-55L" /tmp/dbus
+        if grep -F "not compiled" /tmp/dbus; then exit 1; fi
+        # The host alone needs no GTK; the Manager is its own package.
+        if dpkg-query -W libgtk-4-1 2>/dev/null; then exit 1; fi
+        apt-get install -y --no-install-recommends /packages/metadesk-manager.deb
+        metadesk-manager --help
+        ldd /usr/bin/metadesk-manager > /tmp/closure
+        if grep "not found" /tmp/closure; then exit 1; fi
+        test -s /usr/share/glib-2.0/schemas/gschemas.compiled'
     # Named for the release: GitHub rewrites the "~" of a package file name.
     name=metadesk-$TAG-$distro-$(dpkg-deb -f "${deb[0]}" Architecture).deb
     dpkg-deb -f "${deb[0]}" Depends > "$work/requires.txt"
@@ -78,6 +92,12 @@ build_deb() {
         "$work/deb-payload/usr/share/metadesk/metadesk-bundle.json" > "$work/inventory.json"
     cp "${deb[0]}" "$upload/$name"
     record_asset "$name" "$format" "$arch" unsigned "$work/inventory.json"
+    name=metadesk-manager-${name#metadesk-}
+    dpkg-deb -f "${manager[0]}" Depends > "$work/requires.txt"
+    jq --rawfile requires "$work/requires.txt" '.system_dependencies = $requires' \
+        "$work/inventory.json" > "$work/manager-inventory.json"
+    cp "${manager[0]}" "$upload/$name"
+    record_asset "$name" "$format-manager" "$arch" unsigned "$work/manager-inventory.json"
 }
 
 build_rpm() {
