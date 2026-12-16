@@ -30,7 +30,12 @@ NOSTRC_TEST_ISOLATION=1 DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent \
 
 The tests use deterministic keys and loopback signer fixtures, not a live
 signer, desktop session, or user keyring. `NOSTRC_TEST_ISOLATION=1` prevents
-nostrc's key-store fallback from consulting the user's store.
+nostrc's key-store fallback from consulting the user's store. The NIP-55L test
+starts its own `dbus-daemon` with a stand-in signer.
+
+Do not call nostrc's `nostr_nip55l_*` functions for this backend: they are the
+signer daemon's own core and read the private key in-process (md-e1yo). Results
+for NIP-55L recorded below before 2026-12-16 tested that path.
 
 ## Dependency discovery
 
@@ -43,11 +48,10 @@ target include directories so they win over unrelated system headers.
 | Option | nostrc targets beyond the common core | System dependencies |
 | --- | --- | --- |
 | `signer_nip46` | `nostr_nip46_core`, `nip04` | Jansson |
-| `signer_nip55l` | `nostr_nip55l_core`, `nip04`, `nip06`, `nostr_nip49_glib`, `nostr_nip49_core` (also common `nip19`/NIP-44) | GIO >= 2.76, libsodium; Security + CoreFoundation on macOS; libsecret-1 + `gnostr-secret` on Linux |
+| `signer_nip55l` | none: a D-Bus client of the session's `org.nostr.Signer` | GIO >= 2.76; `dbus-daemon` for its test |
 | `signer_nip5f` | `nostr_nip5f_core` (also common `nip19`/NIP-44) | common core dependencies |
 
-For Linux, `gnostr-secret` can also come from
-`nostrc_build_dir/gnome/seahorse`. Missing archives produce a configure error
+Missing archives produce a configure error
 naming the nostrc target to build. Build missing targets with
 `cmake --build /path/to/nostrc/_build --target <target> --parallel 2`.
 

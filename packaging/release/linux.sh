@@ -74,10 +74,9 @@ build_deb() {
         metadesk-host --no-capture --no-input --fips-mode embedded --fips-stun stun:192.0.2.1:3478 > /tmp/embedded 2>&1 || true
         grep -F "requires a signer" /tmp/embedded
         if grep -F "no embedded FIPS node" /tmp/embedded; then exit 1; fi
-        # No bus and no signer here: reaching for one is enough (md-6o3k).
+        # No bus here: proof that it looks for one is enough (md-e1yo).
         timeout 30 metadesk-host --no-capture --no-input --dbus-signer > /tmp/dbus 2>&1 || true
-        grep -F "NIP-55L" /tmp/dbus
-        if grep -F "not compiled" /tmp/dbus; then exit 1; fi
+        grep -F "no session bus" /tmp/dbus
         # The host alone needs no GTK; the Manager is its own package.
         if dpkg-query -W libgtk-4-1 2>/dev/null; then exit 1; fi
         apt-get install -y --no-install-recommends /packages/metadesk-manager.deb
@@ -139,8 +138,7 @@ build_rpm() {
         grep -F "requires a signer" /tmp/embedded
         if grep -F "no embedded FIPS node" /tmp/embedded; then exit 1; fi
         timeout 30 metadesk-host --no-capture --no-input --dbus-signer > /tmp/dbus 2>&1 || true
-        grep -F "NIP-55L" /tmp/dbus
-        if grep -F "not compiled" /tmp/dbus; then exit 1; fi'
+        grep -F "no session bus" /tmp/dbus'
     name=$(basename "${rpm[0]}")
     [[ $name =~ \.fc([0-9]+)\. ]]
     name=metadesk-$TAG-fedora${BASH_REMATCH[1]}-$arch.rpm

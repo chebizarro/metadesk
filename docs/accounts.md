@@ -19,7 +19,8 @@ metadesk-host account remove nip55l PUBKEY
 
 Adding metadata does not contact a signer. Binding requires the backend to be
 available and verifies its live public key against the selected account.
-`nip55l` and `nip5f` use the signer's default local endpoint. They never delete
+`nip55l` and `nip5f` use the signer's default local endpoint. With `nip55l` the
+signer app asks once to allow metadesk, for exactly the bound key. They never delete
 signer-held keys. Real remote/local transports require the corresponding build
 options; direct-key and custom-backend core tests do not.
 

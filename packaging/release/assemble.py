@@ -186,8 +186,9 @@ def assemble(packages, out):
             'The Linux Manager is now also a normal package, `metadesk-manager`, for Ubuntu 24.04, Ubuntu 26.04 and '
             'Debian 13: `install.sh --manager` installs it there. Unlike the Flatpak it can use signers on the same '
             'computer, approve clients of a host running there, and show and scan QR codes.\n'
-            '- The .deb and .rpm packages include the D-Bus signer (NIP-55L). In earlier ones `--dbus-signer` '
-            'stopped with “not compiled”.'),
+            '- The .deb and .rpm packages can use a signer app on the same computer over D-Bus (NIP-55L), such as '
+            'Grotto: `--dbus-signer` or `--auto-signer`. The app asks you once to allow metadesk. This never worked '
+            'in earlier versions.'),
         'KNOWN_LIMITATIONS': (
             'On Linux, someone at the host has to accept the desktop’s prompt for screen sharing and Wayland control. '
             'Wayland control was tried on a live GNOME 46 desktop only; on Ubuntu 26.04 and Debian 13 the packages '
