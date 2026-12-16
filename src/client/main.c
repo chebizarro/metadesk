@@ -83,6 +83,7 @@ static void *signal_waiter(void *unused) {
     WaitForSingleObject(g_signal_event, INFINITE);
 #endif
     g_running = 0;
+    md_signer_cancel_connect(); /* may be waiting for the user's approval */
     go_channel_close(g_shutdown_ch);
     return NULL;
 }

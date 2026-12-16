@@ -568,28 +568,10 @@ if enable_nip46
   signer_c_args += '-DMD_SIGNER_ENABLE_NIP46'
 endif
 if enable_nip55l
-  _signer_components += {
-    'nip55l' : ['nostr_nip55l_core'],
-    'nip04' : ['nip04'],
-    'nip06' : ['nip06'],
-    'nip49' : ['nostr_nip49_glib', 'nostr_nip49_core'],
-  }
-  core_deps += [dependency('gio-2.0', version : '>=2.76'),
-                dependency('libsodium', required : true)]
-  if host_os == 'darwin'
-    core_deps += dependency('appleframeworks', modules : ['Security', 'CoreFoundation'])
-  elif host_os == 'linux'
-    core_deps += dependency('libsecret-1', required : true)
-    _secret_lib = cc.find_library('gnostr-secret', dirs : _sys_lib_dirs, required : false)
-    if not _secret_lib.found() and _nostrc_build != ''
-      _secret_lib = cc.find_library('gnostr-secret',
-        dirs : [_nostrc_build / 'gnome' / 'seahorse'], required : false)
-    endif
-    if not _secret_lib.found()
-      error('NIP-55L needs gnostr-secret. Build the nostrc gnostr-secret target or install it.')
-    endif
-    core_deps += _secret_lib
-  endif
+  # A D-Bus client of the session's signer; the key never enters metadesk, so
+  # none of nostrc's signer (nip55l, key storage) is linked.
+  dep_gio = dependency('gio-2.0', version : '>=2.76')
+  core_deps += dep_gio
   signer_c_args += '-DMD_SIGNER_ENABLE_NIP55L'
 endif
 if enable_nip5f
@@ -646,7 +628,6 @@ _signer_apis = {
   'nip46' : ['nostr_nip46_core', ['nostr_nip46_client_sign_event',
     'nostr_nip46_bunker_set_request_handler', 'nostr_nip46_bunker_set_transport_key',
     'nostr_nip46_bunker_request_complete']],
-  'nip55l' : ['nostr_nip55l_core', ['nostr_nip55l_sign_event_json']],
   'nip5f' : ['nostr_nip5f_core', ['nostr_nip5f_client_sign_event', 'nostr_nip5f_server_start']],
 }
 foreach _component, _api : _signer_apis
@@ -682,9 +663,6 @@ endif
 # Also consumed by the backend-specific integration tests below.
 if enable_nip46
   dep_nip46 = _signer_libraries['nostr_nip46_core']
-endif
-if enable_nip55l
-  dep_nip55l = _signer_libraries['nostr_nip55l_core']
 endif
 if enable_nip5f
   dep_nip5f = _signer_libraries['nostr_nip5f_core']
@@ -815,6 +793,10 @@ elif host_os == 'darwin'
   core_deps += dependency('appleframeworks', modules : ['Security', 'CoreFoundation'])
 elif host_os == 'windows'
   core_deps += cc.find_library('crypt32', required : true)
+endif
+
+if enable_nip55l
+  core_sources += files('src/core/signer_nip55l.c')
 endif
 
 # Append platform HAL backend sources
@@ -1523,13 +1505,16 @@ if enable_nip5f
 endif
 
 if enable_nip55l
-  dep_nip19_test = dep_nip19
   test_signer_nip55l = executable('test_signer_nip55l',
     files('tests/test_signer_nip55l.c'),
-    dependencies : [dep_metadesk, dep_nip55l, dep_nip19_test],
-    c_args : ['-DMD_SIGNER_ENABLE_NIP55L'],
+    dependencies : [dep_metadesk, dep_nip19, dep_gio],
   )
-  test('NIP-55L signer integration', test_signer_nip55l)
+  # Starts its own bus and signer; never the desktop's.
+  if find_program('dbus-daemon', required : false).found()
+    test('NIP-55L signer integration', test_signer_nip55l)
+  else
+    message('NIP-55L signer test unavailable: install dbus-daemon')
+  endif
 endif
 
 if enable_nip46

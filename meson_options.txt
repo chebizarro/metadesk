@@ -17,7 +17,7 @@ option('manager_qr', type : 'feature', value : 'auto',
 option('signer_nip46', type : 'boolean', value : false,
        description : 'Enable NIP-46 Nostr Connect remote signer backend (requires nostr_nip46_core, NIP-04 and Jansson)')
 option('signer_nip55l', type : 'boolean', value : false,
-       description : 'Enable NIP-55L D-Bus local signer backend (requires nostr_nip55l_core, NIP-04/06/19/49, GIO and platform key storage)')
+       description : 'Enable NIP-55L D-Bus local signer backend (a client of org.nostr.Signer; requires GIO)')
 option('signer_nip5f', type : 'boolean', value : false,
        description : 'Enable NIP-5F Unix socket signer backend (requires nostr_nip5f_core)')
 option('nostrc_discovery', type : 'combo', choices : ['auto', 'installed', 'build-tree'], value : 'auto',

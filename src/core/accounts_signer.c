@@ -43,7 +43,7 @@ int md_accounts_connect_signer(MdSignerType type, const char *pubkey,
         return MD_ACCOUNTS_INVALID;
     MdSigner *s = NULL;
     switch (type) {
-    case MD_SIGNER_NIP55L: s = md_signer_create_nip55l(); break;
+    case MD_SIGNER_NIP55L: s = md_signer_create_nip55l_for(pubkey); break;
     case MD_SIGNER_NIP5F: s = md_signer_create_nip5f(NULL); break;
     case MD_SIGNER_NIP46: {
 #ifdef MD_SIGNER_ENABLE_NIP46

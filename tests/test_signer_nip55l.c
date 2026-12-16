@@ -1,378 +1,445 @@
 /*
- * test_signer_nip55l.c — NIP-55L signer backend integration tests.
+ * test_signer_nip55l.c — the NIP-55L backend against a stand-in signer.
  *
- * Tests the MdSigner NIP-55L backend by setting NOSTR_SIGNER_SECKEY_HEX
- * env var — the nostrc signer_ops resolve the key from the environment
- * without needing a D-Bus daemon. This exercises the full vtable path.
- *
- * Tests:
- *   1. Create + destroy lifecycle
- *   2. get_pubkey returns hex (not npub)
- *   3. sign_event returns full signed JSON
- *   4. nip44 encrypt/decrypt roundtrip
- *   5. Type and state checks
- *   6. Error handling (no key available)
- *   7. Stateless nature (multiple creates share same key)
- *
- * Requires: -DMD_SIGNER_ENABLE_NIP55L + libnostr-nip55l linked
+ * A private dbus-daemon without service activation; a thread on it owns
+ * org.nostr.Signer and follows the contract of nostrc's org.nostr.Signer.xml.
+ * Never the desktop bus, the user's signer or keyring. The stand-in holds two
+ * throwaway keys.
  */
 #include "signer.h"
 
+#include <gio/gio.h>
+#include <glib/gstdio.h>
 #include <nostr-keys.h>
+#include <nostr-utils.h>
+#include <nostr/nip19/nip19.h>
 
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "md_test.h"
-/* ── Test key (deterministic) ────────────────────────────────── */
-static const char *TEST_SK =
-    "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3";
 
-/* Helper: set the env key for NIP-55L resolution */
-static void set_test_key(void) {
-    setenv("NOSTR_SIGNER_SECKEY_HEX", TEST_SK, 1);
+static const char *const SECRETS[2] = {
+    "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3",
+    "b4b147bc522828731f1a016bfa72c073a012fce3c9debc1896eec0da7a5c7d0c",
+};
+
+static const char XML[] =
+    "<node><interface name='org.nostr.Signer'>"
+    "<method name='EnableTypedApprovalErrors'/>"
+    "<method name='GetPublicKey'><arg type='s' direction='out'/></method>"
+    "<method name='SignEvent'><arg type='s' direction='in'/><arg type='s' direction='in'/>"
+    "<arg type='s' direction='in'/><arg type='s' direction='out'/></method>"
+    "<method name='NIP44Encrypt'><arg type='s' direction='in'/><arg type='s' direction='in'/>"
+    "<arg type='s' direction='in'/><arg type='s' direction='out'/></method>"
+    "<method name='NIP44Decrypt'><arg type='s' direction='in'/><arg type='s' direction='in'/>"
+    "<arg type='s' direction='in'/><arg type='s' direction='out'/></method>"
+    "<method name='RequestPermissions'><arg type='aa{sv}' direction='in'/>"
+    "<arg type='a{sv}' direction='in'/><arg type='a{sv}' direction='out'/></method>"
+    "</interface></node>";
+
+/* Shared between the test and the service thread, under `mu`. */
+static struct {
+    GMutex mu;
+    GCond changed;
+    int active;             /* the signer's default key                     */
+    int sign_with;          /* >= 0: misbehave, sign with this key instead  */
+    bool legacy;            /* no RequestPermissions                        */
+    const char *fail;       /* answer gated calls with this error           */
+    bool hold;              /* leave gated calls waiting, as a prompt does  */
+    int held, typed, permission_requests;
+    char *asked;            /* "type[:kind] ..." of the last request        */
+    char *reason;
+} fake;
+
+typedef struct {
+    char *address;
+    GMainLoop *loop;
+    GMainContext *context;
+    GThread *thread;
+    GMutex mu;
+    GCond ready;
+    bool up;
+    MdSigner *keys[2];
+    char *hex[2], *npub[2];
+} Service;
+
+static int identity_index(Service *sv, const char *selector) {
+    if (!*selector) return fake.active;
+    for (int i = 0; i < 2; ++i)
+        if (!strcmp(selector, sv->hex[i]) || !strcmp(selector, sv->npub[i])) return i;
+    return -1;
 }
 
-static void clear_test_key(void) {
-    unsetenv("NOSTR_SIGNER_SECKEY_HEX");
+static void refuse(GDBusMethodInvocation *call, const char *name) {
+    g_autofree char *full = g_strconcat("org.nostr.Signer.Error.", name, NULL);
+    g_dbus_method_invocation_return_dbus_error(call, full, "stand-in");
 }
 
-/* ── Test: no key → create fails gracefully ──────────────────── */
-
-static void test_no_key_fails(void) {
-    TEST("NIP-55L create fails without key");
-
-    clear_test_key();
-
-    MdSigner *s = md_signer_create_nip55l();
-    if (s) {
-        md_signer_destroy(s);
-        FAIL("create succeeded without key");
-        return;
+static void request_permissions(Service *sv, GVariant *args, GDBusMethodInvocation *call) {
+    g_autoptr(GVariant) list = g_variant_get_child_value(args, 0);
+    g_autoptr(GVariant) context = g_variant_get_child_value(args, 1);
+    GString *asked = g_string_new(NULL);
+    for (gsize i = 0; i < g_variant_n_children(list); ++i) {
+        g_autoptr(GVariant) entry = g_variant_get_child_value(list, i);
+        const char *type = "?";
+        guint32 kind;
+        g_variant_lookup(entry, "type", "&s", &type);
+        g_string_append_printf(asked, "%s%s", asked->len ? " " : "", type);
+        if (g_variant_lookup(entry, "kind", "u", &kind))
+            g_string_append_printf(asked, ":%u", kind);
     }
-
-    PASS();
+    g_free(fake.asked);
+    fake.asked = g_string_free(asked, FALSE);
+    g_free(fake.reason);
+    fake.reason = NULL;
+    g_variant_lookup(context, "reason", "s", &fake.reason);
+    fake.permission_requests++;
+    const char *selector = "";
+    g_variant_lookup(context, "identity", "&s", &selector);
+    int who = identity_index(sv, selector);
+    if (who < 0) { refuse(call, "NoKeyConfigured"); return; }
+    GVariantBuilder result;
+    g_variant_builder_init(&result, G_VARIANT_TYPE_VARDICT);
+    g_variant_builder_add(&result, "{sv}", "identity", g_variant_new_string(sv->npub[who]));
+    g_variant_builder_add(&result, "{sv}", "granted", list);
+    g_variant_builder_add(&result, "{sv}", "denied",
+                          g_variant_new_array(G_VARIANT_TYPE_VARDICT, NULL, 0));
+    g_dbus_method_invocation_return_value(call, g_variant_new("(a{sv})", &result));
 }
 
-/* ── Test: lifecycle with env key ────────────────────────────── */
-
-static void test_lifecycle(void) {
-    TEST("NIP-55L create/destroy lifecycle");
-
-    set_test_key();
-
-    MdSigner *s = md_signer_create_nip55l();
-    if (!s) { FAIL("create failed"); return; }
-
-    if (md_signer_get_type(s) != MD_SIGNER_NIP55L) {
-        md_signer_destroy(s);
-        FAIL("wrong type");
-        return;
+static void on_call(GDBusConnection *bus, const char *sender, const char *path,
+                    const char *iface, const char *method, GVariant *args,
+                    GDBusMethodInvocation *call, gpointer data) {
+    (void)bus; (void)sender; (void)path; (void)iface;
+    Service *sv = data;
+    g_mutex_lock(&fake.mu);
+    if (!strcmp(method, "EnableTypedApprovalErrors")) {
+        fake.typed++;
+        g_dbus_method_invocation_return_value(call, NULL);
+    } else if (fake.legacy && !strcmp(method, "RequestPermissions")) {
+        g_dbus_method_invocation_return_dbus_error(call,
+            "org.freedesktop.DBus.Error.UnknownMethod", "old signer");
+    } else if (fake.hold) {
+        fake.held++; /* unanswered, like a prompt nobody looks at */
+        g_cond_broadcast(&fake.changed);
+    } else if (fake.fail) {
+        refuse(call, fake.fail);
+    } else if (!strcmp(method, "RequestPermissions")) {
+        request_permissions(sv, args, call);
+    } else if (!strcmp(method, "GetPublicKey")) {
+        g_dbus_method_invocation_return_value(call,
+            g_variant_new("(s)", sv->npub[fake.active]));
+    } else {
+        const char *a, *b, *c, *selector;
+        g_variant_get(args, "(&s&s&s)", &a, &b, &c);
+        bool sign = !strcmp(method, "SignEvent");
+        selector = sign ? b : c;
+        int who = identity_index(sv, selector), rc;
+        char *out = NULL;
+        if (who < 0) { refuse(call, "NoKeyConfigured"); g_mutex_unlock(&fake.mu); return; }
+        if (sign && fake.sign_with >= 0) who = fake.sign_with;
+        if (sign) rc = md_signer_sign_event(sv->keys[who], a, &out);
+        else if (!strcmp(method, "NIP44Encrypt"))
+            rc = md_signer_nip44_encrypt(sv->keys[who], b, a, &out);
+        else rc = md_signer_nip44_decrypt(sv->keys[who], b, a, &out);
+        if (rc) refuse(call, "Internal");
+        else g_dbus_method_invocation_return_value(call, g_variant_new("(s)", out));
+        free(out);
     }
-
-    if (md_signer_probe(s) != MD_SIGNER_OK) {
-        md_signer_destroy(s);
-        FAIL("not ready");
-        return;
-    }
-    MD_CHECK(md_signer_is_ready(s));  /* probe must have cached the pubkey */
-
-    md_signer_destroy(s);
-    PASS();
+    g_mutex_unlock(&fake.mu);
 }
 
-/* ── Test: type name ─────────────────────────────────────────── */
-
-static void test_type_name(void) {
-    TEST("NIP-55L type name");
-
-    const char *name = md_signer_type_name(MD_SIGNER_NIP55L);
-    if (!name || strcmp(name, "NIP-55L (D-Bus)") != 0) {
-        FAIL("wrong type name");
-        return;
-    }
-
-    PASS();
+static gpointer service_main(gpointer data) {
+    Service *sv = data;
+    g_main_context_push_thread_default(sv->context);
+    g_autoptr(GDBusNodeInfo) node = g_dbus_node_info_new_for_xml(XML, NULL);
+    static const GDBusInterfaceVTable vtable = {.method_call = on_call};
+    g_autoptr(GDBusConnection) bus = g_dbus_connection_new_for_address_sync(sv->address,
+        G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
+        G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION, NULL, NULL, NULL);
+    guint32 owner = 0;
+    g_autoptr(GVariant) reply = NULL;
+    if (bus && node && g_dbus_connection_register_object(bus, "/org/nostr/signer",
+            node->interfaces[0], &vtable, sv, NULL, NULL))
+        reply = g_dbus_connection_call_sync(bus, "org.freedesktop.DBus",
+            "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName",
+            g_variant_new("(su)", "org.nostr.Signer", 4u), G_VARIANT_TYPE("(u)"),
+            G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL);
+    if (reply) g_variant_get(reply, "(u)", &owner);
+    g_mutex_lock(&sv->mu);
+    sv->up = owner == 1;
+    g_cond_signal(&sv->ready);
+    if (owner != 1) sv->loop = NULL;
+    g_mutex_unlock(&sv->mu);
+    if (owner == 1) g_main_loop_run(sv->loop);
+    if (bus) g_dbus_connection_close_sync(bus, NULL, NULL);
+    g_main_context_pop_thread_default(sv->context);
+    return NULL;
 }
 
-/* ── Test: get_pubkey returns hex ────────────────────────────── */
+static bool service_start(Service *sv, const char *address) {
+    sv->address = g_strdup(address);
+    for (int i = 0; i < 2; ++i) {
+        uint8_t pk[32];
+        sv->keys[i] = md_signer_create_direct(SECRETS[i]);
+        sv->hex[i] = nostr_key_get_public(SECRETS[i]);
+        if (!sv->keys[i] || !sv->hex[i] || !nostr_hex2bin(pk, sv->hex[i], 32) ||
+            nostr_nip19_encode_npub(pk, &sv->npub[i])) return false;
+    }
+    sv->context = g_main_context_new();
+    GMainLoop *loop = sv->loop = g_main_loop_new(sv->context, FALSE);
+    g_mutex_lock(&sv->mu);
+    sv->thread = g_thread_new("stand-in signer", service_main, sv);
+    while (!sv->up && sv->loop) g_cond_wait(&sv->ready, &sv->mu);
+    bool up = sv->up;
+    g_mutex_unlock(&sv->mu);
+    sv->loop = loop;
+    return up;
+}
 
-static void test_get_pubkey_hex(void) {
-    TEST("NIP-55L get_pubkey returns hex");
+static gboolean quit(gpointer loop) { g_main_loop_quit(loop); return G_SOURCE_REMOVE; }
 
-    set_test_key();
+static void service_stop(Service *sv) {
+    g_main_context_invoke(sv->context, quit, sv->loop);
+    g_thread_join(sv->thread);
+    g_main_loop_unref(sv->loop);
+    g_main_context_unref(sv->context);
+    for (int i = 0; i < 2; ++i) {
+        md_signer_destroy(sv->keys[i]);
+        free(sv->hex[i]);
+        free(sv->npub[i]);
+    }
+    g_free(sv->address);
+}
 
-    MdSigner *s = md_signer_create_nip55l();
-    if (!s) { FAIL("create failed"); return; }
+#define WITH_FAKE(statement) do { g_mutex_lock(&fake.mu); statement; \
+                                  g_mutex_unlock(&fake.mu); } while (0)
 
+static int sign(MdSigner *s, const char *pk, char **out) {
+    g_autofree char *event = g_strdup_printf("{\"kind\":1,\"content\":\"nip55l test\","
+        "\"tags\":[],\"created_at\":1704067200,\"pubkey\":\"%s\"}", pk);
+    return md_signer_sign_event(s, event, out);
+}
+
+static bool has_key(MdSigner *s, const char *hex) {
     char *pk = NULL;
-    int ret = md_signer_get_pubkey(s, &pk);
-    if (ret != MD_SIGNER_OK || !pk) {
-        md_signer_destroy(s);
-        FAIL("get_pubkey failed");
-        return;
-    }
-
-    /* Must be 64 hex chars, not bech32 npub */
-    if (strlen(pk) != 64) {
-        printf("len=%zu ", strlen(pk));
-        free(pk);
-        md_signer_destroy(s);
-        FAIL("not 64 chars");
-        return;
-    }
-
-    /* Must not start with 'npub1' */
-    if (strncmp(pk, "npub1", 5) == 0) {
-        free(pk);
-        md_signer_destroy(s);
-        FAIL("got npub instead of hex");
-        return;
-    }
-
-    /* Compare against expected pubkey from nostrc */
-    char *expected_pk = nostr_key_get_public(TEST_SK);
-    if (expected_pk && strcmp(pk, expected_pk) != 0) {
-        printf("got=%.*s expected=%.*s ", 16, pk, 16, expected_pk);
-        free(expected_pk);
-        free(pk);
-        md_signer_destroy(s);
-        FAIL("pubkey mismatch");
-        return;
-    }
-    free(expected_pk);
-
+    bool same = s && !md_signer_get_pubkey(s, &pk) && !strcmp(pk, hex);
     free(pk);
-    md_signer_destroy(s);
-    PASS();
+    return same;
 }
 
-/* ── Test: pubkey caching ────────────────────────────────────── */
-
-static void test_pubkey_caching(void) {
-    TEST("NIP-55L pubkey caching");
-
-    set_test_key();
-
+static void test_access_request(Service *sv) {
     MdSigner *s = md_signer_create_nip55l();
-    if (!s) { FAIL("create failed"); return; }
+    MD_CHECK(s != NULL);
+    if (!s) return;
+    MD_CHECK(md_signer_get_type(s) == MD_SIGNER_NIP55L);
+    MD_CHECK(md_signer_is_ready(s));
+    MD_CHECK(has_key(s, sv->hex[0]));
+    g_mutex_lock(&fake.mu);
+    MD_CHECK(fake.permission_requests == 1);
+    MD_CHECK(!g_strcmp0(fake.asked, "get_public_key nip44_encrypt nip44_decrypt "
+                                    "sign_event:13 sign_event:22242"));
+    MD_CHECK(fake.reason && *fake.reason && strlen(fake.reason) <= 160);
+    MD_CHECK(fake.typed > 0);
+    g_mutex_unlock(&fake.mu);
 
-    char *pk1 = NULL, *pk2 = NULL;
-    md_signer_get_pubkey(s, &pk1);
-    md_signer_get_pubkey(s, &pk2);
+    char *event = NULL;
+    MD_CHECK(sign(s, sv->hex[0], &event) == MD_SIGNER_OK);
+    MD_CHECK(event && strstr(event, "\"id\"") && strstr(event, "\"sig\"") &&
+             strstr(event, "nip55l test"));
+    free(event);
 
-    if (!pk1 || !pk2 || strcmp(pk1, pk2) != 0) {
-        free(pk1); free(pk2);
-        md_signer_destroy(s);
-        FAIL("cached pubkeys differ");
-        return;
-    }
-
-    free(pk1);
-    free(pk2);
+    /* Switching the signer's default account must not move this session. */
+    WITH_FAKE(fake.active = 1);
+    event = NULL;
+    MD_CHECK(sign(s, sv->hex[0], &event) == MD_SIGNER_OK);
+    free(event);
+    MD_CHECK(md_signer_check_connection(s) == MD_SIGNER_OK);
+    MD_CHECK(has_key(s, sv->hex[0]));
+    WITH_FAKE(fake.active = 0);
     md_signer_destroy(s);
-    PASS();
 }
 
-/* ── Test: sign_event returns full signed JSON ───────────────── */
+static void test_selected_account(Service *sv) {
+    MdSigner *a = md_signer_create_nip55l_for(sv->hex[0]);
+    MdSigner *b = md_signer_create_nip55l_for(sv->hex[1]); /* not the default */
+    MD_CHECK(has_key(a, sv->hex[0]) && has_key(b, sv->hex[1]));
+    static const char unknown[] =
+        "0000000000000000000000000000000000000000000000000000000000000001";
+    MD_CHECK(md_signer_create_nip55l_for(unknown) == NULL);
+    if (a && b) {
+        static const char text[] = "gr\xc3\xbc\xc3\x9f\x65 \"quoted\"\n";
+        char *cipher = NULL, *plain = NULL;
+        MD_CHECK(md_signer_nip44_encrypt(a, sv->hex[1], text, &cipher) == MD_SIGNER_OK);
+        MD_CHECK(cipher && strcmp(cipher, text));
+        MD_CHECK(cipher && md_signer_nip44_decrypt(b, sv->hex[0], cipher, &plain) == MD_SIGNER_OK);
+        MD_CHECK(plain && !strcmp(plain, text));
+        free(cipher); free(plain);
+        plain = NULL;
+        MD_CHECK(md_signer_nip44_decrypt(b, sv->hex[0], "garbage", &plain) == MD_SIGNER_ERR_CRYPTO);
+        MD_CHECK(plain == NULL);
+        MD_CHECK(md_signer_nip44_encrypt(a, sv->hex[1], "\xff", &plain) == MD_SIGNER_ERR_INVALID);
+    }
+    md_signer_destroy(a);
+    md_signer_destroy(b);
+}
 
-static void test_sign_event(void) {
-    TEST("NIP-55L sign_event returns full JSON");
-
-    set_test_key();
-
+static void test_refusals(Service *sv) {
+    static const struct { const char *name; int code; } cases[] = {
+        {"ApprovalDenied", MD_SIGNER_ERR_DENIED},
+        {"ApprovalTimedOut", MD_SIGNER_ERR_TIMEOUT},
+        {"NoApprovalAgent", MD_SIGNER_ERR_CONNECT},
+        {"NoKeyConfigured", MD_SIGNER_ERR_NO_KEY},
+        {"Internal", MD_SIGNER_ERR_INTERNAL},
+    };
     MdSigner *s = md_signer_create_nip55l();
-    if (!s) { FAIL("create failed"); return; }
-
-    char *pk = NULL;
-    md_signer_get_pubkey(s, &pk);
-    if (!pk) { md_signer_destroy(s); FAIL("get_pubkey failed"); return; }
-
-    /* Build unsigned event */
-    char event_json[512];
-    snprintf(event_json, sizeof(event_json),
-             "{\"kind\":1,\"content\":\"nip55l test\",\"tags\":[],"
-             "\"created_at\":1704067200,\"pubkey\":\"%s\"}", pk);
-    free(pk);
-
-    char *signed_json = NULL;
-    int ret = md_signer_sign_event(s, event_json, &signed_json);
-    if (ret != MD_SIGNER_OK || !signed_json) {
-        md_signer_destroy(s);
-        FAIL("sign_event failed");
-        return;
+    for (size_t i = 0; s && i < G_N_ELEMENTS(cases); ++i) {
+        char *event = NULL;
+        WITH_FAKE(fake.fail = cases[i].name);
+        MD_CHECK_MSG(sign(s, sv->hex[0], &event) == cases[i].code, cases[i].name);
+        MD_CHECK(event == NULL);
+        MD_CHECK(md_signer_create_nip55l() == NULL);
     }
-
-    /* Must contain sig and id fields (full event, not just signature) */
-    if (!strstr(signed_json, "\"sig\"")) {
-        free(signed_json);
-        md_signer_destroy(s);
-        FAIL("missing sig field");
-        return;
-    }
-
-    if (!strstr(signed_json, "\"id\"")) {
-        free(signed_json);
-        md_signer_destroy(s);
-        FAIL("missing id field");
-        return;
-    }
-
-    if (!strstr(signed_json, "\"pubkey\"")) {
-        free(signed_json);
-        md_signer_destroy(s);
-        FAIL("missing pubkey field");
-        return;
-    }
-
-    /* Must contain the content we set */
-    if (!strstr(signed_json, "nip55l test")) {
-        free(signed_json);
-        md_signer_destroy(s);
-        FAIL("missing content");
-        return;
-    }
-
-    free(signed_json);
+    WITH_FAKE(fake.fail = NULL);
+    /* A refusal is an answer, not a broken signer. */
+    char *event = NULL;
+    MD_CHECK(s && sign(s, sv->hex[0], &event) == MD_SIGNER_OK);
+    free(event);
+    event = NULL;
+    WITH_FAKE(fake.sign_with = 1);
+    MD_CHECK(s && sign(s, sv->hex[0], &event) != MD_SIGNER_OK);
+    MD_CHECK(event == NULL);
+    WITH_FAKE(fake.sign_with = -1);
     md_signer_destroy(s);
-    PASS();
 }
 
-/* ── Test: NIP-44 encrypt/decrypt roundtrip ──────────────────── */
-
-static void test_nip44_roundtrip(void) {
-    TEST("NIP-55L NIP-44 encrypt/decrypt roundtrip");
-
-    /* Use two different keys for sender/receiver */
-    static const char *SK2 =
-        "b4b147bc522828731f1a016bfa72c073a012fce3c9debc1896eec0da7a5c7d0c";
-
-    /* Sender uses TEST_SK */
-    setenv("NOSTR_SIGNER_SECKEY_HEX", TEST_SK, 1);
-    MdSigner *sender = md_signer_create_nip55l();
-    if (!sender) { FAIL("create sender"); return; }
-
-    /* Get receiver's pubkey */
-    char *recv_pk = nostr_key_get_public(SK2);
-    char *send_pk = NULL;
-    md_signer_get_pubkey(sender, &send_pk);
-    if (!recv_pk || !send_pk) {
-        free(recv_pk); free(send_pk);
-        md_signer_destroy(sender);
-        FAIL("get pubkeys");
-        return;
-    }
-
-    const char *plaintext = "hello from nip55l signer test";
-
-    /* Encrypt */
-    char *ciphertext = NULL;
-    int ret = md_signer_nip44_encrypt(sender, recv_pk, plaintext, &ciphertext);
-    md_signer_destroy(sender);
-
-    if (ret != MD_SIGNER_OK || !ciphertext) {
-        free(recv_pk); free(send_pk);
-        FAIL("encrypt failed");
-        return;
-    }
-
-    /* Switch to receiver key and decrypt */
-    setenv("NOSTR_SIGNER_SECKEY_HEX", SK2, 1);
-    MdSigner *receiver = md_signer_create_nip55l();
-    if (!receiver) {
-        free(recv_pk); free(send_pk); free(ciphertext);
-        FAIL("create receiver");
-        return;
-    }
-
-    char *decrypted = NULL;
-    ret = md_signer_nip44_decrypt(receiver, send_pk, ciphertext, &decrypted);
-    md_signer_destroy(receiver);
-
-    if (ret != MD_SIGNER_OK || !decrypted) {
-        free(recv_pk); free(send_pk); free(ciphertext);
-        FAIL("decrypt failed");
-        return;
-    }
-
-    if (strcmp(decrypted, plaintext) != 0) {
-        printf("expected='%s' got='%s' ", plaintext, decrypted);
-        free(recv_pk); free(send_pk); free(ciphertext); free(decrypted);
-        FAIL("plaintext mismatch");
-        return;
-    }
-
-    free(recv_pk);
-    free(send_pk);
-    free(ciphertext);
-    free(decrypted);
-
-    /* Restore test key */
-    set_test_key();
-    PASS();
+static void test_older_service(Service *sv) {
+    WITH_FAKE(fake.legacy = true);
+    MdSigner *s = md_signer_create_nip55l();
+    MD_CHECK(has_key(s, sv->hex[0]));
+    char *event = NULL;
+    MD_CHECK(s && sign(s, sv->hex[0], &event) == MD_SIGNER_OK);
+    free(event);
+    md_signer_destroy(s);
+    MD_CHECK(md_signer_create_nip55l_for(sv->hex[1]) == NULL);
+    WITH_FAKE(fake.legacy = false);
 }
 
-/* ── Test: stateless — multiple creates share same key ───────── */
-
-static void test_stateless_multiple_creates(void) {
-    TEST("NIP-55L stateless multiple creates");
-
-    set_test_key();
-
-    MdSigner *s1 = md_signer_create_nip55l();
-    MdSigner *s2 = md_signer_create_nip55l();
-    if (!s1 || !s2) {
-        md_signer_destroy(s1);
-        md_signer_destroy(s2);
-        FAIL("create failed");
-        return;
-    }
-
-    char *pk1 = NULL, *pk2 = NULL;
-    md_signer_get_pubkey(s1, &pk1);
-    md_signer_get_pubkey(s2, &pk2);
-
-    if (!pk1 || !pk2 || strcmp(pk1, pk2) != 0) {
-        free(pk1); free(pk2);
-        md_signer_destroy(s1);
-        md_signer_destroy(s2);
-        FAIL("pubkeys differ across instances");
-        return;
-    }
-
-    free(pk1);
-    free(pk2);
-    md_signer_destroy(s1);
-    md_signer_destroy(s2);
-    PASS();
+static void wait_held(void) {
+    g_mutex_lock(&fake.mu);
+    while (!fake.held) g_cond_wait(&fake.changed, &fake.mu);
+    fake.held = 0;
+    g_mutex_unlock(&fake.mu);
 }
 
-/* ── Test: destroy NULL (should not crash) ───────────────────── */
+typedef struct { MdSigner *s; const char *pk; int rc; } Pending;
 
-static void test_destroy_null(void) {
-    TEST("NIP-55L destroy NULL safe");
-
-    md_signer_destroy(NULL);
-    PASS();
+static gpointer sign_thread(gpointer data) {
+    Pending *p = data;
+    char *event = NULL;
+    p->rc = sign(p->s, p->pk, &event);
+    free(event);
+    return NULL;
 }
 
-/* ── Main ────────────────────────────────────────────────────── */
+static gpointer create_thread(gpointer unused) {
+    (void)unused;
+    return md_signer_create_nip55l();
+}
+
+static void test_shutdown_while_asking(Service *sv) {
+    Pending p = {md_signer_create_nip55l(), sv->hex[0], 0};
+    MD_CHECK(p.s != NULL);
+    if (!p.s) return;
+    WITH_FAKE(fake.hold = true);
+    GThread *thread = g_thread_new("sign", sign_thread, &p);
+    wait_held();
+    md_signer_shutdown(p.s);
+    g_thread_join(thread);
+    MD_CHECK(p.rc == MD_SIGNER_ERR_CANCELLED);
+    md_signer_destroy(p.s);
+
+    /* Ctrl-C while the first question is still open. Last: it is permanent. */
+    thread = g_thread_new("create", create_thread, NULL);
+    wait_held();
+    md_signer_cancel_connect();
+    MD_CHECK(g_thread_join(thread) == NULL);
+}
+
+typedef struct { GSubprocess *daemon; char *dir, *config, *address; } Bus;
+
+static bool bus_start(Bus *bus) {
+    bus->dir = g_dir_make_tmp("md-signer-XXXXXX", NULL);
+    if (!bus->dir) return false;
+    bus->config = g_build_filename(bus->dir, "bus.conf", NULL);
+    g_autofree char *config = g_strdup_printf(
+        "<busconfig><type>session</type><listen>unix:dir=%s</listen>"
+        "<policy context='default'><allow send_destination='*' eavesdrop='true'/>"
+        "<allow eavesdrop='true'/><allow own='*'/></policy></busconfig>", bus->dir);
+    g_autofree char *option = g_strconcat("--config-file=", bus->config, NULL);
+    if (!g_file_set_contents(bus->config, config, -1, NULL)) return false;
+    bus->daemon = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE, NULL, "dbus-daemon",
+                                   option, "--nofork", "--print-address=1", NULL);
+    if (!bus->daemon) return false;
+    g_autoptr(GDataInputStream) out =
+        g_data_input_stream_new(g_subprocess_get_stdout_pipe(bus->daemon));
+    bus->address = g_data_input_stream_read_line(out, NULL, NULL, NULL);
+    return bus->address && g_setenv("DBUS_SESSION_BUS_ADDRESS", bus->address, TRUE);
+}
+
+static void bus_stop(Bus *bus) {
+    if (bus->daemon) {
+        g_subprocess_force_exit(bus->daemon);
+        g_subprocess_wait(bus->daemon, NULL, NULL);
+        g_object_unref(bus->daemon);
+    }
+    if (bus->dir) {
+        g_autoptr(GDir) dir = g_dir_open(bus->dir, 0, NULL);
+        const char *name;
+        while (dir && (name = g_dir_read_name(dir))) {
+            g_autofree char *path = g_build_filename(bus->dir, name, NULL);
+            g_remove(path);
+        }
+        g_rmdir(bus->dir);
+    }
+    g_free(bus->config);
+    g_free(bus->address);
+    g_free(bus->dir);
+}
 
 int main(void) {
-    printf("test_signer_nip55l:\n");
+    /* A key in the environment is the daemon's business. Signing with it here
+     * is how this backend used to bypass the user's signer. */
+    g_setenv("NOSTR_SIGNER_SECKEY_HEX", SECRETS[0], TRUE);
+    fake.sign_with = -1;
+    MD_CHECK(!strcmp(md_signer_type_name(MD_SIGNER_NIP55L), "NIP-55L (D-Bus)"));
+    md_signer_destroy(NULL);
 
-    test_no_key_fails();
-    test_type_name();
-    test_lifecycle();
-    test_get_pubkey_hex();
-    test_pubkey_caching();
-    test_sign_event();
-    test_nip44_roundtrip();
-    test_stateless_multiple_creates();
-    test_destroy_null();
+    Bus bus = {0};
+    if (!bus_start(&bus)) {
+        MD_CHECK_MSG(false, "cannot start a private dbus-daemon");
+        bus_stop(&bus);
+        return md_test_report();
+    }
+    MD_CHECK(md_signer_create_nip55l() == NULL); /* no signer on the bus */
 
-    /* Clean up env */
-    clear_test_key();
-
+    Service sv = {0};
+    bool up = service_start(&sv, bus.address);
+    MD_CHECK(up);
+    if (up) {
+        test_access_request(&sv);
+        test_selected_account(&sv);
+        test_refusals(&sv);
+        test_older_service(&sv);
+        MdSigner *s = md_signer_create_nip55l();
+        MD_CHECK(s != NULL);
+        test_shutdown_while_asking(&sv);
+        service_stop(&sv);
+        MD_CHECK(s && md_signer_check_connection(s) == MD_SIGNER_ERR_CONNECT);
+        md_signer_destroy(s);
+    }
+    g_free(fake.asked);
+    g_free(fake.reason);
+    bus_stop(&bus);
     return md_test_report();
 }

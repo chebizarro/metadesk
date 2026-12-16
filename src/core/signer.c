@@ -525,141 +525,21 @@ MdSigner *md_signer_create_nip46_from_session(
 #endif /* MD_SIGNER_ENABLE_NIP46 */
 
 /* ══════════════════════════════════════════════════════════════
- * NIP-55L backend (D-Bus local signer daemon)
- * Full implementation in metadesk-pmz.
+ * NIP-55L backend (D-Bus local signer daemon): signer_nip55l.c
  * ══════════════════════════════════════════════════════════════ */
 
-#ifdef MD_SIGNER_ENABLE_NIP55L
-#include <nostr/nip55l/signer_ops.h>
-#include <nostr/nip19/nip19.h>
-#include <nostr-event.h>
-#include <json.h>
-
-/* Helper: convert npub (bech32) to 64-char hex string.
- * Returns malloc'd hex on success, NULL on failure. */
-static char *npub_to_hex(const char *npub) {
-    if (!npub) return NULL;
-    uint8_t pk[32];
-    if (nostr_nip19_decode_npub(npub, pk) != 0)
-        return NULL;
-    return nostr_bin2hex(pk, sizeof(pk));
-}
-
-static int nip55l_get_pubkey(MdSigner *s, char **out) {
-    (void)s;
-    if (!out) return MD_SIGNER_ERR_INVALID;
-
-    char *npub = NULL;
-    int ret = nostr_nip55l_get_public_key(&npub);
-    if (ret != 0 || !npub)
-        return MD_SIGNER_ERR_CONNECT;
-
-    /* Convert npub bech32 → 64-char hex (MdSigner contract) */
-    char *hex = npub_to_hex(npub);
-    free(npub);
-    if (!hex) return MD_SIGNER_ERR_CRYPTO;
-
-    *out = hex;
-    return MD_SIGNER_OK;
-}
-
-static int nip55l_sign_event(MdSigner *s, const char *event_json,
-                             char **out_signed_json) {
-    (void)s;
-    if (!event_json || !out_signed_json)
-        return MD_SIGNER_ERR_INVALID;
-
-    /* nostr_nip55l_sign_event_json returns the complete signed event
-     * (id, pubkey, created_at, kind, tags, content, sig) — the signature
-     * alone would leave the event without an id, which relays reject. */
-    char *signed_json = NULL;
-    int ret = nostr_nip55l_sign_event_json(event_json, "", "", &signed_json);
-    if (ret != 0 || !signed_json)
-        return MD_SIGNER_ERR_CONNECT;
-
-    *out_signed_json = signed_json;
-    return MD_SIGNER_OK;
-}
-
-static int nip55l_nip44_encrypt(MdSigner *s, const char *peer,
-                                const char *pt, char **out) {
-    (void)s;
-    if (!peer || !pt || !out) return MD_SIGNER_ERR_INVALID;
-
-    char *ct = NULL;
-    int ret = nostr_nip55l_nip44_encrypt(pt, peer, "", &ct);
-    if (ret != 0 || !ct)
-        return MD_SIGNER_ERR_CRYPTO;
-
-    *out = ct;
-    return MD_SIGNER_OK;
-}
-
-static int nip55l_nip44_decrypt(MdSigner *s, const char *peer,
-                                const char *ct, char **out) {
-    (void)s;
-    if (!peer || !ct || !out) return MD_SIGNER_ERR_INVALID;
-
-    char *pt = NULL;
-    int ret = nostr_nip55l_nip44_decrypt(ct, peer, "", &pt);
-    if (ret != 0 || !pt)
-        return MD_SIGNER_ERR_CRYPTO;
-
-    *out = pt;
-    return MD_SIGNER_OK;
-}
-
-static void nip55l_destroy(MdSigner *s) {
-    (void)s;
-    /* NIP-55L is stateless per-call; nothing to clean up */
-}
-
-static const MdSignerOps nip55l_ops = {
-    .get_pubkey    = nip55l_get_pubkey,
-    .sign_event    = nip55l_sign_event,
-    .nip44_encrypt = nip55l_nip44_encrypt,
-    .nip44_decrypt = nip55l_nip44_decrypt,
-    .destroy       = nip55l_destroy,
-};
-
-MdSigner *md_signer_create_nip55l(void) {
-    /* Probe: try to get pubkey to verify daemon is running */
-    char *npub = NULL;
-    int ret = nostr_nip55l_get_public_key(&npub);
-    if (ret != 0 || !npub) {
-        MD_LOG_I("NIP-55L D-Bus signer not available");
-        return NULL;
-    }
-
-    /* Convert npub → hex for MdSigner contract */
-    char *pk = npub_to_hex(npub);
-    free(npub);
-    if (!pk) {
-        MD_LOG_I("NIP-55L npub decode failed");
-        return NULL;
-    }
-
-    MdSigner *s = signer_alloc();
-    if (!s) { free(pk); return NULL; }
-
-    s->type       = MD_SIGNER_NIP55L;
-    s->ops        = &nip55l_ops;
-    s->backend    = NULL;  /* stateless */
-    s->pubkey_hex = pk;
-        atomic_store(&s->sync->ready, true);
-
-    MD_LOG_I("NIP-55L D-Bus backend ready (pk=%.*s...)", 8, pk);
-    return s;
-}
-
-#else /* !MD_SIGNER_ENABLE_NIP55L */
-
-MdSigner *md_signer_create_nip55l(void) {
+#ifndef MD_SIGNER_ENABLE_NIP55L
+MdSigner *md_signer_create_nip55l_for(const char *pubkey_hex) {
+    (void)pubkey_hex;
     MD_LOG_I("NIP-55L backend not compiled");
     return NULL;
 }
+void md_signer_cancel_connect(void) {}
+#endif
 
-#endif /* MD_SIGNER_ENABLE_NIP55L */
+MdSigner *md_signer_create_nip55l(void) {
+    return md_signer_create_nip55l_for(NULL);
+}
 
 /* ══════════════════════════════════════════════════════════════
  * NIP-5F backend (Unix domain socket signer)

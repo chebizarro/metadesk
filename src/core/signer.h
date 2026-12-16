@@ -24,7 +24,7 @@
  *
  * Thread safety: all backend operations on one instance are serialized,
  * including identity checks and signed-output validation. Direct-key and
- * NIP-46 operations reuse a session pin; NIP-55L/5F check the live key before
+ * NIP-46 operations reuse a session pin; NIP-55L/5F check the live service before
  * each operation and after encrypt/decrypt (whose output cannot prove author).
  * Signer operations may block (network I/O, D-Bus).
  * Callers must not call from latency-sensitive paths (capture callback).
@@ -151,10 +151,17 @@ MdSigner *md_signer_create_nip46(const char *bunker_uri,
 
 /*
  * Create a NIP-55L signer (D-Bus).
- * Connects to the local org.nostr.Signer D-Bus service.
- * Returns NULL if the service is not available.
+ * Asks the session's org.nostr.Signer service for access, which may wait for
+ * the user to approve it there (up to about 5 minutes). Uses the service's
+ * default key, or exactly `pubkey_hex` (64 lowercase hex) with _for().
+ * Returns NULL, with the reason logged, if there is no service or no approval.
  */
 MdSigner *md_signer_create_nip55l(void);
+MdSigner *md_signer_create_nip55l_for(const char *pubkey_hex);
+
+/* Give up on a NIP-55L creation that is waiting for approval, now and for the
+ * rest of the process. Thread-safe; for shutdown only. */
+void md_signer_cancel_connect(void);
 
 /*
  * Create a NIP-5F signer (Unix domain socket).
