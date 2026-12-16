@@ -23,7 +23,7 @@ FLATPAK = {
     'libyuv': ('libyuv', 'BSD-3-Clause'), 'libnostr-json': ('nostrc', 'MIT'),
     'libvpl': ('onevpl', 'MIT'),
     # For the embedded FIPS node (md-yqcl.20). The GNOME 51 runtime has no libyaml.
-    'libsodium': ('libsodium', 'ISC'), 'libyaml': ('libyaml', 'MIT'),
+    'libsodium': ('libsodium', 'ISC'), 'libyaml-0': ('libyaml', 'MIT'),
 }
 DMG = {
     'libSDL2-2.0': ('sdl2', 'Zlib'), 'libcjson': ('cjson', 'MIT'), 'libcrypto': ('openssl', 'Apache-2.0'),
