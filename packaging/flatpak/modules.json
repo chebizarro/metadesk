@@ -131,6 +131,7 @@
         }
       ],
       "config-opts": [
+        "-DDISABLE_WERROR=ON",
         "-DLWS_WITH_STATIC=OFF",
         "-DLWS_WITH_SHARED=ON",
         "-DLWS_WITHOUT_TESTAPPS=ON",

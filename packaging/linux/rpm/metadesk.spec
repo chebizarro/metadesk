@@ -41,7 +41,7 @@ BuildRequires:  pkgconfig(libadwaita-1) >= 1.5
 BuildRequires:  pkgconfig(gdk-pixbuf-2.0) pkgconfig(libqrencode) pkgconfig(zbar)
 %endif
 Provides:       bundled(nsync) = 1.30.0
-Recommends:     xdg-desktop-portal
+Recommends:     pipewire xdg-desktop-portal
 Suggests:       fipsd
 
 %description
@@ -73,8 +73,10 @@ export MD_NATIVE_MANAGER=true
 %endif
 # The node's archive is one partially linked object; with LTO objects that
 # link leaves libgo's assembly context switch undefined. Build it without.
+# Nor with -fexceptions: no C++ code calls into it, and on x86_64 its private
+# copy of GCC's personality reference displaces the one libmetadesk needs.
 (
-nolto() { printf '%s\n' "$1" | sed -E 's/-flto(=[^ ]*)?//g; s/-ffat-lto-objects//g'; }
+nolto() { printf '%s\n' "$1" | sed -E 's/-flto(=[^ ]*)?//g; s/-ffat-lto-objects//g; s/-fexceptions//g'; }
 CFLAGS=$(nolto "$CFLAGS"); CXXFLAGS=$(nolto "$CXXFLAGS"); LDFLAGS=$(nolto "$LDFLAGS")
 export CFLAGS CXXFLAGS LDFLAGS
 ./packaging/linux/build-fipsnode.sh "$work/nostrc-fips" "$work/fipsnode-build" "$work/fipsnode-prefix"

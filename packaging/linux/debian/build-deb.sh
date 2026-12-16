@@ -28,7 +28,7 @@ Section: net
 Priority: optional
 Homepage: https://github.com/chebizarro/metadesk
 Depends: $deps
-Recommends: xdg-desktop-portal
+Recommends: pipewire, xdg-desktop-portal
 Suggests: fipsd
 Installed-Size: $(du -sk "$root/usr" | cut -f1)
 Description: Nostr-native desktop host and video client
