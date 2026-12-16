@@ -72,6 +72,9 @@ static int error_code(const GError *error, int fallback) {
         g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NO_REPLY) ||
         g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_TIMEOUT))
         return MD_SIGNER_ERR_TIMEOUT;
+    if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT) ||
+        g_error_matches(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA))
+        return MD_SIGNER_ERR_INVALID; /* it answered, but not per contract */
     g_autofree char *remote = g_dbus_error_get_remote_error(error);
     if (!remote || (error->domain == G_DBUS_ERROR &&
                     !g_str_has_prefix(remote, SIGNER_ERROR)))
@@ -179,12 +182,15 @@ static int nip55l_decrypt(MdSigner *s, const char *peer, const char *text, char 
 }
 
 static void nip55l_cancel(MdSigner *s) {
-    g_cancellable_cancel(((Nip55lState *)s->backend)->cancel);
+    Nip55lState *state = s->backend;
+    g_cancellable_cancel(state->cancel);
+    /* Cancelling only stops our wait. Closing withdraws the open prompt, even
+     * while other references keep this signer alive. */
+    g_dbus_connection_close(state->bus, NULL, NULL, NULL);
 }
 
 static void state_free(Nip55lState *state) {
     if (!state) return;
-    /* Closing withdraws a prompt the service still has open for us. */
     if (state->bus) g_dbus_connection_close_sync(state->bus, NULL, NULL);
     g_clear_object(&state->bus);
     g_clear_object(&state->cancel);
@@ -271,7 +277,7 @@ MdSigner *md_signer_create_nip55l_for(const char *pubkey_hex) {
     }
     Nip55lState *state = g_new0(Nip55lState, 1);
     state->bus = g_steal_pointer(&bus);
-    state->cancel = g_cancellable_new();
+    state->cancel = g_object_ref(cancel); /* until creation is complete */
 
     MD_LOG_I("NIP-55L: asking the signer app for access; approve metadesk there if it asks");
     state->npub = request_identity(state->bus, cancel, pubkey_hex ? pubkey_hex : "", &error);
@@ -294,10 +300,13 @@ MdSigner *md_signer_create_nip55l_for(const char *pubkey_hex) {
     free(hex);
     MdSigner *s = usable ? md_signer_create_custom(MD_SIGNER_NIP55L, &nip55l_ops, state) : NULL;
     if (!s) { state_free(state); return NULL; }
-    if (md_signer_check_connection(s) != MD_SIGNER_OK) { /* pins the key */
+    if (md_signer_check_connection(s) != MD_SIGNER_OK || /* pins the key */
+        g_cancellable_is_cancelled(cancel)) {
         md_signer_destroy(s);
         return NULL;
     }
+    g_object_unref(state->cancel);
+    state->cancel = g_cancellable_new();
     MD_LOG_I("NIP-55L D-Bus backend ready (pk=%.8s...)", state->pk_hex);
     return s;
 }

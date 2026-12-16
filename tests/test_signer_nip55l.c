@@ -46,6 +46,9 @@ static struct {
     bool legacy;            /* no RequestPermissions                        */
     const char *fail;       /* answer gated calls with this error           */
     bool hold;              /* leave gated calls waiting, as a prompt does  */
+    bool malformed;         /* answer SignEvent with the wrong type         */
+    GPtrArray *waiting;     /* the calls left waiting                      */
+    int disconnected;       /* callers that left while one was waiting      */
     int held, typed, permission_requests;
     char *asked;            /* "type[:kind] ..." of the last request        */
     char *reason;
@@ -58,7 +61,7 @@ typedef struct {
     GThread *thread;
     GMutex mu;
     GCond ready;
-    bool up;
+    bool up, done;
     MdSigner *keys[2];
     char *hex[2], *npub[2];
 } Service;
@@ -107,10 +110,18 @@ static void request_permissions(Service *sv, GVariant *args, GDBusMethodInvocati
     g_dbus_method_invocation_return_value(call, g_variant_new("(a{sv})", &result));
 }
 
+static void on_caller_left(GDBusConnection *bus, const char *name, gpointer unused) {
+    (void)bus; (void)name; (void)unused;
+    g_mutex_lock(&fake.mu);
+    fake.disconnected++;
+    g_cond_broadcast(&fake.changed);
+    g_mutex_unlock(&fake.mu);
+}
+
 static void on_call(GDBusConnection *bus, const char *sender, const char *path,
                     const char *iface, const char *method, GVariant *args,
                     GDBusMethodInvocation *call, gpointer data) {
-    (void)bus; (void)sender; (void)path; (void)iface;
+    (void)path; (void)iface;
     Service *sv = data;
     g_mutex_lock(&fake.mu);
     if (!strcmp(method, "EnableTypedApprovalErrors")) {
@@ -121,7 +132,18 @@ static void on_call(GDBusConnection *bus, const char *sender, const char *path,
             "org.freedesktop.DBus.Error.UnknownMethod", "old signer");
     } else if (fake.hold) {
         fake.held++; /* unanswered, like a prompt nobody looks at */
+        g_ptr_array_add(fake.waiting, call);
+        g_bus_watch_name_on_connection(bus, sender, G_BUS_NAME_WATCHER_FLAGS_NONE,
+                                       NULL, on_caller_left, NULL, NULL);
         g_cond_broadcast(&fake.changed);
+    } else if (fake.malformed && !strcmp(method, "SignEvent")) {
+        /* Past GDBus's own check of the reply against the interface. */
+        GDBusMessage *reply = g_dbus_message_new_method_reply(
+            g_dbus_method_invocation_get_message(call));
+        g_dbus_message_set_body(reply, g_variant_new("(u)", 7u));
+        g_dbus_connection_send_message(bus, reply, G_DBUS_SEND_MESSAGE_FLAGS_NONE, NULL, NULL);
+        g_object_unref(reply);
+        g_object_unref(call);
     } else if (fake.fail) {
         refuse(call, fake.fail);
     } else if (!strcmp(method, "RequestPermissions")) {
@@ -169,7 +191,7 @@ static gpointer service_main(gpointer data) {
     g_mutex_lock(&sv->mu);
     sv->up = owner == 1;
     g_cond_signal(&sv->ready);
-    if (owner != 1) sv->loop = NULL;
+    sv->done = true;
     g_mutex_unlock(&sv->mu);
     if (owner == 1) g_main_loop_run(sv->loop);
     if (bus) g_dbus_connection_close_sync(bus, NULL, NULL);
@@ -187,13 +209,12 @@ static bool service_start(Service *sv, const char *address) {
             nostr_nip19_encode_npub(pk, &sv->npub[i])) return false;
     }
     sv->context = g_main_context_new();
-    GMainLoop *loop = sv->loop = g_main_loop_new(sv->context, FALSE);
+    sv->loop = g_main_loop_new(sv->context, FALSE);
     g_mutex_lock(&sv->mu);
     sv->thread = g_thread_new("stand-in signer", service_main, sv);
-    while (!sv->up && sv->loop) g_cond_wait(&sv->ready, &sv->mu);
+    while (!sv->done) g_cond_wait(&sv->ready, &sv->mu);
     bool up = sv->up;
     g_mutex_unlock(&sv->mu);
-    sv->loop = loop;
     return up;
 }
 
@@ -311,6 +332,11 @@ static void test_refusals(Service *sv) {
     MD_CHECK(event == NULL);
     WITH_FAKE(fake.sign_with = -1);
     md_signer_destroy(s);
+    s = md_signer_create_nip55l();
+    WITH_FAKE(fake.malformed = true);
+    MD_CHECK(s && sign(s, sv->hex[0], &event) == MD_SIGNER_ERR_INVALID);
+    WITH_FAKE(fake.malformed = false);
+    md_signer_destroy(s);
 }
 
 static void test_older_service(Service *sv) {
@@ -325,10 +351,13 @@ static void test_older_service(Service *sv) {
     WITH_FAKE(fake.legacy = false);
 }
 
-static void wait_held(void) {
+/* The deadline only turns a lost event into a named failure. */
+static void wait_count(int *count, const char *what) {
+    gint64 deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
     g_mutex_lock(&fake.mu);
-    while (!fake.held) g_cond_wait(&fake.changed, &fake.mu);
-    fake.held = 0;
+    while (!*count && g_cond_wait_until(&fake.changed, &fake.mu, deadline)) {}
+    MD_CHECK_MSG(*count == 1, what);
+    *count = 0;
     g_mutex_unlock(&fake.mu);
 }
 
@@ -353,17 +382,19 @@ static void test_shutdown_while_asking(Service *sv) {
     if (!p.s) return;
     WITH_FAKE(fake.hold = true);
     GThread *thread = g_thread_new("sign", sign_thread, &p);
-    wait_held();
+    wait_count(&fake.held, "the signing request arrived");
     md_signer_shutdown(p.s);
+    wait_count(&fake.disconnected, "shutdown withdrew the prompt before the last reference");
     g_thread_join(thread);
     MD_CHECK(p.rc == MD_SIGNER_ERR_CANCELLED);
     md_signer_destroy(p.s);
 
     /* Ctrl-C while the first question is still open. Last: it is permanent. */
     thread = g_thread_new("create", create_thread, NULL);
-    wait_held();
+    wait_count(&fake.held, "the access request arrived");
     md_signer_cancel_connect();
     MD_CHECK(g_thread_join(thread) == NULL);
+    wait_count(&fake.disconnected, "cancelling withdrew the access request");
 }
 
 typedef struct { GSubprocess *daemon; char *dir, *config, *address; } Bus;
@@ -412,6 +443,7 @@ int main(void) {
      * is how this backend used to bypass the user's signer. */
     g_setenv("NOSTR_SIGNER_SECKEY_HEX", SECRETS[0], TRUE);
     fake.sign_with = -1;
+    fake.waiting = g_ptr_array_new_with_free_func(g_object_unref);
     MD_CHECK(!strcmp(md_signer_type_name(MD_SIGNER_NIP55L), "NIP-55L (D-Bus)"));
     md_signer_destroy(NULL);
 
@@ -438,6 +470,7 @@ int main(void) {
         MD_CHECK(s && md_signer_check_connection(s) == MD_SIGNER_ERR_CONNECT);
         md_signer_destroy(s);
     }
+    g_ptr_array_unref(fake.waiting);
     g_free(fake.asked);
     g_free(fake.reason);
     bus_stop(&bus);
