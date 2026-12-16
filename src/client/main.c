@@ -336,8 +336,11 @@ static void on_session_dm(const char *sender_pubkey_hex, const char *content,
     /* Verify the DM came from the expected host */
     if (ctx->expected_host_pk[0] != '\0' &&
         strcmp(sender_pubkey_hex, ctx->expected_host_pk) != 0) {
-        fprintf(stderr, "client: ignoring session DM from unexpected pubkey %.*s...\n",
-                8, sender_pubkey_hex);
+        /* The account's ordinary stored DMs also arrive here; only a new
+         * message is worth a line. */
+        if (info->live)
+            fprintf(stderr, "client: ignoring DM not sent by the host (from %.8s...)\n",
+                    sender_pubkey_hex);
         return;
     }
 

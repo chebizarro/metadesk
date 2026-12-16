@@ -437,7 +437,7 @@ typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     bool block, entered, released, draining, hold_admission, admitted;
-    int delivered, delivered_live, rejected, boundaries;
+    int delivered, delivered_live, rejected, boundaries, rejected_before_live;
     unsigned signer_waiting;
     MdNostrDmResult last_error;
     atomic_int decrypts, signed_events, serializations, destroyed;
@@ -489,7 +489,7 @@ static void dm_received(const char *pk, const char *content,
     MD_CHECK(md_nostr_allowlist_count(st->bridge) == 0);
     pthread_mutex_lock(&st->mu);
     st->delivered++;
-    st->delivered_live += info->live;
+    if (info->live && !st->delivered_live++) st->rejected_before_live = st->rejected;
     pthread_cond_broadcast(&st->cv);
     pthread_mutex_unlock(&st->mu);
 }
@@ -1064,6 +1064,63 @@ static void test_dm_history_policy(const char **urls, bool live_only) {
     md_nostr_destroy(n); dm_state_fini(&st);
     printf("  PASS: %s DM bridge delivers the first live copy after history\n",
            live_only ? "live-only" : "default");
+}
+
+/* An answer arriving while stored mail fills the queue behind a slow signer
+ * is neither refused nor processed after that mail. */
+static void test_dm_live_overtakes_history(const char **urls) {
+    acl_reset();
+    DmState st;
+    MdSigner *signer = dm_counting_signer(&st);
+    MdNostrConfig cfg = { .signer = signer, .relay_urls = urls, .relay_count = 1 };
+    MdNostrCallbacks callbacks = { .on_dm = dm_received, .on_dm_error = dm_rejected,
+                                   .dm_userdata = &st };
+    MdNostr *n = st.bridge = md_nostr_create(&cfg, &callbacks);
+    MD_CHECK(n != NULL);
+    md_nostr_set_test_hook(n, dm_test_hook, &st);
+    md_signer_destroy(signer);
+    acl_control("{\"op\":\"req\",\"relay\":0}");
+    acl_control("{\"op\":\"eose\",\"relay\":0}");
+    dm_wait_count(&st, &st.boundaries, 1);
+
+    st.block = true;
+    NostrEvent *history = dm_fixture(DM_GOOD, "session-control");
+    MD_CHECK(md_nostr_receive_dm(n, history) == MD_NOSTR_DM_OK);
+    pthread_mutex_lock(&st.mu);
+    while (!st.entered) pthread_cond_wait(&st.cv, &st.mu);
+    pthread_mutex_unlock(&st.mu);
+    for (int i = 0; i < MD_NOSTR_DM_QUEUE_CAPACITY; i++)
+        MD_CHECK(md_nostr_receive_dm(n, history) == MD_NOSTR_DM_OK);
+    MD_CHECK(md_nostr_receive_dm(n, history) == MD_NOSTR_DM_QUEUE_FULL);
+    nostr_event_free(history);
+
+    /* Two fresh wraps of the message: one relay's callbacks are ordered, so
+     * the second reaching serialization means the first is queued. */
+    for (int i = 0; i < 2; i++) {
+        NostrEvent *wrap = dm_fixture(DM_GOOD, "session-control");
+        char *json = nostr_event_serialize(wrap);
+        acl_control("{\"op\":\"event\",\"relay\":0,\"event\":%s}", json);
+        free(json); nostr_event_free(wrap);
+    }
+    struct timespec until;
+    timespec_get(&until, TIME_UTC); until.tv_sec += 15;
+    pthread_mutex_lock(&st.mu);
+    while (atomic_load(&st.serializations) < 1 + MD_NOSTR_DM_QUEUE_CAPACITY + 2) {
+        int rc = pthread_cond_timedwait(&st.cv, &st.mu, &until);
+        MD_CHECK(rc == 0); /* a live wrap was refused a queue slot */
+        if (rc) exit(1);
+    }
+    st.released = true;
+    pthread_cond_broadcast(&st.cv); pthread_mutex_unlock(&st.mu);
+    dm_wait_count(&st, &st.delivered_live, 1);
+    md_nostr_drain_dm(n);
+    MD_CHECK(st.rejected_before_live == 0);
+    MD_CHECK(st.delivered == 2 && st.delivered_live == 1);
+    /* The second wrap repeats the rumor; two history copies were displaced. */
+    MD_CHECK(st.rejected == MD_NOSTR_DM_QUEUE_CAPACITY - 2 + 1);
+    MD_CHECK(st.last_error == MD_NOSTR_DM_DUPLICATE);
+    md_nostr_destroy(n); dm_state_fini(&st);
+    printf("  PASS: a live DM displaces and overtakes queued relay history\n");
 }
 
 static void test_acl_history(const char **urls, const char *a, const char *b) {
@@ -2074,6 +2131,7 @@ static int test_acl_silent_relay(const char **urls) {
 static int acl_fixture_tests(const char **urls) {
     test_dm_history_policy(urls, false);
     test_dm_history_policy(urls, true);
+    test_dm_live_overtakes_history(urls);
     char *a = md_nostr_get_pubkey(dm_sender_sk);
     char *b = md_nostr_get_pubkey("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     test_acl_history(urls, a, b);

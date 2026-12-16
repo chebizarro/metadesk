@@ -43,11 +43,23 @@ typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     const char *url;
-    bool refused;
+    bool refused, answered;
 } Inbox;
 
 static void dm(const char *sender, const char *content, const MdNostrDmInfo *info, void *data) {
-    (void)sender; (void)content; (void)info; (void)data;
+    (void)sender; (void)info;
+    Inbox *inbox = data;
+    pthread_mutex_lock(&inbox->mu);
+    inbox->answered |= !strcmp(content, "{\"answer\":1}");
+    pthread_cond_signal(&inbox->cv);
+    pthread_mutex_unlock(&inbox->mu);
+}
+
+/* Like metadesk-host: reads and answers on its configured relay only, and
+ * does not look up the client's inbox list. */
+static void host_dm(const char *sender, const char *content, const MdNostrDmInfo *info, void *data) {
+    (void)content; (void)info;
+    CHECK(md_nostr_send_session_accept(*(MdNostr **)data, sender, "{\"answer\":1}") == 0);
 }
 
 static void refused(const char *url, const char *reason, void *data) {
@@ -81,6 +93,11 @@ int main(int argc, char **argv) {
     memcpy(peer.pubkey, peer_key, sizeof(peer.pubkey));
     Inbox inbox = {.mu = PTHREAD_MUTEX_INITIALIZER, .url = fallback ? NULL : urls[2]};
     CHECK(!md_cond_init_monotonic(&inbox.cv));
+    MdNostr *host = NULL;
+    MdNostrCallbacks host_cbs = {.on_dm = host_dm, .dm_userdata = &host};
+    MdNostrConfig host_cfg = {.sk_hex = PEER_SK, .relay_urls = &urls[3], .relay_count = 1};
+    host = md_nostr_create(&host_cfg, &host_cbs);
+    CHECK(host);
     MdNostrCallbacks cbs = {.on_dm = dm, .dm_userdata = &inbox, .on_dm_relay_unavailable = refused};
     MdNostrConfig cfg = {.sk_hex = SK, .relay_urls = urls, .relay_count = count,
         .bootstrap_plan = &bootstrap, .session_peer = &peer};
@@ -93,10 +110,13 @@ int main(int argc, char **argv) {
     free(doc);
     uint64_t deadline = md_monotonic_ns() + 5000000000ULL;
     pthread_mutex_lock(&inbox.mu);
-    while (!inbox.refused && !md_cond_timedwait_until(&inbox.cv, &inbox.mu, deadline)) {}
+    /* Our own inbox relay refuses us; the answer is on the host's relay. */
+    while (!(inbox.refused && inbox.answered) && !md_cond_timedwait_until(&inbox.cv, &inbox.mu, deadline)) {}
     CHECK(inbox.refused);
+    CHECK(inbox.answered);
     pthread_mutex_unlock(&inbox.mu);
     md_nostr_destroy(bridge);
+    md_nostr_destroy(host);
     md_nostr_shutdown();
     pthread_cond_destroy(&inbox.cv);
     pthread_mutex_destroy(&inbox.mu);

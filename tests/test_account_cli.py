@@ -88,6 +88,9 @@ with tempfile.TemporaryDirectory(prefix="md-account-cli-") as root:
                 sent = True
         os.waitpid(child, 0)
         os.close(master)
+        if b"no support for remote signers" in shown: # built without signer_nip46
+            assert b"ended 1 True" in shown and not sent, shown
+            continue
         assert f"ended {code} True".encode() in shown and b"one-time-secret" not in shown, shown
     assert "credentials-stdin" not in usage and "bunker://" in usage, usage
 print("account CLI contract passed")

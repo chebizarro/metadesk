@@ -21,7 +21,7 @@ class RoutesPeer(Peer):
         relay.frames.append(msg)
         if msg[0] == "REQ" and relay.role == "silent":
             return  # Upgraded socket, but neither EOSE, CLOSED nor a disconnect.
-        if msg[0] == "REQ" and any(1059 in f.get("kinds", []) for f in msg[2:]):
+        if msg[0] == "REQ" and relay.role != "out" and any(1059 in f.get("kinds", []) for f in msg[2:]):
             self.send(["CLOSED", msg[1], "restricted: fixture inbox refusal"])
             return
         if msg[0] == "EVENT" and relay.role == "out":
@@ -69,6 +69,7 @@ def run(binary, silent, fallback=False):
                 event = json.loads(line)
                 relays[0].events[event["id"]] = event
             assert len(relays[0].events) == 3
+            own = json.loads(result.stdout.splitlines()[0])["pubkey"]
             for relay in relays:
                 thread = threading.Thread(target=relay.serve_forever)
                 thread.start()
@@ -81,13 +82,14 @@ def run(binary, silent, fallback=False):
             assert ("local DM relay list has no usable targets" in result.stderr) == fallback, result.stderr
             for i, relay in enumerate(relays):
                 reqs = [f for frame in relay.frames if frame[0] == "REQ" for f in frame[2:]]
-                expected_inbox = i != 1 if fallback else i == 2
+                # Our own inbox, plus the relay that carries our request.
+                expected_inbox = i != 1 if fallback else i in (2, 3)
                 # The C test waits for one terminal response in fallback mode;
                 # other relays may not process their REQs before shutdown.
                 if not fallback or i == 1:
-                    assert any(f.get("kinds") == [1059] for f in reqs) == expected_inbox, relay.frames
+                    assert any(f.get("kinds") == [1059] and f.get("#p") == [own] for f in reqs) == expected_inbox, relay.frames
                 events = [frame[1]["kind"] for frame in relay.frames if frame[0] == "EVENT"]
-                assert events == {3: [1059], 4: [1]}.get(i, []), events
+                assert events == {3: [1059, 1059], 4: [1]}.get(i, []), events
             if silent:
                 assert any(frame[0] == "REQ" for frame in relays[1].frames), relays[1].frames
             own_authors = {e["pubkey"] for e in relays[0].events.values()}

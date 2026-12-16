@@ -720,7 +720,11 @@ static void *dm_worker(void *arg) {
         MdNostrDmResult result = wrap ? unwrap_dm(n, wrap, live) : MD_NOSTR_DM_INVALID_WRAP;
         if (wrap) nostr_event_free(wrap);
         if (result != MD_NOSTR_DM_OK && !is_stopped(n)) {
-            MD_LOG_W("DM rejected: %s", md_nostr_dm_result_name(result));
+            /* An account's stored mail is mostly not ours to understand, and
+             * a second relay's copy of a message is expected. */
+            md_log_emit(live && result != MD_NOSTR_DM_DUPLICATE ? MD_LOG_WARN : MD_LOG_DEBUG,
+                        MD_LOG_TAG, "DM rejected: %s%s", md_nostr_dm_result_name(result),
+                        live ? "" : " (relay history)");
             if (n->cbs.on_dm_error) n->cbs.on_dm_error(result, n->cbs.dm_userdata);
         }
         pthread_mutex_lock(&n->work_mu);
@@ -729,6 +733,30 @@ static void *dm_worker(void *arg) {
     }
     pthread_mutex_unlock(&n->work_mu);
     return NULL;
+}
+
+/* All under work_mu. Live copies must not be lost to, or wait behind, relay
+ * history: each queued wrap costs two signer calls. The queue is therefore
+ * kept as live entries followed by history entries. */
+static size_t dm_slot(const MdNostr *n, size_t i) {
+    return (n->dm_head + i) % MD_NOSTR_DM_QUEUE_CAPACITY;
+}
+
+/* Free the newest history slot for a live copy; NULL if there is none. The
+ * history was never remembered, so a later copy of it remains eligible. */
+static char *displace_history(MdNostr *n) {
+    if (!n->dm_count || n->dm_live[dm_slot(n, n->dm_count - 1)]) return NULL;
+    return n->dm_queue[dm_slot(n, --n->dm_count)];
+}
+
+static void enqueue_dm(MdNostr *n, char *json, bool live) {
+    size_t at = n->dm_count++;
+    for (; live && at > 0 && !n->dm_live[dm_slot(n, at - 1)]; --at) {
+        n->dm_queue[dm_slot(n, at)] = n->dm_queue[dm_slot(n, at - 1)];
+        n->dm_live[dm_slot(n, at)] = false;
+    }
+    n->dm_queue[dm_slot(n, at)] = json;
+    n->dm_live[dm_slot(n, at)] = live;
 }
 
 /* Bound JSON escaping and container overhead without allocating. The copy
@@ -763,7 +791,7 @@ static bool dm_event_fits(const NostrEvent *ev) {
 MdNostrDmResult md_nostr_receive_dm(MdNostr *n, NostrEvent *wrap) {
     if (!operation_begin(n)) return MD_NOSTR_DM_STOPPED;
     MdNostrDmResult result = MD_NOSTR_DM_INVALID_WRAP;
-    char *json = NULL;
+    char *json = NULL, *displaced = NULL;
     bool reserved = false;
     if (!wrap || !n->cbs.on_dm) goto done;
     /* Ordered post-EOSE fact for this delivery; zero (history) outside the
@@ -781,7 +809,8 @@ MdNostrDmResult md_nostr_receive_dm(MdNostr *n, NostrEvent *wrap) {
     }
     pthread_mutex_lock(&n->work_mu);
     if (n->closing) result = MD_NOSTR_DM_STOPPED;
-    else if (n->dm_count + n->dm_reserved >= MD_NOSTR_DM_QUEUE_CAPACITY)
+    else if (n->dm_count + n->dm_reserved >= MD_NOSTR_DM_QUEUE_CAPACITY &&
+             !(live && (displaced = displace_history(n))))
         result = MD_NOSTR_DM_QUEUE_FULL;
     else { n->dm_reserved++; reserved = true; }
     pthread_mutex_unlock(&n->work_mu);
@@ -801,9 +830,7 @@ MdNostrDmResult md_nostr_receive_dm(MdNostr *n, NostrEvent *wrap) {
     else {
         n->dm_reserved--;
         reserved = false;
-        size_t slot = (n->dm_head + n->dm_count++) % MD_NOSTR_DM_QUEUE_CAPACITY;
-        n->dm_queue[slot] = json;
-        n->dm_live[slot] = live;
+        enqueue_dm(n, json, live);
         json = NULL;
         result = MD_NOSTR_DM_OK;
         pthread_cond_broadcast(&n->work_cv);
@@ -811,6 +838,7 @@ MdNostrDmResult md_nostr_receive_dm(MdNostr *n, NostrEvent *wrap) {
     pthread_mutex_unlock(&n->work_mu);
 done:
     free(json);
+    free(displaced);
     if (reserved) {
         pthread_mutex_lock(&n->work_mu);
         n->dm_reserved--;
@@ -1061,8 +1089,11 @@ static void handle_incoming_event(NostrIncomingEvent *incoming,
         pthread_mutex_unlock(&n->allowlist_mu);
     } else if (kind == NOSTR_KIND_GIFT_WRAP && n->cbs.on_dm && n->signer) {
         MdNostrDmResult result = md_nostr_receive_dm(n, ev);
+        const bool live = nostr_simple_pool_get_callback_live_since(n->pool) > 0;
         if (result != MD_NOSTR_DM_OK)
-            MD_LOG_W("DM ingress rejected: %s", md_nostr_dm_result_name(result));
+            md_log_emit(live && result != MD_NOSTR_DM_DUPLICATE ? MD_LOG_WARN : MD_LOG_DEBUG,
+                        MD_LOG_TAG, "DM ingress rejected: %s%s", md_nostr_dm_result_name(result),
+                        live ? "" : " (relay history)");
     } else if (kind == NOSTR_KIND_CATEGORIZED_PEOPLE_LIST) {
         if (!owns_host(n)) return;
         /* NIP-51 categorized people list — check if it's our allowlist.
@@ -1356,6 +1387,11 @@ static bool discover_routes(MdNostr *n, const MdRelayPlan *bootstrap, const MdId
         for (size_t i = 0; i < bootstrap->count; ++i)
             if (route_relay(n, &bootstrap->target[i], ROUTE_IN, admission_deadline)) admitted |= ROUTE_IN;
     }
+    /* A host reads only its configured relays and answers on those same
+     * relays, not on our inbox list. A relay that can carry our request to
+     * it is therefore where its answer appears: listen there as well. */
+    for (size_t i = 0; i < n->pool->relay_count; ++i)
+        if (n->routes[i] & ROUTE_OUT) n->routes[i] |= ROUTE_IN;
     for (size_t p = 0; p < 4; ++p) md_relay_plan_clear(&plans[p]);
     md_relay_plan_clear(&discovery);
     md_relay_metadata_clear(&d.local);
@@ -1391,9 +1427,9 @@ static void scoped_inbox_state(NostrPoolSubscription *sub, NostrRelay *relay,
 
 static NostrPoolSubscription *subscribe_route(MdNostr *n, unsigned role, NostrFilters *filters,
                                                NostrPoolStateFunc on_state) {
-    const char *urls[MD_RELAY_TARGET_MAX];
+    const char *urls[ROUTE_RELAY_LIMIT];
     size_t count = 0;
-    for (size_t i = 0; i < n->relay_count && count < MD_RELAY_TARGET_MAX; ++i)
+    for (size_t i = 0; i < n->relay_count && count < ROUTE_RELAY_LIMIT; ++i)
         if (n->routes[i] & role) urls[count++] = n->relay_urls[i];
     return count ? nostr_simple_pool_subscription_open(n->pool, urls, count, filters,
         false, scoped_event, on_state, n) : NULL;
