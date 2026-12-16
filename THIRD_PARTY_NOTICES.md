@@ -31,6 +31,12 @@ three and the revision come from the stamp `build-fipsnode.sh` leaves in the
 node's install prefix, so they describe the archive that was linked. Its other
 dependencies are system libraries on native Linux packages: libsodium, libyaml,
 libsecp256k1, libwebsockets, OpenSSL, jansson, libcurl, GLib/GIO and nsync.
+The AppImage and both Flatpaks link the same archive. The AppImage bundles the
+Ubuntu libraries it needs, and names the revision in `bundle.json`. The
+Flatpaks add one private library, libsodium (ISC); libyaml, GLib, libcurl and
+OpenSSL are the GNOME runtime's. Both keep the notices in
+`share/licenses/metadesk/` and the revision in
+`share/metadesk/fipsnode-nostrc-revision`.
 The macOS DMG builds the same archive from the `nostrc-fips` pin in
 `packaging/macos/deps.lock.json` and ships, as private dylibs, what it adds to
 the bundle: libyaml (MIT), libsodium (ISC), libglib-2.0 (LGPL-2.1-or-later)
@@ -68,8 +74,8 @@ client/manager (future manager dependencies apply only when it is included).
 | GTK4/libadwaita; GdkPixbuf (Linux Manager) | — | — | S | — | R |
 | libqrencode; ZBar (Linux Manager) | — | — | S if built | — | — |
 | OpenH264 binary | **—** | **—** | **—** | **—** | **—** |
-| Embedded FIPS node (nostrc `libfipsnode`, static; with lwIP) | P | not yet | P | not yet | not yet |
-| libyaml (the embedded node's configuration) | B | — | S | — | — |
+| Embedded FIPS node (nostrc `libfipsnode`, static; with lwIP) | P | not yet | P | not yet | P |
+| libyaml (the embedded node's configuration) | B | — | S | — | R |
 | FIPS daemon (nostrc `fipsd`), GPU driver runtimes | **—** | **—** | separate packages (optional: only for `--fips-mode daemon`) | host integration | host integration |
 
 For each actual release, expand all B/P/base rows into an **exact version/hash,

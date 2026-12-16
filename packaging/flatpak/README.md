@@ -16,7 +16,19 @@ Dependencies are pinned in `modules.json`. nostrc
 `6f7a8d025768d497bef700fe55eea1c687dac328` is installed to a private SDK
 prefix during the build. The runtime SDK supplies GNOME/GLib, PipeWire,
 AT-SPI headers, OpenSSL and system integration libraries. Own modules supply
-SDL2, libyuv, cJSON, libb2, Jansson, secp256k1, nsync, libwebsockets and nostrc.
+SDL2, libyuv, cJSON, libb2, Jansson, secp256k1, nsync, libwebsockets, libsodium
+and nostrc.
+
+Both apps' client carries the embedded FIPS node (`--fips-mode embedded`): the
+`nostrc-fips` module builds it from its own nostrc revision into a private
+prefix that is cleaned up after linking, and `build-product.sh` requires it.
+The node is static code in `libmetadesk`; it adds libsodium to the app, and
+takes libyaml, GLib and libcurl from the runtime. It needs no permission beyond
+`--share=network`. Its key is an owner-only file in the app's own state
+directory (`~/.var/app/APP_ID/.local/state/metadesk/fips-client/node.key`), so
+the Client and the Manager apps are separate nodes. `build.sh` requires the
+installed client to start its node.
+
 Legacy dependency CMake projects explicitly use the CMake 4 compatibility
 floor `CMAKE_POLICY_VERSION_MINIMUM=3.5` and `/app/lib` as install libdir.
 The FFmpeg module **consumes** `packaging/ffmpeg`'s minimal LGPL policy, not the

@@ -6,7 +6,7 @@ The shared core links HAL libraries, but no host frontend is installed or launch
 
 | Argument | Reason |
 | --- | --- |
-| `--share=network` | Client remote desktop TCP and Nostr relays; manager remote signer/relay setup. |
+| `--share=network` | Client remote desktop TCP, the embedded FIPS node's UDP, and Nostr relays; manager remote signer/relay setup. |
 | `--socket=wayland` | Native Wayland client/GTK windows. |
 | `--socket=fallback-x11` | X11 only when Wayland is unavailable. |
 | `--share=ipc` | SDL/X11 shared-memory rendering compatibility; not a bus grant. |
