@@ -285,6 +285,10 @@ MdSigner *md_signer_create_nip55l_for(const char *pubkey_hex) {
         if (g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_SERVICE_UNKNOWN) ||
             g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NAME_HAS_NO_OWNER))
             MD_LOG_I("NIP-55L D-Bus signer not available: no signer app is installed");
+        else if (!pubkey_hex && error_code(error, 0) == MD_SIGNER_ERR_NO_KEY)
+            MD_LOG_W("NIP-55L: your signer app has no default account. Choose one there, or "
+                     "bind one with: metadesk-host account add nip55l PUBKEY, then "
+                     "metadesk-host account bind-role client nip55l PUBKEY (and no signer option)");
         else
             log_failure("access request", error, error_code(error, MD_SIGNER_ERR_INTERNAL));
         state_free(state);
