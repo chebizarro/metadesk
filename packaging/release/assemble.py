@@ -91,7 +91,7 @@ def assemble(packages, out):
     tag, trigger_sha, nostrc, repo = (os.environ[k] for k in ('TAG', 'GITHUB_SHA', 'NOSTRC_REVISION', 'GITHUB_REPOSITORY'))
     commit = subprocess.check_output(['git', 'rev-parse', f'{trigger_sha}^{{commit}}'], text=True).strip()
     version = tag.removeprefix('v')
-    if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*', tag):
+    if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?', tag):
         raise ValueError('invalid tag')
     if subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() != commit:
         raise ValueError('checkout does not match workflow SHA')
@@ -188,8 +188,9 @@ def assemble(packages, out):
             'uses a running daemon if there is one. The daemon stays the default, and daemon and direct TCP '
             'connections work as before.\n'
             '- Native host and client packages for Ubuntu 26.04 and Debian 13, beside Ubuntu 24.04 and Fedora 44.\n'
-            '- The Linux host can be controlled in Wayland sessions, through the desktop’s remote-control prompt. '
-            'Earlier packages were built without that support and were view-only there.\n'
+            '- The Linux host can be controlled in Wayland sessions on desktops whose portal offers remote control '
+            '(RemoteDesktop version 2, as in GNOME 46), after someone accepts the prompt. Earlier packages were built '
+            'without that support and were view-only there.\n'
             '- `install.sh` installs the right package for your system.\n'
             '- The AppImage client connects to `wss://` relays on distributions other than Ubuntu; earlier ones '
             'rejected every certificate there.\n'
@@ -198,6 +199,9 @@ def assemble(packages, out):
             'or allow the downgrade once.\n'
             '- Both Flatpaks use the GNOME 51 runtime; GNOME 49 is no longer supported.'),
         'KNOWN_LIMITATIONS': (
+            'On Linux, someone at the host has to accept the desktop’s prompt for screen sharing and Wayland control. '
+            'Wayland control was tried on a live GNOME 46 desktop only; on Ubuntu 26.04 and Debian 13 the packages '
+            'were tested without a desktop session. '
             'No Windows or Intel Mac package. The packages are unsigned and the macOS apps are ad-hoc signed. The '
             'embedded FIPS node has been tested between processes on one machine, through a private relay; meeting '
             'across real home networks and NATs has not been qualified. Its relays must support event expiration '
