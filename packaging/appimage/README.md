@@ -46,9 +46,8 @@ FUSE mounting must be checked separately on target desktops.
 closure, rejects forbidden codecs and system FFmpeg substitution, removes
 producer RPATHs, and records original and packaged DSO hashes in `bundle.json`,
 along with the embedded node's nostrc revision (`fips`).
-Its launcher scopes private libraries to this application. Where Ubuntu's
-CA directory is absent it also points the bundled OpenSSL at the system's own
-certificate bundle, unless `SSL_CERT_FILE` or `SSL_CERT_DIR` is already set. SDL2 from the measured
+Its launcher scopes private libraries to this application. It also
+points the bundled OpenSSL at the running system's CA certificate bundle, unless `SSL_CERT_FILE` or `SSL_CERT_DIR` is already set. SDL2 from the measured
 Ubuntu build is real SDL2 (not the SDL3 compatibility wrapper).
 
 ## Embedded FIPS node

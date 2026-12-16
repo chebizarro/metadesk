@@ -14,9 +14,11 @@ flatpak-builder --user --jobs=2 --disable-rofiles-fuse --state-dir="$work/state"
 flatpak install --user --noninteractive --or-update --no-related --no-deps "$work/repo" "org.metadesk.$product"
 flatpak build-bundle "$work/repo" "$work/org.metadesk.$product.flatpak" "org.metadesk.$product"
 flatpak run --user "org.metadesk.$product" --help
-# State in the sandbox's own /tmp, not in the user's application data.
-sh "$here/../linux/verify-client-node.sh" flatpak run --user \
-  --command=/app/bin/metadesk-client --env=XDG_STATE_HOME=/tmp/node-smoke "org.metadesk.$product"
+# The node's key goes to the sandbox's own /tmp, not to the user's application
+# data. Set inside the sandbox: flatpak run overrides XDG_STATE_HOME itself.
+# shellcheck disable=SC2016 # expanded by the shell in the sandbox
+sh "$here/../linux/verify-client-node.sh" flatpak run --user --unshare=network --command=sh \
+  "org.metadesk.$product" -c 'XDG_STATE_HOME=/tmp/node-smoke exec /app/bin/metadesk-client "$@"' sh
 python3 - "$here" "$product" <<'PYCODE'
 import subprocess, sys
 arch = subprocess.check_output(['flatpak', '--default-arch'], text=True).strip()
