@@ -5,7 +5,7 @@ dependencies without published release assets. Where a tag is also listed,
 it must resolve to the pinned commit. SHA-256 archive pins are for published
 release assets, not auto-generated Git snapshots.
 
-Two independent application manifests, GNOME Platform/SDK 49:
+Two independent application manifests, GNOME Platform/SDK 51:
 `org.metadesk.Client.json` and `org.metadesk.Manager.json`. The manager consumes
 `-Dmanager=true` and includes its own client; it does not embed or start a host
 daemon. QR display and image scanning are available in native Manager packages
@@ -43,7 +43,7 @@ Install `flatpak-builder` if needed (Ubuntu: `sudo apt-get install flatpak-build
 Install GNOME runtime/SDK **as the user**, checking disk space first:
 
 ```sh
-flatpak install --user --no-related flathub org.gnome.Platform//49 org.gnome.Sdk//49
+flatpak install --user --no-related flathub org.gnome.Platform//51 org.gnome.Sdk//51
 sh /absolute/metadesk/packaging/flatpak/build.sh Client /absolute/new-client-work
 sh /absolute/metadesk/packaging/flatpak/build.sh Manager /absolute/new-manager-work
 flatpak run --user org.metadesk.Client --help

@@ -93,7 +93,13 @@ lintian "$WORK/deb/"*.deb
 "$SRC/packaging/linux/debian/apt-repo.sh" "$WORK/deb/"*.deb noble arm64 "$WORK/apt"
 ```
 
-Build each distro ABI separately (especially Debian 13 vs Ubuntu 24.04); do not
+Releases do all of this in a container of each target
+(`debian/build-in-container.sh`, targets in `../release/linux.sh`): Ubuntu 24.04,
+Ubuntu 26.04 and Debian 13. Of the libraries the host uses, FFmpeg and libsecp256k1
+change SONAME between them. A new target needs an image there, its name in the
+release matrix (`release.yml`, `DEBS` in `assemble.py`) and in `install.sh`.
+
+Build each distro ABI separately; do not
 rename an Ubuntu binary tarball to claim Debian/Fedora/Arch compatibility.
 `dpkg-shlibdeps` derives real SONAME/version dependencies. A `.deb` is assembled
 with `dpkg-deb --root-owner-group`; no root install or service activation is used
@@ -113,7 +119,8 @@ staging hashes its raw tree; Debian normalizes docs and emits package md5sums.
 
 `rpm/metadesk.spec` is a source-build spec, not a repacked Ubuntu executable.
 The RPM passes native-only `--keep-debug`: rpmbuild, not the staging tool,
-owns debug splitting/stripping. Create `metadesk-0.1.0.tar.gz` (top directory `metadesk-0.1.0/`, including the
+owns debug splitting/stripping. For a pre-release add `--define "prerelease alpha.5"`, which makes
+the version `0.1.0~alpha.5`, in the source names below too. Create `metadesk-0.1.0.tar.gz` (top directory `metadesk-0.1.0/`, including the
 export marker) and `nostrc-<full-sha>.tar.gz` (top directory `nostrc/`, including
 its full-sha marker and submodules), place them in rpmbuild/SOURCES, and:
 

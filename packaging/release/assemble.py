@@ -14,9 +14,10 @@ import source_offers
 from datetime import datetime, timezone
 
 TEMPLATE = Path(__file__).resolve().parents[1] / 'RELEASE_NOTES_TEMPLATE.md'
-MATRIX = {(platform, arch) for platform in ('deb', 'rpm', 'appimage', 'flatpak-Client', 'flatpak-Manager')
+DEBS = ('deb-ubuntu24.04', 'deb-ubuntu26.04', 'deb-debian13')
+MATRIX = {(platform, arch) for platform in (*DEBS, 'rpm', 'appimage', 'flatpak-Client', 'flatpak-Manager')
           for arch in ('x86_64', 'aarch64')} | {('dmg', 'arm64')}
-NATIVE = {'deb', 'rpm'}
+NATIVE = {*DEBS, 'rpm'}
 
 
 def sha(path):
@@ -180,8 +181,29 @@ def assemble(packages, out):
     notes = notes.replace('<COMMIT>', f'`{commit}`', 1).replace('<COMMIT>', f'`{nostrc}`', 1)
     replacements = {
         'VERSION': version, 'DATE': now.date().isoformat(),
-        'USER_VISIBLE_CHANGES': 'macOS Manager interface rebuilt: a standard menu bar with working cut, copy, paste, select all and undo in every field (earlier builds had no Edit menu, so paste did nothing); a sidebar window with a toolbar; table-based Hosts, Access and Identity pages; first-run guidance; one place for relay setup; clearer review and approval sheets. Address-book sync now starts on its own once relays are saved. A host given by its public key can be reviewed and connected before the address book finishes syncing; hosts given by NIP-05 name still wait for sync. Preview installers for the Linux host/client, Linux portable client/manager and macOS host/client plus the standalone Metadesk Manager app.',
-        'KNOWN_LIMITATIONS': 'No Windows MSI or Intel Mac DMG. QR display and scan are available in native Linux packages, source builds and the macOS Manager, not in the Flatpak manager. Discovered relay addresses are checked before use but not again at connect time. The macOS Manager is ad-hoc signed and has been exercised through fixture tests, offscreen renders of its pages and sheets, and an offline launch-and-quit smoke of the packaged app on the mounted DMG; it has not been qualified by hand on screen, with real signers, VoiceOver or keyboard-only use (md-b9zo, md-8xlg, md-wdi3). Help/codec smokes are not desktop, GPU, or signer qualification, and the cross-platform end-to-end matrix is incomplete.',
+        'USER_VISIBLE_CHANGES': (
+            'FIPS sessions without a separate daemon: host and client now carry nostrc’s FIPS node in their own '
+            'process. With `--fips-mode embedded --fips-stun stun:HOST:PORT` they need no `fipsd`, TUN device or '
+            'administrator rights, and find each other through the Nostr relays you already use. `--fips-mode auto` '
+            'uses a running daemon if there is one. The daemon stays the default, and daemon and direct TCP '
+            'connections work as before.\n'
+            '- Native host and client packages for Ubuntu 26.04 and Debian 13, beside Ubuntu 24.04 and Fedora 44.\n'
+            '- `install.sh` installs the right package for your system.\n'
+            '- The AppImage client connects to `wss://` relays on distributions other than Ubuntu; earlier ones '
+            'rejected every certificate there.\n'
+            '- Linux packages now carry the pre-release in their version (`0.1.0~alpha.5`), so `apt` and `dnf` see '
+            'later updates. Versions up to alpha.4 were all `0.1.0-1`, which sorts after this one: use `install.sh`, '
+            'or allow the downgrade once.\n'
+            '- Both Flatpaks use the GNOME 51 runtime; GNOME 49 is no longer supported.'),
+        'KNOWN_LIMITATIONS': (
+            'No Windows or Intel Mac package. The packages are unsigned and the macOS apps are ad-hoc signed. The '
+            'embedded FIPS node has been tested between processes on one machine, through a private relay; meeting '
+            'across real home networks and NATs has not been qualified. Its relays must support event expiration '
+            '(NIP-40). The Linux host is in the .deb and .rpm only; the AppImage and Flatpaks contain the client. QR '
+            'display and scan are not in the Flatpak Manager. Discovered relay addresses are checked before use but '
+            'not again at connect time. The macOS Manager has not been qualified by hand with real signers, '
+            'VoiceOver or keyboard-only use (md-b9zo, md-8xlg, md-wdi3), and the cross-platform end-to-end matrix is '
+            'incomplete.'),
         'ARTIFACT_OS_ARCH_URL_AND_SHA256': '\n\n| Download | Target | Bytes | Signing | Smoke | Codec policy | SHA-256 |\n'
             '|---|---|---:|---|---|---|---|\n' + '\n'.join(rows) + '\n\n' +
             f'{link(source)} · {link("SHA256SUMS")} · {link("install.sh")}. Draft assets can be downloaded from the attachments below.',

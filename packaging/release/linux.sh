@@ -4,21 +4,22 @@
 source "$(dirname "$0")/common.sh"
 arch=$(uname -m)
 format=$2
-ubuntu=ubuntu@sha256:73b999393d07f2bf65a40373778a44dc9a6d54ad7718d29247d8ff9413c4d6a8
+# One .deb for each of these, built and checked in its own image.
+declare -A deb_images=(
+    [ubuntu24.04]=ubuntu@sha256:71ce974fca8456629225ce15108a7d8907a5a24da3afc1d45936d043dbf0d8eb
+    [ubuntu26.04]=ubuntu@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+    [debian13]=debian@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2)
 modules=$src/packaging/flatpak/modules.json
 ffmpeg_pin=$(jq -ce '.modules[] | select(.name=="ffmpeg-lgpl") | .sources[] | select(.type=="archive")' "$modules")
 ffmpeg_archive=$work/$(jq -er '.url | split("/") | last' <<< "$ffmpeg_pin")
 
 install_tools() {
     local apt_options=(-o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
-    local packages=(build-essential cmake meson ninja-build pkg-config patchelf libyaml-dev
-        libavcodec-dev libavutil-dev libyuv-dev libsdl2-dev libpipewire-0.3-dev libatspi2.0-dev
-        libudev-dev libdbus-1-dev libxcb-xinput-dev libxcb1-dev libxau-dev libx11-dev
-        libglib2.0-dev libsecret-1-dev uuid-dev libcurl4-openssl-dev libwebsockets-dev libssl-dev
-        libsecp256k1-dev libjansson-dev libbz2-dev libcjson-dev libb2-dev libnsync-dev libsodium-dev libevent-dev)
+    local packages
+    # Shared with the .deb producer; the AppImage builds on the runner itself.
+    read -r -d '' -a packages < packaging/linux/debian/build-packages.txt || true
     case $format in
-        rpm) return ;;
-        deb) packages+=(dpkg-dev lintian) ;;
+        rpm|deb-*) return ;; # built in containers
         appimage)
             packages+=(libva-dev libdrm-dev nasm squashfs-tools podman)
             if [[ $arch == x86_64 ]]; then packages+=(libvpl-dev); fi ;;
@@ -44,25 +45,21 @@ export_nostrc() {
 }
 
 build_deb() {
+    local distro=${format#deb-}
+    local image=${deb_images[$distro]:?unknown .deb target}
     export_nostrc
-    packaging/linux/build-nostrc.sh "$work/nostrc" "$work/nostrc-build"
-    packaging/linux/static-json.py "$work/nostrc-build" "$work/nostrc-static"
     fetch_fipsnode_source "$work/nostrc-fips"
-    packaging/linux/build-fipsnode.sh "$work/nostrc-fips" "$work/fipsnode-build" "$work/fipsnode-prefix"
-    MD_FIPSNODE_PREFIX="$work/fipsnode-prefix" \
-        packaging/linux/build.sh native "$src" "$work/nostrc" "$work/nostrc-static" "$work/build"
-    packaging/linux/produce.py native "$src" "$work/build" "$work/nostrc" "$work/native" \
-        --fipsnode-revision "$NOSTRC_FIPS_REVISION"
-    packaging/linux/debian/build-deb.sh "$work/native/tree" "$version-1" "$work/deb"
-    local deb=("$work/deb/"*.deb) name
+    docker run --rm -e SOURCE_DATE_EPOCH -v "$src:/src:ro" -v "$work:/work" "$image" \
+        /src/packaging/linux/debian/build-in-container.sh /src /work/nostrc /work/nostrc-fips \
+        "$NOSTRC_FIPS_REVISION" "$package_version-1~$distro" /work/deb-build
+    local deb=("$work/deb-build/deb/"*.deb) name
     [[ ${#deb[@]} == 1 && -f ${deb[0]} ]]
-    lintian "${deb[0]}"
     dpkg-deb -x "${deb[0]}" "$work/deb-payload"
     reject_codecs "$work/deb-payload"
     [[ -z $(find "$work/deb-payload" -iname 'libavcodec*' -o -iname 'libavutil*') ]]
     mkdir "$work/native-smoke"
     cp "${deb[0]}" "$work/native-smoke/metadesk.deb"
-    docker run --rm -v "$work/native-smoke:/packages:ro" "$ubuntu" sh -ec '
+    docker run --rm -v "$work/native-smoke:/packages:ro" "$image" sh -ec '
         apt-get update --error-on=any
         apt-get install -y --no-install-recommends /packages/metadesk.deb
         metadesk-host --help
@@ -74,28 +71,31 @@ build_deb() {
         metadesk-host --no-capture --no-input --fips-mode embedded --fips-stun stun:192.0.2.1:3478 > /tmp/embedded 2>&1 || true
         grep -F "requires a signer" /tmp/embedded
         if grep -F "no embedded FIPS node" /tmp/embedded; then exit 1; fi'
-    name=$(basename "${deb[0]}")
+    # Named for the release: GitHub rewrites the "~" of a package file name.
+    name=metadesk-$TAG-$distro-$(dpkg-deb -f "${deb[0]}" Architecture).deb
     dpkg-deb -f "${deb[0]}" Depends > "$work/requires.txt"
     jq --rawfile requires "$work/requires.txt" '. + {system_dependencies: $requires}' \
         "$work/deb-payload/usr/share/metadesk/metadesk-bundle.json" > "$work/inventory.json"
-    cp "${deb[0]}" "$upload/"
-    record_asset "$name" deb "$arch" unsigned "$work/inventory.json"
+    cp "${deb[0]}" "$upload/$name"
+    record_asset "$name" "$format" "$arch" unsigned "$work/inventory.json"
 }
 
 build_rpm() {
     export_nostrc
     mkdir -p "$work/rpmbuild/SOURCES"
     git rev-parse HEAD > "$work/.metadesk-commit"
-    git archive --format=tar --prefix="metadesk-$version/" --add-file="$work/.metadesk-commit" HEAD | \
-        gzip -n > "$work/rpmbuild/SOURCES/metadesk-$version.tar.gz"
+    git archive --format=tar --prefix="metadesk-$package_version/" --add-file="$work/.metadesk-commit" HEAD | \
+        gzip -n > "$work/rpmbuild/SOURCES/metadesk-$package_version.tar.gz"
     tar -C "$work" --exclude=.git -czf "$work/rpmbuild/SOURCES/nostrc-$NOSTRC_REVISION.tar.gz" nostrc
     fetch_fipsnode_source "$work/nostrc-fips"
     grep -qx "%global nostrc_fips_revision $NOSTRC_FIPS_REVISION" "$src/packaging/linux/rpm/metadesk.spec"
     tar -C "$work" --exclude=.git -czf "$work/rpmbuild/SOURCES/nostrc-fips-$NOSTRC_FIPS_REVISION.tar.gz" nostrc-fips
-    docker run --rm -e SOURCE_DATE_EPOCH -v "$work:/work" -v "$src/packaging/linux/rpm:/spec:ro" "$FEDORA" bash -eu -o pipefail -c '
+    docker run --rm -e SOURCE_DATE_EPOCH -e PRERELEASE="$prerelease" \
+        -v "$work:/work" -v "$src/packaging/linux/rpm:/spec:ro" "$FEDORA" bash -eu -o pipefail -c '
         dnf -y install rpm-build rpmlint dnf5-plugins cpio
+        pre=(); if [ -n "$PRERELEASE" ]; then pre=(--define "prerelease $PRERELEASE"); fi
         dnf -y builddep /spec/metadesk.spec
-        rpmbuild -ba --define "_topdir /work/rpmbuild" /spec/metadesk.spec
+        rpmbuild -ba "${pre[@]}" --define "_topdir /work/rpmbuild" /spec/metadesk.spec
         cd /work/rpmbuild
         rpmlint RPMS/*/*.rpm SRPMS/*.rpm
         rpmfile=$(printf "%s\n" RPMS/*/metadesk-[0-9]*.rpm)
@@ -119,10 +119,12 @@ build_rpm() {
         grep -F "requires a signer" /tmp/embedded
         if grep -F "no embedded FIPS node" /tmp/embedded; then exit 1; fi'
     name=$(basename "${rpm[0]}")
+    [[ $name =~ \.fc([0-9]+)\. ]]
+    name=metadesk-$TAG-fedora${BASH_REMATCH[1]}-$arch.rpm
     jq --rawfile requires "$work/requires.txt" '. + {system_dependencies: $requires}' \
         "$work/rpm-manifest.json" \
         > "$work/inventory.json"
-    cp "${rpm[0]}" "$upload/"
+    cp "${rpm[0]}" "$upload/$name"
     record_asset "$name" rpm "$arch" unsigned "$work/inventory.json"
 }
 
@@ -190,7 +192,7 @@ build_flatpak() {
     [[ $(jq -er '.modules[] | select(.name=="nostrc").sources[0].commit' "$modules") == "$NOSTRC_REVISION" ]]
     [[ $(jq -er '.modules[] | select(.name=="nostrc-fips").sources[0].commit' "$modules") == "$NOSTRC_FIPS_REVISION" ]]
     flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
-    flatpak install --user --noninteractive --no-related flathub org.gnome.Platform//49 org.gnome.Sdk//49
+    flatpak install --user --noninteractive --no-related flathub org.gnome.Platform//51 org.gnome.Sdk//51
     locked_download "$ffmpeg_pin" "$ffmpeg_archive"
     local product id root name encoders manifest
     encoders=$(packaging/ffmpeg/profile-encoders.sh flatpak "$arch" | tr ',' ' ')
@@ -239,7 +241,7 @@ case $1 in
     install) install_tools ;;
     build)
         case $format in
-            deb) build_deb ;;
+            deb-*) build_deb ;;
             rpm) build_rpm ;;
             appimage) build_appimage ;;
             flatpak) build_flatpak ;;

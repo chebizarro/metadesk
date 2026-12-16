@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/chebizarro/metadesk/master/install.
 
 | System | Installed | Needs |
 |---|---|---|
-| Ubuntu 24.04 and systems based on it | host and client (`.deb`) | `sudo` |
+| Ubuntu 24.04 and 26.04, Debian 13, and systems based on them | host and client (`.deb`) | `sudo` |
 | Fedora 44 | host and client (`.rpm`) | `sudo` |
 | other Linux with glibc 2.39 or newer | client only, in `~/.local` | nothing |
 | macOS 13 or newer, Apple silicon | `Metadesk.app` and `Metadesk Manager.app` | nothing |

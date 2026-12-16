@@ -143,11 +143,11 @@ class AssemblyTest(unittest.TestCase):
             assemble.assemble(self.packages, self.output)
         notes = (self.output / 'release-notes.md').read_text()
         self.assertIn('<!-- metadesk-release-workflow -->', notes)
-        self.assertEqual(notes.count(' | PASS | '), 11)
+        self.assertEqual(notes.count(' | PASS | '), 15)
         self.assertEqual(len(list(self.output.glob('*.ffmpeg-source.tar.gz'))), 7)
         bom = json.loads((self.output / 'metadesk.cdx.json').read_text())
         self.assertEqual(bom['bomFormat'], 'CycloneDX')
-        self.assertEqual(sum(c['type'] == 'application' for c in bom['components']), 11)
+        self.assertEqual(sum(c['type'] == 'application' for c in bom['components']), 15)
         dmg = next(c for c in bom['components'] if c['name'].startswith('dmg-'))
         manager = next(c for c in dmg['components'] if c['name'] == 'Metadesk Manager.app')
         self.assertEqual(manager['components'][0]['hashes'][0]['content'], 'b' * 64)
@@ -155,7 +155,7 @@ class AssemblyTest(unittest.TestCase):
         dmg_receipt = next(c for c in manifest if c['platform'] == 'dmg')
         self.assertIn('libavcodec.0.dylib', dmg_receipt['source_offers']['Metadesk Manager.app'])
         checks = (self.output / 'SHA256SUMS').read_text().splitlines()
-        self.assertEqual(len(checks), 25)
+        self.assertEqual(len(checks), 29)
         self.assertIn('\ntag=v0.1.0-alpha.1\n', (self.output / 'install.sh').read_text())
         self.assertIn('/download/v0.1.0-alpha.1/install.sh | sh', notes)
         self.assertIn('dmg-arm64.fixture.closure-source.tar', notes)
@@ -227,7 +227,7 @@ class AssemblyTest(unittest.TestCase):
             assemble.assemble(self.packages, self.output)
 
     def test_missing_cell_fails_closed(self):
-        next(self.packages.glob('*/deb-aarch64*.json')).unlink()
+        next(self.packages.glob('*/deb-ubuntu26.04-aarch64*.json')).unlink()
         with self.assertRaisesRegex(ValueError, 'missing required package cells'):
             assemble.assemble(self.packages, self.output)
         self.assertFalse((self.output / 'SHA256SUMS').exists())

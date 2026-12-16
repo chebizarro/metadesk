@@ -9,7 +9,6 @@
 set -eu
 
 repo=chebizarro/metadesk
-deb_for=noble # the Ubuntu release the .deb is built on, by UBUNTU_CODENAME
 tag=   # the copy attached to a release names that release here
 
 usage() {
@@ -17,8 +16,9 @@ usage() {
 Usage: install.sh [OPTIONS]
 
 Installs metadesk for this computer:
-  Ubuntu 24.04 and based   the .deb package (host and client), with sudo
-  Fedora                   the .rpm package (host and client), with sudo
+  Ubuntu 24.04 and 26.04, Debian 13, and systems based on them
+                           the .deb package (host and client), with sudo
+  Fedora 44                the .rpm package (host and client), with sudo
   other Linux              the client only, in your home directory, no root
   macOS (Apple silicon)    Metadesk.app and Metadesk Manager.app
 
@@ -119,8 +119,8 @@ as_root() {
 
 install_deb() {
     get "$deb"
-    # Pre-releases share one package version, so ask for the file itself even
-    # when apt thinks the same version is already there.
+    # Up to v0.1.0-alpha.4 every package was version 0.1.0-1, which sorts after
+    # the pre-releases that follow: ask for this file whatever apt thinks of it.
     set -- install -y --reinstall --allow-downgrades "$tmp/$deb"
     if ! apt-get -s "$@" > /dev/null 2>&1; then
         say 'Updating the package lists (needs administrator rights)'
@@ -194,17 +194,27 @@ linux() {
     ! ls /lib/ld-musl-* > /dev/null 2>&1 || [ -e /lib64/ld-linux-x86-64.so.2 ] || [ -e /lib/ld-linux-aarch64.so.1 ] ||
         die 'metadesk needs a Linux with glibc; this one uses musl'
     os_id=$( (. /etc/os-release && printf '%s' "${ID:-}") 2> /dev/null || true)
-    ubuntu=$( (. /etc/os-release && printf '%s' "${UBUNTU_CODENAME:-}") 2> /dev/null || true)
+    # The release a system is based on: Mint names Ubuntu's or Debian's here.
+    base=$( (. /etc/os-release && printf '%s' "${UBUNTU_CODENAME:-${DEBIAN_CODENAME:-${VERSION_CODENAME:-}}}") 2> /dev/null || true)
+    case $base in
+        noble) base=ubuntu24.04 ;;
+        resolute) base=ubuntu26.04 ;;
+        trixie) base=debian13 ;;
+        *) base=none ;;
+    esac
     os_version=$( (. /etc/os-release && printf '%s' "${VERSION_ID:-}") 2> /dev/null || true)
 
-    deb=$(asset "metadesk_.*_$debarch\.deb")
-    rpm=$(asset "metadesk-[0-9].*\.fc$os_version\.$machine\.rpm")
+    deb=$(asset "metadesk-v.*-$base-$debarch\.deb")
+    rpm=$(asset "metadesk-v.*-fedora$os_version-$machine\.rpm")
+    # Up to v0.1.0-alpha.4 the packages had other names.
+    [ -n "$deb" ] || [ "$base" != ubuntu24.04 ] || deb=$(asset "metadesk_.*_$debarch\.deb")
+    [ -n "$rpm" ] || rpm=$(asset "metadesk-[0-9].*\.fc$os_version\.$machine\.rpm")
     appimage=$(asset "Metadesk-.*-$machine\.AppImage")
     flatpak=$(asset "org\.metadesk\.Manager-.*-$machine\.flatpak")
 
     kind=portable
     if [ "$portable" = no ] && { [ "$(id -u)" = 0 ] || have sudo; } && [ ! -e /run/ostree-booted ]; then
-        if [ -n "$deb" ] && [ "$ubuntu" = "$deb_for" ] && have apt-get; then kind=deb
+        if [ -n "$deb" ] && have apt-get; then kind=deb
         elif [ -n "$rpm" ] && [ "$os_id" = fedora ] && have dnf; then kind=rpm; fi
     fi
     if [ "$manager" = yes ]; then

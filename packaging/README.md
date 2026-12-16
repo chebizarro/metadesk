@@ -39,8 +39,8 @@ attachments and review transitive licenses before pushing a release tag.
 The release also carries [`install.sh`](../install.sh) with its own tag filled
 in, so that copy installs that release; the one in the repository looks up the
 newest. It chooses by file name from `SHA256SUMS`: rename a package and
-`packaging/release/test_install.py` must follow; build the .deb on another
-Ubuntu release and the script's `deb_for` must follow.
+`packaging/release/test_install.py` must follow; a .deb for
+another distribution also needs its code name in the script.
 
 Linux installers are unsigned. The unsigned macOS DMG contains two ad-hoc
 signed apps. The Manager has fixture coverage and an offline smoke of the

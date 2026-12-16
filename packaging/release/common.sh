@@ -7,9 +7,15 @@ upload=$work/upload
 mkdir -p "$upload"
 export SOURCE_DATE_EPOCH
 SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
-version=$(sed -nE 's/^Version:[[:space:]]+([^[:space:]]+).*$/\1/p' "$src/packaging/linux/rpm/metadesk.spec")
+version=$(sed -nE 's/^%global base_version ([^[:space:]]+)$/\1/p' "$src/packaging/linux/rpm/metadesk.spec")
 [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]
 [[ ${TAG#v} == "$version" || ${TAG#v} == "$version-"* ]]
+# v0.1.0-alpha.5 is package version 0.1.0~alpha.5: newer than alpha.4, older
+# than 0.1.0 itself, in both dpkg's and rpm's order (md-cn3o).
+prerelease=${TAG#"v$version"}
+prerelease=${prerelease#-}
+prerelease=${prerelease//-/.}
+package_version=$version${prerelease:+~$prerelease}
 
 fetch_nostrc() {
     local repo=$1 revision=${2:-$NOSTRC_REVISION}

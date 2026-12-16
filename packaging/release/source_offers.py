@@ -247,7 +247,7 @@ def verify_dmg_source(pin, offers):
 
 def verify_libraries(receipt, inventory, offers, ffmpeg_name):
     platform = receipt['platform']
-    if platform in {'deb', 'rpm'}:
+    if platform == 'rpm' or platform.startswith('deb-'):
         if inventory['private_origins']:
             raise ValueError(f'{platform}: unexpected redistributed private libraries')
         return {}
