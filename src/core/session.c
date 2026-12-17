@@ -674,7 +674,7 @@ const char *md_session_reject_message(const MdSessionReject *reject) {
     if (!strcmp(reject->reason, "capture_unavailable"))
         return "host screen capture unavailable; authorize screen sharing on the host and retry";
     if (!strcmp(reject->reason, "request_refused"))
-        return "host refused session; check current access grants and retry with a fresh request";
+        return "host refused session: it is busy with another request, or this account has no access grant there";
     return NULL;
 }
 

@@ -98,7 +98,11 @@ not turn native acceptance into Flatpak evidence.
 
 A Linux video host requesting portal input uses one RemoteDesktop session. It
 selects one monitor and requires both input devices plus a unique EIS region
-matching the stream's `mapping_id`. Capture-only and input-only hosts do not
+matching the stream's `mapping_id`. Mutter 46.2 offers that pointer twice, when
+the client connects and when it binds the seat; devices for the same area count
+as one (md-3kdt). `Failed to add device, disconnecting client` in the GNOME Shell
+log is libeis reporting a message to a client that has already left, so it
+follows a closed session and does not explain one. Capture-only and input-only hosts do not
 claim paired consent. The private fixture exercises the portal and EIS wire
 flow; its PipeWire socket is a stand-in, not a video producer.
 

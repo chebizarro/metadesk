@@ -75,6 +75,9 @@ static void send_message(DBusConnection *bus, DBusMessage *msg) {
     dbus_connection_flush(bus); /* local controlled fixture */
 }
 
+/* As Mutter 46: the mapped pointer is offered twice (md-3kdt). */
+#define TWIN_MODE 19
+
 static struct eis_device *add_keyboard(struct eis_seat *seat, int mode) {
     struct eis_device *dev = eis_seat_new_device(seat);
     eis_device_configure_name(dev, "fixture keyboard");
@@ -148,7 +151,7 @@ static void server(int commands, int notices, int mode) {
     DBusError err = DBUS_ERROR_INIT;
     DBusConnection *bus = dbus_bus_get_private(DBUS_BUS_SESSION, &err);
     if (!bus || dbus_bus_request_name(bus, PORTAL, DBUS_NAME_FLAG_DO_NOT_QUEUE, &err) != DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER) _exit(2);
-    dbus_bool_t locked = mode >= 15 && mode != 17;
+    dbus_bool_t locked = mode >= 15 && mode != 17 && mode != TWIN_MODE;
     if (mode >= 15 && dbus_bus_request_name(bus, "org.gnome.ScreenSaver", 0, &err) != DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER) _exit(2);
     DBusConnection *replacement_owner = NULL;
     struct eis *eis = eis_new(NULL);
@@ -320,13 +323,15 @@ static void server(int commands, int notices, int mode) {
                 eis_seat_configure_capability(seat, EIS_DEVICE_CAP_POINTER_ABSOLUTE);
                 eis_seat_configure_capability(seat, EIS_DEVICE_CAP_BUTTON);
                 eis_seat_configure_capability(seat, EIS_DEVICE_CAP_SCROLL);
-                eis_seat_add(seat); break;
+                eis_seat_add(seat);
+                if (mode == TWIN_MODE) decoy = add_pointer(seat, mode, false);
+                break;
             }
             case EIS_EVENT_SEAT_BIND:
                 /* Unbind (including on sender disconnect) must not construct devices. */
                 if (!eis_event_seat_has_capability(event, EIS_DEVICE_CAP_KEYBOARD) || keyboard) break;
                 keyboard = add_keyboard(eis_event_get_seat(event), mode);
-                if (mode >= 8) decoy = add_pointer(eis_event_get_seat(event), mode, true);
+                if (mode >= 8 && mode != TWIN_MODE) decoy = add_pointer(eis_event_get_seat(event), mode, true);
                 pointer = add_pointer(eis_event_get_seat(event), mode, false); break;
             case EIS_EVENT_CLIENT_DISCONNECT:
                 if (keyboard) { eis_device_remove(keyboard); keyboard = eis_device_unref(keyboard); }
@@ -343,7 +348,8 @@ static void server(int commands, int notices, int mode) {
             case EIS_EVENT_POINTER_MOTION_ABSOLUTE:
                 if (eis_event_pointer_get_absolute_x(event) == (mode >= 8 ? 1250 : 100) &&
                     eis_event_pointer_get_absolute_y(event) == (mode >= 8 ? 500 : 200) &&
-                    eis_event_get_device(event) == pointer)
+                    (eis_event_get_device(event) == pointer ||
+                     (mode == TWIN_MODE && eis_event_get_device(event) == decoy)))
                     atomic_fetch_add(&stats->moves, 1);
                 ack = 'E'; if (write(notices, &ack, 1) != 1) _exit(2); break;
             case EIS_EVENT_BUTTON_BUTTON:
@@ -363,6 +369,9 @@ static void server(int commands, int notices, int mode) {
             char command;
             if (read(commands, &command, 1) != 1 || command == 'Q') break;
             if (command == 'P' && pointer) eis_device_pause(pointer);
+            /* 'S' is only a barrier: all devices of the bind were sent. */
+            if (command == 'T' && decoy) eis_device_remove(decoy);
+            if (command == 'S' || command == 'T') { ack = command; if (write(notices,&ack,1) != 1) _exit(2); }
             if (command == 'C') {
                 send_message(bus, dbus_message_new_signal(session, SESSION, "Closed"));
                 /* Barrier on the same sender connection: the daemon routes
@@ -422,13 +431,16 @@ static void check_paired(int mode, int commands, int notices) {
     MD_CHECK(cap != NULL);
     if (!cap) return;
     int started = md_capture_start(cap);
-    MD_CHECK(started == (mode < 11 ? 0 : -1));
+    const bool accepted = mode < 11 || mode == TWIN_MODE;
+    MD_CHECK(started == (accepted ? 0 : -1));
     MD_CHECK(atomic_load(&stats->requests) == 4);
     MD_CHECK(atomic_load(&stats->starts) == 1);
     MD_CHECK(atomic_load(&stats->restore_matches) == 1);
     MD_CHECK(atomic_load(&stats->opens) == (mode == 11 || mode == 12 ? 0 : 1));
     MD_CHECK(atomic_load(&stats->eis_connections) == (mode == 11 || mode == 12 ? 0 : 1));
-    if (started == 0 && mode < 11) {
+    if (started == 0 && accepted) {
+        MD_CHECK(write(commands, "S", 1) == 1);
+        MD_CHECK(notice(notices, 'S'));
         MdInputConfig input_cfg = {.screen_width = 1920, .screen_height = 1080,
                                    .portal_session = md_capture_portal_session(cap)};
         MD_CHECK(input_cfg.portal_session != NULL);
@@ -461,6 +473,19 @@ static void check_paired(int mode, int commands, int notices) {
                 md_capture_stop(cap);
                 MD_CHECK(md_capture_start(cap) == 0);
                 MD_CHECK(atomic_load(&stats->opens) == 2);
+            } else if (mode == TWIN_MODE) {
+                /* The twin in use goes away; the other one takes over. */
+                MD_CHECK(write(commands, "T", 1) == 1);
+                MD_CHECK(notice(notices, 'T'));
+                MD_CHECK(md_input_is_ready(input));
+                MD_CHECK(md_input_mouse_move(input, 100, 200) == 0);
+                MD_CHECK(input->vtable->mouse_button(input, 0, 1) == 0);
+                MD_CHECK(input->vtable->mouse_button(input, 0, 0) == 0);
+                MD_CHECK(md_input_scroll(input, 1, 2) == 0);
+                for (int i = 0; i < 4; i++) MD_CHECK(notice(notices, 'E'));
+                MD_CHECK(atomic_load(&stats->moves) == 2);
+                MD_CHECK(atomic_load(&stats->buttons) == 2);
+                MD_CHECK(atomic_load(&stats->scrolls) == 1);
             } else {
                 CaptureWait wait = {.capture = cap};
                 pthread_t thread;
@@ -558,7 +583,7 @@ int main(void) {
     MD_CHECK(stats != MAP_FAILED);
     if (stats == MAP_FAILED) return md_test_report();
     MD_CHECK(md_capture_restore_token_save("independent-screencast") == 0);
-    for (int mode=0; mode<19; mode++) {
+    for (int mode=0; mode<=TWIN_MODE; mode++) {
         memset(stats,0,sizeof(*stats));
         int commands[2], notices[2];
         if (pipe(commands) || pipe(notices)) return 1;
@@ -567,7 +592,7 @@ int main(void) {
         close(commands[0]); close(notices[1]);
         MD_CHECK(child > 0); MD_CHECK(notice(notices[0],'R'));
         MD_CHECK(md_input_portal_available());
-        if (mode >= 15) {
+        if (mode >= 15 && mode != TWIN_MODE) {
             check_locked(mode, commands[1], notices[0]);
             goto finish;
         }

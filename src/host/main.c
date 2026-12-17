@@ -302,7 +302,8 @@ static void host_handle_dm(const char *sender_pubkey_hex, const char *content,
                                                             &req, (int64_t)time(NULL))) {
                     fprintf(stderr, "host: pending attended request %.32s from %.64s\n", req.request_id, sender_pubkey_hex);
                 } else {
-                    fprintf(stderr, "host: refused session request %.32s (not authorized or busy)\n", req.request_id);
+                    fprintf(stderr, "host: refused session request %.32s (%s)\n", req.request_id,
+                            grant ? "busy with another session or request" : "not authorized");
                     MdSessionReject reject = {0};
                     strcpy(reject.request_id, req.request_id);
                     strcpy(reject.reason, "request_refused");

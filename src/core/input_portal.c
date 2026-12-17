@@ -31,6 +31,7 @@
 #define SCREENCAST "org.freedesktop.portal.ScreenCast"
 #define REQUEST "org.freedesktop.portal.Request"
 #define SESSION "org.freedesktop.portal.Session"
+#define DEVICE_REPLACEMENT_NS 2000000000ULL
 
 typedef struct MappedDevice {
     struct ei_device *device;
@@ -55,6 +56,7 @@ struct MdPortalSession {
     struct ei *ei;
     struct ei_device *keyboard, *pointer, *button, *scroll;
     pthread_mutex_t mutex;
+    pthread_cond_t changed; /* after each worker dispatch, under mutex */
     pthread_t thread;
     int wake[2];
     bool started, input_attached;
@@ -395,6 +397,12 @@ void md_portal_session_watch(MdPortalSession *p, void (*wake)(void *), void *dat
     pthread_mutex_unlock(&p->mutex);
 }
 
+static bool same_area(struct ei_region *a, struct ei_region *b) {
+    return ei_region_get_x(a) == ei_region_get_x(b) && ei_region_get_y(a) == ei_region_get_y(b) &&
+        ei_region_get_width(a) == ei_region_get_width(b) &&
+        ei_region_get_height(a) == ei_region_get_height(b);
+}
+
 static void update_mapping(MdPortalSession *p, struct ei_device *device, bool resumed) {
     if (!p->mapping_id || !ei_device_has_capability(device, EI_DEVICE_CAP_POINTER_ABSOLUTE)) return;
     MappedDevice **link = &p->mapped;
@@ -417,6 +425,10 @@ static void update_mapping(MdPortalSession *p, struct ei_device *device, bool re
             const char *id = ei_region_get_mapping_id(region);
             if (!id || strcmp(id, p->mapping_id) || !ei_region_get_width(region) ||
                 !ei_region_get_height(region)) continue;
+            /* Mutter 46 adds the pointer when the client connects and again
+             * when it binds the seat: two devices for the same area. Either
+             * serves; only differing areas make the target ambiguous. */
+            if (p->region && same_area(p->region, region)) continue;
             if (p->region) { /* ambiguous during a resize or malformed grant */
                 p->region = NULL;
                 p->mapped_pointer = NULL;
@@ -471,6 +483,13 @@ static void dispatch(MdPortalSession *p) {
             update_mapping(p, device, false);
             device_clear(&p->keyboard, device); device_clear(&p->pointer, device);
             device_clear(&p->button, device); device_clear(&p->scroll, device);
+            /* A remaining twin was resumed long ago: no event will bind it. */
+            for (MappedDevice *m = p->mapped; m; m = m->next) {
+                if (!p->button && ei_device_has_capability(m->device, EI_DEVICE_CAP_BUTTON))
+                    p->button = ei_device_ref(m->device);
+                if (!p->scroll && ei_device_has_capability(m->device, EI_DEVICE_CAP_SCROLL))
+                    p->scroll = ei_device_ref(m->device);
+            }
             break;
         case EI_EVENT_DISCONNECT: revoke_session(p); break;
         default: break;
@@ -515,13 +534,17 @@ static void *worker(void *data) {
         pthread_mutex_lock(&p->mutex);
         dispatch(p); bus_dispatch(p);
         bool dead = p->dead;
+        pthread_cond_broadcast(&p->changed);
         pthread_mutex_unlock(&p->mutex);
         if (dead) break;
         int n = poll(fds, 3, -1);
         if (n < 0 && errno == EINTR) continue;
         if (fds[2].revents) break;
         if (n < 0 || ((fds[0].revents | fds[1].revents) & (POLLERR | POLLHUP | POLLNVAL))) {
-            pthread_mutex_lock(&p->mutex); revoke_session(p); pthread_mutex_unlock(&p->mutex);
+            pthread_mutex_lock(&p->mutex);
+            revoke_session(p);
+            pthread_cond_broadcast(&p->changed);
+            pthread_mutex_unlock(&p->mutex);
             break;
         }
     }
@@ -550,6 +573,7 @@ void md_portal_session_unref(MdPortalSession *p) {
     if (p->bus) { dbus_connection_close(p->bus); dbus_connection_unref(p->bus); }
     if (p->wake[0] >= 0) close(p->wake[0]);
     if (p->wake[1] >= 0) close(p->wake[1]);
+    pthread_cond_destroy(&p->changed);
     pthread_mutex_destroy(&p->mutex);
     free(p);
 }
@@ -601,6 +625,7 @@ MdPortalSession *md_portal_session_create(const MdCaptureConfig *capture, uint32
     atomic_init(&p->refs, 1);
     atomic_init(&p->dead, false);
     if (pthread_mutex_init(&p->mutex, NULL)) { free(p); return NULL; }
+    if (md_cond_init_monotonic(&p->changed)) { pthread_mutex_destroy(&p->mutex); free(p); return NULL; }
     uint32_t timeout = timeout_ms ? timeout_ms : 30000;
     if (timeout > 180000) timeout = 180000;
     p->deadline = md_now_ms() + timeout;
@@ -710,7 +735,17 @@ static int portal_init(MdInputCtx *ctx) {
     if (p) {
         pthread_mutex_lock(&p->mutex);
         dispatch(p); bus_dispatch(p);
+        /* The compositor withdraws and re-adds devices when the monitor
+         * layout or keymap changes; the worker dispatches the replacement. */
+        const uint64_t deadline = md_monotonic_ns() + DEVICE_REPLACEMENT_NS;
+        while (p->mapping_id && !atomic_load(&p->dead) && !ready(p) &&
+               !md_cond_timedwait_until(&p->changed, &p->mutex, deadline)) {}
         bool attach = p->mapping_id && !p->input_attached && ready(p);
+        if (!attach)
+            MD_LOG_W("portal input not attached: %s", atomic_load(&p->dead) ? "session ended" :
+                     !p->mapping_id ? "session has no mapped stream" :
+                     p->input_attached ? "already in use" : !p->keyboard ? "no keyboard" :
+                     !p->region ? "no unique pointer for the shared monitor" : "no button or scroll device");
         if (attach) {
             p->input_attached = true;
             atomic_fetch_add(&p->refs, 1);
