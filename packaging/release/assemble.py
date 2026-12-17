@@ -192,7 +192,11 @@ def assemble(packages, out):
             '- A signer on your phone or another device (NIP-46) can now be paired in both Managers: paste the '
             'signer’s `bunker://` link, or let it scan a QR code (Flatpak: copy the code). On the command line it is '
             '`metadesk-host account pair`. Earlier versions could only import a credentials file that no signer '
-            'produces.'),
+            'produces.\n'
+            '- The client now hears the host’s answer when your account’s message relays differ from the host’s '
+            'relay. Before, it timed out.\n'
+            '- A host on GNOME 46 no longer stops with “required input unavailable” after you allow remote control. '
+            'Update the host for this.'),
         'KNOWN_LIMITATIONS': (
             'On Linux, someone at the host has to accept the desktop’s prompt for screen sharing and Wayland control. '
             'Wayland control was tried on a live GNOME 46 desktop only; on Ubuntu 26.04 and Debian 13 the packages '
