@@ -56,7 +56,7 @@ struct MdPortalSession {
     struct ei *ei;
     struct ei_device *keyboard, *pointer, *button, *scroll;
     pthread_mutex_t mutex;
-    pthread_cond_t changed; /* after each worker dispatch, under mutex */
+    pthread_cond_t changed; /* device or session state, under mutex */
     pthread_t thread;
     int wake[2];
     bool started, input_attached;
@@ -383,6 +383,7 @@ cancelled:
 static void revoke_session(MdPortalSession *p) {
     if (!atomic_exchange(&p->dead, true) && p->capture_wake)
         p->capture_wake(p->capture_wake_data);
+    pthread_cond_broadcast(&p->changed);
 }
 
 bool md_portal_session_revoked(const MdPortalSession *session) {
@@ -495,6 +496,7 @@ static void dispatch(MdPortalSession *p) {
         default: break;
         }
         ei_event_unref(event);
+        pthread_cond_broadcast(&p->changed);
     }
 }
 
@@ -534,7 +536,6 @@ static void *worker(void *data) {
         pthread_mutex_lock(&p->mutex);
         dispatch(p); bus_dispatch(p);
         bool dead = p->dead;
-        pthread_cond_broadcast(&p->changed);
         pthread_mutex_unlock(&p->mutex);
         if (dead) break;
         int n = poll(fds, 3, -1);
@@ -543,7 +544,6 @@ static void *worker(void *data) {
         if (n < 0 || ((fds[0].revents | fds[1].revents) & (POLLERR | POLLHUP | POLLNVAL))) {
             pthread_mutex_lock(&p->mutex);
             revoke_session(p);
-            pthread_cond_broadcast(&p->changed);
             pthread_mutex_unlock(&p->mutex);
             break;
         }
