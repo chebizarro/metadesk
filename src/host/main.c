@@ -109,7 +109,11 @@ typedef struct {
     bool attended;
     uint32_t supported_caps;
     uint32_t approved_caps;
-    bool human_approved;
+    MdHostGrantSource grant_source;
+    /* Candidate/connection owner joins this watcher before stream destruction. */
+    pthread_t policy_thread;
+    MdStream *policy_stream;
+    bool policy_wait_done;
     uint32_t      frame_seq;
     uint32_t      pkt_seq;
     uint32_t      video_seq_end; /* exclusive end of video committed to the wire */
@@ -181,9 +185,14 @@ static void host_queue_clear(HostSendQueue *q) {
     while (q->count) free(host_queue_pop(q).data);
 }
 
+static bool host_policy_permit(HostCtx *ctx, uint32_t required) {
+    return host_running() && (!ctx->access ||
+        md_host_access_permit(ctx->access, ctx->pending_req.request_id, required));
+}
+
 static bool host_send_permitted(HostCtx *ctx, uint32_t required_caps, uint32_t epoch) {
     return ctx->control_epoch == epoch && md_stream_has_capability(ctx->client, required_caps) &&
-        (!ctx->access || md_host_access_valid(ctx->access, ctx->pending_req.request_id));
+        host_policy_permit(ctx, required_caps);
 }
 
 /* client_mu held. Only this short enqueue/permit path borrows the stream
@@ -273,6 +282,11 @@ static int host_start_writer(HostCtx *ctx, MdStream *client) {
     w->video = (HostSendQueue){.slots = w->video_slots, .capacity = HOST_VIDEO_PACKETS};
     if (pthread_cond_init(&w->ready, NULL)) return -1;
     pthread_mutex_lock(&ctx->client_mu);
+    if (!host_policy_permit(ctx, 0) || !md_stream_is_connected(client)) {
+        pthread_mutex_unlock(&ctx->client_mu);
+        pthread_cond_destroy(&w->ready);
+        return -1;
+    }
     ctx->client = client;
     ctx->pkt_seq = ctx->video_seq_end = 0;
     host_capture_sync_reset_sequence(&ctx->sync);
@@ -345,6 +359,7 @@ static void on_encoded(const MdEncodedPacket *pkt, void *userdata) {
 static void host_owner_revoked(void *data) {
     HostCtx *ctx = data;
     g_running = 0;
+    md_host_access_stop(ctx->access);
     if (ctx->session_req_ch) go_channel_close(ctx->session_req_ch);
 }
 
@@ -361,7 +376,7 @@ static bool host_has_request(HostCtx *ctx) {
             ctx->pending_req = q.request;
             strcpy(ctx->pending_client_pk, q.peer);
             ctx->approved_caps = q.granted;
-            ctx->human_approved = q.human;
+            ctx->grant_source = q.source;
             ctx->session_requested = 1;
         }
     }
@@ -385,9 +400,9 @@ static bool host_wait_request(HostCtx *ctx) {
 
 static void host_rearm_request(HostCtx *ctx) {
     pthread_mutex_lock(&g_host_request_mu);
-    if (ctx->access) md_host_access_release(ctx->access);
+    if (ctx->access) md_host_access_release(ctx->access, ctx->pending_req.request_id);
     ctx->approved_caps = 0;
-    ctx->human_approved = false;
+    ctx->grant_source = MD_HOST_GRANT_NONE;
     memset(&ctx->pending_req, 0, sizeof(ctx->pending_req));
     ctx->pending_client_pk[0] = '\0';
     md_session_reset(ctx->session);
@@ -456,10 +471,28 @@ static void host_admission_drop(HostCtx *ctx) {
                        (unsigned long long)count);
 }
 
+typedef struct {
+    HostCtx *ctx;
+    const char *peer;
+    const MdSessionRequest *request;
+    uint32_t grant;
+    MdHostAdmission admission;
+} HostAuto;
+
+static void host_auto_under_acl(const MdNostrAclView *policy, void *data) {
+    HostAuto *work = data;
+    if (!policy->loaded || !host_running()) return;
+    work->grant = policy->grant(policy->policy, work->peer) &
+        work->request->capabilities & work->ctx->supported_caps;
+    if (work->grant)
+        work->admission = md_host_access_auto(work->ctx->access, work->peer, work->request,
+            work->grant, (int64_t)time(NULL));
+}
+
 static void host_handle_dm(const char *sender, const char *content,
                            const MdNostrDmInfo *info, void *userdata) {
     HostCtx *ctx = userdata;
-    if (!ctx || !ctx->access || !content || !info || !info->live || !sender ||
+    if (!ctx || !ctx->access || !host_running() || !content || !info || !info->live || !sender ||
         strlen(sender) != 64 || strspn(sender, "0123456789abcdef") != 64 ||
         (ctx->expected_client_pk[0] && strcmp(sender, ctx->expected_client_pk))) return;
 
@@ -484,20 +517,15 @@ static void host_handle_dm(const char *sender, const char *content,
     pthread_mutex_unlock(&g_host_request_mu);
     if (!nostr) return;
 
-    uint32_t grant = md_nostr_granted_capabilities(nostr, sender, req.capabilities) & ctx->supported_caps;
-    if (!grant) {
-        if (ctx->attended && !md_host_access_enqueue(ctx->access, sender, &req, (int64_t)time(NULL)))
-            fprintf(stderr, "host: pending attended request %.32s from %.64s\n", req.request_id, sender);
-        else host_admission_drop(ctx);
-        return;
-    }
+    HostAuto work = { .ctx = ctx, .peer = sender, .request = &req, .admission = MD_HOST_ADMISSION_DROP };
     pthread_mutex_lock(&g_host_request_mu);
-    MdHostAdmission admission = md_host_access_auto(ctx->access, sender, &req, grant, (int64_t)time(NULL));
+    int acl = md_nostr_with_host_acl(nostr, host_auto_under_acl, &work);
+    MdHostAdmission admission = work.admission;
     if (admission == MD_HOST_ADMISSION_RESERVED) {
         ctx->pending_req = req;
         memcpy(ctx->pending_client_pk, sender, 65);
-        ctx->approved_caps = grant;
-        ctx->human_approved = false;
+        ctx->approved_caps = work.grant;
+        ctx->grant_source = MD_HOST_GRANT_REMEMBERED;
         ctx->session_requested = 1;
     } else if (admission == MD_HOST_ADMISSION_BUSY) {
         if (ctx->busy_started && !ctx->busy_stopping && !ctx->busy_reply.peer[0]) {
@@ -507,7 +535,12 @@ static void host_handle_dm(const char *sender, const char *content,
         }
     }
     pthread_mutex_unlock(&g_host_request_mu);
-    if (admission == MD_HOST_ADMISSION_DROP) host_admission_drop(ctx);
+    if (admission == MD_HOST_ADMISSION_DROP) {
+        if (!acl && !work.grant && host_running() && ctx->attended &&
+            !md_host_access_enqueue(ctx->access, sender, &req, (int64_t)time(NULL)))
+            fprintf(stderr, "host: pending attended request %.32s from %.64s\n", req.request_id, sender);
+        else host_admission_drop(ctx);
+    }
     if (admission != MD_HOST_ADMISSION_RESERVED) return;
     go_channel_try_send(ctx->session_req_ch, (void *)(uintptr_t)1);
     fprintf(stderr, "host: received session request from %.8s...\n", sender);
@@ -709,7 +742,10 @@ static void host_switch_output(CaptureThread *ct) {
     HostCtx *ctx=ct->host; char id[32]; uint64_t epoch, revision;
     MdQuality quality;
     pthread_mutex_lock(&ctx->client_mu);
-    if (!ctx->output_pending) { pthread_mutex_unlock(&ctx->client_mu); return; }
+    if (!ctx->output_pending || (ctx->client && !host_policy_permit(ctx, MD_CAP_MONITOR))) {
+        pthread_mutex_unlock(&ctx->client_mu);
+        return;
+    }
     strcpy(id,ctx->desired_output); epoch=ctx->control_epoch; revision=ctx->output_revision;
     quality = ctx->quality;
     pthread_mutex_unlock(&ctx->client_mu);
@@ -726,7 +762,8 @@ static void host_switch_output(CaptureThread *ct) {
                                      quality.fps, bitrate < quality.bitrate ? bitrate : quality.bitrate);
     }
     pthread_mutex_lock(&ctx->client_mu);
-    bool current=ctx->control_epoch==epoch && ctx->output_revision==revision;
+    bool current=ctx->control_epoch==epoch && ctx->output_revision==revision &&
+        (!ctx->client || host_policy_permit(ctx, MD_CAP_MONITOR));
     /* If disconnect or a quality revision won during the backend call,
      * the next capture reapplies the current session's encoder policy. */
     if (ok && (!current || memcmp(&quality, &ctx->quality, sizeof(quality))))
@@ -858,6 +895,37 @@ static int host_reject_request(HostCtx *ctx, const char *reason) {
     return rc;
 }
 
+typedef struct {
+    HostCtx *ctx;
+    MdSessionAccept *accept;
+    const uint8_t *proof;
+    size_t proof_len;
+    uint64_t deadline_ms;
+    bool ok;
+} HostBindingCommit;
+
+static void host_binding_under_acl(const MdNostrAclView *policy, void *data) {
+    HostBindingCommit *work = data;
+    HostCtx *ctx = work->ctx;
+    const char *id = ctx->pending_req.request_id;
+    bool loaded = policy && policy->loaded;
+    if (!host_running()) return;
+    work->ok = work->accept ?
+        md_host_access_prepare(ctx->access, id, ctx->session, work->accept, loaded) :
+        md_host_access_bound(ctx->access, id, ctx->session, work->proof, work->proof_len,
+                             loaded, work->deadline_ms);
+}
+
+static bool host_binding_commit(HostBindingCommit *work) {
+    HostCtx *ctx = work->ctx;
+    if (ctx->nostr) {
+        if (md_nostr_with_host_acl(ctx->nostr, host_binding_under_acl, work)) return false;
+    } else if (ctx->grant_source == MD_HOST_GRANT_ONCE) {
+        host_binding_under_acl(NULL, work);
+    }
+    return work->ok;
+}
+
 /* Publish only after listener/backend startup, so no valid proof is stranded
  * in the listen backlog while the client's bounded ACK wait expires. */
 static int host_publish_session_accept(HostCtx *ctx, MdAccountBinding *owner) {
@@ -872,10 +940,9 @@ static int host_publish_session_accept(HostCtx *ctx, MdAccountBinding *owner) {
     if (!ctx->pending_req.stream_tls || !ctx->tls_cert_sha256[0]) return -1;
     MdSessionAccept acc;
     /* Same clock as md_stream_accept_binding()'s deadline checks. */
-    if (!ctx->pending_req.request_id[0] ||
-        md_session_prepare_binding(ctx->session, &acc,
-                                   (uint64_t)md_now_ms()) != 0)
-        return -1;
+    HostBindingCommit work = { .ctx = ctx, .accept = &acc };
+    if (!ctx->pending_req.request_id[0] || (ctx->access ? !host_binding_commit(&work) :
+        md_session_prepare_binding(ctx->session, &acc, (uint64_t)md_now_ms()) != 0)) return -1;
     /* Correlate the answer with exactly the request it grants (md-6ns). */
     MdCaptureOutputs inventory;
     bool have_inventory=ctx->capture_required && !md_capture_outputs(&inventory);
@@ -982,6 +1049,33 @@ static bool host_fips_peer_filter(void *user, const char *peer) {
     return false;
 }
 
+static int host_commit_proof(MdSession *session, const uint8_t *proof, size_t len,
+                             uint64_t deadline_ms, void *data) {
+    HostCtx *ctx = data;
+    if (!ctx->access) {
+        uint64_t now_ms = (uint64_t)md_now_ms();
+        return now_ms < deadline_ms ? md_session_consume_binding(session, proof, len, now_ms) : -1;
+    }
+    HostBindingCommit work = {.ctx=ctx,.proof=proof,.proof_len=len,.deadline_ms=deadline_ms};
+    return host_binding_commit(&work) ? 0 : -1;
+}
+
+/* Projection broadcasts the access condition without touching the socket.
+ * This joined watcher owns the interrupt, including during proof or ACK I/O. */
+static void *host_watch_connection_policy(void *data) {
+    HostCtx *ctx = data;
+    if (md_host_access_wait_invalid(ctx->access, ctx->pending_req.request_id, &ctx->policy_wait_done))
+        md_stream_close(ctx->policy_stream);
+    return NULL;
+}
+
+static void host_stop_policy_watch(HostCtx *ctx) {
+    if (!ctx->policy_stream) return;
+    md_host_access_cancel_wait(ctx->access, &ctx->policy_wait_done);
+    pthread_join(ctx->policy_thread, NULL);
+    ctx->policy_stream = NULL;
+}
+
 static int host_bind_candidate(HostCtx *ctx, MdStream *candidate) {
     if (ctx->client || (ctx->access &&
         !md_host_access_valid(ctx->access, ctx->pending_req.request_id))) {
@@ -994,16 +1088,27 @@ static int host_bind_candidate(HostCtx *ctx, MdStream *candidate) {
         md_stream_close(candidate);
         return -1;
     }
-    int rc = md_stream_accept_binding(candidate, ctx->session);
-    if (!rc && ctx->access && !md_host_access_valid(ctx->access, ctx->pending_req.request_id)) {
+    if (ctx->access) {
+        ctx->policy_stream = candidate;
+        ctx->policy_wait_done = false;
+        if (pthread_create(&ctx->policy_thread, NULL, host_watch_connection_policy, ctx)) {
+            ctx->policy_stream = NULL;
+            md_stream_close(candidate);
+            return -1;
+        }
+    }
+    int rc = md_stream_accept_binding_commit(candidate, ctx->session, host_commit_proof, ctx);
+    if (rc || !host_policy_permit(ctx, 0)) {
+        host_stop_policy_watch(ctx);
         md_stream_close(candidate);
         return -1;
     }
-    return rc;
+    return 0;
 }
 
 static MdAgentTreeJob *host_send_initial_tree(HostCtx *ctx) {
-    return ctx->agent && md_stream_has_capability(ctx->client, MD_CAP_AGENT)
+    return ctx->agent && host_policy_permit(ctx, MD_CAP_AGENT) &&
+        md_stream_has_capability(ctx->client, MD_CAP_AGENT)
         ? md_agent_tree_start(ctx->agent) : NULL;
 }
 
@@ -1018,8 +1123,7 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
     /* Each control operation checks its own independent capability below. */
     if (hdr->type == MD_PKT_INPUT) needed = MD_CAP_INPUT;
     if (hdr->type == MD_PKT_ACTION) needed = MD_CAP_AGENT | MD_CAP_INPUT;
-    if ((ctx->access && !md_host_access_valid(ctx->access, ctx->pending_req.request_id)) ||
-        hdr->type == MD_PKT_SESSION_INFO ||
+    if (!host_policy_permit(ctx, needed) || hdr->type == MD_PKT_SESSION_INFO ||
         !md_stream_has_capability(ctx->client, needed)) {
         fprintf(stderr, "host: rejecting stream packet type=0x%02x: capability/proof violation\n",
                 hdr->type);
@@ -1045,7 +1149,8 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
         if (cJSON_IsString(type) && !strcmp(type->valuestring,"monitor")) {
             cJSON *output=cJSON_GetObjectItemCaseSensitive(root,"output");
             pthread_mutex_lock(&ctx->client_mu);
-            bool allowed=md_stream_has_capability(ctx->client,MD_CAP_MONITOR) &&
+            bool allowed=host_policy_permit(ctx, MD_CAP_MONITOR) &&
+                md_stream_has_capability(ctx->client,MD_CAP_MONITOR) &&
                 cJSON_GetArraySize(root)==2 && cJSON_IsString(output) &&
                 strlen(output->valuestring)<sizeof(ctx->desired_output) &&
                 md_capture_output_id_valid(output->valuestring) && !strstr(json,"\\u0000");
@@ -1075,6 +1180,10 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
             cJSON_Delete(root); md_stream_close(ctx->client); break;
         }
         pthread_mutex_lock(&ctx->client_mu);
+        if (!host_policy_permit(ctx, MD_CAP_VIDEO)) {
+            pthread_mutex_unlock(&ctx->client_mu);
+            cJSON_Delete(root); md_stream_close(ctx->client); break;
+        }
         MdQuality next=md_quality_clamp(&requested,&ctx->quality_policy);
         uint32_t w,h;
         if (ctx->native_width && !md_capture_fit_size(ctx->native_width,ctx->native_height,
@@ -1108,10 +1217,11 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
 
     case MD_PKT_ACTION:
         if (ctx->agent) {
-            char *update;
+            char *update = NULL;
             bool is_delta;
             if (ctx->sync.input_mu) pthread_mutex_lock(ctx->sync.input_mu);
-            md_agent_action_update(ctx->agent, payload, hdr->payload_len, &update, &is_delta);
+            if (host_policy_permit(ctx, MD_CAP_AGENT | MD_CAP_INPUT))
+                md_agent_action_update(ctx->agent, payload, hdr->payload_len, &update, &is_delta);
             if (ctx->sync.input_mu) pthread_mutex_unlock(ctx->sync.input_mu);
             if (update) {
                 pthread_mutex_lock(&ctx->client_mu);
@@ -1151,6 +1261,10 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
                 if (ctx->sync.input_mu) pthread_mutex_unlock(ctx->sync.input_mu);
                 break;
             }
+        }
+        if (!host_policy_permit(ctx, MD_CAP_INPUT)) {
+            if (ctx->sync.input_mu) pthread_mutex_unlock(ctx->sync.input_mu);
+            break;
         }
         switch (kind) {
         case MD_INPUT_EV_MOVE:
@@ -1430,7 +1544,7 @@ static int host_accept_request(HostCtx *ctx, MdNostr *nostr,
         fprintf(stderr, "ERROR: pinned TLS 1.3 required; upgrade both host and client\n");
         return -1;
     }
-    uint32_t granted = ctx->access && ctx->human_approved ? ctx->approved_caps : md_nostr_granted_capabilities(nostr,
+    uint32_t granted = ctx->access ? ctx->approved_caps : md_nostr_granted_capabilities(nostr,
         ctx->pending_client_pk, ctx->pending_req.capabilities);
     if (ctx->access && (!md_host_access_valid(ctx->access, ctx->pending_req.request_id) ||
         (int64_t)time(NULL) >= ctx->pending_req.expires_at)) return -1;
@@ -1468,7 +1582,6 @@ static int host_accept_request(HostCtx *ctx, MdNostr *nostr,
         ctx->quality_state_pending = ctx->pending_req.quality_present;
         pthread_mutex_unlock(&ctx->client_mu);
     }
-    if (!rc && ctx->access) md_host_access_bound(ctx->access, ctx->pending_req.request_id, session_id, granted);
     return rc;
 }
 
@@ -1537,6 +1650,7 @@ static bool host_binding_pending(HostCtx *ctx, uint64_t now_ms) {
  * dispatch in flight. Capture must relinquish the pointer before destruction. */
 static void host_finish_client(HostCtx *ctx, MdStream *client) {
     host_stop_writer(ctx, client);
+    host_stop_policy_watch(ctx);
     md_clipboard_destroy(ctx->clipboard); ctx->clipboard=NULL;
     md_stream_destroy(client);
     host_rearm_request(ctx);
@@ -2196,6 +2310,8 @@ static int host_run(int argc, char **argv) {
         nostr_cbs.dm_userdata = &ctx;
         nostr_cbs.on_owner_revoked = host_owner_revoked;
         nostr_cbs.owner_userdata = &ctx;
+        nostr_cbs.on_acl_winner = md_host_access_project;
+        nostr_cbs.acl_userdata = &access;
         /* Callbacks may fire during create. */
         ctx.session_req_ch = go_channel_create(1);
         ctx.busy_started = pthread_create(&ctx.busy_thread, NULL, host_busy_worker, &ctx) == 0;
@@ -2287,6 +2403,7 @@ static int host_run(int argc, char **argv) {
     goto signaling_ready;
 signaling_failed:
     free(ctx.quality_pixels);
+    md_host_access_stop(&access);
     md_host_access_lifecycle(&access, managed, "stopping");
     free(ctx.cached_frame.data);
     md_nostr_stop(nostr);
@@ -2593,6 +2710,10 @@ signaling_ready:
         }
 
         /* Bind ACK is already on the wire; from now on only the writer sends. */
+        if (!host_policy_permit(&ctx, session.capabilities)) {
+            host_finish_client(&ctx, client);
+            continue;
+        }
         ctx.clipboard=md_clipboard_create(session.capabilities,md_clipboard_reverse(session.clipboard_directions));
         if ((session.capabilities&MD_CAP_CLIPBOARD) && !ctx.clipboard) {
             fprintf(stderr,"host: %s\n",md_clipboard_unavailable_reason());
@@ -2633,7 +2754,9 @@ signaling_ready:
                (!ctx.access || md_host_access_valid(ctx.access, ctx.pending_req.request_id)) &&
                md_stream_is_connected(client)) {
             char *clipboard_text=NULL; size_t clipboard_size=0;
-            int clipboard_result=md_clipboard_poll(ctx.clipboard,&clipboard_text,&clipboard_size);
+            int clipboard_result = host_policy_permit(&ctx, MD_CAP_CLIPBOARD) &&
+                md_stream_has_capability(client, MD_CAP_CLIPBOARD) ?
+                md_clipboard_poll(ctx.clipboard,&clipboard_text,&clipboard_size) : 0;
             if (clipboard_result==1) {
                 pthread_mutex_lock(&ctx.client_mu);
                 host_enqueue_control(&ctx, MD_PKT_CLIPBOARD, MD_CAP_CLIPBOARD, clipboard_text, clipboard_size);
@@ -2780,6 +2903,7 @@ signaling_ready:
         g_running = 0;
     }
 
+    md_host_access_stop(&access);
     md_host_access_lifecycle(&access, managed, "stopping");
     md_host_lifecycle_event("stopping", 0);
 

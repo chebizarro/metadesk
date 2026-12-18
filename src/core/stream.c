@@ -1237,7 +1237,8 @@ bool md_stream_has_capability(const MdStream *s, uint32_t caps) {
         (s->granted_caps & caps) == caps;
 }
 
-int md_stream_accept_binding(MdStream *s, MdSession *session) {
+int md_stream_accept_binding_commit(MdStream *s, MdSession *session,
+                                    MdStreamBindCommit commit, void *data) {
     if (!s || !RLX_LOAD(s->connected) || s->session_bound || !session ||
         session->state != MD_SESSION_NEGOTIATING || !session->stream_token[0])
         goto reject;
@@ -1256,7 +1257,8 @@ int md_stream_accept_binding(MdStream *s, MdSession *session) {
     if (read_exact(s, payload, hdr.payload_len, (uint32_t)(deadline - now)) != 0)
         goto reject;
     now = stream_now_ms64();
-    int ret = now >= deadline ? -1 :
+    int ret = now >= deadline ? -1 : commit ?
+        commit(session, payload, hdr.payload_len, deadline, data) :
         md_session_consume_binding(session, payload, hdr.payload_len, now);
     OPENSSL_cleanse(payload, hdr.payload_len);
     if (ret != 0) goto reject;
@@ -1282,6 +1284,10 @@ int md_stream_accept_binding(MdStream *s, MdSession *session) {
 reject:
     md_stream_close(s);
     return -1;
+}
+
+int md_stream_accept_binding(MdStream *s, MdSession *session) {
+    return md_stream_accept_binding_commit(s, session, NULL, NULL);
 }
 
 /* ── Ping/Pong ───────────────────────────────────────────────── */

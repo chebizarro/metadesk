@@ -144,10 +144,10 @@ static void ack(Pair p, uint32_t caps) {
     free(payload);
 }
 static void closed(Pair p) {
-    MD_CHECK(!md_stream_is_connected(p.host));
     MdPacketHeader hdr;
     uint8_t *payload = NULL;
     MD_CHECK(md_stream_recv(p.peer, &hdr, &payload, 1000) < 0);
+    MD_CHECK(!md_stream_is_connected(p.host));
     free(payload);
 }
 /* The frame the client tags its input with (md-383x): TEST_FRAME_W x
@@ -520,7 +520,7 @@ static void test_attended_tls_revocation(void) {
         MD_CHECK(md_host_access_decide(&access, v.generation, v.revision,
             request.request_id, true, false, MD_CAP_VIDEO, MD_HOST_ACCESS_CAPS,
             time(NULL), NULL) == 0);
-        MD_CHECK(host_has_request(&ctx) && ctx.human_approved);
+        MD_CHECK(host_has_request(&ctx) && ctx.grant_source == MD_HOST_GRANT_ONCE);
         ctx.pending_req.stream_tls = false;
         MD_CHECK(host_accept_request(&ctx, NULL, "legacy-attended", true) < 0);
         MD_CHECK(session.state == MD_SESSION_IDLE && !session.stream_token[0]);
@@ -557,7 +557,8 @@ static void test_attended_tls_revocation(void) {
             MD_CHECK(md_host_access_kick(&access, v.generation, v.revision, session.session_id) == 0);
         }
         MD_CHECK(!md_host_access_valid(&access, request.request_id));
-        /* Revocation blocks even a harmless queued packet and closes TLS. */
+        /* The policy watcher closes even before the serve loop next dispatches. */
+        closed(p);
         MdPacketHeader hdr = {.type = MD_PKT_PING};
         handle_client_packet(&ctx, &hdr, NULL);
         closed(p);
@@ -782,14 +783,25 @@ static MdNostr *hist_bridge_n(const char **urls, int count, const char *sk,
         MD_CHECK(signer);
     }
     MdNostrConfig cfg = { .sk_hex = signer ? NULL : sk, .signer = signer,
-                          .relay_urls = urls, .relay_count = count,
-                          .allowlist_open = true };
-    MdNostrCallbacks cbs = { .on_dm = cb, .dm_userdata = p };
+                          .relay_urls = urls, .relay_count = count };
+    MdNostrCallbacks cbs = { .on_dm = cb, .dm_userdata = p,
+        .on_acl_winner = p->host && p->host->access ? md_host_access_project : NULL,
+        .acl_userdata = p->host ? p->host->access : NULL };
     MdNostr *n = md_nostr_create(&cfg, &cbs);
     md_signer_destroy(signer);
     MD_CHECK(n);
     /* The catch-up -> live boundary, as the host waits before announcing. */
     MD_CHECK(n && md_nostr_wait_history(n, 10000) == 0);
+    if (p->host) {
+        /* The production gate now requires a loaded policy. Grant only the
+         * disposable client instead of exercising a synthetic open ACL. */
+        MdSigner *client = md_signer_create_direct(HIST_CLIENT_SK);
+        char *peer = NULL;
+        MD_CHECK(client && !md_signer_get_pubkey(client,&peer));
+        MD_CHECK(peer && !md_nostr_allowlist_add(n,peer,"video,input"));
+        free(peer);
+        md_signer_destroy(client);
+    }
     return n;
 }
 static MdNostr *hist_bridge(const char *url, const char *sk, MdNostrDmCallback cb,
@@ -810,6 +822,200 @@ static void hist_decoy(MdNostr *host, const char *client_pk, bool correlated) {
     char *json = md_session_accept_to_json(&other);
     MD_CHECK(json && md_nostr_send_session_accept(host, client_pk, json) == 0);
     free(json);
+}
+
+static void projection_stage(const char *name) {
+    printf("P21 %s\n", name); fflush(stdout);
+    char line[4];
+    if (!fgets(line, sizeof(line), stdin)) abort();
+}
+
+static void projection_wait(MdNostr *n, uint64_t baseline, uint64_t winners) {
+    MdNostrAclState state = (MdNostrAclState)-1;
+    uint64_t version = 0;
+    do {
+        if (md_nostr_allowlist_wait_change(n, &state, &version)) abort();
+    } while (version < baseline + winners);
+    MD_CHECK(version == baseline + winners);
+}
+
+static MdHostAccessSnapshot projection_slot(HostCtx *ctx) {
+    MdHostAccessSnapshot view;
+    md_host_access_snapshot(ctx->access, time(NULL), &view);
+    return view;
+}
+
+static void projection_request(HostCtx *ctx, const char *peer, bool once) {
+    MdSessionRequest req = {.capabilities = MD_CAP_VIDEO | MD_CAP_INPUT, .tree_format = MD_TREE_FORMAT_COMPACT};
+    MD_CHECK(!md_session_request_prepare(&req, time(NULL), 90));
+    if (once) {
+        MD_CHECK(!md_host_access_enqueue(ctx->access,peer,&req,time(NULL)));
+        MdHostAccessSnapshot v = projection_slot(ctx);
+        MD_CHECK(!md_host_access_decide(ctx->access,v.generation,v.revision,req.request_id,
+            true,false,req.capabilities,MD_HOST_ACCESS_CAPS,time(NULL),NULL));
+    } else {
+        char *json = md_session_request_to_json(&req);
+        MdNostrDmInfo info = {.live=true,.rumor_created_at=req.issued_at};
+        host_handle_dm(peer,json,&info,ctx);
+        free(json);
+    }
+    MD_CHECK(host_has_request(ctx));
+    MD_CHECK(ctx->grant_source == (once ? MD_HOST_GRANT_ONCE : MD_HOST_GRANT_REMEMBERED));
+    MD_CHECK(!host_accept_request(ctx,ctx->nostr,"negotiated-id",false));
+}
+
+static Pair projection_bind(HostCtx *ctx) {
+    unsigned count = publish_calls;
+    MD_CHECK(!host_publish_session_accept(ctx,NULL));
+    MD_CHECK(publish_calls == count + 1);
+    Pair p = pair(); send_proof(p,&published);
+    MD_CHECK(!host_bind_candidate(ctx,p.host));
+    ack(p,MD_CAP_VIDEO|MD_CAP_INPUT);
+    MD_CHECK(!host_start_writer(ctx,p.host));
+    return p;
+}
+
+static int projection_at_proof(MdSession *s, const uint8_t *proof, size_t len,
+                               uint64_t deadline_ms, void *data) {
+    HostCtx *ctx = data;
+    uint64_t version = projection_slot(ctx).applied_acl_version;
+    projection_stage("before-proof-commit");
+    projection_wait(ctx->nostr,version,1);
+    return host_commit_proof(s,proof,len,deadline_ms,ctx);
+}
+
+static void projection_test_point(MdNostrTestPoint point, void *data) {
+    atomic_bool *reflect = data;
+    if (point == MD_NOSTR_TEST_ALLOWLIST_RECEIVED && atomic_exchange(reflect,false)) {
+        puts("P21 reflected"); fflush(stdout);
+    }
+}
+
+typedef struct { MdHostAccess *access; MdHostRequest claim; int result; } ProjectionRemember;
+static void projection_remember(const MdNostrAclView *policy, void *data) {
+    ProjectionRemember *remember = data;
+    MdHostRequest *q = &remember->claim;
+    remember->result = md_host_access_remembered(remember->access,q,
+        policy->loaded && policy->grant(policy->policy,q->peer)==q->granted,time(NULL));
+}
+
+static void test_relay_projection(const char *url) {
+    const char *urls[] = {url};
+    const char *peer = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+    MdNostrConfig cfg = {
+        .sk_hex="0000000000000000000000000000000000000000000000000000000000000001",
+        .relay_urls=urls,.relay_count=1,
+    };
+    MdHostAccess access; MD_CHECK(!md_host_access_init(&access));
+    MdSession s; md_session_init(&s);
+    HostCtx ctx = context(&s);
+    MD_CHECK(!pthread_mutex_init(&ctx.client_mu,NULL));
+    ctx.access = &access;
+    ctx.supported_caps = MD_HOST_ACCESS_CAPS;
+    ctx.session_req_ch = go_channel_create(1);
+    MdNostrCallbacks callbacks = {.on_acl_winner=md_host_access_project,.acl_userdata=&access};
+    MdNostr *n = md_nostr_create(&cfg,&callbacks); ctx.nostr=n;
+    MdAllowlistEntry *entries=NULL; size_t count=0;
+    MD_CHECK(!md_nostr_allowlist_snapshot(n,&entries,&count)); free(entries);
+
+    /* Remembering an already-winning grant doesn't publish a new event, but
+     * must complete the claim in the same ACL transaction. */
+    MdSessionRequest req = {.capabilities=MD_CAP_VIDEO|MD_CAP_INPUT};
+    MD_CHECK(!md_session_request_prepare(&req,time(NULL),30));
+    MD_CHECK(!md_host_access_enqueue(&access,peer,&req,time(NULL)));
+    MdHostAccessSnapshot pending=projection_slot(&ctx);
+    ProjectionRemember remember={.access=&access,.result=-1};
+    MD_CHECK(!md_host_access_decide(&access,pending.generation,pending.revision,req.request_id,
+        true,true,req.capabilities,MD_HOST_ACCESS_CAPS,time(NULL),&remember.claim));
+    MD_CHECK(!md_nostr_allowlist_add_committed(n,peer,"video,input",projection_remember,&remember));
+    MD_CHECK(!remember.result && host_has_request(&ctx) && ctx.grant_source==MD_HOST_GRANT_REMEMBERED);
+    host_rearm_request(&ctx);
+
+    projection_request(&ctx,peer,false);
+    uint64_t version = projection_slot(&ctx).applied_acl_version;
+    projection_stage("remove-readd-before-token");
+    projection_wait(n,version,2);
+    MD_CHECK(projection_slot(&ctx).revoked);
+    MD_CHECK(host_publish_session_accept(&ctx,NULL)<0 && !s.stream_token[0]);
+    host_rearm_request(&ctx);
+
+    projection_request(&ctx,peer,false);
+    MD_CHECK(!host_publish_session_accept(&ctx,NULL));
+    Pair p=pair(); send_proof(p,&published);
+    MD_CHECK(md_stream_accept_binding_commit(p.host,&s,projection_at_proof,&ctx)<0);
+    closed(p); destroy_pair(p); host_rearm_request(&ctx);
+
+    projection_stage("restore");
+    projection_wait(n,version+3,1);
+    projection_request(&ctx,peer,false);
+    p=projection_bind(&ctx);
+    MdHostAccessSnapshot v=projection_slot(&ctx);
+    projection_stage("stale-duplicate-increase");
+    projection_wait(n,v.applied_acl_version,1);
+    MD_CHECK(projection_slot(&ctx).revision==v.revision);
+    MD_CHECK(projection_slot(&ctx).active.granted==(MD_CAP_VIDEO|MD_CAP_INPUT));
+    projection_stage("reduce-bound");
+    projection_wait(n,v.applied_acl_version+1,1);
+    v=projection_slot(&ctx);
+    MD_CHECK(v.active.granted==MD_CAP_VIDEO && v.legacy_reduced && v.ceiling==(MD_CAP_VIDEO|MD_CAP_INPUT));
+    closed(p); /* No keepalive, dispatch or user action drives the close. */
+    MD_CHECK(!dispatch_move(&ctx,1,2,TEST_FRAME_W,TEST_FRAME_H,0,false));
+    host_finish_client(&ctx,p.host); md_stream_destroy(p.peer);
+
+    version=v.applied_acl_version;
+    for (unsigned i=0;i<3;i++) {
+        projection_stage("restore"); projection_wait(n,version++,1);
+        projection_request(&ctx,peer,false); p=projection_bind(&ctx);
+        projection_stage((const char *[]){"unreadable","review","zero"}[i]);
+        projection_wait(n,version++,1);
+        MD_CHECK(projection_slot(&ctx).revoked && projection_slot(&ctx).active.granted==0);
+        closed(p); host_finish_client(&ctx,p.host); md_stream_destroy(p.peer);
+    }
+
+    projection_request(&ctx,peer,true); p=projection_bind(&ctx);
+    projection_stage("restore"); projection_wait(n,version++,1);
+    projection_stage("unreadable"); projection_wait(n,version++,1);
+    MD_CHECK(md_stream_is_connected(p.host) && host_policy_permit(&ctx,MD_CAP_INPUT));
+    host_finish_client(&ctx,p.host); md_stream_destroy(p.peer);
+
+    projection_stage("restore"); projection_wait(n,version++,1);
+    projection_request(&ctx,peer,false); p=projection_bind(&ctx);
+    projection_stage("auth-required");
+    MdNostrAclState state = MD_NOSTR_ACL_LOADED;
+    MD_CHECK(!md_nostr_allowlist_wait_change(n,&state,&version));
+    MD_CHECK(state!=MD_NOSTR_ACL_LOADED && host_policy_permit(&ctx,MD_CAP_INPUT));
+    projection_stage("auth-ok");
+    while (state!=MD_NOSTR_ACL_LOADED) MD_CHECK(!md_nostr_allowlist_wait_change(n,&state,&version));
+    MD_CHECK(md_stream_is_connected(p.host) && host_policy_permit(&ctx,MD_CAP_INPUT));
+    projection_stage("closed");
+    MD_CHECK(!md_nostr_allowlist_wait_change(n,&state,&version));
+    MD_CHECK(state!=MD_NOSTR_ACL_LOADED && md_stream_is_connected(p.host));
+    HostAuto denied = {.ctx=&ctx,.peer=peer,.request=&ctx.pending_req,.admission=MD_HOST_ADMISSION_DROP};
+    MD_CHECK(!md_nostr_with_host_acl(n,host_auto_under_acl,&denied));
+    MD_CHECK(denied.grant==0 && denied.admission==MD_HOST_ADMISSION_DROP);
+    projection_stage("reconnect");
+    while (state!=MD_NOSTR_ACL_LOADED) MD_CHECK(!md_nostr_allowlist_wait_change(n,&state,&version));
+    MD_CHECK(md_stream_is_connected(p.host) && host_policy_permit(&ctx,MD_CAP_INPUT));
+
+    atomic_bool reflecting = true;
+    md_nostr_set_test_hook(n,projection_test_point,&reflecting);
+    projection_stage("negative-edit");
+    MD_CHECK(md_nostr_allowlist_remove(n,peer)!=0);
+    MD_CHECK(projection_slot(&ctx).applied_acl_version==version && md_stream_is_connected(p.host));
+    atomic_store(&reflecting,true);
+    projection_stage("positive-edit");
+    MD_CHECK(!md_nostr_allowlist_remove(n,peer));
+    MD_CHECK(projection_slot(&ctx).applied_acl_version==version+2 && projection_slot(&ctx).revoked);
+    md_nostr_set_test_hook(n,NULL,NULL);
+    closed(p); host_finish_client(&ctx,p.host); md_stream_destroy(p.peer);
+
+    projection_request(&ctx,peer,true); p=projection_bind(&ctx);
+    host_owner_revoked(&ctx);
+    closed(p); host_finish_client(&ctx,p.host); md_stream_destroy(p.peer);
+    md_nostr_destroy(n);
+    go_channel_unref(ctx.session_req_ch);
+    pthread_mutex_destroy(&ctx.client_mu);
+    md_host_access_destroy(&access);
 }
 
 /* One negotiation by a new host and new client process pair on the same
@@ -1681,6 +1887,10 @@ int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "--nip5f-fixture")) {
         hist_nip5f_socket = argv[3];
         hist_session(argv[2], "nip5f-quoted-seal", 0, 0, false);
+        return md_test_report();
+    }
+    if (argc == 3 && !strcmp(argv[1], "--projection-fixture")) {
+        test_relay_projection(argv[2]);
         return md_test_report();
     }
     if (argc == 4 && !strcmp(argv[1], "--grant-fixture")) {

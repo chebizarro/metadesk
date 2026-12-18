@@ -47,6 +47,22 @@ static void decision_race(void) {
         pthread_cond_destroy(&cv);pthread_mutex_destroy(&mu);md_host_access_destroy(&a);
     }
 }
+static MdSessionAccept prepare(MdHostAccess *a, MdSession *s, const char *id,
+                               uint32_t caps, bool loaded) {
+    MdSessionAccept acc = {0};
+    md_session_init(s);
+    MD_CHECK(md_session_accept(s,"session-id",caps)==0);
+    MD_CHECK(md_host_access_prepare(a,id,s,&acc,loaded));
+    return acc;
+}
+static bool bind(MdHostAccess *a, MdSession *s, const char *id,
+                 MdSessionAccept *acc, bool loaded, uint64_t deadline_ms) {
+    char *proof = md_session_bind_to_json(acc);
+    MD_CHECK(proof != NULL);
+    bool ok = proof && md_host_access_bound(a,id,s,(uint8_t *)proof,strlen(proof),loaded,deadline_ms);
+    free(proof);
+    return ok;
+}
 static void decisions(void) {
     MdHostAccess a;MD_CHECK(!md_host_access_init(&a));char pk[65];peer(1,pk);MdSessionRequest r=req(1,110);
     MD_CHECK(!md_host_access_enqueue(&a,pk,&r,100));
@@ -63,17 +79,21 @@ static void decisions(void) {
     md_host_access_cancel(&a,pk,r.request_id);
     MD_CHECK(md_host_access_remembered(&a,&q,true,100)<0);
     MD_CHECK(!md_host_access_take(&a,100,&q));
-    r=req(2,110);MD_CHECK(!md_host_access_enqueue(&a,pk,&r,100));v=view(&a,100);
-    MD_CHECK(!md_host_access_decide(&a,v.generation,v.revision,r.request_id,true,false,1,7,100,&q));
-    MD_CHECK(md_host_access_decide(&a,v.generation,v.revision,r.request_id,false,false,0,7,100,&q)<0);
-    MD_CHECK(md_host_access_take(&a,100,&q)&&q.granted==1);
+    int64_t now = (int64_t)time(NULL);
+    r=req(2,now+30);MD_CHECK(!md_host_access_enqueue(&a,pk,&r,now));v=view(&a,now);
+    MD_CHECK(!md_host_access_decide(&a,v.generation,v.revision,r.request_id,true,false,1,7,now,&q));
+    MD_CHECK(md_host_access_decide(&a,v.generation,v.revision,r.request_id,false,false,0,7,now,&q)<0);
+    MD_CHECK(md_host_access_take(&a,now,&q)&&q.granted==1);
     char other[65];peer(2,other);md_host_access_cancel(&a,other,r.request_id);MD_CHECK(md_host_access_valid(&a,r.request_id));
-    MD_CHECK(md_host_access_auto(&a,other,&r,1,100)==MD_HOST_ADMISSION_BUSY);
-    md_host_access_bound(&a,r.request_id,"session-id",1);v=view(&a,100);
+    MD_CHECK(md_host_access_auto(&a,other,&r,1,now)==MD_HOST_ADMISSION_BUSY);
+    MdSession s; MdSessionAccept acc = prepare(&a,&s,r.request_id,1,false);
+    MD_CHECK(bind(&a,&s,r.request_id,&acc,false,UINT64_MAX));
+    v=view(&a,100);
     MD_CHECK(md_host_access_kick(&a,v.generation,v.revision,"wrong")<0);
     MD_CHECK(!md_host_access_kick(&a,v.generation,v.revision,"session-id"));MD_CHECK(!md_host_access_valid(&a,r.request_id));
     MD_CHECK(md_host_access_kick(&a,v.generation,v.revision,"session-id")<0);
-    md_host_access_release(&a);MD_CHECK(!view(&a,100).occupied);
+    md_host_access_release(&a,"wrong"); MD_CHECK(view(&a,100).occupied);
+    md_host_access_release(&a,r.request_id);MD_CHECK(!view(&a,100).occupied);
     r=req(3,110);MD_CHECK(!md_host_access_enqueue(&a,pk,&r,100));v=view(&a,100);
     MD_CHECK(!md_host_access_decide(&a,v.generation,v.revision,r.request_id,true,true,1,7,100,&q));
     MD_CHECK(md_host_access_remembered(&a,&q,true,110)<0);
@@ -87,7 +107,7 @@ static void clipboard_exact_caps(void) {
     MD_CHECK(!md_host_access_enqueue(&a,pk,&r,100)); MdHostAccessSnapshot v=view(&a,100); MdHostRequest q;
     MD_CHECK(!md_host_access_decide(&a,v.generation,v.revision,r.request_id,true,false,MD_CAP_CLIPBOARD,MD_HOST_ACCESS_CAPS,100,&q));
     MD_CHECK(md_host_access_take(&a,100,&q) && q.granted==MD_CAP_CLIPBOARD && q.request.clipboard_directions==MD_CLIPBOARD_SEND);
-    md_host_access_release(&a); r=req(21,110); r.capabilities=MD_CAP_VIDEO;
+    md_host_access_release(&a,r.request_id); r=req(21,110); r.capabilities=MD_CAP_VIDEO;
     MD_CHECK(!md_host_access_enqueue(&a,pk,&r,100)); v=view(&a,100);
     MD_CHECK(md_host_access_decide(&a,v.generation,v.revision,r.request_id,true,false,MD_CAP_VIDEO|MD_CAP_CLIPBOARD,MD_HOST_ACCESS_CAPS,100,&q)<0);
     md_host_access_destroy(&a);
@@ -121,15 +141,15 @@ static void remembered_ledger(void) {
         MD_CHECK(md_host_access_auto(&a,first,&r,1,100)==MD_HOST_ADMISSION_BUSY);
     }
     md_host_access_revoke_peer(&a,first);
-    md_host_access_release(&a);
+    md_host_access_release(&a,req(1,110).request_id);
     r=req(1,110);
     MD_CHECK(md_host_access_auto(&a,first,&r,1,100)==MD_HOST_ADMISSION_DROP);
     MD_CHECK(md_host_access_auto(&a,second,&r,1,100)==MD_HOST_ADMISSION_RESERVED);
-    md_host_access_release(&a);
+    md_host_access_release(&a,r.request_id);
     r=req(MD_HOST_REMEMBERED_IDS+1,150);
     MD_CHECK(md_host_access_auto(&a,first,&r,1,140)==MD_HOST_ADMISSION_DROP);
     MD_CHECK(md_host_access_auto(&a,first,&r,1,141)==MD_HOST_ADMISSION_RESERVED);
-    md_host_access_release(&a);
+    md_host_access_release(&a,r.request_id);
     MD_CHECK(md_host_access_auto(&a,second,&r,1,150)==MD_HOST_ADMISSION_DROP);
     md_host_access_destroy(&a);
 }
@@ -143,13 +163,13 @@ static void principal_budget(void) {
         peer(i,pk);
         MD_CHECK(md_host_access_auto(&a,pk,&r,1,100)==MD_HOST_ADMISSION_BUSY);
     }
-    md_host_access_release(&a);
+    md_host_access_release(&a,r.request_id);
     r=req(2,150);
     peer(MD_HOST_REMEMBERED_PRINCIPALS,pk);
     MD_CHECK(md_host_access_auto(&a,pk,&r,1,140)==MD_HOST_ADMISSION_DROP);
     peer(1,pk);
     MD_CHECK(md_host_access_auto(&a,pk,&r,1,140)==MD_HOST_ADMISSION_RESERVED);
-    md_host_access_release(&a);
+    md_host_access_release(&a,r.request_id);
     peer(MD_HOST_REMEMBERED_PRINCIPALS,pk);
     MD_CHECK(md_host_access_auto(&a,pk,&r,1,141)==MD_HOST_ADMISSION_RESERVED);
     md_host_access_destroy(&a);
@@ -172,7 +192,7 @@ static void attended_ledger(void) {
     }
     MD_CHECK(md_host_access_enqueue(&a,second,&original,100)<0);
     MD_CHECK(md_host_access_auto(&a,second,&original,1,100)==MD_HOST_ADMISSION_RESERVED);
-    md_host_access_release(&a);
+    md_host_access_release(&a,original.request_id);
     r=req(MD_HOST_ATTENDED_IDS+1,150);
     MD_CHECK(md_host_access_enqueue(&a,first,&r,140)<0);
     MD_CHECK(!md_host_access_enqueue(&a,first,&r,141));
@@ -215,7 +235,82 @@ static void busy_budget(void) {
     md_host_access_destroy(&a);
 }
 
+static uint32_t fixture_grant(const void *data, const char *peer_hex) {
+    (void)peer_hex;
+    return data ? *(const uint32_t *)data : 0;
+}
+
+static void projections(void) {
+    MdHostAccess a; MD_CHECK(!md_host_access_init(&a));
+    char pk[65]; peer(1,pk);
+    int64_t now = (int64_t)time(NULL);
+    uint32_t full = MD_CAP_VIDEO | MD_CAP_INPUT, mask = full;
+    MdNostrAclView policy = {.version=1,.loaded=true,.grant=fixture_grant,.policy=&mask};
+    md_host_access_project(&policy,&a);
+    MdSession s; MdSessionRequest r=req(21,now+30);
+    r.capabilities=full;
+    MD_CHECK(md_host_access_auto(&a,pk,&r,full,now)==MD_HOST_ADMISSION_RESERVED);
+    MdSessionAccept acc=prepare(&a,&s,r.request_id,full,true);
+    mask=MD_CAP_VIDEO; ++policy.version;
+    md_host_access_project(&policy,&a);
+    MD_CHECK(!bind(&a,&s,r.request_id,&acc,true,UINT64_MAX));
+    MD_CHECK(view(&a,100).revoked);
+    mask=full; ++policy.version;
+    md_host_access_project(&policy,&a);
+    MD_CHECK(!bind(&a,&s,r.request_id,&acc,true,UINT64_MAX));
+    md_host_access_release(&a,r.request_id);
+
+    r=req(22,now+30); r.capabilities=full;
+    MD_CHECK(md_host_access_auto(&a,pk,&r,full,now)==MD_HOST_ADMISSION_RESERVED);
+    acc=prepare(&a,&s,r.request_id,full,true);
+    MD_CHECK(!bind(&a,&s,r.request_id,&acc,false,UINT64_MAX)); /* transport no longer ready */
+    MD_CHECK(!bind(&a,&s,r.request_id,&acc,true,0)); /* proof arrived but commit lost the deadline */
+    MD_CHECK(bind(&a,&s,r.request_id,&acc,true,UINT64_MAX));
+    MD_CHECK(!s.stream_token[0] && !bind(&a,&s,r.request_id,&acc,true,UINT64_MAX));
+    uint64_t revision=view(&a,100).revision;
+    mask=0;
+    md_host_access_project(&policy,&a); /* duplicate version must not apply */
+    --policy.version; md_host_access_project(&policy,&a); ++policy.version;
+    MD_CHECK(md_host_access_permit(&a,r.request_id,full) && view(&a,100).revision==revision);
+    mask=full|MD_CAP_AGENT; ++policy.version;
+    md_host_access_project(&policy,&a);
+    MD_CHECK(view(&a,100).active.granted==full && view(&a,100).revision==revision);
+    policy.loaded=false; mask=MD_CAP_VIDEO; ++policy.version;
+    md_host_access_project(&policy,&a); /* winner during transport recovery */
+    MdHostAccessSnapshot v=view(&a,100);
+    MD_CHECK(v.active.granted==mask && v.ceiling==full && v.applied_acl_version==policy.version);
+    MD_CHECK(!md_host_access_permit(&a,r.request_id,MD_CAP_INPUT) && v.legacy_reduced);
+    mask=full; ++policy.version; md_host_access_project(&policy,&a);
+    MD_CHECK(view(&a,100).active.granted==MD_CAP_VIDEO && !md_host_access_valid(&a,r.request_id));
+    policy.policy=NULL; ++policy.version; md_host_access_project(&policy,&a);
+    MD_CHECK(view(&a,100).revoked && !view(&a,100).active.granted);
+    md_host_access_release(&a,r.request_id);
+
+    MdHostRequest q;
+    r=req(23,110); MD_CHECK(!md_host_access_enqueue(&a,pk,&r,100));
+    v=view(&a,100);
+    MD_CHECK(!md_host_access_decide(&a,v.generation,v.revision,r.request_id,true,true,1,7,100,&q));
+    MD_CHECK(!md_host_access_remembered(&a,&q,true,100));
+    MD_CHECK(view(&a,100).requests[0].source==MD_HOST_GRANT_REMEMBERED);
+    ++policy.version; md_host_access_project(&policy,&a);
+    MD_CHECK(!md_host_access_take(&a,100,&q));
+    r=req(24,now+30); MD_CHECK(!md_host_access_enqueue(&a,pk,&r,now));
+    v=view(&a,now);
+    MD_CHECK(!md_host_access_decide(&a,v.generation,v.revision,r.request_id,true,false,1,7,now,&q));
+    ++policy.version; md_host_access_project(&policy,&a);
+    MD_CHECK(md_host_access_take(&a,now,&q) && q.source==MD_HOST_GRANT_ONCE);
+    acc=prepare(&a,&s,r.request_id,1,false);
+    MD_CHECK(bind(&a,&s,r.request_id,&acc,false,UINT64_MAX));
+    ++policy.version; md_host_access_project(&policy,&a);
+    MD_CHECK(md_host_access_permit(&a,r.request_id,1));
+    md_host_access_stop(&a);
+    MD_CHECK(!md_host_access_valid(&a,r.request_id));
+    MD_CHECK(md_host_access_auto(&a,pk,&r,1,100)==MD_HOST_ADMISSION_DROP);
+    md_host_access_destroy(&a);
+}
+
 int main(void) {
+    projections();
     remembered_ledger(); principal_budget(); attended_ledger(); busy_budget(); stale_remember_claim();
     revoke_peer();
     clipboard_exact_caps();

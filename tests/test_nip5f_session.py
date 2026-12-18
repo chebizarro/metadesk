@@ -30,8 +30,11 @@ def main():
         def observe(rpc, value):
             if rpc["method"] == "nip44_decrypt":
                 assert isinstance(value, str) and '"' in value
-                with lock:
-                    decrypted.append(json.loads(value))
+                document = json.loads(value)
+                # The same signer also decrypts the private ACL's item array.
+                if isinstance(document, dict):
+                    with lock:
+                        decrypted.append(document)
         signer.observe_result = observe
         threads = [threading.Thread(target=s.serve_forever, daemon=True)
                    for s in (relay, signer)]
