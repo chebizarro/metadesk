@@ -1358,11 +1358,20 @@ test_signer = executable('test_signer',
 )
 test('signer abstraction', test_signer)
 
-test_host_binding = executable('test_host_binding',
-  files('tests/test_host_binding.c', 'src/core/encode_openh264_fetch.c', 'src/host/mcp_nostr_acl.c', 'src/host/mcp_proxy.c',
-    'src/host/capture_sync.c', 'src/host/lifecycle.c', 'src/host/capture_cli.c'),
+host_binding_sources = files('tests/test_host_binding.c', 'src/core/encode_openh264_fetch.c',
+  'src/host/mcp_nostr_acl.c', 'src/host/mcp_proxy.c', 'src/host/capture_sync.c',
+  'src/host/lifecycle.c', 'src/host/capture_cli.c')
+test_host_binding = executable('test_host_binding', host_binding_sources,
   dependencies : [dep_metadesk] + dep_oh_fetch)
 test('host_binding', test_host_binding, timeout : 30)
+if host_os != 'windows'
+  # Only this fixture binary can use automated literal-loopback WS routes.
+  test_host_inbox = executable('test_host_inbox', host_binding_sources +
+    files('src/core/nostr.c', 'src/core/relay_plan.c'),
+    c_args : ['-DMD_TEST_INBOX_LOOPBACK'], dependencies : [dep_metadesk] + dep_oh_fetch)
+  test('host disjoint NIP-17 inbox reply', find_program('python3'),
+    args : [files('tests/inbox_reply_fixture.py'), test_host_inbox], timeout : 50)
+endif
 test('host saturated TLS send', test_host_binding,
   args : ['--saturated-send'], timeout : 20)
 if host_os != 'windows'
@@ -1375,6 +1384,10 @@ if enable_nip5f and (host_os == 'linux' or host_os == 'darwin')
     timeout : 90)
 endif
 if enable_nip5f and enable_client and (host_os == 'linux' or host_os == 'darwin')
+  test('host first FIPS route failure recovery', accounts_python,
+    args : [files('tests/direct_ip_session.py'), metadesk_host, metadesk_client,
+            access_signer_fixture, '--route-recovery'],
+    timeout : 60)
   test('private allowlist real host/client loopback', accounts_python,
     args : [files('tests/access_private_session.py'), metadesk_host, metadesk_client, access_signer_fixture],
     timeout : 90)

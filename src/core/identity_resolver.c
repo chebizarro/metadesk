@@ -138,15 +138,28 @@ MdResolveResult md_identity_from_nip05_json(const char *input, const char *json,
     return result;
 }
 
-MdResolveResult md_identity_resolve_cancellable(const char *input, const char *pin, MdIdentity *out,
-                                               bool (*cancelled)(void *), void *data) {
+static bool is_link(const char *input) {
+    return !strncmp(input, MD_HOST_LINK_PREFIX, sizeof(MD_HOST_LINK_PREFIX) - 1);
+}
+
+static MdResolveResult parse(const char *input, const char *pin, MdIdentity *out,
+                             char **name, char **domain, bool allow_link) {
     memset(out, 0, sizeof(*out));
-    if (cancelled && cancelled(data)) return MD_RESOLVE_CANCELLED;
-    input = strip_uri(input);
+    if (!input || !*input || strnlen(input, MD_IDENTITY_INPUT_MAX + 1) > MD_IDENTITY_INPUT_MAX)
+        return MD_RESOLVE_INVALID;
     char key[65];
-    if (!input || !*input || strlen(input) > 8192 ||
-        (pin && !direct_key(strip_uri(pin), key))) return MD_RESOLVE_INVALID;
-    if (direct_key(input, key)) return resolved(key, pin, MD_HINT_NONE, NULL, 0, out);
+    if (pin && !direct_key(strip_uri(pin), key)) return MD_RESOLVE_INVALID;
+    bool link = is_link(input);
+    if (link) {
+        if (!allow_link) return MD_RESOLVE_INVALID;
+        input += sizeof(MD_HOST_LINK_PREFIX) - 1;
+        /* Match the raw URL, not a decoded or normalized URI path. */
+        if (strncmp(input, "nprofile1", 9) ||
+            input[strspn(input, "abcdefghijklmnopqrstuvwxyz0123456789")]) return MD_RESOLVE_INVALID;
+    } else {
+        input = strip_uri(input);
+        if (direct_key(input, key)) return resolved(key, pin, MD_HINT_NONE, NULL, 0, out);
+    }
     NostrProfilePointer *profile = NULL;
     if (nostr_nip19_decode_nprofile(input, &profile) == 0 && profile) {
         MdResolveResult result = resolved(profile->public_key, pin, MD_HINT_NPROFILE,
@@ -154,8 +167,36 @@ MdResolveResult md_identity_resolve_cancellable(const char *input, const char *p
         nostr_profile_pointer_free(profile);
         return result;
     }
+    if (link || !parse_identifier(input, name, domain)) return MD_RESOLVE_INVALID;
+    out->hint_source = MD_HINT_NIP05;
+    return MD_RESOLVE_OK;
+}
+
+MdResolveResult md_identity_parse(const char *input, MdIdentity *out) {
     char *name = NULL, *domain = NULL;
-    if (!parse_identifier(input, &name, &domain)) return MD_RESOLVE_INVALID;
+    MdResolveResult result = parse(input, NULL, out, &name, &domain, true);
+    free(name);
+    free(domain);
+    return result;
+}
+
+const char *md_identity_profile_input(const char *input, bool link_only) {
+    if (!input || (link_only && !is_link(input))) return NULL;
+    MdIdentity id;
+    bool valid = md_identity_parse(input, &id) == MD_RESOLVE_OK && id.hint_source == MD_HINT_NPROFILE;
+    md_identity_clear(&id);
+    if (!valid) return NULL;
+    return is_link(input) ? input + sizeof(MD_HOST_LINK_PREFIX) - 1 : strip_uri(input);
+}
+
+MdResolveResult md_identity_resolve_cancellable(const char *input, const char *pin, MdIdentity *out,
+                                               bool (*cancelled)(void *), void *data) {
+    memset(out, 0, sizeof(*out));
+    if (cancelled && cancelled(data)) return MD_RESOLVE_CANCELLED;
+    char *name = NULL, *domain = NULL;
+    MdResolveResult local = parse(input, pin, out, &name, &domain, false);
+    if (!name) return local;
+    memset(out, 0, sizeof(*out));
     char *escaped = md_discovery_http_init() ? curl_easy_escape(NULL, name, 0) : NULL;
     char url[1024];
     bool unsafe = false;

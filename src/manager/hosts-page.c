@@ -344,7 +344,11 @@ static void completed(GObject *source, GAsyncResult *result, gpointer unused) {
         if (j->action == EXPORT) gtk_label_set_text(p->error, j->action_ok ? "" : j->error ? j->error->message : "Could not export hosts to this file");
 #ifdef MD_HAVE_MANAGER_QR
         if (j->action == SCAN) {
-            if (j->address) { gtk_editable_set_text(GTK_EDITABLE(p->address), j->address); gtk_widget_grab_focus(GTK_WIDGET(p->address)); }
+            if (j->address) {
+                gtk_editable_set_text(GTK_EDITABLE(p->route), "");
+                gtk_editable_set_text(GTK_EDITABLE(p->address), j->address);
+                gtk_widget_grab_focus(GTK_WIDGET(p->address));
+            }
             else gtk_label_set_text(p->error, j->error ? j->error->message : "No nprofile QR code found");
         }
 #endif
@@ -839,7 +843,15 @@ static void resolve(Hosts *p, const char *address, const char *route) {
     g_autofree char *value = g_strstrip(g_strdup(address));
     g_autofree char *hint = g_strstrip(g_strdup(route ? route : ""));
     if (!*value || strlen(value) > MD_MANAGED_ADDRESS_MAX) {
-        gtk_label_set_text(p->error, "Enter an npub, nprofile, public key or NIP-05 name"); return;
+        gtk_label_set_text(p->error, "Enter a connection link, public key or NIP-05 name"); return;
+    }
+    if (g_str_has_prefix(value, MD_HOST_LINK_PREFIX)) {
+        const char *profile = md_identity_profile_input(value, TRUE);
+        if (!profile) {
+            gtk_label_set_text(p->error, "This is not a valid Metadesk connection link.");
+            return;
+        }
+        memmove(value, profile, strlen(profile) + 1);
     }
     if (*hint) {
         g_autoptr(GInetAddress) ip = g_inet_address_new_from_string(hint);
@@ -848,11 +860,9 @@ static void resolve(Hosts *p, const char *address, const char *route) {
     g_autofree char *saved_pin = NULL;
     g_autofree char *alias = md_identity_normalize_nip05(value);
     if (!alias) {
-        if (strchr(value, '@')) { gtk_label_set_text(p->error, md_resolve_error(MD_RESOLVE_INVALID)); return; }
-        /* Non-name identity parsing is local. Look up the saved record before
-         * the worker does any network resolution or relay validation. */
-        MdIdentity id = {0};
-        MdResolveResult result = md_identity_resolve(value, NULL, &id);
+        /* Look up the saved record before any network resolution. */
+        MdIdentity id;
+        MdResolveResult result = md_identity_parse(value, &id);
         if (result != MD_RESOLVE_OK || !reviewable_key(p, id.pubkey)) {
             gtk_label_set_text(p->error, result != MD_RESOLVE_OK ? md_resolve_error(result) :
                 "Reconcile pending or incomplete changes to this host before connecting.");
@@ -1583,7 +1593,7 @@ GtkWidget *md_manager_hosts_page_new(void) {
     gtk_expander_set_child(GTK_EXPANDER(p->rotation), GTK_WIDGET(p->rotation_hosts));
     gtk_widget_set_visible(p->rotation, FALSE);
     gtk_box_append(p->content, p->rotation);
-    p->address = entry(p, "_Host identity", "npub, nprofile, or name@example.org", MD_MANAGED_ADDRESS_MAX);
+    p->address = entry(p, "_Host identity", "Connection link, public key, or name@example.org", MD_MANAGED_ADDRESS_MAX + 1);
     gtk_widget_set_name(GTK_WIDGET(p->address), "host-identity");
     p->route = entry(p, "_IP address (optional route)", "IPv4 or IPv6", 45);
     p->review = GTK_BUTTON(button("_Review and Connect…", G_CALLBACK(review_entry), p));
@@ -1645,6 +1655,20 @@ static void show_rotation_guidance(Hosts *p, const char *next_key) {
         p->previous_hosts, NULL) : NULL;
     gtk_label_set_text(p->rotation_hosts, text ? text : "");
     gtk_widget_set_visible(p->rotation, show);
+}
+
+void md_manager_hosts_open_link(GtkWidget *page, const char *uri) {
+    Hosts *p = g_object_get_data(G_OBJECT(page), HOSTS_DATA);
+    const char *profile = md_identity_profile_input(uri, TRUE);
+    if (!profile) {
+        gtk_label_set_text(p->error, "This is not a valid Metadesk connection link.");
+        return;
+    }
+    /* Cold starts may still be loading the account. Stage only the identity;
+     * the regular Review action owns resolution and every subsequent step. */
+    gtk_editable_set_text(GTK_EDITABLE(p->route), "");
+    gtk_editable_set_text(GTK_EDITABLE(p->address), profile);
+    gtk_widget_grab_focus(GTK_WIDGET(p->address));
 }
 
 void md_manager_hosts_reload(GtkWidget *page) {

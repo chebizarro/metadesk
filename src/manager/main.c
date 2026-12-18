@@ -31,11 +31,16 @@ static void review_request(GSimpleAction *action, GVariant *parameter, gpointer 
 }
 static int command_line(GApplication *app,GApplicationCommandLine *line,gpointer data) {
     (void)data; activate(GTK_APPLICATION(app),NULL);
-    const char *path=NULL;
-    if (g_variant_dict_lookup(g_application_command_line_get_options_dict(line),"management-socket","&s",&path)) {
-        GtkWindow *window=gtk_application_get_active_window(GTK_APPLICATION(app));
-        md_manager_window_connect_host(MD_MANAGER_WINDOW(window),path);
-    }
+    GtkWindow *window = gtk_application_get_active_window(GTK_APPLICATION(app));
+    const char *path = NULL;
+    int argc = 0;
+    g_auto(GStrv) argv = g_application_command_line_get_arguments(line, &argc);
+    gboolean management = g_variant_dict_lookup(g_application_command_line_get_options_dict(line),
+                                                 "management-socket", "&s", &path);
+    if (argc > 2 || (argc == 2 && management)) return 2;
+    if (window && management) md_manager_window_connect_host(MD_MANAGER_WINDOW(window), path);
+    /* The desktop handler passes one raw URI, avoiding GFile normalization. */
+    if (window && argc == 2) md_manager_window_open_link(MD_MANAGER_WINDOW(window), argv[1]);
     return 0;
 }
 int main(int argc, char **argv) {

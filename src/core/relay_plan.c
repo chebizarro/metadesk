@@ -11,7 +11,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+static bool local_fixture(const char *url) {
+#ifdef MD_TEST_INBOX_LOOPBACK
+    /* Compiled only into the host-binding fixture, never into libmetadesk. */
+    extern bool md_test_inbox_loopback;
+    if (md_test_inbox_loopback && url && !strncmp(url, "ws://127.0.0.1:", 15)) return true;
+#endif
+    (void)url;
+    return false;
+}
+
 static char *relay_url(const char *url, bool explicit, uint64_t deadline_ns) {
+    explicit |= local_fixture(url);
     if (!url || strlen(url) > MD_RELAY_URL_MAX || !strstr(url, "://") ||
         strpbrk(url, "\\?#") || !md_discovery_http_init()) return NULL;
     for (const unsigned char *p = (const unsigned char *)url; *p; ++p)
@@ -230,8 +241,8 @@ MdRelayAuth md_relay_auth_from_json(const char *json) {
     return auth;
 }
 
-MdRelayAuth md_relay_probe_auth(const MdRelayTarget *target) {
-    bool explicit = target && target->source == MD_RELAY_CONFIGURED;
+MdRelayAuth md_relay_probe_auth_until(const MdRelayTarget *target, uint64_t deadline_ns) {
+    bool explicit = target && (target->source == MD_RELAY_CONFIGURED || local_fixture(target->url));
     char *url = target ? relay_url(target->url, explicit, 0) : NULL;
     if (!url) return MD_RELAY_AUTH_UNKNOWN;
     char http[MD_RELAY_URL_MAX + 8];
@@ -239,8 +250,16 @@ MdRelayAuth md_relay_probe_auth(const MdRelayTarget *target) {
     snprintf(http, sizeof(http), "%s://%s", tls ? "https" : "http", url + (tls ? 6 : 5));
     free(url);
     /* Do not let an operator-approved local URL delegate trust via redirects. */
-    char *json = md_discovery_http_get(http, "Accept: application/nostr+json", !explicit, 3000, NULL);
+    uint64_t now = md_monotonic_ns();
+    if (now >= deadline_ns || deadline_ns - now < 1000000ULL) return MD_RELAY_AUTH_UNKNOWN;
+    uint64_t ms = (deadline_ns - now) / 1000000ULL;
+    char *json = md_discovery_http_get(http, "Accept: application/nostr+json", !explicit,
+                                      ms < 3000 ? (int)ms : 3000, NULL);
     MdRelayAuth auth = md_relay_auth_from_json(json);
     free(json);
     return auth;
+}
+
+MdRelayAuth md_relay_probe_auth(const MdRelayTarget *target) {
+    return md_relay_probe_auth_until(target, md_monotonic_ns() + 3000000000ULL);
 }

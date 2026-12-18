@@ -34,12 +34,12 @@ MDHostInput MDClassifyHostInput(NSString *s) {
     NSString *value = MDHostTrim(s);
     if ([value lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > MD_MANAGED_ADDRESS_MAX) return MDHostInvalid;
     for (NSUInteger k = 0; k < value.length; ++k) if ([value characterAtIndex:k] == 0) return MDHostInvalid;
-    if (PrefixAt(s, i, @"npub1") || PrefixAt(s, i, @"nprofile1")) return MDHostPublic;
-    const char *p = value.UTF8String;
-    if (p && strlen(p) == 64 && strspn(p, "0123456789abcdef") == 64) return MDHostPublic;
-    char *alias = p && strchr(p, '@') ? md_identity_normalize_nip05(p) : NULL;
-    if (alias) { free(alias); return MDHostName; }
-    return MDHostInvalid;
+    MdIdentity id;
+    MdResolveResult result = md_identity_parse(value.UTF8String, &id);
+    MDHostInput input = result != MD_RESOLVE_OK ? MDHostInvalid :
+        id.hint_source == MD_HINT_NIP05 ? MDHostName : MDHostPublic;
+    md_identity_clear(&id);
+    return input;
 }
 BOOL MDHostRouteValid(NSString *s) {
     if (s.length > 46) return NO;
@@ -686,8 +686,10 @@ static const char *ApplyFipsDefaults(NSUserDefaults *defaults, MdManagedLaunch *
         return nil;
     }
     value = MDHostTrim(value);
+    const char *address = value.UTF8String;
+    if ([value hasPrefix:@MD_HOST_LINK_PREFIX]) address = md_identity_profile_input(address, true);
     MdIdentity id = {0};
-    MdResolveResult r = md_identity_resolve_cancellable(value.UTF8String, NULL, &id, cancelled, data);
+    MdResolveResult r = md_identity_resolve_cancellable(address, NULL, &id, cancelled, data);
     if (r == MD_RESOLVE_OK && input == MDHostPublic) {
         NSString *key = Text(id.pubkey);
         NSString *savedName = Field(HostMeta(book, key), "nip05");

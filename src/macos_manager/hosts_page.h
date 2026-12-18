@@ -10,6 +10,7 @@
 /* Menu and toolbar commands; validated by -validateUserInterfaceItem:. */
 - (void)refresh:(id)sender;
 - (void)focusHostEntry:(id)sender;
+- (void)openConnectionLink:(NSString *)uri;
 - (void)focusSearch:(id)sender;
 - (void)scanQR:(id)sender;
 - (void)importHosts:(id)sender;

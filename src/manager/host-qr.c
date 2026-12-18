@@ -51,16 +51,12 @@ char *md_manager_qr_scan(GBytes *bytes, GError **error) {
         zbar_image_set_size(image, (unsigned)w, (unsigned)h);
         zbar_image_set_data(image, gray, len, NULL);
         if (zbar_scan_image(scanner, image) > 0) {
-            for (const zbar_symbol_t *s = zbar_image_first_symbol(image); s; s = zbar_symbol_next(s)) {
-                const char *value = zbar_symbol_get_data(s);
-                unsigned n = zbar_symbol_get_data_length(s);
-                if (!value || n > 8192 || strlen(value) != n) continue;
-                if (g_str_has_prefix(value, "nostr:")) value += 6;
-                NostrProfilePointer *decoded = NULL;
-                if (!g_str_has_prefix(value, "nprofile1") || nostr_nip19_decode_nprofile(value, &decoded) != 0 || !decoded) continue;
-                nostr_profile_pointer_free(decoded);
-                if (profile && strcmp(profile, value)) { g_clear_pointer(&profile, g_free); break; }
-                if (!profile) profile = g_strdup(value);
+            const zbar_symbol_t *symbol = zbar_image_first_symbol(image);
+            if (symbol && !zbar_symbol_next(symbol)) {
+                const char *value = zbar_symbol_get_data(symbol);
+                unsigned n = zbar_symbol_get_data_length(symbol);
+                if (value && n <= MD_IDENTITY_INPUT_MAX && strlen(value) == n)
+                    profile = g_strdup(md_identity_profile_input(value, FALSE));
             }
         }
     }
@@ -68,6 +64,10 @@ char *md_manager_qr_scan(GBytes *bytes, GError **error) {
     if (scanner) zbar_image_scanner_destroy(scanner);
     if (!profile) g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "The image must contain one nprofile QR code");
     return profile;
+}
+
+static void copy_share_text(GtkButton *button, gpointer text) {
+    gdk_clipboard_set_text(gtk_widget_get_clipboard(GTK_WIDGET(button)), text);
 }
 
 void md_manager_qr_present(GtkWidget *parent, const char *host_key) {
@@ -92,6 +92,14 @@ void md_manager_qr_present(GtkWidget *parent, const char *host_key) {
     gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_CHAR);
     gtk_label_set_selectable(GTK_LABEL(label), TRUE);
     gtk_box_append(GTK_BOX(box), label);
+    GtkWidget *copy_address = gtk_button_new_with_mnemonic("Copy Host _Address");
+    GtkWidget *copy_link = gtk_button_new_with_mnemonic("Copy Connection _Link");
+    g_object_set_data_full(G_OBJECT(copy_address), "share-text", g_strconcat("nostr:", profile, NULL), g_free);
+    g_object_set_data_full(G_OBJECT(copy_link), "share-text", g_strconcat(MD_HOST_LINK_PREFIX, profile, NULL), g_free);
+    g_signal_connect(copy_address, "clicked", G_CALLBACK(copy_share_text), g_object_get_data(G_OBJECT(copy_address), "share-text"));
+    g_signal_connect(copy_link, "clicked", G_CALLBACK(copy_share_text), g_object_get_data(G_OBJECT(copy_link), "share-text"));
+    gtk_box_append(GTK_BOX(box), copy_address);
+    gtk_box_append(GTK_BOX(box), copy_link);
     adw_alert_dialog_set_extra_child(dialog, box);
     adw_alert_dialog_add_response(dialog, "close", "_Close");
     adw_alert_dialog_set_close_response(dialog, "close");

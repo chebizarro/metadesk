@@ -115,12 +115,8 @@ NSString *MDReadHostQR(NSURL *url) {
 }
 
 NSString *MDHostQRProfile(NSString *payload) {
-    if (MDClassifyHostInput(payload) != MDHostPublic) return nil;
-    NSString *value = MDHostTrim(payload);
-    if ([value hasPrefix:@"nostr:"]) value = [value substringFromIndex:6];
-    if (![value hasPrefix:@"nprofile1"]) return nil;
-    NostrProfilePointer *profile = NULL;
-    BOOL valid = !nostr_nip19_decode_nprofile(value.UTF8String, &profile) && profile;
-    if (profile) nostr_profile_pointer_free(profile);
-    return valid ? value : nil;
+    const char *value = payload.UTF8String;
+    if (!value || strlen(value) != [payload lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) return nil;
+    const char *profile = md_identity_profile_input(value, false);
+    return profile ? @(profile) : nil;
 }

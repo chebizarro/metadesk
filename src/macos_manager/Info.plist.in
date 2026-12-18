@@ -8,6 +8,12 @@
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleExecutable</key><string>metadesk-macos-manager</string>
     <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleURLTypes</key>
+    <array><dict>
+        <key>CFBundleTypeRole</key><string>Viewer</string>
+        <key>CFBundleURLName</key><string>dev.metadesk.Manager.connect</string>
+        <key>CFBundleURLSchemes</key><array><string>metadesk</string></array>
+    </dict></array>
     <key>CFBundleVersion</key><string>@VERSION@</string>
     <key>CFBundleShortVersionString</key><string>@VERSION@</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
