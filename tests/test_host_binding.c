@@ -3,13 +3,14 @@
 /* Private loopback tests of real host admission/capture/dispatch. No desktop. */
 #define main md_host_main_not_run
 #define md_agent_tree_start test_tree_start
-#define md_agent_handle_action test_action
+#define md_agent_action_update test_action
 #define md_input_mouse_move test_move
 #define md_nostr_send_session_accept test_publish
 #define md_agent_create test_create_agent
 #define md_capture_create test_capture_create
 #define md_encoder_set_quality test_set_quality
 #define md_cond_timedwait_until test_control_wait
+#define md_stream_send_progress test_send_progress
 #include "../src/host/main.c"
 #undef main
 #undef md_nostr_send_session_accept
@@ -17,11 +18,25 @@
 #undef md_capture_create
 #undef md_encoder_set_quality
 #undef md_cond_timedwait_until
+#undef md_stream_send_progress
 #include "md_test.h"
 #include "decode.h"
 /* nostr.h's prototype was renamed by the macro above; restore the real one. */
 int md_nostr_send_session_accept(MdNostr *n, const char *client_pubkey_hex,
                                  const char *json_payload);
+
+int md_stream_send_progress(MdStream *, uint8_t, uint32_t, const uint8_t *, uint32_t);
+static bool track_slow_write;
+static int64_t longest_video_write_ms;
+int test_send_progress(MdStream *stream, uint8_t type, uint32_t seq, const uint8_t *data, uint32_t len) {
+    int64_t start = md_now_ms();
+    int rc = md_stream_send_progress(stream, type, seq, data, len);
+    if (track_slow_write && type == MD_PKT_VIDEO_FRAME && !rc) {
+        int64_t duration = md_now_ms() - start;
+        if (duration > longest_video_write_ms) longest_video_write_ms = duration;
+    }
+    return rc;
+}
 
 MdAgent *md_agent_create(const MdAgentConfig *cfg);
 static bool fail_quality, stop_control_wait;
@@ -75,9 +90,8 @@ int md_host_access_cli(int argc, char **argv) { (void)argc; (void)argv; return -
 MdAgentTreeJob *test_tree_start(MdAgent *a) {
     (void)a; tree_calls++; return NULL;
 }
-int test_action(MdAgent *a, MdStream *s, uint32_t *seq,
-                const uint8_t *p, uint32_t n) {
-    (void)a; (void)s; (void)seq; (void)p; (void)n; action_calls++; return 0;
+int test_action(MdAgent *a, const uint8_t *p, uint32_t n, char **update, bool *is_delta) {
+    (void)a; (void)p; (void)n; action_calls++; *update = NULL; *is_delta = false; return 0;
 }
 static int move_x, move_y;
 int test_move(MdInput *i, int x, int y) {
@@ -241,12 +255,13 @@ static void test_candidate_and_second_client(void) {
     MD_CHECK(host_bind_candidate(&ctx, second.host) < 0);
     closed(second);
     MD_CHECK(ctx.client == first.host && md_stream_has_capability(first.host, MD_CAP_VIDEO));
+    MD_CHECK(host_start_writer(&ctx, first.host) == 0);
     MdPacketHeader ping = { .type = MD_PKT_PING };
     handle_client_packet(&ctx, &ping, NULL);
     MdPacketHeader pong; uint8_t *data = NULL;
     MD_CHECK(md_stream_recv(first.peer, &pong, &data, 1000) == 0 && pong.type == MD_PKT_PONG);
     free(data); destroy_pair(second);
-    ctx.client = NULL; destroy_pair(first);
+    host_stop_writer(&ctx, first.host); destroy_pair(first);
     Pair replay = pair(); send_proof(replay, &acc);
     MD_CHECK(host_bind_candidate(&ctx, replay.host) < 0);
     closed(replay); destroy_pair(replay);
@@ -334,15 +349,17 @@ static void test_denied_capabilities(void) {
     ctx.client = p.host;
     unsigned trees = tree_calls; host_send_initial_tree(&ctx); MD_CHECK(tree_calls == trees);
     MD_CHECK(pthread_mutex_init(&ctx.client_mu, NULL) == 0);
-    uint8_t byte = 42; MdEncodedPacket frame = { .data = &byte, .size = 1 };
+    MD_CHECK(host_start_writer(&ctx, p.host) == 0);
+    uint8_t byte = 42; MdEncodedPacket frame = { .data = &byte, .size = 1, .is_key = true };
     on_encoded(&frame, &ctx);
     MdPacketHeader video; uint8_t *payload = NULL;
     MD_CHECK(md_stream_recv(p.peer, &video, &payload, 1000) == 0);
     MD_CHECK(video.type == MD_PKT_VIDEO_FRAME && video.payload_len == 1 && payload[0] == byte);
     free(payload);
-    pthread_mutex_destroy(&ctx.client_mu);
     MdPacketHeader hdr = { .type = MD_PKT_SESSION_INFO }; /* Duplicate bind. */
-    handle_client_packet(&ctx, &hdr, NULL); closed(p); destroy_pair(p);
+    handle_client_packet(&ctx, &hdr, NULL); closed(p);
+    host_stop_writer(&ctx, p.host); destroy_pair(p);
+    pthread_mutex_destroy(&ctx.client_mu);
     acc = reserve(&s, MD_CAP_INPUT); p = pair(); send_proof(p, &acc);
     ctx = context(&s);
     MD_CHECK(host_bind_candidate(&ctx, p.host) == 0); ack(p, MD_CAP_INPUT);
@@ -411,10 +428,10 @@ static void test_saturated_send(void) {
     if (md_test_failures || host_bind_candidate(&ctx, p.host)) abort();
     ack(p, MD_CAP_VIDEO);
     if (md_test_failures) abort();
+    if (host_start_writer(&ctx, p.host)) abort();
     int small = 32768;
     if (md_socket_setopt(md_stream_get_fd(p.host), SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) ||
         md_socket_setopt(md_stream_get_fd(p.peer), SOL_SOCKET, SO_RCVBUF, &small, sizeof(small))) abort();
-    ctx.client = p.host;
 
     WriteBarrier b = {.mu = PTHREAD_MUTEX_INITIALIZER};
     if (md_cond_init_monotonic(&b.cv)) abort();
@@ -422,29 +439,64 @@ static void test_saturated_send(void) {
     md_log_set_sink(write_barrier_log, &b);
     pthread_t producer;
     if (pthread_create(&producer, NULL, saturate_video, &ctx)) abort();
+    pthread_join(producer, NULL); /* enqueue must return even without a reader */
     pthread_mutex_lock(&b.mu);
     uint64_t deadline = md_monotonic_ns() + 5000000000ULL;
     while (!b.want_write) {
         if (md_cond_timedwait_until(&b.cv, &b.mu, deadline)) {
             fprintf(stderr, "fixture did not observe WANT_WRITE\n");
-            exit(77); /* inconclusive, not the expected regression failure */
+            abort();
         }
     }
     pthread_mutex_unlock(&b.mu);
-    /* No FIN/RST and no reader since the ACK. The serve loop needs this
-     * lock even to check an expired silence deadline and withdraw the client. */
+    /* No FIN/RST and no reader since the ACK. Inbound I/O must wake on
+     * write failure alone, before either peer is torn down by the fixture. */
     int locked = pthread_mutex_trylock(&ctx.client_mu);
     if (!locked) pthread_mutex_unlock(&ctx.client_mu);
     fprintf(stderr, "WANT_WRITE proven; client_mu %s\n", locked == EBUSY ? "held" : "available");
     MD_CHECK(locked == 0);
-    md_stream_close(p.peer); /* cleanup only after measuring the stall */
-    pthread_join(producer, NULL);
+    /* While one frame is in flight, fill the video FIFO with deltas, then
+     * overflow it. Do not count any of these as sent; require a new IDR. */
+    atomic_store(&ctx.sync.keyframe_req, false);
+    uint8_t byte = 1;
+    MdEncodedPacket delta = {.data = &byte, .size = 1};
+    for (unsigned i = 0; i < HOST_VIDEO_PACKETS + 2; i++) on_encoded(&delta, &ctx);
+    pthread_mutex_lock(&ctx.client_mu);
+    MD_CHECK(!ctx.writer.video.count && ctx.writer.awaiting_idr);
+    MD_CHECK(atomic_load(&ctx.sync.keyframe_req) && !ctx.frames_sent && ctx.pkt_seq == 1);
+    pthread_mutex_unlock(&ctx.client_mu);
+    MdPacketHeader hdr;
+    uint8_t *body = NULL;
+    MD_CHECK(md_stream_recv(p.host, &hdr, &body, 5000) < 0);
+    MD_CHECK(!body && !md_stream_is_connected(p.host) && md_stream_is_connected(p.peer));
+    host_finish_client(&ctx, p.host);
+    MD_CHECK(!ctx.client && !ctx.frames_sent && s.state == MD_SESSION_IDLE && !s.stream_token[0]);
+    md_stream_destroy(p.peer);
     md_log_set_sink(NULL, NULL);
     md_log_set_level(MD_LOG_INFO);
     pthread_cond_destroy(&b.cv);
     pthread_mutex_destroy(&b.mu);
+
+    MdSessionAccept fresh = reserve(&s, MD_CAP_VIDEO);
+    MD_CHECK(strcmp(fresh.stream_token, acc.stream_token));
+    Pair stale = pinned_pair(); send_proof(stale, &acc);
+    MD_CHECK(host_bind_candidate(&ctx, stale.host) < 0);
+    closed(stale); destroy_pair(stale);
+    p = pinned_pair(); send_proof(p, &fresh);
+    MD_CHECK(host_bind_candidate(&ctx, p.host) == 0);
+    ack(p, MD_CAP_VIDEO);
+    MD_CHECK(host_start_writer(&ctx, p.host) == 0);
+    uint8_t video[] = {0, 0, 0, 1, 0x65};
+    MdEncodedPacket idr = {.data = video, .size = sizeof(video), .is_key = true,
+        .tag = host_frame_tag(ctx.control_epoch, host_capture_sync_frame_tag(&ctx.sync))};
+    on_encoded(&idr, &ctx);
+    body = NULL;
+    MD_CHECK(md_stream_recv(p.peer, &hdr, &body, 1000) == 0 && hdr.type == MD_PKT_VIDEO_FRAME &&
+             hdr.sequence == 0 && hdr.payload_len == sizeof(video) && body && !memcmp(body, video, sizeof(video)));
+    free(body);
+    host_finish_client(&ctx, p.host);
+    md_stream_destroy(p.peer);
     pthread_mutex_destroy(&ctx.client_mu);
-    destroy_pair(p);
 }
 
 /* Exercise the real human-grant branch with the listener's actual certificate,
@@ -1108,12 +1160,7 @@ static void test_idle_capture_rebind(void) {
         Pair p = pair(); send_proof(p, &acceptance);
         MD_CHECK(host_bind_candidate(&ctx, p.host) == 0);
         ack(p, MD_CAP_VIDEO);
-        pthread_mutex_lock(&ctx.client_mu);
-        ctx.client = p.host;
-        ctx.pkt_seq = 0;
-        host_capture_sync_reset_sequence(&ctx.sync);
-        host_request_initial_frame(&ctx);
-        pthread_mutex_unlock(&ctx.client_mu);
+        MD_CHECK(host_start_writer(&ctx, p.host) == 0);
         pthread_mutex_lock(&idle_mu);
         pthread_cond_signal(&idle_cv);
         pthread_mutex_unlock(&idle_mu);
@@ -1235,10 +1282,10 @@ static void test_relay_rebind(const char *url) {
         MD_CHECK(md_stream_recv(p.peer, &hdr, &payload, 1000) == 0);
         MD_CHECK(hdr.type == MD_PKT_SESSION_INFO);
         free(payload);
-        ctx.client = p.host;
+        MD_CHECK(host_start_writer(&ctx, p.host) == 0);
         /* Exercise the production capture-to-stream gate on each grant. */
         uint8_t bytes[] = {0, 0, 0, 1, 0x65};
-        MdEncodedPacket packet = {.data = bytes, .size = sizeof(bytes),
+        MdEncodedPacket packet = {.data = bytes, .size = sizeof(bytes), .is_key = true,
             .tag=host_frame_tag(ctx.control_epoch,host_capture_sync_frame_tag(&ctx.sync))};
         on_encoded(&packet, &ctx);
         payload = NULL;
@@ -1318,14 +1365,15 @@ static void test_quality_rollback(void) {
     uint8_t pixels[64*64*4]={0};
     MdFrame f={.data=pixels,.width=64,.height=64,.stride=256,.data_size=sizeof(pixels),.format=MD_PIX_CAPTURE_BGRA,.buf_type=MD_BUF_CPU};
     MdCaptureCtx cap={.output_rect={0,0,64,64}};
+    MD_CHECK(host_start_writer(&ctx, p.host) == 0);
     fail_quality=true; host_encode_frame(&ctx,&cap,&f,true,true); fail_quality=false;
     MD_CHECK(!atomic_load(&ctx.capture_failed) && ctx.quality.max_width==64 && md_encoder_get_bitrate(e)==1000000);
     MdPacketHeader h; uint8_t *body=NULL;
     MD_CHECK(!md_stream_recv(p.peer,&h,&body,1000) && h.type==MD_PKT_SESSION_STATE); free(body);
     host_encode_frame(&ctx,&cap,&f,true,true);
     MD_CHECK(!md_stream_recv(p.peer,&h,&body,1000) && h.type==MD_PKT_VIDEO_FRAME); free(body);
-    destroy_pair(p); ctx.client=NULL;
-    ctx.control_epoch++; ctx.quality=(MdQuality){32,32,1000000,15};
+    host_stop_writer(&ctx, p.host); destroy_pair(p);
+    ctx.quality=(MdQuality){32,32,1000000,15};
     ctx.quality_revision++; ctx.quality_pending=true;
     fail_quality=true; host_encode_frame(&ctx,&cap,&f,false,false); fail_quality=false;
     MD_CHECK(ctx.quality_error && !ctx.quality_pending && !atomic_load(&ctx.capture_failed));
@@ -1342,11 +1390,14 @@ static void test_encoder_epoch(void) {
     pthread_mutex_init(&ctx.client_mu,NULL);
     host_capture_sync_init(&ctx.sync,NULL,NULL,&ctx.client_mu,&ctx.pkt_seq,64,64,NULL);
     uint8_t bytes[]={0}; uint64_t gen=host_capture_sync_frame_tag(&ctx.sync);
-    MdEncodedPacket pkt={.data=bytes,.size=sizeof(bytes),.tag=(1ULL<<32)|gen};
+    MD_CHECK(host_start_writer(&ctx, p.host) == 0);
+    MdEncodedPacket pkt={.data=bytes,.size=sizeof(bytes),.tag=(1ULL<<32)|gen,.is_key=true};
     on_encoded(&pkt,&ctx); MD_CHECK(!ctx.frames_sent && !ctx.pkt_seq && md_stream_is_connected(p.host));
-    pkt.tag=(2ULL<<32)|gen; on_encoded(&pkt,&ctx); MD_CHECK(ctx.frames_sent==1 && ctx.pkt_seq==1);
+    pkt.tag=(2ULL<<32)|gen; on_encoded(&pkt,&ctx);
     MdPacketHeader h; uint8_t *body=NULL;
-    MD_CHECK(!md_stream_recv(p.peer,&h,&body,1000) && h.type==MD_PKT_VIDEO_FRAME); free(body);
+    MD_CHECK(!md_stream_recv(p.peer,&h,&body,1000) && h.type==MD_PKT_VIDEO_FRAME && h.sequence==0); free(body);
+    host_stop_writer(&ctx, p.host);
+    MD_CHECK(ctx.frames_sent==1 && ctx.pkt_seq==1);
     pthread_mutex_destroy(&ctx.client_mu); destroy_pair(p);
 }
 static void test_quality_rebind(void) {
@@ -1387,24 +1438,39 @@ static void test_monitor_switch(void) {
     MdEncoderConfig cfg={.width=64,.height=64,.fps=30,.bitrate=1000000};
     MdEncoder *e=md_encoder_create(&cfg); MD_CHECK(e);
     MdCaptureRect old={0,0,640,360};
-    host_capture_sync_init(&ctx.sync,e,NULL,&ctx.client_mu,&ctx.pkt_seq,64,64,&old);
+    host_capture_sync_init(&ctx.sync,e,NULL,&ctx.client_mu,&ctx.video_seq_end,64,64,&old);
+    MD_CHECK(host_start_writer(&ctx, p.host) == 0);
+    pthread_mutex_lock(&ctx.client_mu);
     host_capture_sync_packet_sent(&ctx.sync,host_capture_sync_frame_tag(&ctx.sync),ctx.pkt_seq++);
+    ctx.video_seq_end = ctx.pkt_seq;
+    pthread_mutex_unlock(&ctx.client_mu);
     MdCaptureConfig capcfg={.output="id:1"};
     CaptureThread ct={.host=&ctx,.capture=test_capture_create(&capcfg)};
     MdCaptureCtx *old_capture=ct.capture;
+    uint8_t stale_byte = 0;
+    MdEncodedPacket stale_idr = {.data = &stale_byte, .size = 1, .is_key = true,
+        .tag = host_frame_tag(ctx.control_epoch, host_capture_sync_frame_tag(&ctx.sync))};
     host_switch_output(&ct);
     MD_CHECK(ct.capture!=old_capture && !ctx.output_pending && !strcmp(ctx.outputs.selected,"id:2"));
     MdPacketHeader hdr; uint8_t *payload=NULL;
     MD_CHECK(!md_stream_recv(p.peer,&hdr,&payload,1000) && hdr.type==MD_PKT_SESSION_STATE); free(payload);
+    on_encoded(&stale_idr, &ctx);
+    pthread_mutex_lock(&ctx.client_mu);
+    MD_CHECK(!ctx.writer.video.count && ctx.writer.awaiting_idr && !ctx.frames_sent);
+    pthread_mutex_unlock(&ctx.client_mu);
     host_encode_frame(&ctx,ct.capture,&ctx.cached_frame,true,true);
     MD_CHECK(ctx.sync.rect.x==640);
-    int x,y; MD_CHECK(host_capture_sync_map_point(&ctx.sync,64,64,0,1,1,&x,&y)==HOST_POINT_DROPPED);
+    int x,y;
+    pthread_mutex_lock(&ctx.client_mu);
+    MD_CHECK(host_capture_sync_map_point(&ctx.sync,64,64,0,1,1,&x,&y)==HOST_POINT_DROPPED);
+    pthread_mutex_unlock(&ctx.client_mu);
     MD_CHECK(!md_stream_recv(p.peer,&hdr,&payload,1000) && hdr.type==MD_PKT_VIDEO_FRAME); free(payload);
     fail_output_capture=true; ctx.output_pending=true; strcpy(ctx.desired_output,"id:1"); ctx.output_revision++;
     old_capture=ct.capture; host_switch_output(&ct);
     MD_CHECK(ct.capture==old_capture && !strcmp(ctx.outputs.selected,"id:2") && !ctx.output_pending);
     MD_CHECK(!md_stream_recv(p.peer,&hdr,&payload,1000) && hdr.type==MD_PKT_SESSION_STATE); free(payload);
     md_capture_destroy(ct.capture); free(ct.owned_output); free(ctx.cached_frame.data); free(ctx.quality_pixels);
+    host_stop_writer(&ctx, p.host);
     md_encoder_destroy(e); destroy_pair(p); pthread_cond_destroy(&ctx.capture_control_cv); pthread_mutex_destroy(&ctx.client_mu);
     fail_output_capture=fake_output_capture=false;
 }
@@ -1412,7 +1478,9 @@ static void test_quality_control(void) {
     Pair p=pair(); MdSession s; MdSessionAccept a=reserve(&s,MD_CAP_VIDEO);
     s.quality_present=true;
     send_proof(p,&a); MD_CHECK(!md_stream_accept_binding(p.host,&s)); ack(p,MD_CAP_VIDEO);
-    HostCtx ctx=context(&s); ctx.client=p.host;
+    HostCtx ctx=context(&s);
+    pthread_mutex_init(&ctx.client_mu,NULL);
+    MD_CHECK(host_start_writer(&ctx, p.host) == 0);
     ctx.quality_policy=(MdQuality){1280,720,2000000,30};
     char *json=md_quality_control(&(MdQuality){1920,1080,8000000,60});
     MdPacketHeader h={.type=MD_PKT_SESSION_CONTROL,.payload_len=(uint32_t)strlen(json)};
@@ -1426,16 +1494,134 @@ static void test_quality_control(void) {
     MD_CHECK(ctx.quality.max_width==1280);
     MdPacketHeader reply; uint8_t *body=NULL;
     MD_CHECK(!md_stream_recv(p.peer,&reply,&body,1000) && reply.type==MD_PKT_SESSION_STATE); free(body);
-    free(json); destroy_pair(p);
+    free(json); host_stop_writer(&ctx, p.host); destroy_pair(p);
+    pthread_mutex_destroy(&ctx.client_mu);
     p=pair(); a=reserve(&s,MD_CAP_AGENT); send_proof(p,&a);
     MD_CHECK(!md_stream_accept_binding(p.host,&s)); ack(p,MD_CAP_AGENT);
     ctx=context(&s); ctx.client=p.host;
     handle_client_packet(&ctx,&h,(const uint8_t*)"{}"); closed(p); destroy_pair(p);
 }
+/* Framed application fixture behind an encrypted-byte proxy. The payload
+ * stands in for two large IDRs; no codec or desktop is needed in this gate. */
+#define SLOW_FRAME_BYTES (512u * 1024u)
+#define SLOW_RX_LIMIT_MS 6000u
+
+static MdSocket slow_accept(void *arg, uint32_t timeout_ms, char *peer, size_t peer_len) {
+    (void)timeout_ms; (void)peer; (void)peer_len;
+    MdSocket *fd = arg;
+    MdSocket accepted = *fd;
+    *fd = -1;
+    return accepted;
+}
+
+static void test_slow_host(MdSocket fd) {
+    MdSession s;
+    MdSessionAccept a = reserve(&s, MD_CAP_VIDEO);
+    MdStreamTlsConfig tls = {.enabled = true};
+    MdStreamAcceptor acceptor = {.ctx = &fd, .accept = slow_accept};
+    MdStreamServer *server = md_stream_server_create_acceptor(&acceptor, 0, &tls);
+    char pin[65];
+    if (!server || md_stream_server_tls_fingerprint(server, pin)) abort();
+    printf("%s %s\n", pin, a.stream_token);
+    fflush(stdout);
+    MdStream *stream = md_stream_server_accept(server, 5000);
+    md_stream_server_destroy(server);
+    HostCtx ctx = context(&s);
+    track_slow_write = true;
+    if (!stream || pthread_mutex_init(&ctx.client_mu, NULL) ||
+        host_bind_candidate(&ctx, stream) || host_start_writer(&ctx, stream)) abort();
+    uint8_t *frame = malloc(SLOW_FRAME_BYTES);
+    if (!frame) abort();
+    for (int i = 1; i <= 2; i++) {
+        memset(frame, i, SLOW_FRAME_BYTES);
+        MdEncodedPacket pkt = {.data = frame, .size = SLOW_FRAME_BYTES, .is_key = true};
+        on_encoded(&pkt, &ctx);
+    }
+    free(frame);
+    uint64_t last_ping = md_now_ms(), last_rx = last_ping, end = last_ping + 18000;
+    unsigned pongs = 0, requests = 0;
+    bool eof = false;
+    while (md_now_ms() < (int64_t)end && md_stream_is_connected(stream)) {
+        MdPacketHeader hdr;
+        uint8_t *body = NULL;
+        int rc = md_stream_recv(stream, &hdr, &body, 25);
+        free(body);
+        uint64_t now = md_now_ms();
+        if (rc < 0) { eof = true; break; }
+        if (!rc) {
+            last_rx = now;
+            if (hdr.type == MD_PKT_PING) requests++;
+            else MD_CHECK(hdr.type == MD_PKT_PONG && !hdr.payload_len);
+            if (hdr.type == MD_PKT_PONG) pongs++;
+            handle_client_packet(&ctx, &hdr, NULL);
+        }
+        if (now - last_rx >= SLOW_RX_LIMIT_MS) break;
+        if (now - last_ping >= 1000) {
+            pthread_mutex_lock(&ctx.client_mu);
+            host_enqueue_control(&ctx, MD_PKT_PING, 0, NULL, 0);
+            pthread_mutex_unlock(&ctx.client_mu);
+            last_ping = now;
+        }
+    }
+    host_finish_client(&ctx, stream);
+    MD_CHECK(eof && requests == 1 && pongs > 0 && ctx.frames_sent == 2);
+    MD_CHECK(longest_video_write_ms > MD_STREAM_WRITE_STALL_MS);
+    printf("longest successful video write: %lld ms\n", (long long)longest_video_write_ms);
+    pthread_mutex_destroy(&ctx.client_mu);
+}
+
+static void test_slow_peer(uint16_t port, const char *pin, const char *token) {
+    MdStreamTlsConfig tls = {.enabled = true, .cert_sha256 = pin};
+    Pair p = {.peer = md_stream_connect_tls("127.0.0.1", port, 5000, &tls)};
+    if (!p.peer) abort();
+    MdSessionAccept a = {.session_id = "negotiated-id", .granted = MD_CAP_VIDEO,
+                         .tree_format = MD_TREE_FORMAT_COMPACT};
+    snprintf(a.stream_token, sizeof(a.stream_token), "%s", token);
+    send_proof(p, &a);
+    ack(p, MD_CAP_VIDEO);
+    unsigned frames = 0, pings = 0;
+    uint32_t next_seq = 0, tx_seq = 1;
+    bool pong = false;
+    while (!pong && next_seq < 32) {
+        MdPacketHeader hdr;
+        uint8_t *body = NULL;
+        int rc = md_stream_recv(p.peer, &hdr, &body, SLOW_RX_LIMIT_MS);
+        MD_CHECK(rc == 0);
+        if (rc) break;
+        MD_CHECK(hdr.sequence == next_seq++);
+        if (hdr.type == MD_PKT_VIDEO_FRAME) {
+            if (frames == 1) MD_CHECK(pings > 0); /* control queued during frame 1 wins over frame 2 */
+            frames++;
+            MD_CHECK(frames <= 2 && hdr.payload_len == SLOW_FRAME_BYTES);
+            size_t i = 0;
+            while (i < hdr.payload_len && body[i] == frames) i++;
+            MD_CHECK(i == SLOW_FRAME_BYTES);
+            if (frames == 2) MD_CHECK(!md_stream_send_progress(p.peer, MD_PKT_PING, tx_seq++, NULL, 0));
+        } else if (hdr.type == MD_PKT_PING) {
+            pings++;
+            MD_CHECK(!hdr.payload_len && !md_stream_send_progress(p.peer, MD_PKT_PONG, tx_seq++, NULL, 0));
+        } else {
+            MD_CHECK(hdr.type == MD_PKT_PONG && !hdr.payload_len && frames == 2);
+            pong = true;
+        }
+        free(body);
+    }
+    MD_CHECK(frames == 2 && pings > 0 && pong && md_stream_is_connected(p.peer));
+    md_stream_destroy(p.peer);
+}
+
 int main(int argc, char **argv) {
 #ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
 #endif
+    if (argc == 3 && !strcmp(argv[1], "--slow-host")) {
+        test_slow_host((MdSocket)atoi(argv[2]));
+        return md_test_report();
+    }
+    if (argc == 5 && !strcmp(argv[1], "--slow-peer")) {
+        test_slow_peer((uint16_t)atoi(argv[2]), argv[3], argv[4]);
+        return md_test_report();
+    }
     if (argc == 2 && !strcmp(argv[1], "--saturated-send")) {
         test_saturated_send();
         return md_test_report();

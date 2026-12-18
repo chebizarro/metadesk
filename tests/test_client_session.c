@@ -154,7 +154,7 @@ MdStream *test_fips_dial(const char *npub, uint16_t port, uint32_t timeout) {
 }
 #endif
 
-typedef struct { MdStream *peer; ClientCtx *ctx; } BindCancel;
+typedef struct { MdStream *peer; ClientCtx *ctx; bool defer_close; } BindCancel;
 static void *cancel_after_bind(void *data) {
     BindCancel *job = data;
     MdPacketHeader hdr;
@@ -162,11 +162,27 @@ static void *cancel_after_bind(void *data) {
     MD_CHECK(md_stream_recv(job->peer, &hdr, &payload, 2000) == 0);
     MD_CHECK(hdr.type == MD_PKT_SESSION_INFO);
     free(payload);
-    cancel_client_connect(job->ctx);
+    if (job->defer_close) {
+        /* Exactly the race: cancellation has published its flag, but the
+         * canceller has not acquired g_connect_mu to close the candidate. */
+        atomic_store(&job->ctx->cancel_connect, true);
+        MdSessionAccept ack = {.session_id = "w6-binding", .granted = MD_CAP_VIDEO};
+        char *json = md_session_accept_to_json(&ack);
+        MD_CHECK(json != NULL);
+        if (json) {
+            /* Wake a worker already reading the ACK. It may also have
+             * noticed cancellation before the read and closed first. */
+            md_stream_send(job->peer, MD_PKT_SESSION_INFO, 0,
+                           (const uint8_t *)json, (uint32_t)strlen(json));
+        }
+        free(json);
+    } else {
+        cancel_client_connect(job->ctx);
+    }
     return NULL;
 }
 static void test_bind_cancel(void) {
-    for (int after_proof = 0; after_proof < 2; after_proof++) {
+    for (int after_proof = 0; after_proof < 3; after_proof++) {
         MdStreamServer *server = md_stream_server_create("::1", 0);
         MD_CHECK(server);
         MdStream *client = md_stream_connect("::1", md_stream_server_port(server), 1000);
@@ -178,7 +194,7 @@ static void test_bind_cancel(void) {
                          .request_started_us = now_us(), .granted_caps = MD_CAP_VIDEO};
         snprintf(ctx.accepted_session_id, sizeof(ctx.accepted_session_id), "w6-binding");
         memset(ctx.stream_token, 'a', 64);
-        BindCancel job = {peer, &ctx};
+        BindCancel job = {peer, &ctx, after_proof == 2};
         pthread_t thread;
         if (after_proof) MD_CHECK(pthread_create(&thread, NULL, cancel_after_bind, &job) == 0);
         else cancel_client_connect(&ctx);

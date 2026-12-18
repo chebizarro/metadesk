@@ -701,9 +701,12 @@ static int send_session_info(MdStream *stream, ClientCtx *ctx) {
     if (!client_owner_current(ctx)) {
         OPENSSL_cleanse(info_json, strlen(info_json)); free(info_json); return -1;
     }
-    int ret = md_stream_send(stream, MD_PKT_SESSION_INFO, 0,
-                             (const uint8_t *)info_json,
-                             (uint32_t)strlen(info_json));
+    uint64_t write_deadline = (uint64_t)md_now_ms() + MD_STREAM_WRITE_STALL_MS;
+    uint64_t token_deadline = (uint64_t)(ctx->request_started_us / 1000) + MD_SESSION_TOKEN_LIFETIME_MS;
+    if (write_deadline > token_deadline) write_deadline = token_deadline;
+    int ret = md_stream_send_until(stream, MD_PKT_SESSION_INFO, 0,
+                                   (const uint8_t *)info_json,
+                                   (uint32_t)strlen(info_json), write_deadline);
     OPENSSL_cleanse(info_json, strlen(info_json));
     free(info_json);
     OPENSSL_cleanse(ctx->stream_token, sizeof(ctx->stream_token));
@@ -763,6 +766,13 @@ static int bind_client_stream(MdStream *stream, ClientCtx *ctx) {
     pthread_mutex_unlock(&g_connect_mu);
     int rc = send_session_info(stream, ctx);
     pthread_mutex_lock(&g_connect_mu);
+    /* Cancellation publishes its flag before it takes this mutex. A failed
+     * worker may win the mutex, so it must close before withdrawing the
+     * candidate rather than leaving a stream the canceller cannot find. */
+    if (rc || !client_owner_current(ctx)) {
+        md_stream_close(stream);
+        rc = -1;
+    }
     ctx->binding_stream = NULL;
     pthread_mutex_unlock(&g_connect_mu);
     return rc;
@@ -1100,7 +1110,7 @@ static void send_input(ClientCtx *ctx, uint8_t kind, uint8_t button,
                                    text, tlen, fits ? (uint16_t)t->w : 0,
                                    fits ? (uint16_t)t->h : 0, t->pkt_seq);
     if (n == 0) return;
-    md_stream_send(ctx->stream, MD_PKT_INPUT, ctx->input_seq++, buf, (uint32_t)n);
+    md_stream_send_progress(ctx->stream, MD_PKT_INPUT, ctx->input_seq++, buf, (uint32_t)n);
 }
 
 /* Map window-point coordinates to remote frame pixels. */
@@ -1272,14 +1282,14 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
         cJSON *root=cJSON_CreateObject();
         cJSON_AddStringToObject(root,"type","monitor"); cJSON_AddStringToObject(root,"output",output);
         char *json=cJSON_PrintUnformatted(root); cJSON_Delete(root);
-        if (json) { if (md_stream_send(stream,MD_PKT_SESSION_CONTROL,ctx->input_seq++,
+        if (json) { if (md_stream_send_progress(stream,MD_PKT_SESSION_CONTROL,ctx->input_seq++,
             (uint8_t*)json,(uint32_t)strlen(json))) md_stream_close(stream); free(json); }
     }
     MdQuality changed;
     if (stream && md_overlay_take_quality(ctx->overlay, &changed)) {
         char *json = md_quality_control(&changed);
         if (json) {
-            if (md_stream_send(stream, MD_PKT_SESSION_CONTROL, ctx->input_seq++,
+            if (md_stream_send_progress(stream, MD_PKT_SESSION_CONTROL, ctx->input_seq++,
                                (uint8_t *)json, (uint32_t)strlen(json))) md_stream_close(stream);
             else ctx->requested_quality = changed;
             free(json);
@@ -2209,7 +2219,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
         char *clipboard_text=NULL; size_t clipboard_size=0;
         int clipboard_result=md_clipboard_poll(ctx.clipboard,&clipboard_text,&clipboard_size);
         if (clipboard_result==1) {
-            if (md_stream_send(stream,MD_PKT_CLIPBOARD,ctx.input_seq++,(uint8_t*)clipboard_text,(uint32_t)clipboard_size)) md_stream_close(stream);
+            if (md_stream_send_progress(stream,MD_PKT_CLIPBOARD,ctx.input_seq++,(uint8_t*)clipboard_text,(uint32_t)clipboard_size)) md_stream_close(stream);
             else fprintf(stderr,"client: clipboard sent (%zu bytes)\n",clipboard_size);
             free(clipboard_text);
         } else if (clipboard_result<0) fprintf(stderr,"client: clipboard read rejected (size, UTF-8 or platform unavailable)\n");
@@ -2286,7 +2296,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
 
         case MD_PKT_PING:
             /* Reply with pong */
-            md_stream_send(stream, MD_PKT_PONG, pkt_seq++, NULL, 0);
+            md_stream_send_progress(stream, MD_PKT_PONG, pkt_seq++, NULL, 0);
             break;
 
         case MD_PKT_PONG:

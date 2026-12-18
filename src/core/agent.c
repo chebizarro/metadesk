@@ -308,34 +308,40 @@ static char *agent_render_update_locked(MdAgent *agent, bool *out_is_delta) {
     return tree_json;
 }
 
-int md_agent_handle_action(MdAgent *agent, MdStream *stream,
-                           uint32_t *seq,
-                           const uint8_t *payload, uint32_t payload_len) {
-    if (!agent || !stream || !seq || !payload || payload_len == 0)
+static int agent_action_update_locked(MdAgent *agent, const uint8_t *payload, uint32_t payload_len,
+                                      char **update, bool *is_delta) {
+    *update = NULL;
+    *is_delta = false;
+    if (!payload || !payload_len || agent_execute_locked(agent, payload, payload_len, "agent") < 0)
         return -1;
-
-    pthread_mutex_lock(&agent->mu);
-
-    if (agent_execute_locked(agent, payload, payload_len, "agent") < 0) {
-        pthread_mutex_unlock(&agent->mu);
-        return -1;
-    }
-
-    /* Compute and send the UI update */
-    if (agent->a11y) {
-        bool is_delta = false;
-        char *update = agent_render_update_locked(agent, &is_delta);
-        if (update) {
-            md_stream_send(stream,
-                           is_delta ? MD_PKT_UI_TREE_DELTA : MD_PKT_UI_TREE,
-                           (*seq)++,
-                           (const uint8_t *)update, (uint32_t)strlen(update));
-            free(update);
-        }
-    }
-
-    pthread_mutex_unlock(&agent->mu);
+    if (agent->a11y) *update = agent_render_update_locked(agent, is_delta);
     return 0;
+}
+
+int md_agent_action_update(MdAgent *agent, const uint8_t *payload, uint32_t payload_len,
+                           char **update, bool *is_delta) {
+    if (!update || !is_delta) return -1;
+    if (!agent) { *update = NULL; *is_delta = false; return -1; }
+    pthread_mutex_lock(&agent->mu);
+    int rc = agent_action_update_locked(agent, payload, payload_len, update, is_delta);
+    pthread_mutex_unlock(&agent->mu);
+    return rc;
+}
+
+int md_agent_handle_action(MdAgent *agent, MdStream *stream, uint32_t *seq,
+                           const uint8_t *payload, uint32_t payload_len) {
+    if (!agent || !stream || !seq) return -1;
+    bool is_delta;
+    char *update;
+    pthread_mutex_lock(&agent->mu);
+    int rc = agent_action_update_locked(agent, payload, payload_len, &update, &is_delta);
+    if (update) {
+        md_stream_send(stream, is_delta ? MD_PKT_UI_TREE_DELTA : MD_PKT_UI_TREE,
+                       (*seq)++, (const uint8_t *)update, (uint32_t)strlen(update));
+        free(update);
+    }
+    pthread_mutex_unlock(&agent->mu);
+    return rc;
 }
 
 /* ── MCP variant: returns delta as string instead of writing to stream ── */

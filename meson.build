@@ -1364,7 +1364,11 @@ test_host_binding = executable('test_host_binding',
   dependencies : [dep_metadesk] + dep_oh_fetch)
 test('host_binding', test_host_binding, timeout : 30)
 test('host saturated TLS send', test_host_binding,
-  args : ['--saturated-send'], should_fail : true, timeout : 20)
+  args : ['--saturated-send'], timeout : 20)
+if host_os != 'windows'
+  test('host TLS slow link at 1 Mbit/s', find_program('python3'),
+    args : [files('tests/slow_link_session.py'), test_host_binding], timeout : 40)
+endif
 if enable_nip5f and (host_os == 'linux' or host_os == 'darwin')
   test('NIP-5F host session quoted seal', accounts_python,
     args : [files('tests/test_nip5f_session.py'), test_host_binding, access_signer_fixture],

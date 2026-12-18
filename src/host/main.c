@@ -67,6 +67,29 @@ typedef struct {
     int64_t expires_at;
 } HostRequestSeen;
 
+enum { HOST_CONTROL_PACKETS = 32, HOST_VIDEO_PACKETS = 3 };
+
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    uint8_t type;
+    uint32_t required_caps, epoch, geometry;
+} HostSendPacket;
+
+typedef struct {
+    HostSendPacket *slots;
+    unsigned capacity, head, count;
+    size_t bytes;
+} HostSendQueue;
+
+typedef struct {
+    HostSendPacket control_slots[HOST_CONTROL_PACKETS], video_slots[HOST_VIDEO_PACKETS];
+    HostSendQueue control, video;
+    pthread_cond_t ready;
+    pthread_t thread;
+    bool started, awaiting_idr;
+} HostWriter;
+
 typedef struct {
     char          tls_cert_sha256[65]; /* listener cert, bound into each acceptance DM */
     /* Embedded FIPS node this host listens on, named in each acceptance DM;
@@ -74,7 +97,9 @@ typedef struct {
     char          fips_node[MD_SESSION_FIPS_NODE_MAX];
     MdFipsEmbed  *fips_embed;  /* that node, or NULL; outlives every use here */
     MdStream     *client;
-    pthread_mutex_t client_mu;  /* protects client pointer lifetime */
+    pthread_mutex_t client_mu;  /* publication, queues and capture/control state */
+    pthread_mutex_t input_mu;   /* serialize native actions with input retargeting */
+    HostWriter    writer;       /* owned/joined by the serve loop */
     MdAgent      *agent;
     MdInput      *input;        /* raw human input injection (MD_PKT_INPUT) */
 #ifdef MD_HAVE_PORTAL_INPUT
@@ -89,6 +114,8 @@ typedef struct {
     bool human_approved;
     uint32_t      frame_seq;
     uint32_t      pkt_seq;
+    uint32_t      video_seq_end; /* exclusive end of video committed to the wire */
+    uint32_t      output_geometry_floor; /* reject delayed encoder output from old source */
     int64_t       total_encode_us;
     uint32_t      frames_encoded;
     uint32_t      frames_sent;
@@ -135,7 +162,156 @@ typedef struct {
     GoChannel      *session_req_ch;       /* signaled on session request */
 } HostCtx;
 
-/* ── Encode callback: send encoded packet to client ──────────── */
+/* ── Bound connection writer and its producers ───────────────── */
+
+static void host_request_initial_frame(HostCtx *ctx);
+
+static HostSendPacket host_queue_pop(HostSendQueue *q) {
+    HostSendPacket pkt = q->slots[q->head];
+    q->head = (q->head + 1) % q->capacity;
+    q->count--;
+    q->bytes -= pkt.len;
+    return pkt;
+}
+
+static void host_queue_clear(HostSendQueue *q) {
+    while (q->count) free(host_queue_pop(q).data);
+}
+
+static bool host_send_permitted(HostCtx *ctx, uint32_t required_caps, uint32_t epoch) {
+    return ctx->control_epoch == epoch && md_stream_has_capability(ctx->client, required_caps) &&
+        (!ctx->access || md_host_access_valid(ctx->access, ctx->pending_req.request_id));
+}
+
+/* client_mu held. Only this short enqueue/permit path borrows the stream
+ * from a producer. The writer and serve loop own the actual I/O. */
+static void host_enqueue(HostCtx *ctx, uint8_t type, uint32_t required_caps,
+                         const void *data, size_t len, uint64_t tag, bool key) {
+    HostWriter *w = &ctx->writer;
+    bool video = type == MD_PKT_VIDEO_FRAME;
+    uint32_t epoch = video ? (uint32_t)(tag >> 32) : ctx->control_epoch;
+    if (!w->started || !host_send_permitted(ctx, required_caps, epoch)) return;
+    if (video && ctx->output_geometry_floor &&
+        (int32_t)((uint32_t)tag - ctx->output_geometry_floor) < 0) return;
+    if (len > MD_STREAM_MAX_PAYLOAD || (len && !data)) goto fail;
+    HostSendQueue *q = video ? &w->video : &w->control;
+    if (q->count == q->capacity || len > MD_STREAM_MAX_PAYLOAD - q->bytes) {
+        if (!video) goto fail;
+        host_queue_clear(q);
+        if (!key && !w->awaiting_idr) host_request_initial_frame(ctx);
+        w->awaiting_idr = true;
+    }
+    if (video && w->awaiting_idr && !key) return;
+    uint8_t *owned = len ? malloc(len) : NULL;
+    if (len && !owned) goto fail;
+    if (len) memcpy(owned, data, len);
+    q->slots[(q->head + q->count) % q->capacity] = (HostSendPacket){
+        .data = owned, .len = len, .type = type, .required_caps = required_caps,
+        .epoch = epoch, .geometry = (uint32_t)tag,
+    };
+    q->count++;
+    q->bytes += len;
+    if (video) w->awaiting_idr = false;
+    pthread_cond_signal(&w->ready);
+    return;
+fail:
+    /* Shutdown is nonblocking and wakes both I/O owners; only the serve
+     * loop joins them and destroys the transport. */
+    md_stream_close(ctx->client);
+}
+
+static void host_enqueue_control(HostCtx *ctx, uint8_t type, uint32_t caps,
+                                 const void *data, size_t len) {
+    host_enqueue(ctx, type, caps, data, len, 0, false);
+}
+
+static void *host_write_packets(void *arg) {
+    HostCtx *ctx = arg;
+    HostWriter *w = &ctx->writer;
+    pthread_mutex_lock(&ctx->client_mu);
+    while (md_stream_is_connected(ctx->client)) {
+        HostSendQueue *q = w->control.count ? &w->control : &w->video;
+        if (!q->count) {
+            pthread_cond_wait(&w->ready, &ctx->client_mu);
+            continue;
+        }
+        HostSendPacket pkt = host_queue_pop(q);
+        if (!host_send_permitted(ctx, pkt.required_caps, pkt.epoch)) {
+            free(pkt.data);
+            continue;
+        }
+        MdStream *client = ctx->client;
+        uint32_t seq = ctx->pkt_seq++;
+        if (pkt.type == MD_PKT_VIDEO_FRAME) {
+            /* Commit geometry with the wire sequence, before a fast peer can
+             * answer this frame. A later write failure ends the transport;
+             * queued/dropped frames never reach this commit point. */
+            host_capture_sync_packet_sent(&ctx->sync, pkt.geometry, seq);
+            ctx->video_seq_end = seq + 1;
+        }
+        pthread_mutex_unlock(&ctx->client_mu);
+        int rc = md_stream_send_progress(client, pkt.type, seq, pkt.data, (uint32_t)pkt.len);
+        free(pkt.data);
+        if (rc) {
+            md_stream_close(client);
+            return NULL;
+        }
+        pthread_mutex_lock(&ctx->client_mu);
+        if (pkt.type == MD_PKT_VIDEO_FRAME) ctx->frames_sent++;
+    }
+    pthread_mutex_unlock(&ctx->client_mu);
+    return NULL;
+}
+
+static int host_start_writer(HostCtx *ctx, MdStream *client) {
+    if (md_stream_limit_send_backlog(client)) return -1;
+    HostWriter *w = &ctx->writer;
+    w->control = (HostSendQueue){.slots = w->control_slots, .capacity = HOST_CONTROL_PACKETS};
+    w->video = (HostSendQueue){.slots = w->video_slots, .capacity = HOST_VIDEO_PACKETS};
+    if (pthread_cond_init(&w->ready, NULL)) return -1;
+    pthread_mutex_lock(&ctx->client_mu);
+    ctx->client = client;
+    ctx->pkt_seq = ctx->video_seq_end = 0;
+    host_capture_sync_reset_sequence(&ctx->sync);
+    ctx->frames_sent = ctx->frames_encoded = 0;
+    ctx->total_encode_us = 0;
+    w->awaiting_idr = true;
+    int rc = pthread_create(&w->thread, NULL, host_write_packets, ctx);
+    if (rc) ctx->client = NULL;
+    else {
+        w->started = true;
+        host_request_initial_frame(ctx);
+    }
+    pthread_mutex_unlock(&ctx->client_mu);
+    if (rc) pthread_cond_destroy(&w->ready);
+    return rc;
+}
+
+static void host_stop_writer(HostCtx *ctx, MdStream *client) {
+    HostWriter *w = &ctx->writer;
+    pthread_mutex_lock(&ctx->client_mu);
+    if (ctx->client == client) {
+        ctx->client = NULL;
+        ctx->control_epoch++;
+        if (ctx->output_pending) {
+            ctx->output_pending = false;
+            pthread_cond_broadcast(&ctx->capture_control_cv);
+        }
+    }
+    bool join = w->started;
+    if (join) {
+        w->started = false;
+        pthread_cond_signal(&w->ready);
+    }
+    pthread_mutex_unlock(&ctx->client_mu);
+    md_stream_close(client);
+    if (join) {
+        pthread_join(w->thread, NULL);
+        host_queue_clear(&w->control);
+        host_queue_clear(&w->video);
+        pthread_cond_destroy(&w->ready);
+    }
+}
 
 static uint64_t host_frame_tag(uint32_t epoch,uint64_t geometry) {
     return ((uint64_t)epoch<<32) | (uint32_t)geometry;
@@ -157,16 +333,7 @@ static void on_encoded(const MdEncodedPacket *pkt, void *userdata) {
         return;
     }
 
-    /* The upper tag word fences a frame to the session that captured it;
-     * the lower word still attributes geometry by capture frame (md-f7uc).
-     * Attributed to the geometry its frame was captured under, which an
-     * asynchronous encoder may have left behind by now (md-f7uc). */
-    host_capture_sync_packet_sent(&ctx->sync, (uint32_t)pkt->tag, ctx->pkt_seq);
-    int ret = md_stream_send(client, MD_PKT_VIDEO_FRAME,
-                             ctx->pkt_seq++,
-                             pkt->data, (uint32_t)pkt->size);
-    if (ret == 0)
-        ctx->frames_sent++;
+    host_enqueue(ctx, MD_PKT_VIDEO_FRAME, MD_CAP_VIDEO, pkt->data, pkt->size, pkt->tag, pkt->is_key);
     pthread_mutex_unlock(&ctx->client_mu);
 }
 
@@ -442,8 +609,10 @@ static void host_quality_failed(HostCtx *ctx,const MdQuality *q,uint64_t revisio
         ctx->quality_state_pending=false;
         if (ctx->client && !admission) {
             char *json=md_quality_state(&ctx->applied_quality,"quality unsupported by capture/encoder; previous settings retained");
-            if (json) { if (md_stream_send(ctx->client,MD_PKT_SESSION_STATE,ctx->pkt_seq++,
-                (uint8_t*)json,(uint32_t)strlen(json))) md_stream_close(ctx->client); free(json); }
+            if (json) {
+                host_enqueue_control(ctx, MD_PKT_SESSION_STATE, MD_CAP_VIDEO, json, strlen(json));
+                free(json);
+            }
         }
         atomic_store(&ctx->initial_frame_requested,true);
     } else if (current) {
@@ -498,8 +667,7 @@ static void host_encode_frame(HostCtx *ctx, MdCaptureCtx *cap,
     if (ctx->client && ctx->quality_state_pending && ctx->quality_revision==revision && ctx->control_epoch==epoch) {
         char *json = md_quality_control(&q);
         if (json) {
-            if (md_stream_send(ctx->client, MD_PKT_SESSION_STATE, ctx->pkt_seq++,
-                               (uint8_t *)json, (uint32_t)strlen(json))) md_stream_close(ctx->client);
+            host_enqueue_control(ctx, MD_PKT_SESSION_STATE, MD_CAP_VIDEO, json, strlen(json));
             free(json);
         }
         ctx->quality_state_pending = false;
@@ -530,22 +698,30 @@ static void host_request_initial_frame(HostCtx *ctx) {
  * transactional; late completion from a disconnected session cannot retarget it. */
 static void host_switch_output(CaptureThread *ct) {
     HostCtx *ctx=ct->host; char id[32]; uint64_t epoch, revision;
+    MdQuality quality;
     pthread_mutex_lock(&ctx->client_mu);
     if (!ctx->output_pending) { pthread_mutex_unlock(&ctx->client_mu); return; }
     strcpy(id,ctx->desired_output); epoch=ctx->control_epoch; revision=ctx->output_revision;
+    quality = ctx->quality;
     pthread_mutex_unlock(&ctx->client_mu);
     char *owned=strdup(id); MdCaptureConfig cfg=ct->capture->config; cfg.output=owned;
     MdCaptureCtx *next=owned ? md_capture_create(&cfg) : NULL;
     HostCtx staging={0}; uint32_t w=0,h=0;
     bool ok=next && !host_start_capture(next,&w,&h,&staging);
+    MdFrame scaled;
+    if (ok && md_quality_scale(&quality,&staging.cached_frame,&scaled,
+                                &staging.quality_pixels,&staging.quality_capacity)) ok=false;
+    if (ok) {
+        uint32_t bitrate = md_encoder_get_bitrate(ctx->sync.encoder);
+        ok = !md_encoder_set_quality(ctx->sync.encoder, scaled.width&~1u, scaled.height&~1u,
+                                     quality.fps, bitrate < quality.bitrate ? bitrate : quality.bitrate);
+    }
     pthread_mutex_lock(&ctx->client_mu);
     bool current=ctx->control_epoch==epoch && ctx->output_revision==revision;
-    MdFrame scaled;
-    if (ok && current && (md_quality_scale(&ctx->quality,&staging.cached_frame,&scaled,
-        &staging.quality_pixels,&staging.quality_capacity) ||
-        md_encoder_set_quality(ctx->sync.encoder,scaled.width&~1u,scaled.height&~1u,
-            ctx->quality.fps,md_encoder_get_bitrate(ctx->sync.encoder)<ctx->quality.bitrate ?
-                md_encoder_get_bitrate(ctx->sync.encoder) : ctx->quality.bitrate))) ok=false;
+    /* If disconnect or a quality revision won during the backend call,
+     * the next capture reapplies the current session's encoder policy. */
+    if (ok && (!current || memcmp(&quality, &ctx->quality, sizeof(quality))))
+        ctx->applied_quality_revision = UINT64_MAX;
     if (ok && current) {
         MdCaptureCtx *old=ct->capture; ct->capture=next; next=old;
         char *old_id=ct->owned_output; ct->owned_output=owned; owned=old_id;
@@ -553,15 +729,20 @@ static void host_switch_output(CaptureThread *ct) {
         ctx->cached_capacity=staging.cached_capacity; staging.cached_frame.data=NULL;
         strcpy(ctx->outputs.selected,id);
         /* New source identity matters even for identical rects and sizes. */
-        host_capture_sync_reset_sequence(&ctx->sync);
-        atomic_store(&ctx->initial_frame_requested,true);
+        host_capture_sync_reset_output(&ctx->sync);
+        ctx->output_geometry_floor = (uint32_t)host_capture_sync_frame_tag(&ctx->sync);
+        host_queue_clear(&ctx->writer.video);
+        if (ctx->writer.started) ctx->writer.awaiting_idr = true;
+        host_request_initial_frame(ctx);
     }
     if (current) {
         ctx->output_pending=false;
         if (ctx->client) {
             char *json=md_session_outputs_json(&ctx->outputs, ok ? NULL : "output unavailable; previous output retained");
-            if (json) { if (md_stream_send(ctx->client,MD_PKT_SESSION_STATE,ctx->pkt_seq++,
-                (uint8_t*)json,(uint32_t)strlen(json))) md_stream_close(ctx->client); free(json); }
+            if (json) {
+                host_enqueue_control(ctx, MD_PKT_SESSION_STATE, MD_CAP_MONITOR, json, strlen(json));
+                free(json);
+            }
         }
         pthread_cond_broadcast(&ctx->capture_control_cv);
     }
@@ -854,6 +1035,7 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
         cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
         if (cJSON_IsString(type) && !strcmp(type->valuestring,"monitor")) {
             cJSON *output=cJSON_GetObjectItemCaseSensitive(root,"output");
+            pthread_mutex_lock(&ctx->client_mu);
             bool allowed=md_stream_has_capability(ctx->client,MD_CAP_MONITOR) &&
                 cJSON_GetArraySize(root)==2 && cJSON_IsString(output) &&
                 strlen(output->valuestring)<sizeof(ctx->desired_output) &&
@@ -865,12 +1047,15 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
             else if (!known || !ctx->outputs.switch_supported) {
                 char *reply=md_session_outputs_json(&ctx->outputs,
                     "switch unavailable; Linux portal selection requires new local consent");
-                if (reply) { if (md_stream_send(ctx->client,MD_PKT_SESSION_STATE,ctx->pkt_seq++,
-                    (uint8_t*)reply,(uint32_t)strlen(reply))) md_stream_close(ctx->client); free(reply); }
+                if (reply) {
+                    host_enqueue_control(ctx, MD_PKT_SESSION_STATE, MD_CAP_MONITOR, reply, strlen(reply));
+                    free(reply);
+                }
             } else {
                 strcpy(ctx->desired_output,output->valuestring);
                 ctx->output_revision++; ctx->output_pending=true;
             }
+            pthread_mutex_unlock(&ctx->client_mu);
             cJSON_Delete(root); break;
         }
         MdQuality requested; bool present;
@@ -880,25 +1065,32 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
             md_quality_read(root, &requested, &present) || !present) {
             cJSON_Delete(root); md_stream_close(ctx->client); break;
         }
+        pthread_mutex_lock(&ctx->client_mu);
         MdQuality next=md_quality_clamp(&requested,&ctx->quality_policy);
         uint32_t w,h;
         if (ctx->native_width && !md_capture_fit_size(ctx->native_width,ctx->native_height,
             next.max_width,next.max_height,&w,&h) && ((w&~1u)<2 || (h&~1u)<2)) {
             char *reply=md_quality_state(&ctx->quality,"resolution cap too small for current output aspect ratio");
-            if (reply) { if (md_stream_send(ctx->client,MD_PKT_SESSION_STATE,ctx->pkt_seq++,
-                (uint8_t*)reply,(uint32_t)strlen(reply))) md_stream_close(ctx->client); free(reply); }
+            if (reply) {
+                host_enqueue_control(ctx, MD_PKT_SESSION_STATE, MD_CAP_VIDEO, reply, strlen(reply));
+                free(reply);
+            }
+            pthread_mutex_unlock(&ctx->client_mu);
             cJSON_Delete(root); break;
         }
         ctx->quality=next;
         ctx->quality_revision++;
         ctx->quality_state_pending = true;
         host_request_initial_frame(ctx);
+        pthread_mutex_unlock(&ctx->client_mu);
         cJSON_Delete(root);
         break;
     }
     case MD_PKT_PING:
         /* Reply with pong */
-        md_stream_send(ctx->client, MD_PKT_PONG, ctx->pkt_seq++, NULL, 0);
+        pthread_mutex_lock(&ctx->client_mu);
+        host_enqueue_control(ctx, MD_PKT_PONG, 0, NULL, 0);
+        pthread_mutex_unlock(&ctx->client_mu);
         break;
 
     case MD_PKT_PONG:
@@ -907,8 +1099,18 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
 
     case MD_PKT_ACTION:
         if (ctx->agent) {
-            md_agent_handle_action(ctx->agent, ctx->client, &ctx->pkt_seq,
-                                   payload, hdr->payload_len);
+            char *update;
+            bool is_delta;
+            if (ctx->sync.input_mu) pthread_mutex_lock(ctx->sync.input_mu);
+            md_agent_action_update(ctx->agent, payload, hdr->payload_len, &update, &is_delta);
+            if (ctx->sync.input_mu) pthread_mutex_unlock(ctx->sync.input_mu);
+            if (update) {
+                pthread_mutex_lock(&ctx->client_mu);
+                host_enqueue_control(ctx, is_delta ? MD_PKT_UI_TREE_DELTA : MD_PKT_UI_TREE,
+                                     MD_CAP_AGENT | MD_CAP_INPUT, update, strlen(update));
+                pthread_mutex_unlock(&ctx->client_mu);
+                free(update);
+            }
         } else {
             fprintf(stderr, "host: received action but no agent handler\n");
         }
@@ -930,11 +1132,17 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
         /* Points are interpreted against the frame the client showed, which
          * lags a resize by about one RTT (md-383x). */
         int px = 0, py = 0;
-        if ((kind == MD_INPUT_EV_MOVE || kind == MD_INPUT_EV_BUTTON) &&
-            host_capture_sync_map_point(&ctx->sync, frame_w, frame_h,
-                                        frame_pkt_seq, x, y, &px, &py) ==
-                HOST_POINT_DROPPED)
-            break;
+        if (ctx->sync.input_mu) pthread_mutex_lock(ctx->sync.input_mu);
+        if (kind == MD_INPUT_EV_MOVE || kind == MD_INPUT_EV_BUTTON) {
+            if (ctx->sync.geometry_mu) pthread_mutex_lock(ctx->sync.geometry_mu);
+            HostPointMap map = host_capture_sync_map_point(&ctx->sync, frame_w, frame_h,
+                                                           frame_pkt_seq, x, y, &px, &py);
+            if (ctx->sync.geometry_mu) pthread_mutex_unlock(ctx->sync.geometry_mu);
+            if (map == HOST_POINT_DROPPED) {
+                if (ctx->sync.input_mu) pthread_mutex_unlock(ctx->sync.input_mu);
+                break;
+            }
+        }
         switch (kind) {
         case MD_INPUT_EV_MOVE:
             md_input_mouse_move(ctx->input, px, py);
@@ -977,6 +1185,7 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
         default:
             break;
         }
+        if (ctx->sync.input_mu) pthread_mutex_unlock(ctx->sync.input_mu);
         break;
     }
 
@@ -1318,11 +1527,7 @@ static bool host_binding_pending(HostCtx *ctx, uint64_t now_ms) {
 /* Called only after recv reports disconnect (or process shutdown), with no
  * dispatch in flight. Capture must relinquish the pointer before destruction. */
 static void host_finish_client(HostCtx *ctx, MdStream *client) {
-    pthread_mutex_lock(&ctx->client_mu);
-    ctx->client = NULL;
-    ctx->control_epoch++;
-    if (ctx->output_pending) { ctx->output_pending=false; pthread_cond_broadcast(&ctx->capture_control_cv); }
-    pthread_mutex_unlock(&ctx->client_mu);
+    host_stop_writer(ctx, client);
     md_clipboard_destroy(ctx->clipboard); ctx->clipboard=NULL;
     md_stream_destroy(client);
     host_rearm_request(ctx);
@@ -1921,6 +2126,7 @@ static int host_run(int argc, char **argv) {
     };
     if (!md_clipboard_backend() || !clipboard_policy) ctx.supported_caps &= ~MD_CAP_CLIPBOARD;
     pthread_mutex_init(&ctx.client_mu, NULL);
+    pthread_mutex_init(&ctx.input_mu, NULL);
     md_cond_init_monotonic(&ctx.capture_control_cv);
     if (expected_client_pk[0])
         strncpy(ctx.expected_client_pk, expected_client_pk, sizeof(ctx.expected_client_pk) - 1);
@@ -2086,6 +2292,7 @@ signaling_failed:
     md_account_startup_clear(&account);
     md_host_access_destroy(&access);
     pthread_cond_destroy(&ctx.capture_control_cv);
+    pthread_mutex_destroy(&ctx.input_mu);
     pthread_mutex_destroy(&ctx.client_mu);
     return startup_status;
 signaling_ready:
@@ -2280,11 +2487,10 @@ signaling_ready:
 #ifdef MD_HAVE_PORTAL_INPUT
     ctx.portal_session = input_cfg.portal_session;
 #endif
-    /* Packet dispatch (and the agent's actions) run under client_mu, so the
-     * capture thread retargets input under it too. */
-    host_capture_sync_init(&ctx.sync, encoder, input, &ctx.client_mu,
-                           &ctx.pkt_seq,
+    host_capture_sync_init(&ctx.sync, encoder, input, &ctx.input_mu,
+                           &ctx.video_seq_end,
                            display_width, display_height, &output_rect);
+    ctx.sync.geometry_mu = &ctx.client_mu;
 
     ctx.applied_quality=baseline;
     ctx.applied_quality_epoch=ctx.control_epoch;
@@ -2374,25 +2580,18 @@ signaling_ready:
             continue;
         }
 
-        /* Reset and publish only after the authoritative bind ACK. Serialize
-         * all host sends with capture so headers/payloads cannot interleave. */
-        pthread_mutex_lock(&ctx.client_mu);
-        ctx.client     = client;
+        /* Bind ACK is already on the wire; from now on only the writer sends. */
         ctx.clipboard=md_clipboard_create(session.capabilities,md_clipboard_reverse(session.clipboard_directions));
         if ((session.capabilities&MD_CAP_CLIPBOARD) && !ctx.clipboard) {
-            fprintf(stderr,"host: %s\n",md_clipboard_unavailable_reason()); md_stream_close(client);
+            fprintf(stderr,"host: %s\n",md_clipboard_unavailable_reason());
+            host_finish_client(&ctx, client);
+            continue;
         }
-        ctx.pkt_seq    = 0;
-        host_capture_sync_reset_sequence(&ctx.sync);
-        ctx.frames_sent = 0;
-        ctx.total_encode_us = 0;
-        ctx.frames_encoded  = 0;
-
-        /* The encoder is persistent across connections, so a new client joins
-         * mid-GOP with no decodable entry point. Force an IDR for it. */
-        host_request_initial_frame(&ctx);
-
-        pthread_mutex_unlock(&ctx.client_mu);
+        if (host_start_writer(&ctx, client)) {
+            fprintf(stderr, "host: could not start connection writer\n");
+            host_finish_client(&ctx, client);
+            continue;
+        }
 
         /* No stream/client lock is held during the potentially slow OS walk.
          * This connection owns the job and joins it before backend replacement. */
@@ -2416,9 +2615,7 @@ signaling_ready:
         /* Liveness: the client answers the 1 s pings below. A silent
          * partition delivers no FIN/RST, so missed traffic is the only
          * signal that frees this session for the next authorized peer. */
-        pthread_mutex_lock(&ctx.client_mu);
         md_session_on_pong(ctx.session, (uint64_t)md_now_ms());
-        pthread_mutex_unlock(&ctx.client_mu);
 
         while (host_running() && !atomic_load(&ctx.capture_failed) &&
                (!ctx.access || md_host_access_valid(ctx.access, ctx.pending_req.request_id)) &&
@@ -2427,11 +2624,7 @@ signaling_ready:
             int clipboard_result=md_clipboard_poll(ctx.clipboard,&clipboard_text,&clipboard_size);
             if (clipboard_result==1) {
                 pthread_mutex_lock(&ctx.client_mu);
-                if ((!ctx.access || md_host_access_valid(ctx.access,ctx.pending_req.request_id)) &&
-                    md_stream_has_capability(client,MD_CAP_CLIPBOARD)) {
-                    if (md_stream_send(client,MD_PKT_CLIPBOARD,ctx.pkt_seq++,(uint8_t*)clipboard_text,(uint32_t)clipboard_size)) md_stream_close(client);
-                    else fprintf(stderr,"host: clipboard sent (%zu bytes)\n",clipboard_size);
-                }
+                host_enqueue_control(&ctx, MD_PKT_CLIPBOARD, MD_CAP_CLIPBOARD, clipboard_text, clipboard_size);
                 pthread_mutex_unlock(&ctx.client_mu); free(clipboard_text);
             } else if (clipboard_result<0) fprintf(stderr,"host: clipboard read rejected (size, UTF-8 or platform unavailable)\n");
             char *tree = NULL;
@@ -2440,20 +2633,13 @@ signaling_ready:
                 initial_tree = NULL;
                 if (tree) {
                     pthread_mutex_lock(&ctx.client_mu);
-                    if ((!ctx.access || md_host_access_valid(ctx.access, ctx.pending_req.request_id)) &&
-                        md_stream_has_capability(client, MD_CAP_AGENT))
-                        md_stream_send(client, MD_PKT_UI_TREE, ctx.pkt_seq++,
-                                       (const uint8_t *)tree, (uint32_t)strlen(tree));
+                    host_enqueue_control(&ctx, MD_PKT_UI_TREE, MD_CAP_AGENT, tree, strlen(tree));
                     pthread_mutex_unlock(&ctx.client_mu);
                     free(tree);
                 }
             }
             /* Never leave a second connection waiting to inherit this grant. */
-            MdStream *extra = md_stream_server_accept(srv, 1);
-            if (extra) {
-                host_bind_candidate(&ctx, extra);
-                md_stream_destroy(extra);
-            }
+            md_stream_server_reject_one(srv, 1);
             /* Check for incoming packets from client (non-blocking) */
             MdPacketHeader hdr;
             uint8_t *payload = NULL;
@@ -2466,10 +2652,8 @@ signaling_ready:
                     free(md_agent_tree_finish(initial_tree));
                     initial_tree = NULL;
                 }
-                pthread_mutex_lock(&ctx.client_mu);
                 md_session_on_pong(ctx.session, (uint64_t)md_now_ms());
                 handle_client_packet(&ctx, &hdr, payload);
-                pthread_mutex_unlock(&ctx.client_mu);
                 free(payload);
             } else if (ret < 0) {
                 /* Connection lost */
@@ -2482,7 +2666,7 @@ signaling_ready:
             /* Send periodic ping for RTT measurement */
             if (now - last_ping_ms >= 1000) {
                 pthread_mutex_lock(&ctx.client_mu);
-                md_stream_send_ping(client);
+                host_enqueue_control(&ctx, MD_PKT_PING, 0, NULL, 0);
                 pthread_mutex_unlock(&ctx.client_mu);
                 last_ping_ms = now;
 
@@ -2513,9 +2697,7 @@ signaling_ready:
                 }
             }
 
-            pthread_mutex_lock(&ctx.client_mu);
             bool silent = md_session_is_timed_out(ctx.session, (uint64_t)md_now_ms());
-            pthread_mutex_unlock(&ctx.client_mu);
             if (silent) {
                 fprintf(stderr, "host: client silent for over %u ms; dropping connection\n",
                         ctx.session->keepalive_ms * MD_SESSION_KEEPALIVE_TIMEOUT_MULT);
@@ -2547,9 +2729,7 @@ signaling_ready:
             }
         }
 
-        pthread_mutex_lock(&ctx.client_mu);
-        md_stream_close(client);
-        pthread_mutex_unlock(&ctx.client_mu);
+        host_stop_writer(&ctx, client);
         free(md_agent_tree_finish(initial_tree));
 
         /* Client disconnected — clean up per-connection resources */
@@ -2634,6 +2814,7 @@ signaling_ready:
 
     md_host_access_destroy(&access);
     pthread_cond_destroy(&ctx.capture_control_cv);
+    pthread_mutex_destroy(&ctx.input_mu);
     pthread_mutex_destroy(&ctx.client_mu);
 
     printf("host: done. served %u client(s)\n", client_num);

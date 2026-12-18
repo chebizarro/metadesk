@@ -70,6 +70,10 @@ typedef struct {
     MdEncoder       *encoder;    /* may be NULL */
     MdInput         *input;      /* may be NULL */
     pthread_mutex_t *input_mu;   /* serializes md_input_* calls; may be NULL */
+    /* Optional separate lock for geometry and packet runs, acquired after
+     * input_mu. It is never held across a backend call. If NULL, input_mu
+     * protects both as in the single-owner fixtures. */
+    pthread_mutex_t *geometry_mu;
     /* The frame-channel sequence counter: the next packet's sequence, which
      * every send advances under input_mu. Without it (NULL) no frame can be
      * attributed to a geometry, and every point is dropped. */
@@ -116,6 +120,9 @@ void host_capture_sync_init(HostCaptureSync *s, MdEncoder *encoder,
 /* Under input_mu, when the sequence counter restarts for a new stream: no
  * packet of the old stream is attributable any more. */
 void host_capture_sync_reset_sequence(HostCaptureSync *s);
+/* Capture owner, under the geometry lock: invalidate old output tags even
+ * if the new source has identical geometry. */
+void host_capture_sync_reset_output(HostCaptureSync *s);
 
 /* Any thread. Applied by the capture thread before its next frame. */
 void host_capture_sync_request_keyframe(HostCaptureSync *s);
