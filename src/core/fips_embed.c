@@ -221,9 +221,12 @@ const char *md_fips_rendezvous_describe(const MdFipsRendezvous *r, char *buf, si
                  r->relays_usable, r->relays, r->relays_live, r->relays == 1 ? "" : "s");
         break;
     case MD_FIPS_RENDEZVOUS_FAILED:
-        snprintf(buf, len, "none of the %u configured relay%s can carry the node rendezvous. A relay must list "
-                 "NIP-1 and NIP-40 in its NIP-11 document and require neither payment nor proof of work; "
-                 "add such a relay with --relay", r->relays, r->relays == 1 ? "" : "s");
+        /* libfipsnode probes the configured relays; do not substitute a signaling relay. */
+        snprintf(buf, len, "unsupported embedded rendezvous configuration: none of the %u configured relay%s "
+                 "can carry the node rendezvous. Use a shared relay listing NIP-1 and NIP-40 in NIP-11 "
+                 "(no payment or proof of work) "
+                 "via --relay, or update the rendezvous relays in --fips-config FILE; then restart",
+                 r->relays, r->relays == 1 ? "" : "s");
         break;
     case MD_FIPS_RENDEZVOUS_NONE:
         snprintf(buf, len, "the node's configuration has no relay rendezvous; it reaches only the peers it lists");
