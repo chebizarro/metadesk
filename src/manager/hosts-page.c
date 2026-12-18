@@ -71,9 +71,7 @@ typedef struct {
     MdManagerLaunch *launch;
     char launched[65];
     MdLaunchMessage phase;
-    gboolean record_pending;
-    MdRecentOutcome recent_outcome;
-    char recent_key[65];
+    GQueue pending_recents;
     /* Only the serialized task worker accesses these. */
     MdAccountStartup account;
     MdStoreController *store;
@@ -142,6 +140,7 @@ static void free_page(gpointer data) {
     Hosts *p = data;
     g_atomic_int_set(&p->closed, TRUE);
     md_manager_launch_free(p->launch);
+    g_queue_clear_full(&p->pending_recents, free_job);
     g_assert(p->store == NULL && p->account.accounts == NULL && p->account.store == NULL);
     free_view(p->view);
     g_weak_ref_clear(&p->weak_page);
@@ -426,13 +425,8 @@ static void kick(Hosts *p) {
         j->action = START_SYNC;
         j->relays = g_strdupv(p->relays);
         start(p, j);
-    } else if (p->record_pending) {
-        p->record_pending = FALSE;
-        Job *j = g_new0(Job, 1);
-        j->action = RECORD;
-        j->key = g_strdup(p->recent_key);
-        j->outcome = p->recent_outcome;
-        start(p, j);
+    } else if (!g_queue_is_empty(&p->pending_recents)) {
+        start(p, g_queue_pop_head(&p->pending_recents));
     } else if (p->refresh_pending) {
         p->refresh_pending = FALSE;
         Job *j = g_new0(Job, 1);
@@ -552,16 +546,17 @@ static const char *alias_pin(Hosts *p, const char *alias, gboolean *ambiguous) {
 
 static void launch_progress(MdLaunchMessage msg, gpointer data) {
     Hosts *p = data;
-    if (msg >= MD_LAUNCH_RELAY_AUTH) {
+    if (msg >= MD_LAUNCH_RELAY_AUTH && msg <= MD_LAUNCH_RELAY_REJECTED) {
         const char *detail = msg == MD_LAUNCH_RELAY_AUTH ? "A signaling relay requires authentication" :
             msg == MD_LAUNCH_RELAY_CLOSED ? "A signaling relay closed the subscription" :
             "A signaling relay rejected an event";
         gtk_label_set_text(p->relay_diagnostic, detail);
         return;
     }
-    if (msg == MD_LAUNCH_RESOLVE || msg == MD_LAUNCH_CONNECTED || msg == MD_LAUNCH_CANCELLED || msg == MD_LAUNCH_ENDED)
+    const char *message = md_managed_launch_status_text(msg);
+    if (msg == MD_LAUNCH_RESOLVE || msg == MD_LAUNCH_CONNECTED || msg == MD_LAUNCH_CANCELLED || message)
         gtk_label_set_text(p->relay_diagnostic, "");
-    const char *message = msg == MD_LAUNCH_ENDED ? "Video session ended" : "Connection failed";
+    if (!message) message = "Connection failed";
     static const char *const messages[] = {NULL, "Checking host identity…", "Connecting to signer…",
         "Connecting to relays…", "Checking FIPS route…", "Waiting for approval…", "Connecting…",
         "Binding session…", "Opening video…", "Connected in video window", NULL, "Connection cancelled"};
@@ -574,15 +569,20 @@ static void launch_progress(MdLaunchMessage msg, gpointer data) {
         message = failures[phase];
     }
     gtk_label_set_text(p->progress, message);
-    gtk_button_set_label(p->launch_cancel, msg == MD_LAUNCH_CONNECTED ? "_Disconnect" : "_Cancel Connection");
-    gtk_widget_set_visible(GTK_WIDGET(p->launch_cancel), msg < MD_LAUNCH_FAILED);
+    gboolean disconnect = msg == MD_LAUNCH_CONNECTED || msg == MD_LAUNCH_RETRYING;
+    gtk_button_set_label(p->launch_cancel, disconnect ? "_Disconnect" : "_Cancel Connection");
+    gtk_widget_set_visible(GTK_WIDGET(p->launch_cancel), disconnect || msg < MD_LAUNCH_FAILED);
     if (msg > 0 && msg < MD_LAUNCH_CONNECTED) p->phase = msg;
     if (msg == MD_LAUNCH_CONNECTED || msg == MD_LAUNCH_FAILED) {
         static const MdRecentOutcome outcomes[] = {MD_RECENT_RESOLVE, MD_RECENT_RESOLVE, MD_RECENT_SIGNER,
             MD_RECENT_RELAY, MD_RECENT_FIPS, MD_RECENT_NEGOTIATION, MD_RECENT_FIPS, MD_RECENT_BIND, MD_RECENT_MEDIA};
-        p->recent_outcome = msg == MD_LAUNCH_CONNECTED ? MD_RECENT_CONNECTED : outcomes[MIN(phase, G_N_ELEMENTS(outcomes) - 1)];
-        memcpy(p->recent_key, p->launched, sizeof(p->recent_key));
-        p->record_pending = TRUE;
+        Job *j = g_new0(Job, 1);
+        j->action = RECORD;
+        j->outcome = msg == MD_LAUNCH_CONNECTED ? MD_RECENT_CONNECTED : outcomes[MIN(phase, G_N_ELEMENTS(outcomes) - 1)];
+        j->key = g_strdup(p->launched);
+        /* Keep separate rebinds while the worker is busy, up to the history limit. */
+        if (g_queue_get_length(&p->pending_recents) == 100) free_job(g_queue_pop_head(&p->pending_recents));
+        g_queue_push_tail(&p->pending_recents, j);
         kick(p);
     }
 }
@@ -1840,7 +1840,7 @@ void md_manager_hosts_configure(GtkWidget *page, const char *directory, const ch
         show_rotation_guidance(p, key);
         md_manager_launch_free(p->launch);
         p->launch = NULL;
-        p->record_pending = FALSE;
+        g_queue_clear_full(&p->pending_recents, free_job);
         gtk_label_set_text(p->progress, "");
         gtk_widget_set_visible(GTK_WIDGET(p->launch_cancel), FALSE);
     }

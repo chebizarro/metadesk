@@ -145,6 +145,18 @@ const char *md_managed_launch_apply_fips(MdManagedLaunch *c, const char *mode,
     return NULL;
 }
 
+const char *md_managed_launch_status_text(MdLaunchMessage msg) {
+    switch (msg) {
+        case MD_LAUNCH_RETRYING: return "Retrying";
+        case MD_LAUNCH_ENDED: return "Video session ended";
+        case MD_LAUNCH_REVOKED: return "The host removed access";
+        case MD_LAUNCH_REFUSED: return "The host declined the connection";
+        case MD_LAUNCH_FIPS_UNAVAILABLE: return "The FIPS route is unavailable";
+        case MD_LAUNCH_VERSION_MISMATCH: return "The Manager and video client versions do not match. Install them together.";
+        default: return NULL;
+    }
+}
+
 static bool launch_valid(const MdManagedLaunch *c) {
     unsigned char ip[16];
     const uint8_t allowed = MD_CAP_VIDEO | MD_CAP_INPUT | MD_CAP_AGENT;
@@ -201,13 +213,19 @@ static bool copy_string(json_t *j, char *out, size_t cap) {
 }
 
 bool md_managed_launch_read(int fd, MdManagedLaunch *out) {
-    if (!out) return false;
+    if (!out) { errno = EINVAL; return false; }
     memset(out, 0, sizeof(*out));
     char *wire = malloc(WIRE_MAX);
     if (!wire) return false;
     ssize_t n = receive_packet(fd, wire, WIRE_MAX, 0);
     json_t *j = n > 0 ? json_loadb(wire, (size_t)n, JSON_REJECT_DUPLICATES, NULL) : NULL;
     free(wire);
+    json_t *version = json_object_get(j, "v");
+    if (json_is_integer(version) && json_integer_value(version) != MD_MANAGED_LAUNCH_VERSION) {
+        json_decref(j);
+        errno = EPROTONOSUPPORT;
+        return false;
+    }
     json_t *relays = json_object_get(j, "relays");
     json_int_t port = json_integer_value(json_object_get(j, "port"));
     out->relay_count = json_array_size(relays);
@@ -219,7 +237,7 @@ bool md_managed_launch_read(int fd, MdManagedLaunch *out) {
         out->fips_stun_count <= MD_MANAGED_FIPS_STUN_MAX &&
         copy_string(json_object_get(fips, "mode"), out->fips_mode, sizeof(out->fips_mode)) &&
         copy_string(json_object_get(fips, "config"), out->fips_config, sizeof(out->fips_config)) &&
-        json_integer_value(json_object_get(j, "v")) == MD_MANAGED_LAUNCH_VERSION &&
+        json_is_integer(version) &&
         port > 0 && port <= UINT16_MAX && out->relay_count <= MD_RELAY_TARGET_MAX &&
         copy_string(json_object_get(j, "address"), out->address, sizeof(out->address)) &&
         copy_string(json_object_get(j, "pin"), out->pin, sizeof(out->pin)) &&
@@ -233,16 +251,17 @@ bool md_managed_launch_read(int fd, MdManagedLaunch *out) {
     json_decref(j);
     if (ok && launch_valid(out)) return true;
     memset(out, 0, sizeof(*out));
+    errno = EPROTO;
     return false;
 }
 
 bool md_managed_launch_message_write(int fd, MdLaunchMessage msg) {
-    if (msg < MD_LAUNCH_RESOLVE || msg > MD_LAUNCH_RELAY_REJECTED) return false;
+    if (msg < MD_LAUNCH_RESOLVE || msg > MD_LAUNCH_FIPS_UNAVAILABLE) return false;
 #ifdef __linux__
     unsigned char wire[] = {MD_MANAGED_LAUNCH_VERSION, (unsigned char)msg};
     return send_packet(fd, wire, sizeof(wire));
 #else
-    _Static_assert(MD_MANAGED_LAUNCH_VERSION <= 7 && MD_LAUNCH_RELAY_REJECTED <= 31,
+    _Static_assert(MD_MANAGED_LAUNCH_VERSION <= 7 && MD_LAUNCH_FIPS_UNAVAILABLE <= 31,
                    "managed launch message no longer fits in one byte");
     unsigned char wire = (MD_MANAGED_LAUNCH_VERSION << 5) | (unsigned char)msg;
     ssize_t n;
@@ -265,8 +284,11 @@ int md_managed_launch_message_read(int fd, MdLaunchMessage *out, bool nonblockin
     if (n <= 0) return (int)n;
     unsigned version = wire >> 5, message = wire & 31;
 #endif
-    if (version != MD_MANAGED_LAUNCH_VERSION ||
-        message < MD_LAUNCH_RESOLVE || message > MD_LAUNCH_RELAY_REJECTED) {
+    if (version != MD_MANAGED_LAUNCH_VERSION) {
+        errno = EPROTONOSUPPORT;
+        return -1;
+    }
+    if (message < MD_LAUNCH_RESOLVE || message > MD_LAUNCH_FIPS_UNAVAILABLE) {
         errno = EPROTO;
         return -1;
     }

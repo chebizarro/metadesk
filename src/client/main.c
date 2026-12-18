@@ -175,12 +175,25 @@ static bool launch_handoff(void) {
     return active;
 }
 
+static void launch_recovery_status(MdLaunchMessage msg) {
+    pthread_mutex_lock(&launch_mu);
+    if (launch_active && !launch_cancelled && g_running) launch_status(msg);
+    pthread_mutex_unlock(&launch_mu);
+}
+
 /* The manager tracks the host it launched, not later overlay connections. */
-static void launch_end_handoff(void) {
+static void launch_end_handoff(MdClientEndReason reason) {
     pthread_mutex_lock(&launch_mu);
     if (!launch_finished && launch_active) {
         launch_finished = true;
-        md_managed_launch_message_write(launch_fd, MD_LAUNCH_ENDED);
+        MdLaunchMessage msg = MD_LAUNCH_ENDED;
+        switch (reason) {
+            case MD_CLIENT_END_REVOKED: msg = MD_LAUNCH_REVOKED; break;
+            case MD_CLIENT_END_REFUSED: msg = MD_LAUNCH_REFUSED; break;
+            case MD_CLIENT_END_FIPS_UNAVAILABLE: msg = MD_LAUNCH_FIPS_UNAVAILABLE; break;
+            case MD_CLIENT_END_NONE: break;
+        }
+        md_managed_launch_message_write(launch_fd, msg);
     }
     pthread_mutex_unlock(&launch_mu);
 }
@@ -208,7 +221,8 @@ static bool launch_open(const char *arg, MdManagedLaunch *launch) {
 }
 #else
 #define launch_status(msg) ((void)0)
-#define launch_end_handoff() ((void)0)
+#define launch_recovery_status(msg) ((void)0)
+#define launch_end_handoff(reason) ((void)0)
 #endif
 
 /* ── State ───────────────────────────────────────────────────── */
@@ -1486,7 +1500,7 @@ static MdNostr *prepare_switched_peer(ClientCtx *ctx, ClientPeerSwitch *peer) {
     ctx->phase = MD_CLIENT_RESOLVE;
     md_nostr_destroy(*peer->bridge);
     *peer->bridge = NULL;
-    launch_end_handoff();
+    launch_end_handoff(MD_CLIENT_END_NONE);
     md_identity_clear(peer->identity);
     free(*peer->npub);
     *peer->npub = NULL;
@@ -2244,6 +2258,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             continue;
         }
         if (ctx.paused) {
+            launch_end_handoff(ctx.recovery.end_reason);
             if (stream) {
                 md_stream_destroy(stream);
                 stream = NULL;
@@ -2281,6 +2296,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
 
             if (!ctx.recovery.retrying) {
                 ctx.recovery.retrying = true;
+                launch_recovery_status(MD_LAUNCH_RETRYING);
                 ctx.seen_recoveries = atomic_load(&ctx.inbox_recoveries);
                 ctx.recovery_wake_used = false;
             }
@@ -2307,6 +2323,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
                 ctx.reconnect_delay_ms = 0;
                 ctx.connection_status = NULL;
                 last_stats_ms = md_stream_now_ms();
+                launch_recovery_status(MD_LAUNCH_CONNECTED);
                 printf("client: reconnected\n");
                 continue;
             }
@@ -2558,6 +2575,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
     }
 
     /* ── Shutdown ────────────────────────────────────────────── */
+    launch_end_handoff(ctx.recovery.end_reason);
     printf("\nclient: shutting down...\n");
 
     md_clipboard_destroy(ctx.clipboard); ctx.clipboard=NULL;
@@ -2598,8 +2616,10 @@ int main(int argc, char **argv) {
     MdManagedLaunch config = {0};
     if (argc > 1 && !strcmp(argv[1], "--managed-session-fd")) {
         if (argc != 3 || !launch_open(argv[2], &config)) {
+            bool mismatch = argc == 3 && errno == EPROTONOSUPPORT;
             launch_status(MD_LAUNCH_FAILED);
-            fprintf(stderr, "ERROR: invalid private Manager launch channel or configuration\n");
+            fprintf(stderr, "ERROR: %s\n", mismatch ? md_managed_launch_status_text(MD_LAUNCH_VERSION_MISMATCH) :
+                "invalid private Manager launch channel or configuration");
             return 1;
         }
         launch = &config;

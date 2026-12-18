@@ -8,10 +8,10 @@
 
 /* Private local channel. Only the client endpoint is inherited. It carries
  * public configuration, never signer credentials: the child restores the
- * OS-backed client binding and verifies its public key. Version 2 adds the
- * manager's FIPS preferences (md-yqcl.11); manager and client ship together,
+ * OS-backed client binding and verifies its public key. Version 3 adds
+ * reconnect status and terminal reasons; manager and client ship together,
  * so a reader accepts its own version only. */
-#define MD_MANAGED_LAUNCH_VERSION 2
+#define MD_MANAGED_LAUNCH_VERSION 3
 #define MD_MANAGED_ADDRESS_MAX 8192
 #define MD_MANAGED_FIPS_STUN_MAX 8      /* MD_FIPS_EMBED_STUN_MAX */
 #define MD_MANAGED_FIPS_URL_MAX 255
@@ -54,15 +54,22 @@ typedef enum {
     MD_LAUNCH_FIPS, MD_LAUNCH_APPROVAL, MD_LAUNCH_DIAL, MD_LAUNCH_BIND,
     MD_LAUNCH_MEDIA, MD_LAUNCH_CONNECTED, MD_LAUNCH_FAILED, MD_LAUNCH_CANCELLED,
     MD_LAUNCH_CANCEL, MD_LAUNCH_DISCONNECT, MD_LAUNCH_ENDED,
-    MD_LAUNCH_RELAY_AUTH, MD_LAUNCH_RELAY_CLOSED, MD_LAUNCH_RELAY_REJECTED
+    MD_LAUNCH_RELAY_AUTH, MD_LAUNCH_RELAY_CLOSED, MD_LAUNCH_RELAY_REJECTED,
+    MD_LAUNCH_RETRYING = 18, MD_LAUNCH_REVOKED, MD_LAUNCH_REFUSED,
+    MD_LAUNCH_FIPS_UNAVAILABLE,
+    /* Local status from a Manager's reader, not a wire message. */
+    MD_LAUNCH_VERSION_MISMATCH
 } MdLaunchMessage;
+
+const char *md_managed_launch_status_text(MdLaunchMessage);
 
 #if defined(__linux__) || defined(__APPLE__)
 /* Strict bounded JSON configuration, followed by typed versioned messages. */
 bool md_managed_launch_write(int fd, const MdManagedLaunch *);
+/* Version mismatch sets errno=EPROTONOSUPPORT; invalid configuration sets EPROTO. */
 bool md_managed_launch_read(int fd, MdManagedLaunch *);
 bool md_managed_launch_message_write(int fd, MdLaunchMessage);
-/* 1 message, 0 EOF, -1 invalid or I/O error (errno=EAGAIN if not ready). */
+/* 1 message, 0 EOF, -1 error (EAGAIN if not ready, EPROTONOSUPPORT for a wrong version). */
 int md_managed_launch_message_read(int fd, MdLaunchMessage *, bool nonblocking);
 #endif
 
