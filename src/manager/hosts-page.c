@@ -165,6 +165,17 @@ static void changed(void *data) {
     GObject *page = g_weak_ref_get(&p->weak_page);
     if (page) g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, refresh_on_main, page, g_object_unref);
 }
+static gboolean presence_on_main(gpointer page) {
+    Hosts *p = g_object_get_data(G_OBJECT(page), HOSTS_DATA);
+    if (!g_atomic_int_get(&p->closed) && !p->busy && p->view && !p->view->presence_eligible)
+        render(p);
+    return G_SOURCE_REMOVE;
+}
+static void manual_presence_changed(void *data) {
+    Hosts *p = data;
+    GObject *page = g_weak_ref_get(&p->weak_page);
+    if (page) g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, presence_on_main, page, g_object_unref);
+}
 static json_t *parse(char *plain) {
     json_t *result = plain ? json_loads(plain, 0, NULL) : NULL;
     wipe(plain);
@@ -237,6 +248,8 @@ static void work(GTask *task, gpointer source, gpointer data, GCancellable *canc
         g_autofree char *dir = g_build_filename(g_get_user_state_dir(), "metadesk", NULL);
         if (!g_mkdir_with_parents(dir, 0700))
             p->store = md_store_controller_open(p->account.binding, dir, changed, p);
+        if (!md_store_controller_presence_eligible(p->store))
+            md_store_controller_on_presence_changed(p->store, manual_presence_changed);
         g_mutex_lock(&p->presence_lock);
         p->presence_store = p->store;
         md_store_controller_presence_visible(p->presence_store, p->mapped && !g_atomic_int_get(&p->closed));
@@ -986,14 +999,16 @@ static void present_announcements(Hosts *p, const MdPublicHosts *result) {
     adw_alert_dialog_add_response(dialog,"close","_Close");
     adw_dialog_present(ADW_DIALOG(dialog),p->page);
 }
-static void browse_announcements(GtkWidget *button, gpointer data) {
-    Hosts *p = data;
+static void browse_announcements_for(Hosts *p, const char *key) {
     if (p->busy) return;
     Job *j = g_new0(Job,1);
     j->action = BROWSE_ANNOUNCEMENTS;
-    j->key = g_strdup(g_object_get_data(G_OBJECT(button),"host-key"));
+    j->key = g_strdup(key);
     j->relays = g_strdupv(p->relays);
     start(p,j);
+}
+static void browse_announcements(GtkWidget *button, gpointer data) {
+    browse_announcements_for(data, g_object_get_data(G_OBJECT(button), "host-key"));
 }
 static void review_saved(GtkWidget *button, gpointer data) {
     Hosts *p = data;
@@ -1095,6 +1110,51 @@ static void clear_list(GtkListBox *list) {
     while ((child = gtk_widget_get_first_child(GTK_WIDGET(list)))) gtk_list_box_remove(list, child);
 }
 static void edit_host(GtkWidget *, gpointer);
+static void edit_host_for(Hosts *, const char *key);
+
+static void saved_host_action(GSimpleAction *action, GVariant *target, gpointer data) {
+    Hosts *p = data;
+    if (p->busy || !p->view || g_atomic_int_get(&p->closed)) return;
+    const char *key = g_variant_get_string(target, NULL);
+    if (member_index(p->view->doc[HOSTS].winner, key) < 0) return;
+    const char *name = g_action_get_name(G_ACTION(action));
+    if (!strcmp(name, "availability")) {
+        g_mutex_lock(&p->presence_lock);
+        md_store_controller_presence_check(p->presence_store, key);
+        g_mutex_unlock(&p->presence_lock);
+    } else if (!strcmp(name, "announcement")) browse_announcements_for(p, key);
+    else edit_host_for(p, key);
+}
+
+static GtkWidget *saved_host_actions(Hosts *p, const char *key) {
+    static const GActionEntry entries[] = {
+        { .name = "availability", .activate = saved_host_action, .parameter_type = "s" },
+        { .name = "announcement", .activate = saved_host_action, .parameter_type = "s" },
+        { .name = "edit", .activate = saved_host_action, .parameter_type = "s" },
+    };
+    const char *labels[] = {"_Check availability", "Check _Public Announcement…", "_Edit Saved Host…"};
+    g_autoptr(GSimpleActionGroup) group = g_simple_action_group_new();
+    g_action_map_add_action_entries(G_ACTION_MAP(group), entries, G_N_ELEMENTS(entries), p);
+    g_simple_action_set_enabled(G_SIMPLE_ACTION(g_action_map_lookup_action(G_ACTION_MAP(group), "availability")),
+        !p->busy && p->relays && *p->relays);
+    g_simple_action_set_enabled(G_SIMPLE_ACTION(g_action_map_lookup_action(G_ACTION_MAP(group), "edit")),
+        !p->busy && (writable(p, META) || writable(p, FAVORITES)));
+    g_autoptr(GMenu) menu = g_menu_new();
+    for (size_t i = 0; i < G_N_ELEMENTS(entries); ++i) {
+        g_autoptr(GMenuItem) item = g_menu_item_new(labels[i], NULL);
+        g_autofree char *action = g_strconcat("host.", entries[i].name, NULL);
+        g_menu_item_set_action_and_target(item, action, "s", key);
+        g_menu_append_item(menu, item);
+    }
+    GtkWidget *button = gtk_menu_button_new();
+    gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(button), "view-more-symbolic");
+    gtk_widget_set_tooltip_text(button, "Saved Host Actions");
+    gtk_accessible_update_property(GTK_ACCESSIBLE(button), GTK_ACCESSIBLE_PROPERTY_LABEL, "Saved Host Actions", -1);
+    gtk_widget_set_valign(button, GTK_ALIGN_CENTER);
+    gtk_widget_insert_action_group(button, "host", G_ACTION_GROUP(group));
+    gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(button), G_MENU_MODEL(menu));
+    return button;
+}
 static void add_host_row(Hosts *p, GtkListBox *list, const char *key, const char *qualified) {
     char fp[MD_KEY_FINGERPRINT_SIZE];
     const char *title = title_for(p, key, fp);
@@ -1137,7 +1197,9 @@ static void add_host_row(Hosts *p, GtkListBox *list, const char *key, const char
         (!(alias && *alias) || can_review(p)));
     adw_action_row_add_suffix(row, connect);
     adw_action_row_set_activatable_widget(row, connect);
-    if (list == p->saved) {
+    if (list == p->saved && !p->view->presence_eligible) {
+        adw_action_row_add_suffix(row, saved_host_actions(p, key));
+    } else if (list == p->saved) {
         GtkWidget *announcement = gtk_button_new_from_icon_name("network-workgroup-symbolic");
         gtk_widget_set_valign(announcement,GTK_ALIGN_CENTER);
         gtk_widget_set_tooltip_text(announcement,"Check Public Announcement");
@@ -1194,6 +1256,11 @@ static void document_action(Hosts *p, const char *coord, const Doc *d) {
         gtk_list_box_append(p->saved, label("An address book document is read-only and cannot be overwritten"));
 }
 static void render(Hosts *p) {
+    if (p->view && !p->view->presence_eligible) {
+        g_mutex_lock(&p->presence_lock);
+        p->view->presence_count = md_store_controller_presence_snapshot(p->presence_store, p->view->presence);
+        g_mutex_unlock(&p->presence_lock);
+    }
     gtk_widget_set_visible(p->presence_controls, p->view && p->view->presence_eligible);
     gtk_widget_set_sensitive(GTK_WIDGET(p->review), !p->busy && can_review_key(p));
     gtk_widget_set_sensitive(GTK_WIDGET(p->export_button), !p->busy && p->view && p->view->store && readable(&p->view->doc[HOSTS]) && readable(&p->view->doc[META]));
@@ -1336,8 +1403,9 @@ static void edit_response(AdwAlertDialog *dialog, const char *reply, gpointer da
     if (j->edits) start(p, j); else free_job(j);
 }
 static void edit_host(GtkWidget *button, gpointer data) {
-    Hosts *p = data;
-    const char *key = g_object_get_data(G_OBJECT(button), "host-key");
+    edit_host_for(data, g_object_get_data(G_OBJECT(button), "host-key"));
+}
+static void edit_host_for(Hosts *p, const char *key) {
     if (!p->view || p->busy) return;
     AdwAlertDialog *dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new("Edit Saved Host", NULL));
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);

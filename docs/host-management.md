@@ -155,7 +155,7 @@ fatal. No attended inbox is exposed without a working authenticated endpoint.
 
 **Private Availability** is a host-local setting, off by default, in GTK **Access** and macOS **This Computer**. When enabled, the host replies only to clients with a positive, currently loaded remembered grant and no local deny. Unlisted or locally blocked clients get no reply. The reply indicates availability to request a connection; it does not grant access or promise that a session can start.
 
-The Hosts page checks up to 64 saved hosts when shown, after relay recovery, or on **Refresh Availability**. While visible, it automatically renews expired five-minute observations; no reply means **Availability unknown**, not offline. Leaving the page cancels checks. The Manager checks only with an in-process signer known not to prompt. With NIP-46 or another possibly interactive signer, it shows Unknown and offers no per-host check.
+The Hosts page checks up to 64 saved hosts when shown, after relay recovery, or on **Refresh Availability**. While visible, it automatically renews expired five-minute observations; no reply means **Availability unknown**, not offline. Leaving the page cancels checks. Automatic checks run only with an in-process signer known not to prompt. With NIP-46 or another possibly interactive signer, choose **Check availability** for a saved host. This checks only that host, once, and your signer may ask for approval. The Manager does not authenticate the manual reply subscription with the signer; if a relay requires AUTH for that subscription, it may leave availability unknown.
 
 Queries and replies are sealed inside ephemeral kind-21059 wraps (live relay
 messages, not stored session DMs). A v1 query carries a nonce and a ten-second
@@ -175,9 +175,9 @@ GTK Manager’s **Access** page or the macOS Manager’s **This Computer** page,
 connect to that local host and turn on **Public Announcement**. This setting
 is local to the host account; it is not synced or exported with saved hosts.
 
-The announcement is a replaceable event at proposed kind **37474** (not a
-reserved Nostr kind), with `d=metadesk-host-presence`, content `{"v":1}`, and an
-`expiration` tag. The host publishes only to configured relays that advertise NIP-40 (event
+Metadesk uses kind **37474** for the addressable announcement, with
+`d=metadesk-host-presence`, content `{"v":1}`, and an `expiration` tag. A NIP to
+register the kind is being drafted (`md-84ok.24`); the kind is not registered. The host publishes only to configured relays that advertise NIP-40 (event
 expiration) in their NIP-11 relay information document. **Publicly announced** requires a relay’s positive publish
 acknowledgment. While serving live requests, the host refreshes the announcement
 every minute with a three-minute expiration. This reveals the host account and

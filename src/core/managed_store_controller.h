@@ -40,10 +40,14 @@ char *md_store_controller_recents(MdStoreController *);
 MdStoreResult md_store_controller_record(MdStoreController *, const char *, MdRecentOutcome);
 #define MD_PRESENCE_REFRESH_LIMIT 64
 typedef struct { char key[65]; int64_t issued; } MdPresenceObservation;
-/* Visibility, manual refresh and snapshot are safe from the UI thread while
- * the owner holds the controller alive. */
+/* Visibility, refresh, check and snapshot are safe from the UI thread while
+ * the owner holds the controller alive. Presence-only callbacks must enqueue
+ * UI work, not re-enter the controller. */
+void md_store_controller_on_presence_changed(MdStoreController *, void (*changed)(void *));
 bool md_store_controller_presence_eligible(MdStoreController *);
 void md_store_controller_presence_visible(MdStoreController *, bool);
 void md_store_controller_presence_refresh(MdStoreController *);
+/* Explicit user action only, for one saved host from the current UI view. */
+bool md_store_controller_presence_check(MdStoreController *, const char *key);
 size_t md_store_controller_presence_snapshot(MdStoreController *, MdPresenceObservation out[MD_PRESENCE_REFRESH_LIMIT]);
 #endif
