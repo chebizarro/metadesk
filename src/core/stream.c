@@ -302,6 +302,7 @@ static int read_exact(MdStream *s, uint8_t *buf, size_t n, uint32_t timeout_ms) 
  * Uses SSL_write when TLS is active (see ssl_io), md_socket_send otherwise. */
 static int write_exact(MdStream *s, const uint8_t *buf, size_t n) {
     size_t total = 0;
+    bool logged_stall = false;
 
     while (total < n) {
         if (s->ssl) {
@@ -312,6 +313,10 @@ static int write_exact(MdStream *s, const uint8_t *buf, size_t n) {
             if (w <= 0) {
                 if (err == SSL_ERROR_ZERO_RETURN)
                     return -1;  /* clean TLS close */
+                if (err == SSL_ERROR_WANT_WRITE && !logged_stall) {
+                    logged_stall = true;
+                    MD_LOG_D("TLS write waiting (WANT_WRITE)");
+                }
                 const int slice = err == SSL_ERROR_WANT_READ
                     ? SSL_WRITE_WANT_READ_SLICE_MS : -1;
                 if (ssl_retry_wait(s, err, slice) < 0) return -1;

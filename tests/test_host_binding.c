@@ -1,4 +1,5 @@
 #include "md_socket.h"
+#include "log.h"
 /* Private loopback tests of real host admission/capture/dispatch. No desktop. */
 #define main md_host_main_not_run
 #define md_agent_tree_start test_tree_start
@@ -356,6 +357,94 @@ static void *attended_tls_accept(void *data) {
     AttendedTlsAccept *accept = data;
     accept->stream = md_stream_server_accept(accept->server, 5000);
     return NULL;
+}
+
+static Pair pinned_pair(void) {
+    MdStreamTlsConfig tls = {.enabled = true};
+    MdStreamServer *server = md_stream_server_create_tls("::1", 0, &tls);
+    char pin[65];
+    if (!server || md_stream_server_tls_fingerprint(server, pin)) abort();
+    AttendedTlsAccept accept = {.server = server};
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, attended_tls_accept, &accept)) abort();
+    tls.cert_sha256 = pin;
+    MdStream *peer = md_stream_connect_tls("::1", md_stream_server_port(server), 5000, &tls);
+    pthread_join(thread, NULL);
+    md_stream_server_destroy(server);
+    if (!peer || !accept.stream || !md_stream_is_tls(peer)) abort();
+    return (Pair){peer, accept.stream};
+}
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool want_write;
+} WriteBarrier;
+
+static void write_barrier_log(MdLogLevel level, const char *tag, const char *msg, void *arg) {
+    (void)level;
+    WriteBarrier *b = arg;
+    if (strcmp(tag, "stream") || strcmp(msg, "TLS write waiting (WANT_WRITE)")) return;
+    pthread_mutex_lock(&b->mu);
+    b->want_write = true;
+    pthread_cond_signal(&b->cv);
+    pthread_mutex_unlock(&b->mu);
+}
+
+static void *saturate_video(void *arg) {
+    HostCtx *ctx = arg;
+    uint8_t *video = calloc(1, MD_STREAM_MAX_PAYLOAD);
+    if (!video) abort();
+    MdEncodedPacket pkt = {.data = video, .size = MD_STREAM_MAX_PAYLOAD, .is_key = true};
+    on_encoded(&pkt, ctx);
+    free(video);
+    return NULL;
+}
+
+static void test_saturated_send(void) {
+    MdSession s;
+    MdSessionAccept acc = reserve(&s, MD_CAP_VIDEO);
+    Pair p = pinned_pair();
+    HostCtx ctx = context(&s);
+    if (pthread_mutex_init(&ctx.client_mu, NULL)) abort();
+    send_proof(p, &acc);
+    if (md_test_failures || host_bind_candidate(&ctx, p.host)) abort();
+    ack(p, MD_CAP_VIDEO);
+    if (md_test_failures) abort();
+    int small = 32768;
+    if (md_socket_setopt(md_stream_get_fd(p.host), SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) ||
+        md_socket_setopt(md_stream_get_fd(p.peer), SOL_SOCKET, SO_RCVBUF, &small, sizeof(small))) abort();
+    ctx.client = p.host;
+
+    WriteBarrier b = {.mu = PTHREAD_MUTEX_INITIALIZER};
+    if (md_cond_init_monotonic(&b.cv)) abort();
+    md_log_set_level(MD_LOG_DEBUG);
+    md_log_set_sink(write_barrier_log, &b);
+    pthread_t producer;
+    if (pthread_create(&producer, NULL, saturate_video, &ctx)) abort();
+    pthread_mutex_lock(&b.mu);
+    uint64_t deadline = md_monotonic_ns() + 5000000000ULL;
+    while (!b.want_write) {
+        if (md_cond_timedwait_until(&b.cv, &b.mu, deadline)) {
+            fprintf(stderr, "fixture did not observe WANT_WRITE\n");
+            exit(77); /* inconclusive, not the expected regression failure */
+        }
+    }
+    pthread_mutex_unlock(&b.mu);
+    /* No FIN/RST and no reader since the ACK. The serve loop needs this
+     * lock even to check an expired silence deadline and withdraw the client. */
+    int locked = pthread_mutex_trylock(&ctx.client_mu);
+    if (!locked) pthread_mutex_unlock(&ctx.client_mu);
+    fprintf(stderr, "WANT_WRITE proven; client_mu %s\n", locked == EBUSY ? "held" : "available");
+    MD_CHECK(locked == 0);
+    md_stream_close(p.peer); /* cleanup only after measuring the stall */
+    pthread_join(producer, NULL);
+    md_log_set_sink(NULL, NULL);
+    md_log_set_level(MD_LOG_INFO);
+    pthread_cond_destroy(&b.cv);
+    pthread_mutex_destroy(&b.mu);
+    pthread_mutex_destroy(&ctx.client_mu);
+    destroy_pair(p);
 }
 
 /* Exercise the real human-grant branch with the listener's actual certificate,
@@ -1347,6 +1436,10 @@ int main(int argc, char **argv) {
 #ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
 #endif
+    if (argc == 2 && !strcmp(argv[1], "--saturated-send")) {
+        test_saturated_send();
+        return md_test_report();
+    }
     if (argc == 3 && !strcmp(argv[1], "--rebind-fixture")) {
         test_relay_rebind(argv[2]);
         return md_test_report();

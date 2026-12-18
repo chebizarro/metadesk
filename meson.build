@@ -1363,6 +1363,8 @@ test_host_binding = executable('test_host_binding',
     'src/host/capture_sync.c', 'src/host/lifecycle.c', 'src/host/capture_cli.c'),
   dependencies : [dep_metadesk] + dep_oh_fetch)
 test('host_binding', test_host_binding, timeout : 30)
+test('host saturated TLS send', test_host_binding,
+  args : ['--saturated-send'], should_fail : true, timeout : 20)
 if enable_nip5f and (host_os == 'linux' or host_os == 'darwin')
   test('NIP-5F host session quoted seal', accounts_python,
     args : [files('tests/test_nip5f_session.py'), test_host_binding, access_signer_fixture],
