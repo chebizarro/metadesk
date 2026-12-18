@@ -22,6 +22,12 @@ static gpointer release_last_reference(gpointer object) {
     g_object_unref(object);
     return NULL;
 }
+typedef struct { gboolean done, ok; } WriteReceipt;
+static void wrote(GObject *source,GAsyncResult *result,gpointer data) {
+    WriteReceipt *receipt=data;
+    receipt->ok=g_output_stream_write_all_finish(G_OUTPUT_STREAM(source),result,NULL,NULL);
+    receipt->done=TRUE;
+}
 int main(void) {
     /* Force worker-thread finalization. Joining it must not update main-context
      * state; only dispatching the explicit receipt may complete the wait. */
@@ -76,6 +82,8 @@ int main(void) {
     md_manager_host_connect(host,fake.path);
     MANAGER_WAIT(md_manager_host_policy(host)&&!md_manager_host_busy(host));
     j=fake_snapshot(7,FALSE);
+    cJSON_SetValuestring(cJSON_GetObjectItemCaseSensitive(j,"generation"),
+        md_manager_json_string(md_manager_host_snapshot(host),"generation"));
     cJSON_AddBoolToObject(j,"local_deny_unreadable",FALSE);
     cJSON *denies=cJSON_AddArrayToObject(j,"locally_denied");
     for (unsigned i=0;i<256;++i) {
@@ -85,13 +93,23 @@ int main(void) {
         cJSON_AddBoolToObject(row,"removal_unconfirmed",TRUE);
         cJSON_AddItemToArray(denies,row);
     }
-    fake_push(&fake,j);
+    g_autofree char *frame=cJSON_PrintUnformatted(j);
+    cJSON_Delete(j);
+    gsize len=strlen(frame); frame[len]='\n';
+    GOutputStream *stream=g_io_stream_get_output_stream(G_IO_STREAM(fake.subscriber));
+    WriteReceipt receipt={0};
+    /* A full snapshot can exceed the socket buffer. Let the main context
+     * consume it while the write is outstanding. */
+    g_output_stream_write_all_async(stream,frame,len+1,G_PRIORITY_DEFAULT,NULL,wrote,&receipt);
+    MANAGER_WAIT(receipt.done);
+    MD_CHECK(receipt.ok);
     MANAGER_WAIT(md_manager_json_uint(md_manager_host_snapshot(host),"revision")==7);
     MD_CHECK(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(md_manager_host_snapshot(host),"locally_denied"))==256);
     // The client still rejects an oversized frame without a terminating LF.
-    char oversized[MD_MANAGEMENT_REPLY_MAX+2]; memset(oversized,'x',sizeof(oversized)); gsize written=0;
-    MD_CHECK(g_output_stream_write_all(g_io_stream_get_output_stream(G_IO_STREAM(fake.subscriber)),oversized,sizeof(oversized),&written,NULL,NULL));
-    MANAGER_WAIT(!md_manager_host_ready(host));
+    char oversized[MD_MANAGEMENT_REPLY_MAX+2]; memset(oversized,'x',sizeof(oversized));
+    receipt=(WriteReceipt){0};
+    g_output_stream_write_all_async(stream,oversized,sizeof(oversized),G_PRIORITY_DEFAULT,NULL,wrote,&receipt);
+    MANAGER_WAIT(receipt.done && !md_manager_host_ready(host));
     MD_CHECK(strstr(md_manager_host_status(host),"oversized"));
     md_manager_host_connect(host,fake.path);
     MANAGER_WAIT(md_manager_host_policy(host)&&!md_manager_host_busy(host));
