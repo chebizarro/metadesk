@@ -397,8 +397,9 @@ static void test_keepalive_timeout(void) {
 
     /* Timed out after keepalive * timeout_mult */
     uint64_t timeout = (uint64_t)s.keepalive_ms * MD_SESSION_KEEPALIVE_TIMEOUT_MULT;
-    MD_CHECK(!md_session_is_timed_out(&s, 1000 + timeout));
-    MD_CHECK(md_session_is_timed_out(&s, 1000 + timeout + 1));
+    MD_CHECK(timeout == 6000);
+    MD_CHECK(!md_session_is_timed_out(&s, 1000 + timeout - 1));
+    MD_CHECK(md_session_is_timed_out(&s, 1000 + timeout));
 
     /* Ping returns true when ACTIVE */
     MD_CHECK(md_session_on_ping(&s, 2000) == true);

@@ -81,8 +81,8 @@ def run(host, client, bunker, crypto, root):
                 proxy.blackholed.add(1)
             # Both proxy endpoints remain open until after both native peers
             # independently log their liveness decision, so no FIN is evidence.
-            hp.wait('host: client silent')
-            cp.wait('client: host silent')
+            hp.wait('host: client silent for 6000 ms')
+            cp.wait('client: host silent for 6000 ms')
             cp.wait('client: reconnected', count=2)
             hp.wait('host: streaming to client #3')
             assert hp.p.poll() is None and cp.p.poll() is None
