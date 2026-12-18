@@ -17,7 +17,7 @@ import threading
 import time
 sys.dont_write_bytecode = True
 from account_startup_fixture import Relay, PrivateUnixServer
-from test_access_cli import Signer, HOST_PK, CLIENT_PK, HOST_NPUB
+from test_access_cli import Signer, HOST_PK, CLIENT_PK, HOST_NPUB, CLIENT_NPUB
 from test_client_startup import env_for
 
 
@@ -102,7 +102,16 @@ class ProxyServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
-def run(host, client, crypto):
+class StartupControl(socketserver.StreamRequestHandler):
+    def handle(self):
+        json.loads(self.rfile.readline(4096))
+        peers = ([{"npub": CLIENT_NPUB, "connectivity": "connected", "link_id": 1}]
+                 if self.server.route_ready.is_set() else [])
+        data = {"state": "running", "npub": HOST_NPUB, "peers": peers, "sessions": []}
+        self.wfile.write(json.dumps({"status": "ok", "data": data}).encode() + b"\n")
+
+
+def run(host, client, crypto, route_recovery=False):
     with tempfile.TemporaryDirectory(prefix="md-w12-direct-") as tmp:
         root = Path(tmp).resolve()
         config = "Library/Application Support" if sys.platform == "darwin" else ".config"
@@ -151,6 +160,13 @@ def run(host, client, crypto):
         proxy.proofs, proxy.connections = [], []
         proxy.blackholed, proxy.release = set(), threading.Event()
         servers = [relay, *signers, proxy]
+        route_args = []
+        if route_recovery:
+            control = PrivateUnixServer(str(root / "fips.sock"), StartupControl)
+            control.route_ready = threading.Event()
+            servers.append(control)
+            route_args = ["--npub", CLIENT_NPUB, "--fips-control", str(root / "fips.sock"),
+                          "--fips-ready-timeout", "300"]
         threads = [threading.Thread(target=s.serve_forever) for s in servers]
         children = []
         for thread in threads:
@@ -163,7 +179,7 @@ def run(host, client, crypto):
             print("PASS: real identity-free host refuses unnegotiated direct TCP")
             hp = Process([host, "--bind", "127.0.0.1", "--port", str(port),
                           "--no-capture", "--no-input", "--relay", url,
-                          "--socket-signer", str(root / "host.sock")], env)
+                          "--socket-signer", str(root / "host.sock"), *route_args], env)
             children.append(hp)
             hp.wait("nostr bridge ready, waiting for session requests")
             try:
@@ -174,6 +190,23 @@ def run(host, client, crypto):
             print("PASS: signer-equipped host has no direct listener before negotiation")
             args = [client, "--host", "127.0.0.1", "--npub", HOST_NPUB,
                     "--port", str(proxy.server_address[1]), "--no-display", "--relay", url]
+            if route_recovery:
+                attempt = [*args, "--timeout", "5000", "--socket-signer", str(root / "client.sock")]
+                first = Process(attempt, env)
+                children.append(first)
+                hp.wait("host: waiting for FIPS peer readiness")
+                assert first.p.wait(timeout=20) != 0, first.lines
+                hp.wait("host: FIPS route failed; waiting for a fresh session request")
+                assert hp.p.poll() is None and not proxy.connections and not acceptances
+                control.route_ready.set()
+                second = Process(attempt, env)
+                children.append(second)
+                second.wait("client: receiving stream")
+                hp.wait("host: streaming to client #1")
+                assert hp.p.poll() is None and len(acceptances) == 1
+                print("PASS: first FIPS route failed, fresh request bound on the same host process")
+                return
+
             def assert_unauthorized_no_tcp():
                 # Unattended strangers receive no correlated answer. The
                 # client's answer watchdog must expire without a TCP attempt.
@@ -297,4 +330,4 @@ def run(host, client, crypto):
 
 
 if __name__ == "__main__":
-    run(*map(os.path.abspath, sys.argv[1:4]))
+    run(*map(os.path.abspath, sys.argv[1:4]), route_recovery=sys.argv[4:] == ["--route-recovery"])
