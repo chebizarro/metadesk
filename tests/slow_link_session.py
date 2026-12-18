@@ -2,6 +2,7 @@
 
 import concurrent.futures
 import errno
+import os
 import socket
 import subprocess
 import sys
@@ -16,15 +17,28 @@ def forward(source, dest, paced):
     delivered = 0
     started = time.monotonic()
     release = started
-    while data := source.recv(4096):
+    read_bytes = 0
+    last_read = started
+    max_read_gap = 0.0
+    try:
+        while data := source.recv(4096):
+            now = time.monotonic()
+            if read_bytes:
+                max_read_gap = max(max_read_gap, now - last_read)
+            read_bytes += len(data)
+            last_read = now
+            if paced:
+                # Pace encrypted bytes on a monotonic schedule. Carry scheduling
+                # jitter forward instead of charging it to every chunk. Idle
+                # credit is at most one chunk. This sleep only shapes traffic.
+                release = max(release + len(data) / BYTES_PER_SECOND, now)
+                time.sleep(max(0, release - time.monotonic()))
+            dest.sendall(data)
+            delivered += len(data)
+    finally:
         if paced:
-            # Pace encrypted bytes on a monotonic schedule. Carry scheduling
-            # jitter forward instead of charging it to every chunk. Idle
-            # credit is at most one chunk. This sleep only shapes traffic.
-            release = max(release + len(data) / BYTES_PER_SECOND, time.monotonic())
-            time.sleep(max(0, release - time.monotonic()))
-        dest.sendall(data)
-        delivered += len(data)
+            print(f"upload: read {read_bytes}, delivered {delivered} bytes; "
+                  f"largest gap between reads: {max_read_gap:.3f} s", file=sys.stderr, flush=True)
     try:
         dest.shutdown(socket.SHUT_WR)
     except OSError as error:
@@ -45,7 +59,8 @@ def main(binary):
         upstream.settimeout(12)
         fd = host_fd.fileno()
         with subprocess.Popen([binary, "--slow-host", str(fd)], pass_fds=(fd,),
-                              stdout=subprocess.PIPE, text=True) as host:
+                              stdout=subprocess.PIPE, text=True,
+                              env={**os.environ, "MD_LOG_LEVEL": "debug"}) as host:
             try:
                 host_fd.close()
                 pin, token = host.stdout.readline().split()

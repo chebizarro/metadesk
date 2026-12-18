@@ -16,11 +16,12 @@
 #include <limits.h>
 #include "md_time.h"
 #include "host_presence.h"
+#include "managed_store.h"
 #ifdef __APPLE__
 #include "macos_permissions.h"
 #endif
 #define PEERS 8
-#define LINE_MAX_BYTES 8192
+#define REQUEST_MAX_BYTES 8192
 
 typedef struct { struct MdManagementIpc *server; int fd; pthread_t thread; bool used, done; int *discovery_wake; } Peer;
 struct MdManagementIpc {
@@ -36,6 +37,7 @@ struct MdManagementIpc {
     pthread_t thread;
     pthread_mutex_t mu;
     bool stopping;
+    bool editing_access;
     char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
     dev_t dev;
     ino_t ino;
@@ -121,10 +123,10 @@ static bool send_json(int fd, const cJSON *json) {
 }
 /* One bounded JSON line per connection; subscriptions are server-output only.
  * Byte reads prevent consuming part of the next frame. Max 8 private peers. */
-static cJSON *read_json(int fd) {
-    char buf[LINE_MAX_BYTES + 1]; size_t len = 0;
+static cJSON *read_json(int fd, size_t limit) {
+    char buf[MD_MANAGEMENT_REPLY_MAX + 1]; size_t len = 0;
     int64_t deadline = md_now_ms() + 5000;
-    while (len < LINE_MAX_BYTES && ready(fd, POLLIN, deadline)) {
+    while (len < limit && ready(fd, POLLIN, deadline)) {
         char c; ssize_t n = recv(fd, &c, 1, 0);
         if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
         if (n != 1 || !c) return NULL;
@@ -192,6 +194,23 @@ static cJSON *snapshot(MdManagementIpc *s, const char *error) {
     } else cJSON_AddNullToObject(j,"session");
     return j;
 }
+static void add_local_denies(MdManagementIpc *s, cJSON *j) {
+    MdLocalDeny denies;
+    bool readable = md_nostr_local_deny_snapshot(s->nostr, &denies);
+    cJSON_AddBoolToObject(j, "local_deny_unreadable", !readable);
+    cJSON *rows = cJSON_AddArrayToObject(j, "locally_denied");
+    for (size_t i = 0; i < denies.count; ++i) {
+        cJSON *row = cJSON_CreateObject();
+        cJSON_AddStringToObject(row, "peer", denies.entries[i].peer);
+        cJSON_AddBoolToObject(row, "removal_unconfirmed", !denies.entries[i].confirmed);
+        cJSON_AddItemToArray(rows, row);
+    }
+}
+static cJSON *management_snapshot(MdManagementIpc *s, const char *error) {
+    cJSON *j = snapshot(s, error);
+    add_local_denies(s, j);
+    return j;
+}
 static cJSON *policy_snapshot(MdManagementIpc *s, const char *error) {
     cJSON *j = snapshot(s, error);
     MdAllowlistEntry *entries = NULL; size_t count = 0; uint64_t version = 0;
@@ -209,7 +228,7 @@ static cJSON *policy_snapshot(MdManagementIpc *s, const char *error) {
     }
     free(entries);
     char *encoded = cJSON_PrintUnformatted(j);
-    if (!encoded || strlen(encoded) > LINE_MAX_BYTES - 64) {
+    if (!encoded || strlen(encoded) > REQUEST_MAX_BYTES - 64) {
         cJSON_DeleteItemFromObjectCaseSensitive(j,"clients");
         cJSON_AddArrayToObject(j,"clients");
         cJSON_SetBoolValue(item(j,"policy_available"),false);
@@ -218,6 +237,7 @@ static cJSON *policy_snapshot(MdManagementIpc *s, const char *error) {
         cJSON_AddStringToObject(j,"error","policy_too_large");
     }
     free(encoded);
+    add_local_denies(s, j);
     return j;
 }
 static void caps_text(uint32_t caps, char out[64]) {
@@ -241,6 +261,52 @@ static void remember_committed(const MdNostrAclView *policy, void *data) {
     uint32_t grant = policy->grant(policy->policy, q->peer);
     commit->result = md_host_access_remembered(commit->access, q,
         policy->loaded && (grant & q->granted) == q->granted, (int64_t)time(NULL));
+}
+
+typedef struct {
+    MdHostAccess *access;
+    const char *generation;
+    uint64_t revision;
+} AccessFence;
+
+static bool access_current(void *data) {
+    AccessFence *f = data;
+    MdHostAccessSnapshot current;
+    md_host_access_snapshot(f->access, (int64_t)time(NULL), &current);
+    return !strcmp(f->generation, current.generation) && f->revision == current.revision;
+}
+
+static const char *deny_error(MdLocalDenyResult rc, bool reallow) {
+    switch (rc) {
+    case MD_LOCAL_DENY_OK: return NULL;
+    case MD_LOCAL_DENY_CONFLICT: return "conflict";
+    case MD_LOCAL_DENY_UNAVAILABLE: return "policy_unavailable";
+    case MD_LOCAL_DENY_LIMIT: return "local_deny_limit";
+    case MD_LOCAL_DENY_IO: return reallow ? "local_reallow_write_failed" : "removed_here_not_durable";
+    case MD_LOCAL_DENY_UNREADABLE: return "local_deny_unreadable";
+    }
+    return "invalid";
+}
+
+static const char *edit_access(MdManagementIpc *s, cJSON *j, AccessFence *f) {
+    const char *method = str(j,"method"), *peer = str(j,"peer");
+    bool remove = !strcmp(method,"access.remove"), offline = !strcmp(method,"access.revoke_local");
+    uint64_t version = 0, bits = 0;
+    if (!peer || strlen(peer) != 64 || strspn(peer,"0123456789abcdef") != 64 ||
+        cJSON_GetArraySize(j) != (offline ? 5 : remove ? 6 : 7) ||
+        (!offline && !number(j,"policy_version",&version)) ||
+        (!offline && !remove && (!number(j,"caps",&bits) || bits > MD_HOST_ACCESS_CAPS))) return "invalid";
+    if (!bits) {
+        MdLocalDenyResult rc = md_nostr_local_revoke(s->nostr, peer, offline ? NULL : &version, access_current, f);
+        if (rc != MD_LOCAL_DENY_OK || offline) return deny_error(rc, false);
+    } else {
+        if (!access_current(f)) return "conflict";
+        if (!s->nostr || md_nostr_allowlist_state(s->nostr) != MD_NOSTR_ACL_LOADED) return "policy_unavailable";
+    }
+    char caps[64]; caps_text((uint32_t)bits,caps); if (!bits) strcpy(caps,"none");
+    int rc = md_nostr_allowlist_edit_version(s->nostr,peer,remove ? NULL : caps,version);
+    if (rc) return !bits ? "removed_here_unconfirmed" : rc == -2 ? "conflict" : "publish_failed";
+    return bits ? deny_error(md_nostr_local_reallow(s->nostr, peer), true) : NULL;
 }
 
 static const char *dispatch(MdManagementIpc *s, cJSON *j) {
@@ -268,19 +334,20 @@ static const char *dispatch(MdManagementIpc *s, cJSON *j) {
         return md_host_announcement_set(s->announcement,discovery_revision,cJSON_IsTrue(enabled));
     }
     if (!number(j,"revision",&rev)) return "invalid";
-    if (!strcmp(method,"access.set") || !strcmp(method,"access.remove")) {
-        const char *peer = str(j,"peer"); uint64_t version, bits = 0;
-        bool remove = !strcmp(method,"access.remove");
-        if (!peer || strlen(peer) != 64 || strspn(peer,"0123456789abcdef") != 64 ||
-            !number(j,"policy_version",&version) || cJSON_GetArraySize(j) != (remove ? 6 : 7) ||
-            (!remove && (!number(j,"caps",&bits) || bits > MD_HOST_ACCESS_CAPS))) return "invalid";
-        MdHostAccessSnapshot current; md_host_access_snapshot(s->access,(int64_t)time(NULL),&current);
-        if (strcmp(g,current.generation) || rev != current.revision) return "conflict";
-        if (!s->nostr || md_nostr_allowlist_state(s->nostr) != MD_NOSTR_ACL_LOADED) return "policy_unavailable";
-        char caps[64]; caps_text((uint32_t)bits,caps); if (!bits) strcpy(caps,"none");
-        int rc = md_nostr_allowlist_edit_version(s->nostr,peer,remove ? NULL : caps,version);
-        if (rc) return rc == -2 ? "conflict" : "publish_failed";
-        /* The acknowledged winner already projected while allowlist_mu was held. */
+    if (!strcmp(method,"access.set") || !strcmp(method,"access.remove") || !strcmp(method,"access.revoke_local")) {
+        /* A delayed successful re-allow must not erase a second owner's local
+         * removal. Serialize access edits without holding the server lock over I/O. */
+        pthread_mutex_lock(&s->mu);
+        bool busy = s->editing_access || s->stopping;
+        if (!busy) s->editing_access = true;
+        pthread_mutex_unlock(&s->mu);
+        if (busy) return "access_busy";
+        AccessFence fence = {s->access, g, rev};
+        const char *error = edit_access(s, j, &fence);
+        pthread_mutex_lock(&s->mu);
+        s->editing_access = false;
+        pthread_mutex_unlock(&s->mu);
+        if (error) return error;
     } else if (!strcmp(method,"session.kick")) {
         const char *id = str(j,"session_id");
         if (!id || cJSON_GetArraySize(j) != 5) return "invalid";
@@ -336,7 +403,7 @@ static void discovery_changed(void *data) {
 }
 static void *serve_peer(void *data) {
     Peer *p = data; MdManagementIpc *s = p->server;
-    cJSON *j = read_json(p->fd);
+    cJSON *j = read_json(p->fd, REQUEST_MAX_BYTES);
     const char *error = j ? dispatch(s,j) : "invalid";
     bool subscribe = !error && str(j,"method") && !strcmp(str(j,"method"),"management.subscribe");
     int wake[2] = {-1,-1}; bool watched = false;
@@ -354,7 +421,7 @@ static void *serve_peer(void *data) {
         }
     }
     bool policy = j && str(j,"method") && !strncmp(str(j,"method"),"access.",7);
-    cJSON *reply = policy ? policy_snapshot(s,error) : snapshot(s,error);
+    cJSON *reply = policy ? policy_snapshot(s,error) : management_snapshot(s,error);
 #ifdef __APPLE__
     if (!error && !strcmp(str(j,"method"),"host.permissions")) {
         cJSON *permissions = cJSON_AddObjectToObject(reply,"permissions");
@@ -377,7 +444,7 @@ static void *serve_peer(void *data) {
         if (!sent || !subscribe) break;
         MdHostAccessSnapshot v;
         md_host_access_snapshot(s->access,(int64_t)time(NULL),&v);
-        if (v.revision != sent_revision) { reply=snapshot(s,NULL); continue; }
+        if (v.revision != sent_revision) { reply=management_snapshot(s,NULL); continue; }
         int timeout = -1;
         for (size_t i=0; i<v.count; ++i) {
             int64_t left = (v.requests[i].request.expires_at - (int64_t)time(NULL))*1000;
@@ -392,7 +459,7 @@ static void *serve_peer(void *data) {
         char bytes[128]; while (read(wake[0],bytes,sizeof(bytes)) > 0) {}
         pthread_mutex_lock(&s->mu); bool stop=s->stopping; pthread_mutex_unlock(&s->mu);
         if (stop) break;
-        reply=snapshot(s,NULL);
+        reply=management_snapshot(s,NULL);
     }
     pthread_mutex_lock(&s->mu);
     p->discovery_wake = NULL;
@@ -550,7 +617,7 @@ int md_management_connect(const char *path) {
 cJSON *md_management_call(const char *path, const cJSON *j) {
     int fd = md_management_connect(path);
     if (fd < 0) return NULL;
-    cJSON *reply = send_json(fd,j) ? read_json(fd) : NULL;
+    cJSON *reply = send_json(fd,j) ? read_json(fd, MD_MANAGEMENT_REPLY_MAX) : NULL;
     close(fd); return reply;
 }
 #else

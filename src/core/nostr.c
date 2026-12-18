@@ -122,6 +122,10 @@ struct MdNostr {
     NostrList         *allowlist;    /* cached NIP-51 allowlist             */
     cJSON             *acl_private_unknown; /* inert private items, preserved on edit */
     pthread_mutex_t    allowlist_mu;
+    pthread_mutex_t    deny_write_mu; /* Before allowlist_mu; never held across relay I/O. */
+    MdManagedStore    *host_settings;
+    MdLocalDeny        local_denies; /* allowlist_mu */
+    bool               deny_unreadable; /* immutable after startup */
     pthread_cond_t     allowlist_cv;
     MdNostrAclState    acl_state;
     bool               acl_open, acl_editing;
@@ -1124,8 +1128,20 @@ static bool allowlist_from_event(MdNostr *n, NostrEvent *ev, NostrList **out,
 
 static uint32_t entry_grant(const NostrList *list, const char *pk);
 
+static size_t deny_index(const MdLocalDeny *denies, const char *peer) {
+    size_t i = 0;
+    while (i < denies->count && strcmp(denies->entries[i].peer, peer)) ++i;
+    return i;
+}
+
+static bool locally_denied(const MdNostr *n, const char *peer) {
+    return n->deny_unreadable || deny_index(&n->local_denies, peer) < n->local_denies.count;
+}
+
 static uint32_t projected_grant(const void *policy, const char *peer) {
-    return entry_grant(policy, peer);
+    const MdNostr *n = policy;
+    if (locally_denied(n, peer) || n->acl_decode_failed || n->acl_review_required) return 0;
+    return entry_grant(n->allowlist, peer);
 }
 
 /* Caller holds allowlist_mu. Readiness must never masquerade as a winner. */
@@ -1133,12 +1149,88 @@ static MdNostrAclView acl_view(MdNostr *n) {
     return (MdNostrAclView){ .version = n->acl_version,
         .loaded = n->acl_state == MD_NOSTR_ACL_LOADED,
         .grant = projected_grant,
-        .policy = n->acl_decode_failed || n->acl_review_required ? NULL : n->allowlist };
+        .policy = n };
 }
 
 static bool acl_newer(MdNostr *n, int64_t created, const char *id) {
     return !n->acl_id[0] || created > n->acl_created_at ||
         (created == n->acl_created_at && strcmp(id, n->acl_id) < 0);
+}
+
+static void project_local_change(MdNostr *n) {
+    if (n->cbs.on_acl_winner) {
+        MdNostrAclView view = acl_view(n);
+        view.local_change = true;
+        n->cbs.on_acl_winner(&view, n->cbs.acl_userdata);
+    }
+}
+
+/* Compare signed winner coordinates, not a process-local version: the same
+ * historical winner (or an older one) must not clear a deny after restart. */
+static void confirm_local_removals(MdNostr *n) {
+    if (n->acl_decode_failed || n->acl_review_required) return;
+    for (size_t i = 0; i < n->local_denies.count; ++i) {
+        MdLocalDenyEntry *d = &n->local_denies.entries[i];
+        if (d->confirmed || n->acl_created_at < d->after_time ||
+            (n->acl_created_at == d->after_time &&
+             (!d->after_id[0] || strcmp(n->acl_id, d->after_id) >= 0))) continue;
+        bool listed = false;
+        for (size_t j = 0; n->allowlist && j < n->allowlist->count; ++j) {
+            NostrListEntry *e = n->allowlist->entries[j];
+            if (e && e->tag_name && e->value && !strcmp(e->tag_name, "p") && !strcmp(e->value, d->peer)) {
+                listed = true; break;
+            }
+        }
+        d->confirmed = !listed;
+    }
+}
+
+/* Caller holds deny_write_mu. A missing record is read-only at startup.
+ * If another process created a deny before we took the writer lock, don't
+ * overwrite it with our process's older empty baseline. */
+static bool ensure_host_settings(MdNostr *n) {
+    if (!n->host_settings) {
+        MdManagedStore *store = md_host_settings_open(n->owner, n->pk_hex, true, NULL);
+        MdLocalDeny disk;
+        if (!md_host_settings_read_denies(store, &disk) || disk.count) {
+            md_managed_store_close(store);
+            return false;
+        }
+        n->host_settings = store;
+    }
+    return true;
+}
+
+static bool write_local_denies(MdNostr *n, const MdLocalDeny *denies) {
+    return ensure_host_settings(n) && md_host_settings_write_denies(n->host_settings, denies);
+}
+
+/* Clear only after a successful atomic replacement. A winner arriving during
+ * the write may mark more rows; those rows remain for the next flush. */
+static bool flush_local_denies(MdNostr *n, const char *reallow) {
+    MdLocalDeny next = {0};
+    bool keep[MD_LOCAL_DENY_MAX];
+    pthread_mutex_lock(&n->deny_write_mu);
+    pthread_mutex_lock(&n->allowlist_mu);
+    for (size_t i = 0; i < n->local_denies.count; ++i) {
+        MdLocalDenyEntry *d = &n->local_denies.entries[i];
+        keep[i] = !d->confirmed && (!reallow || strcmp(reallow, d->peer));
+        if (keep[i]) next.entries[next.count++] = *d;
+    }
+    bool write = next.count != n->local_denies.count;
+    pthread_mutex_unlock(&n->allowlist_mu);
+    bool ok = !write || write_local_denies(n, &next);
+    if (write && ok) {
+        pthread_mutex_lock(&n->allowlist_mu);
+        for (size_t i = 0, j = 0; i < n->local_denies.count; ++i)
+            if (keep[i]) n->local_denies.entries[j++] = n->local_denies.entries[i];
+        n->local_denies.count = next.count;
+        project_local_change(n);
+        pthread_mutex_unlock(&n->allowlist_mu);
+    }
+    pthread_mutex_unlock(&n->deny_write_mu);
+    if (!ok) MD_LOG_W("local deny clearance could not be saved; keeping local deny");
+    return ok;
 }
 
 static void acl_apply(MdNostr *n, NostrList *list, cJSON *unknown, bool review, bool failed,
@@ -1152,6 +1244,7 @@ static void acl_apply(MdNostr *n, NostrList *list, cJSON *unknown, bool review, 
     n->acl_created_at = created;
     memcpy(n->acl_id, id, sizeof(n->acl_id));
     n->acl_version++;
+    confirm_local_removals(n);
     MdNostrAclView view = acl_view(n);
     if (n->cbs.on_acl_winner) n->cbs.on_acl_winner(&view, n->cbs.acl_userdata);
     if (commit) commit(&view, data);
@@ -1170,6 +1263,61 @@ int md_nostr_with_host_acl(MdNostr *n, MdNostrAclVisit visit, void *data) {
     pthread_mutex_unlock(&n->allowlist_mu);
     operation_end(n);
     return rc;
+}
+
+MdLocalDenyResult md_nostr_local_revoke(MdNostr *n, const char *peer, const uint64_t *version,
+                                      bool (*fence)(void *), void *data) {
+    if (!owns_host(n) || !n->cbs.on_acl_winner || !peer || strlen(peer) != 64 ||
+        strspn(peer, "0123456789abcdef") != 64 || !operation_begin(n)) return MD_LOCAL_DENY_UNAVAILABLE;
+    pthread_mutex_lock(&n->deny_write_mu);
+    pthread_mutex_lock(&n->allowlist_mu);
+    MdLocalDenyResult rc = MD_LOCAL_DENY_OK;
+    size_t i = deny_index(&n->local_denies, peer);
+    if (is_stopped(n)) rc = MD_LOCAL_DENY_UNAVAILABLE;
+    else if ((version && *version != n->acl_version) || (fence && !fence(data))) rc = MD_LOCAL_DENY_CONFLICT;
+    else if (version && n->acl_state != MD_NOSTR_ACL_LOADED) rc = MD_LOCAL_DENY_UNAVAILABLE;
+    else if (n->deny_unreadable) rc = MD_LOCAL_DENY_UNREADABLE;
+    else if (i == MD_LOCAL_DENY_MAX) rc = MD_LOCAL_DENY_LIMIT;
+    MdLocalDeny snapshot;
+    if (rc == MD_LOCAL_DENY_OK) {
+        MdLocalDenyEntry *d = &n->local_denies.entries[i];
+        if (i == n->local_denies.count) ++n->local_denies.count;
+        *d = (MdLocalDenyEntry){ .after_time = n->acl_created_at };
+        memcpy(d->peer, peer, 65);
+        memcpy(d->after_id, n->acl_id, 65);
+        /* Without loaded policy, pre-removal history is not confirmation. */
+        int64_t now = (int64_t)time(NULL);
+        if ((!d->after_id[0] || n->acl_state != MD_NOSTR_ACL_LOADED) && now >= d->after_time) {
+            d->after_time = now;
+            d->after_id[0] = 0;
+        }
+        project_local_change(n);
+        snapshot = n->local_denies;
+    }
+    pthread_mutex_unlock(&n->allowlist_mu);
+    if (rc == MD_LOCAL_DENY_OK && !write_local_denies(n, &snapshot))
+        rc = MD_LOCAL_DENY_IO;
+    pthread_mutex_unlock(&n->deny_write_mu);
+    operation_end(n);
+    return rc;
+}
+
+MdLocalDenyResult md_nostr_local_reallow(MdNostr *n, const char *peer) {
+    if (!owns_host(n) || !peer || !operation_begin(n)) return MD_LOCAL_DENY_UNAVAILABLE;
+    MdLocalDenyResult rc = n->deny_unreadable ? MD_LOCAL_DENY_UNREADABLE :
+        flush_local_denies(n, peer) ? MD_LOCAL_DENY_OK : MD_LOCAL_DENY_IO;
+    operation_end(n);
+    return rc;
+}
+
+bool md_nostr_local_deny_snapshot(MdNostr *n, MdLocalDeny *out) {
+    out->count = 0;
+    if (!n) return true;
+    pthread_mutex_lock(&n->allowlist_mu);
+    *out = n->local_denies;
+    bool readable = !n->deny_unreadable;
+    pthread_mutex_unlock(&n->allowlist_mu);
+    return readable;
 }
 
 /* ── Event middleware ─────────────────────────────────────────
@@ -1253,11 +1401,13 @@ static void handle_incoming_event(NostrIncomingEvent *incoming,
             for (size_t i = 0; i < n->acl_unconfirmed_count; i++)
                 if (!strcmp(n->acl_unconfirmed[i], canon)) pending = true;
             int64_t created = nostr_event_get_created_at(ev);
-            if (!pending && acl_newer(n, created, canon) && !is_stopped(n)) {
+            bool applied = !pending && acl_newer(n, created, canon) && !is_stopped(n);
+            if (applied) {
                 acl_apply(n, list, unknown, review, failed, created, canon, NULL, NULL);
                 list = NULL; unknown = NULL;
             }
             pthread_mutex_unlock(&n->allowlist_mu);
+            if (applied) flush_local_denies(n, NULL);
             nostr_nip51_list_free(list);
             cJSON_Delete(unknown);
             test_point(n, MD_NOSTR_TEST_ALLOWLIST_RECEIVED);
@@ -1869,6 +2019,7 @@ MdNostr *md_nostr_create(const MdNostrConfig *cfg, const MdNostrCallbacks *cbs) 
     if (!n) return NULL;
 
     pthread_mutex_init(&n->allowlist_mu, NULL);
+    pthread_mutex_init(&n->deny_write_mu, NULL);
     /* md-l4f4: monotonic, for md_nostr_wait_history's bounded wait; every
      * other wait on it is untimed. */
     md_cond_init_monotonic(&n->allowlist_cv);
@@ -1916,6 +2067,13 @@ MdNostr *md_nostr_create(const MdNostrConfig *cfg, const MdNostrCallbacks *cbs) 
     /* Store callbacks */
     if (cbs)
         n->cbs = *cbs;
+
+    if (owns_host(n) && n->cbs.on_acl_winner) {
+        bool missing;
+        n->host_settings = md_host_settings_open(n->owner, n->pk_hex, false, &missing);
+        n->deny_unreadable = !missing && !md_host_settings_read_denies(n->host_settings, &n->local_denies);
+        if (n->deny_unreadable) MD_LOG_W("host local deny record unavailable; remembered access disabled");
+    }
 
     /* Create relay pool — persistent WebSocket connections */
     n->pool = nostr_simple_pool_new();
@@ -2122,6 +2280,8 @@ void md_nostr_destroy(MdNostr *n) {
     free(n->relay_states);
 
     pthread_cond_destroy(&n->allowlist_cv);
+    md_managed_store_close(n->host_settings);
+    pthread_mutex_destroy(&n->deny_write_mu);
     pthread_mutex_destroy(&n->allowlist_mu);
 
     pthread_cond_destroy(&n->work_cv);
@@ -2204,6 +2364,27 @@ static NostrEvent *sign_event_cancellable(MdSigner *signer, NostrEvent *ev,
 }
 
 /* ── Public host announcement (configured host bridge only) ─── */
+
+bool md_nostr_announcement_enabled(MdNostr *n) {
+    pthread_mutex_lock(&n->deny_write_mu);
+    /* Hosts with an ACL projection already opened the store at startup.
+     * A bridge without that projection can still read its prior opt-in, but
+     * must not install a deny writer without first checking the deny record. */
+    MdManagedStore *temporary = NULL;
+    if (!n->host_settings && !n->cbs.on_acl_winner && n->owner && owns_host(n))
+        temporary = md_host_settings_open(n->owner, n->pk_hex, false, NULL);
+    bool enabled = md_host_settings_public_announcement(n->host_settings ? n->host_settings : temporary);
+    md_managed_store_close(temporary);
+    pthread_mutex_unlock(&n->deny_write_mu);
+    return enabled;
+}
+
+bool md_nostr_set_announcement_enabled(MdNostr *n, bool enabled) {
+    pthread_mutex_lock(&n->deny_write_mu);
+    bool ok = ensure_host_settings(n) && md_host_settings_set_public_announcement(n->host_settings, enabled);
+    pthread_mutex_unlock(&n->deny_write_mu);
+    return ok;
+}
 
 CancelContextResult md_nostr_announcement_context(MdNostr *n) {
     return go_context_with_cancel(n->publish_cancel.context);
@@ -2536,10 +2717,10 @@ uint32_t md_nostr_granted_capabilities_known(MdNostr *n, const char *pk,
         pthread_mutex_lock(&n->allowlist_mu);
         /* FAILED is definite (every relay refused): deny, not "unknown". */
         settled = n->acl_state != MD_NOSTR_ACL_UNKNOWN;
-        grant = n->acl_state == MD_NOSTR_ACL_OPEN
-            ? MD_CAP_VIDEO | MD_CAP_AGENT | MD_CAP_INPUT
-            : n->acl_state == MD_NOSTR_ACL_LOADED && !n->acl_review_required &&
-              !n->acl_decode_failed ? entry_grant(n->allowlist, pk) : 0;
+        if (n->acl_state == MD_NOSTR_ACL_OPEN && !locally_denied(n, pk))
+            grant = MD_CAP_VIDEO | MD_CAP_AGENT | MD_CAP_INPUT;
+        else if (n->acl_state == MD_NOSTR_ACL_LOADED)
+            grant = projected_grant(n, pk);
         pthread_mutex_unlock(&n->allowlist_mu);
         if (is_stopped(n)) { grant = 0; settled = true; }
         operation_end(n);
@@ -2785,6 +2966,7 @@ static int allowlist_edit(MdNostr *n, const char *pk, const char *caps, bool add
     pthread_mutex_lock(&n->allowlist_mu);
     n->acl_editing = false;
     pthread_mutex_unlock(&n->allowlist_mu);
+    if (ret == 0) flush_local_denies(n, NULL);
     return ret;
 }
 

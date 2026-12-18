@@ -28,7 +28,6 @@ typedef enum {
  * private application directory. The store holds an exclusive owner lock. */
 MdManagedStore *md_managed_store_open(MdAccountBinding *client, const char *state_directory);
 /* Host-role-only settings, separate from the client document store. */
-MdManagedStore *md_host_settings_open(MdAccountBinding *binding);
 bool md_host_settings_public_announcement(MdManagedStore *store);
 bool md_host_settings_set_public_announcement(MdManagedStore *store, bool enabled);
 
@@ -84,8 +83,23 @@ MdStoreResult md_managed_store_replace_invalid(MdManagedStore *, const char *coo
 
 /* Local safety switch; missing/unreadable is disabled. It is not authority:
  * host policy must also be synchronized and explicitly enabled by the user. */
-MdStoreResult md_managed_store_set_unattended(MdManagedStore *, bool enabled);
-bool md_managed_store_unattended(MdManagedStore *);
+#define MD_LOCAL_DENY_MAX 256
+typedef struct {
+    char peer[65];
+    int64_t after_time;
+    char after_id[65];
+    bool confirmed; /* Process-only: a newer readable winner omitted this peer. */
+} MdLocalDenyEntry;
+typedef struct MdLocalDeny {
+    size_t count;
+    MdLocalDenyEntry entries[MD_LOCAL_DENY_MAX];
+} MdLocalDeny;
+
+/* Host-local settings have a separate namespace and writer lock. No relay sync. */
+/* On startup, only a positively absent settings directory is reported as missing. */
+MdManagedStore *md_host_settings_open(MdAccountBinding *, const char *host_key, bool create, bool *missing);
+bool md_host_settings_read_denies(MdManagedStore *, MdLocalDeny *);
+bool md_host_settings_write_denies(MdManagedStore *, const MdLocalDeny *);
 
 typedef enum { MD_RECENT_CONNECTED, MD_RECENT_RESOLVE, MD_RECENT_RELAY, MD_RECENT_SIGNER,
                MD_RECENT_NEGOTIATION, MD_RECENT_FIPS, MD_RECENT_BIND, MD_RECENT_MEDIA } MdRecentOutcome;

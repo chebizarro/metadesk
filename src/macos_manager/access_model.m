@@ -27,7 +27,7 @@ static BOOL Request(id v) {
         [@[@"pending", @"remembering", @"approved"] containsObject:q[@"state"] ?: NSNull.null];
 }
 NSDictionary *MDParseHostFrame(NSData *data) {
-    if (!data.length || data.length > 8192 || memchr(data.bytes, 0, data.length)) return nil;
+    if (!data.length || data.length > MD_MANAGEMENT_REPLY_MAX || memchr(data.bytes, 0, data.length)) return nil;
     json_t *strict = json_loadb(data.bytes, data.length, JSON_REJECT_DUPLICATES, NULL);
     BOOL valid = json_is_object(strict); json_decref(strict);
     if (!valid) return nil;
@@ -52,6 +52,15 @@ NSDictionary *MDParseHostFrame(NSData *data) {
             if (!Dict(client) || !Hex(client[@"peer"], 64) || [ids containsObject:client[@"peer"]] ||
                 !Str(client[@"caps"], 63) || !Bool(client[@"review_required"])) return nil;
             [ids addObject:client[@"peer"]];
+        }
+    }
+    if (j[@"locally_denied"] || j[@"local_deny_unreadable"]) {
+        NSArray *denies = j[@"locally_denied"];
+        if (![denies isKindOfClass:NSArray.class] || denies.count > 256 || !Bool(j[@"local_deny_unreadable"])) return nil;
+        [ids removeAllObjects];
+        for (NSDictionary *d in denies) {
+            if (!Dict(d) || !Hex(d[@"peer"], 64) || !Bool(d[@"removal_unconfirmed"]) || [ids containsObject:d[@"peer"]]) return nil;
+            [ids addObject:d[@"peer"]];
         }
     }
     if (j[@"host"]) {
@@ -125,9 +134,11 @@ NSDictionary *MDApprovalCommand(NSDictionary *s, NSDictionary *r, NSString *d, u
 }
 NSDictionary *MDPolicyCommand(NSDictionary *s, NSDictionary *p, NSDictionary *c, uint32_t caps, BOOL remove, NSString *sessionID) {
     if (!c || ![p[@"policy_available"] boolValue] || ![p[@"generation"] isEqual:s[@"generation"]] ||
-        ![p[@"clients"] containsObject:c] || (caps & ~MD_HOST_ACCESS_CAPS)) return nil;
+        [s[@"local_deny_unreadable"] boolValue] || (caps & ~MD_HOST_ACCESS_CAPS)) return nil;
+    BOOL denied = [s[@"locally_denied"] containsObject:c];
     uint32_t old;
-    if (!remove && ([c[@"review_required"] boolValue] || !MDPolicyCaps(c[@"caps"], &old))) return nil;
+    if (denied ? (remove || !caps) : (![p[@"clients"] containsObject:c] ||
+        (!remove && ([c[@"review_required"] boolValue] || !MDPolicyCaps(c[@"caps"], &old))))) return nil;
     NSDictionary *session = Dict(s[@"session"]) ? s[@"session"] : nil;
     if (sessionID && (!remove || ![session[@"session_id"] isEqual:sessionID] || ![session[@"peer"] isEqual:c[@"peer"]])) return nil;
     NSMutableDictionary *j = Mutation(s, remove ? @"access.remove" : @"access.set");
@@ -166,6 +177,11 @@ static uint64_t Rev(NSDictionary *j) { return [j[@"revision"] unsignedLongLongVa
 static NSString *Failure(NSString *error) {
     if ([error isEqual:@"conflict"]) return @"Host or policy changed. Review current state before trying again.";
     if ([error isEqual:@"cancelled_or_expired_after_publish"]) return @"Request cancelled or expired after publication. Refresh private policy; the remembered grant may already be durable.";
+    if ([error isEqual:@"removed_here_unconfirmed"]) return @"Removed here; removal not confirmed on relays.";
+    if ([error isEqual:@"removed_here_not_durable"]) return @"Removed here for now; the host couldn’t confirm it will stay removed after restart.";
+    if ([error isEqual:@"local_reallow_write_failed"]) return @"The client is still blocked here. The host couldn’t save the change.";
+    if ([error isEqual:@"local_deny_limit"]) return @"The local removal list is full. No new removal was made.";
+    if ([error isEqual:@"local_deny_unreadable"]) return @"Remembered clients are blocked until the host’s local access settings are repaired.";
     if ([error isEqual:@"publish_failed"]) return @"Publication was not confirmed. Refresh policy before retrying; a relay may already have the edit.";
     if ([error isEqual:@"policy_unavailable"]) return @"Private policy is unavailable.";
     if ([error isEqual:@"deny_delivery_failed"]) return @"Request was closed, but delivery of the refusal was not confirmed.";
@@ -255,7 +271,10 @@ static NSString *Failure(NSString *error) {
     if (_initial) { dispatch_source_cancel(_initial); _initial = nil; }
     if (first || _busy) [self fetchPolicy];
     if (_fd < 0) return NO;
-    _busy = NO; _status = @"Connected to the local host"; return YES;
+    _busy = NO;
+    if (![_status hasPrefix:@"Removed here"] && ![_status hasPrefix:@"The client is still blocked here"])
+        _status = @"Connected to the local host";
+    return YES;
 }
 - (void)readReady {
     BOOL changed = NO;
@@ -266,7 +285,7 @@ static NSString *Failure(NSString *error) {
         if (n <= 0) { [self fail:@"Host disconnected — no approval authority is available."]; return; }
         for (ssize_t i = 0; i < n; ++i) {
             char c = buffer[i];
-            if (!c || (c != '\n' && _line.length >= 8192)) { [self fail:@"Invalid or oversized host management frame."]; return; }
+            if (!c || (c != '\n' && _line.length >= MD_MANAGEMENT_REPLY_MAX)) { [self fail:@"Invalid or oversized host management frame."]; return; }
             if (c != '\n') { [_line appendBytes:&c length:1]; continue; }
             NSDictionary *j = MDParseHostFrame(_line); _line.length = 0;
             if (![self accept:j]) return;
@@ -333,7 +352,8 @@ static NSString *Failure(NSString *error) {
         }
         if (valid && [method hasPrefix:@"access."] && !list) {
             NSDictionary *client = nil;
-            for (NSDictionary *c in self->_policy[@"clients"]) if ([c[@"peer"] isEqual:command[@"peer"]]) { client=c; break; }
+            for (NSDictionary *c in self->_snapshot[@"locally_denied"]) if ([c[@"peer"] isEqual:command[@"peer"]]) { client=c; break; }
+            if (!client) for (NSDictionary *c in self->_policy[@"clients"]) if ([c[@"peer"] isEqual:command[@"peer"]]) { client=c; break; }
             valid = [command isEqual:MDPolicyCommand(self->_snapshot,self->_policy,client,[command[@"caps"] unsignedIntValue],
                 [method isEqual:@"access.remove"],nil)];
         }

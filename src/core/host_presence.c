@@ -1,5 +1,4 @@
 #include "host_presence.h"
-#include "managed_store.h"
 #include "md_time.h"
 #define MD_LOG_TAG "host-presence"
 #include "log.h"
@@ -182,7 +181,6 @@ void md_host_announcement_browse(const MdRelayPlan *configured, const char *auth
 
 struct MdHostAnnouncement {
     MdNostr *nostr;
-    MdManagedStore *settings;
     MdAccountWatch *watch;
     CancelContextResult attempt;
     MdSignerCancel *signer_cancel;
@@ -263,17 +261,14 @@ static void revoked(void *data) { md_host_announcement_shutdown(data); }
 MdHostAnnouncement *md_host_announcement_start(MdNostr *n, MdAccountBinding *owner,
     bool configured, void (*notify)(void *), void *data) {
     if (!n || md_account_binding_role(owner) != MD_ACCOUNT_HOST) return NULL;
-    MdManagedStore *store = md_host_settings_open(owner);
-    if (!store) return NULL;
     MdHostAnnouncement *a = calloc(1, sizeof(*a));
     if (!a || pthread_mutex_init(&a->mu, NULL)) goto fail;
     if (md_cond_init_monotonic(&a->cv)) { pthread_mutex_destroy(&a->mu); goto fail; }
     a->nostr = n;
-    a->settings = store;
     a->configured = configured;
     a->changed = notify;
     a->data = data;
-    a->enabled = md_host_settings_public_announcement(store);
+    a->enabled = md_nostr_announcement_enabled(n);
     a->status = a->enabled ? "unavailable" : "off";
     a->revision = a->epoch = 1;
     a->watch = md_account_binding_watch(owner, revoked, a);
@@ -285,7 +280,6 @@ MdHostAnnouncement *md_host_announcement_start(MdNostr *n, MdAccountBinding *own
     return NULL;
 fail:
     free(a);
-    md_managed_store_close(store);
     return NULL;
 }
 
@@ -294,7 +288,6 @@ void md_host_announcement_stop(MdHostAnnouncement *a) {
     md_host_announcement_shutdown(a);
     if (a->started) pthread_join(a->worker, NULL);
     md_account_binding_unwatch(a->watch);
-    md_managed_store_close(a->settings);
     pthread_cond_destroy(&a->cv);
     pthread_mutex_destroy(&a->mu);
     free(a);
@@ -321,7 +314,7 @@ const char *md_host_announcement_set(MdHostAnnouncement *a, uint64_t revision, b
             a->enabled = false; /* Fail closed even if storage fails. */
             cancel_attempt(a);
         }
-        if (!md_host_settings_set_public_announcement(a->settings, enabled)) error = "settings_write_failed";
+        if (!md_nostr_set_announcement_enabled(a->nostr, enabled)) error = "settings_write_failed";
         else a->enabled = enabled;
         const char *status = !enabled && error ? "off_unsaved" : !a->enabled ? "off" :
             was_enabled ? a->status : "unavailable";

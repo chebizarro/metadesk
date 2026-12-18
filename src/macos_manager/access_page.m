@@ -324,7 +324,7 @@ static NSString *DefaultDiscovery(NSString **hostKey) {
 
     _edit = MDButton(@"Edit Access…", self, @selector(edit:));
     _revoke = MDButton(@"Revoke…", self, @selector(revoke:));
-    _kickRevoke = MDButton(@"Disconnect and Revoke…", self, @selector(kickRevoke:));
+    _kickRevoke = MDButton(@"Revoke Current Client’s Access…", self, @selector(kickRevoke:));
     NSStackView *clientRow = MDRow(@[]); clientRow.alignment = NSLayoutAttributeCenterY;
     for (NSView *v in @[_edit, _revoke, _kickRevoke]) [clientRow addView:v inGravity:NSStackViewGravityTrailing];
     NSStackView *stack = nil;
@@ -469,7 +469,10 @@ static NSString *DefaultDiscovery(NSString **hostKey) {
     _retry.hidden = _busy || _snapshot != nil || !_located || (_noHostRole && !_custom);
     _openIdentity.hidden = _busy || _snapshot != nil || !_noHostRole;
     NSString *access = _snapshot || _busy ? text : @"Not connected to the host on this Mac. Requests appear here once This Computer is connected.";
-    [_accessStatus setText:access kind:_snapshot || _busy ? kind : MDStatusInfo];
+    if ([_snapshot[@"local_deny_unreadable"] boolValue]) {
+        access = @"Remembered clients are blocked. Repair the host’s local access settings and restart the host.";
+        [_accessStatus setText:access kind:MDStatusWarning];
+    } else [_accessStatus setText:access kind:_snapshot || _busy ? kind : MDStatusInfo];
 }
 - (void)received:(NSString *)status snapshot:(NSDictionary *)s policy:(NSDictionary *)p permissions:(NSDictionary *)perms busy:(BOOL)busy {
     if (_closed) return;
@@ -533,6 +536,7 @@ static NSString *DefaultDiscovery(NSString **hostKey) {
 - (NSDictionary *)client {
     NSInteger row = _clients.selectedRow;
     NSString *key = row >= 0 && (NSUInteger)row < _clientRows.count ? _clientRows[(NSUInteger)row][@"peer"] : nil;
+    for (NSDictionary *c in _snapshot[@"locally_denied"]) if ([key isEqual:c[@"peer"]]) return c;
     for (NSDictionary *c in _policy[@"clients"]) if ([key isEqual:c[@"peer"]]) return c;
     return nil;
 }
@@ -590,7 +594,16 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
     NSDictionary *selected = self.client;
     NSString *peer = selected[@"peer"] ?: _selectedPeer;
     NSMutableArray *clients = [NSMutableArray array];
+    NSMutableSet *denied = [NSMutableSet set];
+    for (NSDictionary *d in _snapshot[@"locally_denied"]) {
+        NSString *key = d[@"peer"];
+        [denied addObject:key];
+        [clients addObject:@{@"peer":key, @"fingerprint":MDHostFingerprint(key) ?: @"Invalid key",
+            @"npub":MDHostNpub(key) ?: @"Invalid key", @"access":[d[@"removal_unconfirmed"] boolValue] ?
+                @"Removed here; removal not confirmed on relays" : @"Local block remains on this host"}];
+    }
     if ([_policy[@"policy_available"] boolValue]) for (NSDictionary *c in _policy[@"clients"]) {
+        if ([denied containsObject:c[@"peer"]]) continue;
         uint32_t bits;
         BOOL known = ![c[@"review_required"] boolValue] && MDPolicyCaps(c[@"caps"], &bits);
         [clients addObject:@{@"peer":c[@"peer"] ?: @"", @"fingerprint":MDHostFingerprint(c[@"peer"]) ?: @"Invalid key",
@@ -644,9 +657,12 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
     NSDictionary *c = self.client;
     if (c) _selectedPeer = c[@"peer"];
     uint32_t bits;
-    BOOL editable = c && ![c[@"review_required"] boolValue] && MDPolicyCaps(c[@"caps"], &bits);
-    _edit.enabled = editable && !_busy; _revoke.enabled = c && !_busy;
-    _kickRevoke.enabled = c && !_busy && [self.session[@"peer"] isEqual:c[@"peer"]];
+    BOOL reallow = c[@"removal_unconfirmed"] != nil;
+    BOOL editable = reallow || (c && ![c[@"review_required"] boolValue] && MDPolicyCaps(c[@"caps"], &bits));
+    BOOL ready = !_busy && ![_snapshot[@"local_deny_unreadable"] boolValue] && [_policy[@"policy_available"] boolValue];
+    _edit.title = reallow ? @"Allow Again…" : @"Edit Access…";
+    _edit.enabled = editable && ready; _revoke.enabled = c && !reallow && ready;
+    _kickRevoke.enabled = _revoke.enabled && [self.session[@"peer"] isEqual:c[@"peer"]];
 }
 - (void)tableViewSelectionDidChange:(NSNotification *)note { (void)note; [self selection:nil]; }
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)table {
@@ -762,22 +778,24 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
     NSDictionary *c = self.client;
     NSDictionary *cmd = MDPolicyCommand(_snapshot,_policy,c,0,YES,kick ? self.session[@"session_id"] : nil);
     NSString *fingerprint = MDHostFingerprint(c[@"peer"]) ?: @"this client";
-    NSString *info = [NSString stringWithFormat:@"The client with fingerprint %@ loses its remembered access%@ and will need a new approval to connect. "
-        @"If the host doesn’t confirm, reload the list — a failed reply doesn’t prove the access is gone.",
-        fingerprint, kick ? @", its current session ends," : @""];
-    if (cmd) [self confirm:kick ? @"Disconnect and Revoke Access?" : @"Revoke Access?" info:info
-                    button:kick ? @"Disconnect and Revoke" : @"Revoke" window:self.accessView.window action:^{ [self->_link command:cmd]; }];
+    NSString *info = [NSString stringWithFormat:@"The client with fingerprint %@ loses its remembered access on this host immediately. "
+        @"The host also asks the relays to remove the remembered access. An Allow Once session must be disconnected separately.", fingerprint];
+    if (cmd) [self confirm:@"Revoke Access?" info:info
+                    button:@"Revoke" window:self.accessView.window action:^{ [self->_link command:cmd]; }];
 }
 - (void)revoke:(id)sender { (void)sender; [self remove:NO]; }
 - (void)kickRevoke:(id)sender { (void)sender; if (self.session) [self remove:YES]; }
 - (void)edit:(id)sender {
     (void)sender;
     NSDictionary *s = _snapshot, *p = _policy, *c = self.client;
-    uint32_t mask;
+    uint32_t mask = 0;
+    BOOL reallow = c[@"removal_unconfirmed"] != nil;
     NSWindow *window = self.accessView.window;
-    if (_closed || _busy || !window || window.attachedSheet || !MDPolicyCaps(c[@"caps"], &mask) || [c[@"review_required"] boolValue]) return;
-    MDSheet *sheet = [[MDSheet alloc] initWithTitle:@"Edit Remembered Access"
-        message:@"The client’s remembered access is replaced with exactly the permissions you check. It’s disconnected and must connect again."
+    if (_closed || !_edit.enabled || !window || window.attachedSheet ||
+        (!reallow && (!MDPolicyCaps(c[@"caps"], &mask) || [c[@"review_required"] boolValue]))) return;
+    MDSheet *sheet = [[MDSheet alloc] initWithTitle:reallow ? @"Allow This Client Again?" : @"Edit Remembered Access"
+        message:reallow ? @"Select the permissions to restore. This removes the local block and saves the selected permissions in the host’s private allowlist."
+                        : @"The client’s remembered access is replaced with exactly the permissions you check."
           width:520];
     MDCapChooser *chooser=[MDCapChooser new]; chooser.sheet = sheet;
     NSView *boxes = [chooser viewWithAllowed:MD_HOST_ACCESS_CAPS initial:mask];
@@ -785,7 +803,14 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
                                 @[@"Public key", MDKeyValue(MDHostNpub(c[@"peer"]) ?: @"Invalid key")], @[@"Allow", boxes]]);
     sheet.accessory = form;
     [sheet addButton:@"Cancel" role:MDSheetCancel response:NSAlertFirstButtonReturn];
-    [sheet addButton:@"Save Access" role:MDSheetDefault response:NSAlertSecondButtonReturn];
+    [sheet addButton:reallow ? @"Allow Again" : @"Save Access" role:reallow ? MDSheetAction : MDSheetDefault response:NSAlertSecondButtonReturn];
+    if (reallow) {
+        __weak MDCapChooser *form = chooser;
+        chooser.update = ^{
+            [form.sheet buttonWithResponse:NSAlertSecondButtonReturn].enabled = form.selected != 0;
+        };
+        chooser.update();
+    }
     NSUInteger epoch = _linkEpoch;
     _decision = sheet.window;
     [sheet beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {

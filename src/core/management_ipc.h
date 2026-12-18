@@ -1,5 +1,8 @@
 #ifndef MD_MANAGEMENT_IPC_H
 #define MD_MANAGEMENT_IPC_H
+
+/* Bounded v1 snapshot/reply, including up to 256 local deny entries. */
+#define MD_MANAGEMENT_REPLY_MAX (40 * 1024)
 #include "host_access.h"
 #include "nostr.h"
 #include <cjson/cJSON.h>
