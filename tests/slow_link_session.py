@@ -10,12 +10,14 @@ import time
 
 
 BYTES_PER_SECOND = 1_000_000 / 8
+MAX_CATCHUP_SECONDS = 0.25
 FRAME_BYTES = 512 * 1024
 
 
 def forward(source, dest, paced):
     delivered = 0
     started = time.monotonic()
+    release = started
     read_bytes = 0
     last_read = started
     max_read_gap = 0.0
@@ -27,11 +29,13 @@ def forward(source, dest, paced):
             read_bytes += len(data)
             last_read = now
             if paced:
-                # The Nth byte may leave at start + N/rate. Preserve elapsed
-                # credit when the runner wakes late: rebasing each chunk on
-                # the late wake can turn 1 Mbit/s into half that rate. This
-                # is a cumulative rate limit, not a per-chunk minimum delay.
-                release = started + read_bytes / BYTES_PER_SECOND
+                # Carry elapsed credit across late wakes instead of charging
+                # every wake to the next chunk. Limit idle credit so a long
+                # pause cannot turn the next frame into an unpaced burst.
+                if read_bytes == len(data):
+                    release = now
+                release = max(release + len(data) / BYTES_PER_SECOND,
+                              now - MAX_CATCHUP_SECONDS)
                 while (remaining := release - time.monotonic()) > 0:
                     time.sleep(remaining)
             dest.sendall(data)
