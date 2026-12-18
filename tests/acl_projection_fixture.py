@@ -11,22 +11,34 @@ import threading
 import time
 
 sys.dont_write_bytecode = True
-from account_startup_fixture import Peer, Relay
+from account_startup_fixture import Peer, Relay, matches
 from test_access_cli import AccessPeer, CLIENT_PK, HOST_PK
 
 
 def fanout(relay, event):
     with relay.lock:
         for peer in relay.peers:
-            for sid in peer.subs:
-                peer.send(["EVENT", sid, event])
+            for sid, filters in peer.subs.items():
+                if any(matches(event, filt) for filt in filters):
+                    peer.send(["EVENT", sid, event])
 
 
 class ProjectionPeer(AccessPeer):
     def dispatch(self, msg):
-        if msg[0] == "REQ" and self.server.auth_pending:
-            self.send(["CLOSED", msg[1], "auth-required: pending fixture OK"])
-            return
+        if msg[0] == "REQ":
+            filters = msg[2:]
+            if any(filt.get("kinds") == [10050] for filt in filters):
+                # Reply discovery has its own author-scoped REQ and EOSE.
+                # There is no inbox metadata here: keep testing configured fallback.
+                assert len(filters) == 1, filters
+                filt = filters[0]
+                assert filt.get("authors") == [CLIENT_PK] and filt.get("limit") == 1, filt
+                assert set(filt) <= {"kinds", "authors", "limit", "since"}, filt
+                Peer.dispatch(self, msg)
+                return
+            if self.server.auth_pending:
+                self.send(["CLOSED", msg[1], "auth-required: pending fixture OK"])
+                return
         if msg[0] == "AUTH":
             event = msg[1]
             assert event["kind"] == 22242 and event["pubkey"] == HOST_PK
@@ -119,9 +131,11 @@ def run(binding, crypto, relay, env):
                     with relay.lock:
                         relay.auth_pending = phase == "auth-required"
                         for peer in relay.peers:
-                            if phase == "auth-required":
+                            acl_sids = [sid for sid, filters in peer.subs.items()
+                                        if any(f.get("kinds") == [30000] for f in filters)]
+                            if acl_sids and phase == "auth-required":
                                 peer.send(["AUTH", "p21-projection"])
-                            for sid in list(peer.subs):
+                            for sid in acl_sids:
                                 reason = ("auth-required: private fixture" if phase == "auth-required"
                                           else "blocked: fixture terminal refusal")
                                 peer.send(["CLOSED", sid, reason])

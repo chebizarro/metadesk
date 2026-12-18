@@ -787,14 +787,14 @@ static MdNostr *hist_bridge_n(const char **urls, int count, const char *sk,
     MdNostrConfig cfg = { .sk_hex = signer ? NULL : sk, .signer = signer,
                           .relay_urls = urls, .relay_count = count };
     MdNostrCallbacks cbs = { .on_dm = cb, .dm_userdata = p,
-        .on_acl_winner = p->host && p->host->access ? md_host_access_project : NULL,
-        .acl_userdata = p->host ? p->host->access : NULL };
+        .on_acl_winner = p && p->host && p->host->access ? md_host_access_project : NULL,
+        .acl_userdata = p && p->host ? p->host->access : NULL };
     MdNostr *n = md_nostr_create(&cfg, &cbs);
     md_signer_destroy(signer);
     MD_CHECK(n);
     /* The catch-up -> live boundary, as the host waits before announcing. */
     MD_CHECK(n && md_nostr_wait_history(n, 10000) == 0);
-    if (p->host) {
+    if (p && p->host) {
         /* The production gate now requires a loaded policy. Grant only the
          * disposable client instead of exercising a synthetic open ACL. */
         MdSigner *client = md_signer_create_direct(HIST_CLIENT_SK);
@@ -1132,6 +1132,7 @@ static void inbox_list(MdNostr *sender, const char *url) {
 static void test_inbox_reply(const char *ingress, const char *inbox, const char *canary) {
     MdSession s; md_session_init(&s);
     HostCtx ctx = context(&s);
+    MD_CHECK(!pthread_mutex_init(&ctx.client_mu, NULL));
     MdHostAccess access;
     MD_CHECK(!md_host_access_init(&access));
     ctx.access = &access;
@@ -1141,7 +1142,8 @@ static void test_inbox_reply(const char *ingress, const char *inbox, const char 
     hist_init(&hp, &ctx);
     hist_init(&cp, NULL);
     MdNostrConfig cfg = {.sk_hex = HIST_HOST_SK, .relay_urls = &ingress, .relay_count = 1};
-    MdNostrCallbacks cbs = {.on_dm = hist_host_dm, .dm_userdata = &hp};
+    MdNostrCallbacks cbs = {.on_dm = hist_host_dm, .dm_userdata = &hp,
+        .on_acl_winner = md_host_access_project, .acl_userdata = &access};
     MdNostr *host = md_nostr_create(&cfg, &cbs);
     MD_CHECK(host && !md_nostr_wait_history(host, 10000));
     ctx.nostr = host;
@@ -1185,6 +1187,7 @@ static void test_inbox_reply(const char *ingress, const char *inbox, const char 
     md_nostr_destroy(sender);
     md_nostr_destroy(client);
     md_nostr_destroy(host);
+    pthread_mutex_destroy(&ctx.client_mu);
     go_channel_close(ctx.session_req_ch);
     go_channel_unref(ctx.session_req_ch);
     hist_free(&hp);
