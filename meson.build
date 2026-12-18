@@ -1687,8 +1687,10 @@ elif host_os == 'windows'
     dependencies : dep_metadesk)
   test('Windows management pipe', test_management_win32, timeout : 35)
   test('Windows management pipe rejects SMB', test_management_win32, args : ['remote'], timeout : 30)
+  management_win32_pipe_probe = executable('management_win32_pipe_probe',
+    files('tests/management_win32_pipe_probe.c'), dependencies : cc.find_library('advapi32'))
   test('Windows management pipe rejects second local user', test_management_win32,
-    args : ['second-user'], timeout : 30)
+    args : ['second-user', management_win32_pipe_probe], timeout : 30)
 endif
 
 if enable_nip5f and enable_client and (host_os == 'linux' or host_os == 'darwin')

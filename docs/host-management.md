@@ -148,8 +148,9 @@ fatal. No attended inbox is exposed without a working authenticated endpoint.
   clients in the kernel. Before dispatch it verifies the SID attached to the
   first request by impersonating only to query the token, then reverting. The
   CLI checks the server process token's user SID before writing. There is no
-  permissive pipe or TCP fallback. The SID checks are implemented on both ends;
-  denial of a second local Windows user account has not been tested.
+  permissive pipe or TCP fallback. The [native second-user test](testing/windows-build.md#management-pipe-second-local-user)
+  verified that a different authenticated local user was denied at pipe open,
+  before either SID check ran.
 
 ## Private availability
 

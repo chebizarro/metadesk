@@ -343,8 +343,10 @@ resources and did not modify L10's work.
 ## Management pipe: second local user
 
 In an isolated Windows build lane, use a disposable standard local account
-with permission to log on locally. Give it read/execute access only to the test
-executable and its runtime DLLs (and traversal to reach them). Run Meson as the
+with permission to log on locally. Give it read/execute access to the standalone
+`management_win32_pipe_probe.exe` (and traversal to reach it). The probe uses
+only system DLLs so it can run under the second account in SSH session 0.
+Run Meson as the
 endpoint owner with the native runtime directories on `PATH`, as above. Set
 `MD_MANAGEMENT_TEST_LOCAL_USER` to the unqualified local account name and
 `MD_MANAGEMENT_TEST_LOCAL_PASSWORD` to its password, in the test runner's
