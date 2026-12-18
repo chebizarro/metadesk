@@ -412,43 +412,43 @@ Resolved on 2026-12-17, and folded into the sections above: announcement refresh
 
 ## 10. Execution index
 
-Phases ship independently. File the missing issues with `bd create` before starting; search open and closed beads for keepers first.
+Phases ship independently. All items are filed in beads under the epic `md-84ok` and land on the `hardening` feature branch; each item is built in its own worktree and merged there once its "Done when" holds.
 
 "Q1" in Depends on refers to the open question in §8.
 
 | # | Work item | Bead | Goal | Done when | Key files | Depends on | Size |
 |---|---|---|---|---|---|---|---|
-| P0.1 | Red: saturated send | new | Reproduce or refute the stall | `should_fail` test fails on baseline with the sender proven at `WANT_WRITE`, or the hypothesis is recorded as disproved | `tests/direct_ip_session.py`, `tests/test_stream.c` | none | S |
-| P0.2 | Red: replay exhaustion | new | Reproduce the lockout | `should_fail` test shows the legitimate request reached `host_handle_dm` and was rejected by the full cache | `tests/test_session_history.py` (registered at `meson.build:1399`) | none | S |
+| P0.1 | Red: saturated send | `md-84ok.1` | Reproduce or refute the stall | `should_fail` test fails on baseline with the sender proven at `WANT_WRITE`, or the hypothesis is recorded as disproved | `tests/direct_ip_session.py`, `tests/test_stream.c` | none | S |
+| P0.2 | Red: replay exhaustion | `md-84ok.2` | Reproduce the lockout | `should_fail` test shows the legitimate request reached `host_handle_dm` and was rejected by the full cache | `tests/test_session_history.py` (registered at `meson.build:1399`) | none | S |
 | P0.3 | Stale history assertion | `md-b5nm` | Opt-in access e2e passes again | Assertion matches `live_only_dms` behavior | `tests/access_session_e2e.py` | none | S |
 | P1.1 | macOS release trust | `md-egkl` | Released apps verify public relays | Assembled app completes a verified TLS handshake from relocated resources | `packaging/macos/`, relay and discovery TLS setup | none | M |
-| P1.2 | Bounded send and host writer | new | No lock held across socket waits | P0.1 passes; slow-link case passes at 1 Mbit/s; all host send sites audited; `md-0ilz` close-ordering race fixed; sanitizers clean | `stream.c`, `host/main.c` | P0.1 | L |
-| P1.3 | Admission ledger and quiet refusals | new | Strangers cannot lock out clients | P0.2 passes; no signer or publish under `g_host_request_mu`; client treats `busy` as retryable | `host/main.c`, `host_access.c`, `client/main.c` | P0.2 | M |
+| P1.2 | Bounded send and host writer | `md-84ok.3` | No lock held across socket waits | P0.1 passes; slow-link case passes at 1 Mbit/s; all host send sites audited; `md-0ilz` close-ordering race fixed; sanitizers clean | `stream.c`, `host/main.c` | P0.1 | L |
+| P1.3 | Admission ledger and quiet refusals | `md-84ok.4` | Strangers cannot lock out clients | P0.2 passes; no signer or publish under `g_host_request_mu`; client treats `busy` as retryable | `host/main.c`, `host_access.c`, `client/main.c` | P0.2 | M |
 | P1.4 | Embedded rendezvous relay | `md-nw4a` | Embedded mode works out of the box or says why | NIP-40-capable rendezvous relays chosen explicitly, or an unsupported-configuration report; the general signaling default is not silently changed | `fips_embed.c`, README | none | S |
-| P2.1 | Access state and ACL projection | new | Ordered enforcement of every winner | Unit and private-relay tests for all §4C transitions | `host_access.c`, `nostr.c` | P1.3 | L |
-| P2.2 | Live grants and terminal reason on the wire | new | Reductions apply live; removals disconnect and say why | Mixed-version matrix in §5 passes | `session.c`, `host/main.c`, `client/main.c` | P2.1, P1.2 | L |
-| P2.3 | Per-client local deny | new | A local removal survives relay failure and restart, and affects only that client | Failed-write, failed-publish and restart cases pass; other clients unaffected; snapshot fields and re-allow flow in both Managers; old client-role latch removed | `managed_store.c`, `management_ipc.c`, both Access pages | P2.1 | M |
-| P2.4 | Liveness, held successor, unified admission | new | 6 s detection; same-account replacement of a dead session | Recovery and binding gate passes, including the client-notices-first case | `host/main.c`, `client/main.c`, `session.h` | P1.2, P1.3 | L |
-| P3.1 | Client stage budgets and retry | new; `md-yqcl.17` item 4 | Fast, jittered renegotiation; no wait for the account-key route | Budgets asserted; acceptance without `OK` completes; delayed `OK` cannot extend an attempt | `client/main.c` | P2.4 | M |
-| P3.2 | Host startup resilience | new | Host survives relay and route faults at start | First-route failure then successful session on the same process | `host/main.c`, `host/lifecycle.c` | none | M |
-| P3.3a | nostrc reconnect policy and wake | new (nostrc) | Relay recovery in seconds, not minutes | Upstream tests pass; `md-n7j6` fixed or verified | nostrc `relay.c`, `connection.c` | none | M |
-| P3.3b | Adopt the nostrc pin | new | Metadesk uses the reconnect policy | Pin, cache keys and lockfile advanced together; `nostr.c` opts in | `.github/workflows/`, `packaging/`, `nostr.c` | P3.3a | S |
+| P2.1 | Access state and ACL projection | `md-84ok.5` | Ordered enforcement of every winner | Unit and private-relay tests for all §4C transitions | `host_access.c`, `nostr.c` | P1.3 | L |
+| P2.2 | Live grants and terminal reason on the wire | `md-84ok.6` | Reductions apply live; removals disconnect and say why | Mixed-version matrix in §5 passes | `session.c`, `host/main.c`, `client/main.c` | P2.1, P1.2 | L |
+| P2.3 | Per-client local deny | `md-84ok.7` | A local removal survives relay failure and restart, and affects only that client | Failed-write, failed-publish and restart cases pass; other clients unaffected; snapshot fields and re-allow flow in both Managers; old client-role latch removed | `managed_store.c`, `management_ipc.c`, both Access pages | P2.1 | M |
+| P2.4 | Liveness, held successor, unified admission | `md-84ok.8` | 6 s detection; same-account replacement of a dead session | Recovery and binding gate passes, including the client-notices-first case | `host/main.c`, `client/main.c`, `session.h` | P1.2, P1.3 | L |
+| P3.1 | Client stage budgets and retry | `md-84ok.9`; `md-yqcl.17` item 4 | Fast, jittered renegotiation; no wait for the account-key route | Budgets asserted; acceptance without `OK` completes; delayed `OK` cannot extend an attempt | `client/main.c` | P2.4 | M |
+| P3.2 | Host startup resilience | `md-84ok.10` | Host survives relay and route faults at start | First-route failure then successful session on the same process | `host/main.c`, `host/lifecycle.c` | none | M |
+| P3.3a | nostrc reconnect policy and wake | `md-84ok.11` (nostrc) | Relay recovery in seconds, not minutes | Upstream tests pass; `md-n7j6` fixed or verified | nostrc `relay.c`, `connection.c` | none | M |
+| P3.3b | Adopt the nostrc pin | `md-84ok.12` | Metadesk uses the reconnect policy | Pin, cache keys and lockfile advanced together; `nostr.c` opts in | `.github/workflows/`, `packaging/`, `nostr.c` | P3.3a | S |
 | P3.4 | Dial policy | `md-dc2m` | No rebinding window | Rebinding-resolver fake test passes at the new pin; pinning test repeated on libwebsockets 4.3.3 | nostrc `connection.c`; `relay_plan.c`, `discovery_http.c` | none | M |
 | P3.5 | Inbox replies | `md-nsze` | Answers reach the client's kind-10050 relays | Disjoint-inbox test passes; strangers cannot make the host dial | `nostr.c`, `relay_plan.c` | P1.3 | M |
 | P4.1 | Shared FIPS preferences | `md-yqcl.16` | macOS parity and a GTK preferences page | Launch round-trip with every mode on both Managers | `managed_launch.c`, `prefs.c`, `hosts_model.m` | none | M |
-| P4.2 | First contact | new; `md-7c86` item 4 | Link, QR and NIP-05 through one review flow | Parser parity tests on both Managers; URL scheme registered | `identity_resolver.c`, `hosts-page.c`, `host_qr.m`, `Info.plist.in` | none | M |
-| P4.3 | Reconnect status | new | Managers show Retrying or the end reason | Launch protocol 3 round-trip; mismatched versions rejected | `managed_launch.{c,h}`, `hosts_launch.m`, `src/manager/launch.c` | P3.1, P2.2 | S |
-| P5.1 | Private presence at a glance | new | The Hosts list shows which hosts are available | Wire-disclosure inspection passes; default off; no signer prompt; nothing sent while hidden | `host_presence.{c,h}`, `nostr.c`, `managed_store_controller.c`, both Managers | P2.1, P2.3, P3.5 | L |
-| P5.2 | Public announcement | new | Opt-in public findability | Expiry, NIP-40-off relay and default-off cases pass | `host_presence.c`, `nostr.c`, both Managers | Q1 | M |
-| P5.3a | LAN snapshot upstream | new (nostrc) | ABI 6 with report-only mode | Upstream in-memory tests pass | nostrc `fipsd/include/fips/node.h`, `fipsd/src/mdns/` | none | L |
-| P5.3b | Adopt the FIPS pin | new | Metadesk builds against ABI 6 | FIPS pin, cache keys and lockfile advanced together | `.github/workflows/`, `packaging/` | P5.3a | S |
-| P5.4 | LAN in metadesk | new | Seen-on-LAN mark and exact-node LAN dial | Two-peer native smoke passes; Managers build with and without `libfipsnode` | `fips_embed.c`, both Managers | P5.1, P5.3b | M |
+| P4.2 | First contact | `md-84ok.13`; `md-7c86` item 4 | Link, QR and NIP-05 through one review flow | Parser parity tests on both Managers; URL scheme registered | `identity_resolver.c`, `hosts-page.c`, `host_qr.m`, `Info.plist.in` | none | M |
+| P4.3 | Reconnect status | `md-84ok.14` | Managers show Retrying or the end reason | Launch protocol 3 round-trip; mismatched versions rejected | `managed_launch.{c,h}`, `hosts_launch.m`, `src/manager/launch.c` | P3.1, P2.2 | S |
+| P5.1 | Private presence at a glance | `md-84ok.15` | The Hosts list shows which hosts are available | Wire-disclosure inspection passes; default off; no signer prompt; nothing sent while hidden | `host_presence.{c,h}`, `nostr.c`, `managed_store_controller.c`, both Managers | P2.1, P2.3, P3.5 | L |
+| P5.2 | Public announcement | `md-84ok.16` | Opt-in public findability | Expiry, NIP-40-off relay and default-off cases pass | `host_presence.c`, `nostr.c`, both Managers | Q1 | M |
+| P5.3a | LAN snapshot upstream | `md-84ok.17` (nostrc) | ABI 6 with report-only mode | Upstream in-memory tests pass | nostrc `fipsd/include/fips/node.h`, `fipsd/src/mdns/` | none | L |
+| P5.3b | Adopt the FIPS pin | `md-84ok.18` | Metadesk builds against ABI 6 | FIPS pin, cache keys and lockfile advanced together | `.github/workflows/`, `packaging/` | P5.3a | S |
+| P5.4 | LAN in metadesk | `md-84ok.19` | Seen-on-LAN mark and exact-node LAN dial | Two-peer native smoke passes; Managers build with and without `libfipsnode` | `fips_embed.c`, both Managers | P5.1, P5.3b | M |
 | P6.1 | Windows CI | `md-fjgl` | Compile gate on push and PR | Job green on the default branch | `.github/workflows/ci.yml` | none | M |
 | P6.2 | Windows management | `md-wmo6` | Authenticated management pipe | SID, remote and duplicate-endpoint denial tests pass | `management_ipc.c`, `ipc_win32.c` | P6.1; land after P2.3 so the dispatch extraction carries the new methods | L |
 | P6.3 | Windows session E2E | `md-oht6` | Reconnect and keepalive proven on Windows | Loopback host/client test registered and passing | `tests/`, `meson.build` | P6.1, P1.2 | M |
 | P6.4 | Windows FIPS control | `md-m1we` | Daemon mode on Windows | metadesk's own client reaches a real `fipsd` on the Windows VM (endpoint itself confirmed 2026-12-17); real-peer readiness, missing-daemon and missing-peer negatives; answers treated as hints | `fips_control.c` | P6.1 | M |
-| P6.5 | Windows mDNS | new (nostrc) | LAN discovery on Windows | Native gate passes; unsupported stub retired | nostrc `fipsd/src/mdns/` | P5.3a | L |
-| P7 | Docs | new | One consistent contract | Files in §6 updated; spec and `access.md` agree | `docs/`, `README.md` | each phase | S |
+| P6.5 | Windows mDNS | `md-84ok.20` (nostrc) | LAN discovery on Windows | Native gate passes; unsupported stub retired | nostrc `fipsd/src/mdns/` | P5.3a | L |
+| P7 | Docs | `md-84ok.21` | One consistent contract | Files in §6 updated; spec and `access.md` agree | `docs/`, `README.md` | each phase | S |
 
 Related open beads, not redefined here: `md-yqcl.17` items 1 to 3 (mixed-mode rendezvous qualification) stay a separate qualification task. `md-yqcl.12` (node-key storage hardening) and `md-8xlg` (macOS on-screen qualification, blocked on signing `md-wdi3`) stay separate. `md-iut9` is closed and remains the compatibility workaround.
 
