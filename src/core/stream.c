@@ -211,8 +211,11 @@ static long note_tls_write(BIO *bio, int op, const char *arg, size_t len,
     (void)arg; (void)len; (void)argi; (void)argl;
     if (op == (BIO_CB_WRITE | BIO_CB_RETURN) && ret > 0 && processed && *processed) {
         int saved = errno;
-        uint64_t *last = (uint64_t *)BIO_get_callback_arg(bio);
-        *last = (uint64_t)md_now_ms();
+        uint64_t *deadline_ms = (uint64_t *)BIO_get_callback_arg(bio);
+        uint64_t now = (uint64_t)md_now_ms();
+        /* Timely BIO writes can continue to extend the deadline within one
+         * SSL_write. Once expired, later progress cannot revive it. */
+        if (now < *deadline_ms) *deadline_ms = now + MD_STREAM_WRITE_STALL_MS;
         errno = saved;
     }
     return ret;
@@ -222,12 +225,12 @@ static long note_tls_write(BIO *bio, int op, const char *arg, size_t len,
  * call and its SSL_get_error. The write BIO is the socket BIO (custom or
  * built-in); observe it only for the application write being timed. */
 static int ssl_io(MdStream *s, bool write, void *buf, size_t len, int *ssl_err,
-                  uint64_t *accepted_ms) {
+                  uint64_t *progress_deadline_ms) {
     const int n = len > INT_MAX ? INT_MAX : (int)len;
     pthread_mutex_lock(&s->ssl_mu);
-    BIO *bio = accepted_ms ? SSL_get_wbio(s->ssl) : NULL;
+    BIO *bio = progress_deadline_ms ? SSL_get_wbio(s->ssl) : NULL;
     if (bio) {
-        BIO_set_callback_arg(bio, (char *)accepted_ms);
+        BIO_set_callback_arg(bio, (char *)progress_deadline_ms);
         BIO_set_callback_ex(bio, note_tls_write);
     }
     ERR_clear_error(); /* SSL_get_error reads this thread's error queue */
@@ -347,10 +350,8 @@ static int write_exact(MdStream *s, const uint8_t *buf, size_t n,
             /* A retry after WANT_WRITE passes the same buf + total and length,
              * as SSL_write requires: total only moves on success. */
             int err = SSL_ERROR_NONE;
-            uint64_t accepted_ms = 0;
             int w = ssl_io(s, true, (void *)(buf + total), n - total, &err,
-                           progress_deadline ? &accepted_ms : NULL);
-            if (accepted_ms) *deadline_ms = accepted_ms + MD_STREAM_WRITE_STALL_MS;
+                           progress_deadline ? deadline_ms : NULL);
             if (w <= 0) {
                 if (err == SSL_ERROR_ZERO_RETURN)
                     return -1;  /* clean TLS close */
@@ -386,7 +387,10 @@ static int write_exact(MdStream *s, const uint8_t *buf, size_t n,
                 return -1;
             }
             total += (size_t)w;
-            if (progress_deadline) *deadline_ms = (uint64_t)md_now_ms() + MD_STREAM_WRITE_STALL_MS;
+            if (progress_deadline) {
+                uint64_t now = (uint64_t)md_now_ms();
+                if (now < *deadline_ms) *deadline_ms = now + MD_STREAM_WRITE_STALL_MS;
+            }
         }
         if (write_wait_ms(*deadline_ms, &wait_ms)) return -1;
     }
