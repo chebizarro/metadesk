@@ -368,26 +368,7 @@ static const char *dispatch(MdManagementIpc *s, cJSON *j) {
     if (s->wake) s->wake(s->data);
     return NULL;
 }
-static void notify_pipe(void *data) {
-    int fd = *(int *)data; char byte = 1;
-    ssize_t n;
-    do { n = write(fd,&byte,1); } while (n < 0 && errno == EINTR);
-    /* EAGAIN already means a wake is pending. */
-}
-static void *serve_peer(void *data) {
-    Peer *p = data; MdManagementIpc *s = p->server;
-    cJSON *j = read_json(p->fd, REQUEST_MAX_BYTES);
-    const char *error = j ? dispatch(s,j) : "invalid";
-    bool subscribe = !error && str(j,"method") && !strcmp(str(j,"method"),"management.subscribe");
-    int wake[2] = {-1,-1}; bool watched = false;
-    if (subscribe) {
-        if (!pipe(wake)) {
-            bool flags = true;
-            for (int i=0; i<2; ++i) if (fcntl(wake[i],F_SETFD,FD_CLOEXEC) || fcntl(wake[i],F_SETFL,O_NONBLOCK)) flags=false;
-            watched = flags && md_host_access_watch(s->access,notify_pipe,&wake[1]) == 0;
-        }
-        if (!watched) { subscribe=false; error="subscription_unavailable"; }
-    }
+static cJSON *dispatch_reply(MdManagementIpc *s, cJSON *j, const char *error) {
     bool policy = j && str(j,"method") && !strncmp(str(j,"method"),"access.",7);
     cJSON *reply = policy ? policy_snapshot(s,error) : management_snapshot(s,error);
 #ifdef __APPLE__
@@ -398,6 +379,32 @@ static void *serve_peer(void *data) {
     }
 #endif
     cJSON_AddNumberToObject(reply,"supported",s->supported);
+    return reply;
+}
+static bool wants_subscription(const cJSON *j, const char *error) {
+    return !error && str(j,"method") && !strcmp(str(j,"method"),"management.subscribe");
+}
+static void notify_pipe(void *data) {
+    int fd = *(int *)data; char byte = 1;
+    ssize_t n;
+    do { n = write(fd,&byte,1); } while (n < 0 && errno == EINTR);
+    /* EAGAIN already means a wake is pending. */
+}
+static void *serve_peer(void *data) {
+    Peer *p = data; MdManagementIpc *s = p->server;
+    cJSON *j = read_json(p->fd, REQUEST_MAX_BYTES);
+    const char *error = j ? dispatch(s,j) : "invalid";
+    bool subscribe = wants_subscription(j,error);
+    int wake[2] = {-1,-1}; bool watched = false;
+    if (subscribe) {
+        if (!pipe(wake)) {
+            bool flags = true;
+            for (int i=0; i<2; ++i) if (fcntl(wake[i],F_SETFD,FD_CLOEXEC) || fcntl(wake[i],F_SETFL,O_NONBLOCK)) flags=false;
+            watched = flags && md_host_access_watch(s->access,notify_pipe,&wake[1]) == 0;
+        }
+        if (!watched) { subscribe=false; error="subscription_unavailable"; }
+    }
+    cJSON *reply = dispatch_reply(s,j,error);
     uint64_t sent_revision = 0;
     while (reply) {
         if (!item(reply,"supported")) cJSON_AddNumberToObject(reply,"supported",s->supported);
