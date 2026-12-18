@@ -16,7 +16,7 @@ static NSString *const Name = @"desk@example.com";
 static int Unit(void) {
     CHECK(MDClassifyHostInput(A) == MDHostPublic);
     CHECK(MDClassifyHostInput([@"nostr:" stringByAppendingString:MDHostNpub(A)]) == MDHostPublic);
-    CHECK(MDClassifyHostInput(@"nprofile1fixture") == MDHostPublic);
+    CHECK(MDClassifyHostInput(@"nprofile1fixture") == MDHostInvalid);
     CHECK(MDClassifyHostInput(@"desk@example.com") == MDHostName);
     CHECK(MDClassifyHostInput(@"\u00a0 NOSTR: NsEc1never-copy-me") == MDHostSecret);
     CHECK(MDClassifyHostInput(@" ncryptsec1never-copy-me") == MDHostSecret);

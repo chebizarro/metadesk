@@ -8,3 +8,4 @@ MdManagerAccess *md_manager_window_access(MdManagerWindow *self);
 void md_manager_window_review(MdManagerWindow *self,const char *generation,const char *id);
 void md_manager_window_connect_host(MdManagerWindow *self,const char *path);
 void md_manager_window_show_preferences(GtkWindow *parent);
+void md_manager_window_open_link(MdManagerWindow *self, const char *uri);

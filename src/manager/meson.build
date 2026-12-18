@@ -39,6 +39,12 @@ if manager_qr_enabled
   manager_ui_sources += 'host-qr.c'
   manager_ui_args += '-DMD_HAVE_MANAGER_QR'
 endif
+if manager_qr_enabled
+  manager_first_contact = executable('test_manager_first_contact',
+    ['../../tests/test_manager_first_contact.c', 'host-qr.c'],
+    include_directories : manager_inc, dependencies : manager_ui_deps)
+  test('GTK first-contact parser parity', manager_first_contact, suite : 'manager')
+endif
 message('Manager QR: ' + (manager_qr_enabled ? 'enabled' : 'disabled'))
 manager_ui = static_library('metadesk-manager-ui', manager_ui_sources,
   dependencies : manager_ui_deps, c_args : manager_ui_args)

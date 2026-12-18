@@ -8,6 +8,7 @@
 #import "ui.h"
 #include "md_test.h"
 #import <UserNotifications/UserNotifications.h>
+#include <nostr/nip19/nip19.h>
 #include <stdatomic.h>
 #include <unistd.h>
 
@@ -924,7 +925,7 @@ static BOOL Quit(FixtureApp *app, MDHostsPage *page, FixtureHosts *worker, Fixtu
 }
 /* S6: during a client-role edit or with a sheet open, the Hosts commands are
  * disabled in the menu and their handlers do nothing, not even switch section. */
-static BOOL Commands(MDManagerApp *app, NSWindow *window, MDHostsPage *hosts) {
+static BOOL Commands(MDManagerApp *app, NSWindow *window, MDHostsPage *hosts, FixtureHosts *worker) {
     [app showSection:@"Hosts"];
     CHECK(Enabled(window,@selector(connectToHost:)));
     __block BOOL drained=NO;
@@ -946,6 +947,31 @@ static BOOL Commands(MDManagerApp *app, NSWindow *window, MDHostsPage *hosts) {
     [app performSelector:@selector(connectToHost:) withObject:nil];
     CHECK(window.attachedSheet==sheet);
     CHECK(EndSheet(window,NSAlertFirstButtonReturn));
+
+    NostrProfilePointer ptr = {.public_key = KEY};
+    char *raw = NULL;
+    CHECK(!nostr_nip19_encode_nprofile(&ptr, &raw) && raw);
+    NSString *profile = @(raw);
+    free(raw);
+    NSString *link = [@MD_HOST_LINK_PREFIX stringByAppendingString:profile];
+    NSView *view = hosts.view;
+    NSTextField *address = Field(view, @"Host npub"), *route = Field(view, @"Optional IPv4");
+    NSButton *review = Button(view, @"Review and Connect…");
+    CHECK(Await(^BOOL{ return review.enabled && !window.attachedSheet; }));
+    [app showSection:@"Identity"];
+    route.stringValue = @"192.0.2.1";
+    NSUInteger resolves = worker.resolves, saves = worker.saves, launches = worker.launches;
+    BOOL mismatch = worker.mismatch;
+    worker.mismatch = NO;
+    [app application:NSApp openURLs:@[[NSURL URLWithString:link]]];
+    CHECK([window.title isEqual:@"Hosts"] && [address.stringValue isEqual:profile] && !route.stringValue.length);
+    CHECK(worker.resolves == resolves && !window.attachedSheet);
+    CHECK(Send(review) && Await(^BOOL{ return window.attachedSheet != nil; }));
+    CHECK([worker.input isEqual:profile]);
+    CHECK(Button(window.attachedSheet.contentView,@"Save Host").enabled);
+    CHECK(EndSheet(window, NSAlertFirstButtonReturn));
+    CHECK(worker.resolves == resolves + 1 && worker.saves == saves && worker.launches == launches);
+    worker.mismatch = mismatch;
     return YES;
 }
 /* S8: only the window frame is remembered. */
@@ -1902,7 +1928,7 @@ static BOOL Run(NSString *directory) {
     [app showSection:@"Hosts"];
     CHECK(Hosts(hosts,worker,window));
     CHECK(Editing(app,window,hosts));
-    CHECK(Commands(app,window,hosts));
+    CHECK(Commands(app,window,hosts,worker));
     CHECK(SearchAndSheets(app,window));
     CHECK(Onboarding(app,window,hosts,worker,identity,directory));
     [app showSection:@"Access"];

@@ -1,7 +1,7 @@
 #import "host_qr.h"
 #import "hosts_model.h"
 #import <ImageIO/ImageIO.h>
-#include "md_test.h"
+#include "../../tests/first_contact_vectors.h"
 #include <nostr/nip19/nip19.h>
 #include <unistd.h>
 
@@ -74,6 +74,7 @@ int main(int argc, char **argv) {
         CHECK(profile.length && !nostr_nip19_decode_nprofile(profile.UTF8String, &decoded) && decoded);
         CHECK(!strcmp(key, decoded->public_key) && decoded->relays_count == 0);
         nostr_profile_pointer_free(decoded);
+        check_first_contact(profile.UTF8String, key);
         free(key);
         NSURL *root = [NSURL fileURLWithPath:directory isDirectory:YES];
         NSURL *file = [root URLByAppendingPathComponent:@"profile.png"];
@@ -81,6 +82,12 @@ int main(int argc, char **argv) {
         NSString *scan = MDReadHostQR(file);
         CHECK([scan isEqual:profile] && MDClassifyHostInput(scan) == MDHostPublic);
         CHECK([MDHostQRProfile([@"nostr:" stringByAppendingString:scan]) isEqual:profile]);
+        NSString *uri = [@MD_HOST_LINK_PREFIX stringByAppendingString:profile];
+        CHECK(MDClassifyHostInput(uri) == MDHostPublic);
+        CHECK(MDClassifyHostInput([uri stringByAppendingString:@"?token=secret"]) == MDHostInvalid);
+        CHECK(MDClassifyHostInput(@"desk@example.invalid") == MDHostName);
+        NSURL *linkQR = [root URLByAppendingPathComponent:@"connection-link.png"];
+        CHECK(WriteQR(uri, linkQR) && [MDHostQRProfile(MDReadHostQR(linkQR)) isEqual:profile]);
         CHECK(!MDHostQRProfile(@"desk@example.invalid") && !MDHostQRProfile(@"nprofile1invalid") &&
               !MDHostQRProfile(MDHostNpub(@"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")));
         NSURL *multi=[root URLByAppendingPathComponent:@"multi.png"];
