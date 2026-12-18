@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 sys.dont_write_bytecode = True
-from account_startup_fixture import Relay, PrivateUnixServer
+from account_startup_fixture import Peer, Relay, PrivateUnixServer
 from test_access_cli import Signer, HOST_PK, CLIENT_PK, HOST_NPUB, CLIENT_NPUB
 from test_client_startup import env_for
 
@@ -102,6 +102,14 @@ class ProxyServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
+class StartupRelayPeer(Peer):
+    def send(self, value, opcode=1):
+        if opcode == 1 and value[0] == "EOSE":
+            if not self.server.release_eose.wait(timeout=25):
+                raise OSError("fixture never released EOSE")
+        super().send(value, opcode)
+
+
 class StartupControl(socketserver.StreamRequestHandler):
     def handle(self):
         json.loads(self.rfile.readline(4096))
@@ -120,6 +128,9 @@ def run(host, client, crypto, route_recovery=False):
         (root / ".config").mkdir(mode=0o700, exist_ok=True)
         # env_for isolates accounts and rejects inherited Nostr configuration.
         relay = Relay()
+        if route_recovery:
+            relay.release_eose = threading.Event()
+            relay.RequestHandlerClass = StartupRelayPeer
         url = f"ws://127.0.0.1:{relay.server_address[1]}"
         items = [["p", CLIENT_PK], ["metadesk-caps", CLIENT_PK, "v1:video"]]
         encrypted = subprocess.run([crypto, "host"], input=json.dumps(
@@ -181,7 +192,12 @@ def run(host, client, crypto, route_recovery=False):
                           "--no-capture", "--no-input", "--relay", url,
                           "--socket-signer", str(root / "host.sock"), *route_args], env)
             children.append(hp)
-            hp.wait("nostr bridge ready, waiting for session requests")
+            if route_recovery:
+                hp.wait("confirmed; waiting for live delivery")
+                assert hp.p.poll() is None
+                relay.release_eose.set()
+            else:
+                hp.wait("nostr bridge ready, waiting for session requests")
             try:
                 socket.create_connection(("127.0.0.1", port), timeout=5).close()
                 raise AssertionError("host listened before an authorized negotiation")
@@ -198,6 +214,8 @@ def run(host, client, crypto, route_recovery=False):
                 assert first.p.wait(timeout=20) != 0, first.lines
                 hp.wait("host: FIPS route failed; waiting for a fresh session request")
                 assert hp.p.poll() is None and not proxy.connections and not acceptances
+                assert not any("nostr bridge ready, waiting for session requests" in line
+                               for line in hp.lines), hp.lines
                 control.route_ready.set()
                 second = Process(attempt, env)
                 children.append(second)
@@ -305,6 +323,8 @@ def run(host, client, crypto, route_recovery=False):
             assert relay.oks >= 4 and relay.reqs == relay.eoses
             print(f"Private relay: {relay.reqs} REQ/EOSE, {relay.oks} OK; native 127.0.0.1; no public relays")
         finally:
+            if route_recovery:
+                relay.release_eose.set()
             proxy.release.set()
             for child in reversed(children):
                 child.stop()

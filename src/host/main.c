@@ -66,6 +66,14 @@ typedef struct {
 } HostBusyReply;
 
 typedef struct {
+    const char *peer;
+    const char *control_socket;
+    uint32_t timeout_ms;
+    bool embedded_unavailable;
+} HostRoute;
+
+typedef struct {
+    HostRoute     route;
     char          tls_cert_sha256[65]; /* listener cert, bound into each acceptance DM */
     /* Embedded FIPS node this host listens on, named in each acceptance DM;
      * "" when streams arrive some other way (TUN daemon, direct TCP). */
@@ -1281,6 +1289,37 @@ static int host_accept_fresh_request(HostCtx *ctx, MdNostr *nostr, bool no_input
     return 0;
 }
 
+/* First and later attempts release a failed reservation the same way. */
+static bool host_prepare_request(HostCtx *ctx, MdNostr *nostr, bool no_input) {
+    const HostRoute *route = &ctx->route;
+    bool route_ready = !route->embedded_unavailable;
+    if (route->peer) {
+        printf("host: waiting for FIPS peer readiness for %.*s...\n", 12, route->peer);
+        MdFipsPeerReadiness ready;
+        MdFipsPeerReadinessState state = md_fips_control_wait_peer_ready(
+            route->control_socket, route->peer, route->timeout_ms,
+            MD_FIPS_CONTROL_DEFAULT_PEER_POLL_MS, &ready);
+        route_ready = state == MD_FIPS_PEER_READY;
+        if (route_ready)
+            printf("host: FIPS peer ready: %s\n", ready.detail);
+        else if (state == MD_FIPS_PEER_NOT_FOUND)
+            host_print_fips_setup_guidance(route->peer, &ready);
+        else
+            fprintf(stderr, "WARNING: FIPS route not ready (%s): %s\n",
+                    md_fips_peer_readiness_string(state), ready.detail);
+    }
+    if (route_ready && host_running() && host_accept_fresh_request(ctx, nostr, no_input) == 0)
+        return true;
+    if (host_running())
+        host_reject_request(ctx, !route_ready ? "request_refused" :
+            ctx->pending_req.output[0] ? "output_unavailable" :
+            ctx->pending_req.stream_tls ? "request_refused" : "tls_required");
+    host_rearm_request(ctx);
+    if (!route_ready && host_running())
+        printf("host: FIPS route failed; waiting for a fresh session request\n");
+    return false;
+}
+
 static int host_replace_agent(HostCtx *ctx, MdAgent **agent, MdAgentConfig *cfg) {
     cfg->tree_format = ctx->session->tree_format;
     MdAgent *next = md_agent_create(cfg);
@@ -1297,11 +1336,7 @@ static int host_next_session(HostCtx *ctx, MdNostr *nostr, bool no_input,
                              MdAgentConfig *cfg) {
     while (host_wait_request(ctx)) {
         if (owner && !md_account_binding_is_current(owner)) return -1;
-        if (host_accept_fresh_request(ctx, nostr, no_input) != 0) {
-            host_reject_request(ctx, ctx->pending_req.output[0] ? "output_unavailable" : ctx->pending_req.stream_tls ? "request_refused" : "tls_required");
-            host_rearm_request(ctx);
-            continue;
-        }
+        if (!host_prepare_request(ctx, nostr, no_input)) continue;
         if (host_replace_agent(ctx, agent, cfg) != 0) {
             host_reject_request(ctx, "request_refused");
             return -1;
@@ -1925,6 +1960,9 @@ static int host_run(int argc, char **argv) {
         .quality_policy = {capture_max_w, capture_max_h, bitrate, fps},
         .access = &access,
         .attended = attended,
+        .route = { .peer = fips_embedded ? NULL : fips_npub,
+                   .control_socket = fips_control_socket,
+                   .timeout_ms = fips_ready_timeout_ms },
         .clipboard_policy=clipboard_policy,
         .supported_caps = MD_HOST_ACCESS_CAPS & (no_input ? ~MD_CAP_INPUT : MD_HOST_ACCESS_CAPS),
     };
@@ -1967,8 +2005,9 @@ static int host_run(int argc, char **argv) {
         md_fips_rendezvous_describe(&meeting, meeting_text, sizeof(meeting_text));
         if (met == MD_FIPS_RENDEZVOUS_FAILED && !fips_config) {
             /* The built-in configuration has no other way to meet anyone. */
-            fprintf(stderr, "ERROR: embedded FIPS node cannot be found by clients: %s\n", meeting_text);
-            goto signaling_failed;
+            fprintf(stderr, "WARNING: embedded FIPS rendezvous degraded; correct relay configuration and restart: %s\n",
+                    meeting_text);
+            ctx.route.embedded_unavailable = true;
         } else if (md_fips_rendezvous_reachable(&meeting)) {
             printf("host: FIPS node rendezvous: %s\n", meeting_text);
         } else if (met == MD_FIPS_RENDEZVOUS_FAILED) {
@@ -2029,41 +2068,24 @@ static int host_run(int argc, char **argv) {
 
             /* Only live (post-EOSE) requests are answered; announce readiness
              * at the catch-up -> live boundary, not before it. */
-            if (md_nostr_wait_history(nostr, 10000) != 0) {
+            bool history_ready = md_nostr_wait_history(nostr, 10000) == 0;
+            if (!history_ready) {
                 char *pending = md_nostr_pending_history_relays(nostr);
                 fprintf(stderr, "host: WARNING: relay history catch-up (EOSE) not "
-                        "confirmed; answering live session requests only%s%s\n",
+                        "confirmed; waiting for live delivery%s%s\n",
                         pending ? "; still pending: " : "", pending ? pending : "");
                 free(pending);
             }
 
-            md_host_access_lifecycle(&access, managed, "waiting");
-            md_host_lifecycle_event("waiting", 0);
-            printf("host: nostr bridge ready, waiting for session requests...\n");
+            const char *state = ctx.route.embedded_unavailable ? "degraded" : "waiting";
+            md_host_access_lifecycle(&access, managed, state);
+            md_host_lifecycle_event(state, 0);
+            if (history_ready && !ctx.route.embedded_unavailable)
+                printf("host: nostr bridge ready, waiting for session requests...\n");
 
             while (host_wait_request(&ctx) &&
                 (!account.binding || md_account_binding_is_current(account.binding))) {
-                if (fips_npub && !fips_embedded) {
-                    printf("host: waiting for FIPS peer readiness for %.*s...\n",
-                           12, fips_npub);
-                    MdFipsPeerReadiness ready;
-                    MdFipsPeerReadinessState rstate = md_fips_control_wait_peer_ready(
-                        fips_control_socket, fips_npub, fips_ready_timeout_ms,
-                        MD_FIPS_CONTROL_DEFAULT_PEER_POLL_MS, &ready);
-                    if (rstate != MD_FIPS_PEER_READY) {
-                        if (rstate == MD_FIPS_PEER_NOT_FOUND)
-                            host_print_fips_setup_guidance(fips_npub, &ready);
-                        else
-                            fprintf(stderr, "ERROR: FIPS route not ready (%s): %s\n",
-                                    md_fips_peer_readiness_string(rstate), ready.detail);
-                        goto signaling_failed;
-                    }
-                    printf("host: FIPS peer ready: %s\n", ready.detail);
-                }
-
-                if (host_accept_fresh_request(&ctx, nostr, no_input) == 0) break;
-                host_reject_request(&ctx, ctx.pending_req.output[0] ? "output_unavailable" : ctx.pending_req.stream_tls ? "request_refused" : "tls_required");
-                host_rearm_request(&ctx);
+                if (host_prepare_request(&ctx, nostr, no_input)) break;
             }
         } else {
             if (fips_npub || account.binding) {
