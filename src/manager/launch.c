@@ -7,7 +7,7 @@
 struct MdManagerLaunch {
     int fd;
     guint source;
-    gboolean final, active;
+    gboolean final, active, retrying;
     MdManagerLaunchStatus status;
     gpointer data;
 };
@@ -18,33 +18,42 @@ static gboolean read_status(int fd, GIOCondition condition, gpointer data) {
     int rc = 1;
     /* Yield to GTK even if the child keeps its status socket readable. */
     for (unsigned i = 0; i < 32 && (rc = md_managed_launch_message_read(fd, &msg, true)) == 1; ++i) {
-        if (msg == MD_LAUNCH_ENDED && launch->active) {
-            launch->active = FALSE;
+        if (msg == MD_LAUNCH_CANCEL || msg == MD_LAUNCH_DISCONNECT) { errno = EPROTO; rc = -1; break; }
+        if (launch->active) {
+            if (msg == MD_LAUNCH_ENDED || (msg >= MD_LAUNCH_REVOKED && msg <= MD_LAUNCH_FIPS_UNAVAILABLE)) {
+                launch->active = FALSE;
+                launch->status(msg, launch->data);
+            } else if (msg == MD_LAUNCH_RETRYING && !launch->retrying) {
+                launch->retrying = TRUE;
+                launch->status(msg, launch->data);
+            } else if (msg == MD_LAUNCH_CONNECTED && launch->retrying) {
+                launch->retrying = FALSE;
+                launch->status(msg, launch->data);
+            }
+            continue;
+        }
+        if (launch->final) continue;
+        if (msg >= MD_LAUNCH_RELAY_AUTH && msg <= MD_LAUNCH_RELAY_REJECTED) {
             launch->status(msg, launch->data);
             continue;
         }
-        if (msg >= MD_LAUNCH_RELAY_AUTH) {
-            if (!launch->final) launch->status(msg, launch->data);
-            continue;
-        }
-        if (msg >= MD_LAUNCH_CANCEL) { errno = EPROTO; rc = -1; break; }
-        if (launch->final) continue;
+        if (msg > MD_LAUNCH_CANCELLED) { errno = EPROTO; rc = -1; break; }
         launch->final = msg >= MD_LAUNCH_CONNECTED;
         launch->active = msg == MD_LAUNCH_CONNECTED;
         launch->status(msg, launch->data);
     }
     if (rc == 1 || (rc < 0 && errno == EAGAIN && !(condition & (G_IO_HUP | G_IO_ERR | G_IO_NVAL))))
         return G_SOURCE_CONTINUE;
+    gboolean mismatch = rc < 0 && errno == EPROTONOSUPPORT;
     launch->source = 0;
     close(launch->fd);
     launch->fd = -1;
-    if (launch->active) {
+    if (launch->active || !launch->final) {
+        MdLaunchMessage end = mismatch ? MD_LAUNCH_VERSION_MISMATCH :
+            launch->active ? MD_LAUNCH_ENDED : MD_LAUNCH_FAILED;
         launch->active = FALSE;
-        launch->status(MD_LAUNCH_ENDED, launch->data);
-    }
-    if (!launch->final) {
         launch->final = TRUE;
-        launch->status(MD_LAUNCH_FAILED, launch->data);
+        launch->status(end, launch->data);
     }
     return G_SOURCE_REMOVE;
 }

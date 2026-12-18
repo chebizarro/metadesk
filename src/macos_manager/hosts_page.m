@@ -1123,7 +1123,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
 }
 - (void)progress:(MdLaunchMessage)m key:(NSString *)key owner:(NSString *)owner generation:(NSUInteger)generation {
     if (self.closing || !_launch || generation != _launchGeneration) return;
-    if (m >= MD_LAUNCH_RELAY_AUTH) {
+    if (m >= MD_LAUNCH_RELAY_AUTH && m <= MD_LAUNCH_RELAY_REJECTED) {
         NSString *reason = MDHostLaunchDiagnostic(m);
         if (reason.length) {
             _diagnosticText = _diagnosticText.length ? [@[_diagnosticText, reason] componentsJoinedByString:@" "] : reason;
@@ -1139,11 +1139,13 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
         } });
     }
     MDStatusKind kind = MDStatusWorking;
-    if (m == MD_LAUNCH_CONNECTED) { _control.title = @"Disconnect"; _diagnosticText = nil; kind = MDStatusOK; }
-    else if (m >= MD_LAUNCH_FAILED) {
+    if (m == MD_LAUNCH_CONNECTED || m == MD_LAUNCH_RETRYING) {
+        _control.title = @"Disconnect"; _diagnosticText = nil;
+        kind = m == MD_LAUNCH_CONNECTED ? MDStatusOK : MDStatusWorking;
+    } else if (m >= MD_LAUNCH_FAILED) {
         _launched = NO; [_launch close:nil]; _launch = nil;
         if (m != MD_LAUNCH_FAILED) _diagnosticText = nil;
-        kind = m == MD_LAUNCH_FAILED ? MDStatusError : MDStatusInfo;
+        kind = m == MD_LAUNCH_FAILED || m == MD_LAUNCH_VERSION_MISMATCH ? MDStatusError : MDStatusInfo;
     }
     [self showConnection:phase kind:kind];
     if (m <= MD_LAUNCH_CONNECTED) _phase = m;
