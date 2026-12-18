@@ -1800,7 +1800,10 @@ static void test_acl_migration_fences(const char **urls, const char *a, const ch
         char *base = acl_event_json(&s, t + phase * 2, ACL_D ACL_GRANT_A, a, b);
         char *public = acl_rewrap(&s, base, true, false, false, false);
         acl_deliver(&s, 0, public); free(base); free(public);
-        base = acl_event_json(&s, t + phase * 2 + 1, ACL_D ACL_GRANT_A, a, b);
+        /* Before publish any base advance conflicts; after EVENT, the
+         * intervening event must actually outrank the acknowledged edit. */
+        int64_t replacement = phase == 2 ? time(NULL) + 60 : t + phase * 2 + 1;
+        base = acl_event_json(&s, replacement, ACL_D ACL_GRANT_A, a, b);
         /* Public replacement requires no signer, so it can arrive while a
          * serialized external encrypt/sign call is held by the fixture. */
         public = acl_rewrap(&s, base, true, false, false, false); free(base);

@@ -75,7 +75,7 @@ until its thread has exited, including cancellation-before-syscall races.
   mode 0600 is not Windows ACL validation. NIP-98 authorization remains available
   and its applicable private tests pass. A native test checks bearer configuration
   fails closed. No token-file validation is silently bypassed.
-- Windows FIPS control remains unsupported (`md-m1we`), unchanged by this port.
+- The original L9 port did not qualify Windows FIPS control. The later loopback transport and its limits are described below.
 - Unix fork/signal process fixtures are not Windows tests. Native framing,
   EOF, blocked/partial input shutdown, broken/stalled output, descriptor reuse
   and handle ownership are covered by dedicated Windows tests instead.
@@ -332,6 +332,32 @@ and the corresponding `-Dnostrc_build_dir=.../_build`, then compiled and ran
 `-Dnostrc_root=/home/bizarro/nostrc-master`, corresponding `_build`, and `-j2`.
 Those dependency trees were read-only; L9 used no containers or live PipeWire
 resources and did not modify L10's work.
+
+## Windows loopback session and FIPS control
+
+For the native session gate, build `nostr_nip46_core` and `nip04` in the
+same pinned nostrc build as the other libraries, and add `-Dsigner_nip46=true`
+to the Metadesk setup. This is a test profile; the compile-only packaging
+profile does not run it. With the nostrc runtime DLL directory on `PATH`, run:
+
+```sh
+meson test -C metadesk/build-product --print-errorlogs \
+  'Windows host/client loopback recovery' 'TCP stream transport' \
+  'FIPS control socket client seam'
+```
+
+The session gate uses two disposable NIP-46 signers and a private relay, then
+observes bidirectional post-bind traffic, TCP loss and silent loss without
+closing the proxy sockets. Both binaries stay up and bind fresh sessions.
+It does not use desktop capture, input, FIPS, or the Windows management pipe.
+
+For Windows daemon control, the default endpoint is `127.0.0.1:21210`.
+`--fips-control PORT` takes the numeric `node.control.socket_path` configured
+in fipsd, not an address or hostname. The endpoint has no ACL or daemon
+authentication; the answers are routing and diagnostic hints. The normal
+account check, pinned TLS and one-use session bind remain required. The
+control test uses a fixture; a live two-daemon control readiness check without
+TUN is separate and does not establish mesh TCP delivery or native streaming.
 
 ## Interactive host capture
 

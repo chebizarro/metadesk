@@ -229,6 +229,20 @@ static void caps_text(uint32_t caps, char out[64]) {
     if (caps & MD_CAP_CLIPBOARD) strcat(out,"clipboard,");
     size_t n = strlen(out); if (n) out[n-1] = 0;
 }
+typedef struct {
+    MdHostAccess *access;
+    const MdHostRequest *claim;
+    int result;
+} RememberCommit;
+
+static void remember_committed(const MdNostrAclView *policy, void *data) {
+    RememberCommit *commit = data;
+    const MdHostRequest *q = commit->claim;
+    uint32_t grant = policy->grant(policy->policy, q->peer);
+    commit->result = md_host_access_remembered(commit->access, q,
+        policy->loaded && (grant & q->granted) == q->granted, (int64_t)time(NULL));
+}
+
 static const char *dispatch(MdManagementIpc *s, cJSON *j) {
     if (!schema(j)) return "invalid";
     const char *method = str(j,"method");
@@ -266,9 +280,7 @@ static const char *dispatch(MdManagementIpc *s, cJSON *j) {
         char caps[64]; caps_text((uint32_t)bits,caps); if (!bits) strcpy(caps,"none");
         int rc = md_nostr_allowlist_edit_version(s->nostr,peer,remove ? NULL : caps,version);
         if (rc) return rc == -2 ? "conflict" : "publish_failed";
-        /* A changed remembered grant applies to future requests, not a silent
-         * mid-stream elevation/downgrade. End existing authority on every edit. */
-        md_host_access_revoke_peer(s->access,peer);
+        /* The acknowledged winner already projected while allowlist_mu was held. */
     } else if (!strcmp(method,"session.kick")) {
         const char *id = str(j,"session_id");
         if (!id || cJSON_GetArraySize(j) != 5) return "invalid";
@@ -289,9 +301,12 @@ static const char *dispatch(MdManagementIpc *s, cJSON *j) {
                                   (int64_t)time(NULL),&q)) return "conflict";
         if (save) {
             char caps[64]; caps_text(q.granted,caps);
-            bool published = md_nostr_allowlist_add(s->nostr,q.peer,caps) == 0;
-            if (md_host_access_remembered(s->access,&q,published,(int64_t)time(NULL)))
-                return published ? "cancelled_or_expired_after_publish" : "publish_failed";
+            RememberCommit commit = { .access = s->access, .claim = &q, .result = -1 };
+            if (md_nostr_allowlist_add_committed(s->nostr,q.peer,caps,remember_committed,&commit)) {
+                md_host_access_remembered(s->access,&q,false,(int64_t)time(NULL));
+                return "publish_failed";
+            }
+            if (commit.result) return "cancelled_or_expired_after_publish";
         }
         if (!approve && s->nostr) {
             MdSessionReject reject = {0};

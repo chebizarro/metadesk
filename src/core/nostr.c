@@ -208,8 +208,10 @@ static bool owns_host(MdNostr *n) {
 }
 static void owner_revoked(void *data) {
     MdNostr *n = data;
-    md_nostr_stop(n);
+    /* The binding is already invalid. Wake its transport owner before
+     * waiting for relay publication workers to drain. */
     if (n->cbs.on_owner_revoked) n->cbs.on_owner_revoked(n->cbs.owner_userdata);
+    md_nostr_stop(n);
 }
 
 static void operation_end(MdNostr *n) {
@@ -1120,6 +1122,56 @@ static bool allowlist_from_event(MdNostr *n, NostrEvent *ev, NostrList **out,
     return true;
 }
 
+static uint32_t entry_grant(const NostrList *list, const char *pk);
+
+static uint32_t projected_grant(const void *policy, const char *peer) {
+    return entry_grant(policy, peer);
+}
+
+/* Caller holds allowlist_mu. Readiness must never masquerade as a winner. */
+static MdNostrAclView acl_view(MdNostr *n) {
+    return (MdNostrAclView){ .version = n->acl_version,
+        .loaded = n->acl_state == MD_NOSTR_ACL_LOADED,
+        .grant = projected_grant,
+        .policy = n->acl_decode_failed || n->acl_review_required ? NULL : n->allowlist };
+}
+
+static bool acl_newer(MdNostr *n, int64_t created, const char *id) {
+    return !n->acl_id[0] || created > n->acl_created_at ||
+        (created == n->acl_created_at && strcmp(id, n->acl_id) < 0);
+}
+
+static void acl_apply(MdNostr *n, NostrList *list, cJSON *unknown, bool review, bool failed,
+                      int64_t created, const char *id, MdNostrAclVisit commit, void *data) {
+    nostr_nip51_list_free(n->allowlist);
+    cJSON_Delete(n->acl_private_unknown);
+    n->allowlist = list;
+    n->acl_private_unknown = unknown;
+    n->acl_review_required = review;
+    n->acl_decode_failed = failed;
+    n->acl_created_at = created;
+    memcpy(n->acl_id, id, sizeof(n->acl_id));
+    n->acl_version++;
+    MdNostrAclView view = acl_view(n);
+    if (n->cbs.on_acl_winner) n->cbs.on_acl_winner(&view, n->cbs.acl_userdata);
+    if (commit) commit(&view, data);
+    pthread_cond_broadcast(&n->allowlist_cv);
+}
+
+int md_nostr_with_host_acl(MdNostr *n, MdNostrAclVisit visit, void *data) {
+    if (!visit || !owns_host(n) || !operation_begin(n)) return -1;
+    pthread_mutex_lock(&n->allowlist_mu);
+    int rc = -1;
+    if (!is_stopped(n)) {
+        MdNostrAclView view = acl_view(n);
+        visit(&view, data);
+        rc = 0;
+    }
+    pthread_mutex_unlock(&n->allowlist_mu);
+    operation_end(n);
+    return rc;
+}
+
 /* ── Event middleware ─────────────────────────────────────────
  * nostrc's NostrSimplePool invokes the event_middleware callback
  * for every incoming event across all subscriptions. We route
@@ -1201,20 +1253,9 @@ static void handle_incoming_event(NostrIncomingEvent *incoming,
             for (size_t i = 0; i < n->acl_unconfirmed_count; i++)
                 if (!strcmp(n->acl_unconfirmed[i], canon)) pending = true;
             int64_t created = nostr_event_get_created_at(ev);
-            bool newer = !n->acl_id[0] || created > n->acl_created_at ||
-                (created == n->acl_created_at && strcmp(canon, n->acl_id) < 0);
-            if (newer && !pending) {
-                nostr_nip51_list_free(n->allowlist);
-                n->allowlist = list;
-                cJSON_Delete(n->acl_private_unknown);
-                n->acl_private_unknown = unknown; unknown = NULL;
-                n->acl_review_required = review;
-                n->acl_decode_failed = failed;
-                list = NULL;
-                n->acl_created_at = created;
-                memcpy(n->acl_id, canon, sizeof(n->acl_id));
-                n->acl_version++;
-                pthread_cond_broadcast(&n->allowlist_cv);
+            if (!pending && acl_newer(n, created, canon) && !is_stopped(n)) {
+                acl_apply(n, list, unknown, review, failed, created, canon, NULL, NULL);
+                list = NULL; unknown = NULL;
             }
             pthread_mutex_unlock(&n->allowlist_mu);
             nostr_nip51_list_free(list);
@@ -2552,7 +2593,7 @@ static int refresh_allowlist(MdNostr *n) {
 }
 
 /* No signer calls under allowlist_mu: external signers may block. The edit
- * reservation and version fence cover encryption, signing and publish together. */
+ * reservation serializes local edits; the version fence is checked before publish. */
 static NostrEvent *build_allowlist_event(MdNostr *n, const NostrList *list,
                                         int64_t created, cJSON *items) {
     bool ok = items != NULL;
@@ -2575,7 +2616,8 @@ static NostrEvent *build_allowlist_event(MdNostr *n, const NostrList *list,
 }
 
 static int allowlist_edit(MdNostr *n, const char *pk, const char *caps, bool add,
-                           const MdAllowlistEntry *confirmed, size_t count, bool migrate, const uint64_t *expected) {
+                           const MdAllowlistEntry *confirmed, size_t count, bool migrate, const uint64_t *expected,
+                           MdNostrAclVisit commit, void *data) {
     if (!n || !n->signer || (!migrate && (!pk || strlen(pk) != 64 ||
         strspn(pk, "0123456789abcdef") != 64))) return -1;
 
@@ -2647,7 +2689,12 @@ static int allowlist_edit(MdNostr *n, const char *pk, const char *caps, bool add
     }
     if (!migrate && ((!add && !members && !scopes) || (add && members &&
         (!caps || (members == 1 && scopes == 1 && same))))) {
-        /* Omitted caps preserves existing policy; explicit caps is an upsert. */
+        /* No EVENT is needed, but a Remember claim still completes against
+         * this exact already-winning policy. */
+        if (commit) {
+            MdNostrAclView view = acl_view(n);
+            commit(&view, data);
+        }
         pthread_mutex_unlock(&n->allowlist_mu);
         return 0;
     }
@@ -2688,12 +2735,10 @@ static int allowlist_edit(MdNostr *n, const char *pk, const char *caps, bool add
     }
     if (built) n->acl_editing = true;
     pthread_mutex_unlock(&n->allowlist_mu);
-    if (built) {
-        ev = build_allowlist_event(n, candidate, created, private_items); /* consumes items */
-        private_items = NULL;
-    }
-    cJSON_Delete(private_items);
+    if (built)
+        ev = build_allowlist_event(n, candidate, created, cJSON_Duplicate(private_items, true));
     if (!ev) {
+        cJSON_Delete(private_items);
         nostr_nip51_list_free(candidate);
         if (built) {
             pthread_mutex_lock(&n->allowlist_mu);
@@ -2708,7 +2753,7 @@ static int allowlist_edit(MdNostr *n, const char *pk, const char *caps, bool add
     char id[65];
     if (signed_ev && nostr_event_compute_id(signed_ev, id) == NOSTR_EVENT_VALIDATION_OK) {
         pthread_mutex_lock(&n->allowlist_mu);
-        bool current = version == n->acl_version && n->acl_state == MD_NOSTR_ACL_LOADED;
+        bool current = version == n->acl_version && n->acl_state == MD_NOSTR_ACL_LOADED && !is_stopped(n);
         size_t slot = n->acl_unconfirmed_count;
         if (current) {
             memcpy(n->acl_unconfirmed[slot], id, 65);
@@ -2719,23 +2764,23 @@ static int allowlist_edit(MdNostr *n, const char *pk, const char *caps, bool add
             test_point(n, MD_NOSTR_TEST_ALLOWLIST_SIGNED);
             ret = publish_all(n, signed_ev);
             pthread_mutex_lock(&n->allowlist_mu);
-            if (ret == 0 && version == n->acl_version &&
-                n->acl_state == MD_NOSTR_ACL_LOADED && !is_stopped(n)) {
-                nostr_nip51_list_free(n->allowlist);
-                n->allowlist = candidate;
-                n->acl_review_required = n->acl_decode_failed = false;
-                candidate = NULL;
-                n->acl_created_at = nostr_event_get_created_at(signed_ev);
-                memcpy(n->acl_id, id, 65);
-                n->acl_version++;
-                pthread_cond_broadcast(&n->allowlist_cv);
-                /* Only this edit can append while acl_editing is true. */
+            if (ret == 0) {
+                /* A positive OK releases the reflection quarantine. After
+                 * publish an intervening EVENT cannot undo the write; use the
+                 * same replaceable ordering as incoming events. */
                 n->acl_unconfirmed_count--;
-            } else ret = -1;
+                created = nostr_event_get_created_at(signed_ev);
+                if (is_stopped(n)) ret = -1;
+                else if (acl_newer(n, created, id)) {
+                    acl_apply(n, candidate, private_items, false, false, created, id, commit, data);
+                    candidate = NULL; private_items = NULL;
+                } else ret = expected ? -2 : -1;
+            }
             pthread_mutex_unlock(&n->allowlist_mu);
         }
     }
     nostr_event_free(signed_ev);
+    cJSON_Delete(private_items);
     nostr_nip51_list_free(candidate);
     pthread_mutex_lock(&n->allowlist_mu);
     n->acl_editing = false;
@@ -2743,11 +2788,8 @@ static int allowlist_edit(MdNostr *n, const char *pk, const char *caps, bool add
     return ret;
 }
 
-static int allowlist_add(MdNostr *n, const char *pk, const char *caps) {
-    return allowlist_edit(n, pk, caps, true, NULL, 0, false, NULL);
-}
 static int allowlist_remove(MdNostr *n, const char *pk) {
-    return allowlist_edit(n, pk, NULL, false, NULL, 0, false, NULL);
+    return allowlist_edit(n, pk, NULL, false, NULL, 0, false, NULL, NULL, NULL);
 }
 
 static int allowlist_count(const MdNostr *n) {
@@ -2790,7 +2832,7 @@ static int allowlist_get_entry(const MdNostr *n, int index,
 
 int md_nostr_allowlist_migrate(MdNostr *n, const MdAllowlistEntry *confirmed, size_t count) {
     if (!owns_host(n) || !operation_begin(n)) return -1;
-    int ret = allowlist_edit(n, NULL, NULL, false, confirmed, count, true, NULL);
+    int ret = allowlist_edit(n, NULL, NULL, false, confirmed, count, true, NULL, NULL, NULL);
     if (is_stopped(n)) ret = -1;
     operation_end(n);
     return ret;
@@ -2836,7 +2878,7 @@ int md_nostr_allowlist_snapshot(MdNostr *n, MdAllowlistEntry **entries, size_t *
 }
 int md_nostr_allowlist_edit_version(MdNostr *n, const char *pk, const char *caps, uint64_t version) {
     if (!owns_host(n) || !operation_begin(n)) return -1;
-    int ret = allowlist_edit(n, pk, caps, caps != NULL, NULL, 0, false, &version);
+    int ret = allowlist_edit(n, pk, caps, caps != NULL, NULL, 0, false, &version, NULL, NULL);
     if (is_stopped(n)) ret = -1;
     operation_end(n);
     return ret;
@@ -2935,12 +2977,17 @@ int md_nostr_publish_signed_json(MdNostr *n, const char *json) {
 
 /* ── Generic event publishing ────────────────────────────────── */
 
-int md_nostr_allowlist_add(MdNostr *n, const char *pk, const char *caps) {
+int md_nostr_allowlist_add_committed(MdNostr *n, const char *pk, const char *caps,
+                                     MdNostrAclVisit commit, void *data) {
     if (!owns_host(n) || !operation_begin(n)) return -1;
-    int ret = allowlist_add(n, pk, caps);
+    int ret = allowlist_edit(n, pk, caps, true, NULL, 0, false, NULL, commit, data);
     if (is_stopped(n)) ret = -1;
     operation_end(n);
     return ret;
+}
+
+int md_nostr_allowlist_add(MdNostr *n, const char *pk, const char *caps) {
+    return md_nostr_allowlist_add_committed(n, pk, caps, NULL, NULL);
 }
 
 int md_nostr_allowlist_remove(MdNostr *n, const char *pk) {

@@ -28,7 +28,7 @@ The commands subscribe to history, awaiting real EOSE/CLOSED/connection failure;
 they do not sleep, poll, or infer completeness from elapsed time. A relay that
 never supplies a history boundary can leave a command waiting; interrupt it to
 abort. Edits preserve other members and use the core's staged publish: success
-requires a positive relay OK and an unchanged base version. Omitting caps preserves existing membership/policy; explicit caps upserts by
+requires an unchanged base before publication, a positive relay `OK`, and an event that still wins replaceable ordering when acknowledged. Omitting caps preserves existing membership/policy; explicit caps upserts by
 public key, replacing all of that principal's membership/scope records. Identical
 valid grants and absent removals are idempotent no-ops. On a failure, reread the relay list
 before retrying: a relay may have stored an event even if its acknowledgement was
@@ -155,8 +155,8 @@ Unreadable private content cannot be migrated, because its membership cannot
 be reviewed.
 
 Migration stages and encrypts a replacement with **no public client tags**.
-The source remains the enforced/cache policy until positive relay `OK` and an
-unchanged-base version check; `OK false`, signer failure, stop or conflict
+The migration does not change enforced policy until positive relay `OK` and
+only commits if its event wins replaceable ordering. `OK false`, signer failure, stop or conflict
 reports failure without committing the candidate locally. NIP-42 AUTH and
 CLOSED handling remain in the existing relay session path. One positive OK
 suffices, not a relay quorum. A lost OK or concurrent edit may still have
@@ -174,8 +174,12 @@ invalid so unrelated edits cannot normalize them into authorization. Newest
 replaceable ordering, fail-closed readiness and positive-OK staged publication
 apply to private grants exactly as before.
 
-Grant changes/removal affect the **next session acceptance**, not an active
-stream. Dynamic revocation/renegotiation remains P3.8 work.
+A winning removal, zero grant, or unreadable or review-only policy invalidates
+remembered negotiations and disconnects active remembered sessions. A nonzero
+reduction aborts an in-flight negotiation or disconnects a bound client; there
+is no live grant update on the wire. An increase never widens a bound session.
+Relay unavailability denies new remembered admissions, but does not revoke a
+bound session by itself. Allow Once is independent of remembered policy.
 
 The same list can also authorize NIP-98 MCP HTTP agents: run the host with
 `--mcp-http --mcp-allow-host-list`, and an `agent` grant admits that npub live,

@@ -10,6 +10,7 @@
 
 #include "fips_control.h"
 #include "md_time.h"
+#include "md_socket.h"
 
 #include <errno.h>
 #include <stdbool.h>
@@ -38,6 +39,20 @@ static char *md_fc_strdup(const char *s)
     return copy;
 }
 
+#ifdef _WIN32
+static unsigned md_fc_control_port(const char *text)
+{
+    unsigned port = 0;
+    if (*text == '+') text++;
+    for (; *text; text++) {
+        if (*text < '0' || *text > '9') return 0;
+        port = port * 10 + (unsigned)(*text - '0');
+        if (port > 65535) return 0;
+    }
+    return port;
+}
+#endif
+
 static int md_fc_copy_path(const char *src, char *out, size_t out_len)
 {
     if (!src || !out || out_len == 0) return -1;
@@ -46,6 +61,7 @@ static int md_fc_copy_path(const char *src, char *out, size_t out_len)
     return 0;
 }
 
+#ifndef _WIN32
 static int md_fc_join_path(const char *dir, const char *suffix,
                            char *out, size_t out_len)
 {
@@ -54,6 +70,8 @@ static int md_fc_join_path(const char *dir, const char *suffix,
     if (n < 0 || (size_t)n >= out_len) return -1;
     return 0;
 }
+
+#endif
 
 void md_fips_control_response_init(MdFipsControlResponse *resp)
 {
@@ -291,7 +309,9 @@ static void md_fc_sleep_ms(uint32_t ms)
 {
     if (ms == 0) return;
 #if defined(_WIN32)
-    (void)ms;
+    uint64_t end = md_now_ms() + ms;
+    for (uint64_t now = md_now_ms(); now < end; now = md_now_ms())
+        Sleep((DWORD)(end - now));
 #else
     struct timespec ts;
     ts.tv_sec = ms / 1000u;
@@ -430,8 +450,12 @@ int md_fips_control_resolve_socket_path(const char *socket_override,
 {
     if (!out || out_len == 0) return -1;
 
-    if (socket_override && socket_override[0] != '\0')
+    if (socket_override && socket_override[0] != '\0') {
+#ifdef _WIN32
+        if (!md_fc_control_port(socket_override)) return -1;
+#endif
         return md_fc_copy_path(socket_override, out, out_len);
+    }
 
 #ifndef _WIN32
     struct stat st;
@@ -450,7 +474,7 @@ int md_fips_control_resolve_socket_path(const char *socket_override,
 
     return md_fc_copy_path(MD_FIPS_CONTROL_TMP_SOCKET, out, out_len);
 #else
-    return -1;
+    return md_fc_copy_path("21210", out, out_len);
 #endif
 }
 
@@ -591,7 +615,6 @@ static char *md_fc_build_request_json(const char *command, const cJSON *params,
     return line;
 }
 
-#ifndef _WIN32
 static uint64_t md_fc_deadline_ms(uint32_t timeout_ms)
 {
     if (timeout_ms == 0) timeout_ms = MD_FIPS_CONTROL_DEFAULT_TIMEOUT_MS;
@@ -607,6 +630,7 @@ static int md_fc_remaining_poll_ms(uint64_t deadline_ms)
     return (int)remaining;
 }
 
+#ifndef _WIN32
 static int md_fc_make_socket_nonblocking(int fd)
 {
     int flags = fcntl(fd, F_GETFL, 0);
@@ -681,22 +705,74 @@ static int md_fc_connect_unix(const char *path, uint64_t deadline_ms,
     return fd;
 }
 
-static ssize_t md_fc_send(int fd, const char *buf, size_t len)
+#else
+static MdSocket md_fc_connect_loopback(const char *port, uint64_t deadline_ms,
+                                       char *errbuf, size_t errbuf_len)
+{
+    MdSocket fd = md_socket_open(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd < 0) goto failure;
+
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((uint16_t)md_fc_control_port(port));
+    if (md_socket_nonblocking(fd, true) < 0) goto failure;
+    if (md_socket_connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0)
+        return fd;
+    if (errno != EINPROGRESS) goto failure;
+
+    /* Winsock reports a failed nonblocking connect in the exception set. */
+    for (;;) {
+        int remain = md_fc_remaining_poll_ms(deadline_ms);
+        if (!remain) {
+            errno = ETIMEDOUT;
+            goto failure;
+        }
+        struct timeval timeout = {remain / 1000, (remain % 1000) * 1000};
+        fd_set writes, errors;
+        FD_ZERO(&writes);
+        FD_ZERO(&errors);
+        FD_SET((SOCKET)fd, &writes);
+        FD_SET((SOCKET)fd, &errors);
+        int rc = select(0, NULL, &writes, &errors, &timeout);
+        if (rc == SOCKET_ERROR && WSAGetLastError() == WSAEINTR) continue;
+        if (rc <= 0) {
+            errno = rc == 0 ? ETIMEDOUT : EIO;
+            goto failure;
+        }
+        int error = 0;
+        socklen_t len = sizeof(error);
+        if (md_socket_getopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) < 0)
+            goto failure;
+        if (!error && FD_ISSET((SOCKET)fd, &writes)) return fd;
+        errno = error == WSAECONNREFUSED ? ECONNREFUSED : EIO;
+        goto failure;
+    }
+
+failure:
+    snprintf(errbuf, errbuf_len, "connect 127.0.0.1:%s: %s", port, strerror(errno));
+    if (fd >= 0) md_socket_close(fd);
+    return -1;
+}
+#endif
+
+static ssize_t md_fc_send(MdSocket fd, const char *buf, size_t len)
 {
 #ifdef MSG_NOSIGNAL
-    return send(fd, buf, len, MSG_NOSIGNAL);
+    return md_socket_send(fd, buf, len, MSG_NOSIGNAL);
 #else
-    return write(fd, buf, len);
+    return md_socket_send(fd, buf, len, 0);
 #endif
 }
 
-static int md_fc_write_all(int fd, const char *buf, size_t len,
+static int md_fc_write_all(MdSocket fd, const char *buf, size_t len,
                            uint64_t deadline_ms, char *errbuf, size_t errbuf_len)
 {
     size_t off = 0;
     while (off < len) {
-        struct pollfd pfd = { .fd = fd, .events = POLLOUT };
-        int ret = poll(&pfd, 1, md_fc_remaining_poll_ms(deadline_ms));
+        MdPollFd pfd = { .fd = fd, .events = POLLOUT };
+        int remaining = md_fc_remaining_poll_ms(deadline_ms);
+        int ret = remaining ? md_socket_poll(&pfd, 1, remaining) : 0;
         if (ret == 0) {
             snprintf(errbuf, errbuf_len, "write timeout");
             return -1;
@@ -723,7 +799,7 @@ static int md_fc_write_all(int fd, const char *buf, size_t len,
     return 0;
 }
 
-static char *md_fc_read_line(int fd, uint64_t deadline_ms,
+static char *md_fc_read_line(MdSocket fd, uint64_t deadline_ms,
                              char *errbuf, size_t errbuf_len)
 {
     size_t cap = 4096;
@@ -735,8 +811,9 @@ static char *md_fc_read_line(int fd, uint64_t deadline_ms,
     }
 
     for (;;) {
-        struct pollfd pfd = { .fd = fd, .events = POLLIN };
-        int ret = poll(&pfd, 1, md_fc_remaining_poll_ms(deadline_ms));
+        MdPollFd pfd = { .fd = fd, .events = POLLIN };
+        int remaining = md_fc_remaining_poll_ms(deadline_ms);
+        int ret = remaining ? md_socket_poll(&pfd, 1, remaining) : 0;
         if (ret == 0) {
             snprintf(errbuf, errbuf_len, "read timeout");
             free(buf);
@@ -750,7 +827,7 @@ static char *md_fc_read_line(int fd, uint64_t deadline_ms,
         }
 
         char tmp[512];
-        ssize_t n = read(fd, tmp, sizeof(tmp));
+        ssize_t n = md_socket_recv(fd, tmp, sizeof(tmp), 0);
         if (n < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
                 continue;
@@ -796,11 +873,15 @@ static char *md_fc_read_line(int fd, uint64_t deadline_ms,
                 return buf;
             }
 
+            if (tmp[i] == '\0') {
+                snprintf(errbuf, errbuf_len, "daemon response contains NUL");
+                free(buf);
+                return NULL;
+            }
             buf[len++] = tmp[i];
         }
     }
 }
-#endif /* !_WIN32 */
 
 MdFipsControlResult md_fips_control_request(const char *socket_override,
                                             const char *command,
@@ -820,14 +901,15 @@ MdFipsControlResult md_fips_control_request(const char *socket_override,
     char *request = md_fc_build_request_json(command, params, resp);
     if (!request) return resp->result;
 
-#ifdef _WIN32
-    free(request);
-    return md_fc_set_result(resp, MD_FIPS_CONTROL_UNSUPPORTED, path,
-                            "FIPS control socket client is only implemented for Linux/macOS");
-#else
     char errbuf[256] = {0};
     uint64_t deadline_ms = md_fc_deadline_ms(timeout_ms);
-    int fd = md_fc_connect_unix(path, deadline_ms, errbuf, sizeof(errbuf));
+#ifdef _WIN32
+    /* No ACL or server authentication: replies are routing hints only.
+     * Pinned TLS and the authenticated session bind remain authoritative. */
+    MdSocket fd = md_fc_connect_loopback(path, deadline_ms, errbuf, sizeof(errbuf));
+#else
+    MdSocket fd = md_fc_connect_unix(path, deadline_ms, errbuf, sizeof(errbuf));
+#endif
     if (fd < 0) {
         free(request);
         return md_fc_set_result(resp, MD_FIPS_CONTROL_DAEMON_UNAVAILABLE, path,
@@ -839,14 +921,14 @@ MdFipsControlResult md_fips_control_request(const char *socket_override,
                         errbuf, sizeof(errbuf)) < 0) {
         result = md_fc_set_result(resp, MD_FIPS_CONTROL_DAEMON_UNAVAILABLE, path,
                                   "%s", errbuf[0] ? errbuf : "write failed");
-        close(fd);
+        md_socket_close(fd);
         free(request);
         return result;
     }
     free(request);
 
     char *line = md_fc_read_line(fd, deadline_ms, errbuf, sizeof(errbuf));
-    close(fd);
+    md_socket_close(fd);
     if (!line) {
         return md_fc_set_result(resp, MD_FIPS_CONTROL_DAEMON_UNAVAILABLE, path,
                                 "%s", errbuf[0] ? errbuf : "read failed");
@@ -856,5 +938,4 @@ MdFipsControlResult md_fips_control_request(const char *socket_override,
     resp->socket_path = md_fc_strdup(path);
     free(line);
     return result;
-#endif
 }

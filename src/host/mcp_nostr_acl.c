@@ -52,7 +52,7 @@ static void acl_notify(HostMcpAcl *acl) {
 
 static void acl_owner_revoked(void *userdata) {
     (void)userdata;
-    /* The bridge has already stopped itself: every live grant now denies. */
+    /* The binding is already invalid: every live grant now denies. */
     fprintf(stderr, "host[mcp]: host role changed; host-allowlist NIP-98 grants now deny\n");
 }
 

@@ -1,6 +1,7 @@
 #ifndef MD_HOST_ACCESS_H
 #define MD_HOST_ACCESS_H
 #include "session.h"
+#include "nostr.h"
 #include <pthread.h>
 #define MD_HOST_ACCESS_LIMIT 16
 #define MD_HOST_REMEMBERED_PRINCIPALS 4096
@@ -18,11 +19,12 @@ typedef enum {
 } MdHostAdmission;
 #define MD_HOST_ACCESS_CAPS (MD_CAP_VIDEO | MD_CAP_AGENT | MD_CAP_INPUT | MD_CAP_MONITOR | MD_CAP_CLIPBOARD)
 typedef enum { MD_HOST_PENDING, MD_HOST_REMEMBERING, MD_HOST_APPROVED } MdHostRequestState;
+typedef enum { MD_HOST_GRANT_NONE, MD_HOST_GRANT_ONCE, MD_HOST_GRANT_REMEMBERED } MdHostGrantSource;
 typedef struct {
     char peer[65];
     MdSessionRequest request;
     uint32_t granted;
-    bool human;
+    MdHostGrantSource source;
     MdHostRequestState state;
     uint64_t remember_claim; /* internal; never serialized */
 } MdHostRequest;
@@ -34,6 +36,9 @@ typedef struct {
     size_t count;
     MdHostRequest requests[MD_HOST_ACCESS_LIMIT];
     bool occupied, revoked;
+    bool legacy_reduced;
+    uint32_t ceiling;
+    uint64_t applied_acl_version;
     MdHostRequest active;
     char session_id[64];
 } MdHostAccessSnapshot;
@@ -42,6 +47,7 @@ typedef struct {
     pthread_cond_t changed;
     MdHostAccessSnapshot view;
     bool stopped;
+    uint64_t acl_version;
     MdHostPrincipal *remembered[MD_HOST_REMEMBERED_PRINCIPALS];
     struct { char peer[65]; MdHostReplayId replay; } attended[MD_HOST_ATTENDED_IDS];
     uint64_t busy_sent_ns[MD_HOST_BUSY_PER_SECOND];
@@ -82,8 +88,18 @@ MdHostAdmission md_host_access_auto(MdHostAccess *a, const char *peer, const MdS
 bool md_host_access_allow_busy_reply(MdHostAccess *a, const char *peer, uint64_t now_ns);
 bool md_host_access_take(MdHostAccess *a, int64_t now, MdHostRequest *out);
 bool md_host_access_valid(MdHostAccess *a, const char *request_id);
-void md_host_access_bound(MdHostAccess *a, const char *request_id, const char *session_id, uint32_t granted);
-void md_host_access_release(MdHostAccess *a);
+/* Production remembered admission/commit callers hold allowlist_mu. */
+void md_host_access_project(const MdNostrAclView *policy, void *access);
+bool md_host_access_prepare(MdHostAccess *a, const char *id, MdSession *session,
+                            MdSessionAccept *accept, bool loaded);
+bool md_host_access_bound(MdHostAccess *a, const char *id, MdSession *session,
+                          const uint8_t *proof, size_t len, bool loaded, uint64_t deadline_ms);
+bool md_host_access_permit(MdHostAccess *a, const char *id, uint32_t required);
+void md_host_access_release(MdHostAccess *a, const char *id);
+/* Joined connection watcher; done is initialized before launch and thereafter
+ * read/written only under the access mutex. No I/O in the wake path. */
+bool md_host_access_wait_invalid(MdHostAccess *a, const char *id, const bool *done);
+void md_host_access_cancel_wait(MdHostAccess *a, bool *done);
 void md_host_access_cancel(MdHostAccess *a, const char *peer, const char *id);
 void md_host_access_revoke_peer(MdHostAccess *a, const char *peer);
 int md_host_access_kick(MdHostAccess *a, const char *generation, uint64_t revision, const char *session_id);
