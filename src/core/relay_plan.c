@@ -241,23 +241,41 @@ MdRelayAuth md_relay_auth_from_json(const char *json) {
     return auth;
 }
 
-MdRelayAuth md_relay_probe_auth_until(const MdRelayTarget *target, uint64_t deadline_ns) {
+static char *relay_information_until(const MdRelayTarget *target, uint64_t deadline_ns,
+    bool (*cancelled)(void *), void *data) {
     bool explicit = target && (target->source == MD_RELAY_CONFIGURED || local_fixture(target->url));
     char *url = target ? relay_url(target->url, explicit, 0) : NULL;
-    if (!url) return MD_RELAY_AUTH_UNKNOWN;
+    if (!url) return NULL;
     char http[MD_RELAY_URL_MAX + 8];
     bool tls = !strncmp(url, "wss://", 6);
     snprintf(http, sizeof(http), "%s://%s", tls ? "https" : "http", url + (tls ? 6 : 5));
     free(url);
     /* Do not let an operator-approved local URL delegate trust via redirects. */
     uint64_t now = md_monotonic_ns();
-    if (now >= deadline_ns || deadline_ns - now < 1000000ULL) return MD_RELAY_AUTH_UNKNOWN;
+    if (now >= deadline_ns || deadline_ns - now < 1000000ULL) return NULL;
     uint64_t ms = (deadline_ns - now) / 1000000ULL;
-    char *json = md_discovery_http_get(http, "Accept: application/nostr+json", !explicit,
-                                      ms < 3000 ? (int)ms : 3000, NULL);
+    return md_discovery_http_get_cancellable(http, "Accept: application/nostr+json", !explicit,
+                                 ms < 3000 ? (int)ms : 3000, NULL, cancelled, data);
+}
+
+MdRelayAuth md_relay_probe_auth_until(const MdRelayTarget *target, uint64_t deadline_ns) {
+    char *json = relay_information_until(target, deadline_ns, NULL, NULL);
     MdRelayAuth auth = md_relay_auth_from_json(json);
     free(json);
     return auth;
+}
+
+bool md_relay_advertises_expiration(const MdRelayTarget *target, uint64_t deadline_ns,
+    bool (*cancelled)(void *), void *data) {
+    if (!target || target->source != MD_RELAY_CONFIGURED) return false;
+    char *json = relay_information_until(target, deadline_ns, cancelled, data);
+    RelayInformationDocument *info = json ? nostr_nip11_parse_info(json) : NULL;
+    bool supported = false;
+    if (info && info->supported_nips) for (int i = 0; i < info->supported_nips_count; ++i)
+        if (info->supported_nips[i] == 40) { supported = true; break; }
+    nostr_nip11_free_info(info);
+    free(json);
+    return supported;
 }
 
 MdRelayAuth md_relay_probe_auth(const MdRelayTarget *target) {

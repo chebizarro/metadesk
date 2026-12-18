@@ -5,6 +5,7 @@
 #import "identity_model.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <stdatomic.h>
+#include "host_presence.h"
 
 static NSTextField *Field(NSString *placeholder, NSString *value) {
     NSTextField *field = MDKeyField(placeholder, placeholder);
@@ -174,6 +175,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     [menu addItemWithTitle:@"Edit…" action:@selector(edit:) keyEquivalent:@""].target = self;
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:@"Copy Public Key" action:@selector(copyPublicKey:) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:@"Check Public Announcement…" action:@selector(checkAnnouncement:) keyEquivalent:@""].target = self;
     menu.delegate = self;
     table.menu = menu;
     return table;
@@ -220,6 +222,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     _actions.itemArray[0].image = [NSImage imageWithSystemSymbolName:@"ellipsis.circle" accessibilityDescription:@"More Actions"];
     for (NSArray *a in @[@[@"Import Hosts…", NSStringFromSelector(@selector(importHosts:))],
                          @[@"Export Hosts…", NSStringFromSelector(@selector(exportHosts:))], @[@"-", @""],
+                         @[@"Browse Public Announcements…", NSStringFromSelector(@selector(browseAnnouncements:))],
                          @[@"Address Book Relays…", NSStringFromSelector(@selector(editRelays:))]]) {
         if ([a[0] isEqual:@"-"]) { [_actions.menu addItem:NSMenuItem.separatorItem]; continue; }
         NSMenuItem *item = [_actions.menu addItemWithTitle:a[0] action:NSSelectorFromString(a[1]) keyEquivalent:@""];
@@ -652,6 +655,66 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     _detailNotes.toolTip = [row[@"notes"] length] ? row[@"notes"] : nil;
     _detailNotes.textColor = [row[@"notes"] length] ? NSColor.labelColor : NSColor.secondaryLabelColor;
 }
+- (void)publicAnnouncementsForAuthor:(NSString *)author {
+    NSString *urls = _savedBootstrap ?: @"";
+    NSUInteger generation = _generation;
+    [self note:@"Checking public announcements…" kind:MDStatusWorking];
+    [self run:^id(MDHostsWorker *worker) {
+        (void)worker;
+        MdRelayPlan plan = {0};
+        BOOL valid = YES;
+        for (NSString *url in [urls componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]) {
+            if (url.length && !md_relay_plan_add(&plan, url.UTF8String, MD_RELAY_CONFIGURED)) { valid = NO; break; }
+        }
+        MdPublicHosts result = {0};
+        if (valid) md_host_announcement_browse(&plan, author.UTF8String, &result);
+        md_relay_plan_clear(&plan);
+        return [NSData dataWithBytes:&result length:sizeof(result)];
+    } done:^(NSData *data) {
+        [self note:nil kind:MDStatusNone];
+        [self render];
+        NSWindow *window = self.sheetWindow;
+        if (!window || window.attachedSheet || generation != self->_generation || data.length != sizeof(MdPublicHosts)) return;
+        MdPublicHosts result;
+        [data getBytes:&result length:sizeof(result)];
+        NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+        NSMutableString *list = [NSMutableString string];
+        for (size_t i = 0; i < result.count; ++i) {
+            const MdPublicHost *host = &result.hosts[i];
+            NSTimeInterval expires = host->created_at + MD_HOST_ANNOUNCEMENT_TTL;
+            if (expires <= now) continue;
+            NSString *stamp = [NSDateFormatter localizedStringFromDate:[NSDate dateWithTimeIntervalSince1970:expires]
+                                                           dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterMediumStyle];
+            [list appendFormat:@"%s\nExpires at %@\n\n",host->author,stamp];
+        }
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"Public Announcements";
+        alert.informativeText = !result.requested ? @"Configure address book relays to browse." :
+            result.complete < result.requested ? @"Some relays did not finish the query. Results may be incomplete." :
+            !list.length ? @"No unexpired announcement found on these relays. Host availability is unknown." :
+            @"These host accounts were publicly announced. An announcement does not confirm that a host is connectable.";
+        if (list.length) {
+            NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,460,200)];
+            scroll.hasVerticalScroller = YES;
+            NSTextView *text = [[NSTextView alloc] initWithFrame:scroll.bounds];
+            text.editable = NO; text.selectable = YES;
+            text.font = [NSFont monospacedSystemFontOfSize:NSFont.smallSystemFontSize weight:NSFontWeightRegular];
+            text.string = list;
+            scroll.documentView = text;
+            alert.accessoryView = scroll;
+        }
+        [alert addButtonWithTitle:@"Close"];
+        [alert beginSheetModalForWindow:window completionHandler:nil];
+    }];
+}
+- (void)browseAnnouncements:(id)sender {
+    (void)sender;
+    if ([self canPerform:_cmd]) [self publicAnnouncementsForAuthor:nil];
+}
+- (void)checkAnnouncement:(id)sender {
+    (void)sender;
+    if ([self canPerform:_cmd]) [self publicAnnouncementsForAuthor:self.selected[@"key"]];
+}
 /* Copy Public Key and Edit > Copy with a host selected put that host's npub
  * on the pasteboard; only ever in response to the user's command. */
 - (void)copyPublicKey:(id)sender {
@@ -711,7 +774,8 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     NSDictionary *row = self.selected;
     if (action == @selector(focusHostEntry:)) return open && !self.blocked; /* the Host field is hidden behind a first-run panel */
     if (action == @selector(focusSearch:) || action == @selector(editRelays:)) return !self.closing && !(checkSheet && self.sheetWindow.attachedSheet);
-    if (action == @selector(refresh:)) return idle;
+    if (action == @selector(refresh:) || action == @selector(browseAnnouncements:)) return idle;
+    if (action == @selector(checkAnnouncement:)) return idle && row != nil;
     if (action == @selector(reviewEntry:) || action == @selector(scanQR:)) return idle && !_launched && _book.canReviewKey;
     if (action == @selector(reviewSaved:)) return idle && !_launched && _book.canReviewKey && row &&
         [_book addressForKey:row[@"key"]] && (![row[@"alias"] length] || _book.canReview);

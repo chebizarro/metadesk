@@ -1853,6 +1853,9 @@ static int host_run(int argc, char **argv) {
     uint32_t fips_ready_timeout_ms = 10000;
     const char *relay_urls[16];
     int relay_count = 0;
+#ifndef _WIN32
+    bool announcement_relays_configured = false;
+#endif
 
     /* Parse args */
     for (int i = 1; i < argc; i++) {
@@ -1979,6 +1982,9 @@ static int host_run(int argc, char **argv) {
         else if (strcmp(argv[i], "--relay") == 0 && i + 1 < argc) {
             if (relay_count < 16)
                 relay_urls[relay_count++] = argv[++i];
+#ifndef _WIN32
+            announcement_relays_configured = relay_count > 0;
+#endif
         }
         /* Wayland input options: kept together, independent of capture flags. */
         else if (strcmp(argv[i], "--input-backend") == 0 ||
@@ -2430,8 +2436,9 @@ static int host_run(int argc, char **argv) {
 #ifndef _WIN32
             char *host_key = NULL;
             if (md_signer_get_pubkey(signer, &host_key) == 0)
-                management = (managed ? md_management_start_managed : md_management_start)(&access, nostr, host_key, management_socket,
-                    ctx.supported_caps, host_management_wake, &ctx);
+                management = md_management_start_host(&access, nostr, host_key, management_socket,
+                    ctx.supported_caps, host_management_wake, &ctx, managed, account.binding,
+                    announcement_relays_configured && !ctx.route.embedded_unavailable);
             free(host_key);
             if (!management) {
                 fprintf(stderr, "host: management endpoint unavailable/unsafe; use --management-socket with a private canonical parent\n");

@@ -985,6 +985,20 @@ MdManagedStore *md_host_settings_open(MdAccountBinding *binding, const char *key
     return store;
 }
 
+bool md_host_settings_public_announcement(MdManagedStore *s) {
+    if (!current(s) || !s->host_settings || md_account_binding_role(s->binding) != MD_ACCOUNT_HOST) return false;
+    FileState state;
+    json_t *j = read_json(s, "public-announcement", &state);
+    bool enabled = state == FILE_OK && json_is_true(j);
+    json_decref(j);
+    return enabled;
+}
+
+bool md_host_settings_set_public_announcement(MdManagedStore *s, bool enabled) {
+    return current(s) && s->host_settings && md_account_binding_role(s->binding) == MD_ACCOUNT_HOST &&
+           write_json(s, "public-announcement", json_boolean(enabled));
+}
+
 bool md_host_settings_read_denies(MdManagedStore *s, MdLocalDeny *out) {
     out->count = 0;
     if (!current(s) || !s->host_settings) return false;

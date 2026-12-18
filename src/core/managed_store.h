@@ -27,6 +27,10 @@ typedef enum {
 /* Serialize calls, including relay callbacks. state_directory is an existing
  * private application directory. The store holds an exclusive owner lock. */
 MdManagedStore *md_managed_store_open(MdAccountBinding *client, const char *state_directory);
+/* Host-role-only settings, separate from the client document store. */
+bool md_host_settings_public_announcement(MdManagedStore *store);
+bool md_host_settings_set_public_announcement(MdManagedStore *store, bool enabled);
+
 void md_managed_store_close(MdManagedStore *);
 
 /* Caller runs the live REQ on its chosen routes, feeds EVENT, and marks

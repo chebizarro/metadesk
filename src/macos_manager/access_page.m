@@ -77,6 +77,8 @@ static const uint32_t Caps[] = {MD_CAP_VIDEO, MD_CAP_AGENT, MD_CAP_INPUT, MD_CAP
     NSString *_selectedToken, *_selectedPeer;
     NSView *_requestsEmpty, *_clientsEmpty;
     NSTextField *_requestsEmptyTitle, *_requestsEmptyDetail, *_clientsEmptyTitle, *_clientsEmptyDetail;
+    NSSwitch *_announcement;
+    NSTextField *_announcementStatus;
     NSButton *_connect, *_recheck, *_kick, *_review, *_edit, *_revoke, *_kickRevoke;
     NSTimer *_clock;
     MDCapChooser *_chooser;
@@ -163,8 +165,17 @@ static NSTableView *AccessTable(id owner, NSString *label) {
     help.bezelStyle = NSBezelStyleHelpButton; help.accessibilityLabel = @"Metadesk Manager Help";
     _lifecycle = MDNote(@"Metadesk Manager doesn’t start or stop the host; Help explains how to run it yourself.");
     NSStackView *footer = MDRow(@[_lifecycle, help]); footer.alignment = NSLayoutAttributeCenterY;
+    _announcement = [NSSwitch new];
+    _announcement.target = self;
+    _announcement.action = @selector(toggleAnnouncement:);
+    _announcement.accessibilityLabel = @"Public Announcement";
+    _announcementStatus = MDNote(@"");
+    NSGridView *discovery = MDForm(@[@[@"Public Announcement", _announcement]]);
     NSStackView *stack = nil;
     NSView *page = MDPage(@[MDHeader(@"Local Host"), host, MDSeparator(),
+        MDHeader(@"Discovery"),
+        MDNote(@"Shares this host’s public account and approximate uptime on configured relays. Turning it off cannot erase copies; the announcement may appear until it expires."),
+        discovery, _announcementStatus, MDSeparator(),
         MDHeader(@"Permissions"),
         MDNote(@"The host needs these to share this Mac. Grant them to the host app in System Settings, not to Metadesk Manager. Checking doesn’t ask for permission or turn on sharing."),
         permissions, MDSeparator(), footer], &stack);
@@ -508,6 +519,11 @@ static NSString *DefaultDiscovery(NSString **hostKey) {
     else if (_snapshot) [self permissions:nil];
     else [self reconnect:nil];
 }
+- (void)toggleAnnouncement:(NSSwitch *)sender {
+    NSDictionary *cmd = MDPublicAnnouncementCommand(_snapshot, sender.state == NSControlStateValueOn);
+    [self render];
+    if (cmd) [_link command:cmd];
+}
 - (void)permissions:(id)sender { (void)sender; [_link command:@{@"v":@1,@"method":@"host.permissions"}]; }
 - (void)refreshPolicy:(id)sender { (void)sender; [_link command:@{@"v":@1,@"method":@"access.list"}]; }
 - (void)settings:(MDPermissionKind)kind {
@@ -563,6 +579,15 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
     Permission(_ax, _permissions, @"accessibility", _snapshot != nil);
     _connect.enabled = !_busy; _endpoint.enabled = !_busy;
     _agent.textColor = _session.textColor = _snapshot ? NSColor.labelColor : NSColor.secondaryLabelColor;
+    BOOL announced = [h[@"public_announcement_enabled"] boolValue];
+    BOOL configurable = MDPublicAnnouncementCommand(_snapshot, announced) != nil;
+    BOOL unsaved = [h[@"public_announcement_status"] isEqual:@"off_unsaved"];
+    _announcement.state = (announced || unsaved) ? NSControlStateValueOn : NSControlStateValueOff;
+    _announcement.enabled = configurable && !_busy;
+    _announcementStatus.stringValue = !configurable ? @"Public announcement settings unavailable" :
+        unsaved ? @"Stopped for this run. Turning off was not saved; switch off again to retry." :
+        !announced ? @"Not announcing" : [h[@"public_announcement_status"] isEqual:@"published"] ?
+        @"Publicly announced — this does not grant access" : @"Enabled — no relay has confirmed this announcement";
     _recheck.enabled = _snapshot && !_busy; _kick.enabled = !_busy && MDKickCommand(_snapshot,s) != nil;
     MDSetRowHidden(_kick, !s);
 
