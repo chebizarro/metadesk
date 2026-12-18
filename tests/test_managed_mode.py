@@ -52,8 +52,14 @@ def main():
                 try:
                     p.wait('nostr bridge ready, waiting for session requests')
                     view=json.loads(run([host,'requests','--socket',str(path),'list']).stdout)
-                    assert view['host'].pop('pid')==p.p.pid,view
-                    assert view['host']=={'managed':True,'state':'waiting','mode':'user-session'},view
+                    assert view['v'] == 1, view
+                    status = view['host']
+                    assert status['pid'] == p.p.pid, view
+                    # v1 responses can add optional fields. Check the lifecycle
+                    # contract without requiring the whole host object to match.
+                    assert status['managed'] is True, view
+                    assert status['state'] == 'waiting', view
+                    assert status['mode'] == 'user-session', view
                     assert not view['requests'] and view['session'] is None,view
                     generations.append(view['generation'])
                     p.p.send_signal(sig)

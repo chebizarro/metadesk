@@ -165,9 +165,11 @@ Retry turning it off before restarting the host.
 
 AF_UNIX stream, UTF-8 JSON terminated by one LF. One command per connection;
 ordinary commands receive one response then EOF. Requests and responses are
-bounded to 8192 bytes. Invalid, duplicate/unknown fields, unsupported versions,
-nonintegral/negative/unsafe revisions, invalid exact capability masks and
-unsupported methods fail. At most eight peers run concurrently; incomplete reads
+bounded to 8192 bytes. Requests with invalid, duplicate, or unknown fields,
+unsupported versions, nonintegral/negative/unsafe revisions, invalid exact
+capability masks, or unsupported methods fail. Response readers must accept
+unknown optional members, including in `host`, without changing how they
+interpret existing fields. `v` identifies the wire schema, not state freshness. At most eight peers run concurrently; incomplete reads
 and blocked writes have five-second failure deadlines. These deadlines never
 mean successful relay history or successful publication.
 
@@ -194,12 +196,13 @@ teardown was requested; it is not an assertion that OS cleanup already finished.
 After teardown the session becomes null. No stream token is exposed.
 
 Subscribe installs its observer before taking the first snapshot, then sends a
-new full snapshot whenever revision changes or a pending request expires. It is
+new full snapshot whenever the access `revision` or an independent state
+revision (such as `host.discovery_revision`) changes, or a pending request expires. It is
 server-output-only: client EOF, half-close or extra input ends it. A private
 notification pipe wakes the worker; it does not poll state or relays. Idle peer
-EOF releases the worker without needing another mutation. Revisions strictly
-increase within a generation, but can skip because intermediate states are
-coalesced. Every event is already a **complete reconciliation snapshot**, not a
+EOF releases the worker without needing another mutation. Each state revision increases within a generation when its own state changes,
+but can skip because intermediate states are coalesced. Consecutive snapshots
+may have the same access `revision` when only discovery changes. Every event is already a **complete reconciliation snapshot**, not a
 delta; consumers need not reconstruct skipped changes. A new connection starts
 with a full snapshot, so no subscribe/snapshot race is required. If a separate
 snapshot is desired, subscribe first. Host generation changes require discarding
