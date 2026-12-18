@@ -33,9 +33,13 @@ static int64_t longest_video_write_ms;
 int test_send_progress(MdStream *stream, uint8_t type, uint32_t seq, const uint8_t *data, uint32_t len) {
     int64_t start = md_now_ms();
     int rc = md_stream_send_progress(stream, type, seq, data, len);
-    if (track_slow_write && type == MD_PKT_VIDEO_FRAME && !rc) {
+    if (track_slow_write && type == MD_PKT_VIDEO_FRAME) {
+        int saved = errno;
         int64_t duration = md_now_ms() - start;
-        if (duration > longest_video_write_ms) longest_video_write_ms = duration;
+        fprintf(stderr, "slow-link writer: frame %u rc=%d errno=%d elapsed=%lld ms\n",
+                seq, rc, rc ? saved : 0, (long long)duration);
+        if (!rc && duration > longest_video_write_ms) longest_video_write_ms = duration;
+        errno = saved;
     }
     return rc;
 }
@@ -2018,7 +2022,11 @@ static void test_slow_host(MdSocket fd) {
             if (hdr.type == MD_PKT_PONG) pongs++;
             handle_client_packet(&ctx, &hdr, NULL);
         }
-        if (now - last_rx >= SLOW_RX_LIMIT_MS) break;
+        if (now - last_rx >= SLOW_RX_LIMIT_MS) {
+            fprintf(stderr, "slow-link host: no complete inbound packet for %llu ms\n",
+                    (unsigned long long)(now - last_rx));
+            break;
+        }
         if (now - last_ping >= 1000) {
             pthread_mutex_lock(&ctx.client_mu);
             host_enqueue_control(&ctx, MD_PKT_PING, 0, NULL, 0);
@@ -2049,6 +2057,7 @@ static void test_slow_peer(uint16_t port, const char *pin, const char *token) {
         MdPacketHeader hdr;
         uint8_t *body = NULL;
         int rc = md_stream_recv(p.peer, &hdr, &body, SLOW_RX_LIMIT_MS);
+        if (rc) fprintf(stderr, "slow-link peer: recv rc=%d after %u complete frames\n", rc, frames);
         MD_CHECK(rc == 0);
         if (rc) break;
         MD_CHECK(hdr.sequence == next_seq++);

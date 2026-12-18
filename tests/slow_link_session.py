@@ -16,7 +16,6 @@ FRAME_BYTES = 512 * 1024
 def forward(source, dest, paced):
     delivered = 0
     started = time.monotonic()
-    release = started
     read_bytes = 0
     last_read = started
     max_read_gap = 0.0
@@ -28,16 +27,19 @@ def forward(source, dest, paced):
             read_bytes += len(data)
             last_read = now
             if paced:
-                # Pace encrypted bytes on a monotonic schedule. Carry scheduling
-                # jitter forward instead of charging it to every chunk. Idle
-                # credit is at most one chunk. This sleep only shapes traffic.
-                release = max(release + len(data) / BYTES_PER_SECOND, now)
-                time.sleep(max(0, release - time.monotonic()))
+                # The Nth byte may leave at start + N/rate. Preserve elapsed
+                # credit when the runner wakes late: rebasing each chunk on
+                # the late wake can turn 1 Mbit/s into half that rate. This
+                # is a cumulative rate limit, not a per-chunk minimum delay.
+                release = started + read_bytes / BYTES_PER_SECOND
+                while (remaining := release - time.monotonic()) > 0:
+                    time.sleep(remaining)
             dest.sendall(data)
             delivered += len(data)
     finally:
         if paced:
             print(f"upload: read {read_bytes}, delivered {delivered} bytes; "
+                  f"last read at {last_read - started:.3f} s; "
                   f"largest gap between reads: {max_read_gap:.3f} s", file=sys.stderr, flush=True)
     try:
         dest.shutdown(socket.SHUT_WR)
