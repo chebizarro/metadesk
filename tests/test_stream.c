@@ -940,6 +940,17 @@ static int test_acceptor_and_adopt(void) {
     MdStream *writer = md_stream_adopt(sv[0]);
     MdStream *reader = md_stream_adopt(sv[1]);
     REQUIRE(writer && reader);
+    /* The application backlog cap must never enlarge a native socketpair's
+     * buffer. On Darwin POLLOUT also depends on room in the peer receive
+     * buffer; an enlarged sender can wait while the peer drains bytes. */
+    int small = 8192, before, after;
+    socklen_t optlen = sizeof(before);
+    REQUIRE(md_socket_setopt(sv[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) == 0);
+    REQUIRE(md_socket_getopt(sv[0], SOL_SOCKET, SO_SNDBUF, &before, &optlen) == 0);
+    REQUIRE(md_stream_limit_send_backlog(writer) == 0);
+    optlen = sizeof(after);
+    REQUIRE(md_socket_getopt(sv[0], SOL_SOCKET, SO_SNDBUF, &after, &optlen) == 0);
+    REQUIRE(before == after);
     REQUIRE(md_stream_send(writer, MD_PKT_UI_TREE, 9, out, sizeof(out)) == 0);
     md_stream_destroy(writer);
     in = NULL;
