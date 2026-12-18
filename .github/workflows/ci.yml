@@ -171,7 +171,7 @@ jobs:
           pacboy: >-
             clang:p cmake:p meson:p ninja:p pkgconf:p python:p
             sdl2-compat:p libyuv:p libwebsockets:p jansson:p libsystre:p nsync:p
-            cjson:p libb2:p curl:p openssl:p libsodium:p bzip2:p
+            cjson:p libb2:p curl:p openssl:p libsodium:p bzip2:p glib2:p
       - name: Compile with locked Windows dependencies
         run: |
           set -euo pipefail
