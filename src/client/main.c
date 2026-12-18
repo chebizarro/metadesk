@@ -325,6 +325,7 @@ static void client_owner_revoked(void *data) {
 /* Guards pending_req/request_pending and the accepted_* fields between the
  * DM worker and the negotiating thread. */
 static pthread_mutex_t g_negotiation_mu = PTHREAD_MUTEX_INITIALIZER;
+enum { CLIENT_NEGOTIATION_BUSY = -2 };
 static pthread_mutex_t g_connect_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void on_session_dm(const char *sender_pubkey_hex, const char *content,
@@ -351,7 +352,7 @@ static void on_session_dm(const char *sender_pubkey_hex, const char *content,
             md_session_reject_matches_request(&reject, &ctx->pending_req,
                                                info->rumor_created_at);
         if (matched) {
-            ctx->session_accepted = -1;
+            ctx->session_accepted = !strcmp(reject.reason, "busy") ? CLIENT_NEGOTIATION_BUSY : -1;
             ctx->request_pending = 0;
             ctx->connection_status = md_session_reject_message(&reject);
         }
@@ -666,8 +667,8 @@ static int negotiate_session(MdNostr *nostr, ClientCtx *ctx,
         return -1;
     }
     if (accepted < 0) {
-        fprintf(stderr, "ERROR: %s\n", ctx->connection_status);
-        return -1;
+        fprintf(stderr, "client: %s\n", ctx->connection_status);
+        return accepted;
     }
     if (!accepted) {
         fprintf(stderr, "ERROR: timed out waiting for session accept\n");
@@ -961,9 +962,19 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
     ctx->phase = MD_CLIENT_NEGOTIATING;
     launch_status(MD_LAUNCH_APPROVAL);
     MdSessionRequest req;
-    if (negotiate_session(nostr, ctx, host_pubkey_hex,
-                          timeout_ms, &req) != 0 || !client_owner_current(ctx))
-        return NULL;
+    int negotiated = negotiate_session(nostr, ctx, host_pubkey_hex, timeout_ms, &req);
+    if (negotiated == CLIENT_NEGOTIATION_BUSY && !ctx->reconnecting && client_owner_current(ctx)) {
+        /* Reconnect already has bounded backoff. On an initial connection,
+         * retry once after the host's busy cooldown, with a fresh request ID. */
+        void *signal = NULL;
+        GoSelectCase cancelled[2];
+        size_t count = 0;
+        if (ctx->cancel_ch) cancelled[count++] = (GoSelectCase){GO_SELECT_RECEIVE, ctx->cancel_ch, .recv_buf = &signal};
+        if (g_shutdown_ch) cancelled[count++] = (GoSelectCase){GO_SELECT_RECEIVE, g_shutdown_ch, .recv_buf = &signal};
+        if (count && go_select_timeout(cancelled, count, 2000).selected_case < 0 && client_owner_current(ctx))
+            negotiated = negotiate_session(nostr, ctx, host_pubkey_hex, timeout_ms, &req);
+    }
+    if (negotiated || !client_owner_current(ctx)) return NULL;
 
     if (!ctx->tls_cert_sha256[0]) {
         fprintf(stderr, "ERROR: pinned TLS 1.3 required; host acceptance has no certificate pin; upgrade host\n");

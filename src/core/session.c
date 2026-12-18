@@ -665,6 +665,8 @@ int md_session_accept_from_json(const char *json, MdSessionAccept *out) {
 
 const char *md_session_reject_message(const MdSessionReject *reject) {
     if (!reject) return NULL;
+    if (!strcmp(reject->reason, "busy"))
+        return "host is busy; retry shortly";
     if (!strcmp(reject->reason,"quality_unsupported"))
         return "host capture/encoder cannot honor requested quality; choose a larger resolution cap or lower frame rate";
     if (!strcmp(reject->reason,"output_unavailable"))

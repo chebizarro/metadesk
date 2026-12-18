@@ -3,6 +3,19 @@
 #include "session.h"
 #include <pthread.h>
 #define MD_HOST_ACCESS_LIMIT 16
+#define MD_HOST_REMEMBERED_PRINCIPALS 4096
+#define MD_HOST_REMEMBERED_IDS 32
+#define MD_HOST_ATTENDED_IDS 256
+#define MD_HOST_BUSY_PER_SECOND 8
+
+typedef struct MdHostPrincipal MdHostPrincipal;
+typedef struct {
+    char id[MD_SESSION_REQUEST_ID_LEN + 1];
+    int64_t retain_until;
+} MdHostReplayId;
+typedef enum {
+    MD_HOST_ADMISSION_DROP = -1, MD_HOST_ADMISSION_RESERVED = 0, MD_HOST_ADMISSION_BUSY = 1,
+} MdHostAdmission;
 #define MD_HOST_ACCESS_CAPS (MD_CAP_VIDEO | MD_CAP_AGENT | MD_CAP_INPUT | MD_CAP_MONITOR | MD_CAP_CLIPBOARD)
 typedef enum { MD_HOST_PENDING, MD_HOST_REMEMBERING, MD_HOST_APPROVED } MdHostRequestState;
 typedef struct {
@@ -11,6 +24,7 @@ typedef struct {
     uint32_t granted;
     bool human;
     MdHostRequestState state;
+    uint64_t remember_claim; /* internal; never serialized */
 } MdHostRequest;
 typedef struct {
     char generation[33];
@@ -28,6 +42,10 @@ typedef struct {
     pthread_cond_t changed;
     MdHostAccessSnapshot view;
     bool stopped;
+    MdHostPrincipal *remembered[MD_HOST_REMEMBERED_PRINCIPALS];
+    struct { char peer[65]; MdHostReplayId replay; } attended[MD_HOST_ATTENDED_IDS];
+    uint64_t busy_sent_ns[MD_HOST_BUSY_PER_SECOND];
+    size_t busy_next, busy_count;
     struct { void (*notify)(void *); void *data; } observers[8];
 } MdHostAccess;
 /* All times are Unix seconds. The authenticated request window is checked by
@@ -54,10 +72,14 @@ bool md_host_access_wait(MdHostAccess *a, uint64_t revision);
 int md_host_access_decide(MdHostAccess *a, const char *generation, uint64_t revision,
     const char *id, bool approve, bool remember, uint32_t caps, uint32_t supported,
     int64_t now, MdHostRequest *selected);
-int md_host_access_remembered(MdHostAccess *a, const char *id, bool published, int64_t now);
-/* Auto grants still reserve the same single active slot. */
-int md_host_access_auto(MdHostAccess *a, const char *peer, const MdSessionRequest *r,
-                         uint32_t caps, int64_t now);
+int md_host_access_remembered(MdHostAccess *a, const MdHostRequest *claim,
+                              bool published, int64_t now);
+/* Only call with a positive effective remembered grant. Fresh eligible IDs
+ * are recorded even if the single active slot is busy. */
+MdHostAdmission md_host_access_auto(MdHostAccess *a, const char *peer, const MdSessionRequest *r,
+                                   uint32_t caps, int64_t now);
+/* Call only for a newly recorded BUSY and with a reserved work slot. */
+bool md_host_access_allow_busy_reply(MdHostAccess *a, const char *peer, uint64_t now_ns);
 bool md_host_access_take(MdHostAccess *a, int64_t now, MdHostRequest *out);
 bool md_host_access_valid(MdHostAccess *a, const char *request_id);
 void md_host_access_bound(MdHostAccess *a, const char *request_id, const char *session_id, uint32_t granted);

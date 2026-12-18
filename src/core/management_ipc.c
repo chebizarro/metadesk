@@ -270,7 +270,7 @@ static const char *dispatch(MdManagementIpc *s, cJSON *j) {
         if (save) {
             char caps[64]; caps_text(q.granted,caps);
             bool published = md_nostr_allowlist_add(s->nostr,q.peer,caps) == 0;
-            if (md_host_access_remembered(s->access,id,published,(int64_t)time(NULL)))
+            if (md_host_access_remembered(s->access,&q,published,(int64_t)time(NULL)))
                 return published ? "cancelled_or_expired_after_publish" : "publish_failed";
         }
         if (!approve && s->nostr) {
