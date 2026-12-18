@@ -26,6 +26,7 @@
 #include "host_presence.h"
 #include <nostr-connection.h>
 #include <nostr-subscription.h>
+#include <error_codes.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -81,6 +82,8 @@ typedef struct {
     NostrRelayConnectionState connection_state;
     uint64_t connection_generation; /* allowlist_mu */
     NostrPoolCallbackInfo boundary; /* allowlist_mu: last EOSE/CLOSED in wire order */
+    NostrPoolCallbackInfo inbox_boundary; /* work_mu, routed client only */
+    bool inbox_closed;                    /* work_mu */
 } MdRelayState;
 
 /* Failed/conflicting local publications must not become grants via an echo.
@@ -89,6 +92,15 @@ typedef struct {
 #define MD_ACL_UNCONFIRMED_MAX 256
 
 typedef struct PublishBatch PublishBatch;
+typedef struct ClientDmJob {
+    MdNostr *bridge;
+    char *json;
+    char host[65], id[MD_SESSION_REQUEST_ID_LEN + 1];
+    uint64_t deadline;
+    MdSignerCancel *cancel;
+    bool waiting, done;
+    int result;
+} ClientDmJob;
 
 enum { REPLY_CONNECTION_MAX = 8, REPLY_CACHE_MAX = 64, REPLY_LOOKUP_MAX = 2 };
 typedef struct {
@@ -153,6 +165,8 @@ struct MdNostr {
     unsigned           active_ops;
     CancelContextResult publish_cancel;
     PublishBatch      *publishes;    /* work_mu; holds joinable relay waits */
+    ClientDmJob       *client_sender; /* one client signer job, owns an active op */
+    char               client_dispatched[MD_SESSION_REQUEST_ID_LEN + 1]; /* work_mu */
     ReplyPlan         *reply_cache[REPLY_CACHE_MAX]; /* work_mu */
     size_t             reply_connections, reply_lookups; /* work_mu */
     pthread_t          dm_thread;
@@ -240,7 +254,9 @@ struct PublishBatch {
     MdNostr *bridge;
     NostrEvent *event;
     size_t started, pending;
-    bool waiting, accepted, discovering;
+    bool waiting, accepted, all_rejected, discovering, client;
+    char request_id[MD_SESSION_REQUEST_ID_LEN + 1];
+    CancelContextResult request_cancel;
     uint64_t deadline;
     char author[65];
     pthread_t discovery;
@@ -255,10 +271,14 @@ static uint64_t publish_ms_left(uint64_t deadline) {
 }
 
 /* Called under work_mu; pending keeps the event and worker handles alive. */
-static void publish_finished(PublishBatch *batch, bool accepted) {
+static void publish_finished(PublishBatch *batch, bool accepted, bool rejected) {
     MdNostr *n = batch->bridge;
     batch->accepted |= accepted;
+    batch->all_rejected &= rejected;
     if (--batch->pending == 0) {
+        if (batch->request_id[0] && !n->closing && n->cbs.on_client_request_result &&
+            (batch->accepted || batch->all_rejected))
+            n->cbs.on_client_request_result(batch->request_id, batch->accepted, n->cbs.dm_userdata);
         nostr_event_free(batch->event);
         batch->event = NULL;
     }
@@ -292,22 +312,36 @@ static void *publish_one_thread(void *arg) {
             relay = NULL;
         }
     }
-    uint64_t ms = publish_ms_left(batch->deadline);
+    uint64_t ms;
+    if (batch->client) {
+        uint64_t now = md_monotonic_ns();
+        ms = batch->deadline > now ? (batch->deadline - now + 999999) / 1000000 : 0;
+    } else ms = publish_ms_left(batch->deadline);
     Error *error = NULL;
+    GoContext *cancel = batch->request_cancel.context ? batch->request_cancel.context : n->publish_cancel.context;
     bool accepted = relay && (!batch->deadline || ms) &&
-        nostr_relay_publish_and_wait_with_context(relay, batch->event, ms,
-                                                  n->publish_cancel.context, extra ? &error : NULL);
+        nostr_relay_publish_and_wait_with_context(relay, batch->event, ms, cancel,
+                                                  (extra || batch->client) ? &error : NULL);
+    if (batch->client && !is_stopped(n)) {
+        if (accepted) MD_LOG_I("session DM acknowledged by %s", nostr_relay_get_url_const(relay));
+        else MD_LOG_W("session DM not acknowledged by %s: %s", nostr_relay_get_url_const(relay),
+                      error && error->message ? error->message : "attempt deadline reached");
+    }
     if (extra) {
         nostr_relay_free(relay);
         if (!accepted && !is_stopped(n))
             MD_LOG_W("session reply not acknowledged on inbox relay %s: %s", pa->target.url,
                      error && error->message ? error->message : "unavailable or not eligible");
-        if (error) free_error(error);
         free(pa->target.url);
     }
+    /* A disconnect/write error does not prove the EVENT never reached the
+     * host. Only a correlated negative EVENT OK is an explicit refusal. */
+    bool rejected = batch->client && error && error->code != ERR_WEBSOCKET_CLOSED &&
+        error->message && !strncmp(error->message, "relay rejected event ", 21);
+    if (error) free_error(error);
     pthread_mutex_lock(&n->work_mu);
     if (extra) n->reply_connections--;
-    publish_finished(batch, accepted);
+    publish_finished(batch, accepted, rejected);
     pthread_mutex_unlock(&n->work_mu);
     return NULL;
 }
@@ -326,6 +360,7 @@ static void publish_reap_locked(MdNostr *n) {
         for (size_t i = 0; i < batch->started; i++)
             pthread_join(batch->jobs[i].thread, NULL);
         *link = batch->next;
+        if (batch->request_cancel.context) go_context_unref(batch->request_cancel.context);
         nostr_event_free(batch->event);
         free(batch);
     }
@@ -333,7 +368,10 @@ static void publish_reap_locked(MdNostr *n) {
 
 /* Fan out to all relays, but wait only until one accepts or all fail.
  * Other relays continue waiting for their own OK under the bridge context. */
-static int publish_fanout(MdNostr *n, NostrEvent *ev, const char *author, uint64_t deadline) {
+/* A nonempty request_id selects async delivery. Cancellation is best effort
+ * but waits for a bounded relay result before the client may stop the bridge. */
+static int publish_fanout(MdNostr *n, NostrEvent *ev, const char *author, uint64_t deadline,
+                          const char *request_id, const MdSignerCancel *signer_cancel) {
     if (!n || !ev || !n->relay_count) return -1;
     unsigned route = nostr_event_get_kind(ev) == NOSTR_KIND_GIFT_WRAP ? ROUTE_OUT : ROUTE_STORE;
     size_t count = 0;
@@ -350,16 +388,33 @@ static int publish_fanout(MdNostr *n, NostrEvent *ev, const char *author, uint64
     }
 
     pthread_mutex_lock(&n->work_mu);
-    if (n->closing || (n->owner && !md_account_binding_is_current(n->owner))) {
+    if (n->closing || (n->owner && !md_account_binding_is_current(n->owner)) ||
+        (request_id && (md_signer_cancelled(signer_cancel) || !publish_ms_left(deadline)))) {
         pthread_mutex_unlock(&n->work_mu);
         nostr_event_free(batch->event);
         free(batch);
         return -1;
     }
     publish_reap_locked(n);
+    if (request_id && *request_id) {
+        batch->request_cancel = go_context_with_cancel(n->publish_cancel.context);
+        if (!batch->request_cancel.context) {
+            pthread_mutex_unlock(&n->work_mu);
+            nostr_event_free(batch->event);
+            free(batch);
+            return -1;
+        }
+        /* An earlier EVENT may still be awaiting a diagnostic OK after the
+         * host answered. Do not accumulate stale relay waits across outages. */
+        for (PublishBatch *old = n->publishes; old; old = old->next)
+            if (old->request_cancel.context) old->request_cancel.cancel(old->request_cancel.context);
+    }
     batch->bridge = n;
     batch->deadline = deadline;
-    batch->waiting = true;
+    batch->client = request_id != NULL;
+    batch->all_rejected = true;
+    if (request_id) strcpy(batch->request_id, request_id);
+    batch->waiting = !request_id || !*request_id;
     batch->next = n->publishes;
     n->publishes = batch;
     for (size_t i = 0; i < n->relay_count; i++) {
@@ -382,6 +437,13 @@ static int publish_fanout(MdNostr *n, NostrEvent *ev, const char *author, uint64
             n->reply_lookups++;
         }
     }
+    if (!batch->waiting) {
+        bool started = batch->pending != 0;
+        if (started) strcpy(n->client_dispatched, request_id);
+        publish_reap_locked(n);
+        pthread_mutex_unlock(&n->work_mu);
+        return started ? 0 : -1;
+    }
     while (!batch->accepted && batch->pending && !n->closing) {
         if (deadline) {
             if (md_cond_timedwait_until(&n->work_cv, &n->work_mu, deadline)) break;
@@ -401,7 +463,7 @@ static int publish_fanout(MdNostr *n, NostrEvent *ev, const char *author, uint64
 }
 
 static int publish_all(MdNostr *n, NostrEvent *ev) {
-    return publish_fanout(n, ev, NULL, 0);
+    return publish_fanout(n, ev, NULL, 0, NULL, NULL);
 }
 
 /* Match nostrc's reason-specific recovery: rate-limited/error back off,
@@ -620,6 +682,8 @@ static void md_nostr_auth_result(NostrRelay *relay,
         MD_LOG_W("AUTH %s by %s: %s", nostr_relay_auth_state_name(result->state),
                  n->relay_urls[rs->index], result->reason);
     readiness_changed(n);
+    if (n->cbs.on_client_inbox_change && n->routed && (n->routes[rs->index] & ROUTE_IN))
+        n->cbs.on_client_inbox_change(false, n->cbs.dm_userdata);
     test_point(n, MD_NOSTR_TEST_AUTH_RESULT);
 }
 
@@ -817,6 +881,8 @@ static void *dm_worker(void *arg) {
         pthread_mutex_lock(&n->work_mu);
         n->dm_busy = false;
         pthread_cond_broadcast(&n->work_cv);
+        if (!n->closing && !n->dm_count && !n->dm_reserved && n->cbs.on_client_inbox_change)
+            n->cbs.on_client_inbox_change(false, n->cbs.dm_userdata);
     }
     pthread_mutex_unlock(&n->work_mu);
     return NULL;
@@ -1774,7 +1840,7 @@ static void *discover_reply_routes(void *arg) {
     md_relay_plan_clear(&plan);
 done:
     n->reply_lookups--;
-    publish_finished(batch, false);
+    publish_finished(batch, false, false);
     pthread_mutex_unlock(&n->work_mu);
     return NULL;
 }
@@ -1794,14 +1860,69 @@ static void scoped_inbox_state(NostrPoolSubscription *sub, NostrRelay *relay,
     const char *state, const char *reason, const NostrPoolCallbackInfo *info, void *data) {
     (void)sub;
     MdNostr *n = data;
-    if (is_stopped(n) || strcmp(state, "CLOSED") ||
+    bool closed = !strcmp(state, "CLOSED");
+    if (is_stopped(n) || (!closed && strcmp(state, "EOSE")) ||
         info->frame.connection_generation != nostr_relay_get_connection_generation(relay)) return;
+    if (n->cbs.on_client_inbox_change) {
+        bool changed = false, recovered = false;
+        pthread_mutex_lock(&n->work_mu);
+        for (size_t i = 0; i < n->relay_count; ++i) {
+            if (n->relays[i] != relay) continue;
+            MdRelayState *rs = &n->relay_states[i];
+            const NostrRelayFrameInfo *old = &rs->inbox_boundary.frame;
+            if (old->connection_generation < info->frame.connection_generation ||
+                (old->connection_generation == info->frame.connection_generation &&
+                 old->sequence < info->frame.sequence)) {
+                recovered = !closed && old->connection_generation &&
+                    (rs->inbox_closed || old->connection_generation != info->frame.connection_generation);
+                rs->inbox_boundary = *info;
+                rs->inbox_closed = closed;
+                changed = true;
+            }
+            break;
+        }
+        pthread_mutex_unlock(&n->work_mu);
+        if (changed) n->cbs.on_client_inbox_change(recovered, n->cbs.dm_userdata);
+    }
+    if (!closed) return;
     const char *url = nostr_relay_get_url_const(relay);
     MD_LOG_W("DM inbox CLOSED on %s: %s", url, reason ? reason : "(no reason)");
     if (n->cbs.on_dm_relay_closed) n->cbs.on_dm_relay_closed(reason, n->cbs.dm_userdata);
     if (info->recovery != NOSTR_POOL_RECOVERY_AWAIT_AUTH &&
         info->recovery != NOSTR_POOL_RECOVERY_BACKOFF && n->cbs.on_dm_relay_unavailable)
         n->cbs.on_dm_relay_unavailable(url, reason, n->cbs.dm_userdata);
+}
+
+bool md_nostr_client_routes_failed(MdNostr *n, bool publish_rejected) {
+    if (!n) return false;
+    bool any = false, all = true;
+    pthread_mutex_lock(&n->work_mu);
+    /* EVENT may precede CLOSED on the wire. Finish already delivered DMs
+     * before reporting that there are no routes left for a host answer. */
+    if (n->dm_busy || n->dm_count || n->dm_reserved || publish_rejected || !n->routed) {
+        bool failed = !n->dm_busy && !n->dm_count && !n->dm_reserved && publish_rejected;
+        pthread_mutex_unlock(&n->work_mu);
+        return failed;
+    }
+    for (size_t i = 0; i < n->relay_count; ++i) {
+        if (!(n->routes[i] & ROUTE_IN)) continue;
+        any = true;
+        const MdRelayState *rs = &n->relay_states[i];
+        const NostrPoolCallbackInfo *b = &rs->inbox_boundary;
+        if (!rs->inbox_closed || b->frame.connection_generation !=
+                nostr_relay_get_connection_generation(n->relays[i])) { all = false; break; }
+        if (b->recovery == NOSTR_POOL_RECOVERY_BACKOFF) { all = false; break; }
+        if (b->recovery == NOSTR_POOL_RECOVERY_AWAIT_AUTH) {
+            NostrRelayAuthStatus auth;
+            if (!nostr_relay_get_auth_status(n->relays[i], &auth) ||
+                auth.connection_generation != b->frame.connection_generation ||
+                auth.auth_generation != b->frame.auth_generation ||
+                (auth.state != NOSTR_RELAY_AUTH_STATE_REJECTED &&
+                 auth.state != NOSTR_RELAY_AUTH_STATE_FAILED)) { all = false; break; }
+        }
+    }
+    pthread_mutex_unlock(&n->work_mu);
+    return any && all;
 }
 
 static NostrPoolSubscription *subscribe_route(MdNostr *n, unsigned role, NostrFilters *filters,
@@ -2225,6 +2346,7 @@ void md_nostr_stop(MdNostr *n) {
     pthread_mutex_lock(&n->work_mu);
     n->closing = true;
     md_signer_cancel(n->signer_cancel);
+    if (n->client_sender) md_signer_cancel(n->client_sender->cancel);
     if (n->publish_cancel.context) n->publish_cancel.cancel(n->publish_cancel.context);
     pthread_cond_broadcast(&n->work_cv);
     while (n->publishes) {
@@ -2533,10 +2655,14 @@ int md_nostr_sign_event_json(MdSigner *signer, NostrEvent *ev,
  */
 
 static int md_nostr_send_dm(MdNostr *n, const char *recipient_pubkey_hex,
-                            const char *content, uint64_t reply_deadline) {
+                            const char *content, uint64_t deadline, const char *request_id,
+                            const MdSignerCancel *cancel) {
     if (!n || !n->signer || !recipient_pubkey_hex || !content ||
         (n->routed && strcmp(n->route_peer, recipient_pubkey_hex)))
         return -1;
+
+    if (!cancel) cancel = n->signer_cancel;
+    if (md_signer_cancelled(cancel) || (deadline && !publish_ms_left(deadline))) return -1;
 
     /* Step 1: Rumor (kind:14, unsigned, p-tagged) via nostrc's NIP-17
      * builder — the p tag is what our own #p subscription filter and
@@ -2560,11 +2686,14 @@ static int md_nostr_send_dm(MdNostr *n, const char *recipient_pubkey_hex,
     /* Step 2: NIP-44 encrypt rumor → seal content (via signer) */
     char *encrypted_rumor = NULL;
     int ret = md_signer_nip44_encrypt_cancellable(n->signer, recipient_pubkey_hex,
-                                      rumor_json, &encrypted_rumor, n->signer_cancel);
+                                      rumor_json, &encrypted_rumor, cancel);
     free(rumor_json);
     if (ret != MD_SIGNER_OK || !encrypted_rumor)
         return -1;
-    if (is_stopped(n)) { free(encrypted_rumor); return -1; }
+    if (is_stopped(n) || md_signer_cancelled(cancel) || (deadline && !publish_ms_left(deadline))) {
+        free(encrypted_rumor);
+        return -1;
+    }
 
     /* Step 3: Seal (kind:13) signed via the signer abstraction. This step
      * stays local: nostrc's create_seal needs the raw secret key, which
@@ -2578,7 +2707,7 @@ static int md_nostr_send_dm(MdNostr *n, const char *recipient_pubkey_hex,
     nostr_event_set_created_at(seal, (int64_t)time(NULL));
     free(encrypted_rumor);
 
-    NostrEvent *signed_seal = sign_event_cancellable(n->signer, seal, n->signer_cancel);
+    NostrEvent *signed_seal = sign_event_cancellable(n->signer, seal, cancel);
     nostr_event_free(seal);
     if (!signed_seal) return -1;
     if (is_stopped(n)) { nostr_event_free(signed_seal); return -1; }
@@ -2592,25 +2721,130 @@ static int md_nostr_send_dm(MdNostr *n, const char *recipient_pubkey_hex,
     if (!gift_wrap) return -1;
 
     /* Sign once: the same wrap ID reaches compatibility and inbox routes. */
-    ret = publish_fanout(n, gift_wrap, reply_deadline ? recipient_pubkey_hex : NULL, reply_deadline);
+    ret = md_signer_cancelled(cancel) ? -1 : publish_fanout(n, gift_wrap,
+        deadline && !request_id ? recipient_pubkey_hex : NULL, deadline, request_id, cancel);
     nostr_event_free(gift_wrap);
 
     return ret < 0 ? -1 : 0;
+}
+
+static bool valid_request_id(const char *id) {
+    return id && strlen(id) == MD_SESSION_REQUEST_ID_LEN &&
+        strspn(id, "0123456789abcdef") == MD_SESSION_REQUEST_ID_LEN;
+}
+
+static void client_dm_free(ClientDmJob *job) {
+    md_signer_cancel_free(job->cancel);
+    free(job->json);
+    free(job);
+}
+
+static void *client_dm_sender(void *data) {
+    ClientDmJob *job = data;
+    MdNostr *n = job->bridge;
+    int rc = md_nostr_send_dm(n, job->host, job->json, job->deadline, job->id, job->cancel);
+    pthread_mutex_lock(&n->work_mu);
+    if (rc && job->id[0] && !n->closing && !md_signer_cancelled(job->cancel) &&
+        n->cbs.on_client_request_result)
+        n->cbs.on_client_request_result(job->id, false, n->cbs.dm_userdata);
+    job->result = rc;
+    job->done = true;
+    n->client_sender = NULL;
+    bool waiting = job->waiting;
+    n->active_ops--;
+    pthread_cond_broadcast(&n->work_cv);
+    pthread_mutex_unlock(&n->work_mu);
+    if (!waiting) client_dm_free(job);
+    return NULL;
+}
+
+/* The bridge owns and drains the signer job, not the attempt. A signer RPC
+ * already in progress may be non-interruptible. Its result cannot dispatch
+ * after the attempt finishes, and only one signing job can be in flight. */
+static ClientDmJob *start_client_dm_locked(MdNostr *n, const char *host, const char *json,
+                                           const char *id, uint64_t deadline) {
+    if (n->closing || n->client_sender || !publish_ms_left(deadline) ||
+        (n->owner && (md_account_binding_role(n->owner) != MD_ACCOUNT_CLIENT ||
+                      !md_account_binding_is_current(n->owner)))) return NULL;
+    ClientDmJob *job = calloc(1, sizeof(*job));
+    if (!job) return NULL;
+    job->bridge = n;
+    job->deadline = deadline;
+    job->waiting = !*id; /* best-effort cancel, not the request */
+    snprintf(job->host, sizeof(job->host), "%s", host);
+    strcpy(job->id, id);
+    job->json = strdup(json);
+    job->cancel = md_signer_cancel_new();
+    pthread_t thread;
+    if (!job->json || !job->cancel || pthread_create(&thread, NULL, client_dm_sender, job)) {
+        client_dm_free(job);
+        return NULL;
+    }
+    pthread_detach(thread);
+    n->client_sender = job;
+    n->active_ops++;
+    return job;
+}
+
+int md_nostr_start_client_request(MdNostr *n, const char *host, const char *json,
+    const char *request_id, uint64_t deadline) {
+    if (!n || !host || strlen(host) >= 65 || !json || !valid_request_id(request_id)) return -1;
+    pthread_mutex_lock(&n->work_mu);
+    bool started = start_client_dm_locked(n, host, json, request_id, deadline) != NULL;
+    pthread_mutex_unlock(&n->work_mu);
+    return started ? 0 : -1;
+}
+
+bool md_nostr_finish_client_request(MdNostr *n, const char *request_id) {
+    if (!n || !valid_request_id(request_id)) return false;
+    pthread_mutex_lock(&n->work_mu);
+    if (n->client_sender && !strcmp(n->client_sender->id, request_id))
+        md_signer_cancel(n->client_sender->cancel);
+    /* Same lock as dispatch: either it started, and needs an exact cancel
+     * on failure, or no EVENT can start after this fence. */
+    bool dispatched = !strcmp(n->client_dispatched, request_id);
+    if (dispatched) n->client_dispatched[0] = '\0';
+    pthread_mutex_unlock(&n->work_mu);
+    return dispatched;
+}
+
+int md_nostr_send_client_cancel_until(MdNostr *n, const char *host, const char *request_id,
+    uint64_t deadline) {
+    if (!n || !host || strlen(host) >= 65 || !valid_request_id(request_id)) return -1;
+    char json[MD_SESSION_REQUEST_ID_LEN + 64];
+    snprintf(json, sizeof(json), "{\"type\":\"session_cancel\",\"v\":1,\"request_id\":\"%s\"}", request_id);
+    pthread_mutex_lock(&n->work_mu);
+    while (n->client_sender && !n->closing)
+        if (md_cond_timedwait_until(&n->work_cv, &n->work_mu, deadline)) break;
+    ClientDmJob *job = start_client_dm_locked(n, host, json, "", deadline);
+    int rc = -1;
+    if (job) {
+        while (!job->done && !n->closing)
+            if (md_cond_timedwait_until(&n->work_cv, &n->work_mu, deadline)) break;
+        if (job->done) {
+            rc = job->result;
+            client_dm_free(job);
+        } else {
+            md_signer_cancel(job->cancel);
+            job->waiting = false; /* worker now frees it */
+        }
+    }
+    pthread_mutex_unlock(&n->work_mu);
+    return rc;
 }
 
 int md_nostr_send_session_request(MdNostr *n, const char *host_pubkey_hex,
                                   const char *json_payload) {
     if (!n || (n->owner && md_account_binding_role(n->owner) != MD_ACCOUNT_CLIENT) ||
         !operation_begin(n)) return -1;
-    int ret = md_nostr_send_dm(n, host_pubkey_hex, json_payload, 0);
+    int ret = md_nostr_send_dm(n, host_pubkey_hex, json_payload, 0, NULL, NULL);
     if (is_stopped(n)) ret = -1;
     operation_end(n);
     return ret;
 }
 
 int md_nostr_send_session_cancel(MdNostr *n, const char *host_pubkey_hex, const char *request_id) {
-    if (!request_id || strlen(request_id) != MD_SESSION_REQUEST_ID_LEN ||
-        strspn(request_id, "0123456789abcdef") != MD_SESSION_REQUEST_ID_LEN) return -1;
+    if (!valid_request_id(request_id)) return -1;
     char json[MD_SESSION_REQUEST_ID_LEN + 64];
     snprintf(json, sizeof(json), "{\"type\":\"session_cancel\",\"v\":1,\"request_id\":\"%s\"}", request_id);
     return md_nostr_send_session_request(n, host_pubkey_hex, json);
@@ -2619,7 +2853,7 @@ int md_nostr_send_session_cancel(MdNostr *n, const char *host_pubkey_hex, const 
 int md_nostr_send_session_accept(MdNostr *n, const char *client_pubkey_hex,
                                  const char *json_payload) {
     if (!owns_host(n) || !operation_begin(n)) return -1;
-    int ret = md_nostr_send_dm(n, client_pubkey_hex, json_payload, 0);
+    int ret = md_nostr_send_dm(n, client_pubkey_hex, json_payload, 0, NULL, NULL);
     if (is_stopped(n)) ret = -1;
     operation_end(n);
     return ret;
@@ -2635,7 +2869,7 @@ int md_nostr_send_session_reply(MdNostr *n, const char *peer, const char *json,
         !operation_begin(n)) return -1;
     uint64_t remaining = (uint64_t)(expires_at - wall.tv_sec) * 1000000000ULL - wall.tv_nsec;
     if (remaining > 30000000000ULL) remaining = 30000000000ULL;
-    int ret = md_nostr_send_dm(n, peer, json, md_monotonic_ns() + remaining);
+    int ret = md_nostr_send_dm(n, peer, json, md_monotonic_ns() + remaining, NULL, NULL);
     if (is_stopped(n)) ret = -1;
     operation_end(n);
     return ret;

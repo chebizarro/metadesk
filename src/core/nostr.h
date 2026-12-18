@@ -236,6 +236,12 @@ typedef struct {
     void (*on_dm_relay_unavailable)(const char *url, const char *reason, void *userdata);
     /* Optional signaling diagnostics for every CLOSED, including AUTH recovery. */
     void (*on_dm_relay_closed)(const char *reason, void *userdata);
+    /* Routed client inbox changed/drained; recovered means EOSE after a fault.
+     * This notification must not call bridge APIs. */
+    void (*on_client_inbox_change)(bool recovered, void *userdata);
+    /* After every started EVENT route settles. This callback must not call
+     * bridge APIs: the publish batch is still held under the work lock. */
+    void (*on_client_request_result)(const char *request_id, bool ok, void *userdata);
     /* Management-only connection changes and wire OK diagnostics. */
     void (*on_document_route)(void *userdata);
     void (*on_document_ok)(const char *relay, const char *id, bool ok, const char *reason, void *userdata);
@@ -323,6 +329,17 @@ void md_nostr_set_test_hook(MdNostr *n,
  */
 
 /* Send a session request to host_pubkey_hex. Returns 0 on publish success. */
+/* Client-only: schedule signing and independently checked EVENT fan-out.
+ * Zero means queued, not published. The bridge owns the signer job. */
+int md_nostr_start_client_request(MdNostr *n, const char *host_pubkey_hex,
+    const char *json, const char *request_id, uint64_t deadline_ns);
+/* Fence subsequent EVENT dispatch. True means it may have reached the host. */
+bool md_nostr_finish_client_request(MdNostr *n, const char *request_id);
+/* Best-effort cancel: check publication within the separate cleanup budget. */
+int md_nostr_send_client_cancel_until(MdNostr *n, const char *host_pubkey_hex,
+    const char *request_id, uint64_t deadline_ns);
+bool md_nostr_client_routes_failed(MdNostr *n, bool publish_rejected);
+
 int md_nostr_send_session_request(MdNostr *n, const char *host_pubkey_hex,
                                   const char *json_payload);
 
