@@ -2,7 +2,10 @@
 # Native MSYS2 CLANGARM64. Inputs are pinned, pristine source directories from
 # fetch-sources.py; output must be NEW and outside all source trees.
 set -euo pipefail
-[ "$#" = 2 ] || { echo "usage: $0 INPUTS NEW_OUTPUT" >&2; exit 2; }
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ] || { [ "$#" = 3 ] && [ "$3" != --compile-only ]; }; then
+  echo "usage: $0 INPUTS NEW_OUTPUT [--compile-only]" >&2
+  exit 2
+fi
 repo=$(cd "$(dirname "$0")/../.." && pwd -P)
 inputs=$(cd "$1" && pwd -P)
 [ ! -e "$2" ] || { echo 'output exists' >&2; exit 2; }
@@ -53,6 +56,9 @@ meson setup "$out/product" "$repo" --buildtype=release -Dstorage_profile=native 
   "-Dc_link_args=['-L$(cygpath -m "$out/secp-install/lib")']" \
   "-Dcpp_link_args=['-L$(cygpath -m "$out/secp-install/lib")']"
 meson compile -C "$out/product" -j2
+if [ "${3:-}" = --compile-only ]; then
+  exit 0
+fi
 python "$repo/packaging/windows/stage.py" --repo "$(cygpath -m "$repo")" \
   --build "$(cygpath -m "$out/product")" --nostrc "$(cygpath -m "$out/nostrc")" \
   --secp "$(cygpath -m "$out/secp256k1")" --ffmpeg "$(cygpath -m "$out/ffmpeg")" \
