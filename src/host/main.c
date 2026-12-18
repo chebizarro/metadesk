@@ -427,7 +427,7 @@ static void *host_busy_worker(void *data) {
             MdSessionReject reject = { .reason = "busy" };
             strcpy(reject.request_id, work.request.request_id);
             char *json = md_session_reject_to_json(&reject);
-            if (json && md_nostr_send_session_accept(nostr, work.peer, json))
+            if (json && md_nostr_send_session_reply(nostr, work.peer, json, work.request.expires_at))
                 fprintf(stderr, "host: failed to publish busy reply\n");
             free(json);
         }
@@ -859,7 +859,8 @@ static int host_reject_request(HostCtx *ctx, const char *reason) {
     snprintf(reject.reason, sizeof(reject.reason), "%s", reason);
     char *json = md_session_reject_to_json(&reject);
     if (!json) return -1;
-    int rc = md_nostr_send_session_accept(ctx->nostr, ctx->pending_client_pk, json);
+    int rc = md_nostr_send_session_reply(ctx->nostr, ctx->pending_client_pk, json,
+                                         ctx->pending_req.expires_at);
     free(json);
     if (rc != 0) fprintf(stderr, "host: failed to publish session refusal\n");
     md_session_reset(ctx->session);
@@ -949,7 +950,8 @@ static int host_publish_session_accept(HostCtx *ctx, MdAccountBinding *owner) {
     char *json = md_session_accept_to_json(&acc);
     OPENSSL_cleanse(acc.stream_token, sizeof(acc.stream_token));
     if (!json) return -1;
-    int ret = md_nostr_send_session_accept(ctx->nostr, ctx->pending_client_pk, json);
+    int ret = md_nostr_send_session_reply(ctx->nostr, ctx->pending_client_pk, json,
+                                          ctx->pending_req.expires_at);
     OPENSSL_cleanse(json, strlen(json));
     free(json);
     if (ret || !host_running() ||

@@ -47,5 +47,6 @@ typedef enum { MD_RELAY_AUTH_UNKNOWN, MD_RELAY_AUTH_NOT_ADVERTISED,
                MD_RELAY_AUTH_REQUIRED } MdRelayAuth;
 MdRelayAuth md_relay_auth_from_json(const char *json);
 MdRelayAuth md_relay_probe_auth(const MdRelayTarget *target);
+MdRelayAuth md_relay_probe_auth_until(const MdRelayTarget *target, uint64_t deadline_ns);
 
 #endif

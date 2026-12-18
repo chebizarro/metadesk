@@ -89,6 +89,13 @@ typedef struct {
 
 typedef struct PublishBatch PublishBatch;
 
+enum { REPLY_CONNECTION_MAX = 8, REPLY_CACHE_MAX = 64, REPLY_LOOKUP_MAX = 2 };
+typedef struct {
+    char author[65];
+    uint64_t until;
+    MdRelayPlan plan;
+} ReplyPlan;
+
 enum { ROUTE_IN = 1, ROUTE_OUT = 2, ROUTE_FETCH = 4, ROUTE_STORE = 8,
        ROUTE_RELAY_LIMIT = MD_RELAY_CONNECTION_MAX };
 
@@ -141,6 +148,8 @@ struct MdNostr {
     unsigned           active_ops;
     CancelContextResult publish_cancel;
     PublishBatch      *publishes;    /* work_mu; holds joinable relay waits */
+    ReplyPlan         *reply_cache[REPLY_CACHE_MAX]; /* work_mu */
+    size_t             reply_connections, reply_lookups; /* work_mu */
     pthread_t          dm_thread;
     bool               dm_started;
     bool               dm_busy;
@@ -213,6 +222,7 @@ static void operation_end(MdNostr *n) {
 typedef struct {
     PublishBatch *batch;
     NostrRelay *relay;
+    MdRelayTarget target; /* nonempty only for an owned, reply-only connection */
     pthread_t thread;
 } PublishArg;
 
@@ -223,24 +233,74 @@ struct PublishBatch {
     MdNostr *bridge;
     NostrEvent *event;
     size_t started, pending;
-    bool waiting, accepted;
+    bool waiting, accepted, discovering;
+    uint64_t deadline;
+    char author[65];
+    pthread_t discovery;
     PublishArg jobs[];
 };
 
-static void *publish_one_thread(void *arg) {
-    PublishArg *pa = arg;
-    PublishBatch *batch = pa->batch;
-    MdNostr *n = batch->bridge;
-    bool accepted = nostr_relay_publish_and_wait_with_context(
-        pa->relay, batch->event, 0, n->publish_cancel.context, NULL);
+static void *discover_reply_routes(void *arg);
 
-    pthread_mutex_lock(&n->work_mu);
+static uint64_t publish_ms_left(uint64_t deadline) {
+    uint64_t now = md_monotonic_ns();
+    return deadline > now ? (deadline - now) / 1000000ULL : 0;
+}
+
+/* Called under work_mu; pending keeps the event and worker handles alive. */
+static void publish_finished(PublishBatch *batch, bool accepted) {
+    MdNostr *n = batch->bridge;
     batch->accepted |= accepted;
     if (--batch->pending == 0) {
         nostr_event_free(batch->event);
         batch->event = NULL;
     }
     pthread_cond_broadcast(&n->work_cv);
+}
+
+static uint64_t earlier_deadline(uint64_t reply, uint64_t budget_ns) {
+    uint64_t local = md_monotonic_ns() + budget_ns;
+    return local < reply ? local : reply;
+}
+
+static void *publish_one_thread(void *arg) {
+    PublishArg *pa = arg;
+    PublishBatch *batch = pa->batch;
+    MdNostr *n = batch->bridge;
+    NostrRelay *relay = pa->relay;
+    bool extra = pa->target.url != NULL;
+    if (extra && !is_stopped(n) && publish_ms_left(batch->deadline) &&
+        md_relay_probe_auth_until(&pa->target, batch->deadline) != MD_RELAY_AUTH_REQUIRED &&
+        !is_stopped(n) && publish_ms_left(batch->deadline) &&
+        md_relay_target_check(&pa->target, earlier_deadline(batch->deadline, 2000000000ULL))) {
+        /* Dedicated outbound transport: no filters, pool reconnect, or AUTH signer. */
+        relay = nostr_relay_new(NULL, pa->target.url, NULL);
+        uint64_t ms;
+        if (relay && (!publish_ms_left(batch->deadline) ||
+            !nostr_relay_connect_with_context(relay, n->publish_cancel.context, NULL) ||
+            !(ms = publish_ms_left(batch->deadline)) ||
+            !nostr_relay_wait_established_with_context(relay,
+                (uint32_t)ms, n->publish_cancel.context, NULL))) {
+            nostr_relay_free(relay);
+            relay = NULL;
+        }
+    }
+    uint64_t ms = publish_ms_left(batch->deadline);
+    Error *error = NULL;
+    bool accepted = relay && (!batch->deadline || ms) &&
+        nostr_relay_publish_and_wait_with_context(relay, batch->event, ms,
+                                                  n->publish_cancel.context, extra ? &error : NULL);
+    if (extra) {
+        nostr_relay_free(relay);
+        if (!accepted && !is_stopped(n))
+            MD_LOG_W("session reply not acknowledged on inbox relay %s: %s", pa->target.url,
+                     error && error->message ? error->message : "unavailable or not eligible");
+        if (error) free_error(error);
+        free(pa->target.url);
+    }
+    pthread_mutex_lock(&n->work_mu);
+    if (extra) n->reply_connections--;
+    publish_finished(batch, accepted);
     pthread_mutex_unlock(&n->work_mu);
     return NULL;
 }
@@ -255,6 +315,7 @@ static void publish_reap_locked(MdNostr *n) {
             link = &batch->next;
             continue;
         }
+        if (batch->discovering) pthread_join(batch->discovery, NULL);
         for (size_t i = 0; i < batch->started; i++)
             pthread_join(batch->jobs[i].thread, NULL);
         *link = batch->next;
@@ -265,14 +326,15 @@ static void publish_reap_locked(MdNostr *n) {
 
 /* Fan out to all relays, but wait only until one accepts or all fail.
  * Other relays continue waiting for their own OK under the bridge context. */
-static int publish_all(MdNostr *n, NostrEvent *ev) {
+static int publish_fanout(MdNostr *n, NostrEvent *ev, const char *author, uint64_t deadline) {
     if (!n || !ev || !n->relay_count) return -1;
     unsigned route = nostr_event_get_kind(ev) == NOSTR_KIND_GIFT_WRAP ? ROUTE_OUT : ROUTE_STORE;
     size_t count = 0;
     for (size_t i = 0; i < n->relay_count; ++i)
         if (!n->routed || (n->routes[i] & route)) count++;
-    if (!count || count > (SIZE_MAX - sizeof(PublishBatch)) / sizeof(PublishArg)) return -1;
-    PublishBatch *batch = calloc(1, sizeof(*batch) + count * sizeof(PublishArg));
+    size_t capacity = count + (author ? REPLY_CONNECTION_MAX : 0);
+    if (!count || capacity > (SIZE_MAX - sizeof(PublishBatch)) / sizeof(PublishArg)) return -1;
+    PublishBatch *batch = calloc(1, sizeof(*batch) + capacity * sizeof(PublishArg));
     if (!batch) return -1;
     batch->event = nostr_event_copy(ev);
     if (!batch->event) {
@@ -289,6 +351,7 @@ static int publish_all(MdNostr *n, NostrEvent *ev) {
     }
     publish_reap_locked(n);
     batch->bridge = n;
+    batch->deadline = deadline;
     batch->waiting = true;
     batch->next = n->publishes;
     n->publishes = batch;
@@ -303,8 +366,20 @@ static int publish_all(MdNostr *n, NostrEvent *ev) {
         }
     }
 
-    while (!batch->accepted && batch->pending && !n->closing)
-        pthread_cond_wait(&n->work_cv, &n->work_mu);
+    /* Never hold back configured EVENTs while the inbox REQ catches up. */
+    if (author && n->relay_count < ROUTE_RELAY_LIMIT && n->reply_lookups < REPLY_LOOKUP_MAX) {
+        memcpy(batch->author, author, sizeof(batch->author));
+        if (pthread_create(&batch->discovery, NULL, discover_reply_routes, batch) == 0) {
+            batch->discovering = true;
+            batch->pending++;
+            n->reply_lookups++;
+        }
+    }
+    while (!batch->accepted && batch->pending && !n->closing) {
+        if (deadline) {
+            if (md_cond_timedwait_until(&n->work_cv, &n->work_mu, deadline)) break;
+        } else pthread_cond_wait(&n->work_cv, &n->work_mu);
+    }
     bool accepted = batch->accepted;
     bool closing = n->closing;
     batch->waiting = false;
@@ -313,8 +388,13 @@ static int publish_all(MdNostr *n, NostrEvent *ev) {
     pthread_mutex_unlock(&n->work_mu);
 
     if (!accepted && !closing)
-        MD_LOG_W("publish rejected (or unacknowledged) by all %zu targets", count);
+        MD_LOG_W("publish rejected or unacknowledged (%zu configured/selected targets%s)",
+                 count, author ? " plus eligible inbox routes" : "");
     return accepted ? 0 : -1;
+}
+
+static int publish_all(MdNostr *n, NostrEvent *ev) {
+    return publish_fanout(n, ev, NULL, 0);
 }
 
 /* Match nostrc's reason-specific recovery: rate-limited/error back off,
@@ -1173,13 +1253,15 @@ typedef struct {
     NostrRelay *relays[MD_RELAY_TARGET_MAX];
     bool finished[MD_RELAY_TARGET_MAX];
     size_t count, pending, bootstrap_count, observers;
+    bool inbox_only;
 } RelayDiscovery;
 
 static void discovery_event(NostrPoolSubscription *sub, NostrIncomingEvent *in, void *data) {
     (void)sub;
     RelayDiscovery *d = data;
     const char *author = in->event ? nostr_event_get_pubkey(in->event) : NULL;
-    if (author && nostr_event_get_created_at(in->event) <= (int64_t)time(NULL) + 30) {
+    if (author && (!d->inbox_only || nostr_event_get_kind(in->event) == NOSTR_KIND_DM_RELAY_LIST) &&
+        nostr_event_get_created_at(in->event) <= (int64_t)time(NULL) + 30) {
         pthread_mutex_lock(&d->mu);
         for (size_t i = 0; !strcmp(author, d->own) && i < d->bootstrap_count; ++i)
             if (in->relay == d->relays[i]) {
@@ -1282,7 +1364,7 @@ static NostrPoolSubscription *discover_subscribe(MdNostr *n, RelayDiscovery *d,
     const int kinds[] = {NOSTR_KIND_RELAY_LIST_METADATA, NOSTR_KIND_DM_RELAY_LIST};
     for (size_t a = 0; filters && a < (include_own ? 2u : 1u); ++a) {
         if (a && !strcmp(d->own, d->peer)) break;
-        for (size_t k = 0; k < 2; ++k) {
+        for (size_t k = d->inbox_only ? 1 : 0; k < 2; ++k) {
             NostrFilter *f = nostr_filter_builder_build(nostr_filter_builder_limit(
                 nostr_filter_builder_authors(nostr_filter_builder_kinds(
                     nostr_filter_builder_new(), kinds[k], -1), authors[a], NULL), 1));
@@ -1387,9 +1469,8 @@ static bool discover_routes(MdNostr *n, const MdRelayPlan *bootstrap, const MdId
         for (size_t i = 0; i < bootstrap->count; ++i)
             if (route_relay(n, &bootstrap->target[i], ROUTE_IN, admission_deadline)) admitted |= ROUTE_IN;
     }
-    /* A host reads only its configured relays and answers on those same
-     * relays, not on our inbox list. A relay that can carry our request to
-     * it is therefore where its answer appears: listen there as well. */
+    /* Keep listening on outgoing routes for older hosts and the configured
+     * compatibility copy from upgraded hosts. */
     for (size_t i = 0; i < n->pool->relay_count; ++i)
         if (n->routes[i] & ROUTE_OUT) n->routes[i] |= ROUTE_IN;
     for (size_t p = 0; p < 4; ++p) md_relay_plan_clear(&plans[p]);
@@ -1398,6 +1479,112 @@ static bool discover_routes(MdNostr *n, const MdRelayPlan *bootstrap, const MdId
     md_relay_metadata_clear(&d.remote);
     return n->managed_documents ? (admitted & ROUTE_FETCH) != 0 :
         (admitted & (ROUTE_IN | ROUTE_OUT)) == (ROUTE_IN | ROUTE_OUT);
+}
+
+/* Only the post-admission reply publisher reaches this code. The pool and
+ * its configured relay snapshot remain unchanged, including AUTH policy. */
+static bool lookup_reply_plan(PublishBatch *batch, MdRelayPlan *plan) {
+    MdNostr *n = batch->bridge;
+    if (is_stopped(n) || !publish_ms_left(batch->deadline)) return false;
+    uint64_t deadline = earlier_deadline(batch->deadline, 2000000000ULL); /* failed REQ watchdog */
+    RelayDiscovery d = {.own = n->pk_hex, .peer = batch->author, .inbox_only = true};
+    for (size_t i = 0; i < n->relay_count; ++i) {
+        d.urls[d.count] = n->relay_urls[i];
+        d.relays[d.count++] = n->relays[i];
+    }
+    pthread_mutex_init(&d.mu, NULL);
+    md_cond_init_monotonic(&d.cv);
+    d.pending = d.bootstrap_count = d.count;
+    NostrPoolSubscription *sub = discover_subscribe(n, &d, 0, d.count, false);
+    pthread_mutex_lock(&d.mu);
+    while (d.pending && !is_stopped(n) && !md_cond_timedwait_until(&d.cv, &d.mu, deadline)) {}
+    bool complete = sub && !d.pending;
+    pthread_mutex_unlock(&d.mu);
+    nostr_pool_subscription_free(sub);
+    pthread_cond_destroy(&d.cv);
+    pthread_mutex_destroy(&d.mu);
+
+    if (d.remote.dm && !is_stopped(n) && publish_ms_left(batch->deadline)) {
+        MdRelayPlan configured = {0};
+        for (size_t i = 0; i < n->relay_count; ++i)
+            md_relay_plan_add(&configured, n->relay_urls[i], MD_RELAY_CONFIGURED);
+        plan->deadline_ns = earlier_deadline(batch->deadline, 2000000000ULL);
+        md_relay_plan_build(plan, MD_RELAY_DM_IN, &configured, NULL, &d.remote);
+        md_relay_plan_clear(&configured);
+    }
+    md_relay_metadata_clear(&d.local);
+    md_relay_metadata_clear(&d.remote);
+    return complete;
+}
+
+/* Called with work_mu held. Configured routes are already publishing; use
+ * only the remaining union capacity, never removing an inbox or ACL relay. */
+static void publish_inbox_locked(PublishBatch *batch, const MdRelayPlan *plan) {
+    MdNostr *n = batch->bridge;
+    for (size_t i = 0; i < plan->count && !n->closing && publish_ms_left(batch->deadline) &&
+         n->reply_connections < REPLY_CONNECTION_MAX &&
+         n->relay_count + n->reply_connections < ROUTE_RELAY_LIMIT; ++i) {
+        const MdRelayTarget *target = &plan->target[i];
+        if (target->source == MD_RELAY_CONFIGURED) continue;
+        bool duplicate = false;
+        for (size_t j = 0; j < n->relay_count; ++j)
+            if (!strcmp(n->relay_urls[j], target->url)) { duplicate = true; break; }
+        if (duplicate) continue;
+        PublishArg *job = &batch->jobs[batch->started];
+        *job = (PublishArg){.batch = batch, .target = {strdup(target->url), target->source}};
+        if (!job->target.url) continue;
+        if (pthread_create(&job->thread, NULL, publish_one_thread, job) == 0) {
+            batch->started++;
+            batch->pending++;
+            n->reply_connections++;
+        } else free(job->target.url);
+    }
+}
+
+static void *discover_reply_routes(void *arg) {
+    PublishBatch *batch = arg;
+    MdNostr *n = batch->bridge;
+    pthread_mutex_lock(&n->work_mu);
+    uint64_t now = md_monotonic_ns();
+    if (n->closing || !publish_ms_left(batch->deadline)) goto done;
+    for (size_t i = 0; i < REPLY_CACHE_MAX; ++i) {
+        ReplyPlan *cached = n->reply_cache[i];
+        if (cached && cached->until > now && !strcmp(cached->author, batch->author)) {
+            publish_inbox_locked(batch, &cached->plan);
+            goto done;
+        }
+    }
+    pthread_mutex_unlock(&n->work_mu);
+    MdRelayPlan plan = {0};
+    bool complete = lookup_reply_plan(batch, &plan);
+    pthread_mutex_lock(&n->work_mu);
+    publish_inbox_locked(batch, &plan);
+    if (complete && plan.count && !n->closing) {
+        size_t slot = 0;
+        for (size_t i = 0; i < REPLY_CACHE_MAX; ++i) {
+            if (n->reply_cache[i] && !strcmp(n->reply_cache[i]->author, batch->author)) {
+                slot = i;
+                break;
+            }
+            if (!n->reply_cache[i] || (n->reply_cache[slot] &&
+                n->reply_cache[i]->until < n->reply_cache[slot]->until)) slot = i;
+        }
+        ReplyPlan *cached = n->reply_cache[slot];
+        if (cached) md_relay_plan_clear(&cached->plan);
+        else cached = n->reply_cache[slot] = malloc(sizeof(*cached));
+        if (cached) {
+            memcpy(cached->author, batch->author, sizeof(cached->author));
+            cached->until = md_monotonic_ns() + 300000000000ULL;
+            cached->plan = plan;
+            memset(&plan, 0, sizeof(plan));
+        }
+    }
+    md_relay_plan_clear(&plan);
+done:
+    n->reply_lookups--;
+    publish_finished(batch, false);
+    pthread_mutex_unlock(&n->work_mu);
+    return NULL;
 }
 
 static void scoped_event(NostrPoolSubscription *sub, NostrIncomingEvent *in, void *data) {
@@ -1644,7 +1831,7 @@ MdNostr *md_nostr_create(const MdNostrConfig *cfg, const MdNostrCallbacks *cbs) 
      * other wait on it is untimed. */
     md_cond_init_monotonic(&n->allowlist_cv);
     pthread_mutex_init(&n->work_mu, NULL);
-    pthread_cond_init(&n->work_cv, NULL);
+    md_cond_init_monotonic(&n->work_cv);
     n->routed = cfg->bootstrap_plan && cfg->session_peer;
     if (n->routed) memcpy(n->route_peer, cfg->session_peer->pubkey, sizeof(n->route_peer));
     n->quality_preferences = cfg->quality_preferences;
@@ -1878,6 +2065,11 @@ void md_nostr_destroy(MdNostr *n) {
         nostr_nip51_list_free(n->allowlist);
     cJSON_Delete(n->acl_private_unknown);
 
+    for (size_t i = 0; i < REPLY_CACHE_MAX; ++i) if (n->reply_cache[i]) {
+        md_relay_plan_clear(&n->reply_cache[i]->plan);
+        free(n->reply_cache[i]);
+    }
+
     /* Free cached relay snapshot */
     if (n->relay_urls) {
         for (size_t i = 0; i < n->relay_count; i++)
@@ -2001,7 +2193,7 @@ int md_nostr_sign_event_json(MdSigner *signer, NostrEvent *ev,
  */
 
 static int md_nostr_send_dm(MdNostr *n, const char *recipient_pubkey_hex,
-                            const char *content) {
+                            const char *content, uint64_t reply_deadline) {
     if (!n || !n->signer || !recipient_pubkey_hex || !content ||
         (n->routed && strcmp(n->route_peer, recipient_pubkey_hex)))
         return -1;
@@ -2059,8 +2251,8 @@ static int md_nostr_send_dm(MdNostr *n, const char *recipient_pubkey_hex,
     nostr_event_free(signed_seal);
     if (!gift_wrap) return -1;
 
-    /* Step 5: Publish gift-wrap to all connected relays */
-    ret = publish_all(n, gift_wrap);
+    /* Sign once: the same wrap ID reaches compatibility and inbox routes. */
+    ret = publish_fanout(n, gift_wrap, reply_deadline ? recipient_pubkey_hex : NULL, reply_deadline);
     nostr_event_free(gift_wrap);
 
     return ret < 0 ? -1 : 0;
@@ -2070,7 +2262,7 @@ int md_nostr_send_session_request(MdNostr *n, const char *host_pubkey_hex,
                                   const char *json_payload) {
     if (!n || (n->owner && md_account_binding_role(n->owner) != MD_ACCOUNT_CLIENT) ||
         !operation_begin(n)) return -1;
-    int ret = md_nostr_send_dm(n, host_pubkey_hex, json_payload);
+    int ret = md_nostr_send_dm(n, host_pubkey_hex, json_payload, 0);
     if (is_stopped(n)) ret = -1;
     operation_end(n);
     return ret;
@@ -2087,7 +2279,23 @@ int md_nostr_send_session_cancel(MdNostr *n, const char *host_pubkey_hex, const 
 int md_nostr_send_session_accept(MdNostr *n, const char *client_pubkey_hex,
                                  const char *json_payload) {
     if (!owns_host(n) || !operation_begin(n)) return -1;
-    int ret = md_nostr_send_dm(n, client_pubkey_hex, json_payload);
+    int ret = md_nostr_send_dm(n, client_pubkey_hex, json_payload, 0);
+    if (is_stopped(n)) ret = -1;
+    operation_end(n);
+    return ret;
+}
+
+int md_nostr_send_session_reply(MdNostr *n, const char *peer, const char *json,
+                                int64_t expires_at) {
+    struct timespec wall;
+    if (!owns_host(n) || !peer || strlen(peer) != 64 ||
+        strspn(peer, "0123456789abcdef") != 64 || timespec_get(&wall, TIME_UTC) != TIME_UTC ||
+        expires_at <= wall.tv_sec ||
+        expires_at - wall.tv_sec > MD_SESSION_REQUEST_MAX_LIFETIME_S + MD_SESSION_CLOCK_SKEW_S ||
+        !operation_begin(n)) return -1;
+    uint64_t remaining = (uint64_t)(expires_at - wall.tv_sec) * 1000000000ULL - wall.tv_nsec;
+    if (remaining > 30000000000ULL) remaining = 30000000000ULL;
+    int ret = md_nostr_send_dm(n, peer, json, md_monotonic_ns() + remaining);
     if (is_stopped(n)) ret = -1;
     operation_end(n);
     return ret;

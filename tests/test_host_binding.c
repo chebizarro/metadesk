@@ -5,7 +5,7 @@
 #define md_agent_tree_start test_tree_start
 #define md_agent_action_update test_action
 #define md_input_mouse_move test_move
-#define md_nostr_send_session_accept test_publish
+#define md_nostr_send_session_reply test_publish
 #define md_agent_create test_create_agent
 #define md_capture_create test_capture_create
 #define md_encoder_set_quality test_set_quality
@@ -13,7 +13,7 @@
 #define md_stream_send_progress test_send_progress
 #include "../src/host/main.c"
 #undef main
-#undef md_nostr_send_session_accept
+#undef md_nostr_send_session_reply
 #undef md_agent_create
 #undef md_capture_create
 #undef md_encoder_set_quality
@@ -22,8 +22,10 @@
 #include "md_test.h"
 #include "decode.h"
 /* nostr.h's prototype was renamed by the macro above; restore the real one. */
-int md_nostr_send_session_accept(MdNostr *n, const char *client_pubkey_hex,
-                                 const char *json_payload);
+int md_nostr_send_session_reply(MdNostr *n, const char *peer, const char *json, int64_t expires_at);
+#ifdef MD_TEST_INBOX_LOOPBACK
+bool md_test_inbox_loopback;
+#endif
 
 int md_stream_send_progress(MdStream *, uint8_t, uint32_t, const uint8_t *, uint32_t);
 static bool track_slow_write;
@@ -76,14 +78,14 @@ static MdSessionAccept published;
 static MdSessionReject rejected;
 static atomic_uint reject_calls;
 /* Records the acceptance; with a real bridge (relay fixture) also publishes. */
-int test_publish(MdNostr *n, const char *peer, const char *json) {
+int test_publish(MdNostr *n, const char *peer, const char *json, int64_t expires_at) {
     if (md_session_reject_from_json(json, &rejected) == 0) {
         reject_calls++;
     } else {
         publish_calls++;
         MD_CHECK(md_session_accept_from_json(json, &published) == 0);
     }
-    return n ? md_nostr_send_session_accept(n, peer, json) : 0;
+    return n ? md_nostr_send_session_reply(n, peer, json, expires_at) : 0;
 }
 int md_host_account_cli(int argc, char **argv) { (void)argc; (void)argv; return -1; }
 int md_host_access_cli(int argc, char **argv) { (void)argc; (void)argv; return -1; }
@@ -910,6 +912,81 @@ static void hist_session(const char *url, const char *session_id,
     md_session_reset(&s);
 }
 
+static void inbox_list(MdNostr *sender, const char *url) {
+    const char *urls[] = {url, NULL};
+    NostrEvent *event = nostr_nip17_build_dm_relay_list_unsigned(
+        urls, md_nostr_get_npub(sender), (int64_t)time(NULL));
+    char *signed_json = NULL;
+    MD_CHECK(event && !md_nostr_sign_event_json(md_nostr_get_signer(sender), event, &signed_json));
+    MD_CHECK(!md_nostr_publish_signed_json(sender, signed_json));
+    free(signed_json);
+    nostr_event_free(event);
+}
+
+static void test_inbox_reply(const char *ingress, const char *inbox, const char *canary) {
+    MdSession s; md_session_init(&s);
+    HostCtx ctx = context(&s);
+    MdHostAccess access;
+    MD_CHECK(!md_host_access_init(&access));
+    ctx.access = &access;
+    ctx.supported_caps = MD_CAP_VIDEO;
+    ctx.session_req_ch = go_channel_create(1);
+    HistProbe hp, cp;
+    hist_init(&hp, &ctx);
+    hist_init(&cp, NULL);
+    MdNostrConfig cfg = {.sk_hex = HIST_HOST_SK, .relay_urls = &ingress, .relay_count = 1};
+    MdNostrCallbacks cbs = {.on_dm = hist_host_dm, .dm_userdata = &hp};
+    MdNostr *host = md_nostr_create(&cfg, &cbs);
+    MD_CHECK(host && !md_nostr_wait_history(host, 10000));
+    ctx.nostr = host;
+    MdNostr *client = hist_bridge(inbox, HIST_CLIENT_SK, hist_client_dm, &cp);
+    MdNostr *sender = hist_bridge(ingress, HIST_CLIENT_SK, NULL, NULL);
+    MdNostr *stranger = hist_bridge(ingress,
+        "0000000000000000000000000000000000000000000000000000000000000004", NULL, NULL);
+    MD_CHECK(!md_nostr_allowlist_add(host, md_nostr_get_npub(client), "video"));
+    inbox_list(stranger, canary);
+    inbox_list(sender, inbox);
+
+    for (unsigned i = 0; i < 3; ++i) {
+        MdSessionRequest req = {.capabilities = MD_CAP_VIDEO, .tree_format = MD_TREE_FORMAT_COMPACT,
+                                .stream_tls = true};
+        MD_CHECK(!md_session_request_prepare(&req, (int64_t)time(NULL), 30));
+        if (i) {
+            pthread_mutex_lock(&cp.mu);
+            cp.req = req;
+            cp.armed = true;
+            pthread_mutex_unlock(&cp.mu);
+        }
+        char *json = md_session_request_to_json(&req);
+        MD_CHECK(json && !md_nostr_send_session_request(i ? sender : stranger,
+                                                       md_nostr_get_npub(host), json));
+        free(json);
+        MD_CHECK(hist_wait(&hp, &hp.host_live, i + 1));
+        if (!i) {
+            MD_CHECK(!host_has_request(&ctx));
+            puts("inbox fixture: authenticated stranger reached admission and was denied");
+            fflush(stdout);
+            continue;
+        }
+        MD_CHECK(host_has_request(&ctx));
+        MD_CHECK(!host_accept_request(&ctx, host, "disjoint", false));
+        MD_CHECK(!host_publish_session_accept(&ctx, NULL));
+        MD_CHECK(hist_wait(&cp, &cp.matched, i));
+        MD_CHECK(!strcmp(cp.accepted.request_id, req.request_id));
+        host_rearm_request(&ctx);
+    }
+    md_nostr_destroy(stranger);
+    md_nostr_destroy(sender);
+    md_nostr_destroy(client);
+    md_nostr_destroy(host);
+    go_channel_close(ctx.session_req_ch);
+    go_channel_unref(ctx.session_req_ch);
+    hist_free(&hp);
+    hist_free(&cp);
+    md_host_access_destroy(&access);
+    md_session_reset(&s);
+}
+
 static void test_relay_history(const char *url) {
     /* 1: empty relay. 2: request A and accept(A) replay; live decoys too.
      * 3: requests A, B and accepts A, B plus both decoys replay. */
@@ -1685,6 +1762,13 @@ int main(int argc, char **argv) {
     }
     if (argc == 4 && !strcmp(argv[1], "--grant-fixture")) {
         test_relay_grant(argv[2], (uint32_t)strtoul(argv[3], NULL, 10));
+        return md_test_report();
+    }
+    if (argc == 5 && !strcmp(argv[1], "--inbox-reply-fixture")) {
+#ifdef MD_TEST_INBOX_LOOPBACK
+        md_test_inbox_loopback = true;
+#endif
+        test_inbox_reply(argv[2], argv[3], argv[4]);
         return md_test_report();
     }
     if (argc == 4 && !strcmp(argv[1], "--two-relay-fixture")) {
