@@ -14,8 +14,10 @@
 #include <string.h>
 #include <pthread.h>
 #include <unistd.h>
+#ifndef _WIN32
 #include <poll.h>
 #include <signal.h>
+#endif
 #include <errno.h>
 #include "md_test.h"
 
