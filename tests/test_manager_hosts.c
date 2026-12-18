@@ -150,11 +150,12 @@ static void type_text(const char *text) {
     g_assert_true(g_spawn_check_wait_status(status, NULL));
 }
 
-static GtkWidget *find_edit(GtkWidget *root) {
-    if (GTK_IS_BUTTON(root) && !g_strcmp0(gtk_widget_get_tooltip_text(root), "Edit Saved Host")) return root;
+static GtkMenuButton *find_host_actions(GtkWidget *root) {
+    if (GTK_IS_MENU_BUTTON(root) && !g_strcmp0(gtk_widget_get_tooltip_text(root), "Saved Host Actions"))
+        return GTK_MENU_BUTTON(root);
     for (GtkWidget *child = gtk_widget_get_first_child(root); child; child = gtk_widget_get_next_sibling(child)) {
-        GtkWidget *edit = find_edit(child);
-        if (edit) return edit;
+        GtkMenuButton *actions = find_host_actions(child);
+        if (actions) return actions;
     }
     return NULL;
 }
@@ -337,11 +338,17 @@ int main(void) {
     WAIT_UNTIL(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL &&
                gtk_widget_get_sensitive(connect) && find(page, NULL, "c604 7f94 41ed 7d6d") != NULL);
     GtkWidget *saved = find(page, NULL, "c604 7f94 41ed 7d6d");
-    GtkWidget *edit = find_edit(saved);
-    g_assert_nonnull(edit);
-    g_assert_true(gtk_widget_grab_focus(edit));
-    g_assert_true(gtk_widget_has_focus(edit));
+    GtkMenuButton *actions = find_host_actions(saved);
+    g_assert_nonnull(actions);
+    GMenuModel *menu = gtk_menu_button_get_menu_model(actions);
+    g_autofree char *availability = NULL;
+    g_assert_true(g_menu_model_get_item_attribute(menu, 0, G_MENU_ATTRIBUTE_LABEL, "s", &availability));
+    g_assert_cmpstr(availability, ==, "_Check availability");
+    g_assert_true(gtk_widget_grab_focus(GTK_WIDGET(actions)));
+    g_assert_true(focus_inside(window, GTK_WIDGET(actions)));
     keyboard("space", FALSE);
+    WAIT_UNTIL(gtk_widget_get_mapped(GTK_WIDGET(gtk_menu_button_get_popover(actions))));
+    keyboard("e", FALSE); /* GtkPopoverMenu mnemonics are unmodified. */
     WAIT_UNTIL(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) != NULL);
     AdwDialog *editor = adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window));
     g_assert_cmpstr(adw_alert_dialog_get_heading(ADW_ALERT_DIALOG(editor)), ==, "Edit Saved Host");
