@@ -275,7 +275,7 @@ static int parse_fips_node(cJSON *root, char out[MD_SESSION_FIPS_NODE_MAX]) {
 }
 
 /* Integral unix seconds within the exactly representable JSON range. */
-static int parse_unix_time(cJSON *root, const char *key, int64_t *out) {
+static int parse_unix_time(const cJSON *root, const char *key, int64_t *out) {
     cJSON *t = cJSON_GetObjectItemCaseSensitive(root, key);
     if (!t) return 0;
     if (!cJSON_IsNumber(t) || t->valuedouble < 1 ||
@@ -346,6 +346,7 @@ bool md_session_accept_matches_request(const MdSessionAccept *acc,
     return acc && req && is_request_id(req->request_id) &&
         strcmp(acc->request_id, req->request_id) == 0 &&
         acc->session_id[0] && strlen(acc->stream_token) == 64 &&
+        (!acc->live_grants || req->live_grants) &&
         acc->granted != 0 && (acc->granted & ~req->capabilities) == 0 &&
         (!acc->quality_present || md_quality_accepts(&req->quality,&acc->quality)) &&
         (acc->clipboard_directions & ~req->clipboard_directions)==0 &&
@@ -372,6 +373,17 @@ static int clipboard_read(const cJSON *root,uint8_t *out) {
     int d=cJSON_IsString(p) ? md_clipboard_directions_parse(p->valuestring) : -1;
     if (d<0) return -1; *out=(uint8_t)d; return 0;
 }
+static int read_live_grants(const cJSON *root, bool *live) {
+    const cJSON *value = NULL, *item;
+    cJSON_ArrayForEach(item, root) {
+        if (!item->string || strcmp(item->string, "live_grants")) continue;
+        if (value || !cJSON_IsBool(item)) return -1;
+        value = item;
+    }
+    *live = cJSON_IsTrue(value);
+    return 0;
+}
+
 /* ── Session request JSON ────────────────────────────────────── */
 
 char *md_session_request_to_json(const MdSessionRequest *req) {
@@ -382,6 +394,7 @@ char *md_session_request_to_json(const MdSessionRequest *req) {
 
     cJSON *caps_arr = NULL;
     char *json = NULL;
+    if (req->live_grants && !cJSON_AddBoolToObject(root, "live_grants", true)) goto fail;
     if (req->stream_tls && !cJSON_AddStringToObject(root, "stream_tls", "tls13-sha256"))
         goto fail;
 
@@ -455,7 +468,7 @@ int md_session_request_from_json(const char *json, MdSessionRequest *out) {
         return -1;
     }
 
-    if (clipboard_read(root,&out->clipboard_directions)) { cJSON_Delete(root); return -1; }
+    if (read_live_grants(root, &out->live_grants) || clipboard_read(root,&out->clipboard_directions)) { cJSON_Delete(root); return -1; }
     if (md_quality_read(root, &out->quality, &out->quality_present)) {
         cJSON_Delete(root); return -1;
     }
@@ -532,6 +545,8 @@ char *md_session_accept_to_json(const MdSessionAccept *acc) {
         !cJSON_AddStringToObject(root, "session_id", acc->session_id))
         goto fail;
 
+    if (acc->live_grants && !cJSON_AddBoolToObject(root, "live_grants", true)) goto fail;
+
     if (acc->request_id[0] &&
         (!is_request_id(acc->request_id) ||
          !cJSON_AddStringToObject(root, "request_id", acc->request_id)))
@@ -604,7 +619,7 @@ int md_session_accept_from_json(const char *json, MdSessionAccept *out) {
     }
 
     if (md_session_outputs_read(root,&out->outputs,&out->outputs_present)) { cJSON_Delete(root); return -1; }
-    if (clipboard_read(root,&out->clipboard_directions)) { cJSON_Delete(root); return -1; }
+    if (read_live_grants(root, &out->live_grants) || clipboard_read(root,&out->clipboard_directions)) { cJSON_Delete(root); return -1; }
     /* tree_format (optional — defaults to JSON for backwards compat) */
     cJSON *tf = cJSON_GetObjectItem(root, "tree_format");
     if (cJSON_IsString(tf) && strcmp(tf->valuestring, "compact") == 0)
@@ -659,6 +674,80 @@ int md_session_accept_from_json(const char *json, MdSessionAccept *out) {
 
     cJSON_Delete(root);
     return 0;
+}
+
+/* Grant state is deliberately separate from quality and output state. */
+static cJSON *grant_state(const char *id, const char *type) {
+    if (!id || !*id || strlen(id) >= sizeof(((MdSessionAccept *)0)->session_id)) return NULL;
+    cJSON *root = cJSON_CreateObject();
+    if (root && cJSON_AddStringToObject(root, "type", type) &&
+        cJSON_AddNumberToObject(root, "v", 1) && cJSON_AddStringToObject(root, "session_id", id))
+        return root;
+    cJSON_Delete(root);
+    return NULL;
+}
+
+char *md_session_grants_json(const char *id, MdSessionGrants grants) {
+    if (!grants.granted || !grants.revision || grants.revision > UINT64_C(9007199254740991)) return NULL;
+    cJSON *root = grant_state(id, "session_grants");
+    if (!root) return NULL;
+    char *json = NULL;
+    const char *names[CAP_TABLE_LEN];
+    int count = md_caps_to_strings(grants.granted, names, CAP_TABLE_LEN);
+    cJSON *array = NULL;
+    if (md_caps_from_strings(names, count) == grants.granted &&
+        cJSON_AddNumberToObject(root, "revision", (double)grants.revision)) {
+        array = cJSON_CreateStringArray(names, count);
+        if (array && cJSON_AddItemToObject(root, "granted", array)) {
+            array = NULL;
+            json = cJSON_PrintUnformatted(root);
+        }
+    }
+    cJSON_Delete(array);
+    cJSON_Delete(root);
+    return json;
+}
+
+char *md_session_end_json(const char *id) {
+    cJSON *root = grant_state(id, "session_end");
+    char *json = root && cJSON_AddStringToObject(root, "reason", "revoked")
+        ? cJSON_PrintUnformatted(root) : NULL;
+    cJSON_Delete(root);
+    return json;
+}
+
+MdSessionGrantResult md_session_grants_receive(const cJSON *root, bool negotiated,
+                                               const char *id, MdSessionGrants *current) {
+    if (!negotiated || !id || !*id || !current || !cJSON_IsObject(root)) return MD_GRANTS_INVALID;
+    const cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(root, "v");
+    const cJSON *sid = cJSON_GetObjectItemCaseSensitive(root, "session_id");
+    if (!cJSON_IsString(type) || !cJSON_IsNumber(v) || v->valuedouble != 1 ||
+        !cJSON_IsString(sid) || strcmp(sid->valuestring, id)) return MD_GRANTS_INVALID;
+    if (!strcmp(type->valuestring, "session_end")) {
+        const cJSON *reason = cJSON_GetObjectItemCaseSensitive(root, "reason");
+        return cJSON_GetArraySize(root) == 4 && cJSON_IsString(reason) &&
+            !strcmp(reason->valuestring, "revoked") ? MD_GRANTS_REVOKED : MD_GRANTS_INVALID;
+    }
+    if (strcmp(type->valuestring, "session_grants") || cJSON_GetArraySize(root) != 5)
+        return MD_GRANTS_INVALID;
+    int64_t revision;
+    uint32_t mask;
+    cJSON *array = cJSON_GetObjectItemCaseSensitive(root, "granted");
+    if (parse_unix_time(root, "revision", &revision) != 1 ||
+        cJSON_GetArraySize(array) > (int)CAP_TABLE_LEN || parse_capability_array(array, &mask) || !mask) return MD_GRANTS_INVALID;
+    const char *names[CAP_TABLE_LEN];
+    int count = md_caps_to_strings(mask, names, CAP_TABLE_LEN);
+    if (cJSON_GetArraySize(array) != count) return MD_GRANTS_INVALID;
+    for (int i = 0; i < count; ++i)
+        if (strcmp(cJSON_GetArrayItem(array, i)->valuestring, names[i])) return MD_GRANTS_INVALID;
+    if ((uint64_t)revision < current->revision) return MD_GRANTS_UNCHANGED;
+    if ((uint64_t)revision == current->revision)
+        return mask == current->granted ? MD_GRANTS_UNCHANGED : MD_GRANTS_INVALID;
+    if (mask & ~current->granted) return MD_GRANTS_INVALID;
+    bool reduced = mask != current->granted;
+    *current = (MdSessionGrants){.revision = (uint64_t)revision, .granted = mask};
+    return reduced ? MD_GRANTS_REDUCED : MD_GRANTS_UNCHANGED;
 }
 
 /* ── Correlated admission refusal ────────────────────────────── */

@@ -310,11 +310,13 @@ void md_host_access_project(const MdNostrAclView *policy, void *access) {
         a->view.applied_acl_version = policy->version;
         uint32_t reduced = q->granted & policy->grant(policy->policy, q->peer);
         if (!a->view.revoked && reduced != q->granted) {
-            if (!reduced || !a->view.session_id[0]) revoke(a);
-            else {
+            if (!reduced || !a->view.session_id[0]) {
+                a->policy_removed = !reduced;
+                revoke(a);
+            } else {
                 q->granted = reduced;
-                /* P2.2 replaces this legacy close with opt-in live updates. */
-                a->view.legacy_reduced = true;
+                if (a->live_grants) a->grant_revision++;
+                else a->view.legacy_reduced = true;
                 changed(a);
             }
         }
@@ -350,6 +352,7 @@ bool md_host_access_prepare(MdHostAccess *a, const char *id, MdSession *session,
         (a->view.active.granted & caps) == caps &&
         md_session_prepare_binding(session, accept, now_ms) == 0;
     if (ok) {
+        accept->live_grants = a->live_grants = a->view.active.request.live_grants;
         a->view.ceiling = a->view.active.granted = caps;
         changed(a);
     }
@@ -373,12 +376,33 @@ bool md_host_access_bound(MdHostAccess *a, const char *id, MdSession *session,
     return ok;
 }
 
-bool md_host_access_wait_invalid(MdHostAccess *a, const char *id, const bool *done) {
+static MdHostGrantUpdate grant_update(MdHostAccess *a, const char *id) {
+    MdHostGrantUpdate update = {0};
+    if (slot_valid(a, id)) {
+        update.grants = (MdSessionGrants){a->grant_revision, a->view.active.granted};
+    } else {
+        update.send_end = !a->stopped && a->view.occupied && a->view.session_id[0] &&
+            a->live_grants && a->policy_removed && !strcmp(a->view.active.request.request_id, id);
+    }
+    return update;
+}
+
+MdHostGrantUpdate md_host_access_grant_update(MdHostAccess *a, const char *id) {
     pthread_mutex_lock(&a->mu);
-    while (!*done && slot_valid(a, id)) pthread_cond_wait(&a->changed, &a->mu);
-    bool invalid = !*done;
+    MdHostGrantUpdate update = grant_update(a, id);
     pthread_mutex_unlock(&a->mu);
-    return invalid;
+    return update;
+}
+
+bool md_host_access_wait_grants(MdHostAccess *a, const char *id, uint64_t revision,
+                               const bool *done, MdHostGrantUpdate *update) {
+    pthread_mutex_lock(&a->mu);
+    while (!*done && slot_valid(a, id) && revision == a->grant_revision)
+        pthread_cond_wait(&a->changed, &a->mu);
+    bool changed_state = !*done;
+    if (changed_state) *update = grant_update(a, id);
+    pthread_mutex_unlock(&a->mu);
+    return changed_state;
 }
 
 void md_host_access_cancel_wait(MdHostAccess *a, bool *done) {
@@ -393,7 +417,8 @@ void md_host_access_release(MdHostAccess *a, const char *id) {
     if (a->view.occupied && !strcmp(a->view.active.request.request_id, id)) {
         a->view.occupied = a->view.revoked = a->view.legacy_reduced = false;
         a->view.ceiling = 0;
-        a->view.applied_acl_version = 0;
+        a->view.applied_acl_version = a->grant_revision = 0;
+        a->live_grants = a->policy_removed = false;
         memset(&a->view.active, 0, sizeof(a->view.active)); a->view.session_id[0] = 0;
         changed(a);
     }
