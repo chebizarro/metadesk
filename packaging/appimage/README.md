@@ -9,7 +9,7 @@ an offline help/decode smoke; see `VALIDATION.md` for the exact matrix.
 ## Producer
 
 Use a private directory, a clean metadesk export, and complete nostrc source at
-`6f7a8d025768d497bef700fe55eea1c687dac328` (including its pinned submodules if
+`e69cea360ac94be52adcd91e43eaa9876e53b115` (including its pinned submodules if
 using `packaging/linux/build-nostrc.sh`). The embedded FIPS node comes from a
 second nostrc source at its own revision (`NOSTRC_FIPS_REVISION` in
 `.github/workflows/release.yml`), with that revision written to its
