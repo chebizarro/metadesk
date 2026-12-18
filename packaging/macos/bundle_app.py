@@ -15,6 +15,7 @@ deploy/containers/reference/bundle-contract.md, translated to Mach-O:
 Only run this on trusted, locally built binaries.
 """
 import argparse
+import hashlib
 from macho import minimums, version_key
 import json
 import os
@@ -226,6 +227,15 @@ def main():
     for d in (macos, frameworks, resources):
         d.mkdir(parents=True)
 
+    ca = Path(__file__).with_name('ca')
+    ca_source = 'cacert-2026-12-03.pem'
+    ca_sha256 = 'e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12'
+    pem = (ca / ca_source).read_bytes()
+    if hashlib.sha256(pem).hexdigest() != ca_sha256:
+        raise SystemExit(f'CA bundle SHA256 mismatch: {ca_source}')
+    (resources / 'cacert.pem').write_bytes(pem)
+    shutil.copyfile(ca / 'MPL-2.0.txt', resources / 'cacert-MPL-2.0.txt')
+
     if not manager_plist:
         agents = contents / 'Library/LaunchAgents'
         agents.mkdir(parents=True)
@@ -294,6 +304,7 @@ def main():
     manifest = {
         'contract': 'deploy/containers/reference/bundle-contract.md (Mach-O translation)',
         'source_rev': a.source_rev,
+        'ca_bundle': {'source': ca_source, 'sha256': ca_sha256},
         'nostrc_rev': a.nostrc_rev,
         'arch': arch,
         'effective_minimum_macos': effective,

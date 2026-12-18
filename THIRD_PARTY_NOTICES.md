@@ -140,6 +140,7 @@ with a macOS 13.0 deployment target.
 | SDL2 | 2.32.10 | Zlib; real SDL2, no sdl2-compat/SDL3 dlopen |
 | libyuv | `0ec9f68d82634f6f3414aaaf780e03f9edf002b3` (header 1985) | BSD-3-Clause + PATENTS; JPEG disabled |
 | OpenSSL | 3.5.9 | Apache-2.0; shared libssl/libcrypto, no loadable modules |
+| libcurl | 8.24.0 | curl license; shared library using the same OpenSSL closure |
 | libsodium | 1.0.22 | ISC |
 | cJSON | 1.7.19 | MIT |
 | libwebsockets | 5.1.0 | MIT + upstream per-file notices; OpenSSL, poll, no HTTP/3/GnuTLS/event-loop plugins |
@@ -150,7 +151,7 @@ with a macOS 13.0 deployment target.
 | nostrc | `6f7a8d025768d497bef700fe55eea1c687dac328` | MIT; static core/NIPs + shared nostr-json, GLib-free, NIP-46/NIP-5F enabled |
 | Dear ImGui | 1.90.4 (vendored) | MIT; embedded stb notices retained in source |
 
-Apple libcurl, uuid, zlib and platform frameworks are OS-owned. No GLib,
+Apple uuid, zlib and platform frameworks are OS-owned. No GLib,
 gettext, PCRE2, JPEG, SDL3, GPL codec or OpenH264 is part of this profile.
 libb2 is built as an explicit dependency but may be dropped from the final
 load closure when unused; consult the actual bundle manifest, not this input

@@ -26,6 +26,7 @@ FLATPAK = {
     'libsodium': ('libsodium', 'ISC'), 'libyaml-0': ('libyaml', 'MIT'),
 }
 DMG = {
+    'libcurl': ('curl', 'curl'),
     'libSDL2-2.0': ('sdl2', 'Zlib'), 'libcjson': ('cjson', 'MIT'), 'libcrypto': ('openssl', 'Apache-2.0'),
     'libjansson': ('jansson', 'MIT'), 'libnostr-json': ('nostrc', 'MIT'), 'libnsync': ('nsync', 'Apache-2.0'),
     'libsecp256k1': ('secp256k1', 'MIT'), 'libssl': ('openssl', 'Apache-2.0'), 'libwebsockets': ('libwebsockets', 'MIT'),

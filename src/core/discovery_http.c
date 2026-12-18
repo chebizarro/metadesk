@@ -1,5 +1,8 @@
 #include "discovery_http.h"
 #include "md_time.h"
+#ifdef __APPLE__
+#include "../../packaging/macos/macos_ca.h"
+#endif
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -190,6 +193,12 @@ char *md_discovery_http_get_cancellable(const char *url, const char *accept, boo
     SET(CURLOPT_DISALLOW_USERNAME_IN_URL, 1L);
     SET(CURLOPT_SSL_VERIFYPEER, 1L);
     SET(CURLOPT_SSL_VERIFYHOST, 2L);
+#ifdef __APPLE__
+    char app_ca[PATH_MAX];
+    int app_trust = strncmp(url, "http://", 7) ? md_macos_ca_file(app_ca) : 0;
+    if (app_trust < 0) goto done;
+    if (app_trust) SET(CURLOPT_CAINFO, app_ca);
+#endif
     SET(CURLOPT_PROXY, ""); /* Proxy-side DNS would bypass our socket policy. */
     SET(CURLOPT_NOSIGNAL, 1L);
     SET(CURLOPT_TIMEOUT_MS, timeout_ms);
@@ -206,7 +215,14 @@ char *md_discovery_http_get_cancellable(const char *url, const char *accept, boo
         SET(CURLOPT_OPENSOCKETFUNCTION, open_public_socket);
         SET(CURLOPT_OPENSOCKETDATA, &blocked);
     }
-    ok = curl_easy_perform(curl) == CURLE_OK &&
+    CURLcode result = curl_easy_perform(curl);
+#ifdef __APPLE__
+    if (app_trust && result == CURLE_SSL_CACERT_BADFILE)
+        fprintf(stderr, "TLS: invalid CA bundle %s; reinstall the Metadesk app\n", app_ca);
+    else if (app_trust && result == CURLE_PEER_FAILED_VERIFICATION)
+        fprintf(stderr, "TLS: HTTPS discovery peer certificate verification failed\n");
+#endif
+    ok = result == CURLE_OK &&
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) == CURLE_OK && status == 200;
 #undef SET
  done:
