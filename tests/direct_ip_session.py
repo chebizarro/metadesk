@@ -295,7 +295,7 @@ def run(host, client, crypto, route_recovery=False, live_grants=None):
                 assert "sending session request DM (request_id=" in denied.stdout, denied
                 with relay.lock:
                     new_wraps = {e['id'] for e in relay.events.values() if e.get('kind') == 1059} - wraps_before
-                assert len(new_wraps) == 1, "expected only the client's request wrap, no host reply"
+                assert len(new_wraps) == 2, "expected only the client's request and exact cancel, no host reply"
                 assert f"client: connecting to 127.0.0.1:{proxy.server_address[1]}" not in denied.stdout, denied
                 assert "client: receiving stream" not in denied.stdout, denied
                 with proxy.lock:
@@ -355,8 +355,8 @@ def run(host, client, crypto, route_recovery=False, live_grants=None):
             # missed keepalives and renegotiate, not hang on a stale stream.
             with proxy.lock:
                 proxy.blackholed.add(1)
-            hp.wait("host: client silent")
-            cp.wait("client: host silent")
+            hp.wait("host: client silent for 6000 ms")
+            cp.wait("client: host silent for 6000 ms")
             hp.wait("ready for next authorized session request", count=2)
             cp.wait("client: reconnected", count=2)
             hp.wait("host: streaming to client #3")

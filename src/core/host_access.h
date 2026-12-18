@@ -16,6 +16,7 @@ typedef struct {
 } MdHostReplayId;
 typedef enum {
     MD_HOST_ADMISSION_DROP = -1, MD_HOST_ADMISSION_RESERVED = 0, MD_HOST_ADMISSION_BUSY = 1,
+    MD_HOST_ADMISSION_HELD = 2,
 } MdHostAdmission;
 #define MD_HOST_ACCESS_CAPS (MD_CAP_VIDEO | MD_CAP_AGENT | MD_CAP_INPUT | MD_CAP_MONITOR | MD_CAP_CLIPBOARD)
 typedef enum { MD_HOST_PENDING, MD_HOST_REMEMBERING, MD_HOST_APPROVED } MdHostRequestState;
@@ -47,6 +48,8 @@ typedef struct {
     pthread_cond_t changed;
     MdHostAccessSnapshot view;
     bool stopped;
+    bool active_taken;
+    MdHostRequest successor;
     bool live_grants, policy_removed;
     uint64_t grant_revision;
     uint64_t acl_version;
@@ -88,7 +91,10 @@ MdHostAdmission md_host_access_auto(MdHostAccess *a, const char *peer, const MdS
                                    uint32_t caps, int64_t now);
 /* Call only for a newly recorded BUSY and with a reserved work slot. */
 bool md_host_access_allow_busy_reply(MdHostAccess *a, const char *peer, uint64_t now_ns);
-bool md_host_access_take(MdHostAccess *a, int64_t now, MdHostRequest *out);
+/* policy is borrowed under allowlist_mu; NULL cannot promote a successor. */
+bool md_host_access_take(MdHostAccess *a, int64_t now, const MdNostrAclView *policy,
+                         MdHostRequest *out);
+bool md_host_access_expire_successor(MdHostAccess *a, int64_t now, MdHostRequest *out);
 bool md_host_access_valid(MdHostAccess *a, const char *request_id);
 /* Production remembered admission/commit callers hold allowlist_mu. */
 void md_host_access_project(const MdNostrAclView *policy, void *access);

@@ -161,7 +161,7 @@ typedef struct {
     char          expected_client_pk[128]; /* optional required client pubkey hex */
     char          pending_client_pk[128]; /* pubkey of requesting client */
     MdSessionRequest pending_req;         /* parsed session request      */
-    int           session_requested;      /* guarded by g_host_request_mu */
+    int           session_requested;      /* host thread only */
     /* Admission reply mail slot, including in-flight work; guarded by
      * g_host_request_mu. Never wait for it from ingress. */
     HostBusyReply busy_reply;
@@ -402,22 +402,44 @@ static void host_owner_revoked(void *data) {
 static pthread_mutex_t g_host_request_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_host_busy_cv = PTHREAD_COND_INITIALIZER;
 
-/* Callback and host thread transfer one immutable request at a time. */
-static bool host_has_request(HostCtx *ctx) {
+static void host_queue_busy(HostCtx *ctx, const char *peer, const MdSessionRequest *request,
+                            int64_t reply_deadline) {
     pthread_mutex_lock(&g_host_request_mu);
-    if (!ctx->session_requested && ctx->access) {
-        MdHostRequest q;
-        if (md_host_access_take(ctx->access, (int64_t)time(NULL), &q)) {
-            ctx->pending_req = q.request;
-            strcpy(ctx->pending_client_pk, q.peer);
-            ctx->approved_caps = q.granted;
-            ctx->grant_source = q.source;
-            ctx->session_requested = 1;
-        }
+    if (ctx->busy_started && !ctx->busy_stopping && !ctx->busy_reply.peer[0]) {
+        memcpy(ctx->busy_reply.peer, peer, sizeof(ctx->busy_reply.peer));
+        ctx->busy_reply.request = *request;
+        ctx->busy_reply.request.expires_at = reply_deadline;
+        pthread_cond_signal(&g_host_busy_cv);
     }
-    bool ready = ctx->session_requested != 0;
     pthread_mutex_unlock(&g_host_request_mu);
-    return ready;
+}
+
+static void host_expire_successor(HostCtx *ctx) {
+    MdHostRequest expired;
+    int64_t now = time(NULL);
+    if (md_host_access_expire_successor(ctx->access, now, &expired))
+        host_queue_busy(ctx, expired.peer, &expired.request, now + 2);
+}
+
+/* All approvals, reservations and successor promotions are consumed here. */
+static void host_take_under_acl(const MdNostrAclView *policy, void *data) {
+    HostCtx *ctx = data;
+    MdHostRequest q;
+    if (!host_running() || !md_host_access_take(ctx->access, time(NULL), policy, &q)) return;
+    ctx->pending_req = q.request;
+    strcpy(ctx->pending_client_pk, q.peer);
+    ctx->approved_caps = q.granted;
+    ctx->grant_source = q.source;
+    ctx->session_requested = 1;
+}
+
+static bool host_has_request(HostCtx *ctx) {
+    if (!ctx->session_requested && ctx->access) {
+        host_expire_successor(ctx);
+        if (ctx->nostr) md_nostr_with_host_acl(ctx->nostr, host_take_under_acl, ctx);
+        else host_take_under_acl(NULL, ctx);
+    }
+    return ctx->session_requested != 0;
 }
 
 static bool host_wait_request(HostCtx *ctx) {
@@ -434,7 +456,10 @@ static bool host_wait_request(HostCtx *ctx) {
 }
 
 static void host_rearm_request(HostCtx *ctx) {
-    pthread_mutex_lock(&g_host_request_mu);
+    /* Keep the slot reserved until the old transport admission is withdrawn. */
+    int released = md_fips_embed_admit(ctx->fips_embed, NULL);
+    if (released) fprintf(stderr, "host: embedded FIPS node still answers the last client node: %s\n",
+                          strerror(released));
     if (ctx->access) md_host_access_release(ctx->access, ctx->pending_req.request_id);
     ctx->approved_caps = 0;
     ctx->grant_source = MD_HOST_GRANT_NONE;
@@ -442,12 +467,6 @@ static void host_rearm_request(HostCtx *ctx) {
     ctx->pending_client_pk[0] = '\0';
     md_session_reset(ctx->session);
     ctx->session_requested = 0;
-    pthread_mutex_unlock(&g_host_request_mu);
-    /* The negotiation or session is over: stop answering its node. If the
-     * node cannot take that now, the next acceptance does it first. */
-    int released = md_fips_embed_admit(ctx->fips_embed, NULL);
-    if (released) fprintf(stderr, "host: embedded FIPS node still answers the last client node: %s\n",
-                          strerror(released));
 }
 
 static void *host_busy_worker(void *data) {
@@ -552,24 +571,14 @@ static void host_handle_dm(const char *sender, const char *content,
     pthread_mutex_unlock(&g_host_request_mu);
     if (!nostr) return;
 
+    host_expire_successor(ctx);
     HostAuto work = { .ctx = ctx, .peer = sender, .request = &req, .admission = MD_HOST_ADMISSION_DROP };
-    pthread_mutex_lock(&g_host_request_mu);
     int acl = md_nostr_with_host_acl(nostr, host_auto_under_acl, &work);
     MdHostAdmission admission = work.admission;
-    if (admission == MD_HOST_ADMISSION_RESERVED) {
-        ctx->pending_req = req;
-        memcpy(ctx->pending_client_pk, sender, 65);
-        ctx->approved_caps = work.grant;
-        ctx->grant_source = MD_HOST_GRANT_REMEMBERED;
-        ctx->session_requested = 1;
-    } else if (admission == MD_HOST_ADMISSION_BUSY) {
-        if (ctx->busy_started && !ctx->busy_stopping && !ctx->busy_reply.peer[0]) {
-            memcpy(ctx->busy_reply.peer, sender, sizeof(ctx->busy_reply.peer));
-            ctx->busy_reply.request = req;
-            pthread_cond_signal(&g_host_busy_cv);
-        }
-    }
-    pthread_mutex_unlock(&g_host_request_mu);
+    if (admission == MD_HOST_ADMISSION_BUSY)
+        host_queue_busy(ctx, sender, &req, req.expires_at);
+    if (admission == MD_HOST_ADMISSION_HELD)
+        fprintf(stderr, "host: held successor request %.32s from %.8s...\n", req.request_id, sender);
     if (admission == MD_HOST_ADMISSION_DROP) {
         if (!acl && !work.grant && host_running() && ctx->attended &&
             !md_host_access_enqueue(ctx->access, sender, &req, (int64_t)time(NULL)))
@@ -1853,9 +1862,7 @@ static int host_run(int argc, char **argv) {
     uint32_t fips_ready_timeout_ms = 10000;
     const char *relay_urls[16];
     int relay_count = 0;
-#ifndef _WIN32
     bool announcement_relays_configured = false;
-#endif
 
     /* Parse args */
     for (int i = 1; i < argc; i++) {
@@ -1982,9 +1989,7 @@ static int host_run(int argc, char **argv) {
         else if (strcmp(argv[i], "--relay") == 0 && i + 1 < argc) {
             if (relay_count < 16)
                 relay_urls[relay_count++] = argv[++i];
-#ifndef _WIN32
             announcement_relays_configured = relay_count > 0;
-#endif
         }
         /* Wayland input options: kept together, independent of capture flags. */
         else if (strcmp(argv[i], "--input-backend") == 0 ||
@@ -2300,14 +2305,6 @@ static int host_run(int argc, char **argv) {
         }
     }
 
-#ifdef _WIN32
-    if (attended || management_socket) {
-        fprintf(stderr, "ERROR: attended management unsupported on Windows; owner-DACL/client-SID pipe required\n");
-        md_signer_destroy(signer);
-        md_account_startup_clear(&account);
-        return 1;
-    }
-#endif
     int startup_status = 1;
     MdHostAccess access;
     if (md_host_access_init(&access)) {
@@ -2433,7 +2430,6 @@ static int host_run(int argc, char **argv) {
             if (session_log)
                 md_session_log_set_nostr(session_log, nostr);
 
-#ifndef _WIN32
             char *host_key = NULL;
             if (md_signer_get_pubkey(signer, &host_key) == 0)
                 management = md_management_start_host(&access, nostr, host_key, management_socket,
@@ -2441,10 +2437,13 @@ static int host_run(int argc, char **argv) {
                     announcement_relays_configured && !ctx.route.embedded_unavailable);
             free(host_key);
             if (!management) {
+#ifdef _WIN32
+                fprintf(stderr, "host: management endpoint unavailable/unsafe; use --management-socket with a local named-pipe path\n");
+#else
                 fprintf(stderr, "host: management endpoint unavailable/unsafe; use --management-socket with a private canonical parent\n");
+#endif
                 if (managed || attended || management_socket) goto signaling_failed;
             }
-#endif
             /* Subscribe to allowlist updates */
             md_nostr_refresh_allowlist(nostr);
 
@@ -2488,6 +2487,9 @@ signaling_failed:
     md_host_access_stop(&access);
     md_host_access_lifecycle(&access, managed, "stopping");
     free(ctx.cached_frame.data);
+#ifdef _WIN32
+    md_management_quiesce(management);
+#endif
     md_nostr_stop(nostr);
     md_session_log_set_nostr(session_log, NULL);
     md_management_stop(management);
@@ -2749,7 +2751,7 @@ signaling_ready:
     while (host_running() && !atomic_load(&ctx.capture_failed)) {
         /* A consumed/expired grant must never be reused. Refused negotiations
          * return to the same long-lived DM subscription, not process exit. */
-        if (!host_has_request(&ctx)) {
+        if (!ctx.session_requested) {
             printf("host: ready for next authorized session request\n");
             if (host_next_session(&ctx, nostr, no_input, account.binding,
                                    &agent, &agent_cfg) != 0) {
@@ -2791,6 +2793,11 @@ signaling_ready:
             continue;
         }
 
+        if (md_stream_start_liveness(client)) {
+            host_finish_client(&ctx, client);
+            continue;
+        }
+
         /* Bind ACK is already on the wire; from now on only the writer sends. */
         uint32_t current_caps = host_grant_update(&ctx).grants.granted;
         if (host_policy_permit(&ctx, MD_CAP_CLIPBOARD))
@@ -2825,12 +2832,8 @@ signaling_ready:
         MdBitrateCtrl *br_ctrl = md_bitrate_ctrl_create(&br_cfg);
         uint32_t last_br = bitrate;
 
-        /* Liveness: the client answers the 1 s pings below. A silent
-         * partition delivers no FIN/RST, so missed traffic is the only
-         * signal that frees this session for the next authorized peer. */
-        md_session_on_pong(ctx.session, (uint64_t)md_now_ms());
-
         while (host_running() && !atomic_load(&ctx.capture_failed) && md_stream_is_connected(client)) {
+            host_expire_successor(&ctx);
             if (ctx.clipboard && !host_policy_permit(&ctx, MD_CAP_CLIPBOARD)) {
                 md_clipboard_destroy(ctx.clipboard);
                 ctx.clipboard = NULL;
@@ -2858,7 +2861,7 @@ signaling_ready:
                     free(tree);
                 }
             }
-            /* Never leave a second connection waiting to inherit this grant. */
+            /* No successor token is published while this epoch is serving. */
             md_stream_server_reject_one(srv, 1);
             /* Check for incoming packets from client (non-blocking) */
             MdPacketHeader hdr;
@@ -2872,7 +2875,6 @@ signaling_ready:
                     free(md_agent_tree_finish(initial_tree));
                     initial_tree = NULL;
                 }
-                md_session_on_pong(ctx.session, (uint64_t)md_now_ms());
                 handle_client_packet(&ctx, &hdr, payload);
                 free(payload);
             } else if (ret < 0) {
@@ -2884,7 +2886,7 @@ signaling_ready:
             uint32_t now = md_stream_now_ms();
 
             /* Send periodic ping for RTT measurement */
-            if (now - last_ping_ms >= 1000) {
+            if (now - last_ping_ms >= MD_SESSION_KEEPALIVE_DEFAULT_MS) {
                 pthread_mutex_lock(&ctx.client_mu);
                 host_enqueue_control(&ctx, MD_PKT_PING, 0, NULL, 0);
                 pthread_mutex_unlock(&ctx.client_mu);
@@ -2917,13 +2919,6 @@ signaling_ready:
                 }
             }
 
-            bool silent = md_session_is_timed_out(ctx.session, (uint64_t)md_now_ms());
-            if (silent && !host_grant_update(&ctx).send_end) {
-                fprintf(stderr, "host: client silent for over %u ms; dropping connection\n",
-                        ctx.session->keepalive_ms * MD_SESSION_KEEPALIVE_TIMEOUT_MULT);
-                break;
-            }
-
             /* Print stats every 5 seconds */
             if (now - last_stats_ms >= 5000) {
                 MdStreamStats stats;
@@ -2949,7 +2944,13 @@ signaling_ready:
             }
         }
 
+        if (md_stream_silence_expired(client))
+            fprintf(stderr, "host: client silent for %u ms; dropping connection\n", MD_SESSION_SILENCE_MS);
         host_stop_writer(&ctx, client);
+        char *discarded_tree = NULL;
+        if (initial_tree && md_agent_tree_take(initial_tree, &discarded_tree) == 0)
+            fprintf(stderr, "host: previous session teardown pending (accessibility tree)\n");
+        free(discarded_tree);
         free(md_agent_tree_finish(initial_tree));
 
         /* Client disconnected — clean up per-connection resources */
@@ -3021,6 +3022,9 @@ signaling_ready:
     md_stream_server_destroy(srv);
     md_fips_embed_stop(fips_node);
 
+#ifdef _WIN32
+    md_management_quiesce(management);
+#endif
     md_nostr_stop(nostr);
     md_session_log_set_nostr(session_log, NULL);
     md_management_stop(management);

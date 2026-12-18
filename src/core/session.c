@@ -94,7 +94,7 @@ bool md_session_is_timed_out(const MdSession *s, uint64_t now_ms) {
     if (now_ms <= s->last_pong_ms)
         return false; /* clock rollback or same timestamp */
 
-    return (now_ms - s->last_pong_ms) > ((uint64_t)s->keepalive_ms * MD_SESSION_KEEPALIVE_TIMEOUT_MULT);
+    return (now_ms - s->last_pong_ms) >= ((uint64_t)s->keepalive_ms * MD_SESSION_KEEPALIVE_TIMEOUT_MULT);
 }
 
 /* ── One-use stream binding ─────────────────────────────────── */
