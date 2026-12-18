@@ -543,6 +543,13 @@ static void host_auto_under_acl(const MdNostrAclView *policy, void *data) {
             work->grant, (int64_t)time(NULL));
 }
 
+/* Private presence does not touch the session slot or admission replay ledger. */
+static uint32_t host_presence_caps(const char *peer, void *data) {
+    const HostCtx *ctx = data;
+    return host_running() && (!ctx->expected_client_pk[0] || !strcmp(peer, ctx->expected_client_pk))
+        ? ctx->supported_caps : 0;
+}
+
 static void host_handle_dm(const char *sender, const char *content,
                            const MdNostrDmInfo *info, void *userdata) {
     HostCtx *ctx = userdata;
@@ -2402,6 +2409,8 @@ static int host_run(int argc, char **argv) {
 
         MdNostrCallbacks nostr_cbs = { 0 };
         nostr_cbs.on_dm = host_handle_dm;
+        nostr_cbs.presence_host_caps = host_presence_caps;
+        nostr_cbs.presence_userdata = &ctx;
         nostr_cbs.dm_userdata = &ctx;
         nostr_cbs.on_owner_revoked = host_owner_revoked;
         nostr_cbs.owner_userdata = &ctx;

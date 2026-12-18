@@ -20,7 +20,7 @@ enum { HOSTS, META, FAVORITES, NDOCS };
 static const char *const coordinates[NDOCS] = {MD_STORE_HOSTS, MD_STORE_MANAGEMENT, MD_STORE_FAVORITES};
 
 typedef struct { char revision[65]; json_t *winner, *draft; MdStoreResult status; MdStoreSync sync; gboolean review_ready; } Doc;
-typedef struct { Doc doc[NDOCS]; json_t *recents; GHashTable *tags; gboolean store; } View;
+typedef struct { Doc doc[NDOCS]; json_t *recents; GHashTable *tags; gboolean store, presence_eligible; size_t presence_count; MdPresenceObservation presence[MD_PRESENCE_REFRESH_LIMIT]; } View;
 typedef enum {
     CONFIGURE, START_SYNC, READ, RESOLVE, BROWSE_ANNOUNCEMENTS, EDIT, RETRY, RECORD, IMPORT, EXPORT, CLOSE,
 #ifdef MD_HAVE_MANAGER_QR
@@ -77,6 +77,12 @@ typedef struct {
     /* Only the serialized task worker accesses these. */
     MdAccountStartup account;
     MdStoreController *store;
+    GMutex presence_lock;
+    MdStoreController *presence_store; /* borrowed under presence_lock */
+    GtkWidget *presence_controls;
+    gboolean mapped;
+    GdkSurface *presence_surface;
+    gulong presence_window_handler;
 } Hosts;
 
 static void start(Hosts *, Job *);
@@ -125,6 +131,9 @@ static void free_job(gpointer data) {
     g_free(j);
 }
 static void clear_worker(Hosts *p) {
+    g_mutex_lock(&p->presence_lock);
+    p->presence_store = NULL;
+    g_mutex_unlock(&p->presence_lock);
     md_store_controller_close(p->store);
     p->store = NULL;
     md_account_startup_clear(&p->account);
@@ -136,6 +145,10 @@ static void free_page(gpointer data) {
     g_assert(p->store == NULL && p->account.accounts == NULL && p->account.store == NULL);
     free_view(p->view);
     g_weak_ref_clear(&p->weak_page);
+    if (p->presence_window_handler)
+        g_signal_handler_disconnect(p->presence_surface, p->presence_window_handler);
+    g_clear_object(&p->presence_surface);
+    g_mutex_clear(&p->presence_lock);
     g_clear_object(&p->application);
     g_free(p->directory); g_free(p->key); g_strfreev(p->relays);
     g_free(p->previous_client); g_free(p->previous_hosts);
@@ -183,6 +196,8 @@ static View *snapshot(Hosts *p) {
         g_hash_table_insert(v->tags, g_strdup(uuid), doc);
     }
     v->recents = parse(md_store_controller_recents(p->store));
+    v->presence_eligible = md_store_controller_presence_eligible(p->store);
+    v->presence_count = md_store_controller_presence_snapshot(p->store, v->presence);
     return v;
 }
 static GBytes *read_file(GFile *file, gsize limit, GError **error) {
@@ -223,6 +238,10 @@ static void work(GTask *task, gpointer source, gpointer data, GCancellable *canc
         g_autofree char *dir = g_build_filename(g_get_user_state_dir(), "metadesk", NULL);
         if (!g_mkdir_with_parents(dir, 0700))
             p->store = md_store_controller_open(p->account.binding, dir, changed, p);
+        g_mutex_lock(&p->presence_lock);
+        p->presence_store = p->store;
+        md_store_controller_presence_visible(p->presence_store, p->mapped && !g_atomic_int_get(&p->closed));
+        g_mutex_unlock(&p->presence_lock);
         break;
     }
     case START_SYNC: {
@@ -1083,6 +1102,17 @@ static void add_host_row(Hosts *p, GtkListBox *list, const char *key, const char
     const char *notes = string_field(host_meta(p, key), "notes");
     g_autofree char *recent = last_connected(p, key);
     GString *desc = g_string_new(qualified ? qualified : (alias ? alias : ""));
+    int64_t checked = 0, now = time(NULL);
+    for (size_t i = 0; i < p->view->presence_count; ++i)
+        if (!strcmp(key, p->view->presence[i].key)) checked = p->view->presence[i].issued;
+    if (list == p->saved) {
+        if (desc->len) g_string_append_c(desc, '\n');
+        if (checked && now >= checked && now - checked < MD_PRESENCE_REPLY_TTL) {
+            int min = (int)((now - checked) / 60);
+            if (min) g_string_append_printf(desc, "Available, checked %d min ago", min);
+            else g_string_append(desc, "Available, checked just now");
+        } else g_string_append(desc, "Availability unknown");
+    }
     if (list == p->saved && p->view->tags) {
         const char *uuid; json_t *tag;
         json_object_foreach(tag_labels(p), uuid, tag) {
@@ -1164,6 +1194,7 @@ static void document_action(Hosts *p, const char *coord, const Doc *d) {
         gtk_list_box_append(p->saved, label("An address book document is read-only and cannot be overwritten"));
 }
 static void render(Hosts *p) {
+    gtk_widget_set_visible(p->presence_controls, p->view && p->view->presence_eligible);
     gtk_widget_set_sensitive(GTK_WIDGET(p->review), !p->busy && can_review_key(p));
     gtk_widget_set_sensitive(GTK_WIDGET(p->export_button), !p->busy && p->view && p->view->store && readable(&p->view->doc[HOSTS]) && readable(&p->view->doc[META]));
     gtk_widget_set_sensitive(GTK_WIDGET(p->import_button), !p->busy && writable(p, META) && writable(p, HOSTS));
@@ -1618,6 +1649,43 @@ static GtkListBox *section(Hosts *p, const char *title) {
     gtk_box_append(p->content, list);
     return GTK_LIST_BOX(list);
 }
+static void presence_visible(Hosts *p, gboolean mapped) {
+    g_mutex_lock(&p->presence_lock);
+    gboolean minimized = p->presence_surface && GDK_IS_TOPLEVEL(p->presence_surface) &&
+        (gdk_toplevel_get_state(GDK_TOPLEVEL(p->presence_surface)) & GDK_TOPLEVEL_STATE_MINIMIZED);
+    p->mapped = mapped && !minimized && !g_atomic_int_get(&p->closed);
+    md_store_controller_presence_visible(p->presence_store, p->mapped);
+    g_mutex_unlock(&p->presence_lock);
+}
+static void presence_window_changed(GdkSurface *surface, GParamSpec *property, gpointer data) {
+    (void)surface; (void)property;
+    Hosts *p = data;
+    presence_visible(p, gtk_widget_get_mapped(p->page));
+}
+static void presence_mapped(GtkWidget *widget, gpointer data) {
+    Hosts *p = data;
+    GtkNative *native = gtk_widget_get_native(widget);
+    GdkSurface *surface = native ? gtk_native_get_surface(native) : NULL;
+    if (surface != p->presence_surface) {
+        if (p->presence_window_handler)
+            g_signal_handler_disconnect(p->presence_surface, p->presence_window_handler);
+        g_set_object(&p->presence_surface, surface);
+        p->presence_window_handler = surface && GDK_IS_TOPLEVEL(surface) ?
+            g_signal_connect(surface, "notify::state", G_CALLBACK(presence_window_changed), p) : 0;
+    }
+    presence_visible(p, TRUE);
+}
+static void presence_unmapped(GtkWidget *widget, gpointer data) {
+    (void)widget;
+    presence_visible(data, FALSE);
+}
+static void presence_refresh_clicked(GtkWidget *widget, gpointer data) {
+    (void)widget;
+    Hosts *p = data;
+    g_mutex_lock(&p->presence_lock);
+    md_store_controller_presence_refresh(p->presence_store);
+    g_mutex_unlock(&p->presence_lock);
+}
 static void refresh_clicked(GtkWidget *widget, gpointer data) {
     (void)widget;
     Hosts *p = data;
@@ -1636,6 +1704,9 @@ GtkWidget *md_manager_hosts_page_new(void) {
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), clamp);
     Hosts *p = g_new0(Hosts, 1);
     p->page = scroll;
+    g_mutex_init(&p->presence_lock);
+    g_signal_connect(scroll, "map", G_CALLBACK(presence_mapped), p);
+    g_signal_connect(scroll, "unmap", G_CALLBACK(presence_unmapped), p);
     g_weak_ref_init(&p->weak_page, scroll);
     g_object_set_data_full(G_OBJECT(scroll), HOSTS_DATA, p, free_page);
     p->content = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 8));
@@ -1683,6 +1754,13 @@ GtkWidget *md_manager_hosts_page_new(void) {
     gtk_box_append(p->content, GTK_WIDGET(p->search));
     p->tag_filter = entry(p, "Filter by _tag", "Tag label", 64);
     g_signal_connect(p->tag_filter, "changed", G_CALLBACK(search_changed), p);
+    p->presence_controls = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_box_append(GTK_BOX(p->presence_controls), label(
+        "Relays can see which keys receive checks, when checks happen, and their approximate size. "
+        "This can reveal how many hosts you have saved and when the Manager is in use."));
+    gtk_box_append(GTK_BOX(p->presence_controls),
+        button("Refresh _Availability", G_CALLBACK(presence_refresh_clicked), p));
+    gtk_box_append(p->content, p->presence_controls);
     p->saved = section(p, "Saved Hosts");
     gtk_box_append(p->content,button("Browse Public _Announcements…",G_CALLBACK(browse_announcements),p));
     p->import_button = GTK_BUTTON(button("_Import Hosts…", G_CALLBACK(import_clicked), p));
@@ -1736,6 +1814,10 @@ void md_manager_hosts_reload(GtkWidget *page) {
     Hosts *p = g_object_get_data(G_OBJECT(page), HOSTS_DATA);
     if (g_atomic_int_get(&p->closed) || !p->directory) return;
     ++p->generation;
+    g_mutex_lock(&p->presence_lock);
+    md_store_controller_presence_visible(p->presence_store, false);
+    p->presence_store = NULL;
+    g_mutex_unlock(&p->presence_lock);
     g_clear_pointer(&p->view, free_view);
     p->configure_pending = TRUE;
     render(p);
@@ -1771,6 +1853,7 @@ void md_manager_hosts_configure(GtkWidget *page, const char *directory, const ch
 void md_manager_hosts_stop(GtkWidget *page) {
     Hosts *p = g_object_get_data(G_OBJECT(page), HOSTS_DATA);
     g_atomic_int_set(&p->closed, TRUE);
+    presence_visible(p, FALSE);
     g_clear_pointer(&p->launch, md_manager_launch_free);
     kick(p);
 }

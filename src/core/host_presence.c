@@ -226,7 +226,7 @@ static void *announcement_worker(void *data) {
             continue;
         }
         next = now + MD_HOST_ANNOUNCEMENT_REFRESH * 1000000000ULL;
-        a->attempt = md_nostr_announcement_context(a->nostr);
+        a->attempt = md_nostr_publish_context(a->nostr);
         a->signer_cancel = md_signer_cancel_new();
         GoContext *context = a->attempt.context;
         MdSignerCancel *signer_cancel = a->signer_cancel;
@@ -377,7 +377,7 @@ bool md_presence_decode(const char *wire, int64_t issued, int64_t now, MdPresenc
     return ok;
 }
 
-static bool randomize_presence_time(int64_t *out) {
+bool md_presence_randomize_time(int64_t *out) {
     const uint32_t window = 2 * 86400;
     uint32_t random;
     do {
@@ -405,7 +405,7 @@ NostrEvent *md_presence_wrap(NostrEvent *seal, const char *recipient) {
     if (plain &&
         nostr_hex2bin(secret_bytes, secret, sizeof(secret_bytes)) &&
         nostr_hex2bin(recipient_bytes, recipient, sizeof(recipient_bytes)) &&
-        randomize_presence_time(&timestamp) &&
+        md_presence_randomize_time(&timestamp) &&
         !nostr_nip44_encrypt_v2(secret_bytes, recipient_bytes, (const uint8_t *)plain, strlen(plain), &cipher) &&
         cipher && (wrap = nostr_event_new()) && (tag = nostr_tag_new("p", recipient, NULL))) {
         NostrTags *tags = nostr_tags_new(1, tag);

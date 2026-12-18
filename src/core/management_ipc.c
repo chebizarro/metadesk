@@ -173,7 +173,7 @@ static bool schema(const cJSON *j) {
             strcmp(a->string,"revision") && strcmp(a->string,"request_id") && strcmp(a->string,"session_id") &&
             strcmp(a->string,"decision") && strcmp(a->string,"caps") && strcmp(a->string,"remember") &&
             strcmp(a->string,"peer") && strcmp(a->string,"policy_version") &&
-            strcmp(a->string,"discovery_revision") && strcmp(a->string,"public_announcement_enabled")) return false;
+            strcmp(a->string,"discovery_revision") && strcmp(a->string,"public_announcement_enabled") && strcmp(a->string,"private_presence_enabled")) return false;
     }
     uint64_t v; return number(j,"v",&v) && v == 1 && str(j,"method");
 }
@@ -187,6 +187,8 @@ static cJSON *request_json(const MdHostRequest *q) {
     cJSON_AddStringToObject(j,"state",q->state == MD_HOST_PENDING ? "pending" : q->state == MD_HOST_REMEMBERING ? "remembering" : "approved");
     return j;
 }
+static void discovery_changed(void *data);
+
 static cJSON *snapshot(MdManagementIpc *s, const char *error) {
     MdHostAnnouncementState discovery = md_host_announcement_state(s->announcement);
     MdHostAccessSnapshot v; md_host_access_snapshot(s->access, (int64_t)time(NULL), &v);
@@ -208,6 +210,14 @@ static cJSON *snapshot(MdManagementIpc *s, const char *error) {
     cJSON_AddBoolToObject(host,"public_announcement_enabled",discovery.enabled);
     cJSON_AddStringToObject(host,"public_announcement_status",discovery.status);
     cJSON_AddNumberToObject(host,"discovery_revision",(double)discovery.revision);
+    uint64_t presence_revision;
+    bool off_unsaved = false;
+    bool presence = md_nostr_presence_enabled(s->nostr, &presence_revision, &off_unsaved);
+    if (presence_revision) {
+        cJSON_AddBoolToObject(host,"private_presence_enabled",presence);
+        cJSON_AddBoolToObject(host,"private_presence_off_unsaved",off_unsaved);
+        cJSON_AddNumberToObject(host,"private_presence_revision",(double)presence_revision);
+    }
     cJSON *qs = cJSON_AddArrayToObject(j,"requests");
     for (size_t i=0; i<v.count; ++i) cJSON_AddItemToArray(qs, request_json(&v.requests[i]));
     if (v.occupied) {
@@ -347,7 +357,8 @@ static const char *dispatch(MdManagementIpc *s, cJSON *j) {
     if (!g) return "invalid";
     if (!strcmp(method,"host.set_discovery")) {
         uint64_t discovery_revision;
-        cJSON *enabled = item(j,"public_announcement_enabled");
+        cJSON *presence = item(j,"private_presence_enabled");
+        cJSON *enabled = presence ? presence : item(j,"public_announcement_enabled");
         if (cJSON_GetArraySize(j) != 5 || !cJSON_IsBool(enabled) ||
             !number(j,"discovery_revision",&discovery_revision)) return "invalid";
         MdHostAccessSnapshot current;
@@ -355,6 +366,11 @@ static const char *dispatch(MdManagementIpc *s, cJSON *j) {
         /* Generation is immutable per management process; discovery owns
          * its revision independently of admissions and policy activity. */
         if (strcmp(g,current.generation)) return "conflict";
+        if (presence) {
+            const char *error = md_nostr_presence_set(s->nostr,discovery_revision,cJSON_IsTrue(enabled));
+            discovery_changed(s);
+            return error;
+        }
         return md_host_announcement_set(s->announcement,discovery_revision,cJSON_IsTrue(enabled));
     }
     if (!number(j,"revision",&rev)) return "invalid";
@@ -453,7 +469,11 @@ static void discovery_changed(void *data) {
     pthread_mutex_unlock(&s->mu);
 }
 static uint64_t discovery_revision(const cJSON *reply) {
-    return (uint64_t)cJSON_GetNumberValue(item(item(reply,"host"),"discovery_revision"));
+    const cJSON *host = item(reply,"host");
+    uint64_t announcement = 0, presence = 0;
+    (void)number(host,"discovery_revision",&announcement);
+    (void)number(host,"private_presence_revision",&presence);
+    return announcement + presence;
 }
 
 #ifndef _WIN32

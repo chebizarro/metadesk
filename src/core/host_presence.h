@@ -62,5 +62,7 @@ typedef struct {
 bool md_presence_nonce(char out[33]);
 char *md_presence_encode(const MdPresenceMessage *);
 bool md_presence_decode(const char *, int64_t issued, int64_t now, MdPresenceMessage *);
+bool md_presence_randomize_time(int64_t *out);
+
 NostrEvent *md_presence_wrap(NostrEvent *seal, const char *recipient);
 #endif

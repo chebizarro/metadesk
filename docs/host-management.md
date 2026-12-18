@@ -137,6 +137,16 @@ fatal. No attended inbox is exposed without a working authenticated endpoint.
   CLI checks the server process token's user SID before writing. There is no
   permissive pipe or TCP fallback.
 
+## Private availability
+
+**Private Availability** is a host-local setting, off by default, in GTK **Access** and macOS **This Computer**. When enabled, the host replies only to clients with a positive, currently loaded remembered grant and no local deny. Unlisted or locally blocked clients get no reply. The reply indicates availability to request a connection; it does not grant access or promise that a session can start.
+
+The Hosts page checks up to 64 saved hosts when shown, after relay recovery, or on **Refresh Availability**. It only renews observations after their five-minute validity expires; no reply means **Availability unknown**, not offline. Leaving the page cancels checks. The Manager checks only with an in-process signer known not to prompt. With NIP-46 or another possibly interactive signer, it shows Unknown and offers no per-host check.
+
+Queries and replies are sealed inside ephemeral kind-21059 wraps. Relays can still see recipient keys, connection addresses, timing, and approximate size. This can reveal roughly how many saved hosts are checked and when the Manager is in use. Presence lookup and publication do not authenticate with an account key; a relay that requires publication AUTH may leave availability unknown. The initial presence REQ has no timestamp bound; the current SDK adds a two-day-plus-five-minute recovery window on reconnect and after AUTH (`md-84ok.22`). Freshness is enforced on the authenticated rumor, not the randomized outer timestamp.
+
+For `host.set_discovery`, send `private_presence_enabled` (boolean), the current snapshot `generation`, and `host.private_presence_revision` as `discovery_revision`. If disabling cannot be saved, replies stop for this process, and `host.private_presence_off_unsaved` reports that the saved setting may still enable them after restart.
+
 ## Public announcement
 
 Public announcement is off for every host account until its owner enables it.
