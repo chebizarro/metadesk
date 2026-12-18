@@ -121,7 +121,9 @@ if _nostrc_mode == 'installed'
   endforeach
   foreach _dep : _nostrc_pc_deps
     _libdir = _dep.get_variable(pkgconfig : 'libdir')
-    if _libdir != _nostrc_libdir
+    # Relocatable .pc files can spell this directory via ${pcfiledir}/../...
+    # while other components use the absolute install path.
+    if not fs.is_samepath(_libdir, _nostrc_libdir)
       error('Installed nostrc components must share one libdir. Check PKG_CONFIG_PATH.')
     endif
   endforeach
