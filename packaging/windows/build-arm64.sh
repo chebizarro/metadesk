@@ -55,10 +55,11 @@ meson setup "$out/product" "$repo" --buildtype=release -Dstorage_profile=native 
   "-Dcpp_args=['-DSECP256K1_STATIC','-I$(cygpath -m "$out/secp-install/include")']" \
   "-Dc_link_args=['-L$(cygpath -m "$out/secp-install/lib")']" \
   "-Dcpp_link_args=['-L$(cygpath -m "$out/secp-install/lib")']"
-meson compile -C "$out/product" -j2
 if [ "${3:-}" = --compile-only ]; then
+  meson compile -C "$out/product" -j2 metadesk-host metadesk-client
   exit 0
 fi
+meson compile -C "$out/product" -j2
 python "$repo/packaging/windows/stage.py" --repo "$(cygpath -m "$repo")" \
   --build "$(cygpath -m "$out/product")" --nostrc "$(cygpath -m "$out/nostrc")" \
   --secp "$(cygpath -m "$out/secp256k1")" --ffmpeg "$(cygpath -m "$out/ffmpeg")" \
