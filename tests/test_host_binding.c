@@ -1020,6 +1020,135 @@ static void test_relay_projection(const char *url) {
     md_host_access_destroy(&access);
 }
 
+static cJSON *deny_call(const char *socket, const char *method, const char *peer,
+                        int caps, const char *expected_error) {
+    cJSON *cmd = cJSON_CreateObject();
+    cJSON_AddNumberToObject(cmd,"v",1);
+    cJSON_AddStringToObject(cmd,"method",method);
+    if (peer) {
+        cJSON *policy = deny_call(socket,"access.list",NULL,-1,NULL);
+        cJSON_AddItemToObject(cmd,"generation",cJSON_Duplicate(cJSON_GetObjectItemCaseSensitive(policy,"generation"),true));
+        cJSON_AddItemToObject(cmd,"revision",cJSON_Duplicate(cJSON_GetObjectItemCaseSensitive(policy,"revision"),true));
+        if (strcmp(method,"access.revoke_local"))
+            cJSON_AddItemToObject(cmd,"policy_version",cJSON_Duplicate(cJSON_GetObjectItemCaseSensitive(policy,"policy_version"),true));
+        cJSON_AddStringToObject(cmd,"peer",peer);
+        if (caps >= 0) cJSON_AddNumberToObject(cmd,"caps",caps);
+        cJSON_Delete(policy);
+    }
+    cJSON *reply = md_management_call(socket,cmd);
+    cJSON_Delete(cmd);
+    if (!reply) abort();
+    MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(reply,"ok")) == !expected_error);
+    if (expected_error) {
+        const char *err = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(reply,"error"));
+        if (!err || strcmp(err,expected_error)) fprintf(stderr,"Expected %s, got %s\n",expected_error,err ? err : "<missing>");
+        MD_CHECK(err && !strcmp(err,expected_error));
+    }
+    return reply;
+}
+
+static void check_deny(const cJSON *reply, const char *peer, bool unreadable) {
+    const cJSON *rows = cJSON_GetObjectItemCaseSensitive(reply,"locally_denied");
+    MD_CHECK(cJSON_IsArray(rows) && cJSON_GetArraySize(rows)==(peer ? 1 : 0));
+    MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(reply,"local_deny_unreadable"))==unreadable);
+    if (peer) {
+        const cJSON *row = cJSON_GetArrayItem(rows,0);
+        const char *key = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(row,"peer"));
+        MD_CHECK(key && !strcmp(key,peer));
+        MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(row,"removal_unconfirmed")));
+    }
+}
+
+static void deny_check_auto(HostCtx *ctx, const char *peer) {
+    MdSessionRequest req = {.capabilities=MD_CAP_VIDEO};
+    MD_CHECK(!md_session_request_prepare(&req,time(NULL),30));
+    HostAuto probe = {.ctx=ctx,.peer=peer,.request=&req,.admission=MD_HOST_ADMISSION_DROP};
+    MD_CHECK(!md_nostr_with_host_acl(ctx->nostr,host_auto_under_acl,&probe));
+    MD_CHECK(probe.grant==0 && probe.admission==MD_HOST_ADMISSION_DROP);
+}
+
+static void test_local_deny(const char *url, const char *socket, const char *stage) {
+    const char *peer = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+    const char *other = "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
+    const char *urls[] = {url};
+    MdNostrConfig cfg = {.sk_hex="0000000000000000000000000000000000000000000000000000000000000001",
+                        .relay_urls=urls,.relay_count=1};
+    MdHostAccess access; MD_CHECK(!md_host_access_init(&access));
+    MdSession s; md_session_init(&s);
+    HostCtx ctx = context(&s);
+    MD_CHECK(!pthread_mutex_init(&ctx.client_mu,NULL));
+    ctx.access = &access; ctx.supported_caps = MD_HOST_ACCESS_CAPS;
+    ctx.session_req_ch = go_channel_create(1);
+    MdNostrCallbacks cb = {.on_acl_winner=md_host_access_project,.acl_userdata=&access};
+    MdNostr *n = md_nostr_create(&cfg,&cb); ctx.nostr=n;
+    MdAllowlistEntry *entries=NULL; size_t count=0;
+    if (!n || md_nostr_allowlist_snapshot(n,&entries,&count)) abort();
+    MD_CHECK(count==2); free(entries);
+    MdManagementIpc *ipc=md_management_start(&access,n,NULL,socket,MD_HOST_ACCESS_CAPS,NULL,NULL);
+    if (!ipc) abort();
+    cJSON *j;
+    Pair p;
+    if (!strcmp(stage,"initial")) {
+        j=deny_call(socket,"management.snapshot",NULL,-1,NULL); check_deny(j,NULL,false); cJSON_Delete(j);
+        projection_request(&ctx,peer,false); p=projection_bind(&ctx);
+        projection_stage("deny-write-fail");
+        j=deny_call(socket,"access.remove",peer,-1,"removed_here_not_durable"); check_deny(j,peer,false); cJSON_Delete(j);
+        closed(p); host_finish_client(&ctx,p.host); md_stream_destroy(p.peer);
+        deny_check_auto(&ctx,peer);
+        projection_request(&ctx,other,false); p=projection_bind(&ctx);
+        projection_stage("deny-publish-fail");
+        j=deny_call(socket,"access.set",peer,0,"removed_here_unconfirmed"); check_deny(j,peer,false); cJSON_Delete(j);
+        MD_CHECK(md_stream_is_connected(p.host) && host_policy_permit(&ctx,MD_CAP_INPUT));
+        host_finish_client(&ctx,p.host); md_stream_destroy(p.peer);
+    } else if (!strcmp(stage,"restart")) {
+        j=deny_call(socket,"management.snapshot",NULL,-1,NULL); check_deny(j,peer,false); cJSON_Delete(j);
+        deny_check_auto(&ctx,peer);
+        projection_request(&ctx,other,false); p=projection_bind(&ctx);
+        uint64_t version=projection_slot(&ctx).applied_acl_version;
+        projection_stage("deny-external-readd"); projection_wait(n,version,1);
+        deny_check_auto(&ctx,peer);
+        j=deny_call(socket,"access.set",peer,MD_CAP_VIDEO|MD_CAP_INPUT,NULL); check_deny(j,NULL,false); cJSON_Delete(j);
+        MD_CHECK(md_stream_is_connected(p.host) && host_policy_permit(&ctx,MD_CAP_INPUT));
+        host_finish_client(&ctx,p.host); md_stream_destroy(p.peer);
+        projection_request(&ctx,peer,false); p=projection_bind(&ctx);
+        j=deny_call(socket,"access.revoke_local",peer,-1,NULL); check_deny(j,peer,false);
+        uint64_t rev=(uint64_t)cJSON_GetObjectItemCaseSensitive(j,"revision")->valuedouble;
+        cJSON_Delete(j);
+        closed(p);
+        projection_stage("deny-confirm-removal");
+        /* There is no new change to the already revoked slot; this wake is
+         * the successful durable clearance, not just ACL receipt. */
+        MD_CHECK(md_host_access_wait(&access,rev));
+        j=deny_call(socket,"access.list",NULL,-1,NULL); check_deny(j,NULL,false);
+        version=(uint64_t)cJSON_GetObjectItemCaseSensitive(j,"policy_version")->valuedouble;
+        cJSON_Delete(j);
+        host_finish_client(&ctx,p.host); md_stream_destroy(p.peer);
+        projection_stage("deny-go-offline");
+        MdNostrAclState state=MD_NOSTR_ACL_LOADED;
+        MD_CHECK(!md_nostr_allowlist_wait_change(n,&state,&version));
+        MD_CHECK(state!=MD_NOSTR_ACL_LOADED);
+        j=deny_call(socket,"access.revoke_local",other,-1,NULL); check_deny(j,other,false); cJSON_Delete(j);
+    } else if (!strcmp(stage,"full")) {
+        j=deny_call(socket,"access.revoke_local",peer,-1,"local_deny_limit");
+        MD_CHECK(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(j,"locally_denied"))==256);
+        cJSON_Delete(j);
+        projection_request(&ctx,peer,false); p=projection_bind(&ctx);
+        MD_CHECK(md_stream_is_connected(p.host));
+        host_finish_client(&ctx,p.host); md_stream_destroy(p.peer);
+    } else {
+        j=deny_call(socket,"management.snapshot",NULL,-1,NULL); check_deny(j,NULL,true); cJSON_Delete(j);
+        deny_check_auto(&ctx,peer); deny_check_auto(&ctx,other);
+        projection_request(&ctx,peer,true); p=projection_bind(&ctx);
+        MD_CHECK(md_stream_is_connected(p.host));
+        host_finish_client(&ctx,p.host); md_stream_destroy(p.peer);
+    }
+    md_management_stop(ipc);
+    md_nostr_destroy(n);
+    go_channel_unref(ctx.session_req_ch);
+    pthread_mutex_destroy(&ctx.client_mu);
+    md_host_access_destroy(&access);
+}
+
 /* One negotiation by a new host and new client process pair on the same
  * relay. `host_history`/`client_history` are the stale DMs each must ignore. */
 static void hist_session(const char *url, const char *session_id,
@@ -1967,6 +2096,10 @@ int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "--nip5f-fixture")) {
         hist_nip5f_socket = argv[3];
         hist_session(argv[2], "nip5f-quoted-seal", 0, 0, false);
+        return md_test_report();
+    }
+    if (argc == 5 && !strcmp(argv[1], "--local-deny-fixture")) {
+        test_local_deny(argv[2],argv[3],argv[4]);
         return md_test_report();
     }
     if (argc == 3 && !strcmp(argv[1], "--projection-fixture")) {

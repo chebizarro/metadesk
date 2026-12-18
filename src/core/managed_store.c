@@ -32,7 +32,7 @@ struct MdManagedStore {
     MdAccountBinding *binding;
     char owner[65];
     json_t *ready;
-    bool latch_disabled;
+    bool host_settings;
     bool read_only;
 #ifdef _WIN32
     MdWinDirectory *dir;
@@ -122,7 +122,9 @@ NostrEvent *md_private_document_build(MdSigner *signer, const MdSignerCancel *ca
     return event;
 }
 
-static bool current(MdManagedStore *s) { return s && md_account_binding_is_current(s->binding); }
+static bool current(MdManagedStore *s) {
+    return s && ((!s->binding && s->host_settings) || md_account_binding_is_current(s->binding));
+}
 
 #ifndef _WIN32
 static bool owned(int fd, bool directory) {
@@ -133,17 +135,20 @@ static bool owned(int fd, bool directory) {
 }
 #endif
 
-static MdManagedStore *open_store(MdAccountBinding *binding, const char *path, bool read_only) {
-    if (!path || !binding || md_account_binding_role(binding) != MD_ACCOUNT_CLIENT ||
-        !md_account_binding_is_current(binding)) return NULL;
+static MdManagedStore *open_store_role(MdAccountBinding *binding, const char *path,
+                                       bool read_only, const char *host_key) {
+    if (!path || (binding && (!md_account_binding_is_current(binding) ||
+        md_account_binding_role(binding) != (host_key ? MD_ACCOUNT_HOST : MD_ACCOUNT_CLIENT))) ||
+        (!binding && !host_key)) return NULL;
     char *owner = NULL;
-    if (md_signer_get_pubkey(md_account_binding_signer(binding), &owner) || !hex(owner, 64)) {
+    if (!host_key && (md_signer_get_pubkey(md_account_binding_signer(binding), &owner) || !hex(owner, 64))) {
         free(owner); return NULL;
     }
     MdManagedStore *s = calloc(1, sizeof(*s));
     if (!s) { free(owner); return NULL; }
-    memcpy(s->owner, owner, 65);
+    memcpy(s->owner, host_key ? host_key : owner, 65);
     free(owner);
+    s->host_settings = host_key != NULL;
     s->binding = md_account_binding_ref(binding);
     s->ready = json_object();
     s->read_only = read_only;
@@ -179,6 +184,10 @@ static MdManagedStore *open_store(MdAccountBinding *binding, const char *path, b
     if (!opened || !s->ready || !current(s)) { md_managed_store_close(s); return NULL; }
     return s;
 }
+static MdManagedStore *open_store(MdAccountBinding *binding, const char *path, bool read_only) {
+    return open_store_role(binding, path, read_only, NULL);
+}
+
 char *md_managed_store_default_directory(void) {
 #ifdef _WIN32
     return md_win_default_directory("\\metadesk");
@@ -907,20 +916,92 @@ done:
     return current(s) ? r : MD_STORE_REVOKED;
 }
 
-bool md_managed_store_unattended(MdManagedStore *s) {
-    if (!current(s) || s->latch_disabled) return false;
-    FileState state;
-    json_t *j = read_json(s,"local-unattended",&state);
-    bool enabled = json_is_true(j);
-    json_decref(j);
-    return enabled && current(s);
+#ifndef _WIN32
+static bool make_settings_path(char *path) {
+    if (!mkdir(path, 0700) || errno == EEXIST) return true;
+    if (errno != ENOENT) return false;
+    char *slash = strrchr(path, '/');
+    if (!slash || slash == path) return false;
+    *slash = 0;
+    bool parent = make_settings_path(path);
+    *slash = '/';
+    return parent && (!mkdir(path, 0700) || errno == EEXIST);
 }
-MdStoreResult md_managed_store_set_unattended(MdManagedStore *s, bool enabled) {
-    if (!current(s)) return MD_STORE_REVOKED;
-    if (!enabled) s->latch_disabled = true;
-    if (!write_json(s,"local-unattended",json_boolean(enabled))) return MD_STORE_IO;
-    s->latch_disabled = !enabled;
-    return MD_STORE_OK;
+#endif
+
+MdManagedStore *md_host_settings_open(MdAccountBinding *binding, const char *key) {
+    if (!hex(key, 64)) return NULL;
+    if (binding) {
+        char *actual = NULL;
+        bool same = md_account_binding_role(binding) == MD_ACCOUNT_HOST &&
+            !md_signer_get_pubkey(md_account_binding_signer(binding), &actual) && actual && !strcmp(actual, key);
+        free(actual);
+        if (!same) return NULL;
+    }
+    char *base = md_managed_store_default_directory();
+    if (!base) return NULL;
+    size_t size = strlen(base) + sizeof("/host-settings");
+    char *path = malloc(size);
+    MdManagedStore *store = NULL;
+    if (path) {
+#ifdef _WIN32
+        snprintf(path, size, "%s\\host-settings", base);
+        MdWinDirectory *dir = md_win_directory(path, true);
+        if (dir) store = open_store_role(binding, path, false, key);
+        md_win_directory_close(dir);
+#else
+        snprintf(path, size, "%s/host-settings", base);
+        if (make_settings_path(path)) store = open_store_role(binding, path, false, key);
+#endif
+    }
+    free(path);
+    free(base);
+    return store;
+}
+
+bool md_host_settings_read_denies(MdManagedStore *s, MdLocalDeny *out) {
+    out->count = 0;
+    if (!current(s) || !s->host_settings) return false;
+    FileState state;
+    json_t *record = read_json(s, "local-denies", &state);
+    if (state == FILE_MISSING) return true;
+    json_t *entries = json_object_get(record, "denied");
+    bool ok = json_object_size(record) == 2 && json_integer_value(json_object_get(record, "v")) == 1 &&
+        json_is_array(entries) && json_array_size(entries) <= MD_LOCAL_DENY_MAX;
+    for (size_t i = 0; ok && i < json_array_size(entries); ++i) {
+        json_t *row = json_array_get(entries, i);
+        json_t *time = json_array_get(row, 1);
+        const char *peer = json_string_value(json_array_get(row, 0));
+        const char *id = json_string_value(json_array_get(row, 2));
+        ok = json_array_size(row) == 3 && hex(peer, 64) && json_is_integer(time) &&
+            json_integer_value(time) >= 0 && id && (!*id || hex(id, 64));
+        for (size_t k = 0; ok && k < i; ++k) ok = strcmp(out->entries[k].peer, peer) != 0;
+        if (ok) {
+            MdLocalDenyEntry *entry = &out->entries[i];
+            *entry = (MdLocalDenyEntry){ .after_time = json_integer_value(time) };
+            memcpy(entry->peer, peer, 65);
+            strcpy(entry->after_id, id);
+        }
+    }
+    if (ok) out->count = json_array_size(entries);
+    json_decref(record);
+    return ok;
+}
+
+bool md_host_settings_write_denies(MdManagedStore *s, const MdLocalDeny *denies) {
+    if (!current(s) || !s->host_settings || denies->count > MD_LOCAL_DENY_MAX) return false;
+    json_t *entries = json_array();
+    if (!entries) return false;
+    bool ok = true;
+    for (size_t i = 0; ok && i < denies->count; ++i) {
+        const MdLocalDenyEntry *e = &denies->entries[i];
+        ok = json_array_append_new(entries, json_pack("[sIs]", e->peer, (json_int_t)e->after_time, e->after_id)) == 0;
+    }
+    json_t *record = ok ? json_pack("{s:i,s:O}", "v", 1, "denied", entries) : NULL;
+    ok = record && write_json(s, "local-denies", record);
+    json_decref(record);
+    json_decref(entries);
+    return ok;
 }
 
 static json_t *recents(MdManagedStore *s) {

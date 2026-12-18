@@ -1426,6 +1426,9 @@ if host_os == 'linux' or host_os == 'darwin'
   test('ordered ACL projection private relay', accounts_python,
     args : [files('tests/acl_projection_fixture.py'), test_host_binding, access_signer_fixture],
     timeout : 75, is_parallel : false)
+  test('per-client local deny private relay', accounts_python,
+    args : [files('tests/local_deny_fixture.py'), test_host_binding, access_signer_fixture],
+    timeout : 75, is_parallel : false)
 endif
 
 test_session = executable('test_session',

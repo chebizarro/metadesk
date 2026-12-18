@@ -663,9 +663,6 @@ int main(int argc, char **argv) {
         CHECK(!strcmp(json_string_value(json_object_get(json_array_get(history,0),"pubkey")),OTHER));
         json_decref(history);
     }
-    CHECK(!md_managed_store_unattended(s));
-    CHECK(md_managed_store_set_unattended(s,true) == MD_STORE_OK && md_managed_store_unattended(s));
-    CHECK(md_managed_store_set_unattended(s,false) == MD_STORE_OK && !md_managed_store_unattended(s));
     check_admission(s,client,argv[2],targets,now);
     check_relay_outcomes(s,client,targets,now);
     check_normalized_receipts(s,now);
@@ -684,7 +681,6 @@ int main(int argc, char **argv) {
     CHECK(access(absent, F_OK) != 0);
     s = md_managed_store_open(binding,argv[2]); CHECK(s);
     CHECK(md_managed_store_read(s,MD_STORE_HOSTS,revision,&plain,NULL) == MD_STORE_OK && !*revision && !plain);
-    CHECK(!md_managed_store_unattended(s));
     md_managed_store_close(s); md_account_binding_release(binding);
     md_accounts_destroy(accounts); md_signer_destroy(client); md_signer_destroy(other);
     md_nostr_shutdown();

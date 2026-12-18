@@ -296,8 +296,10 @@ static void revoke(MdHostAccess *a) {
 void md_host_access_project(const MdNostrAclView *policy, void *access) {
     MdHostAccess *a = access;
     pthread_mutex_lock(&a->mu);
-    if (a->stopped || policy->version <= a->acl_version) goto done;
+    if (a->stopped || policy->version < a->acl_version ||
+        (policy->version == a->acl_version && !policy->local_change)) goto done;
     a->acl_version = policy->version;
+    if (policy->local_change) changed(a);
     for (size_t i = 0; i < a->view.count;) {
         MdHostRequest *q = &a->view.requests[i];
         if (q->source == MD_HOST_GRANT_REMEMBERED &&
