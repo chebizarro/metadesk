@@ -425,8 +425,8 @@ def rendezvous(host, client, helper, root, state, env, relay, url, seen, seen_lo
                    "--socket-signer", str(root / "client.sock"), *stun_args]
     if abi >= 5:
         # A relay that cannot carry the rendezvous (no NIP-40 in its NIP-11
-        # document): both sides say so at once, and name what a relay needs,
-        # instead of a connect timing out later (md-yqcl.14).
+        # document): the host stays degraded and the client exits, both with
+        # an actionable diagnostic instead of a connect timeout.
         plain = Relay()
         servers.append(plain)
         threads.append(threading.Thread(target=plain.serve_forever))
@@ -436,13 +436,19 @@ def rendezvous(host, client, helper, root, state, env, relay, url, seen, seen_lo
         # (Node state of their own: these two starts are not the installs the
         # sessions below belong to.)
         apart = dict(env, XDG_STATE_HOME=str(root / "state-plain-relay"))
-        for command, text in ((swap([host, *base, *stun_args]), "cannot be found by clients"),
-                              (swap(client_args), "cannot meet the host's node")):
-            lost = subprocess.run(command, env=apart, capture_output=True, text=True, timeout=30)
-            out = lost.stdout + lost.stderr
-            assert lost.returncode != 0 and text in out, (command, out)
-            assert "none of the 1 configured relay can carry the node rendezvous" in out and "NIP-40" in out, out
-            assert "sending session request" not in out and "waiting for session requests" not in out, out
+        degraded = Process(swap([host, *base, *stun_args]), apart)
+        children.append(degraded)
+        degraded.wait("embedded FIPS rendezvous degraded; correct relay configuration and restart")
+        degraded.wait("none of the 1 configured relay can carry the node rendezvous")
+        assert any("NIP-40" in line for line in degraded.lines), degraded.lines
+        assert degraded.p.poll() is None
+        assert not any("host: listening on" in line for line in degraded.lines), degraded.lines
+        degraded.stop()
+        lost = subprocess.run(swap(client_args), env=apart, capture_output=True, text=True, timeout=30)
+        out = lost.stdout + lost.stderr
+        assert lost.returncode != 0 and "cannot meet the host's node" in out, out
+        assert "none of the 1 configured relay can carry the node rendezvous" in out and "NIP-40" in out, out
+        assert "sending session request" not in out, out
         assert not (state / "metadesk").exists()
         # A configuration file may list peers too, so there a relay that
         # cannot carry the rendezvous is a warning, not the end.

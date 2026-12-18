@@ -1375,6 +1375,10 @@ if enable_nip5f and (host_os == 'linux' or host_os == 'darwin')
     timeout : 90)
 endif
 if enable_nip5f and enable_client and (host_os == 'linux' or host_os == 'darwin')
+  test('host first FIPS route failure recovery', accounts_python,
+    args : [files('tests/direct_ip_session.py'), metadesk_host, metadesk_client,
+            access_signer_fixture, '--route-recovery'],
+    timeout : 60)
   test('private allowlist real host/client loopback', accounts_python,
     args : [files('tests/access_private_session.py'), metadesk_host, metadesk_client, access_signer_fixture],
     timeout : 90)
