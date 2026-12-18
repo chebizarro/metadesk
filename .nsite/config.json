@@ -1,0 +1,16 @@
+{
+  "relays": [
+    "wss://relay.sharegap.net"
+  ],
+  "servers": [
+    "https://blossom.sharegap.net"
+  ],
+  "id": "metadesk",
+  "title": "Metadesk",
+  "description": "Remote desktop for humans and AI agents: accessibility trees over MCP, H.264 video, Nostr keypairs as identity.",
+  "source": "https://github.com/chebizarro/metadesk",
+  "gatewayHostnames": [
+    "nsite.lol"
+  ],
+  "bunkerPubkey": "243fe30fde54edf4566b9dbdcd1a453edb606669ac6e35b15ebd06078654edcc"
+}
