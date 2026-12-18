@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Native host/client recovery over pinned loopback TLS, with private NIP-46 signers."""
+import json
 import os
 from pathlib import Path
 import re
@@ -51,8 +52,10 @@ def run(host, client, bunker, crypto, root):
                 signer = launch(role + ' signer', [bunker, role, url], subprocess.PIPE)
                 signer.wait('bunker://')
                 uris.append(next(line.strip() for line in signer.lines if line.startswith('bunker://')))
+            pipe = r'\\.\pipe\metadesk-' + root.name
             hp = launch('host', [host, '--bind', '127.0.0.1', '--port', str(proxy.target),
-                                '--no-capture', '--no-input', '--relay', url, '--bunker', uris[0]])
+                                '--no-capture', '--no-input', '--relay', url, '--bunker', uris[0],
+                                '--attended', '--management-socket', pipe])
             hp.wait('nostr bridge ready, waiting for session requests')
             cp = launch('client', [client, '--host', '127.0.0.1', '--npub', HOST_NPUB,
                                    '--port', str(proxy.server_address[1]), '--no-display',
@@ -91,6 +94,21 @@ def run(host, client, bunker, crypto, root):
             with relay.lock:
                 assert relay.reqs == relay.eoses and relay.oks >= 6
             print('PASS: both peers detect silent loss and bind again with a fresh request ID')
+
+            def manage(area, *args):
+                return json.loads(subprocess.check_output([host, area, '--socket', pipe, *args],
+                                                         env=env, timeout=10))
+
+            assert manage('requests', 'list')['requests'] == []
+            state = manage('session', 'list')
+            kicked = manage('session', 'kick', state['session']['session_id'],
+                            state['generation'], str(state['revision']))
+            # The owner can finish teardown before the reply snapshot is made.
+            assert kicked['ok'] and (kicked['session'] is None or kicked['session']['revoked'])
+            cp.wait('client: reconnected', count=3)
+            hp.wait('host: streaming to client #4')
+            assert manage('session', 'list')['session']['session_id'] != state['session']['session_id']
+            print('PASS: authenticated Windows management kick closes the session; client binds afresh')
         finally:
             proxy.release.set()
             try:

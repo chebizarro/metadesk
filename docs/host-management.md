@@ -102,10 +102,10 @@ needed to manage a running host. Syntax errors exit 2, operational/conflict erro
 exit 1, success exits 0. List output is JSON, including the coherent requests and
 session snapshot, not a plaintext token or a promise against later mutations.
 
-The Unix host attempts a management listener even in allowlist-only mode, so
+The host attempts a management listener even in allowlist-only mode, so
 sessions can be listed/kicked. If the default runtime endpoint is unsafe or
 unavailable, allowlist-only hosting warns and continues without management;
-`--attended` or explicit `--management-socket` instead makes this startup error
+`--managed`, `--attended` or explicit `--management-socket` instead makes this startup error
 fatal. No attended inbox is exposed without a working authenticated endpoint.
 
 ### Endpoint and peer trust
@@ -127,16 +127,24 @@ fatal. No attended inbox is exposed without a working authenticated endpoint.
 - No TCP listener, remote management command, key import, signer operation,
   arbitrary event publishing, or generic RPC forwarding exists here. Same-user
   native processes are inside this trust boundary, not sandboxed from each other.
-- Windows: `session`/`requests` CLI and `--attended`/`--management-socket` return
-  clear unsupported errors. Allowlist-only hosting is unchanged. Owner-only
-  named-pipe DACL and client-SID verification are tracked in **md-wmo6**; no
-  permissive pipe or TCP fallback is provided.
+- Windows: `\\.\pipe\metadesk-host-<user_sid>-<host_hex>` is the default. With
+  `--management-socket` or `--socket`, supply a local `\\.\pipe\NAME` (one
+  component, ASCII letters, digits, hyphens, underscores or dots). UNC network
+  pipe paths are not accepted. The server claims the first instance exclusively,
+  exposes eight byte-mode instances with a user-only DACL, and rejects network
+  clients in the kernel. Before dispatch it verifies the SID attached to the
+  first request by impersonating only to query the token, then reverting. The
+  CLI checks the server process token's user SID before writing. There is no
+  permissive pipe or TCP fallback.
 
 ## Version-1 wire protocol (for md-a9f2)
 
-AF_UNIX stream, UTF-8 JSON terminated by one LF. One command per connection;
-ordinary commands receive one response then EOF. Requests and responses are
-bounded to 8192 bytes. Invalid, duplicate/unknown fields, unsupported versions,
+AF_UNIX stream or Windows byte-mode pipe, UTF-8 JSON terminated by one LF.
+One command per connection. Ordinary commands receive one response; on Windows
+close the client handle after reading the reply line rather than waiting for
+EOF (the server bounds this wait to five seconds and does not flush on stop).
+Requests are bounded to 8192 bytes and clients bound replies to 40 KiB to
+accommodate local deny records. Invalid, duplicate/unknown fields, unsupported versions,
 nonintegral/negative/unsafe revisions, invalid exact capability masks and
 unsupported methods fail. At most eight peers run concurrently; incomplete reads
 and blocked writes have five-second failure deadlines. These deadlines never
@@ -166,8 +174,9 @@ After teardown the session becomes null. No stream token is exposed.
 
 Subscribe installs its observer before taking the first snapshot, then sends a
 new full snapshot whenever revision changes or a pending request expires. It is
-server-output-only: client EOF, half-close or extra input ends it. A private
-notification pipe wakes the worker; it does not poll state or relays. Idle peer
+server-output-only: client EOF, Unix half-close or extra input ends it. A private
+notification pipe on Unix or event on Windows wakes the worker; it does not
+poll state or relays. Idle peer
 EOF releases the worker without needing another mutation. Revisions strictly
 increase within a generation, but can skip because intermediate states are
 coalesced. Every event is already a **complete reconciliation snapshot**, not a
@@ -217,6 +226,14 @@ and deliberately mismatched expected UID (without changing process privileges),
 invalid descriptors, private paths, active-path/symlink/unsafe-parent rejection,
 idle subscription EOF reclamation and socket cleanup. It is not an actual
 cross-UID login test or Windows SID qualification.
+
+On Windows, `Windows management pipe` checks same-owner calls and subscriptions,
+rejection of an anonymous open and an anonymous-SQOS writer, duplicate-process
+startup, and overlapped I/O cancellation. Anonymous denial does not substitute
+for a second authenticated local account. `Windows management pipe rejects SMB`
+requires a same-DACL SMB positive control (and skips if SMB is unavailable).
+`Windows host/client loopback recovery` also exercises the real CLI's management
+kick and fresh authenticated reconnect without a desktop.
 
 `attended real host client private relay` launches real binaries on this Mac
 (and Linux), throwaway host/client roles, NIP-5F signers with real cryptography,
