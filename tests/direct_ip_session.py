@@ -22,10 +22,10 @@ from test_client_startup import env_for
 
 
 class Process:
-    def __init__(self, args, env):
+    def __init__(self, args, env, stdin=None):
         self.lines = []
         self.changed = threading.Condition()
-        self.p = subprocess.Popen(args, env=env, stdout=subprocess.PIPE,
+        self.p = subprocess.Popen(args, env=env, stdin=stdin, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True)
         def read():
             for line in self.p.stdout:
@@ -93,6 +93,7 @@ class Proxy(socketserver.BaseRequestHandler):
                             return
                         with self.server.lock:
                             captured[0 if source is self.request else 1].extend(data)
+                            self.server.lock.notify_all()
                         (upstream if source is self.request else self.request).sendall(data)
         except (EOFError, OSError):
             pass
@@ -119,6 +120,20 @@ class StartupControl(socketserver.StreamRequestHandler):
         self.wfile.write(json.dumps({"status": "ok", "data": data}).encode() + b"\n")
 
 
+def seed_allowlist(relay, crypto, env):
+    def rpc(method, params):
+        result = subprocess.run([crypto, "host"], input=json.dumps({"method": method, "params": params}),
+                                env=env, capture_output=True, text=True, timeout=15, check=True)
+        return json.loads(result.stdout)
+
+    items = [["p", CLIENT_PK], ["metadesk-caps", CLIENT_PK, "v1:video"]]
+    encrypted = rpc("nip44_encrypt", {"peer_pub": HOST_PK, "plaintext": json.dumps(items)})
+    event = rpc("sign_event", {"event": {"kind": 30000, "pubkey": HOST_PK,
+                "created_at": int(time.time()), "tags": [["d", "metadesk-allowlist"]],
+                "content": encrypted}})
+    relay.events[event["id"]] = event
+
+
 def run(host, client, crypto, route_recovery=False):
     with tempfile.TemporaryDirectory(prefix="md-w12-direct-") as tmp:
         root = Path(tmp).resolve()
@@ -132,17 +147,7 @@ def run(host, client, crypto, route_recovery=False):
             relay.release_eose = threading.Event()
             relay.RequestHandlerClass = StartupRelayPeer
         url = f"ws://127.0.0.1:{relay.server_address[1]}"
-        items = [["p", CLIENT_PK], ["metadesk-caps", CLIENT_PK, "v1:video"]]
-        encrypted = subprocess.run([crypto, "host"], input=json.dumps(
-            {"method": "nip44_encrypt", "params": {"peer_pub": HOST_PK, "plaintext": json.dumps(items)}}),
-            env=env, capture_output=True, text=True, timeout=15, check=True)
-        event = {"kind": 30000, "pubkey": HOST_PK, "created_at": int(time.time()),
-                 "tags": [["d", "metadesk-allowlist"]], "content": json.loads(encrypted.stdout)}
-        signed = subprocess.run([crypto, "host"], input=json.dumps(
-            {"method": "sign_event", "params": {"event": event}}),
-            env=env, capture_output=True, text=True, check=True, timeout=15)
-        event = json.loads(signed.stdout)
-        relay.events[event["id"]] = event
+        seed_allowlist(relay, crypto, env)
         signers = [PrivateUnixServer(str(root / (role + ".sock")), Signer)
                    for role in ("host", "client")]
         for server, role in zip(signers, ("host", "client")):
@@ -167,7 +172,7 @@ def run(host, client, crypto, route_recovery=False):
             port_socket.bind(("127.0.0.1", 0))
             port = port_socket.getsockname()[1]
         proxy = ProxyServer(("127.0.0.1", 0), Proxy)
-        proxy.target, proxy.lock = port, threading.Lock()
+        proxy.target, proxy.lock = port, threading.Condition()
         proxy.proofs, proxy.connections = [], []
         proxy.blackholed, proxy.release = set(), threading.Event()
         servers = [relay, *signers, proxy]
