@@ -48,33 +48,31 @@ static void ipc_security_destroy(MdIpcSecurity *sec) {
     memset(sec, 0, sizeof(*sec));
 }
 
-static bool ipc_security_init(MdIpcSecurity *sec) {
-    if (!sec) return false;
-    memset(sec, 0, sizeof(*sec));
-
-    HANDLE token = NULL;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
-        return false;
-
-    DWORD token_len = 0;
-    GetTokenInformation(token, TokenUser, NULL, 0, &token_len);
-    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || token_len == 0) {
-        CloseHandle(token);
-        return false;
+static PTOKEN_USER token_user(HANDLE token) {
+    DWORD len = 0;
+    if (GetTokenInformation(token, TokenUser, NULL, 0, &len) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER || !len) return NULL;
+    PTOKEN_USER user = malloc(len);
+    if (user && (!GetTokenInformation(token, TokenUser, user, len, &len) ||
+                 !IsValidSid(user->User.Sid))) {
+        free(user);
+        return NULL;
     }
+    return user;
+}
 
-    sec->token_user = (PTOKEN_USER)malloc(token_len);
-    if (!sec->token_user) {
-        CloseHandle(token);
-        return false;
-    }
-
-    if (!GetTokenInformation(token, TokenUser, sec->token_user, token_len, &token_len)) {
-        CloseHandle(token);
-        ipc_security_destroy(sec);
-        return false;
-    }
+PTOKEN_USER md_ipc_process_user(HANDLE process) {
+    HANDLE token;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return NULL;
+    PTOKEN_USER user = token_user(token);
     CloseHandle(token);
+    return user;
+}
+
+static bool ipc_security_init(MdIpcSecurity *sec) {
+    memset(sec, 0, sizeof(*sec));
+    sec->token_user = md_ipc_process_user(GetCurrentProcess());
+    if (!sec->token_user) return false;
 
     DWORD sid_len = GetLengthSid(sec->token_user->User.Sid);
     DWORD acl_size = (DWORD)(sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) + sid_len);
@@ -128,6 +126,149 @@ static HANDLE ipc_create_named_pipe(const char *path, DWORD open_mode) {
 
     ipc_security_destroy(&security);
     return pipe;
+}
+
+/* Management deliberately does not use the legacy MCP wait/flush path. */
+bool md_ipc_local_pipe_path(const char *path) {
+    size_t prefix = sizeof(MD_IPC_LOCAL_PIPE_PREFIX) - 1;
+    if (!path || strncmp(path, MD_IPC_LOCAL_PIPE_PREFIX, prefix) ||
+        strlen(path) >= MD_IPC_LOCAL_PIPE_PATH_MAX || !path[prefix]) return false;
+    const char *name = path + prefix;
+    return name[strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")] == 0 &&
+        strcmp(name, ".") && strcmp(name, "..");
+}
+
+HANDLE md_ipc_owner_pipe(const char *path, DWORD instances, bool first) {
+    MdIpcSecurity sec;
+    if (!md_ipc_local_pipe_path(path) || !ipc_security_init(&sec)) return INVALID_HANDLE_VALUE;
+    HANDLE pipe = CreateNamedPipeA(path, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
+        (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        instances, 4096, 4096, 0, &sec.sa);
+    DWORD error = GetLastError();
+    ipc_security_destroy(&sec);
+    SetLastError(error);
+    return pipe;
+}
+
+static bool is_owner(const TOKEN_USER *peer) {
+    PTOKEN_USER own = md_ipc_process_user(GetCurrentProcess());
+    bool same = own && peer && EqualSid(own->User.Sid, peer->User.Sid);
+    free(own);
+    return same;
+}
+
+bool md_ipc_pipe_client_is_owner(HANDLE pipe) {
+    if (!ImpersonateNamedPipeClient(pipe)) return false;
+    HANDLE token;
+    PTOKEN_USER user = NULL;
+    if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token)) {
+        user = token_user(token);
+        CloseHandle(token);
+    }
+    /* Continuing as the pipe peer after a failed revert is not safe. */
+    if (!RevertToSelf()) abort();
+    bool same = is_owner(user);
+    free(user);
+    return same;
+}
+
+static bool pipe_server_is_owner(HANDLE pipe) {
+    ULONG pid, current;
+    if (!GetNamedPipeServerProcessId(pipe, &pid) || !pid) return false;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+    if (!process) return false;
+    PTOKEN_USER user = md_ipc_process_user(process);
+    bool same = is_owner(user) && GetNamedPipeServerProcessId(pipe, &current) && current == pid &&
+        WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+    free(user);
+    CloseHandle(process);
+    return same;
+}
+
+static DWORD remaining_ms(uint64_t deadline) {
+    if (deadline == UINT64_MAX) return INFINITE;
+    uint64_t now = GetTickCount64();
+    if (now >= deadline) return 0;
+    uint64_t left = deadline - now;
+    return left >= INFINITE ? INFINITE - 1 : (DWORD)left;
+}
+
+HANDLE md_ipc_open_owner_pipe(const char *path, uint64_t deadline) {
+    if (!md_ipc_local_pipe_path(path)) return INVALID_HANDLE_VALUE;
+    for (;;) {
+        /* Do not request GENERIC_WRITE, which includes FILE_CREATE_PIPE_INSTANCE. */
+        HANDLE pipe = CreateFileA(path, FILE_GENERIC_READ | FILE_WRITE_DATA, 0, NULL,
+            OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
+        if (pipe != INVALID_HANDLE_VALUE) {
+            if (pipe_server_is_owner(pipe)) return pipe;
+            CloseHandle(pipe);
+            return INVALID_HANDLE_VALUE;
+        }
+        if (GetLastError() != ERROR_PIPE_BUSY) return INVALID_HANDLE_VALUE;
+        DWORD left = remaining_ms(deadline);
+        if (!left || !WaitNamedPipeA(path, left)) return INVALID_HANDLE_VALUE;
+    }
+}
+
+static bool stopped(HANDLE stop) { return stop && WaitForSingleObject(stop, 0) != WAIT_TIMEOUT; }
+
+/* Caller owns the OVERLAPPED, event and buffer until this returns. Cancellation
+ * can lose a race to completion: preserve the completed read (including EOF). */
+static DWORD pipe_completion(HANDLE pipe, OVERLAPPED *op, HANDLE stop, HANDLE wake,
+                             uint64_t deadline, DWORD *transferred) {
+    HANDLE events[3] = {op->hEvent};
+    DWORD count = 1;
+    if (stop) events[count++] = stop;
+    if (wake) events[count++] = wake;
+    DWORD result = WaitForMultipleObjects(count, events, FALSE, remaining_ms(deadline));
+    if (result != WAIT_OBJECT_0) (void)CancelIoEx(pipe, op);
+    DWORD bytes = 0;
+    BOOL ok = GetOverlappedResult(pipe, op, &bytes, TRUE);
+    DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    if (stopped(stop)) return ERROR_OPERATION_ABORTED;
+    if (ok && transferred) *transferred = bytes;
+    if (error == ERROR_OPERATION_ABORTED &&
+        (result == WAIT_TIMEOUT || (wake && result == WAIT_OBJECT_0 + count - 1))) return ERROR_TIMEOUT;
+    return error;
+}
+
+int md_ipc_pipe_accept(HANDLE pipe, HANDLE event, HANDLE stop) {
+    if (stopped(stop) || !ResetEvent(event)) return -1;
+    OVERLAPPED op = {.hEvent = event};
+    if (ConnectNamedPipe(pipe, &op)) return 1;
+    DWORD error = GetLastError();
+    if (error == ERROR_PIPE_CONNECTED) return 1;
+    if (error == ERROR_NO_DATA) return 0;
+    if (error != ERROR_IO_PENDING) return -1;
+    /* The only wake besides completion is shutdown. A connecting peer may
+     * close before the completion is collected; recycle the instance then. */
+    error = pipe_completion(pipe,&op,stop,NULL,UINT64_MAX,NULL);
+    if (error == ERROR_SUCCESS) return 1;
+    return error == ERROR_NO_DATA || error == ERROR_PIPE_NOT_CONNECTED || error == ERROR_BROKEN_PIPE ? 0 : -1;
+}
+
+int md_ipc_pipe_read(HANDLE pipe, HANDLE event, HANDLE stop, HANDLE wake,
+                    uint64_t deadline, void *buf, DWORD len) {
+    if (stopped(stop)) return -1;
+    if (!remaining_ms(deadline)) return 0;
+    if (!ResetEvent(event)) return -1;
+    OVERLAPPED op = {.hEvent = event};
+    DWORD bytes = 0;
+    if (ReadFile(pipe, buf, len, &bytes, &op)) return bytes ? (int)bytes : -1;
+    if (GetLastError() != ERROR_IO_PENDING) return -1;
+    DWORD error = pipe_completion(pipe,&op,stop,wake,deadline,&bytes);
+    return error == ERROR_TIMEOUT ? 0 : error == ERROR_SUCCESS && bytes ? (int)bytes : -1;
+}
+
+int md_ipc_pipe_write(HANDLE pipe, HANDLE event, HANDLE stop,
+                     uint64_t deadline, const void *buf, DWORD len) {
+    if (stopped(stop) || !remaining_ms(deadline) || !ResetEvent(event)) return -1;
+    OVERLAPPED op = {.hEvent = event};
+    DWORD bytes = 0;
+    if (WriteFile(pipe, buf, len, &bytes, &op)) return (int)bytes;
+    return GetLastError() == ERROR_IO_PENDING &&
+        pipe_completion(pipe,&op,stop,NULL,deadline,&bytes) == ERROR_SUCCESS ? (int)bytes : -1;
 }
 
 /* ── Structures ──────────────────────────────────────────────── */

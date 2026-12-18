@@ -1650,6 +1650,11 @@ if host_os == 'linux' or host_os == 'darwin'
   test_management_ipc = executable('test_management_ipc', files('tests/test_management_ipc.c'),
     dependencies : dep_metadesk)
   test('management IPC peer credentials', test_management_ipc, timeout : 30)
+elif host_os == 'windows'
+  test_management_win32 = executable('test_management_win32', files('tests/test_management_win32.c'),
+    dependencies : dep_metadesk)
+  test('Windows management pipe', test_management_win32, timeout : 35)
+  test('Windows management pipe rejects SMB', test_management_win32, args : ['remote'], timeout : 30)
 endif
 
 if enable_nip5f and enable_client and (host_os == 'linux' or host_os == 'darwin')
