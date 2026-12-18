@@ -12,13 +12,12 @@ The vendored client dependency is `imgui_vendor/` (Dear ImGui 1.90.4;
 `LICENSE.txt`, MIT, Copyright 2014–2024 Omar Cornut). Its embedded stb headers
 carry their own MIT/public-domain alternatives; retain those header notices.
 nostrc is an external dependency (installed SDK or separate build tree).
-Current producers pin `6f7a8d025768d497bef700fe55eea1c687dac328`. Its root
+Current producers pin `e69cea360ac94be52adcd91e43eaa9876e53b115`. Its root
 `LICENSE` is MIT (Chris Daley); `third_party/nsync/LICENSE` is Apache-2.0.
 
 The embedded FIPS node (md-yqcl.5) is nostrc's `libfipsnode`, linked as one
 static archive into `libmetadesk`. It is built from its own pinned nostrc
-revision (`NOSTRC_FIPS_REVISION`, currently
-`0d990723e4448b36de175f4e317ad2b772ca161d`), apart from the revision above,
+revision (`NOSTRC_FIPS_REVISION`, currently the same commit as the SDK),
 and carries private copies of the nostrc runtime it needs (libnostr, libgo,
 libfips-core, the fipsd node) together with the lwIP TCP/IP stack
 (`third_party/lwip`, BSD-3-Clause, Swedish Institute of Computer Science and
@@ -148,7 +147,7 @@ with a macOS 13.0 deployment target.
 | libb2 | 0.98.1 | CC0-1.0; native-CPU tuning/OpenMP disabled |
 | secp256k1 | 0.8.0 | MIT; recovery enabled |
 | nsync | 1.30.0 | Apache-2.0; shared |
-| nostrc | `6f7a8d025768d497bef700fe55eea1c687dac328` | MIT; static core/NIPs + shared nostr-json, GLib-free, NIP-46/NIP-5F enabled |
+| nostrc | `e69cea360ac94be52adcd91e43eaa9876e53b115` | MIT; static core/NIPs + shared nostr-json, GLib-free, NIP-46/NIP-5F enabled |
 | Dear ImGui | 1.90.4 (vendored) | MIT; embedded stb notices retained in source |
 
 Apple uuid, zlib and platform frameworks are OS-owned. No GLib,

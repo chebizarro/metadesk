@@ -3,7 +3,7 @@
 
 #include "nostr.h"
 
-/* Proposed Metadesk kind, not reserved in the NIP registry. */
+/* Metadesk public host announcement; registration NIP in draft (md-84ok.24). */
 enum { MD_HOST_ANNOUNCEMENT_KIND = 37474 };
 #define MD_HOST_ANNOUNCEMENT_D "metadesk-host-presence"
 #define MD_HOST_ANNOUNCEMENT_REFRESH 60
@@ -56,6 +56,7 @@ enum {
 
 typedef struct {
     char nonce[33];
+    char fips_node[64]; /* optional canonical npub, sealed reply only */
     bool reply;
 } MdPresenceMessage;
 

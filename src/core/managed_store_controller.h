@@ -2,6 +2,7 @@
 #define MD_MANAGED_STORE_CONTROLLER_H
 
 #include "managed_store.h"
+#include "fips_embed.h"
 #include "relay_plan.h"
 
 typedef struct MdStoreController MdStoreController;
@@ -39,11 +40,22 @@ MdStoreResult md_store_controller_flush(MdStoreController *, const char *coordin
 char *md_store_controller_recents(MdStoreController *);
 MdStoreResult md_store_controller_record(MdStoreController *, const char *, MdRecentOutcome);
 #define MD_PRESENCE_REFRESH_LIMIT 64
-typedef struct { char key[65]; int64_t issued; } MdPresenceObservation;
-/* Visibility, manual refresh and snapshot are safe from the UI thread while
- * the owner holds the controller alive. */
+typedef struct {
+    char key[65], fips_node[MD_FIPS_EMBED_NPUB_MAX];
+    int64_t issued;
+    uint64_t expires_ns;
+} MdPresenceObservation;
+#define MD_PRESENCE_SEEN_ON_LAN "Seen on LAN"
+/* Only match current observations copied by the controller. */
+bool md_presence_seen_on_lan(const MdPresenceObservation *, uint64_t now_ns, const MdFipsLanSnapshot *);
+/* Visibility, refresh, check and snapshot are safe from the UI thread while
+ * the owner holds the controller alive. Presence-only callbacks must enqueue
+ * UI work, not re-enter the controller. */
+void md_store_controller_on_presence_changed(MdStoreController *, void (*changed)(void *));
 bool md_store_controller_presence_eligible(MdStoreController *);
 void md_store_controller_presence_visible(MdStoreController *, bool);
 void md_store_controller_presence_refresh(MdStoreController *);
+/* Explicit user action only, for one saved host from the current UI view. */
+bool md_store_controller_presence_check(MdStoreController *, const char *key);
 size_t md_store_controller_presence_snapshot(MdStoreController *, MdPresenceObservation out[MD_PRESENCE_REFRESH_LIMIT]);
 #endif

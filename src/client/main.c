@@ -1105,6 +1105,11 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
         }
         printf("client: connecting via embedded FIPS node to %.*s...%s\n", 12, node,
                ctx->host_fips_node[0] ? "" : " (the host's FIPS daemon)");
+        /* Only a node explicitly named in the authenticated acceptance can
+         * select a LAN hint. Do not treat a LAN advert as an account mapping. */
+        if (ctx->host_fips_node[0] && client_owner_current(ctx) &&
+            (uint64_t)md_now_ms() < ctx->route_deadline_ms)
+            (void)md_fips_embed_lan_dial(g_fips_node, node, NULL);
         stream = dial_embed_session(node, port, ctx);
     } else {
         /* Through the daemon, to the host's embedded node when it named one. */

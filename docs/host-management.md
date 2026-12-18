@@ -155,15 +155,28 @@ fatal. No attended inbox is exposed without a working authenticated endpoint.
 
 **Private Availability** is a host-local setting, off by default, in GTK **Access** and macOS **This Computer**. When enabled, the host replies only to clients with a positive, currently loaded remembered grant and no local deny. Unlisted or locally blocked clients get no reply. The reply indicates availability to request a connection; it does not grant access or promise that a session can start.
 
-The Hosts page checks up to 64 saved hosts when shown, after relay recovery, or on **Refresh Availability**. While visible, it automatically renews expired five-minute observations; no reply means **Availability unknown**, not offline. Leaving the page cancels checks. The Manager checks only with an in-process signer known not to prompt. With NIP-46 or another possibly interactive signer, it shows Unknown and offers no per-host check.
+The Hosts page checks up to 64 saved hosts when shown, after relay recovery, or on **Refresh Availability**. While visible, it automatically renews expired five-minute observations; no reply means **Availability unknown**, not offline. Leaving the page cancels checks. Automatic checks run only with an in-process signer known not to prompt. With NIP-46 or another possibly interactive signer, choose **Check availability** for a saved host. This checks only that host, once, and your signer may ask for approval. The Manager does not authenticate the manual reply subscription with the signer; if a relay requires AUTH for that subscription, it may leave availability unknown.
 
 Queries and replies are sealed inside ephemeral kind-21059 wraps (live relay
 messages, not stored session DMs). A v1 query carries a nonce and a ten-second
-authenticated validity window. A reply echoes the nonce and reports only
-`available_to_request`, valid for five minutes; it carries no grants, route,
-occupancy or schedule. Queries prefer the host's kind-10050 inbox with
+authenticated validity window. A v1 reply has `type`, `v`, `nonce`, and
+`available_to_request: true`, and is valid for five minutes. An embedded FIPS
+host also includes its own canonical lowercase `npub` as the optional
+`fips_node` field. Unknown fields are rejected. This key is inside the
+recipient-scoped sealed reply, after the same remembered-access and local-deny
+checks as availability. The reply carries no grants, endpoint, occupancy or
+schedule. Queries prefer the host's kind-10050 inbox with
 configured relay fallback; the host replies on configured and client inbox
-routes. This uses separate presence work, not a session slot. Relays can still see recipient keys, connection addresses, timing, and approximate size. This can reveal roughly how many saved hosts are checked and when the Manager is in use. Presence lookup and publication do not authenticate with an account key; a relay that requires publication AUTH may leave availability unknown. The initial presence REQ has no timestamp bound; the current SDK adds a two-day-plus-five-minute recovery window on reconnect and after AUTH (`md-84ok.22`). Freshness is enforced on the authenticated rumor, not the randomized outer timestamp.
+routes. This uses separate presence work, not a session slot. Relays can still see recipient keys, connection addresses, timing, and approximate size. This can reveal roughly how many saved hosts are checked and when the Manager is in use. Presence lookup and publication do not authenticate with an account key; a relay that requires publication AUTH may leave availability unknown. The host keeps the same kind-and-recipient filter, without a timestamp bound, on the initial presence REQ and on re-issue after reconnect or AUTH. Freshness is enforced on the authenticated rumor, not the randomized outer timestamp.
+
+Both Managers show **Seen on LAN** only if a current private reply for a saved
+host names exactly a node in the local FIPS discovery snapshot. A visible
+Hosts page uses a browse-only mDNS node while it has a naming reply to match;
+it sends discovery queries but does not advertise or connect. A signer that
+may prompt still requires **Check availability** first. The association is
+kept only in memory, expires with the reply, and is never exported or used
+as authorization. Without ABI 6 LAN support, the page shows **LAN discovery
+unavailable**.
 
 For `host.set_discovery`, send `private_presence_enabled` (boolean), the current snapshot `generation`, and `host.private_presence_revision` as `discovery_revision`. If disabling cannot be saved, replies stop for this process, and `host.private_presence_off_unsaved` reports that the saved setting may still enable them after restart.
 
@@ -175,9 +188,9 @@ GTK Manager’s **Access** page or the macOS Manager’s **This Computer** page,
 connect to that local host and turn on **Public Announcement**. This setting
 is local to the host account; it is not synced or exported with saved hosts.
 
-The announcement is a replaceable event at proposed kind **37474** (not a
-reserved Nostr kind), with `d=metadesk-host-presence`, content `{"v":1}`, and an
-`expiration` tag. The host publishes only to configured relays that advertise NIP-40 (event
+Metadesk uses kind **37474** for the addressable announcement, with
+`d=metadesk-host-presence`, content `{"v":1}`, and an `expiration` tag. A NIP to
+register the kind is being drafted (`md-84ok.24`); the kind is not registered. The host publishes only to configured relays that advertise NIP-40 (event
 expiration) in their NIP-11 relay information document. **Publicly announced** requires a relay’s positive publish
 acknowledgment. While serving live requests, the host refreshes the announcement
 every minute with a three-minute expiration. This reveals the host account and

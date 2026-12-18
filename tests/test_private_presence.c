@@ -1,6 +1,7 @@
 #include "host_presence.h"
 #include <json.h>
 #include <nostr-filter.h>
+#include <nostr-kinds.h>
 #include <nostr-utils.h>
 #include "managed_store_controller.h"
 #include "management_ipc.h"
@@ -21,6 +22,7 @@ bool md_test_inbox_loopback;
 
 #define DENIED "0000000000000000000000000000000000000000000000000000000000000003"
 #define STRANGER "0000000000000000000000000000000000000000000000000000000000000004"
+#define REMOTE "0000000000000000000000000000000000000000000000000000000000000005"
 #define FIXTURE_WRAP "0000000000000000000000000000000000000000000000000000000000000011"
 
 /* Use a known ephemeral key solely in the fixture so the wrap can be signed
@@ -86,6 +88,31 @@ static void changed(void *data) {
     pthread_mutex_unlock(&signal->mu);
 }
 
+/* Hold only the first targeted operation, not address-book encryption. */
+static Signal signer_probe = {.mu=PTHREAD_MUTEX_INITIALIZER};
+static bool release_encrypt;
+static unsigned seals_signed;
+static const MdSignerOps *direct_ops;
+static int probing_sign(MdSigner *signer, const char *event, char **out) {
+    NostrEvent *parsed = nostr_event_new();
+    CHECK(parsed && !nostr_event_deserialize(parsed, event));
+    if (parsed->kind == NOSTR_KIND_SEAL) ++seals_signed;
+    nostr_event_free(parsed);
+    return direct_ops->sign_event(signer, event, out);
+}
+static int probing_encrypt(MdSigner *signer, const char *peer, const char *plain, char **out) {
+    if (strstr(plain, "presence_query")) {
+        pthread_mutex_lock(&signer_probe.mu);
+        if (++signer_probe.generation == 1) {
+            pthread_cond_broadcast(&signer_probe.cv);
+            uint64_t deadline = md_monotonic_ns() + UINT64_C(8000000000);
+            while (!release_encrypt) CHECK(!md_cond_timedwait_until(&signer_probe.cv, &signer_probe.mu, deadline));
+        }
+        pthread_mutex_unlock(&signer_probe.mu);
+    }
+    return direct_ops->nip44_encrypt(signer, peer, plain, out);
+}
+
 static MdAccountBinding *bind_fixture(const char *directory, MdAccountRole role, MdSigner *signer, MdAccounts **accounts) {
     char *pk = NULL;
     CHECK(!md_signer_get_pubkey(signer, &pk));
@@ -99,9 +126,10 @@ static MdAccountBinding *bind_fixture(const char *directory, MdAccountRole role,
     return binding;
 }
 
-static void stage_host(MdStoreController *controller, const char *peer) {
-    char book[80];
-    snprintf(book, sizeof(book), "[[\"p\",\"%s\"]]", peer);
+static void stage_hosts(MdStoreController *controller, const char *peer, const char *other) {
+    char book[160];
+    if (other) snprintf(book, sizeof(book), "[[\"p\",\"%s\"],[\"p\",\"%s\"]]", peer, other);
+    else snprintf(book, sizeof(book), "[[\"p\",\"%s\"]]", peer);
     CHECK(md_store_controller_wait(controller, MD_STORE_HOSTS, md_monotonic_ns() + UINT64_C(8000000000)) == MD_SYNC_READY);
     CHECK(md_store_controller_edit(controller, MD_STORE_HOSTS, MD_EDIT_STAGE, "", book) == MD_STORE_PENDING);
     CHECK(md_store_controller_flush(controller, MD_STORE_HOSTS) == MD_STORE_OK);
@@ -123,6 +151,23 @@ static void advertise(const char *relay_url, const char *inbox_url) {
     nostr_event_free(ev);
 }
 
+static void wait_presence(MdStoreController *controller, Signal *signal, const char *peer) {
+    uint64_t deadline = md_monotonic_ns() + UINT64_C(15000000000);
+    MdPresenceObservation status[MD_PRESENCE_REFRESH_LIMIT];
+    for (;;) {
+        pthread_mutex_lock(&signal->mu);
+        unsigned generation = signal->generation;
+        pthread_mutex_unlock(&signal->mu);
+        if (md_store_controller_presence_snapshot(controller, status) == 1) break;
+        pthread_mutex_lock(&signal->mu);
+        while (generation == signal->generation)
+            CHECK(!md_cond_timedwait_until(&signal->cv, &signal->mu, deadline));
+        pthread_mutex_unlock(&signal->mu);
+    }
+    CHECK(!strcmp(status[0].key, peer));
+    CHECK(time(NULL) - status[0].issued >= 0 && time(NULL) - status[0].issued < MD_PRESENCE_REPLY_TTL);
+}
+
 static int end_to_end(const char *url, const char *host_dir, const char *client_dir, const char *host_socket,
     const char *external_dir, const char *inbox_url) {
     CHECK(!strncmp(url, "ws://127.0.0.1:", 15));
@@ -130,10 +175,16 @@ static int end_to_end(const char *url, const char *host_dir, const char *client_
     md_test_inbox_loopback = inbox_url != NULL;
 #endif
     MdSigner *host_key = md_signer_create_direct(RECIPIENT), *client_key = md_signer_create_direct(SENDER);
-    MdSigner *external = md_signer_create_direct(STRANGER);
+    MdSigner *external = md_signer_create_direct(REMOTE);
     /* No real signer process or network credential: exercise the same
      * backend classification with a fixture key bound as a remote signer. */
     external->type = MD_SIGNER_NIP46;
+    direct_ops = external->ops;
+    MdSignerOps probe_ops = *direct_ops;
+    probe_ops.nip44_encrypt = probing_encrypt;
+    probe_ops.sign_event = probing_sign;
+    external->ops = &probe_ops;
+    CHECK(!md_cond_init_monotonic(&signer_probe.cv));
     MdAccounts *ha = NULL, *ca = NULL, *ea = NULL;
     MdAccountBinding *owner = bind_fixture(host_dir, MD_ACCOUNT_HOST, host_key, &ha);
     MdAccountBinding *client = bind_fixture(client_dir, MD_ACCOUNT_CLIENT, client_key, &ca);
@@ -143,8 +194,11 @@ static int end_to_end(const char *url, const char *host_dir, const char *client_
     MdNostr *host = md_nostr_create(&config, &callbacks);
     CHECK(host && !md_nostr_wait_history(host, 8000));
     char *denied = nostr_key_get_public(DENIED), *allowed = nostr_key_get_public(SENDER);
-    const char *peer = md_nostr_get_npub(host);
+    char peer[65];
+    memcpy(peer, md_nostr_get_npub(host), sizeof(peer));
+    char *remote_key = nostr_key_get_public(REMOTE);
     CHECK(!md_nostr_allowlist_add(host, allowed, "video"));
+    CHECK(!md_nostr_allowlist_add(host, remote_key, "video"));
     CHECK(!md_nostr_allowlist_add(host, denied, "video"));
     CHECK(md_nostr_local_revoke(host, denied, NULL, NULL, NULL) == MD_LOCAL_DENY_OK);
     MdHostAccess access;
@@ -156,15 +210,17 @@ static int end_to_end(const char *url, const char *host_dir, const char *client_
     Signal signal = {.mu=PTHREAD_MUTEX_INITIALIZER};
     CHECK(!md_cond_init_monotonic(&signal.cv));
     MdStoreController *store = md_store_controller_open(client, client_dir, changed, &signal);
-    MdStoreController *ineligible = md_store_controller_open(remote, external_dir, NULL, NULL);
+    MdStoreController *ineligible = md_store_controller_open(remote, external_dir, NULL, &signal);
+    md_store_controller_on_presence_changed(ineligible, changed);
     CHECK(store && ineligible && md_store_controller_presence_eligible(store) &&
         !md_store_controller_presence_eligible(ineligible));
     MdRelayPlan bootstrap = {0};
     CHECK(md_relay_plan_add(&bootstrap, url, MD_RELAY_CONFIGURED));
     CHECK(md_store_controller_start(store, &bootstrap));
     CHECK(md_store_controller_start(ineligible, &bootstrap));
-    stage_host(store, peer);
-    stage_host(ineligible, peer);
+    stage_hosts(store, peer, NULL);
+    stage_hosts(ineligible, peer, denied);
+    CHECK(!md_store_controller_presence_check(ineligible, peer));
     if (inbox_url) advertise(url, inbox_url);
     md_store_controller_presence_visible(ineligible, true);
     md_store_controller_presence_refresh(ineligible);
@@ -182,34 +238,58 @@ static int end_to_end(const char *url, const char *host_dir, const char *client_
     nostr_relay_free(relay);
 
     md_store_controller_presence_visible(store, true);
-    uint64_t deadline = md_monotonic_ns() + UINT64_C(15000000000);
+    wait_presence(store, &signal, peer);
     MdPresenceObservation status[MD_PRESENCE_REFRESH_LIMIT];
-    for (;;) {
-        pthread_mutex_lock(&signal.mu);
-        unsigned generation = signal.generation;
-        pthread_mutex_unlock(&signal.mu);
-        if (md_store_controller_presence_snapshot(store, status) == 1) break;
-        pthread_mutex_lock(&signal.mu);
-        while (generation == signal.generation)
-            CHECK(!md_cond_timedwait_until(&signal.cv, &signal.mu, deadline));
-        pthread_mutex_unlock(&signal.mu);
-    }
-    CHECK(!strcmp(status[0].key, peer));
+    CHECK(!md_store_controller_presence_snapshot(ineligible, status));
     md_store_controller_presence_visible(store, false);
     md_store_controller_presence_refresh(store);
     CHECK(!md_store_controller_presence_snapshot(store, status));
     puts("OBSERVED"); fflush(stdout);
+    CHECK(getchar() == 'r');
+    /* Isolate the manual case from the preceding host-wide reply cooldown. */
+    md_nostr_stop(host); md_management_stop(ipc); md_nostr_destroy(host);
+    host = md_nostr_create(&config, &callbacks);
+    CHECK(host && !md_nostr_wait_history(host, 8000));
+    puts("RESTARTED"); fflush(stdout);
+    CHECK(getchar() == 'm');
+    pthread_mutex_lock(&signer_probe.mu);
+    CHECK(!signer_probe.generation);
+    pthread_mutex_unlock(&signer_probe.mu);
+    CHECK(md_store_controller_presence_check(ineligible, peer));
+    /* The relay holds the manual REQ's EOSE until this assertion runs. */
+    CHECK(!md_store_controller_presence_check(ineligible, peer));
+    puts("REQUESTED"); fflush(stdout);
+    pthread_mutex_lock(&signer_probe.mu);
+    uint64_t deadline = md_monotonic_ns() + UINT64_C(8000000000);
+    while (!signer_probe.generation)
+        CHECK(!md_cond_timedwait_until(&signer_probe.cv, &signer_probe.mu, deadline));
+    md_store_controller_presence_visible(ineligible, false);
+    CHECK(!md_store_controller_presence_snapshot(ineligible, status));
+    release_encrypt = true;
+    pthread_cond_broadcast(&signer_probe.cv);
+    pthread_mutex_unlock(&signer_probe.mu);
+    puts("CANCELLED"); fflush(stdout);
+    CHECK(getchar() == 'a');
+    md_store_controller_presence_visible(ineligible, true);
+    CHECK(md_store_controller_presence_check(ineligible, peer));
+    wait_presence(ineligible, &signal, peer);
+    md_store_controller_presence_visible(ineligible, false);
+    CHECK(!md_store_controller_presence_snapshot(ineligible, status));
+    CHECK(!md_store_controller_presence_check(ineligible, peer));
+    puts("MANUAL OBSERVED"); fflush(stdout);
     CHECK(getchar() == 'x');
     md_store_controller_close(ineligible);
     md_store_controller_close(store);
-    md_nostr_stop(host); md_management_stop(ipc); md_nostr_destroy(host);
+    CHECK(signer_probe.generation == 2 && seals_signed == 1);
+    md_nostr_destroy(host);
     md_host_access_destroy(&access);
     md_relay_plan_clear(&bootstrap);
     md_account_binding_release(owner); md_account_binding_release(client); md_account_binding_release(remote);
     md_accounts_destroy(ha); md_accounts_destroy(ca); md_accounts_destroy(ea);
     md_signer_destroy(host_key); md_signer_destroy(client_key); md_signer_destroy(external);
     pthread_cond_destroy(&signal.cv); pthread_mutex_destroy(&signal.mu);
-    free(allowed); free(denied);
+    pthread_cond_destroy(&signer_probe.cv); pthread_mutex_destroy(&signer_probe.mu);
+    free(allowed); free(denied); free(remote_key);
     return 0;
 }
 
@@ -245,8 +325,8 @@ static int refire(const char *url) {
         nostr_filter_builder_new(), MD_PRIVATE_PRESENCE_KIND, -1), "p", pk));
     CHECK(filters && f && nostr_filters_add(filters, f));
     nostr_filter_free(f);
-    NostrPoolSubscription *sub = nostr_simple_pool_subscription_open(pool, &url, 1, filters,
-        false, delivery, boundary, pool);
+    NostrPoolSubscription *sub = nostr_simple_pool_subscription_open_full(pool, &url, 1, filters,
+        false, true, delivery, boundary, pool);
     nostr_filters_free(filters);
     CHECK(sub);
     nostr_simple_pool_start(pool);

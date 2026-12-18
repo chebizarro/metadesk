@@ -432,6 +432,10 @@ launch version.
   revocation notice; the notice is best-effort, not a condition of enforcement.
   See [headless session access](access.md) for grant syntax, local durability
   and **Allow Again**. Discovery never confers authority.
+- Metadesk uses kind **37474** for opt-in public host announcements. A NIP to
+  register the kind is being drafted (`md-84ok.24`); the kind is not registered.
+  See [host management](host-management.md#public-announcement) for the format
+  and expiry rules.
 
 ### 4.3 Ports
 

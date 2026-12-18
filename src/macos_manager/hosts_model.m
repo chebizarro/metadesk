@@ -561,6 +561,13 @@ static void ControllerChanged(void *context) {
     @autoreleasepool { [(__bridge MDHostsWorker *)context notify]; }
 }
 
+static void PresenceChanged(void *context) {
+    @autoreleasepool {
+        dispatch_block_t changed = [(__bridge MDHostsWorker *)context presenceChanged];
+        if (changed) changed();
+    }
+}
+
 /* Read raw defaults: typed accessors can coerce a bad value or make it
  * indistinguishable from a missing one. Reject NUL before passing C strings. */
 static const char *PreferenceString(id value) {
@@ -607,6 +614,19 @@ static const char *ApplyFipsDefaults(NSUserDefaults *defaults, MdManagedLaunch *
 - (void)refreshPresence {
     @synchronized (self) { md_store_controller_presence_refresh(_presenceStore); }
 }
+- (BOOL)checkPresenceForKey:(NSString *)key {
+    @synchronized (self) { return md_store_controller_presence_check(_presenceStore, PreferenceString(key)); }
+}
+- (size_t)copyPresence:(MdPresenceObservation *)out {
+    @synchronized (self) { return md_store_controller_presence_snapshot(_presenceStore, out); }
+}
+- (NSDictionary<NSString *, NSNumber *> *)presenceSnapshot {
+    MdPresenceObservation available[MD_PRESENCE_REFRESH_LIMIT];
+    size_t count = [self copyPresence:available];
+    NSMutableDictionary *presence = [NSMutableDictionary dictionaryWithCapacity:count];
+    for (size_t i = 0; i < count; ++i) presence[Text(available[i].key)] = @(available[i].issued);
+    return [presence copy];
+}
 - (void)close {
     @synchronized (self) { _presenceStore = NULL; }
     md_store_controller_close(_store); _store = NULL;
@@ -619,6 +639,7 @@ static const char *ApplyFipsDefaults(NSUserDefaults *defaults, MdManagedLaunch *
     _owner = signer ? Text(signer->pubkey_hex) : nil;
     _store = _owner && directory.isAbsolutePath ? md_store_controller_open(binding, directory.fileSystemRepresentation,
         ControllerChanged, (__bridge void *)self) : NULL;
+    md_store_controller_on_presence_changed(_store, PresenceChanged);
     @synchronized (self) {
         _presenceStore = _store;
         md_store_controller_presence_visible(_presenceStore, _presenceVisible);
@@ -687,11 +708,7 @@ static const char *ApplyFipsDefaults(NSUserDefaults *defaults, MdManagedLaunch *
     }
     book.documents = docs;
     book.presenceEligible = md_store_controller_presence_eligible(_store);
-    MdPresenceObservation available[MD_PRESENCE_REFRESH_LIMIT];
-    size_t count = md_store_controller_presence_snapshot(_store, available);
-    NSMutableDictionary *presence = [NSMutableDictionary dictionaryWithCapacity:count];
-    for (size_t i = 0; i < count; ++i) presence[Text(available[i].key)] = @(available[i].issued);
-    book.presence = presence;
+    book.presence = book.presenceEligible ? [self presenceSnapshot] : @{};
     json_t *recents = Parse(md_store_controller_recents(_store));
     [book project:recents];
     md_managed_store_discard_plaintext(recents);

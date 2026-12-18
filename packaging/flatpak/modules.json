@@ -347,7 +347,7 @@
         {
           "type": "git",
           "url": "https://github.com/chebizarro/nostrc.git",
-          "commit": "6f7a8d025768d497bef700fe55eea1c687dac328",
+          "commit": "e69cea360ac94be52adcd91e43eaa9876e53b115",
           "disable-submodules": true
         }
       ]
@@ -371,7 +371,7 @@
         {
           "type": "git",
           "url": "https://github.com/chebizarro/nostrc.git",
-          "commit": "0d990723e4448b36de175f4e317ad2b772ca161d"
+          "commit": "e69cea360ac94be52adcd91e43eaa9876e53b115"
         },
         {
           "type": "file",

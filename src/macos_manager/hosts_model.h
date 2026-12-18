@@ -64,6 +64,10 @@ typedef NS_ENUM(NSInteger, MDHostsState) {
 - (MDHostsBook *)snapshot;
 - (void)setPresenceVisible:(BOOL)visible;
 - (void)refreshPresence;
+@property(nonatomic, copy) dispatch_block_t presenceChanged;
+- (BOOL)checkPresenceForKey:(NSString *)key;
+- (NSDictionary<NSString *, NSNumber *> *)presenceSnapshot;
+- (size_t)copyPresence:(MdPresenceObservation *)out; /* capacity MD_PRESENCE_REFRESH_LIMIT */
 - (void)close;
 - (MDHostReview *)resolve:(NSString *)value route:(NSString *)route
               cancelled:(bool (*)(void *))cancelled data:(void *)data error:(NSString **)error;

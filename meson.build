@@ -102,7 +102,7 @@ if _nostrc_mode == 'installed'
   # Request ordinary pkg-config flags. The static NIP archives are the only
   # libraries installed for those NIPs; core_deps supplies the shared system
   # closure below, without asking Meson to prefer static system libraries.
-  dep_nostr = dependency('nostr', version : '>=2.5.2', method : 'pkg-config')
+  dep_nostr = dependency('nostr', version : '>=2.6.0', method : 'pkg-config')
   dep_nostr_json = dependency('libnostr-json', version : '>=2.0.2', method : 'pkg-config')
   _nostrc_libdir = dep_nostr.get_variable(pkgconfig : 'libdir')
   _nostrc_incdir = dep_nostr.get_variable(pkgconfig : 'includedir')
@@ -121,7 +121,9 @@ if _nostrc_mode == 'installed'
   endforeach
   foreach _dep : _nostrc_pc_deps
     _libdir = _dep.get_variable(pkgconfig : 'libdir')
-    if _libdir != _nostrc_libdir
+    # Relocatable .pc files can spell this directory via ${pcfiledir}/../...
+    # while other components use the absolute install path.
+    if not fs.is_samepath(_libdir, _nostrc_libdir)
       error('Installed nostrc components must share one libdir. Check PKG_CONFIG_PATH.')
     endif
   endforeach
@@ -597,7 +599,7 @@ foreach _component, _libraries : _signer_components
       _signer_lib = cc.find_library(_library, dirs : [_nostrc_build / 'nips' / _component])
     elif _component == 'nip04' or _component == 'nip46'
       _signer_lib = dependency(_component, method : 'pkg-config')
-      if _signer_lib.get_variable(pkgconfig : 'libdir') != _nostrc_libdir
+      if not fs.is_samepath(_signer_lib.get_variable(pkgconfig : 'libdir'), _nostrc_libdir)
         error(_component + ' must come from the selected nostrc installation.')
       endif
     else
@@ -1164,6 +1166,12 @@ foreach name : ['identity_resolver', 'relay_plan']
   test(name, executable('test_' + name, 'tests/test_' + name + '.c',
     dependencies : dep_metadesk))
 endforeach
+if host_os != 'windows'
+  test_relay_dial = executable('test_relay_dial',
+    files('tests/test_relay_dial.c', 'src/core/discovery_http.c', 'src/core/relay_plan.c'),
+    c_args : ['-Dgetaddrinfo=md_test_getaddrinfo'], dependencies : dep_metadesk)
+  test('nostr discovered relay dial policy and backoff', test_relay_dial, timeout : 20)
+endif
 test('nostr ACL and AUTH private relays', find_program('python3'),
   args : [files('tests/nostr_acl_fixture.py'), test_nostr],
   env : nostr_test_env, timeout : 120,
@@ -1332,6 +1340,10 @@ test_fips_embed = executable('test_fips_embed',
   dependencies : [dep_metadesk, dep_threads],
 )
 test('FIPS embedded node stream', test_fips_embed, timeout : 60, is_parallel : false)
+# Native multicast needs a usable LAN interface and may need OS permission.
+# Opt in with MD_TEST_NATIVE_LAN=1; this gate never substitutes a fixture.
+test('FIPS native LAN snapshot and exact-peer dial', test_fips_embed,
+  args : ['lan-opt-in'], timeout : 60, is_parallel : false)
 test_fips_node_key = executable('test_fips_node_key', files('tests/test_fips_node_key.c'),
   dependencies : [dep_metadesk, dep_threads])
 test('FIPS embedded node key storage', test_fips_node_key)
@@ -1361,7 +1373,12 @@ test('signer abstraction', test_signer)
 test_private_presence = executable('test_private_presence', 'tests/test_private_presence.c',
   dependencies : [dep_metadesk])
 test('private presence envelope and validity', test_private_presence)
+test_presence_lan = executable('test_presence_lan', files('tests/test_presence_lan.c'),
+  dependencies : [dep_metadesk])
+test('private presence LAN projection and sealed node hint', test_presence_lan)
 if host_os != 'windows'
+  test('private presence LAN binding stays off disk', find_program('python3'),
+    args : [files('tests/presence_lan_fixture.py'), test_presence_lan], timeout : 60)
   test('private presence recovery and quiet replies', find_program('python3'),
     args : [files('tests/private_presence_refire_fixture.py'), test_private_presence], timeout : 100)
   # Match the session-inbox fixture's literal-loopback-only route policy.
