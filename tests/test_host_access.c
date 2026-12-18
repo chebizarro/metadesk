@@ -309,7 +309,46 @@ static void projections(void) {
     md_host_access_destroy(&a);
 }
 
+static void live_grant_projections(void) {
+    MdHostAccess a; MD_CHECK(!md_host_access_init(&a));
+    char pk[65]; peer(1,pk);
+    int64_t now = (int64_t)time(NULL);
+    uint32_t mask = MD_HOST_ACCESS_CAPS;
+    MdNostrAclView policy = {.version=1,.loaded=true,.grant=fixture_grant,.policy=&mask};
+    md_host_access_project(&policy, &a);
+    MdSessionRequest r = req(25, now+30);
+    r.live_grants = true;
+    MD_CHECK(md_host_access_auto(&a,pk,&r,mask,now)==MD_HOST_ADMISSION_RESERVED);
+    MdSession s;
+    MdSessionAccept acc = prepare(&a,&s,r.request_id,mask,true);
+    MD_CHECK(acc.live_grants && bind(&a,&s,r.request_id,&acc,true,UINT64_MAX));
+    bool done = false;
+    const uint32_t losses[] = {MD_CAP_INPUT, MD_CAP_MONITOR, MD_CAP_CLIPBOARD, MD_CAP_AGENT};
+    for (size_t i=0; i<sizeof(losses)/sizeof(*losses); ++i) {
+        mask &= ~losses[i];
+        ++policy.version; md_host_access_project(&policy, &a);
+        MdHostGrantUpdate update;
+        MD_CHECK(md_host_access_wait_grants(&a,r.request_id,i,&done,&update));
+        MD_CHECK(update.grants.granted==mask && update.grants.revision==i+1 && !update.send_end);
+        MD_CHECK(md_host_access_permit(&a,r.request_id,mask));
+        MD_CHECK(!md_host_access_permit(&a,r.request_id,losses[i]));
+    }
+    MD_CHECK(s.capabilities==MD_HOST_ACCESS_CAPS); /* ACK retains the bound ceiling */
+    mask=MD_HOST_ACCESS_CAPS; ++policy.version; md_host_access_project(&policy,&a);
+    MdHostGrantUpdate update=md_host_access_grant_update(&a,r.request_id);
+    MD_CHECK(update.grants.granted==MD_CAP_VIDEO && update.grants.revision==4);
+    mask=0; ++policy.version; md_host_access_project(&policy,&a);
+    mask=MD_HOST_ACCESS_CAPS; ++policy.version; md_host_access_project(&policy,&a);
+    update=md_host_access_grant_update(&a,r.request_id);
+    MD_CHECK(!update.grants.granted && update.send_end && !md_host_access_valid(&a,r.request_id));
+    MD_CHECK(!md_host_access_grant_update(&a,"other").send_end);
+    md_host_access_release(&a,r.request_id);
+    MD_CHECK(!md_host_access_grant_update(&a,r.request_id).send_end);
+    md_host_access_destroy(&a);
+}
+
 int main(void) {
+    live_grant_projections();
     projections();
     remembered_ledger(); principal_budget(); attended_ledger(); busy_budget(); stale_remember_claim();
     revoke_peer();

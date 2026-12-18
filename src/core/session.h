@@ -147,6 +147,7 @@ typedef struct {
     bool quality_present;
     uint32_t    capabilities;      /* bitwise OR of MdCapability */
     MdTreeFormat tree_format;
+    bool         live_grants;      /* optional v1 stream grant updates */
     bool         stream_tls;       /* supports pinned TLS 1.3 */
     char         fips_addr[128];   /* client's npub / FIPS addr  */
     char         fips_node[MD_SESSION_FIPS_NODE_MAX]; /* client's embedded node npub; "" if absent */
@@ -159,6 +160,7 @@ typedef struct {
 typedef struct {
     MdCaptureOutputs outputs;
     bool outputs_present;
+    bool live_grants;              /* echoed only when requested */
     uint8_t clipboard_directions;
     MdQuality quality;
     bool quality_present;
@@ -205,6 +207,20 @@ int md_session_accept_from_json(const char *json, MdSessionAccept *out);
  * The token is delivered only in the authenticated acceptance DM. */
 #define MD_SESSION_JSON_MAX 8192
 #define MD_SESSION_TOKEN_LIFETIME_MS 30000
+
+/* Post-ACK state on MD_PKT_SESSION_STATE. Revision zero is the initial grant.
+ * The receiver owns this state; update masks are complete, not deltas. */
+typedef struct {
+    uint64_t revision;
+    uint32_t granted;
+} MdSessionGrants;
+typedef enum {
+    MD_GRANTS_INVALID = -1, MD_GRANTS_UNCHANGED, MD_GRANTS_REDUCED, MD_GRANTS_REVOKED
+} MdSessionGrantResult;
+char *md_session_grants_json(const char *session_id, MdSessionGrants grants);
+char *md_session_end_json(const char *session_id);
+MdSessionGrantResult md_session_grants_receive(const cJSON *root, bool negotiated,
+                                               const char *session_id, MdSessionGrants *current);
 #define MD_SESSION_BIND_TIMEOUT_MS 5000
 
 /* Reserve a CSPRNG token for a negotiating host session and fill its DM. */
