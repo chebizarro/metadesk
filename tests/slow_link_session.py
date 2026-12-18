@@ -10,6 +10,7 @@ import time
 
 
 BYTES_PER_SECOND = 1_000_000 / 8
+MAX_CATCHUP_SECONDS = 0.25
 FRAME_BYTES = 512 * 1024
 
 
@@ -28,16 +29,21 @@ def forward(source, dest, paced):
             read_bytes += len(data)
             last_read = now
             if paced:
-                # Pace encrypted bytes on a monotonic schedule. Carry scheduling
-                # jitter forward instead of charging it to every chunk. Idle
-                # credit is at most one chunk. This sleep only shapes traffic.
-                release = max(release + len(data) / BYTES_PER_SECOND, now)
-                time.sleep(max(0, release - time.monotonic()))
+                # Carry elapsed credit across late wakes instead of charging
+                # every wake to the next chunk. Limit idle credit so a long
+                # pause cannot turn the next frame into an unpaced burst.
+                if read_bytes == len(data):
+                    release = now
+                release = max(release + len(data) / BYTES_PER_SECOND,
+                              now - MAX_CATCHUP_SECONDS)
+                while (remaining := release - time.monotonic()) > 0:
+                    time.sleep(remaining)
             dest.sendall(data)
             delivered += len(data)
     finally:
         if paced:
             print(f"upload: read {read_bytes}, delivered {delivered} bytes; "
+                  f"last read at {last_read - started:.3f} s; "
                   f"largest gap between reads: {max_read_gap:.3f} s", file=sys.stderr, flush=True)
     try:
         dest.shutdown(socket.SHUT_WR)

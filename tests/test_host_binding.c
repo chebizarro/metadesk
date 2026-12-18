@@ -33,9 +33,13 @@ static int64_t longest_video_write_ms;
 int test_send_progress(MdStream *stream, uint8_t type, uint32_t seq, const uint8_t *data, uint32_t len) {
     int64_t start = md_now_ms();
     int rc = md_stream_send_progress(stream, type, seq, data, len);
-    if (track_slow_write && type == MD_PKT_VIDEO_FRAME && !rc) {
+    if (track_slow_write && type == MD_PKT_VIDEO_FRAME) {
+        int saved = errno;
         int64_t duration = md_now_ms() - start;
-        if (duration > longest_video_write_ms) longest_video_write_ms = duration;
+        fprintf(stderr, "slow-link writer: frame %u rc=%d errno=%d elapsed=%lld ms\n",
+                seq, rc, rc ? saved : 0, (long long)duration);
+        if (!rc && duration > longest_video_write_ms) longest_video_write_ms = duration;
+        errno = saved;
     }
     return rc;
 }
@@ -2096,7 +2100,9 @@ static void test_slow_host(MdSocket fd) {
             last_ping = now;
         }
     }
-    MD_CHECK(!md_stream_silence_expired(stream));
+    bool silent = md_stream_silence_expired(stream);
+    if (silent) fprintf(stderr, "slow-link host: receive-silence deadline expired\n");
+    MD_CHECK(!silent);
     host_finish_client(&ctx, stream);
     MD_CHECK(eof && requests == 1 && pongs > 0 && ctx.frames_sent == 2);
     MD_CHECK(longest_video_write_ms > MD_STREAM_WRITE_STALL_MS);
@@ -2121,6 +2127,8 @@ static void test_slow_peer(uint16_t port, const char *pin, const char *token) {
         MdPacketHeader hdr;
         uint8_t *body = NULL;
         int rc = md_stream_recv(p.peer, &hdr, &body, 15000);
+        if (rc) fprintf(stderr, "slow-link peer: recv rc=%d after %u complete frames (receive silence=%s)\n",
+                        rc, frames, md_stream_silence_expired(p.peer) ? "expired" : "not expired");
         MD_CHECK(rc == 0);
         if (rc) break;
         MD_CHECK(hdr.sequence == next_seq++);
@@ -2141,6 +2149,7 @@ static void test_slow_peer(uint16_t port, const char *pin, const char *token) {
         }
         free(body);
     }
+    MD_CHECK(!md_stream_silence_expired(p.peer));
     MD_CHECK(frames == 2 && pings > 0 && pong && md_stream_is_connected(p.peer));
     md_stream_destroy(p.peer);
 }
