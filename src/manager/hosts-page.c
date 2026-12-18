@@ -1887,6 +1887,7 @@ GtkWidget *md_manager_hosts_page_new(void) {
         button("Refresh _Availability", G_CALLBACK(presence_refresh_clicked), p));
     gtk_box_append(p->content, p->presence_controls);
     p->lan_unavailable = label(MD_FIPS_LAN_UNAVAILABLE);
+    gtk_widget_set_name(p->lan_unavailable, "lan_discovery_unavailable");
     gtk_box_append(p->content, p->lan_unavailable);
     p->saved = section(p, "Saved Hosts");
     gtk_box_append(p->content,button("Browse Public _Announcements…",G_CALLBACK(browse_announcements),p));
