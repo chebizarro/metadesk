@@ -25,7 +25,7 @@ the full `commit`, verifies it and its `tree`, and exports only the locked
 source. `type: git-blobs` verifies individual files by Git blob ID (AMF and
 libyuv notices). `type: archive` verifies a published asset by `sha256`
 (libidn2); `--cache` only applies to that type.
-The current nostrc pin is `e69cea360ac94be52adcd91e43eaa9876e53b115`; Windows
+The current nostrc pin is `7995024342139df84555304e4b27c585b51c56e8`; Windows
 uses the selected CMake archives and the build-tree nostr-json import library.
 AMF fetches only its pinned header subtree and license (58 Git-blob-hash-verified
 files), not its multi-gigabyte repository containing unrelated SDK binaries.

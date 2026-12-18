@@ -70,7 +70,7 @@ To pass options, add them after `sh -s --`: `--dry-run` only says what it would 
 
 ### Prerequisites
 
-**All platforms:** FFmpeg (≥6.0), libyuv, libsecp256k1, libwebsockets, cJSON, libb2, [nostrc](https://github.com/chebizarro/nostrc) (CI and packaging pin `e69cea360`; minimum `6f7a8d025`)
+**All platforms:** FFmpeg (≥6.0), libyuv, libsecp256k1, libwebsockets, cJSON, libb2, [nostrc](https://github.com/chebizarro/nostrc) (CI and packaging pin `799502434`; installed SDK requires libnostr ≥2.6.0)
 
 **FIPS runtime:** nostrc's `fipsd` (0.1.0 or later), running as an external daemon with TUN enabled, `.fips` DNS/address derivation available, the control socket enabled, and peer discovery/reachability owned by FIPS. This is the only FIPS implementation metadesk targets; the pin used for the container mesh reference is recorded in [mesh-validation.md](deploy/containers/reference/mesh-validation.md).
 
@@ -249,7 +249,9 @@ See [docs/AGENT_API.md](docs/AGENT_API.md) for the complete integration guide.
 Start with the host's public key, a [connection link or QR](docs/host-resolution.md#share-or-open-a-host-address),
 or a NIP-05 name. The Managers can show private availability for saved hosts
 and browse opt-in public announcements (see [discovery controls](docs/host-management.md#private-availability)).
-Neither status grants access, and Metadesk LAN discovery is not yet available.
+Neither status grants access. With libfipsnode ABI 6 LAN support, the GTK and
+macOS Managers can show **Seen on LAN** when a saved host's sealed private reply
+names a node found on the local network. See [LAN discovery and its limits](docs/host-resolution.md#lan-discovery).
 
 The client sends a fresh encrypted Nostr direct message to the verified host.
 The host checks its [private allowlist and local denies](docs/access.md), or an

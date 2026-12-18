@@ -209,8 +209,10 @@ waits for matching same-session child handles, and refuses forced termination.
 `Stop-ScheduledTask`/Task Scheduler End are not clean host stop APIs. The MSI
 removes the task before removing its files when the optional component is
 uninstalled; an unavailable same-session stop fails uninstall rather than
-silently killing another session's host. Windows management snapshot/subscription
-remains unavailable pending the owner-DACL/client-SID pipe work from md-trex.
+silently killing another session's host. Windows management snapshots and
+subscriptions use the [authenticated local named pipe](host-management.md#endpoint-and-peer-trust).
+The [native second-local-user test](testing/windows-build.md#management-pipe-second-local-user)
+verified that the pipe denies a different local account at open.
 
 ## Source references
 
