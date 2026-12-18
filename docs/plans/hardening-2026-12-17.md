@@ -17,6 +17,7 @@ The existing session architecture stays: every connection and reconnect starts w
 3. **Discoverability.** All four: private presence for allowlisted clients, opt-in public announcement (off by default), LAN discovery, easier first contact (QR, link, NIP-05).
 4. **In scope.** Upstream `nostrc` changes, macOS Manager parity with GTK, Windows host and management gaps.
 5. **Out of scope.** Changes to the Rust `fips` repository. Making `--fips-mode auto` the default.
+6. **Follow-up answers.** Public announcement refreshes every 60 s. Private presence is shown at a glance for all saved hosts. A local removal denies only that client, and upgraded hosts keep accepting allowlisted clients. The slowest supported host upload is 1 Mbit/s.
 
 ### 2.2 Made in this plan
 
@@ -28,12 +29,12 @@ The existing session architecture stays: every connection and reconnect starts w
 | Write deadline | Close after 2 s without write progress, not after a fixed time per frame | A normal keyframe on a slow link takes longer than 1 s | A fixed 1 s per frame (the planning draft) |
 | Completing negotiation | A matching acceptance is enough; publish `OK` is checked and reported | The acceptance proves the host got the request, even if the relay dropped before `OK` | Requiring both (the planning draft) |
 | Telling a revoked client | Opted-in clients get a terminal `session_end` reason and stop retrying | Otherwise a removed client retries forever and the Manager shows Retrying | Silent close only |
-| Revocation latch | Reuse the existing `local-unattended` latch code, moved to the host role; a missing value means enabled on the host | No host reads the latch today, so "missing means disabled" would switch off every upgraded host | A second latch beside the client-role one |
+| Local revocation | A per-client local deny record on the host; removing one client never affects the others. Existing hosts keep accepting allowlisted clients after upgrade (owner decision) | One removal must not lock everyone out, and an upgrade must not switch hosts off | The coarse all-clients latch from the November plan, and its "missing means disabled" default |
 | Replay ledger | Keyed by (sender, request ID), with per-principal quotas, filled only after policy says the sender is eligible | A stranger cannot spend an authorized client's budget | A larger global cache: only raises the cost of the same attack |
 | Refusals to strangers | None when unattended | No signature or publish per hostile request | Keep the correlated refusal: it is an amplifier |
 | Relay outage and policy | Deny new remembered admissions unless policy is loaded; keep already-bound sessions at their last enforced mask | A relay outage must not become a desktop outage | Treat transport failure as revocation |
 | Capability reduction | Applied live on the same stream for clients that opt in; legacy clients are disconnected | No stale authority either way | Always disconnect: needless for a reduction |
-| Private presence | Query and reply on demand in ephemeral gift wraps (kind 21059) | Nothing stored; no fan-out that reveals allowlist size or hours | Periodic encrypted status per client; NIP-78 storage (owner-only by design) |
+| Private presence | Client-driven query and reply in ephemeral gift wraps (kind 21059), for all saved hosts while the Hosts page is visible | Nothing stored; the host never fans out, so allowlist size and hours stay private | Periodic encrypted status pushed by the host to each client; NIP-78 storage (owner-only by design) |
 | LAN identity | mDNS shows node keys only; an account match needs an account-sealed reply | An mDNS advert is unauthenticated | Publishing the account key in TXT |
 | Session v2 | Not adopted wholesale; additive optional v1 fields | Correlation and binding already exist in v1 | The November plan's full v2 migration |
 
@@ -102,7 +103,7 @@ Queues: control FIFO, at most 32 packets and 16 MiB; video FIFO, at most 3 frame
 
 **Write deadline.** Close the stream when no byte has been accepted for 2 s. There is no fixed time per frame: a 300 KB keyframe at 2 Mbit/s takes about 1.2 s and must not end the session. The same rule covers the client's pong, input and clipboard writes. (The planning draft used a fixed 1 s per frame; corrected after review.) The minimum supported link rate is open (§8).
 
-**Kernel backlog.** Control priority only works for bytes still in user space. Bound the unsent kernel backlog with `TCP_NOTSENT_LOWAT` where available and a bounded `SO_SNDBUF` elsewhere, so a ping cannot sit behind seconds of video and trip the peer's 6 s bound on a slow but healthy link.
+**Kernel backlog.** Control priority only works for bytes still in user space. The slowest supported link is 1 Mbit/s of host upload (owner decision), twice the 500 kbit/s video floor (`src/host/main.c:2410`). Keep at most about one second of that link unsent in the kernel: `TCP_NOTSENT_LOWAT` of 128 KiB where available, and `SO_SNDBUF` of 256 KiB elsewhere. A ping then waits behind at most about 1 s of kernel data plus the frame being written, well inside the peer's 6 s bound. The slow-link gate in §7 runs at 1 Mbit/s.
 
 **Liveness.** Host pings stay at 1 s. Either endpoint declares loss after 6 s of silence, seeded at bind and reset only by a complete valid inbound packet. Terminal I/O failure is immediate. The deadline is evaluated independently of capture or send progress. A timeout closes the stream even without a FIN.
 
@@ -186,21 +187,22 @@ Neither revocation nor TLS can retract bytes already sent or undo an OS action a
 **Local revoke.** In management, `access.remove` and `access.set` to `none` mean local revocation of remembered authority.
 
 1. Validate generation, revision and the supplied policy version.
-2. Disable unattended admission in memory, revoke the target's remembered slot, and persist a coarse latch, all **before** reporting success or starting remote publication.
+2. Deny that client in memory, revoke its remembered slot, and persist a local deny record for it, all **before** reporting success or starting remote publication.
 3. Then sign and publish the list change.
 
-Details:
+Owner decisions (2026-12-17): the deny is **per client**, and existing hosts keep accepting allowlisted clients after upgrade. These replace the November plan's coarse `unattended_enabled` latch and its default of false.
 
-- Reuse the existing latch code (§3.3): extract `local-unattended` and its atomic writer from the client-role store into a host-role settings record keyed by the host account, and remove or retarget the client-role API in the same change. Do not ship two latches.
-- On the host a missing value means enabled; unreadable or invalid means disabled, with a diagnostic. This overrides the November plan's default of false, because no host reads the latch today and that default would disable every upgraded host. Serialize disable and re-enable writes.
-- The latch stays coarse, as the November plan decided: any local remove disables unattended access for every remembered client until re-enabled. Whether a per-peer deny record would do instead is open (§8).
-- Management snapshots gain `unattended_enabled` and `removal_unconfirmed`, so a Manager can show the state. Both Managers add the re-enable flow on the Access page.
-- Storage failure leaves this process disabled and reports that restart durability was not confirmed.
-- Publish failure leaves the latch disabled and shows "disabled here; removal not confirmed on relays".
+- The record is a set of denied client keys, at most 256, in a host-role settings record keyed by the host account. Reuse the atomic writer behind the existing `local-unattended` code (§3.3), and remove that unused client-role latch in the same change.
+- A denied client gets a zero grant at admission, at bind and in presence replies, whatever the relay policy says. Other clients are unaffected.
+- A missing record means nobody is denied, so an upgrade changes nothing. An unreadable or invalid record denies all remembered admission, with a diagnostic, until it is repaired; Allow Once still works.
+- A deny record is cleared in two ways only: a winning policy newer than the deny no longer lists the client (removal confirmed), or the owner explicitly re-allows the client with a nonzero `access.set` on this host. A re-add that arrives from another device does not clear it.
+- Management snapshots list locally denied clients with `removal_unconfirmed` for each, so a Manager can show the state. Both Managers add the re-allow flow on the Access page.
+- Storage failure leaves the client denied in this process and reports that restart durability was not confirmed.
+- Publish failure keeps the deny record and shows "removed here; removal not confirmed on relays".
 - Add `access.revoke_local` (`v`, method, generation, revision, peer) for when policy is unavailable. It claims no remote removal.
-- Re-enable is an explicit revision-fenced `host.set_unattended` (the November plan's method name), only after a loaded, readable policy and review of any still-present target. No automatic retry of a stale remote edit.
+- No automatic retry of a stale remote edit.
 - A nonzero `access.set` flows through the normal projection. Remove the unconditional `md_host_access_revoke_peer()` at `management_ipc.c:251`.
-- Headless `access remove` remains a remote policy edit, not an offline local latch.
+- Headless `access remove` remains a remote policy edit, not an offline local deny.
 
 ### D. Signaling and route recovery
 
@@ -248,7 +250,7 @@ Details:
 - `nostrc` gets an additive connection-options constructor, carried through pool and relay construction for the initial dial and every reconnect. Old constructors behave as before.
 - The option supplies a cancellable resolver and policy that returns copied numeric destinations for one dial generation.
 - Metadesk reuses the actual-address classifier in `discovery_http.c` for automatic WSS routes. Resolve off the shared LWS service thread with bounded workers and deadlines. Reject empty or mixed public and non-public answers. Dial only the checked numeric candidates.
-- Keep the original hostname for HTTP authority, SNI and certificate verification. Verify these are independent in the pinned LWS versions. If not, require a supported upstream address-selection hook before shipping; do not redial the hostname after preflight.
+- Keep the original hostname for HTTP authority, SNI and certificate verification, and put the checked numeric address in `ci.address` only. Today nostrc sets `ci.address`, `ci.host` and `ci.origin` all to the hostname (`libnostr/src/connection.c`, same at the pinned revision). **Tested 2026-12-17 on libwebsockets 5.1.0** (the macOS release pin): with a numeric `address` and the hostname in `host`, the client sent the hostname as SNI and `Host`, verified the certificate against it, and did no DNS lookup; a wrong hostname failed with "hostname mismatch", an untrusted CA failed, and a numeric address in both fields failed with "IP address mismatch". The Flatpak pin, 4.3.3, was checked by source only: it takes the SNI and verification name from the same host header. Run the same test on 4.3.3 as part of P3.4. Never redial the hostname after preflight.
 - Disable proxy and redirects for automatic routes. Never reuse a pooled connection opened under weaker provenance. Only exact operator-approved URLs are exempt.
 - Test the destination decision without a public service.
 
@@ -258,29 +260,32 @@ Details:
 
 **E1. Private presence.**
 
-- Trigger: the user opens a host's detail or chooses **Check availability**. No periodic Manager queries and no push fan-out.
+- Presence at a glance (owner decision, 2026-12-17): the Hosts list shows availability for every saved host without the user asking.
+- Trigger: the Manager queries all saved hosts when the Hosts page becomes visible, when its relays reconnect, and on manual refresh. While the page stays visible it re-queries a host only when that host's last reply has expired. Nothing is sent while the window is hidden or closed. There is no host push fan-out.
+- This sends events on a schedule; it does not poll relays. The reply subscription stays open for the life of the bridge and is never closed and reopened on a timer.
+- Privacy cost of the glance mode: relays see the client address every saved host at once, about every five minutes while the Manager is open. That reveals roughly how many hosts the client knows and when the Manager is in use. The disclosure preview says so.
 - Owner in the Managers: the client-account bridge that `MdStoreController` already runs (§3.3), extended with the presence purpose. No client child process and no launch-protocol change.
-- Signer cost: each check signs a seal with the client account. If the signer would need interaction (a remote signer that prompts), skip the check and show Unknown; never prompt for a status check.
+- Signer cost: each query signs and encrypts with the client account, so a refresh costs a few signer calls per saved host. With a signer that would need interaction, or a remote signer (NIP-46), skip automatic queries, show Unknown, and offer **Check availability** per host instead; never prompt for a status check.
 - Cancellation: the store controller owns the query. Window close or account switch cancels it and bumps the generation.
 - Transport: a small recipient-scoped sealed rumor in a kind-21059 ephemeral gift wrap, not a stored 1059 session DM.
 - Routing: queries go to the host's kind-10050 inbox relays, falling back to its configured relays; replies go to the client's inbox through the P3.5 reply path.
 - The host keeps one **live** `REQ` for kind 21059 with `#p` set to its own key while the switch is on, re-issued after reconnect and after NIP-42 AUTH. Ephemeral events reach only open subscriptions. The filter has no `since`: NIP-59 randomizes the wrap timestamp, so freshness comes from the rumor's authenticated window.
-- `presence_query` v1: fresh 128-bit nonce, 10 s authenticated validity window. `presence_reply` v1: echoes the nonce and carries only `available_to_request`, valid 60 s from issue.
+- `presence_query` v1: fresh 128-bit nonce, 10 s authenticated validity window. `presence_reply` v1: echoes the nonce and carries only `available_to_request`, valid 300 s from issue. The Manager shows the age of the answer ("Available, checked 3 min ago").
 - Subscribe before sending. Require post-EOSE delivery. Check `OK`.
-- The host replies only for a currently loaded, positive remembered grant with unattended access enabled, and rechecks policy immediately before replying.
+- The host replies only for a currently loaded, positive remembered grant with no local deny record, and rechecks policy immediately before replying.
 - The host switch is off until enabled.
 - Replies carry no grants, port, label, occupancy, ACL size or schedule. There is no negative reply and no "offline" inference: expired, refused, legacy or unreachable all show **Availability unknown**.
 - Relays still see addressed `p` tags, timing and approximate size.
 - An optional node field is sent only when LAN sharing is also enabled.
-- Bounds: a separate purpose queue and dedup namespace on the existing signer, envelope validation and DM scheduling. Kind 21059 never reaches session handlers. Eight queued queries, one outstanding per host. The responder sends one reply per principal per 30 s and eight per second globally. Rumor at most 1 KiB. Target the exact bound account and match the pending nonce. Ignore duplicates, stale replies and wrong signers.
+- Bounds: a separate purpose queue and dedup namespace on the existing signer, envelope validation and DM scheduling. Kind 21059 never reaches session handlers. At most 64 saved hosts are queried per refresh, sent at no more than eight per second, one outstanding per host; hosts beyond 64 are checked on demand. The responder sends one reply per principal per 30 s and eight per second globally. Rumor at most 1 KiB. Target the exact bound account and match the pending nonce. Ignore duplicates, stale replies and wrong signers.
 - Presence never consumes session writer, request ledger or ACL subscription capacity.
 - **Correction to the planning draft:** it required NIP-11 evidence of kind-21059 support. NIP-11 has no such field (§3.4). Rely on NIP-01 ephemeral semantics and the relay's `OK`: a rejecting or silent relay yields "unknown". Never fall back to stored gift wraps.
 
 **E2. Public announcement.**
 
 - Host-local opt-in, default false.
-- One addressable event, proposed kind **37474** (see §8), `d=metadesk-host-presence`, content `{"v":1}`, NIP-40 `expiration=created_at+120`. Keep the symbolic kind in one registry entry.
-- Refresh every 40 s while ready for live requests. On disable or role loss, stop scheduling at once and cancel unstarted sends.
+- One addressable event, proposed kind **37474** (see §8), `d=metadesk-host-presence`, content `{"v":1}`, NIP-40 `expiration=created_at+180`. Keep the symbolic kind in one registry entry.
+- Refresh every 60 s while ready for live requests (owner decision). The event is addressable, so a relay keeps only the newest one per host; the refresh costs one write a minute and no storage growth. The 180 s expiry lets two refreshes be lost before the host stops showing as announced. On disable or role loss, stop scheduling at once and cancel unstarted sends.
 - Publish only to explicitly configured announcement relays that advertise NIP-40. Check `OK`.
 - Managers browse a configured relay set on request, with exact kind and `#d`, a bounded recent window and `limit:64` per relay. Saved-host lookups also filter exact authors.
 - Validate signature, address, version, bounded timestamps and expiry locally. Deduplicate and apply normal replaceable ordering.
@@ -316,7 +321,7 @@ Details:
 
 **Status in both Managers.** Reuse GTK `completed()` generation fencing and the macOS model's immutable projections. Overlay transient status by full host key: `Unknown`, `Private available`, `Publicly announced`, plus a separate `Seen on LAN` mark when matched. A local expiry timer only removes stale observations and never refreshes relay subscriptions. Clear transient state on account or relay change and on window teardown; cancel outstanding checks and discard late callbacks by generation. Keep last-connected history distinct.
 
-**Owner controls.** The running host owns these settings, so the Managers change them through management IPC: `host.set_unattended` (§4C) and a new `host.set_discovery`, each fenced by generation and revision, and add the three flags to the snapshot. `MdHostAccess` has eight observer slots; a subscription that cannot get one is refused with an error, and the projection and serve-loop wake-ups use reserved slots. Both Managers show the same controls and a disclosure preview. Each flag is explicit, host-local and default-off: `private_presence_enabled`, `public_announcement_enabled`, `lan_discovery_enabled`, stored in host-role settings, not in the saved-host exchange. Announcement relays use existing configured relay settings. Enabling public announcement with no eligible relay shows unavailable, not published.
+**Owner controls.** The running host owns these settings, so the Managers change them through management IPC: a new `host.set_discovery`, fenced by generation and revision, and add the three flags to the snapshot. `MdHostAccess` has eight observer slots; a subscription that cannot get one is refused with an error, and the projection and serve-loop wake-ups use reserved slots. Both Managers show the same controls and a disclosure preview. Each flag is explicit, host-local and default-off: `private_presence_enabled`, `public_announcement_enabled`, `lan_discovery_enabled`, stored in host-role settings, not in the saved-host exchange. Announcement relays use existing configured relay settings. Enabling public announcement with no eligible relay shows unavailable, not published.
 
 **FIPS preferences (`md-yqcl.16`).** Extract validation and application into a GLib-free shared C helper used by GTK `prefs.c` and macOS `launchConfig:review:error:`. GTK keeps GSettings and keyfile storage. macOS uses app-local preferences: `fipsMode` (`daemon` default), `fipsStunServers` (empty array), `fipsConfig` (empty path). The validator ignores mesh preferences for explicit direct routes, accepts `daemon|embedded|auto`, and enforces the absolute-path and STUN mutual-exclusion rules. Inapplicable stored fields do not block a daemon launch; invalid applicable fields block launch with an actionable error. FIPS preferences never enter address-book sync.
 
@@ -335,7 +340,7 @@ Details:
 - On stop: stop new operations, stop the bridge, then join workers that might be waiting on relay publication.
 - Managed or attended startup fails explicitly without a secure endpoint. Unattended optional-management behavior is unchanged.
 
-**Windows FIPS control and CI (`md-m1we`, `md-fjgl`, `md-oht6`).** Reuse the control request and reply schema with a bounded local named-pipe transport in `fips_control.c`. First validate the Windows C daemon's actual endpoint. If it has none, implement it in the C `nostrc/fipsd` control server with same-user verification and cancellation, then adopt that reviewed pin. Never treat unsupported control as ready and never add a Rust daemon dependency. Ship Windows direct pinned-TCP management and session coverage independently of daemon and LAN capability. Add a native Windows push/PR build and a real loopback host/client test with disposable account and signer fixtures. If Unix fixture protocols cannot run on Windows, port the fixture transport, not the production signer's authentication requirements. Native relay and pipe coverage is not desktop capture qualification.
+**Windows FIPS control and CI (`md-m1we`, `md-fjgl`, `md-oht6`).** The C `fipsd` already has a Windows control endpoint: a TCP listener on `127.0.0.1`, port 21210 by default (`node.control.socket_path` holds the port), with the same request and reply schema as the Unix socket (`fipsd/src/control/control.c:158-183`, `control.h:23-29`; identical at the pinned revision). No upstream work is needed for the endpoint. Add a bounded loopback TCP transport for it in `fips_control.c`. The endpoint has **no ACL**: any local user can connect, and when the daemon is not running any local process can bind the port. So treat its answers as hints only: they may speed up or explain a connection, and never replace the pinned TLS, the token or the account check. Where possible confirm that the listening process is the `fipsd` service before trusting a readiness answer, and never treat unsupported or unreachable control as ready. A same-user check in the upstream control server is an optional follow-up, not a blocker. Never add a Rust daemon dependency. Ship Windows direct pinned-TCP management and session coverage independently of daemon and LAN capability. Add a native Windows push/PR build and a real loopback host/client test with disposable account and signer fixtures. If Unix fixture protocols cannot run on Windows, port the fixture transport, not the production signer's authentication requirements. Native relay and pipe coverage is not desktop capture qualification. Not yet done: a live daemon test. The Windows VM has `libfipsnode` but no built `fipsd.exe`, no FIPS service and no Wintun, so P6.4 starts by building and running the daemon there.
 
 ## 5. Wire and version compatibility
 
@@ -362,9 +367,9 @@ Where a build or platform entry point is not named, find the owner by symbol, te
 | `src/core/stream.{c,h}`, `src/core/session.{c,h}`, `src/host/main.c`, `src/client/main.c` | Deadline send, raw extra-connection rejection, interruptible teardown, shared liveness budget, host writer and epoch, replay ledger, successor, stage budgets, retry, `live_grants`, `busy`, grant-state parsing. Land stream and host writer together. Land capability publication and enforcement together. |
 | `src/core/host_access.{c,h}`, `src/core/nostr.{c,h}`, `src/core/management_ipc.{c,h}` | Grant provenance and ceiling, conditional bind and release, ordered ACL projection, readiness notification, reply routing, presence, latch commands. Incoming and locally committed winners share policy transaction logic. `src/host/mcp_nostr_acl.c` keeps its own transport policy. |
 | `src/core/relay_plan.{c,h}`, `src/core/discovery_http.{c,h}`, `src/core/identity_resolver.{c,h}` | Reply and presence routes; expose the address classifier for dial policy; connection-link normalization ahead of key and NIP-05 resolution. Pin enforcement unchanged. |
-| `src/core/fips_embed.{c,h}`, `src/core/fips_control.{c,h}`, `src/core/ipc_win32.c`, `src/core/ipc.h` | LAN capability detection, browser-mode handle, copied snapshot, exact-peer LAN path, Windows FIPS control transport, cancellable pipe primitives. LAN needs ABI 6; Windows direct TCP does not. |
+| `src/core/fips_embed.{c,h}`, `src/core/fips_control.{c,h}`, `src/core/ipc_win32.c`, `src/core/ipc.h` | LAN capability detection, browser-mode handle, copied snapshot, exact-peer LAN path, Windows FIPS control over loopback TCP, cancellable pipe primitives for management. LAN needs ABI 6; Windows direct TCP does not. |
 | New `src/core/host_presence.{c,h}` | Bounded v1 presence codecs and transient status projection for host and Managers. Transport stays `MdNostr`. |
-| `src/core/managed_store.{c,h}`, new host-role settings record, `tests/test_managed_store.c`; `src/core/managed_launch.{c,h}`, `src/manager/launch.c` | Move the `local-unattended` latch and its writer to the host role and add the discovery booleans; shared FIPS preference application; launch version 3. The saved-host schema and `metadesk-hosts/1` exchange format do not change. |
+| `src/core/managed_store.{c,h}`, new host-role settings record, `tests/test_managed_store.c`; `src/core/managed_launch.{c,h}`, `src/manager/launch.c` | Remove the unused client-role `local-unattended` latch; reuse its atomic writer for a host-role record holding the local deny list and the discovery booleans; shared FIPS preference application; launch version 3. The saved-host schema and `metadesk-hosts/1` exchange format do not change. |
 | `src/core/managed_store_controller.{c,h}` | Presence query and announcement browse on the Managers' existing client bridge, with cancellation. |
 | `src/manager/hosts-page.c`, `src/manager/prefs.{c,h}`, `src/manager/window.{c,ui}`, `src/manager/org.metadesk.Manager.gschema.xml`, `.desktop` | Presence and LAN view, sharing controls, link handling, reconnect status, shared FIPS validation, preferences page. Follow the GNOME HIG (`AdwPreferencesPage`). |
 | `src/macos_manager/hosts_model.m`, `hosts_page.m`, `hosts_launch.m`, `host_qr.m`, `Info.plist.in` | Transient status, FIPS and sharing controls, URL scheme registration and review, reconnect display. QR rendering and bounded image scanning stay. |
@@ -383,7 +388,7 @@ Use temporary identities, private relays and explicit frame, callback or backend
 | **Red first: saturated send** | Extend the host binding and capture fixture with deterministic encoded output and small socket buffers, using the byte-proxy pattern in `tests/direct_ip_session.py`. Stop draining while holding sockets open. Assert the sender reaches `WANT_WRITE` before the watchdog. On baseline, show the host cannot reach timeout and rearm. After the fix, assert bounded close and rearm, intact framing on a healthy path, and a newly bound session. Keep the low-traffic black-hole case. Add a slow-link case (rate-limited proxy, large keyframes) that asserts no false loss on either side. |
 | **Red first: replay exhaustion** | On an unattended host without `--npub`, deliver more than 256 distinct, live, well-formed requests from ungranted test accounts, then a legitimate one. Drive delivery with barriers, not a burst that only fills the 32-wrap bridge queue. On baseline, show that the legitimate request reached `host_handle_dm` and was rejected by the full cache; a wrap dropped by the bridge queue would pass for the wrong reason. After the fix, require no stranger reply or TCP attempt, then a successful bind. Also: same ID across senders, a principal hitting its own quota, expiry boundaries, rewrapped replay, attended queue separation. Update the direct-IP fixture's old stranger-refusal assertion. |
 | **Recovery and binding** | FIN/RST, silent loss, write saturation, live same-peer non-takeover, one dead-session successor, a different peer unable to evict, cancellation and owner invalidation at each stage. Assert a fresh request ID, session ID, token and ACK; old proofs fail. First-route failure followed by reuse of the same host process. A delayed `OK` cannot reset the attempt deadline. |
-| **Live policy** | Inject winning, stale and duplicate signed events. Force remove then re-add before a waiter could run. Stage a negative-OK edit and a reflected pre-OK event. Hold acceptance and bind at barriers and let removal win on either side. For reductions, test output suppression and dispatch denial per bit, client UI gating, input release and clipboard disposal. Cover Allow Once, outage versus unreadable winner, failed latch write, failed publication, restart with the latch disabled, and legacy reduction disconnect. A removed opted-in client receives `session_end`, stops retrying and reports it; a legacy client is only disconnected. |
+| **Live policy** | Inject winning, stale and duplicate signed events. Force remove then re-add before a waiter could run. Stage a negative-OK edit and a reflected pre-OK event. Hold acceptance and bind at barriers and let removal win on either side. For reductions, test output suppression and dispatch denial per bit, client UI gating, input release and clipboard disposal. Cover Allow Once, outage versus unreadable winner, failed deny-record write, failed publication, restart with a deny record present, other clients unaffected by one local removal, re-allow clearing the record, and legacy reduction disconnect. A removed opted-in client receives `session_end`, stops retrying and reports it; a legacy client is only disconnected. |
 | **Relay, TLS, discovery** | Disjoint inboxes and configured fallback; silent, disconnected, AUTH-refusing and reconnecting relays; history-then-live dedup. Assert hostname verification with numeric dial destinations; reconnect revalidates and cannot inherit a weaker connection. Test the assembled macOS app with relocated resources, trusted and untrusted certificates and missing CA data. Inspect private and public wire disclosure, filtered queries, no storage fallback, a relay without NIP-40, expiry and default-off behavior. For LAN, use the upstream in-memory I/O seam for goodbye, expiry, interface churn, forged hints and overflow, then a native two-peer Noise and session smoke. |
 | **Managers and Windows** | Launch round-trip with every FIPS mode and direct-route bypass; mismatched launch versions rejected; QR, link and parser parity; NIP-05 pin mismatch; cancellation; stale worker completion after account switch. On Windows: same-user success; distinct-SID, remote and duplicate-endpoint denial; stalled requests and stop during accept, read, write and subscription; then a real authenticated TCP reconnect and management kick. Unsupported or skipped is not a pass. |
 
@@ -391,17 +396,13 @@ Commands: `meson test -C build` for the suite; `meson test -C build 'TCP stream 
 
 ## 8. Open questions
 
-1. **Kind for the public announcement.** 37474 is a proposal. It was not found in the `nips` registry, and unmerged proposals were not checked. Reserve or replace it before any release event is published.
-2. **Refresh rate.** A 40 s refresh with 120 s expiry is about 2,160 events per host per relay per day. Is that acceptable to the relays you intend to use, or should the window be minutes?
-3. **Presence on demand.** Private presence here answers only when the user opens a host or presses Check availability. A Manager list that shows status for every saved host at a glance would query all of them and reveal more timing. Which do you want?
-4. **Windows FIPS endpoint.** Whether the C `fipsd` exposes a control endpoint on Windows is unverified. It decides whether `md-m1we` needs upstream work.
-5. **LWS address pinning.** Whether the pinned libwebsockets can dial a numeric address while verifying the original hostname is unverified. It decides the shape of `md-dc2m`.
-6. **Latch default and scope.** This plan makes a missing latch mean enabled on the host and keeps the latch coarse (§4C). Confirm both, or choose a per-peer local deny record now that remote removals are enforced live.
-7. **Slowest supported link.** It sets the no-progress window, the kernel backlog limit and the slow-link gate before P1.2 lands.
+1. **Kind for the public announcement.** 37474 is still a proposal. On 2026-12-17 a query for kind 37474 returned no events from nine public relays (relay.damus.io, nos.lol, relay.primal.net, nostr.wine, relay.snort.social, offchain.pub, relay.sharegap.net, purplepag.es, nostr.mom; relay.nostr.band did not connect), and the kind is not in the `nips` registry. That shows no visible use today, not a reservation: unmerged NIP proposals and private relays were not checked. Record the kind in one registry entry before any release publishes it.
+
+Resolved on 2026-12-17, and folded into the sections above: announcement refresh (60 s, §4E2), presence at a glance (§4E1), per-client local deny with no change for upgraded hosts (§4C), the 1 Mbit/s slowest link (§4A), the Windows FIPS control endpoint (§4F) and libwebsockets address pinning (§4D). Two checks remain inside their work items rather than as questions: a live `fipsd` run on the Windows VM (P6.4) and the pinning test on libwebsockets 4.3.3 (P3.4).
 
 ## 9. Risks and rollback
 
-- A rollback build that ignores `unattended_enabled=false` can reopen remembered access. Stop the host or confirm remote removal before rolling back.
+- A rollback build ignores local deny records, so a locally removed client whose removal never reached the relays can connect again. Confirm remote removal before rolling back.
 - Old hosts do not enforce live remote changes. The new client must not claim they do.
 - Public announcements and earlier relay or network observations cannot be erased.
 - The writer thread changes send ordering and teardown. Land it with the saturated-send test and the sanitizer run.
@@ -413,7 +414,7 @@ Commands: `meson test -C build` for the suite; `meson test -C build 'TCP stream 
 
 Phases ship independently. File the missing issues with `bd create` before starting; search open and closed beads for keepers first.
 
-"Q" entries in Depends on refer to the open questions in §8.
+"Q1" in Depends on refers to the open question in §8.
 
 | # | Work item | Bead | Goal | Done when | Key files | Depends on | Size |
 |---|---|---|---|---|---|---|---|
@@ -421,31 +422,31 @@ Phases ship independently. File the missing issues with `bd create` before start
 | P0.2 | Red: replay exhaustion | new | Reproduce the lockout | `should_fail` test shows the legitimate request reached `host_handle_dm` and was rejected by the full cache | `tests/test_session_history.py` (registered at `meson.build:1399`) | none | S |
 | P0.3 | Stale history assertion | `md-b5nm` | Opt-in access e2e passes again | Assertion matches `live_only_dms` behavior | `tests/access_session_e2e.py` | none | S |
 | P1.1 | macOS release trust | `md-egkl` | Released apps verify public relays | Assembled app completes a verified TLS handshake from relocated resources | `packaging/macos/`, relay and discovery TLS setup | none | M |
-| P1.2 | Bounded send and host writer | new | No lock held across socket waits | P0.1 passes; slow-link case passes; all host send sites audited; `md-0ilz` close-ordering race fixed; sanitizers clean | `stream.c`, `host/main.c` | P0.1, Q7 | L |
+| P1.2 | Bounded send and host writer | new | No lock held across socket waits | P0.1 passes; slow-link case passes at 1 Mbit/s; all host send sites audited; `md-0ilz` close-ordering race fixed; sanitizers clean | `stream.c`, `host/main.c` | P0.1 | L |
 | P1.3 | Admission ledger and quiet refusals | new | Strangers cannot lock out clients | P0.2 passes; no signer or publish under `g_host_request_mu`; client treats `busy` as retryable | `host/main.c`, `host_access.c`, `client/main.c` | P0.2 | M |
 | P1.4 | Embedded rendezvous relay | `md-nw4a` | Embedded mode works out of the box or says why | NIP-40-capable rendezvous relays chosen explicitly, or an unsupported-configuration report; the general signaling default is not silently changed | `fips_embed.c`, README | none | S |
 | P2.1 | Access state and ACL projection | new | Ordered enforcement of every winner | Unit and private-relay tests for all §4C transitions | `host_access.c`, `nostr.c` | P1.3 | L |
 | P2.2 | Live grants and terminal reason on the wire | new | Reductions apply live; removals disconnect and say why | Mixed-version matrix in §5 passes | `session.c`, `host/main.c`, `client/main.c` | P2.1, P1.2 | L |
-| P2.3 | Local revoke latch | new | Revocation survives relay failure and restart | One latch, host role; failed-write, failed-publish and restart cases pass; snapshot fields and re-enable flow in both Managers | `managed_store.c`, `management_ipc.c`, both Access pages | P2.1, Q6 | M |
+| P2.3 | Per-client local deny | new | A local removal survives relay failure and restart, and affects only that client | Failed-write, failed-publish and restart cases pass; other clients unaffected; snapshot fields and re-allow flow in both Managers; old client-role latch removed | `managed_store.c`, `management_ipc.c`, both Access pages | P2.1 | M |
 | P2.4 | Liveness, held successor, unified admission | new | 6 s detection; same-account replacement of a dead session | Recovery and binding gate passes, including the client-notices-first case | `host/main.c`, `client/main.c`, `session.h` | P1.2, P1.3 | L |
 | P3.1 | Client stage budgets and retry | new; `md-yqcl.17` item 4 | Fast, jittered renegotiation; no wait for the account-key route | Budgets asserted; acceptance without `OK` completes; delayed `OK` cannot extend an attempt | `client/main.c` | P2.4 | M |
 | P3.2 | Host startup resilience | new | Host survives relay and route faults at start | First-route failure then successful session on the same process | `host/main.c`, `host/lifecycle.c` | none | M |
 | P3.3a | nostrc reconnect policy and wake | new (nostrc) | Relay recovery in seconds, not minutes | Upstream tests pass; `md-n7j6` fixed or verified | nostrc `relay.c`, `connection.c` | none | M |
 | P3.3b | Adopt the nostrc pin | new | Metadesk uses the reconnect policy | Pin, cache keys and lockfile advanced together; `nostr.c` opts in | `.github/workflows/`, `packaging/`, `nostr.c` | P3.3a | S |
-| P3.4 | Dial policy | `md-dc2m` | No rebinding window | Rebinding-resolver fake test passes at the new pin | nostrc `connection.c`; `relay_plan.c`, `discovery_http.c` | Q5 | L |
+| P3.4 | Dial policy | `md-dc2m` | No rebinding window | Rebinding-resolver fake test passes at the new pin; pinning test repeated on libwebsockets 4.3.3 | nostrc `connection.c`; `relay_plan.c`, `discovery_http.c` | none | M |
 | P3.5 | Inbox replies | `md-nsze` | Answers reach the client's kind-10050 relays | Disjoint-inbox test passes; strangers cannot make the host dial | `nostr.c`, `relay_plan.c` | P1.3 | M |
 | P4.1 | Shared FIPS preferences | `md-yqcl.16` | macOS parity and a GTK preferences page | Launch round-trip with every mode on both Managers | `managed_launch.c`, `prefs.c`, `hosts_model.m` | none | M |
 | P4.2 | First contact | new; `md-7c86` item 4 | Link, QR and NIP-05 through one review flow | Parser parity tests on both Managers; URL scheme registered | `identity_resolver.c`, `hosts-page.c`, `host_qr.m`, `Info.plist.in` | none | M |
 | P4.3 | Reconnect status | new | Managers show Retrying or the end reason | Launch protocol 3 round-trip; mismatched versions rejected | `managed_launch.{c,h}`, `hosts_launch.m`, `src/manager/launch.c` | P3.1, P2.2 | S |
-| P5.1 | Private presence | new | Allowlisted clients can check availability | Wire-disclosure inspection passes; default off; no signer prompt | `host_presence.{c,h}`, `nostr.c`, `managed_store_controller.c`, both Managers | P2.1, P3.5, Q3 | L |
-| P5.2 | Public announcement | new | Opt-in public findability | Expiry, NIP-40-off relay and default-off cases pass | `host_presence.c`, `nostr.c`, both Managers | Q1, Q2 | M |
+| P5.1 | Private presence at a glance | new | The Hosts list shows which hosts are available | Wire-disclosure inspection passes; default off; no signer prompt; nothing sent while hidden | `host_presence.{c,h}`, `nostr.c`, `managed_store_controller.c`, both Managers | P2.1, P2.3, P3.5 | L |
+| P5.2 | Public announcement | new | Opt-in public findability | Expiry, NIP-40-off relay and default-off cases pass | `host_presence.c`, `nostr.c`, both Managers | Q1 | M |
 | P5.3a | LAN snapshot upstream | new (nostrc) | ABI 6 with report-only mode | Upstream in-memory tests pass | nostrc `fipsd/include/fips/node.h`, `fipsd/src/mdns/` | none | L |
 | P5.3b | Adopt the FIPS pin | new | Metadesk builds against ABI 6 | FIPS pin, cache keys and lockfile advanced together | `.github/workflows/`, `packaging/` | P5.3a | S |
 | P5.4 | LAN in metadesk | new | Seen-on-LAN mark and exact-node LAN dial | Two-peer native smoke passes; Managers build with and without `libfipsnode` | `fips_embed.c`, both Managers | P5.1, P5.3b | M |
 | P6.1 | Windows CI | `md-fjgl` | Compile gate on push and PR | Job green on the default branch | `.github/workflows/ci.yml` | none | M |
 | P6.2 | Windows management | `md-wmo6` | Authenticated management pipe | SID, remote and duplicate-endpoint denial tests pass | `management_ipc.c`, `ipc_win32.c` | P6.1; land after P2.3 so the dispatch extraction carries the new methods | L |
 | P6.3 | Windows session E2E | `md-oht6` | Reconnect and keepalive proven on Windows | Loopback host/client test registered and passing | `tests/`, `meson.build` | P6.1, P1.2 | M |
-| P6.4 | Windows FIPS control | `md-m1we` | Daemon mode on Windows | Real daemon readiness, missing-daemon and missing-peer negatives | `fips_control.c`, possibly nostrc `fipsd` | Q4 | L |
+| P6.4 | Windows FIPS control | `md-m1we` | Daemon mode on Windows | `fipsd` built and run on the Windows VM; real daemon readiness, missing-daemon and missing-peer negatives; answers treated as hints | `fips_control.c` | P6.1 | L |
 | P6.5 | Windows mDNS | new (nostrc) | LAN discovery on Windows | Native gate passes; unsupported stub retired | nostrc `fipsd/src/mdns/` | P5.3a | L |
 | P7 | Docs | new | One consistent contract | Files in §6 updated; spec and `access.md` agree | `docs/`, `README.md` | each phase | S |
 
