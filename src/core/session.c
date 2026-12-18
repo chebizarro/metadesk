@@ -6,6 +6,7 @@
 #include "fips_addr.h"
 #include <string.h>
 #include <stdio.h>
+#include <inttypes.h>
 #include <stdlib.h>
 #include <cjson/cJSON.h>
 #include <openssl/rand.h>
@@ -695,8 +696,12 @@ char *md_session_grants_json(const char *id, MdSessionGrants grants) {
     const char *names[CAP_TABLE_LEN];
     int count = md_caps_to_strings(grants.granted, names, CAP_TABLE_LEN);
     cJSON *array = NULL;
+    /* cJSON's number printer may round an adjacent double to 15 digits.
+     * Emit only the validated integer's decimal digits, still a JSON number. */
+    char digits[sizeof "9007199254740991"];
+    snprintf(digits, sizeof(digits), "%" PRIu64, grants.revision);
     if (md_caps_from_strings(names, count) == grants.granted &&
-        cJSON_AddNumberToObject(root, "revision", (double)grants.revision)) {
+        cJSON_AddRawToObject(root, "revision", digits)) {
         array = cJSON_CreateStringArray(names, count);
         if (array && cJSON_AddItemToObject(root, "granted", array)) {
             array = NULL;
