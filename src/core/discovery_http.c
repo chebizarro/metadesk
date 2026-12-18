@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #endif
 #include <curl/curl.h>
+#include <select.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -58,82 +59,108 @@ static bool public_address(const struct sockaddr *addr, size_t len) {
     return false;
 }
 
-static bool public_dns_answers(const char *host) {
-    struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM }, *addrs = NULL;
-    if (getaddrinfo(host, NULL, &hints, &addrs) != 0) return false;
-    bool safe = addrs != NULL;
-    for (struct addrinfo *a = addrs; a && safe; a = a->ai_next)
-        safe = public_address(a->ai_addr, a->ai_addrlen);
-    freeaddrinfo(addrs);
-    return safe;
+static bool public_numeric(const char *ip, void *data) {
+    (void)data;
+    struct sockaddr_in v4 = { .sin_family = AF_INET };
+    struct sockaddr_in6 v6 = { .sin6_family = AF_INET6 };
+    if (inet_pton(AF_INET, ip, &v4.sin_addr) == 1)
+        return public_address((struct sockaddr *)&v4, sizeof(v4));
+    return inet_pton(AF_INET6, ip, &v6.sin6_addr) == 1 &&
+        public_address((struct sockaddr *)&v6, sizeof(v6));
 }
 
-/* NSS resolution may not be cancellable. The caller's monotonic deadline
- * never waits for abandoned NSS calls, and their process-wide count is
- * bounded. Each worker owns its copy of the name until it returns. */
+/* NSS can block beyond cancellation. Only the bounded worker owns the
+ * lookup, never the caller's cancel context, emitter or connection. */
 typedef struct {
-    pthread_mutex_t mutex;
-    pthread_cond_t finished;
-    bool done, safe, abandoned;
-    char host[256];
-} DnsCheck;
+    atomic_uint refs;
+    GoChannel *finished;
+    struct addrinfo *answers;
+    char host[254];
+} DnsLookup;
 static atomic_uint dns_checks;
 
-static void free_dns_check(DnsCheck *check) {
-    pthread_cond_destroy(&check->finished);
-    pthread_mutex_destroy(&check->mutex);
-    free(check);
+static void dns_unref(DnsLookup *lookup) {
+    if (atomic_fetch_sub(&lookup->refs, 1) != 1) return;
+    if (lookup->answers) freeaddrinfo(lookup->answers);
+    if (lookup->finished) go_channel_free(lookup->finished);
+    free(lookup);
     atomic_fetch_sub(&dns_checks, 1);
 }
 
-static void *check_dns(void *data) {
-    DnsCheck *check = data;
-    bool safe = public_dns_answers(check->host);
-    pthread_mutex_lock(&check->mutex);
-    bool abandoned = check->abandoned;
-    check->safe = safe;
-    check->done = true;
-    pthread_cond_signal(&check->finished);
-    pthread_mutex_unlock(&check->mutex);
-    if (abandoned) free_dns_check(check);
+static void *lookup_dns(void *data) {
+    DnsLookup *lookup = data;
+    struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM };
+    void *result = getaddrinfo(lookup->host, NULL, &hints, &lookup->answers) == 0 ? lookup : NULL;
+    (void)go_channel_try_send(lookup->finished, result);
+    dns_unref(lookup);
     return NULL;
 }
 
-bool md_discovery_public_host(const char *host, uint64_t deadline_ns) {
+static bool resolve_addresses(const char *host, uint64_t deadline_ns, GoContext *cancel,
+    NostrDialEmitAddress emit, void *data) {
     if (!host || !*host || strlen(host) > 253 || !md_discovery_http_init() ||
-        md_monotonic_ns() >= deadline_ns) return false;
-    struct sockaddr_in v4 = { .sin_family = AF_INET };
-    struct sockaddr_in6 v6 = { .sin6_family = AF_INET6 };
-    if (inet_pton(AF_INET, host, &v4.sin_addr) == 1)
-        return public_address((struct sockaddr *)&v4, sizeof(v4));
-    if (inet_pton(AF_INET6, host, &v6.sin6_addr) == 1)
-        return public_address((struct sockaddr *)&v6, sizeof(v6));
+        md_monotonic_ns() >= deadline_ns || (cancel && go_context_is_canceled(cancel))) return false;
+    struct in_addr v4;
+    struct in6_addr v6;
+    if (inet_pton(AF_INET, host, &v4) == 1 || inet_pton(AF_INET6, host, &v6) == 1)
+        return emit(host, data);
     if (atomic_fetch_add(&dns_checks, 1) >= 16) {
         atomic_fetch_sub(&dns_checks, 1);
         return false;
     }
-    DnsCheck *check = calloc(1, sizeof(*check));
-    if (!check) { atomic_fetch_sub(&dns_checks, 1); return false; }
-    strcpy(check->host, host);
-    if (pthread_mutex_init(&check->mutex, NULL)) {
-        free(check); atomic_fetch_sub(&dns_checks, 1); return false;
-    }
-    if (md_cond_init_monotonic(&check->finished)) {
-        pthread_mutex_destroy(&check->mutex);
-        free(check); atomic_fetch_sub(&dns_checks, 1); return false;
-    }
+    DnsLookup *lookup = calloc(1, sizeof(*lookup));
+    if (!lookup) { atomic_fetch_sub(&dns_checks, 1); return false; }
+    atomic_init(&lookup->refs, 1);
+    lookup->finished = go_channel_create(1);
+    if (!lookup->finished) { dns_unref(lookup); return false; }
+    strcpy(lookup->host, host);
     pthread_t worker;
-    if (pthread_create(&worker, NULL, check_dns, check)) { free_dns_check(check); return false; }
-    pthread_mutex_lock(&check->mutex);
-    while (!check->done && !md_cond_timedwait_until(&check->finished, &check->mutex, deadline_ns)) {}
-    bool done = check->done, safe = check->safe && md_monotonic_ns() < deadline_ns;
-    check->abandoned = !done;
-    pthread_mutex_unlock(&check->mutex);
-    if (!done) { pthread_detach(worker); return false; }
-    pthread_join(worker, NULL);
-    free_dns_check(check);
-    return safe;
+    atomic_fetch_add(&lookup->refs, 1);
+    if (pthread_create(&worker, NULL, lookup_dns, lookup)) {
+        dns_unref(lookup);
+        dns_unref(lookup);
+        return false;
+    }
+    pthread_detach(worker);
+    void *result = NULL;
+    GoChannel *done = cancel ? go_context_done(cancel) : NULL;
+    GoSelectCase wait[] = {
+        { .op = GO_SELECT_RECEIVE, .chan = lookup->finished, .recv_buf = &result },
+        { .op = GO_SELECT_RECEIVE, .chan = done },
+    };
+    uint64_t now = md_monotonic_ns();
+    if (now < deadline_ns && (!cancel || !go_context_is_canceled(cancel)))
+        (void)go_select_timeout(wait, done ? 2 : 1, (deadline_ns - now + 999999) / 1000000);
+    bool ok = result && lookup->answers;
+    for (struct addrinfo *a = ok ? lookup->answers : NULL; a && ok; a = a->ai_next) {
+        char ip[INET6_ADDRSTRLEN];
+        const void *address = NULL;
+        if (a->ai_addr && a->ai_family == AF_INET && a->ai_addrlen >= sizeof(struct sockaddr_in))
+            address = &((struct sockaddr_in *)a->ai_addr)->sin_addr;
+        else if (a->ai_addr && a->ai_family == AF_INET6 && a->ai_addrlen >= sizeof(struct sockaddr_in6)) {
+            const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)a->ai_addr;
+            if (!sin6->sin6_scope_id) address = &sin6->sin6_addr;
+        }
+        ok = (!cancel || !go_context_is_canceled(cancel)) && md_monotonic_ns() < deadline_ns &&
+            address && inet_ntop(a->ai_family, address, ip, sizeof(ip)) && emit(ip, data);
+    }
+    dns_unref(lookup);
+    return ok && (!cancel || !go_context_is_canceled(cancel)) && md_monotonic_ns() < deadline_ns;
 }
+
+bool md_discovery_public_host(const char *host, uint64_t deadline_ns) {
+    return resolve_addresses(host, deadline_ns, NULL, public_numeric, NULL);
+}
+
+static bool resolve_dial(const char *host, unsigned port, GoContext *cancel,
+    NostrDialEmitAddress emit, void *data, void *user_data) {
+    (void)port; (void)user_data;
+    return resolve_addresses(host, md_monotonic_ns() + UINT64_C(1000000000), cancel, emit, data);
+}
+
+const NostrDialPolicy md_discovery_dial_policy = {
+    .resolve = resolve_dial, .allow_address = public_numeric,
+};
 
 static curl_socket_t open_public_socket(void *data, curlsocktype purpose, struct curl_sockaddr *addr) {
     if (purpose != CURLSOCKTYPE_IPCXN || !public_address(&addr->addr, addr->addrlen)) {

@@ -102,7 +102,7 @@ if _nostrc_mode == 'installed'
   # Request ordinary pkg-config flags. The static NIP archives are the only
   # libraries installed for those NIPs; core_deps supplies the shared system
   # closure below, without asking Meson to prefer static system libraries.
-  dep_nostr = dependency('nostr', version : '>=2.5.2', method : 'pkg-config')
+  dep_nostr = dependency('nostr', version : '>=2.6.0', method : 'pkg-config')
   dep_nostr_json = dependency('libnostr-json', version : '>=2.0.2', method : 'pkg-config')
   _nostrc_libdir = dep_nostr.get_variable(pkgconfig : 'libdir')
   _nostrc_incdir = dep_nostr.get_variable(pkgconfig : 'includedir')
@@ -1166,6 +1166,12 @@ foreach name : ['identity_resolver', 'relay_plan']
   test(name, executable('test_' + name, 'tests/test_' + name + '.c',
     dependencies : dep_metadesk))
 endforeach
+if host_os != 'windows'
+  test_relay_dial = executable('test_relay_dial',
+    files('tests/test_relay_dial.c', 'src/core/discovery_http.c', 'src/core/relay_plan.c'),
+    c_args : ['-Dgetaddrinfo=md_test_getaddrinfo'], dependencies : dep_metadesk)
+  test('nostr discovered relay dial policy and backoff', test_relay_dial, timeout : 20)
+endif
 test('nostr ACL and AUTH private relays', find_program('python3'),
   args : [files('tests/nostr_acl_fixture.py'), test_nostr],
   env : nostr_test_env, timeout : 120,
