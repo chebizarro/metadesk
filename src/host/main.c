@@ -550,6 +550,11 @@ static uint32_t host_presence_caps(const char *peer, void *data) {
         ? ctx->supported_caps : 0;
 }
 
+static const char *host_presence_node(void *data) {
+    const HostCtx *ctx = data;
+    return ctx->fips_node[0] ? ctx->fips_node : NULL;
+}
+
 static void host_handle_dm(const char *sender, const char *content,
                            const MdNostrDmInfo *info, void *userdata) {
     HostCtx *ctx = userdata;
@@ -2410,6 +2415,7 @@ static int host_run(int argc, char **argv) {
         MdNostrCallbacks nostr_cbs = { 0 };
         nostr_cbs.on_dm = host_handle_dm;
         nostr_cbs.presence_host_caps = host_presence_caps;
+        nostr_cbs.presence_host_node = host_presence_node;
         nostr_cbs.presence_userdata = &ctx;
         nostr_cbs.dm_userdata = &ctx;
         nostr_cbs.on_owner_revoked = host_owner_revoked;

@@ -561,7 +561,7 @@ static void ControllerChanged(void *context) {
     @autoreleasepool { [(__bridge MDHostsWorker *)context notify]; }
 }
 
-static void ManualPresenceChanged(void *context) {
+static void PresenceChanged(void *context) {
     @autoreleasepool {
         dispatch_block_t changed = [(__bridge MDHostsWorker *)context presenceChanged];
         if (changed) changed();
@@ -617,10 +617,12 @@ static const char *ApplyFipsDefaults(NSUserDefaults *defaults, MdManagedLaunch *
 - (BOOL)checkPresenceForKey:(NSString *)key {
     @synchronized (self) { return md_store_controller_presence_check(_presenceStore, PreferenceString(key)); }
 }
+- (size_t)copyPresence:(MdPresenceObservation *)out {
+    @synchronized (self) { return md_store_controller_presence_snapshot(_presenceStore, out); }
+}
 - (NSDictionary<NSString *, NSNumber *> *)presenceSnapshot {
     MdPresenceObservation available[MD_PRESENCE_REFRESH_LIMIT];
-    size_t count;
-    @synchronized (self) { count = md_store_controller_presence_snapshot(_presenceStore, available); }
+    size_t count = [self copyPresence:available];
     NSMutableDictionary *presence = [NSMutableDictionary dictionaryWithCapacity:count];
     for (size_t i = 0; i < count; ++i) presence[Text(available[i].key)] = @(available[i].issued);
     return [presence copy];
@@ -637,8 +639,7 @@ static const char *ApplyFipsDefaults(NSUserDefaults *defaults, MdManagedLaunch *
     _owner = signer ? Text(signer->pubkey_hex) : nil;
     _store = _owner && directory.isAbsolutePath ? md_store_controller_open(binding, directory.fileSystemRepresentation,
         ControllerChanged, (__bridge void *)self) : NULL;
-    if (!md_store_controller_presence_eligible(_store))
-        md_store_controller_on_presence_changed(_store, ManualPresenceChanged);
+    md_store_controller_on_presence_changed(_store, PresenceChanged);
     @synchronized (self) {
         _presenceStore = _store;
         md_store_controller_presence_visible(_presenceStore, _presenceVisible);

@@ -2444,7 +2444,8 @@ static void presence_receive(MdNostr *n, const char *peer, const char *content, 
     int64_t now = time(NULL);
     if (!md_presence_decode(content, issued, now, &m)) return;
     if (m.reply) {
-        if (n->cbs.presence_reply) n->cbs.presence_reply(peer, m.nonce, issued, n->cbs.presence_userdata);
+        if (n->cbs.presence_reply)
+            n->cbs.presence_reply(peer, m.nonce, issued, m.fips_node, n->cbs.presence_userdata);
         return;
     }
     if (!n->cbs.presence_host_caps || !presence_host_allowed(n, peer, epoch)) return;
@@ -2459,6 +2460,8 @@ static void presence_receive(MdNostr *n, const char *peer, const char *content, 
     memcpy(n->presence_peers[slot].peer, peer, 65);
     n->presence_peers[slot].until = mono + UINT64_C(30000000000);
     m.reply = true;
+    const char *node = n->cbs.presence_host_node ? n->cbs.presence_host_node(n->cbs.presence_userdata) : NULL;
+    if (node && strlen(node) < sizeof(m.fips_node)) memcpy(m.fips_node, node, strlen(node) + 1);
     PresenceSend s = {.n=n, .peer=peer, .epoch=epoch, .cancel=n->publish_cancel.context,
         .deadline=mono + (issued + MD_PRESENCE_QUERY_TTL - now) * UINT64_C(1000000000)};
     if (!presence_send(&s, &m))

@@ -249,7 +249,9 @@ typedef struct {
     /* Presence has its own subscription and worker. The host predicate
      * returns its supported mask, or zero (e.g. wrong pinned client). */
     uint32_t (*presence_host_caps)(const char *peer, void *);
-    void (*presence_reply)(const char *peer, const char *nonce, int64_t issued, void *);
+    const char *(*presence_host_node)(void *); /* borrowed, immutable own node npub or NULL */
+    void (*presence_reply)(const char *peer, const char *nonce, int64_t issued,
+                           const char *fips_node, void *);
     void (*presence_boundary)(bool refresh, void *);
     bool (*presence_accepting)(void *);
     /* Manual client only: defer listening, and return a retained signer

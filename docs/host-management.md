@@ -159,11 +159,24 @@ The Hosts page checks up to 64 saved hosts when shown, after relay recovery, or 
 
 Queries and replies are sealed inside ephemeral kind-21059 wraps (live relay
 messages, not stored session DMs). A v1 query carries a nonce and a ten-second
-authenticated validity window. A reply echoes the nonce and reports only
-`available_to_request`, valid for five minutes; it carries no grants, route,
-occupancy or schedule. Queries prefer the host's kind-10050 inbox with
+authenticated validity window. A v1 reply has `type`, `v`, `nonce`, and
+`available_to_request: true`, and is valid for five minutes. An embedded FIPS
+host also includes its own canonical lowercase `npub` as the optional
+`fips_node` field. Unknown fields are rejected. This key is inside the
+recipient-scoped sealed reply, after the same remembered-access and local-deny
+checks as availability. The reply carries no grants, endpoint, occupancy or
+schedule. Queries prefer the host's kind-10050 inbox with
 configured relay fallback; the host replies on configured and client inbox
 routes. This uses separate presence work, not a session slot. Relays can still see recipient keys, connection addresses, timing, and approximate size. This can reveal roughly how many saved hosts are checked and when the Manager is in use. Presence lookup and publication do not authenticate with an account key; a relay that requires publication AUTH may leave availability unknown. The initial presence REQ has no timestamp bound; the current SDK adds a two-day-plus-five-minute recovery window on reconnect and after AUTH (`md-84ok.22`). Freshness is enforced on the authenticated rumor, not the randomized outer timestamp.
+
+Both Managers show **Seen on LAN** only if a current private reply for a saved
+host names exactly a node in the local FIPS discovery snapshot. A visible
+Hosts page uses a browse-only mDNS node while it has a naming reply to match;
+it sends discovery queries but does not advertise or connect. A signer that
+may prompt still requires **Check availability** first. The association is
+kept only in memory, expires with the reply, and is never exported or used
+as authorization. Without ABI 6 LAN support, the page shows **LAN discovery
+unavailable**.
 
 For `host.set_discovery`, send `private_presence_enabled` (boolean), the current snapshot `generation`, and `host.private_presence_revision` as `discovery_revision`. If disabling cannot be saved, replies stop for this process, and `host.private_presence_off_unsaved` reports that the saved setting may still enable them after restart.
 

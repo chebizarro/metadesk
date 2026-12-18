@@ -1,4 +1,5 @@
 #include "host_presence.h"
+#include "session.h"
 #include "md_time.h"
 #include "platform.h"
 #include <openssl/rand.h>
@@ -340,12 +341,21 @@ bool md_presence_nonce(char out[33]) {
     return true;
 }
 
+static bool presence_node_valid(const char *node, size_t len) {
+    return node && len == 63 && strlen(node) == len && !strncmp(node, "npub1", 5) &&
+        strspn(node + 5, "qpzry9x8gf2tvdw0s3jn54khce6mua7l") == len - 5 &&
+        md_session_fips_node_valid(node);
+}
+
 char *md_presence_encode(const MdPresenceMessage *message) {
     if (!message || message->nonce[32] || strspn(message->nonce, "0123456789abcdef") != 32) return NULL;
+    if (message->fips_node[0] && (!message->reply || message->fips_node[63] ||
+        !presence_node_valid(message->fips_node, 63))) return NULL;
     json_t *j = json_pack("{s:s,s:i,s:s}", "type", message->reply ? "presence_reply" : "presence_query",
                          "v", 1, "nonce", message->nonce);
     if (!j) return NULL;
-    if (message->reply && json_object_set_new(j, "available_to_request", json_true())) {
+    if ((message->reply && json_object_set_new(j, "available_to_request", json_true())) ||
+        (message->fips_node[0] && json_object_set_new(j, "fips_node", json_string(message->fips_node)))) {
         json_decref(j);
         return NULL;
     }
@@ -364,14 +374,19 @@ bool md_presence_decode(const char *wire, int64_t issued, int64_t now, MdPresenc
     json_t *nonce = json_object_get(j, "nonce");
     const char *hex = json_string_value(nonce);
     bool reply = type && !strcmp(type, "presence_reply");
+    json_t *node = json_object_get(j, "fips_node");
+    const char *npub = json_string_value(node);
     bool ok = type && (reply || !strcmp(type, "presence_query")) &&
-        json_object_size(j) == (reply ? 4U : 3U) && json_integer_value(json_object_get(j, "v")) == 1 &&
+        (!node || (reply && presence_node_valid(npub, json_string_length(node)))) &&
+        json_object_size(j) == (reply ? 4U + (node != NULL) : 3U) &&
+        json_integer_value(json_object_get(j, "v")) == 1 &&
         (!reply || json_is_true(json_object_get(j, "available_to_request"))) &&
         hex && json_string_length(nonce) == 32 && strspn(hex, "0123456789abcdef") == 32 &&
         now - issued < (reply ? MD_PRESENCE_REPLY_TTL : MD_PRESENCE_QUERY_TTL);
     if (ok) {
-        out->reply = reply;
+        *out = (MdPresenceMessage){.reply = reply};
         memcpy(out->nonce, hex, sizeof(out->nonce));
+        if (node) memcpy(out->fips_node, npub, sizeof(out->fips_node));
     }
     json_decref(j);
     return ok;
