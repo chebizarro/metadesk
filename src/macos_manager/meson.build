@@ -67,6 +67,8 @@ macos_hosts_test = executable('test_macos_hosts_model', 'test_hosts_model.m',
   dependencies : [dep_metadesk, foundation, dep_macos_relay_store] + core_private_deps,
   include_directories : include_directories('../../tests'))
 test('macOS Hosts model', macos_hosts_test, suite : 'macos_manager')
+test('macOS Hosts FIPS preferences round trip', macos_hosts_python,
+  args : [files('test_hosts_live.py'), '--fips', macos_hosts_test], suite : 'macos_manager', timeout : 20)
 macos_qr_test = executable('test_macos_host_qr', 'test_host_qr.m',
   objc_args : '-fobjc-arc', link_with : macos_hosts_model,
   dependencies : [dep_metadesk, foundation, dep_macos_relay_store, dep_macos_host_qr],

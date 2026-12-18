@@ -3,8 +3,11 @@
  * GSETTINGS_SCHEMA_DIR pointing at the build's compiled schema: no user
  * preference is read or written. */
 #include "prefs.h"
+#include "session.h"
 #include <glib/gstdio.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 static void expect(const MdManagerFipsPrefs *p, const char *mode, guint servers, const char *config) {
     g_assert_cmpstr(p->mode, ==, mode);
@@ -197,6 +200,93 @@ static void test_apply_limits(void) {
     md_manager_fips_prefs_clear(&p);
 }
 
+static void test_round_trip(gconstpointer data) {
+    gboolean native = GPOINTER_TO_INT(data);
+    g_autofree char *dir = g_dir_make_tmp("md-fips-round-trip-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_autofree char *path = g_build_filename(dir, "manager.ini", NULL);
+    g_assert_true(g_file_set_contents(path, "[other]\nx=1\n", -1, NULL));
+    struct { const char *mode, *stun, *config; } cases[] = {
+        {"daemon", NULL, ""},
+        {"embedded", "stun:[::1]:3478", ""},
+        {"auto", NULL, "/path/to/fips.yaml "},
+    };
+    g_autoptr(GError) error = NULL;
+    /* This also fails if the native run accidentally falls back to the key file. */
+    g_autoptr(GSettings) settings = native ? g_settings_new(MD_MANAGER_SETTINGS_SCHEMA) : NULL;
+    for (gsize i = 0; i < G_N_ELEMENTS(cases); ++i) {
+        MdManagerFipsPrefs p = make(cases[i].mode, cases[i].stun, cases[i].config);
+        g_assert_true(md_manager_fips_prefs_save_to(native, path, &p, &error));
+        md_manager_fips_prefs_clear(&p);
+        if (native) {
+            g_autofree char *stored = g_settings_get_string(settings, "fips-mode");
+            g_assert_cmpstr(stored, ==, cases[i].mode);
+            g_autofree char *ini = NULL;
+            g_assert_true(g_file_get_contents(path, &ini, NULL, &error));
+            g_assert_cmpstr(ini, ==, "[other]\nx=1\n");
+        }
+        MdManagedLaunch launch = {
+            .address = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            .pin = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            .signer = "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+            .relays = {"ws://127.0.0.1:3000/"}, .relay_count = 1, .port = 12345, .capabilities = MD_CAP_VIDEO,
+        }, received;
+        for (guint direct = 0; direct <= 1; ++direct) {
+            if (direct) g_strlcpy(launch.route, "::1", sizeof(launch.route));
+            g_assert_true(md_manager_fips_prefs_apply_stored_from(native, path, &launch, &error));
+            g_assert_no_error(error);
+            int fd[2];
+#ifdef __APPLE__
+            g_assert_cmpint(socketpair(AF_UNIX, SOCK_STREAM, 0, fd), ==, 0);
+#else
+            g_assert_cmpint(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, fd), ==, 0);
+#endif
+            g_assert_true(md_managed_launch_write(fd[0], &launch));
+            g_assert_true(md_managed_launch_read(fd[1], &received));
+            close(fd[0]);
+            close(fd[1]);
+            g_assert_cmpstr(received.route, ==, launch.route);
+            g_assert_cmpstr(received.fips_mode, ==, direct ? "" : cases[i].mode);
+            g_assert_cmpstr(received.fips_config, ==, direct ? "" : cases[i].config);
+            g_assert_cmpuint(received.fips_stun_count, ==, !direct && cases[i].stun ? 1 : 0);
+            if (received.fips_stun_count) g_assert_cmpstr(received.fips_stun[0], ==, cases[i].stun);
+        }
+    }
+    MdManagerFipsPrefs bad = make("embedded", NULL, "relative.yaml");
+    g_assert_false(md_manager_fips_prefs_save_to(native, path, &bad, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    md_manager_fips_prefs_clear(&bad);
+    g_clear_error(&error);
+    MdManagerFipsPrefs after;
+    g_assert_true(md_manager_fips_prefs_load_from(native, path, &after, &error));
+    expect(&after, "auto", 0, "/path/to/fips.yaml ");
+    md_manager_fips_prefs_clear(&after);
+    g_autoptr(GKeyFile) file = g_key_file_new();
+    g_assert_true(g_key_file_load_from_file(file, path, G_KEY_FILE_NONE, &error));
+    g_assert_cmpint(g_key_file_get_integer(file, "other", "x", &error), ==, 1);
+    g_assert_no_error(error);
+    if (!native) {
+        MdManagedLaunch launch = {0};
+        g_assert_true(g_file_set_contents(path, "[fips]\nmode=daemon\nconfig=bad\\q\n", -1, &error));
+        g_assert_true(md_manager_fips_prefs_apply_stored_from(FALSE, path, &launch, &error));
+        g_assert_cmpstr(launch.fips_mode, ==, "daemon");
+        g_assert_false(md_manager_fips_prefs_load_from(FALSE, path, &after, &error));
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+        md_manager_fips_prefs_clear(&after);
+        g_clear_error(&error);
+        g_assert_true(g_file_set_contents(path, "not a key file", -1, &error));
+        g_assert_false(md_manager_fips_prefs_apply_stored_from(FALSE, path, &launch, &error));
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+        g_clear_error(&error);
+        g_strlcpy(launch.route, "::1", sizeof(launch.route));
+        g_assert_true(md_manager_fips_prefs_apply_stored_from(FALSE, path, &launch, &error));
+        g_assert_cmpstr(launch.fips_mode, ==, "");
+        g_assert_no_error(error);
+    }
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_assert_cmpstr(g_getenv("GSETTINGS_BACKEND"), ==, "memory"); /* never the user's settings */
@@ -204,5 +294,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/manager/prefs/settings", test_settings);
     g_test_add_func("/manager/prefs/apply", test_apply);
     g_test_add_func("/manager/prefs/apply-limits", test_apply_limits);
+    g_test_add_data_func("/manager/prefs/key-file-round-trip", GINT_TO_POINTER(FALSE), test_round_trip);
+    g_test_add_data_func("/manager/prefs/settings-round-trip", GINT_TO_POINTER(TRUE), test_round_trip);
     return g_test_run();
 }
