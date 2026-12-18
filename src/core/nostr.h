@@ -240,7 +240,21 @@ typedef struct {
     void (*on_document_route)(void *userdata);
     void (*on_document_ok)(const char *relay, const char *id, bool ok, const char *reason, void *userdata);
     void *document_userdata;
+    /* Presence has its own subscription and worker. The host predicate
+     * returns its supported mask, or zero (e.g. wrong pinned client). */
+    uint32_t (*presence_host_caps)(const char *peer, void *);
+    void (*presence_reply)(const char *peer, const char *nonce, int64_t issued, void *);
+    void (*presence_boundary)(bool refresh, void *);
+    bool (*presence_accepting)(void *);
+    void *presence_userdata;
 } MdNostrCallbacks;
+
+bool md_nostr_presence_ready(MdNostr *);
+CancelContextResult md_nostr_publish_context(MdNostr *);
+bool md_nostr_presence_query(MdNostr *, const char *peer, const char *nonce, GoContext *,
+    bool (*current)(void *), bool (*wait_reply)(void *, uint64_t deadline_ns), void *);
+bool md_nostr_presence_enabled(MdNostr *, uint64_t *revision, bool *off_unsaved);
+const char *md_nostr_presence_set(MdNostr *, uint64_t revision, bool enabled);
 
 /* ── Lifecycle ────────────────────────────────────────────────
  * Create sets up the relay pool, connects to all relays, and
@@ -469,7 +483,6 @@ int md_nostr_publish_signed_json(MdNostr *n, const char *signed_event_json);
  * Child cancellation is scoped to one announcement without stopping the bridge. */
 bool md_nostr_announcement_enabled(MdNostr *n);
 bool md_nostr_set_announcement_enabled(MdNostr *n, bool enabled);
-CancelContextResult md_nostr_announcement_context(MdNostr *n);
 void md_nostr_announcement_wake(MdNostr *n);
 bool md_nostr_publish_host_announcement(MdNostr *n, GoContext *cancel,
     const MdSignerCancel *signer_cancel, size_t *cursor);

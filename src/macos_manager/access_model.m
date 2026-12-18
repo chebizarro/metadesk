@@ -66,6 +66,8 @@ NSDictionary *MDParseHostFrame(NSData *data) {
     if (j[@"host"]) {
         NSDictionary *h = j[@"host"];
         if (!Dict(h) || !Bool(h[@"managed"]) || !Uint(h[@"pid"], INT_MAX) || !Str(h[@"mode"], 32) || !Str(h[@"state"], 32)) return nil;
+        if (h[@"private_presence_revision"] && (!Uint(h[@"private_presence_revision"], 9007199254740991.0) ||
+            !Bool(h[@"private_presence_enabled"]))) return nil;
         if (h[@"discovery_revision"] && (!Uint(h[@"discovery_revision"], 9007199254740991.0) ||
             !Bool(h[@"public_announcement_enabled"]) ||
             ![@[@"off", @"off_unsaved", @"unavailable", @"published"] containsObject:h[@"public_announcement_status"] ?: NSNull.null])) return nil;
@@ -156,6 +158,16 @@ NSDictionary *MDPublicAnnouncementCommand(NSDictionary *s, BOOL enabled) {
     j[@"public_announcement_enabled"] = @(enabled);
     return j;
 }
+NSDictionary *MDPrivatePresenceCommand(NSDictionary *s, BOOL enabled) {
+    NSDictionary *h = s[@"host"];
+    if (!Dict(h) || !Uint(h[@"private_presence_revision"], 9007199254740991.0) ||
+        ![h[@"private_presence_revision"] unsignedLongLongValue]) return nil;
+    NSMutableDictionary *j = Mutation(s, @"host.set_discovery");
+    [j removeObjectForKey:@"revision"];
+    j[@"discovery_revision"] = h[@"private_presence_revision"];
+    j[@"private_presence_enabled"] = @(enabled);
+    return j;
+}
 NSDictionary *MDKickCommand(NSDictionary *s, NSDictionary *session) {
     if (!Dict(session) || ![s[@"session"] isEqual:session] || [session[@"revoked"] boolValue]) return nil;
     NSMutableDictionary *j = Mutation(s, @"session.kick"); j[@"session_id"] = session[@"session_id"]; return j;
@@ -238,6 +250,16 @@ static NSString *Failure(NSString *error) {
         NSDictionary *newest = newAccess ? current : incoming;
         for (NSString *key in @[@"discovery_revision", @"public_announcement_enabled", @"public_announcement_status"])
             host[key] = newest[key];
+        if (host) s[@"host"] = host;
+    }
+    unsigned long long presence = [incoming[@"private_presence_revision"] unsignedLongLongValue];
+    unsigned long long oldPresence = [current[@"private_presence_revision"] unsignedLongLongValue];
+    if ((newAccess && oldPresence > presence) || (!newAccess && presence > oldPresence)) {
+        NSMutableDictionary *host = [s[@"host"] mutableCopy];
+        NSDictionary *newest = newAccess ? current : incoming;
+        host[@"private_presence_revision"] = newest[@"private_presence_revision"];
+        host[@"private_presence_enabled"] = newest[@"private_presence_enabled"];
+        host[@"private_presence_off_unsaved"] = newest[@"private_presence_off_unsaved"];
         if (host) s[@"host"] = host;
     }
     /* Command success is not the availability of the snapshot it carries. */
@@ -358,8 +380,13 @@ static NSString *Failure(NSString *error) {
                 [method isEqual:@"access.remove"],nil)];
         }
         if (valid && [method isEqual:@"session.kick"]) valid = [command isEqual:MDKickCommand(self->_snapshot,self->_snapshot[@"session"])];
-        if (valid && discovery) valid = Bool(command[@"public_announcement_enabled"]) &&
-            [command isEqual:MDPublicAnnouncementCommand(self->_snapshot,[command[@"public_announcement_enabled"] boolValue])];
+        if (valid && discovery) {
+            if (command[@"private_presence_enabled"])
+                valid = Bool(command[@"private_presence_enabled"]) &&
+                    [command isEqual:MDPrivatePresenceCommand(self->_snapshot,[command[@"private_presence_enabled"] boolValue])];
+            else valid = Bool(command[@"public_announcement_enabled"]) &&
+                [command isEqual:MDPublicAnnouncementCommand(self->_snapshot,[command[@"public_announcement_enabled"] boolValue])];
+        }
         if (![@[@"access.list",@"access.set",@"access.remove",@"host.permissions",@"requests.decide",@"session.kick",@"host.set_discovery"] containsObject:method ?: NSNull.null]) valid=NO;
         if (!valid) { self->_status = Failure(@"conflict"); [self emit]; return; }
         self->_busy = YES; [self emit];

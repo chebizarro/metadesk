@@ -77,8 +77,8 @@ static const uint32_t Caps[] = {MD_CAP_VIDEO, MD_CAP_AGENT, MD_CAP_INPUT, MD_CAP
     NSString *_selectedToken, *_selectedPeer;
     NSView *_requestsEmpty, *_clientsEmpty;
     NSTextField *_requestsEmptyTitle, *_requestsEmptyDetail, *_clientsEmptyTitle, *_clientsEmptyDetail;
-    NSSwitch *_announcement;
-    NSTextField *_announcementStatus;
+    NSSwitch *_announcement, *_presence;
+    NSTextField *_announcementStatus, *_presenceStatus;
     NSButton *_connect, *_recheck, *_kick, *_review, *_edit, *_revoke, *_kickRevoke;
     NSTimer *_clock;
     MDCapChooser *_chooser;
@@ -170,12 +170,19 @@ static NSTableView *AccessTable(id owner, NSString *label) {
     _announcement.action = @selector(toggleAnnouncement:);
     _announcement.accessibilityLabel = @"Public Announcement";
     _announcementStatus = MDNote(@"");
-    NSGridView *discovery = MDForm(@[@[@"Public Announcement", _announcement]]);
+    _presence = [NSSwitch new];
+    _presence.target = self;
+    _presence.action = @selector(toggleAnnouncement:);
+    _presence.accessibilityLabel = @"Private Availability";
+    _presenceStatus = MDNote(@"Private availability replies only to allowed clients. Relays can see recipient keys, timing, and approximate size.");
+    NSGridView *discovery = MDForm(@[@[@"Public Announcement", _announcement], @[@"Private Availability", _presence]]);
     NSStackView *stack = nil;
     NSView *page = MDPage(@[MDHeader(@"Local Host"), host, MDSeparator(),
         MDHeader(@"Discovery"),
         MDNote(@"Shares this host’s public account and approximate uptime on configured relays. Turning it off cannot erase copies; the announcement may appear until it expires."),
-        discovery, _announcementStatus, MDSeparator(),
+        discovery, _announcementStatus,
+        _presenceStatus,
+        MDSeparator(),
         MDHeader(@"Permissions"),
         MDNote(@"The host needs these to share this Mac. Grant them to the host app in System Settings, not to Metadesk Manager. Checking doesn’t ask for permission or turn on sharing."),
         permissions, MDSeparator(), footer], &stack);
@@ -520,7 +527,8 @@ static NSString *DefaultDiscovery(NSString **hostKey) {
     else [self reconnect:nil];
 }
 - (void)toggleAnnouncement:(NSSwitch *)sender {
-    NSDictionary *cmd = MDPublicAnnouncementCommand(_snapshot, sender.state == NSControlStateValueOn);
+    NSDictionary *cmd = sender == _presence ? MDPrivatePresenceCommand(_snapshot, sender.state == NSControlStateValueOn) :
+        MDPublicAnnouncementCommand(_snapshot, sender.state == NSControlStateValueOn);
     [self render];
     if (cmd) [_link command:cmd];
 }
@@ -584,6 +592,12 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
     BOOL unsaved = [h[@"public_announcement_status"] isEqual:@"off_unsaved"];
     _announcement.state = (announced || unsaved) ? NSControlStateValueOn : NSControlStateValueOff;
     _announcement.enabled = configurable && !_busy;
+    BOOL present = [h[@"private_presence_enabled"] boolValue];
+    BOOL presenceUnsaved = [h[@"private_presence_off_unsaved"] boolValue];
+    _presence.state = (present || presenceUnsaved) ? NSControlStateValueOn : NSControlStateValueOff;
+    _presenceStatus.stringValue = presenceUnsaved ? @"Stopped for this run. Switch off again to save the change." :
+        @"Private availability replies only to allowed clients. Relays can see recipient keys, timing, and approximate size.";
+    _presence.enabled = !_busy && MDPrivatePresenceCommand(_snapshot, present) != nil;
     _announcementStatus.stringValue = !configurable ? @"Public announcement settings unavailable" :
         unsaved ? @"Stopped for this run. Turning off was not saved; switch off again to retry." :
         !announced ? @"Not announcing" : [h[@"public_announcement_status"] isEqual:@"published"] ?
