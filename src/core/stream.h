@@ -202,6 +202,12 @@ int md_stream_recv(MdStream *s, MdPacketHeader *hdr,
  * acceptance ACK, then attaches the grant to this stream. On failure closes
  * the transport (caller still destroys the object). Single host-thread use. */
 int md_stream_accept_binding(MdStream *s, MdSession *session);
+/* Commit must verify and consume the proof, returning zero only if the exact
+ * ACK mask is authorized. It runs after the bounded receive, before any ACK,
+ * and must check the absolute monotonic bind deadline at the commit point. */
+typedef int (*MdStreamBindCommit)(MdSession *, const uint8_t *, size_t, uint64_t deadline_ms, void *);
+int md_stream_accept_binding_commit(MdStream *s, MdSession *session,
+                                    MdStreamBindCommit commit, void *data);
 bool md_stream_has_capability(const MdStream *s, uint32_t capabilities);
 /* Close the connection and wake readiness waits without destroying the stream; the caller must join
  * its I/O owners before destroying it. Also rejects an unbound candidate. */

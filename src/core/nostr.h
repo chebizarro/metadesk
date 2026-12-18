@@ -191,6 +191,21 @@ typedef enum {
 
 const char *md_nostr_dm_result_name(MdNostrDmResult result);
 
+/* Borrowed only during an ACL transaction. grant reads the exact winner,
+ * independent of transport readiness. Callbacks may acquire an access lock;
+ * they must not call bridge APIs or perform I/O. */
+typedef struct {
+    uint64_t version;
+    bool loaded;
+    uint32_t (*grant)(const void *policy, const char *peer);
+    const void *policy;
+} MdNostrAclView;
+typedef void (*MdNostrAclVisit)(const MdNostrAclView *, void *);
+
+int md_nostr_with_host_acl(MdNostr *n, MdNostrAclVisit visit, void *data);
+int md_nostr_allowlist_add_committed(MdNostr *n, const char *peer, const char *caps,
+                                     MdNostrAclVisit commit, void *data);
+
 /* Callback table registered at creation time */
 typedef struct {
     MdNostrDmCallback              on_dm;              /* incoming session DMs     */
@@ -201,6 +216,9 @@ typedef struct {
     void (*on_dm_error)(MdNostrDmResult result, void *userdata);
     MdNostrOwnerRevokedCallback on_owner_revoked;
     void *owner_userdata;
+    /* Host only; once for each applied winner, before releasing allowlist_mu. */
+    MdNostrAclVisit on_acl_winner;
+    void *acl_userdata;
     /* Terminal DM inbox refusal; URL and reason are borrowed for this call. */
     void (*on_dm_relay_unavailable)(const char *url, const char *reason, void *userdata);
     /* Optional signaling diagnostics for every CLOSED, including AUTH recovery. */
@@ -394,9 +412,9 @@ int md_nostr_allowlist_migrate(MdNostr *n, const MdAllowlistEntry *confirmed, si
  * Empty history succeeds with *entries=NULL and *count=0. Caller frees entries.
  * No deadline is interpreted as successful history completion. */
 int md_nostr_allowlist_snapshot(MdNostr *n, MdAllowlistEntry **entries, size_t *count);
-/* Management compare-and-edit: coherent policy version; -2 means stale base.
- * NULL caps removes; non-NULL canonical caps replaces exactly. Same private
- * writer, positive-OK and unchanged-base fences as the CLI. */
+/* Management compare-and-edit: -2 means the base was stale before publish
+ * or the acknowledged event was superseded. NULL caps removes; non-NULL
+ * canonical caps replaces exactly. Same private writer and OK gate as the CLI. */
 int md_nostr_allowlist_snapshot_version(MdNostr *n, MdAllowlistEntry **entries,
                                       size_t *count, uint64_t *version);
 int md_nostr_allowlist_edit_version(MdNostr *n, const char *pk, const char *caps,

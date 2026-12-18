@@ -1423,6 +1423,9 @@ if host_os == 'linux' or host_os == 'darwin'
   test('capability grants private relay', accounts_python,
     args : [files('tests/test_capability_grants.py'), test_host_binding, access_signer_fixture],
     timeout : 180, is_parallel : false)
+  test('ordered ACL projection private relay', accounts_python,
+    args : [files('tests/acl_projection_fixture.py'), test_host_binding, access_signer_fixture],
+    timeout : 75, is_parallel : false)
 endif
 
 test_session = executable('test_session',
