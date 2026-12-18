@@ -1340,6 +1340,10 @@ test_fips_embed = executable('test_fips_embed',
   dependencies : [dep_metadesk, dep_threads],
 )
 test('FIPS embedded node stream', test_fips_embed, timeout : 60, is_parallel : false)
+# Native multicast needs a usable LAN interface and may need OS permission.
+# Opt in with MD_TEST_NATIVE_LAN=1; this gate never substitutes a fixture.
+test('FIPS native LAN snapshot and exact-peer dial', test_fips_embed,
+  args : ['lan-opt-in'], timeout : 60, is_parallel : false)
 test_fips_node_key = executable('test_fips_node_key', files('tests/test_fips_node_key.c'),
   dependencies : [dep_metadesk, dep_threads])
 test('FIPS embedded node key storage', test_fips_node_key)
@@ -1369,7 +1373,12 @@ test('signer abstraction', test_signer)
 test_private_presence = executable('test_private_presence', 'tests/test_private_presence.c',
   dependencies : [dep_metadesk])
 test('private presence envelope and validity', test_private_presence)
+test_presence_lan = executable('test_presence_lan', files('tests/test_presence_lan.c'),
+  dependencies : [dep_metadesk])
+test('private presence LAN projection and sealed node hint', test_presence_lan)
 if host_os != 'windows'
+  test('private presence LAN binding stays off disk', find_program('python3'),
+    args : [files('tests/presence_lan_fixture.py'), test_presence_lan], timeout : 60)
   test('private presence recovery and quiet replies', find_program('python3'),
     args : [files('tests/private_presence_refire_fixture.py'), test_private_presence], timeout : 100)
   # Match the session-inbox fixture's literal-loopback-only route policy.

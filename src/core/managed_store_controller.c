@@ -24,7 +24,7 @@ typedef struct Document {
 } Document;
 
 typedef struct {
-    char key[65], nonce[33];
+    char key[65], nonce[33], fips_node[MD_FIPS_EMBED_NPUB_MAX];
     int64_t issued;
     uint64_t expiry, pending, requested_until;
     unsigned age_minutes;
@@ -138,7 +138,8 @@ static void presence_boundary(bool refresh, void *data) {
     pthread_mutex_unlock(&c->mu);
 }
 
-static void presence_reply(const char *peer, const char *nonce, int64_t issued, void *data) {
+static void presence_reply(const char *peer, const char *nonce, int64_t issued,
+                           const char *fips_node, void *data) {
     MdStoreController *c = data;
     bool changed = false;
     pthread_mutex_lock(&c->mu);
@@ -152,6 +153,7 @@ static void presence_reply(const char *peer, const char *nonce, int64_t issued, 
             row->due = false;
             md_signer_cancel(c->presence_signer_cancel);
             row->issued = issued;
+            memcpy(row->fips_node, fips_node, sizeof(row->fips_node));
             row->age_minutes = (unsigned)(MD_PRESENCE_REPLY_TTL - left) / 60;
             row->expiry = now + left * UINT64_C(1000000000);
             changed = true;
@@ -206,6 +208,7 @@ static void *presence_schedule(void *data) {
         }
         if (automatic && (c->presence_refresh || c->presence_reload)) presence_reload(c, c->presence_refresh);
         else if (c->presence_reload) {
+            memset(c->presence, 0, sizeof(c->presence));
             c->presence_count = 0;
             c->presence_reload = false;
             notify_presence(c);
@@ -217,6 +220,7 @@ static void *presence_schedule(void *data) {
             PresenceRow *row = &c->presence[i];
             if (row->expiry && row->expiry <= now) {
                 row->expiry = 0; row->issued = 0; row->due = automatic;
+                memset(row->fips_node, 0, sizeof(row->fips_node));
                 changed = true;
             }
             if (row->pending && row->pending <= now) row->pending = 0;
@@ -297,6 +301,7 @@ void md_store_controller_presence_visible(MdStoreController *c, bool visible) {
         c->presence_visible = visible;
         c->presence_refresh = visible && md_store_controller_presence_eligible(c);
         if (!visible) {
+            memset(c->presence, 0, sizeof(c->presence));
             c->presence_count = 0;
             c->presence_reload = false;
             presence_cancel_locked(c);
@@ -358,13 +363,23 @@ size_t md_store_controller_presence_snapshot(MdStoreController *c, MdPresenceObs
     pthread_mutex_lock(&c->mu);
     uint64_t now = md_monotonic_ns();
     size_t count = 0;
-    for (size_t i = 0; c->presence_visible && i < c->presence_count; ++i)
+    for (size_t i = 0; c->presence_visible && !c->presence_reload && i < c->presence_count; ++i)
         if (c->presence[i].expiry > now) {
             memcpy(out[count].key, c->presence[i].key, 65);
+            memcpy(out[count].fips_node, c->presence[i].fips_node, sizeof(out[count].fips_node));
+            out[count].expires_ns = c->presence[i].expiry;
             out[count++].issued = c->presence[i].issued;
         }
     pthread_mutex_unlock(&c->mu);
     return count;
+}
+
+bool md_presence_seen_on_lan(const MdPresenceObservation *observation, uint64_t now_ns,
+                             const MdFipsLanSnapshot *lan) {
+    if (!observation || !observation->fips_node[0] || observation->expires_ns <= now_ns || !lan) return false;
+    for (size_t i = 0; i < lan->count; ++i)
+        if (lan->nodes[i].count && !strcmp(lan->nodes[i].npub, observation->fips_node)) return true;
+    return false;
 }
 
 static void route_changed(void *data) {
@@ -503,6 +518,7 @@ static void stop(MdStoreController *c) {
     c->presence_listening = false;
     c->presence_reload = false;
     presence_cancel_locked(c);
+    memset(c->presence, 0, sizeof(c->presence));
     c->presence_count = 0;
     ++c->presence_generation;
     pthread_cond_broadcast(&c->cv);

@@ -319,11 +319,16 @@ MdStreamServer *md_fips_embed_listen(MdFipsEmbed *node, uint16_t port,
 #else
 #include <arpa/inet.h>
 #include <time.h>
+#if FIPS_NODE_ABI_VERSION >= 6
+#include <ifaddrs.h>
+#include <net/if.h>
+#endif
 #endif
 
 struct MdFipsEmbed {
     fips_node *node;
     fips_socket_t event_fd;
+    bool report_only;
     /* The node has one event queue. Waiters take turns as its reader: two
      * at once could each consume the wake-up the other was waiting for. */
     pthread_mutex_t wait_mu;
@@ -351,8 +356,8 @@ static void set_err(char *err, size_t err_len, const char *step, int code,
              detail && detail[0] ? ": " : "", detail ? detail : "");
 }
 
-MdFipsEmbed *md_fips_embed_start(const MdFipsEmbedConfig *config,
-                                 char *err, size_t err_len) {
+static MdFipsEmbed *start_node(const MdFipsEmbedConfig *config, bool report_only,
+                               char *err, size_t err_len) {
     if (err && err_len) err[0] = '\0';
     if (!config || !config->yaml) {
         set_err(err, err_len, "configure", EINVAL, "no node configuration");
@@ -379,11 +384,15 @@ MdFipsEmbed *md_fips_embed_start(const MdFipsEmbedConfig *config,
         return NULL;
     }
     e->event_fd = FIPS_INVALID_SOCKET;
+    e->report_only = report_only;
 
     char detail[256] = "";
     const char *step = "configure";
     fips_node_config *cfg = NULL;
     int r = fips_node_config_new(&cfg);
+#if FIPS_NODE_ABI_VERSION >= 6
+    if (!r && report_only) r = fips_node_config_set_lan_report_only(cfg, true);
+#endif
     if (!r) r = fips_node_config_set_yaml(cfg, config->yaml, 0);
     if (!r && config->secret_key) r = fips_node_config_set_secret_key(cfg, config->secret_key);
     if (!r && config->state_dir) r = fips_node_config_set_state_dir(cfg, config->state_dir);
@@ -402,12 +411,17 @@ MdFipsEmbed *md_fips_embed_start(const MdFipsEmbedConfig *config,
         return NULL;
     }
     fips_node_status st;
-    if (fips_node_status_get(e->node, &st) == 0) {
+    if (!report_only && fips_node_status_get(e->node, &st) == 0) {
         if (st.state == FIPS_NODE_DEGRADED)
             MD_LOG_W("node running degraded: a configured transport is missing");
         MD_LOG_I("embedded FIPS node running as %.12s...", st.npub);
     }
     return e;
+}
+
+MdFipsEmbed *md_fips_embed_start(const MdFipsEmbedConfig *config,
+                                 char *err, size_t err_len) {
+    return start_node(config, false, err, err_len);
 }
 
 void md_fips_embed_stop(MdFipsEmbed *e) {
@@ -670,3 +684,142 @@ MdStreamServer *md_fips_embed_listen(MdFipsEmbed *e, uint16_t port,
 }
 
 #endif /* MD_HAVE_FIPS_EMBED */
+
+#if defined(MD_HAVE_FIPS_EMBED) && FIPS_NODE_ABI_VERSION >= 6 && !defined(_WIN32)
+
+bool md_fips_embed_lan_supported(void) { return fips_node_abi_version() >= 6; }
+
+MdFipsEmbed *md_fips_embed_lan_browser(void) {
+    const MdFipsEmbedConfig config = { .yaml = "node: {rendezvous: {lan: {enabled: true}}}\n" };
+    return start_node(&config, true, NULL, 0);
+}
+
+int md_fips_embed_lan_fd(MdFipsEmbed *browser) {
+    return browser && browser->report_only ? browser->event_fd : -1;
+}
+
+static int lan_snapshot(MdFipsEmbed *e, MdFipsLanSnapshot *out) {
+    fips_lan_snapshot snap;
+    int r = fips_node_lan_snapshot(e->node, &snap);
+    if (r) return r;
+    if (snap.version != FIPS_LAN_SNAPSHOT_VERSION || snap.node_count > MD_FIPS_LAN_NODES) return EIO;
+    for (size_t i = 0; i < snap.node_count; ++i) {
+        if (snap.nodes[i].endpoint_count > MD_FIPS_LAN_ENDPOINTS ||
+            !memchr(snap.nodes[i].npub, 0, sizeof(snap.nodes[i].npub)) ||
+            strlen(snap.nodes[i].npub) >= MD_FIPS_EMBED_NPUB_MAX) return EIO;
+    }
+    *out = (MdFipsLanSnapshot){.generation = snap.generation, .count = snap.node_count};
+    for (size_t i = 0; i < out->count; ++i) {
+        const fips_lan_node *row = &snap.nodes[i];
+        strcpy(out->nodes[i].npub, row->npub);
+        out->nodes[i].count = row->endpoint_count;
+        for (size_t j = 0; j < row->endpoint_count; ++j) {
+            const fips_lan_endpoint *ep = &row->endpoints[j];
+            MdFipsLanEndpoint *dst = &out->nodes[i].endpoints[j];
+            memcpy(dst->address, ep->address, sizeof(dst->address));
+            dst->port = ep->port;
+            dst->scope_id = ep->scope_id;
+            dst->address_len = ep->address_len;
+        }
+    }
+    return 0;
+}
+
+int md_fips_embed_lan_read(MdFipsEmbed *browser, MdFipsLanSnapshot *out) {
+    if (!browser || !browser->report_only || !out) return EINVAL;
+    drain_events(browser); /* includes LAN_CHANGED and OVERFLOW; copy after draining */
+    return lan_snapshot(browser, out);
+}
+
+/* The publication checked the arrival interface, but the local network may
+ * have changed since it was copied. Require a current on-link unicast address. */
+static bool lan_on_link(const MdFipsLanEndpoint *ep, const struct ifaddrs *ifs) {
+    if (!ep->port || (ep->address_len != 4 && ep->address_len != 16)) return false;
+    int family = ep->address_len == 4 ? AF_INET : AF_INET6;
+    struct in6_addr v6;
+    memcpy(&v6, ep->address, sizeof(v6));
+    bool link_local = family == AF_INET6 && IN6_IS_ADDR_LINKLOCAL(&v6);
+    if (family == AF_INET) {
+        if (!ep->address[0] || ep->address[0] == 127 || ep->address[0] >= 224 || ep->scope_id) return false;
+    } else if (IN6_IS_ADDR_UNSPECIFIED(&v6) || IN6_IS_ADDR_LOOPBACK(&v6) ||
+               IN6_IS_ADDR_MULTICAST(&v6) || IN6_IS_ADDR_V4MAPPED(&v6) ||
+               (link_local && !ep->scope_id)) return false;
+
+    for (const struct ifaddrs *it = ifs; it; it = it->ifa_next) {
+        if (!(it->ifa_flags & IFF_UP) || !(it->ifa_flags & IFF_MULTICAST) ||
+            (it->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT)) || !it->ifa_addr ||
+            !it->ifa_netmask || it->ifa_addr->sa_family != family ||
+            it->ifa_netmask->sa_family != family ||
+            (ep->scope_id && if_nametoindex(it->ifa_name) != ep->scope_id)) continue;
+        const uint8_t *addr, *mask;
+        if (family == AF_INET) {
+            addr = (const uint8_t *)&((const struct sockaddr_in *)it->ifa_addr)->sin_addr;
+            mask = (const uint8_t *)&((const struct sockaddr_in *)it->ifa_netmask)->sin_addr;
+        } else {
+            const struct in6_addr *local = &((const struct sockaddr_in6 *)it->ifa_addr)->sin6_addr;
+            if (link_local) {
+                if (IN6_IS_ADDR_LINKLOCAL(local)) return true;
+                continue;
+            }
+            addr = local->s6_addr;
+            mask = ((const struct sockaddr_in6 *)it->ifa_netmask)->sin6_addr.s6_addr;
+        }
+        unsigned prefix = 0, difference = 0, host_any = 0, host_missing = 0, host_bits = 0;
+        for (size_t j = 0; j < ep->address_len; ++j) {
+            unsigned host = 0xffu ^ mask[j];
+            prefix |= mask[j];
+            difference |= (addr[j] ^ ep->address[j]) & mask[j];
+            host_any |= ep->address[j] & host;
+            host_missing |= (0xffu ^ ep->address[j]) & host;
+            host_bits += (unsigned)__builtin_popcount(host);
+        }
+        if (prefix && !difference && (family != AF_INET || host_bits <= 1 ||
+                                      (host_any && host_missing))) return true;
+    }
+    return false;
+}
+
+int md_fips_embed_lan_dial(MdFipsEmbed *e, const char *npub, const MdFipsLanSnapshot *hints) {
+    if (!md_fips_embed_lan_supported()) return ENOTSUP;
+    if (!e || !npub || !*npub || strlen(npub) >= MD_FIPS_EMBED_NPUB_MAX || e->report_only) return EINVAL;
+    MdFipsLanSnapshot current;
+    if (!hints) {
+        int r = lan_snapshot(e, &current);
+        if (r) return r;
+        hints = &current;
+    }
+    if (hints->count > MD_FIPS_LAN_NODES) return EINVAL;
+    for (size_t i = 0; i < hints->count; ++i) {
+        if (strncmp(npub, hints->nodes[i].npub, sizeof(hints->nodes[i].npub)) != 0) continue;
+        if (hints->nodes[i].count > MD_FIPS_LAN_ENDPOINTS) return EINVAL;
+        struct ifaddrs *ifs = NULL;
+        if (getifaddrs(&ifs) != 0) return errno;
+        int r = ENOENT;
+        for (size_t j = 0; j < hints->nodes[i].count; ++j) {
+            const MdFipsLanEndpoint *ep = &hints->nodes[i].endpoints[j];
+            if (!lan_on_link(ep, ifs)) continue;
+            char ip[INET6_ADDRSTRLEN], target[80];
+            if (!inet_ntop(ep->address_len == 4 ? AF_INET : AF_INET6, ep->address, ip, sizeof(ip))) continue;
+            if (ep->address_len == 4) snprintf(target, sizeof(target), "%s:%u", ip, ep->port);
+            else if (ep->scope_id) snprintf(target, sizeof(target), "[%s%%%u]:%u", ip, ep->scope_id, ep->port);
+            else snprintf(target, sizeof(target), "[%s]:%u", ip, ep->port);
+            r = fips_node_peer_connect(e->node, npub, "udp", target, 0, NULL);
+            if (!r || r == ENETDOWN || r == ECANCELED || r == EPERM) break;
+        }
+        freeifaddrs(ifs);
+        return r;
+    }
+    return ENOENT;
+}
+
+#else
+bool md_fips_embed_lan_supported(void) { return false; }
+MdFipsEmbed *md_fips_embed_lan_browser(void) { errno = ENOTSUP; return NULL; }
+int md_fips_embed_lan_fd(MdFipsEmbed *browser) { (void)browser; return -1; }
+int md_fips_embed_lan_read(MdFipsEmbed *browser, MdFipsLanSnapshot *out) {
+    (void)browser; (void)out; return ENOTSUP;
+}
+int md_fips_embed_lan_dial(MdFipsEmbed *e, const char *npub, const MdFipsLanSnapshot *hints) {
+    (void)e; (void)npub; (void)hints; return ENOTSUP;
+}
+#endif

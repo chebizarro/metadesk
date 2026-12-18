@@ -3,6 +3,7 @@
 #include "pair-dialog.h"
 #include "signer-status.h"
 #include "md_test.h"
+#include "fips_embed.h"
 #include <glib/gstdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -408,6 +409,12 @@ int main(void) {
     MD_CHECK(surface_width(window) == 360);
     GtkListBox *navigation = GTK_LIST_BOX(child(window, "navigation"));
     GtkStack *pages = GTK_STACK(child(window, "pages"));
+    GtkWidget *lan = named(gtk_stack_get_child_by_name(pages, "Hosts"), "lan_discovery_unavailable");
+    MD_CHECK(GTK_IS_LABEL(lan));
+    if (GTK_IS_LABEL(lan)) {
+        MD_CHECK(!strcmp(gtk_label_get_text(GTK_LABEL(lan)), MD_FIPS_LAN_UNAVAILABLE));
+        MD_CHECK(gtk_widget_get_visible(lan) == !md_fips_embed_lan_supported());
+    }
     GtkWidget *computer = gtk_stack_get_child_by_name(pages, "This Computer");
     MD_CHECK(ADW_IS_STATUS_PAGE(computer));
     if (ADW_IS_STATUS_PAGE(computer)) {

@@ -56,6 +56,7 @@ enum {
 
 typedef struct {
     char nonce[33];
+    char fips_node[64]; /* optional canonical npub, sealed reply only */
     bool reply;
 } MdPresenceMessage;
 

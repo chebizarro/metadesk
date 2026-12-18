@@ -6,6 +6,8 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <stdatomic.h>
 #include "host_presence.h"
+#include "fips_embed.h"
+#include "md_time.h"
 
 static NSTextField *Field(NSString *placeholder, NSString *value) {
     NSTextField *field = MDKeyField(placeholder, placeholder);
@@ -116,8 +118,15 @@ static NSTextField *Field(NSString *placeholder, NSString *value) {
     MDHostsLaunch *_launch;
     BOOL _presencePageSelected;
     NSView *_presenceControls;
+    NSTextField *_lanUnavailable;
+    BOOL _presenceVisible, _lanFailed;
+    MdFipsEmbed *_lanBrowser;
+    CFFileDescriptorRef _lanFD;
+    MdFipsLanSnapshot _lan;
+    MdPresenceObservation _lanObservations[MD_PRESENCE_REFRESH_LIMIT];
+    size_t _lanObservationCount;
     NSButton *_checkAvailability;
-    NSDictionary<NSString *, NSNumber *> *_manualPresence;
+    NSDictionary<NSString *, NSNumber *> *_presence;
     atomic_bool _closing, _dirty, _wakeQueued;
     BOOL _busy, _launched, _started, _roleEditing;
     NSUInteger _generation, _launchGeneration;
@@ -148,7 +157,13 @@ static NSTextField *Field(NSString *placeholder, NSString *value) {
     MdLaunchMessage _phase;
 }
 - (BOOL)closing;
+- (void)lanChanged;
 @end
+
+static void LanReadable(CFFileDescriptorRef fd, CFOptionFlags flags, void *context) {
+    (void)fd; (void)flags;
+    [(__bridge MDHostsPage *)context lanChanged];
+}
 
 static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context closing]; }
 
@@ -166,6 +181,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     star.sortDescriptorPrototype = [NSSortDescriptor sortDescriptorWithKey:@"favorite" ascending:NO];
     MDColumnNamed(table, @"Name", @"Name", 180, @"title").minWidth = 110;
     MDColumnNamed(table, @"Availability", @"Availability", 168, nil).minWidth = 130;
+    MDColumnNamed(table, @"LAN", @"LAN", 100, nil).hidden = !md_fips_embed_lan_supported();
     MDColumnNamed(table, @"Alias", @"NIP-05", 120, @"alias").minWidth = 80;
     MDColumnNamed(table, @"Tags", @"Tags", 90, @"tagText").minWidth = 60;
     NSTableColumn *last = MDColumnNamed(table, @"Last", @"Last Connected", 112, nil);
@@ -190,7 +206,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     _queue = dispatch_queue_create("metadesk.macos-manager.hosts", DISPATCH_QUEUE_SERIAL);
     __weak MDHostsPage *weakSelf = self;
     if (!_worker) _worker = [[MDHostsWorker alloc] initWithChange:^{ [weakSelf signalChanged]; }];
-    _worker.presenceChanged = ^{ dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf manualPresenceChanged]; }); };
+    _worker.presenceChanged = ^{ dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf presenceChanged]; }); };
     _relayDraft = @""; _directoryDraft = @""; _query = @"";
 
     /* Connect: an aligned form with its actions in a trailing column. */
@@ -275,8 +291,13 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     _presenceControls = MDRow(@[refreshAvailability, MDNote(
         @"Relays can see recipient keys, timing, and approximate size. This can reveal how many hosts you saved and when the Manager is in use.")]);
     NSStackView *stack = nil;
-    _content = MDPage(@[_banner, connect, _message, _connectionRow, _rotation, MDSeparator(), header, syncRow, _issueRow,
-                        _presenceControls, list, _details, _noSelection, hostActions], &stack);
+    NSMutableArray<NSView *> *content = [@[_banner, connect, _message, _connectionRow, _rotation,
+                                         MDSeparator(), header, syncRow, _issueRow, _presenceControls] mutableCopy];
+    _lanUnavailable = MDNote(@MD_FIPS_LAN_UNAVAILABLE);
+    _lanUnavailable.hidden = md_fips_embed_lan_supported();
+    [content addObject:_lanUnavailable];
+    [content addObjectsFromArray:@[list, _details, _noSelection, hostActions]];
+    _content = MDPage(content, &stack);
     [stack setCustomSpacing:MDGroupSpacing afterView:_banner];
     [stack setCustomSpacing:MDGroupSpacing afterView:_rotation];
     [stack setCustomSpacing:MDGroupSpacing afterView:stack.arrangedSubviews[5]];
@@ -308,24 +329,88 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     MDHostsState state = _book.state;
     return !_book || _roleEditing || state == MDHostsOpening || (state >= MDHostsNoClientRole && state <= MDHostsCacheUnavailable);
 }
+- (void)stopLAN {
+    if (_lanFD) {
+        CFFileDescriptorInvalidate(_lanFD); /* borrowed descriptor, never closed here */
+        CFRelease(_lanFD);
+        _lanFD = NULL;
+    }
+    md_fips_embed_stop(_lanBrowser);
+    _lanBrowser = NULL;
+    _lan.count = 0;
+}
+- (void)dealloc { [self stopLAN]; }
+- (void)reloadLANColumn {
+    NSInteger column = [_table columnWithIdentifier:@"LAN"];
+    if (column >= 0 && _rows.count)
+        [_table reloadDataForRowIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, _rows.count)]
+                          columnIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)column]];
+}
+- (void)syncLAN {
+    _lanObservationCount = _presenceVisible && _book ? [_worker copyPresence:_lanObservations] : 0;
+    BOOL wanted = NO;
+    for (size_t i = 0; i < _lanObservationCount; ++i)
+        if (_lanObservations[i].fips_node[0]) { wanted = YES; break; }
+    if (!wanted) { [self stopLAN]; _lanFailed = NO; }
+    else if (!_lanBrowser && !_lanFailed && md_fips_embed_lan_supported()) {
+        _lanBrowser = md_fips_embed_lan_browser();
+        int fd = md_fips_embed_lan_fd(_lanBrowser);
+        if (fd >= 0 && !md_fips_embed_lan_read(_lanBrowser, &_lan)) {
+            CFFileDescriptorContext context = {.info = (__bridge void *)self};
+            _lanFD = CFFileDescriptorCreate(NULL, fd, false, LanReadable, &context);
+            CFRunLoopSourceRef source = _lanFD ? CFFileDescriptorCreateRunLoopSource(NULL, _lanFD, 0) : NULL;
+            if (source) {
+                CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
+                CFRelease(source);
+                CFFileDescriptorEnableCallBacks(_lanFD, kCFFileDescriptorReadCallBack);
+            } else _lanFailed = YES;
+        } else _lanFailed = YES;
+        if (_lanFailed) [self stopLAN];
+    }
+    _lanUnavailable.hidden = md_fips_embed_lan_supported() && !_lanFailed;
+}
+- (void)lanChanged {
+    if (!_lanFD) return;
+    if (md_fips_embed_lan_read(_lanBrowser, &_lan)) {
+        _lanFailed = YES;
+        [self stopLAN];
+        _lanUnavailable.hidden = NO;
+    } else CFFileDescriptorEnableCallBacks(_lanFD, kCFFileDescriptorReadCallBack);
+    [self reloadLANColumn];
+}
 - (void)presenceWindowChanged:(NSNotification *)note {
     (void)note;
     NSWindow *window = self.sheetWindow;
-    [_worker setPresenceVisible:!self.closing && !_roleEditing && _presencePageSelected &&
-        window.isVisible && !window.isMiniaturized && !NSApp.hidden];
+    _presenceVisible = !self.closing && !_roleEditing && _presencePageSelected &&
+        window.isVisible && !window.isMiniaturized && !NSApp.hidden;
+    [_worker setPresenceVisible:_presenceVisible];
+    [self syncLAN];
+    [self reloadLANColumn];
 }
 - (void)setPresencePageSelected:(BOOL)selected {
     _presencePageSelected = selected;
     [self presenceWindowChanged:nil];
 }
-- (void)refreshAvailability:(id)sender { (void)sender; [_worker refreshPresence]; }
+- (void)retryLAN {
+    if (_lanFailed) { _lanFailed = NO; [self syncLAN]; [self reloadLANColumn]; }
+}
+- (void)refreshAvailability:(id)sender {
+    (void)sender;
+    [_worker refreshPresence];
+    [self retryLAN];
+}
 - (void)checkAvailability:(id)sender {
     (void)sender;
-    if ([self canPerform:_cmd]) [_worker checkPresenceForKey:self.selected[@"key"]];
+    if ([self canPerform:_cmd]) {
+        [_worker checkPresenceForKey:self.selected[@"key"]];
+        [self retryLAN];
+    }
 }
-- (void)manualPresenceChanged {
-    if (self.closing || _roleEditing || !_book || _book.presenceEligible) return;
-    _manualPresence = [_worker presenceSnapshot];
+- (void)presenceChanged {
+    if (self.closing || _roleEditing || !_book) return;
+    _presence = [_worker presenceSnapshot];
+    [self syncLAN];
+    [self reloadLANColumn];
     NSInteger column = [_table columnWithIdentifier:@"Availability"];
     if (column >= 0 && _rows.count)
         [_table reloadDataForRowIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, _rows.count)]
@@ -461,7 +546,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
         _lastOwnerHosts = names;
     }
     _book = book;
-    _manualPresence = book && !book.presenceEligible ? [_worker presenceSnapshot] : nil;
+    _presence = book ? [_worker presenceSnapshot] : nil;
     [self render];
 }
 /* Feedback for the last action: what happened, or what to do next. */
@@ -553,6 +638,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     }
 }
 - (void)render {
+    [self syncLAN];
     _presenceControls.hidden = !_book.presenceEligible;
     NSString *status = _book.status ?: @"Opening the address book…";
     if (_roleEditing) status = @"Reloading the client role…";
@@ -653,14 +739,24 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     }
     if ([identifier isEqual:@"Name"]) return MDCell(table, @"NameCell", r[@"title"]);
     if ([identifier isEqual:@"Availability"]) {
-        NSDictionary *presence = _book.presenceEligible ? _book.presence : _manualPresence;
-        long long issued = [presence[r[@"key"]] longLongValue];
+        long long issued = [_presence[r[@"key"]] longLongValue];
         long long elapsed = (long long)NSDate.date.timeIntervalSince1970 - issued;
         NSString *status = @"Availability unknown";
         if (issued && elapsed >= 0 && elapsed < MD_PRESENCE_REPLY_TTL)
             status = elapsed < 60 ? @"Available, checked just now" :
                 [NSString stringWithFormat:@"Available, checked %lld min ago", elapsed / 60];
         return MDCell(table, @"AvailabilityCell", status);
+    }
+    if ([identifier isEqual:@"LAN"]) {
+        const char *key = [r[@"key"] UTF8String];
+        uint64_t now = md_monotonic_ns();
+        BOOL seen = NO;
+        for (size_t i = 0; key && i < _lanObservationCount; ++i)
+            if (!strcmp(key, _lanObservations[i].key)) {
+                seen = md_presence_seen_on_lan(&_lanObservations[i], now, &_lan);
+                break;
+            }
+        return MDCell(table, @"LANCell", seen ? @MD_PRESENCE_SEEN_ON_LAN : @"");
     }
     if ([identifier isEqual:@"Alias"]) return MDCell(table, @"AliasCell", [r[@"alias"] length] ? r[@"alias"] : @"—");
     if ([identifier isEqual:@"Tags"]) return MDCell(table, @"TagsCell", MDHostBoundText(r[@"tagText"], 512));
