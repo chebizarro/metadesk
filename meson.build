@@ -1670,6 +1670,8 @@ elif host_os == 'windows'
     dependencies : dep_metadesk)
   test('Windows management pipe', test_management_win32, timeout : 35)
   test('Windows management pipe rejects SMB', test_management_win32, args : ['remote'], timeout : 30)
+  test('Windows management pipe rejects second local user', test_management_win32,
+    args : ['second-user'], timeout : 30)
 endif
 
 if enable_nip5f and enable_client and (host_os == 'linux' or host_os == 'darwin')
