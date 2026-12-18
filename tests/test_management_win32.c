@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sddl.h>
+#include <wchar.h>
 
 static const char key[] = "1111111111111111111111111111111111111111111111111111111111111111";
 static const char list[] = "{\"v\":1,\"method\":\"management.snapshot\"}\n";
@@ -49,6 +51,87 @@ static void check_duplicate(const char *path) {
     MD_CHECK(GetExitCodeProcess(proc.hProcess,&rc) && rc == 0);
     CloseHandle(proc.hThread);
     CloseHandle(proc.hProcess);
+}
+
+static bool run_second_user_probe(const wchar_t *exe, const wchar_t *path,
+                                  const wchar_t *sid, const wchar_t *user,
+                                  const wchar_t *password, wchar_t *env, DWORD *rc) {
+    wchar_t cmd[2*MAX_PATH+MD_IPC_LOCAL_PIPE_PATH_MAX];
+    int len = swprintf(cmd,sizeof(cmd)/sizeof(*cmd),L"\"%ls\" \"%ls\" %ls %ls",
+                       exe,path,sid,user ? L"other" : L"owner");
+    if (len < 0 || (size_t)len >= sizeof(cmd)/sizeof(*cmd)) return false;
+    STARTUPINFOW start = {.cb = sizeof(start)};
+    PROCESS_INFORMATION proc;
+    DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+    BOOL started = user ? CreateProcessWithLogonW(user,L".",password,0,exe,cmd,flags,NULL,NULL,&start,&proc)
+                        : CreateProcessW(exe,cmd,NULL,NULL,FALSE,flags,env,NULL,&start,&proc);
+    if (!started) {
+        fprintf(stderr,"%s probe launch failed: Win32 error %lu\n",user ? "second-user" : "owner",GetLastError());
+        return false;
+    }
+    DWORD wait = WaitForSingleObject(proc.hProcess,5000);
+    if (wait != WAIT_OBJECT_0) {
+        TerminateProcess(proc.hProcess,1);
+        WaitForSingleObject(proc.hProcess,INFINITE);
+        fprintf(stderr,"%s probe did not complete: wait result %lu\n",user ? "second-user" : "owner",wait);
+    }
+    bool ok = wait == WAIT_OBJECT_0 && GetExitCodeProcess(proc.hProcess,rc);
+    CloseHandle(proc.hThread);
+    CloseHandle(proc.hProcess);
+    return ok;
+}
+
+static int second_user(const char *path, const char *probe) {
+    const wchar_t *user = _wgetenv(L"MD_MANAGEMENT_TEST_LOCAL_USER");
+    const wchar_t *password = _wgetenv(L"MD_MANAGEMENT_TEST_LOCAL_PASSWORD");
+    if (!user || !*user || !password || !*password) {
+        puts("SKIP: set MD_MANAGEMENT_TEST_LOCAL_USER and MD_MANAGEMENT_TEST_LOCAL_PASSWORD");
+        return 77;
+    }
+    wchar_t exe[MAX_PATH], relative[MAX_PATH], wide_path[MD_IPC_LOCAL_PIPE_PATH_MAX], *sid = NULL;
+    DWORD len = MultiByteToWideChar(CP_ACP,0,probe,-1,relative,MAX_PATH)
+        ? GetFullPathNameW(relative,MAX_PATH,exe,NULL) : 0;
+    PTOKEN_USER owner = md_ipc_process_user(GetCurrentProcess());
+    bool ready = len && len < MAX_PATH &&
+        MultiByteToWideChar(CP_ACP,0,path,-1,wide_path,MD_IPC_LOCAL_PIPE_PATH_MAX) &&
+        owner && ConvertSidToStringSidW(owner->User.Sid,&sid);
+    free(owner);
+    if (!ready) return 1;
+
+    /* The other user gets its own environment from Windows; the owner probe
+     * gets an empty one rather than inheriting the credential variables. */
+    wchar_t env[] = L"\0";
+
+    MdHostAccess state;
+    int rc = 1;
+    if (!md_host_access_init(&state)) {
+        MdManagementIpc *s = md_management_start(&state,NULL,key,path,7,NULL,NULL);
+        DWORD result;
+        if (s && run_second_user_probe(exe,wide_path,sid,NULL,NULL,env,&result)) {
+            if (result == 0) {
+                cJSON *r = call(path,list);
+                bool snapshot = good(r);
+                cJSON_Delete(r);
+                if (snapshot) {
+                    puts("PASS: owner CreateFileA and authenticated management snapshot succeeded");
+                    if (run_second_user_probe(exe,wide_path,sid,user,password,env,&result)) {
+                        if (result == ERROR_ACCESS_DENIED) {
+                            puts("PASS: different TokenUser SID: local CreateFileA returned 5 (ERROR_ACCESS_DENIED) before SID handshake");
+                            rc = 0;
+                        } else if (result == 0) {
+                            fputs("FAIL: different TokenUser SID opened the owner-only pipe\n",stderr);
+                        } else {
+                            fprintf(stderr,"FAIL: second-user probe exit %lu, expected ERROR_ACCESS_DENIED (5)\n",result);
+                        }
+                    }
+                } else fputs("FAIL: owner management snapshot failed\n",stderr);
+            } else fprintf(stderr,"FAIL: owner probe exit %lu\n",result);
+        }
+        md_management_stop(s);
+        md_host_access_destroy(&state);
+    }
+    LocalFree(sid);
+    return rc;
 }
 
 static void check_client_auth(const char *path) {
@@ -167,6 +250,7 @@ int main(int argc,char **argv) {
     MD_CHECK(!md_management_path(key,derived,sizeof(derived)) && md_ipc_local_pipe_path(derived));
     snprintf(path,sizeof(path),MD_IPC_LOCAL_PIPE_PREFIX "metadesk-mgmt-test-%lu",GetCurrentProcessId());
     if (argc == 2 && !strcmp(argv[1],"remote")) return remote(path);
+    if (argc == 3 && !strcmp(argv[1],"second-user")) return second_user(path,argv[2]);
 
     MdHostAccess state;
     if (md_host_access_init(&state)) return 1;

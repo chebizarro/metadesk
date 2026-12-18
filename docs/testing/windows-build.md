@@ -6,8 +6,8 @@ CI defines a native Windows ARM64 MSYS2 compile-only job for pushes and pull
 requests. A compile result does not run the native session fixture below or
 qualify capture, FIPS routing, or the installer. The authenticated local
 [management pipe](../host-management.md#endpoint-and-peer-trust) is separate
-from FIPS control. A second local Windows user account has not been tested
-against that pipe. Windows mDNS is not yet available.
+from FIPS control. The opt-in second-local-user gate below is not part of hosted
+CI. Windows mDNS is not yet available.
 
 Round 2 ports metadesk master `0b5d93861e29b4926c0dbe82c7a42b812764ce50`
 on lane `md/l9-windows-build`. Native Windows host and client now build and
@@ -339,6 +339,35 @@ and the corresponding `-Dnostrc_build_dir=.../_build`, then compiled and ran
 `-Dnostrc_root=/home/bizarro/nostrc-master`, corresponding `_build`, and `-j2`.
 Those dependency trees were read-only; L9 used no containers or live PipeWire
 resources and did not modify L10's work.
+
+## Management pipe: second local user
+
+In an isolated Windows build lane, use a disposable standard local account
+with permission to log on locally. Give it read/execute access to the standalone
+`management_win32_pipe_probe.exe` (and traversal to reach it). The probe uses
+only system DLLs so it can run under the second account in SSH session 0.
+Run Meson as the
+endpoint owner with the native runtime directories on `PATH`, as above. Set
+`MD_MANAGEMENT_TEST_LOCAL_USER` to the unqualified local account name and
+`MD_MANAGEMENT_TEST_LOCAL_PASSWORD` to its password, in the test runner's
+process environment on Windows only. Do not put the password in a script,
+command line, or logs. Clear both variables after the test and remove the
+account and any profile created for the run.
+
+```sh
+meson test -C metadesk/build-product --print-errorlogs \
+  'Windows management pipe rejects second local user'
+```
+
+Missing credentials produce an explicit Meson skip (exit 77). With credentials,
+the test starts the production management listener in a fixture, runs the same
+local pipe-open probe in owner and second-user processes, and verifies their
+process user SIDs match and differ from the listener owner's SID, respectively.
+The owner must also receive an authenticated management snapshot. The second
+user must receive Win32 error 5 (`ERROR_ACCESS_DENIED`) at `CreateFileA`, before
+any management SID handshake or request dispatch. A logon or loader failure
+is not denial evidence. No interactive desktop, profile load, or SMB access
+is requested by the test.
 
 ## Windows loopback session and FIPS control
 
