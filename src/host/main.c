@@ -60,12 +60,10 @@ static bool host_running(void) {
 
 /* ── State shared between capture callback and main loop ─────── */
 
-/* Full caches fail closed; no unexpired replay fence is evicted. */
-#define HOST_REQUEST_CACHE_SIZE 256
 typedef struct {
-    char id[MD_SESSION_REQUEST_ID_LEN + 1];
-    int64_t expires_at;
-} HostRequestSeen;
+    char peer[65];
+    MdSessionRequest request;
+} HostBusyReply;
 
 typedef struct {
     char          tls_cert_sha256[65]; /* listener cert, bound into each acceptance DM */
@@ -124,7 +122,12 @@ typedef struct {
     char          pending_client_pk[128]; /* pubkey of requesting client */
     MdSessionRequest pending_req;         /* parsed session request      */
     int           session_requested;      /* guarded by g_host_request_mu */
-    HostRequestSeen seen_requests[HOST_REQUEST_CACHE_SIZE];
+    /* Admission reply mail slot, including in-flight work; guarded by
+     * g_host_request_mu. Never wait for it from ingress. */
+    HostBusyReply busy_reply;
+    pthread_t busy_thread;
+    bool busy_started, busy_stopping;
+    uint64_t admission_drops, admission_report_ns;
     bool          capture_required;
     bool          capture_ready;
     atomic_bool   capture_failed; /* capture worker -> admission/stream loop */
@@ -180,6 +183,7 @@ static void host_owner_revoked(void *data) {
 
 
 static pthread_mutex_t g_host_request_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_host_busy_cv = PTHREAD_COND_INITIALIZER;
 
 /* Callback and host thread transfer one immutable request at a time. */
 static bool host_has_request(HostCtx *ctx) {
@@ -229,115 +233,120 @@ static void host_rearm_request(HostCtx *ctx) {
                           strerror(released));
 }
 
-/* Caller holds g_host_request_mu. Remember every admitted ID, including
- * refused/expired negotiations, for the entire authenticated freshness window. */
-static bool host_remember_request(HostCtx *ctx, const MdSessionRequest *req,
-                                   int64_t now) {
-    HostRequestSeen *slot = NULL;
-    for (size_t i = 0; i < HOST_REQUEST_CACHE_SIZE; i++) {
-        HostRequestSeen *seen = &ctx->seen_requests[i];
-        if (seen->id[0] && now <= seen->expires_at) {
-            if (!strcmp(seen->id, req->request_id)) return false;
-        } else if (!slot) {
-            slot = seen;
+static void *host_busy_worker(void *data) {
+    HostCtx *ctx = data;
+    pthread_mutex_lock(&g_host_request_mu);
+    while (!ctx->busy_stopping) {
+        if (!ctx->busy_reply.peer[0]) {
+            pthread_cond_wait(&g_host_busy_cv, &g_host_request_mu);
+            continue;
         }
+        HostBusyReply work = ctx->busy_reply;
+        MdNostr *nostr = ctx->nostr;
+        pthread_mutex_unlock(&g_host_request_mu);
+
+        if (host_running() && time(NULL) < work.request.expires_at &&
+            (md_nostr_granted_capabilities(nostr, work.peer, work.request.capabilities) &
+             ctx->supported_caps) &&
+            md_host_access_allow_busy_reply(ctx->access, work.peer, md_monotonic_ns())) {
+            MdSessionReject reject = { .reason = "busy" };
+            strcpy(reject.request_id, work.request.request_id);
+            char *json = md_session_reject_to_json(&reject);
+            if (json && md_nostr_send_session_accept(nostr, work.peer, json))
+                fprintf(stderr, "host: failed to publish busy reply\n");
+            free(json);
+        }
+
+        pthread_mutex_lock(&g_host_request_mu);
+        ctx->busy_reply.peer[0] = '\0';
     }
-    if (!slot) return false;
-    memcpy(slot->id, req->request_id, sizeof(slot->id));
-    slot->expires_at = req->expires_at + MD_SESSION_CLOCK_SKEW_S;
-    return true;
+    pthread_mutex_unlock(&g_host_request_mu);
+    return NULL;
 }
 
-/* Caller holds g_host_request_mu. */
-static void host_handle_dm(const char *sender_pubkey_hex, const char *content,
-                       const MdNostrDmInfo *info, void *userdata) {
+/* Stop the bridge before joining so an in-flight publish is cancelled. */
+static void host_join_busy_replies(HostCtx *ctx) {
+    if (!ctx->busy_started) return;
+    pthread_mutex_lock(&g_host_request_mu);
+    ctx->busy_stopping = true;
+    pthread_cond_signal(&g_host_busy_cv);
+    pthread_mutex_unlock(&g_host_request_mu);
+    pthread_join(ctx->busy_thread, NULL);
+}
+
+static void host_admission_drop(HostCtx *ctx) {
+    uint64_t count = 0, now = md_monotonic_ns();
+    pthread_mutex_lock(&g_host_request_mu);
+    ++ctx->admission_drops;
+    if (!ctx->admission_report_ns) ctx->admission_report_ns = now;
+    if (now - ctx->admission_report_ns >= UINT64_C(60000000000)) {
+        count = ctx->admission_drops;
+        ctx->admission_drops = 0;
+        ctx->admission_report_ns = now;
+    }
+    pthread_mutex_unlock(&g_host_request_mu);
+    if (count) fprintf(stderr, "host: dropped %llu session requests since last report\n",
+                       (unsigned long long)count);
+}
+
+static void host_handle_dm(const char *sender, const char *content,
+                           const MdNostrDmInfo *info, void *userdata) {
     HostCtx *ctx = userdata;
-    if (!ctx || !content || !info) return;
+    if (!ctx || !ctx->access || !content || !info || !info->live || !sender ||
+        strlen(sender) != 64 || strspn(sender, "0123456789abcdef") != 64 ||
+        (ctx->expected_client_pk[0] && strcmp(sender, ctx->expected_client_pk))) return;
+
     char cancelled[MD_SESSION_REQUEST_ID_LEN + 1];
-    if (ctx->access && info->live && md_session_cancel_from_json(content, cancelled) == 0) {
-        md_host_access_cancel(ctx->access, sender_pubkey_hex, cancelled);
+    if (md_session_cancel_from_json(content, cancelled) == 0) {
+        md_host_access_cancel(ctx->access, sender, cancelled);
         go_channel_try_send(ctx->session_req_ch, (void *)(uintptr_t)1);
         return;
     }
-    if (ctx->session_requested && !ctx->access) return;
 
-    /* Try to parse as session_request */
     MdSessionRequest req;
-    if (md_session_request_from_json(content, &req) == 0) {
-        if (ctx->expected_client_pk[0] != '\0' &&
-            strcmp(sender_pubkey_hex, ctx->expected_client_pk) != 0) {
-            fprintf(stderr, "host: REJECTED session request from unexpected FIPS client %.*s...\n",
-                    8, sender_pubkey_hex);
-            return;
-        }
-
-        /* md-6ns: a request stored before this host subscribed was addressed
-         * to an earlier host instance (NIP-59 timestamps defeat `since`).
-         * Ignore history and stale/uncorrelated requests without latching,
-         * so the client's live request can still be answered. */
-        if (!info->live) {
-            fprintf(stderr, "host: ignoring session request from relay history "
-                    "(%.*s..., request_id=%.8s)\n", 8, sender_pubkey_hex,
-                    req.request_id[0] ? req.request_id : "none");
-            return;
-        }
-        MdSessionRequestFreshness fresh = md_session_request_freshness(
-            &req, (int64_t)time(NULL), info->rumor_created_at);
-        if (fresh != MD_SESSION_REQUEST_FRESH) {
-            fprintf(stderr, "host: ignoring %s session request from %.*s...\n",
-                    md_session_request_freshness_name(fresh), 8, sender_pubkey_hex);
-            return;
-        }
-
-        if (!host_remember_request(ctx, &req, (int64_t)time(NULL))) {
-            fprintf(stderr, "host: ignoring replayed session request or full replay cache\n");
-            return;
-        }
-        uint32_t grant = md_nostr_granted_capabilities(ctx->nostr, sender_pubkey_hex, req.capabilities);
-        if (ctx->access) {
-            grant &= ctx->supported_caps;
-            if (!grant || md_host_access_auto(ctx->access, sender_pubkey_hex, &req,
-                                               grant, (int64_t)time(NULL))) {
-                if (ctx->attended && !md_host_access_enqueue(ctx->access, sender_pubkey_hex,
-                                                            &req, (int64_t)time(NULL))) {
-                    fprintf(stderr, "host: pending attended request %.32s from %.64s\n", req.request_id, sender_pubkey_hex);
-                } else {
-                    fprintf(stderr, "host: refused session request %.32s (%s)\n", req.request_id,
-                            grant ? "busy with another session or request" : "not authorized");
-                    MdSessionReject reject = {0};
-                    strcpy(reject.request_id, req.request_id);
-                    strcpy(reject.reason, "request_refused");
-                    char *json = md_session_reject_to_json(&reject);
-                    if (json && md_nostr_send_session_accept(ctx->nostr, sender_pubkey_hex, json))
-                        fprintf(stderr, "host: failed to publish admission refusal\n");
-                    free(json);
-                }
-                return;
-            }
-            ctx->approved_caps = grant;
-        } else if (!grant) return;
-
-        strncpy(ctx->pending_client_pk, sender_pubkey_hex,
-                sizeof(ctx->pending_client_pk) - 1);
-        ctx->pending_req = req;
-        ctx->session_requested = 1;
-        go_channel_try_send(ctx->session_req_ch, (void *)(uintptr_t)1);
-        fprintf(stderr, "host: received session request from %.*s...\n",
-                8, sender_pubkey_hex);
-
-        /* Log the request event */
-        if (ctx->session_log)
-            md_session_log_event(ctx->session_log, MD_SESSION_LOG_REQUEST,
-                                 NULL, sender_pubkey_hex,
-                                 "session request via NIP-17 DM");
+    if (md_session_request_from_json(content, &req)) return;
+    int64_t now = (int64_t)time(NULL);
+    if (now >= req.expires_at || md_session_request_freshness(&req, now, info->rumor_created_at)
+                                != MD_SESSION_REQUEST_FRESH) {
+        host_admission_drop(ctx);
+        return;
     }
-}
 
-static void host_on_dm(const char *sender_pubkey_hex, const char *content,
-                       const MdNostrDmInfo *info, void *userdata) {
     pthread_mutex_lock(&g_host_request_mu);
-    host_handle_dm(sender_pubkey_hex, content, info, userdata);
+    MdNostr *nostr = ctx->nostr;
     pthread_mutex_unlock(&g_host_request_mu);
+    if (!nostr) return;
+
+    uint32_t grant = md_nostr_granted_capabilities(nostr, sender, req.capabilities) & ctx->supported_caps;
+    if (!grant) {
+        if (ctx->attended && !md_host_access_enqueue(ctx->access, sender, &req, (int64_t)time(NULL)))
+            fprintf(stderr, "host: pending attended request %.32s from %.64s\n", req.request_id, sender);
+        else host_admission_drop(ctx);
+        return;
+    }
+    pthread_mutex_lock(&g_host_request_mu);
+    MdHostAdmission admission = md_host_access_auto(ctx->access, sender, &req, grant, (int64_t)time(NULL));
+    if (admission == MD_HOST_ADMISSION_RESERVED) {
+        ctx->pending_req = req;
+        memcpy(ctx->pending_client_pk, sender, 65);
+        ctx->approved_caps = grant;
+        ctx->human_approved = false;
+        ctx->session_requested = 1;
+    } else if (admission == MD_HOST_ADMISSION_BUSY) {
+        if (ctx->busy_started && !ctx->busy_stopping && !ctx->busy_reply.peer[0]) {
+            memcpy(ctx->busy_reply.peer, sender, sizeof(ctx->busy_reply.peer));
+            ctx->busy_reply.request = req;
+            pthread_cond_signal(&g_host_busy_cv);
+        }
+    }
+    pthread_mutex_unlock(&g_host_request_mu);
+    if (admission == MD_HOST_ADMISSION_DROP) host_admission_drop(ctx);
+    if (admission != MD_HOST_ADMISSION_RESERVED) return;
+    go_channel_try_send(ctx->session_req_ch, (void *)(uintptr_t)1);
+    fprintf(stderr, "host: received session request from %.8s...\n", sender);
+    if (ctx->session_log)
+        md_session_log_event(ctx->session_log, MD_SESSION_LOG_REQUEST, NULL, sender,
+                             "session request via NIP-17 DM");
 }
 
 /* ── Map capture pixel format to encoder pixel format ──────────── */
@@ -1977,12 +1986,14 @@ static int host_run(int argc, char **argv) {
         }
 
         MdNostrCallbacks nostr_cbs = { 0 };
-        nostr_cbs.on_dm = host_on_dm;
+        nostr_cbs.on_dm = host_handle_dm;
         nostr_cbs.dm_userdata = &ctx;
         nostr_cbs.on_owner_revoked = host_owner_revoked;
         nostr_cbs.owner_userdata = &ctx;
         /* Callbacks may fire during create. */
         ctx.session_req_ch = go_channel_create(1);
+        ctx.busy_started = pthread_create(&ctx.busy_thread, NULL, host_busy_worker, &ctx) == 0;
+        if (!ctx.busy_started) fprintf(stderr, "host: admission busy replies unavailable\n");
 
         MdNostrConfig nostr_cfg = {
             .signer = signer,
@@ -2075,6 +2086,7 @@ signaling_failed:
     md_nostr_stop(nostr);
     md_session_log_set_nostr(session_log, NULL);
     md_management_stop(management);
+    host_join_busy_replies(&ctx);
     md_nostr_destroy(nostr);
     md_fips_embed_stop(fips_node);
     if (ctx.session_req_ch) {
@@ -2623,6 +2635,7 @@ signaling_ready:
     md_nostr_stop(nostr);
     md_session_log_set_nostr(session_log, NULL);
     md_management_stop(management);
+    host_join_busy_replies(&ctx);
     md_nostr_destroy(nostr);
     if (ctx.session_req_ch) {
         go_channel_close(ctx.session_req_ch);

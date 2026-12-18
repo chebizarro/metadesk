@@ -3,6 +3,71 @@
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
+#include <stdlib.h>
+
+struct MdHostPrincipal {
+    char peer[65];
+    MdHostReplayId ids[MD_HOST_REMEMBERED_IDS];
+    int64_t retain_until;
+    uint64_t last_busy_ns;
+    bool sent_busy;
+};
+
+/* All replay state shares the access lock, so an attended tombstone and
+ * inbox insertion are committed together. Never prune based on ACL changes. */
+static MdHostPrincipal *principal(MdHostAccess *a, const char *peer,
+                                  int64_t now, bool create) {
+    MdHostPrincipal **free_slot = NULL, **expired_slot = NULL;
+    for (size_t i = 0; i < MD_HOST_REMEMBERED_PRINCIPALS; ++i) {
+        MdHostPrincipal **slot = &a->remembered[i];
+        if (!*slot) {
+            if (!free_slot) free_slot = slot;
+            break; /* Allocations are dense; expired slots are reused in place. */
+        }
+        if (!strcmp((*slot)->peer, peer)) return *slot;
+        if (!expired_slot && now > (*slot)->retain_until) expired_slot = slot;
+    }
+    if (!create) return NULL;
+    if (expired_slot) {
+        memset(*expired_slot, 0, sizeof(**expired_slot));
+        free_slot = expired_slot;
+    } else if (free_slot) {
+        *free_slot = calloc(1, sizeof(**free_slot));
+    }
+    if (!free_slot || !*free_slot) return NULL;
+    memcpy((*free_slot)->peer, peer, 65);
+    return *free_slot;
+}
+
+static bool replay_live(const MdHostReplayId *id, int64_t now) {
+    return id->id[0] && now <= id->retain_until;
+}
+
+static void record(MdHostReplayId *id, const MdSessionRequest *r) {
+    memcpy(id->id, r->request_id, sizeof(id->id));
+    id->retain_until = r->expires_at + MD_SESSION_CLOCK_SKEW_S;
+}
+
+static bool remembered_seen(const MdHostPrincipal *p, const char *id, int64_t now) {
+    if (p && now <= p->retain_until)
+        for (size_t i = 0; i < MD_HOST_REMEMBERED_IDS; ++i)
+            if (replay_live(&p->ids[i], now) && !strcmp(p->ids[i].id, id)) return true;
+    return false;
+}
+
+/* Look up a replay and optionally find a reusable slot in the same scan. */
+static bool attended_seen(MdHostAccess *a, const char *peer, const char *id,
+                          int64_t now, size_t *available) {
+    if (available) *available = MD_HOST_ATTENDED_IDS;
+    for (size_t i = 0; i < MD_HOST_ATTENDED_IDS; ++i) {
+        if (replay_live(&a->attended[i].replay, now)) {
+            if (!strcmp(a->attended[i].peer, peer) && !strcmp(a->attended[i].replay.id, id)) return true;
+        } else if (available && *available == MD_HOST_ATTENDED_IDS) {
+            *available = i;
+        }
+    }
+    return false;
+}
 
 static void changed(MdHostAccess *a) {
     ++a->view.revision;
@@ -57,6 +122,8 @@ void md_host_access_lifecycle(MdHostAccess *a, bool managed, const char *state) 
     pthread_mutex_unlock(&a->mu);
 }
 void md_host_access_destroy(MdHostAccess *a) {
+    for (size_t i = 0; i < MD_HOST_REMEMBERED_PRINCIPALS && a->remembered[i]; ++i)
+        free(a->remembered[i]);
     pthread_cond_destroy(&a->changed);
     pthread_mutex_destroy(&a->mu);
 }
@@ -81,6 +148,13 @@ int md_host_access_enqueue(MdHostAccess *a, const char *peer, const MdSessionReq
     for (size_t i = 0; i < a->view.count; ++i)
         if (!strcmp(peer, a->view.requests[i].peer) ||
             !strcmp(r->request_id, a->view.requests[i].request.request_id)) goto done;
+    /* Management decisions still address pending rows by ID alone. The
+     * in-flight inbox check above keeps that namespace unambiguous. */
+    size_t slot;
+    if (attended_seen(a, peer, r->request_id, now, &slot) || slot == MD_HOST_ATTENDED_IDS ||
+        remembered_seen(principal(a, peer, now, false), r->request_id, now)) goto done;
+    memcpy(a->attended[slot].peer, peer, 65);
+    record(&a->attended[slot].replay, r);
     MdHostRequest *q = &a->view.requests[a->view.count++];
     *q = (MdHostRequest){ .request = *r };
     memcpy(q->peer, peer, 65);
@@ -121,34 +195,71 @@ int md_host_access_decide(MdHostAccess *a, const char *g, uint64_t rev,
     q->granted = caps;
     q->human = true;
     q->state = remember ? MD_HOST_REMEMBERING : MD_HOST_APPROVED;
+    q->remember_claim = remember ? a->view.revision + 1 : 0;
     if (selected) *selected = *q;
     changed(a); rc = 0;
 done:
     pthread_mutex_unlock(&a->mu); return rc;
 }
-int md_host_access_remembered(MdHostAccess *a, const char *id, bool published, int64_t now) {
+int md_host_access_remembered(MdHostAccess *a, const MdHostRequest *claim,
+                              bool published, int64_t now) {
+    if (!claim || !claim->remember_claim) return -1;
     pthread_mutex_lock(&a->mu);
     expire(a, now);
-    int i = find(a, id), rc = -1;
-    if (!a->stopped && i >= 0 && a->view.requests[i].state == MD_HOST_REMEMBERING) {
+    int i = find(a, claim->request.request_id), rc = -1;
+    if (!a->stopped && i >= 0 && a->view.requests[i].state == MD_HOST_REMEMBERING &&
+        a->view.requests[i].remember_claim == claim->remember_claim) {
+        a->view.requests[i].remember_claim = 0;
         a->view.requests[i].state = published ? MD_HOST_APPROVED : MD_HOST_PENDING;
         if (!published) a->view.requests[i].granted = 0;
         changed(a); if (published) rc = 0;
     }
     pthread_mutex_unlock(&a->mu); return rc;
 }
-int md_host_access_auto(MdHostAccess *a, const char *peer, const MdSessionRequest *r, uint32_t caps, int64_t now) {
-    if (!request_ok(peer, r, now) || !caps || (caps & ~(r->capabilities & MD_HOST_ACCESS_CAPS))) return -1;
+MdHostAdmission md_host_access_auto(MdHostAccess *a, const char *peer, const MdSessionRequest *r,
+                                   uint32_t caps, int64_t now) {
+    if (!request_ok(peer, r, now) || !caps || (caps & ~(r->capabilities & MD_HOST_ACCESS_CAPS)))
+        return MD_HOST_ADMISSION_DROP;
     pthread_mutex_lock(&a->mu);
+    MdHostAdmission rc = MD_HOST_ADMISSION_DROP;
+    if (a->stopped || attended_seen(a, peer, r->request_id, now, NULL)) goto done;
+    MdHostPrincipal *p = principal(a, peer, now, true);
+    if (!p || remembered_seen(p, r->request_id, now)) goto done;
+    MdHostReplayId *slot = NULL;
+    for (size_t i = 0; i < MD_HOST_REMEMBERED_IDS; ++i)
+        if (!replay_live(&p->ids[i], now)) { slot = &p->ids[i]; break; }
+    if (!slot) goto done;
+    record(slot, r);
+    if (p->retain_until < slot->retain_until) p->retain_until = slot->retain_until;
+
     expire(a, now);
-    int rc = -1;
-    if (!a->stopped && !busy(a)) {
-        a->view.occupied = true; a->view.revoked = false;
-        a->view.active = (MdHostRequest){ .request = *r, .granted = caps, .state = MD_HOST_APPROVED };
-        memcpy(a->view.active.peer, peer, 65);
-        changed(a); rc = 0;
+    if (busy(a)) { rc = MD_HOST_ADMISSION_BUSY; goto done; }
+    a->view.occupied = true; a->view.revoked = false;
+    a->view.active = (MdHostRequest){ .request = *r, .granted = caps, .state = MD_HOST_APPROVED };
+    memcpy(a->view.active.peer, peer, 65);
+    changed(a);
+    rc = MD_HOST_ADMISSION_RESERVED;
+done:
+    pthread_mutex_unlock(&a->mu);
+    return rc;
+}
+
+bool md_host_access_allow_busy_reply(MdHostAccess *a, const char *peer, uint64_t now_ns) {
+    pthread_mutex_lock(&a->mu);
+    MdHostPrincipal *p = principal(a, peer, 0, false);
+    bool ok = !a->stopped && p &&
+        (!p->sent_busy || now_ns - p->last_busy_ns >= UINT64_C(2000000000)) &&
+        (a->busy_count < MD_HOST_BUSY_PER_SECOND ||
+         now_ns - a->busy_sent_ns[a->busy_next] >= UINT64_C(1000000000));
+    if (ok) {
+        p->sent_busy = true;
+        p->last_busy_ns = now_ns;
+        a->busy_sent_ns[a->busy_next] = now_ns;
+        a->busy_next = (a->busy_next + 1) % MD_HOST_BUSY_PER_SECOND;
+        if (a->busy_count < MD_HOST_BUSY_PER_SECOND) ++a->busy_count;
     }
-    pthread_mutex_unlock(&a->mu); return rc;
+    pthread_mutex_unlock(&a->mu);
+    return ok;
 }
 bool md_host_access_take(MdHostAccess *a, int64_t now, MdHostRequest *out) {
     pthread_mutex_lock(&a->mu);

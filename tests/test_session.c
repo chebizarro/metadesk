@@ -623,6 +623,10 @@ static void test_session_reject(void) {
     sprintf(invalid, "%s{}", json);
     MD_CHECK(md_session_reject_from_json(invalid, &parsed) < 0);
     free(invalid); free(json);
+    strcpy(reject.reason, "busy");
+    json = md_session_reject_to_json(&reject);
+    MD_CHECK(json && !md_session_reject_from_json(json, &parsed) && !strcmp(parsed.reason, "busy"));
+    free(json);
     strcpy(reject.reason, "request_refused");
     json = md_session_reject_to_json(&reject);
     MD_CHECK(json && md_session_reject_from_json(json, &parsed) == 0); free(json);

@@ -56,7 +56,8 @@ def two_relay(binding, env):
         sys.stderr.write(err)
         assert rc == 0, rc
         assert injected == 1, injected
-        assert "ignoring session request from relay history" in err
+        # The native fixture asserts delivery counters and the empty host
+        # slot at its history barrier; production history drops stay quiet.
         assert "received session request" in err
         print("PASS: history copy on relay 1, then live copy on relay 2 -> answered once")
     finally:
@@ -85,8 +86,6 @@ def main():
             wraps = [e for e in relay.events.values() if e.get("kind") == 1059]
         # 3 requests + 3 acceptances + 2 decoys, all retained as history.
         assert len(wraps) == 8, len(wraps)
-        for needle in ("ignoring session request from relay history",):
-            assert needle in p.stderr, needle
         print(f"PASS: 3 negotiations on one retaining relay ({len(wraps)} gift wraps retained, "
               f"{relay.reqs} REQ, {relay.eoses} EOSE, {relay.oks} OK)")
     finally:

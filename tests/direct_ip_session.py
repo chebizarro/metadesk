@@ -175,32 +175,29 @@ def run(host, client, crypto):
             args = [client, "--host", "127.0.0.1", "--npub", HOST_NPUB,
                     "--port", str(proxy.server_address[1]), "--no-display", "--relay", url]
             def assert_unauthorized_no_tcp():
-                # This is the fail-closed/no-dial gate, not denial-delivery
-                # qualification. The deliberately short watchdog can win while
-                # the signer drains retained history under sanitizers. Require
-                # the host's correlated refusal AND no TCP attempt/traffic;
-                # test_host_approval.py separately requires delivered denial.
+                # Unattended strangers receive no correlated answer. The
+                # client's answer watchdog must expire without a TCP attempt.
                 with proxy.lock:
-                    before = len(proxy.proofs)
+                    before = len(proxy.connections)
+                with relay.lock:
+                    wraps_before = {e['id'] for e in relay.events.values() if e.get('kind') == 1059}
                 denied = subprocess.run([*args, "--timeout", "1500", "--socket-signer",
                                          str(root / "host.sock")], env=env,
                                         capture_output=True, text=True, timeout=20)
                 assert denied.returncode == 1, denied
-                assert any(reason in denied.stderr for reason in (
-                    "host refused session", "timed out waiting for session accept")), denied
-                request_line = next(line for line in denied.stdout.splitlines()
-                                    if "sending session request DM (request_id=" in line)
-                prefix = request_line.split("request_id=", 1)[1][:8]
-                assert len(prefix) == 8 and all(c in "0123456789abcdef" for c in prefix)
-                hp.wait("refused session request " + prefix)
+                assert "timed out waiting for session accept" in denied.stderr, denied
+                assert "sending session request DM (request_id=" in denied.stdout, denied
+                with relay.lock:
+                    new_wraps = {e['id'] for e in relay.events.values() if e.get('kind') == 1059} - wraps_before
+                assert len(new_wraps) == 1, "expected only the client's request wrap, no host reply"
                 assert f"client: connecting to 127.0.0.1:{proxy.server_address[1]}" not in denied.stdout, denied
                 assert "client: receiving stream" not in denied.stdout, denied
                 with proxy.lock:
-                    assert len(proxy.proofs) == before, "unauthorized client reached TCP"
+                    assert len(proxy.connections) == before, "unauthorized client reached TCP"
                 assert hp.p.poll() is None
             # Host identity itself is not in its allowlist: signed != authorized.
             assert_unauthorized_no_tcp()
-            print("PASS: correlated host refusal; non-allowlisted signed client never dials TCP")
+            print("PASS: non-allowlisted signed client times out without dialing TCP")
             cp = Process([*args, "--timeout", "5000", "--socket-signer", str(root / "client.sock")], env)
             children.append(cp)
             cp.wait("client: receiving stream")
