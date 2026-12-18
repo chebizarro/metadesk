@@ -81,6 +81,24 @@ Only unbundled development runs search beside the executable and then `PATH`. GL
 available when configuring, the suite also runs the GTK store against the
 same relay vectors and exchanges real files between both implementations.
 
+## FIPS preferences
+
+New connections without a direct IP route default to `daemon`. In the app
+bundle, FIPS settings are local to the `dev.metadesk.Manager` defaults domain;
+they are never synced with your hosts. To use an embedded node, quit the
+Manager, then set its mode and STUN servers:
+
+```sh
+defaults write dev.metadesk.Manager fipsMode -string embedded
+defaults write dev.metadesk.Manager fipsStunServers -array 'stun:stun.example:3478'
+```
+
+Replace the example with a server you intend to use. Or set `fipsConfig` to an
+absolute configuration file path and clear `fipsStunServers` with `-array`
+and no elements. Don't set both. `auto` also accepts either option, but lets
+you leave both empty. Switching back to `daemon` leaves the other settings
+stored but unused. Direct IP routes don't read these settings.
+
 ## Hosts
 
 1. Assign a client role in **Identity**, then open **Hosts** to load its encrypted

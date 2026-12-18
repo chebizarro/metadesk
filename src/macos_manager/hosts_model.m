@@ -558,6 +558,36 @@ static void ControllerChanged(void *context) {
     @autoreleasepool { [(__bridge MDHostsWorker *)context notify]; }
 }
 
+/* Read raw defaults: typed accessors can coerce a bad value or make it
+ * indistinguishable from a missing one. Reject NUL before passing C strings. */
+static const char *PreferenceString(id value) {
+    if (![value isKindOfClass:NSString.class]) return NULL;
+    NSString *string = value;
+    const char *utf8 = string.UTF8String;
+    return utf8 && strlen(utf8) == [string lengthOfBytesUsingEncoding:NSUTF8StringEncoding] ? utf8 : NULL;
+}
+
+static const char *ApplyFipsDefaults(NSUserDefaults *defaults, MdManagedLaunch *launch) {
+    id modeValue = [defaults objectForKey:@"fipsMode"] ?: @"daemon";
+    const char *mode = PreferenceString(modeValue);
+    if (!mode || (strcmp(mode, "embedded") && strcmp(mode, "auto")))
+        return md_managed_launch_apply_fips(launch, mode, NULL, NULL);
+
+    id configValue = [defaults objectForKey:@"fipsConfig"] ?: @"";
+    const char *config = PreferenceString(configValue);
+    if (!config) return "fipsConfig must be a path string";
+    id stunValue = [defaults objectForKey:@"fipsStunServers"] ?: @[];
+    if (![stunValue isKindOfClass:NSArray.class]) return "fipsStunServers must be an array of STUN addresses";
+    NSArray *servers = stunValue;
+    if (servers.count > MD_MANAGED_FIPS_STUN_MAX) return "there are too many STUN servers";
+    const char *stun[MD_MANAGED_FIPS_STUN_MAX + 1] = {0};
+    for (NSUInteger i = 0; i < servers.count; ++i) {
+        stun[i] = PreferenceString(servers[i]);
+        if (!stun[i]) return "fipsStunServers must contain only STUN address strings";
+    }
+    return md_managed_launch_apply_fips(launch, mode, stun, config);
+}
+
 @implementation MDHostsWorker
 - (instancetype)initWithChange:(dispatch_block_t)changed {
     if ((self = [super init])) _changed = [changed copy];
@@ -704,7 +734,12 @@ static void ControllerChanged(void *context) {
     json_int_t port = json_integer_value(json_object_get(HostMeta(book, r.key), "port"));
     c->port = port > 0 && port <= UINT16_MAX ? (uint16_t)port : MD_STREAM_PORT;
     c->capabilities = r.caps;
-    return YES;
+    if (*c->route) return YES;
+
+    const char *why = ApplyFipsDefaults(NSUserDefaults.standardUserDefaults, c);
+    if (!why) return YES;
+    if (error) *error = [NSString stringWithFormat:@"The FIPS preferences cannot be used: %s.", why];
+    return NO;
 }
 - (NSString *)stage:(MDHostEdits *)edits {
     NSMutableArray<NSString *> *pending = [NSMutableArray array];

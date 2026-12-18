@@ -25,7 +25,7 @@ gnome = import('gnome')
 manager_resources = gnome.compile_resources('manager-resources', 'manager.gresource.xml',
   source_dir : meson.current_source_dir(), c_name : 'md_manager')
 manager_ui_deps = [dep_manager_model, dep_manager_gtk, dep_manager_adw, dependency('jansson')]
-manager_ui_sources = ['window.c', 'pair-dialog.c', 'access-page.c', 'hosts-page.c', manager_resources]
+manager_ui_sources = ['window.c', 'preferences-dialog.c', 'pair-dialog.c', 'access-page.c', 'hosts-page.c', manager_resources]
 manager_qr = get_option('manager_qr')
 manager_qr_deps = [dependency('libqrencode', required : manager_qr),
   dependency('zbar', required : manager_qr), dependency('gdk-pixbuf-2.0', required : manager_qr)]

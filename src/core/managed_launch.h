@@ -42,6 +42,13 @@ bool md_managed_launch_fips_valid(const MdManagedLaunch *);
 /* One STUN server, written stun:HOST:PORT (IPv6 hosts in brackets). */
 bool md_managed_fips_stun_valid(const char *url);
 
+/* Apply local Manager preferences (NULL-terminated STUN list, optional path).
+ * A direct route ignores all preferences. Daemon ignores STUN and the path.
+ * Returns NULL on success, or an actionable static error string. Previous
+ * FIPS fields are cleared even on error. Callers supply their store defaults. */
+const char *md_managed_launch_apply_fips(MdManagedLaunch *, const char *mode,
+                                        const char *const *stun, const char *config);
+
 typedef enum {
     MD_LAUNCH_RESOLVE = 1, MD_LAUNCH_SIGNER, MD_LAUNCH_RELAY,
     MD_LAUNCH_FIPS, MD_LAUNCH_APPROVAL, MD_LAUNCH_DIAL, MD_LAUNCH_BIND,

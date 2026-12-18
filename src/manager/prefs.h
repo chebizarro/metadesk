@@ -42,6 +42,16 @@ gboolean md_manager_fips_prefs_from_key_file(const char *path, MdManagerFipsPref
 gboolean md_manager_fips_prefs_load_from(gboolean native, const char *key_file_path, MdManagerFipsPrefs *out,
                                          GError **error);
 
+/* Validate the combination, then save it to the same store as load. */
+gboolean md_manager_fips_prefs_save(const MdManagerFipsPrefs *prefs, GError **error);
+gboolean md_manager_fips_prefs_save_to(gboolean native, const char *key_file_path,
+                                      const MdManagerFipsPrefs *prefs, GError **error);
+
+/* Launch adapter: bypass storage entirely for direct routes. */
+gboolean md_manager_fips_prefs_apply_stored(MdManagedLaunch *launch, GError **error);
+gboolean md_manager_fips_prefs_apply_stored_from(gboolean native, const char *key_file_path,
+                                                MdManagedLaunch *launch, GError **error);
+
 /* Put the preferences into a launch configuration. A launch with a direct
  * route is plain TCP to an address and takes none of them. FALSE with a
  * message for the user when the stored combination is not one the client

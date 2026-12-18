@@ -110,6 +110,41 @@ bool md_managed_launch_fips_valid(const MdManagedLaunch *c) {
     return (!*c->fips_mode || !strcmp(c->fips_mode, "daemon")) && !config && !stun;
 }
 
+const char *md_managed_launch_apply_fips(MdManagedLaunch *c, const char *mode,
+                                        const char *const *stun, const char *config) {
+    memset(c->fips_mode, 0, sizeof(c->fips_mode));
+    memset(c->fips_stun, 0, sizeof(c->fips_stun));
+    memset(c->fips_config, 0, sizeof(c->fips_config));
+    c->fips_stun_count = 0;
+    if (*c->route) return NULL;
+
+    if (!mode || (strcmp(mode, "daemon") && strcmp(mode, "embedded") && strcmp(mode, "auto")))
+        return "the mode is not daemon, embedded or auto";
+    if (!strcmp(mode, "daemon")) {
+        strcpy(c->fips_mode, mode);
+        return NULL;
+    }
+
+    size_t count = 0;
+    for (; stun && stun[count]; ++count)
+        if (count == MD_MANAGED_FIPS_STUN_MAX) return "there are too many STUN servers";
+    if (!config) config = "";
+    if (strlen(config) > MD_MANAGED_FIPS_PATH_MAX) return "the configuration file path is too long";
+    if (*config && count) return "a configuration file and STUN servers cannot both be set";
+    if (*config && config[0] != '/') return "the configuration file must be an absolute path";
+    if (!*config && !count && !strcmp(mode, "embedded"))
+        return "the embedded node needs a STUN server or a configuration file";
+    for (size_t i = 0; i < count; ++i) {
+        if (strlen(stun[i]) > MD_MANAGED_FIPS_URL_MAX) return "a STUN server address is too long";
+        if (!md_managed_fips_stun_valid(stun[i])) return "a STUN server is not written as stun:HOST:PORT";
+    }
+    strcpy(c->fips_mode, mode);
+    strcpy(c->fips_config, config);
+    for (size_t i = 0; i < count; ++i) strcpy(c->fips_stun[i], stun[i]);
+    c->fips_stun_count = count;
+    return NULL;
+}
+
 static bool launch_valid(const MdManagedLaunch *c) {
     unsigned char ip[16];
     const uint8_t allowed = MD_CAP_VIDEO | MD_CAP_INPUT | MD_CAP_AGENT;
