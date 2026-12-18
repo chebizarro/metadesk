@@ -204,15 +204,42 @@ static int ssl_retry_wait(MdStream *s, int ssl_err, int timeout_ms) {
     }
 }
 
+/* Count bytes accepted by the transport, not just completed SSL writes.
+ * One SSL_write can emit ciphertext and still return WANT_WRITE. */
+static long note_tls_write(BIO *bio, int op, const char *arg, size_t len,
+                           int argi, long argl, int ret, size_t *processed) {
+    (void)arg; (void)len; (void)argi; (void)argl;
+    if (op == (BIO_CB_WRITE | BIO_CB_RETURN) && ret > 0 && processed && *processed) {
+        int saved = errno;
+        uint64_t *deadline_ms = (uint64_t *)BIO_get_callback_arg(bio);
+        uint64_t now = (uint64_t)md_now_ms();
+        /* Timely BIO writes can continue to extend the deadline within one
+         * SSL_write. Once expired, later progress cannot revive it. */
+        if (now < *deadline_ms) *deadline_ms = now + MD_STREAM_WRITE_STALL_MS;
+        errno = saved;
+    }
+    return ret;
+}
+
 /* One SSL_read or SSL_write on a TLS stream, holding ssl_mu only for the
- * call and its SSL_get_error. The socket is non-blocking, so neither blocks.
- * Returns the bytes moved, or <= 0 with *ssl_err set. */
-static int ssl_io(MdStream *s, bool write, void *buf, size_t len, int *ssl_err) {
+ * call and its SSL_get_error. The write BIO is the socket BIO (custom or
+ * built-in); observe it only for the application write being timed. */
+static int ssl_io(MdStream *s, bool write, void *buf, size_t len, int *ssl_err,
+                  uint64_t *progress_deadline_ms) {
     const int n = len > INT_MAX ? INT_MAX : (int)len;
     pthread_mutex_lock(&s->ssl_mu);
+    BIO *bio = progress_deadline_ms ? SSL_get_wbio(s->ssl) : NULL;
+    if (bio) {
+        BIO_set_callback_arg(bio, (char *)progress_deadline_ms);
+        BIO_set_callback_ex(bio, note_tls_write);
+    }
     ERR_clear_error(); /* SSL_get_error reads this thread's error queue */
     const int r = write ? SSL_write(s->ssl, buf, n) : SSL_read(s->ssl, buf, n);
     if (r <= 0) *ssl_err = SSL_get_error(s->ssl, r);
+    if (bio) {
+        BIO_set_callback_ex(bio, NULL);
+        BIO_set_callback_arg(bio, NULL);
+    }
     pthread_mutex_unlock(&s->ssl_mu);
     return r;
 }
@@ -242,7 +269,7 @@ static int read_exact_progress(MdStream *s, uint8_t *buf, size_t n,
          * whatever the record layer asked for, with ssl_mu released. */
         if (s->ssl) {
             int err = SSL_ERROR_NONE;
-            int r = ssl_io(s, false, buf + total, n - total, &err);
+            int r = ssl_io(s, false, buf + total, n - total, &err, NULL);
             if (r > 0) {
                 total += (size_t)r;
                 *received = total;
@@ -323,7 +350,8 @@ static int write_exact(MdStream *s, const uint8_t *buf, size_t n,
             /* A retry after WANT_WRITE passes the same buf + total and length,
              * as SSL_write requires: total only moves on success. */
             int err = SSL_ERROR_NONE;
-            int w = ssl_io(s, true, (void *)(buf + total), n - total, &err);
+            int w = ssl_io(s, true, (void *)(buf + total), n - total, &err,
+                           progress_deadline ? deadline_ms : NULL);
             if (w <= 0) {
                 if (err == SSL_ERROR_ZERO_RETURN)
                     return -1;  /* clean TLS close */
@@ -359,9 +387,12 @@ static int write_exact(MdStream *s, const uint8_t *buf, size_t n,
                 return -1;
             }
             total += (size_t)w;
+            if (progress_deadline) {
+                uint64_t now = (uint64_t)md_now_ms();
+                if (now < *deadline_ms) *deadline_ms = now + MD_STREAM_WRITE_STALL_MS;
+            }
         }
         if (write_wait_ms(*deadline_ms, &wait_ms)) return -1;
-        if (progress_deadline) *deadline_ms = (uint64_t)md_now_ms() + MD_STREAM_WRITE_STALL_MS;
     }
     return 0;
 }
@@ -1149,6 +1180,20 @@ int md_stream_limit_send_backlog(MdStream *s) {
 #else
     int size = 256 * 1024;
 #endif
+    int current;
+    socklen_t len = sizeof(current);
+    if (md_socket_getopt(s->fd, SOL_SOCKET, SO_SNDBUF, &current, &len) != 0)
+        return -1;
+#ifdef __linux__
+    int cap = size * 2;
+#else
+    int cap = size;
+#endif
+    /* This is a cap, not a minimum. In particular, Darwin socketpairs can
+     * accept more than the peer's receive high water if we enlarge SO_SNDBUF,
+     * but POLLOUT then waits for that excess to drain before reporting room.
+     * Keep the native socketpair buffers balanced. */
+    if (current <= cap) return 0;
     return md_socket_setopt(s->fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
 }
 
