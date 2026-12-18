@@ -481,6 +481,12 @@ void md_manager_window_review(MdManagerWindow *self,const char *generation,const
     gtk_list_box_select_row(self->navigation,row); navigate(self->navigation,row,self);
     md_manager_access_review(self->access,generation,id);
 }
+void md_manager_window_open_link(MdManagerWindow *self, const char *uri) {
+    if (adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(self))) return;
+    gtk_stack_set_visible_child_name(self->pages, "Hosts");
+    md_manager_hosts_open_link(self->hosts, uri);
+}
+
 void md_manager_window_connect_host(MdManagerWindow *self,const char *path) {
     GtkListBoxRow *row=gtk_list_box_get_row_at_index(self->navigation,2);
     gtk_list_box_select_row(self->navigation,row); navigate(self->navigation,row,self);

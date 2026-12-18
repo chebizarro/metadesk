@@ -2,7 +2,8 @@
 Type=Application
 Name=Metadesk Manager
 Comment=Manage signer accounts and relay setup
-Exec=metadesk-manager
+Exec=metadesk-manager -- %u
+MimeType=x-scheme-handler/metadesk;
 Icon=org.metadesk.Manager
 Terminal=false
 Categories=Network;RemoteAccess;

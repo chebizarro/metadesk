@@ -421,7 +421,20 @@ static NSString *DefaultDiscovery(NSString **hostKey) {
                 sheet.accessory = MDColumn(@[center, MDDetails(@[@[@"Fingerprint", MDKeyValue(fingerprint ?: @"")]])], MDGroupSpacing);
             }
             [sheet addButton:@"Done" role:MDSheetDefault response:NSAlertFirstButtonReturn];
-            [sheet beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) { (void)response; }];
+            if (pixels) {
+                [sheet addButton:@"Copy Connection Link" role:MDSheetOther response:NSAlertSecondButtonReturn];
+                [sheet addButton:@"Copy Host Address" role:MDSheetOther response:NSAlertThirdButtonReturn];
+            }
+            [sheet beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
+                if (!profile || self->_closed) return;
+                NSString *prefix = response == NSAlertSecondButtonReturn ? @MD_HOST_LINK_PREFIX :
+                    response == NSAlertThirdButtonReturn ? @"nostr:" : nil;
+                if (prefix) {
+                    NSPasteboard *clipboard = NSPasteboard.generalPasteboard;
+                    [clipboard clearContents];
+                    [clipboard setString:[prefix stringByAppendingString:profile] forType:NSPasteboardTypeString];
+                }
+            }];
         });
     } });
 }

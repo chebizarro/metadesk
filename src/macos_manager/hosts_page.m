@@ -186,7 +186,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     _relayDraft = @""; _directoryDraft = @""; _query = @"";
 
     /* Connect: an aligned form with its actions in a trailing column. */
-    _address = MDKeyField(@"Host npub, nprofile, public key or NIP-05 name", @"Host");
+    _address = MDKeyField(@"Host npub, connection link or NIP-05 name", @"Host");
     _address.delegate = self; _address.target = self; _address.action = @selector(reviewEntry:);
     _route = MDKeyField(@"Optional IPv4 or IPv6 address", @"Route hint");
     _route.delegate = self;
@@ -844,6 +844,16 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
         }];
     }];
 }
+- (void)openConnectionLink:(NSString *)uri {
+    if (!self.canNavigate || self.sheetWindow.attachedSheet) return;
+    const char *profile = md_identity_profile_input(uri.UTF8String, true);
+    if (!profile) { [self note:@"This is not a valid Metadesk connection link." kind:MDStatusError]; return; }
+    /* As with a paste, let the regular Review action resolve the identity. */
+    [self.sheetWindow makeFirstResponder:nil];
+    _route.stringValue = @"";
+    _address.stringValue = @(profile);
+    [self focusHostEntry:nil];
+}
 - (void)reviewEntry:(id)sender {
     (void)sender;
     if (![self canPerform:_cmd]) return;
@@ -860,11 +870,11 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
         input = MDHostPublic;
     }
     if (input != MDHostPublic && input != MDHostName) {
-        [self note:@"Enter the host’s npub, nprofile, lowercase hex public key or NIP-05 name. An IP address goes in Route hint." kind:MDStatusError]; return;
+        [self note:@"Enter the host’s connection link, public key or NIP-05 name. An IP address goes in Route hint." kind:MDStatusError]; return;
     }
-    NSString *route = MDHostTrim(_route.stringValue);
+    NSString *route = fromImage ? @"" : MDHostTrim(_route.stringValue);
     if (!MDHostRouteValid(route)) { [self note:@"The route hint must be an IPv4 or IPv6 address, or empty." kind:MDStatusError]; return; }
-    if (fromImage) _address.stringValue = MDHostTrim(address);
+    if (fromImage) { _address.stringValue = address; _route.stringValue = @""; }
     [self resolve:address route:route];
 }
 - (void)scanQR:(id)sender {
