@@ -416,6 +416,14 @@ Phases ship independently. All items are filed in beads under the epic `md-84ok`
 
 "Q1" in Depends on refers to the open question in §8.
 
+**Status on 2026-12-18 (branch `hardening`).** Built item by item in separate worktrees and merged after each item's tests passed on the merged tree.
+
+- **Merged:** P0.1, P0.3, P1.1, P1.2, P1.3, P1.4, P2.1, P2.2, P2.3, P2.4, P3.1, P3.2, P3.5, P4.1, P4.2, P4.3, P5.1, P5.2, P6.1, P6.2, P6.3, P6.4, P7.
+- **P0.2:** the separate fails-first run on unpatched code was not done; the lockout case is covered by the limit-filling tests merged with P1.3.
+- **Not started (all need changes in the nostrc repository first):** P3.3a, P3.3b, P3.4, P5.3a, P5.3b, P5.4, P6.5.
+- **Deviations from this plan in the merged code:** Darwin caps the send buffer at 128 KiB, not 256 KiB (§4A); the presence subscription's recovery re-issue carries the SDK's `since` window of two days plus five minutes, which loses no fresh query (§4E1, `md-84ok.22`); the per-host **Check availability** action is not offered for remote or possibly interactive signers (§4E1); the host has no retry around bridge creation at startup (§4D).
+- **Checks still open:** a second local Windows user against the management pipe (P6.2); the native GTK Manager on a Linux desktop (hosted Linux CI builds and tests it); the opt-in Linux access e2e (P0.3); the receive-silence rule with frames that take longer than 6 s to arrive (`md-84ok.23`); hosted macOS CI fails one test that also fails before this work (`md-yuvn`).
+
 | # | Work item | Bead | Goal | Done when | Key files | Depends on | Size |
 |---|---|---|---|---|---|---|---|
 | P0.1 | Red: saturated send | `md-84ok.1` | Reproduce or refute the stall | `should_fail` test fails on baseline with the sender proven at `WANT_WRITE`, or the hypothesis is recorded as disproved | `tests/direct_ip_session.py`, `tests/test_stream.c` | none | S |
