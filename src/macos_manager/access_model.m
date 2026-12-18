@@ -66,6 +66,9 @@ NSDictionary *MDParseHostFrame(NSData *data) {
     if (j[@"host"]) {
         NSDictionary *h = j[@"host"];
         if (!Dict(h) || !Bool(h[@"managed"]) || !Uint(h[@"pid"], INT_MAX) || !Str(h[@"mode"], 32) || !Str(h[@"state"], 32)) return nil;
+        if (h[@"discovery_revision"] && (!Uint(h[@"discovery_revision"], 9007199254740991.0) ||
+            !Bool(h[@"public_announcement_enabled"]) ||
+            ![@[@"off", @"off_unsaved", @"unavailable", @"published"] containsObject:h[@"public_announcement_status"] ?: NSNull.null])) return nil;
     }
     return j;
 }
@@ -143,6 +146,16 @@ NSDictionary *MDPolicyCommand(NSDictionary *s, NSDictionary *p, NSDictionary *c,
     if (!remove) j[@"caps"] = @(caps);
     return j;
 }
+NSDictionary *MDPublicAnnouncementCommand(NSDictionary *s, BOOL enabled) {
+    NSDictionary *h = s[@"host"];
+    if (!Dict(h) || !Uint(h[@"discovery_revision"], 9007199254740991.0) ||
+        ![h[@"discovery_revision"] unsignedLongLongValue]) return nil;
+    NSMutableDictionary *j = Mutation(s, @"host.set_discovery");
+    [j removeObjectForKey:@"revision"];
+    j[@"discovery_revision"] = h[@"discovery_revision"];
+    j[@"public_announcement_enabled"] = @(enabled);
+    return j;
+}
 NSDictionary *MDKickCommand(NSDictionary *s, NSDictionary *session) {
     if (!Dict(session) || ![s[@"session"] isEqual:session] || [session[@"revoked"] boolValue]) return nil;
     NSMutableDictionary *j = Mutation(s, @"session.kick"); j[@"session_id"] = session[@"session_id"]; return j;
@@ -215,11 +228,21 @@ static NSString *Failure(NSString *error) {
     if (!j || (_snapshot && ![j[@"generation"] isEqual:_snapshot[@"generation"]])) {
         [self fail:@"Host reply invalid or host restarted. Reconnect before making decisions."]; return NO;
     }
-    if (!_snapshot || Rev(j) >= Rev(_snapshot)) {
-        NSMutableDictionary *s = [j mutableCopy];
-        /* Command success is not the availability of the snapshot it carries. */
-        s[@"ok"] = @YES; _snapshot = s;
+    BOOL newAccess = !_snapshot || Rev(j) >= Rev(_snapshot);
+    NSDictionary *incoming = j[@"host"], *current = _snapshot[@"host"];
+    unsigned long long revision = [incoming[@"discovery_revision"] unsignedLongLongValue];
+    unsigned long long previous = [current[@"discovery_revision"] unsignedLongLongValue];
+    NSMutableDictionary *s = [(newAccess ? j : _snapshot) mutableCopy];
+    if ((newAccess && previous > revision) || (!newAccess && revision > previous)) {
+        NSMutableDictionary *host = [s[@"host"] mutableCopy];
+        NSDictionary *newest = newAccess ? current : incoming;
+        for (NSString *key in @[@"discovery_revision", @"public_announcement_enabled", @"public_announcement_status"])
+            host[key] = newest[key];
+        if (host) s[@"host"] = host;
     }
+    /* Command success is not the availability of the snapshot it carries. */
+    s[@"ok"] = @YES;
+    _snapshot = s;
     return YES;
 }
 - (void)fetchPolicy {
@@ -316,7 +339,9 @@ static NSString *Failure(NSString *error) {
         if (self->_closed || !self->_snapshot || self->_busy || self->_activeEpoch != atomic_load(&self->_requestedEpoch)) return;
         NSString *method = command[@"method"];
         BOOL list = [method isEqual:@"access.list"], permissions = [method isEqual:@"host.permissions"];
-        BOOL valid = list || permissions || ([command[@"generation"] isEqual:self->_snapshot[@"generation"]] && Rev(command) == Rev(self->_snapshot));
+        BOOL discovery = [method isEqual:@"host.set_discovery"];
+        BOOL valid = list || permissions || ([command[@"generation"] isEqual:self->_snapshot[@"generation"]] &&
+            (discovery || Rev(command) == Rev(self->_snapshot)));
         if (valid && [method isEqual:@"requests.decide"]) {
             NSString *token = [NSString stringWithFormat:@"%@/%@", command[@"generation"], command[@"request_id"]];
             NSTimeInterval now = NSDate.date.timeIntervalSince1970;
@@ -333,7 +358,9 @@ static NSString *Failure(NSString *error) {
                 [method isEqual:@"access.remove"],nil)];
         }
         if (valid && [method isEqual:@"session.kick"]) valid = [command isEqual:MDKickCommand(self->_snapshot,self->_snapshot[@"session"])];
-        if (![@[@"access.list",@"access.set",@"access.remove",@"host.permissions",@"requests.decide",@"session.kick"] containsObject:method ?: NSNull.null]) valid=NO;
+        if (valid && discovery) valid = Bool(command[@"public_announcement_enabled"]) &&
+            [command isEqual:MDPublicAnnouncementCommand(self->_snapshot,[command[@"public_announcement_enabled"] boolValue])];
+        if (![@[@"access.list",@"access.set",@"access.remove",@"host.permissions",@"requests.decide",@"session.kick",@"host.set_discovery"] containsObject:method ?: NSNull.null]) valid=NO;
         if (!valid) { self->_status = Failure(@"conflict"); [self emit]; return; }
         self->_busy = YES; [self emit];
         if (list) {

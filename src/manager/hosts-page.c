@@ -5,6 +5,7 @@
 #endif
 #include "launch.h"
 #include "managed_store_controller.h"
+#include "host_presence.h"
 #include "model.h"
 #include "md_time.h"
 #include "session.h"
@@ -21,7 +22,7 @@ static const char *const coordinates[NDOCS] = {MD_STORE_HOSTS, MD_STORE_MANAGEME
 typedef struct { char revision[65]; json_t *winner, *draft; MdStoreResult status; MdStoreSync sync; gboolean review_ready; } Doc;
 typedef struct { Doc doc[NDOCS]; json_t *recents; GHashTable *tags; gboolean store; } View;
 typedef enum {
-    CONFIGURE, START_SYNC, READ, RESOLVE, EDIT, RETRY, RECORD, IMPORT, EXPORT, CLOSE,
+    CONFIGURE, START_SYNC, READ, RESOLVE, BROWSE_ANNOUNCEMENTS, EDIT, RETRY, RECORD, IMPORT, EXPORT, CLOSE,
 #ifdef MD_HAVE_MANAGER_QR
     SCAN,
 #endif
@@ -38,6 +39,7 @@ typedef struct {
     GError *error;
     View *view;
     MdIdentity identity;
+    MdPublicHosts *announcements;
     MdResolveResult resolution;
     char review_hosts[65], review_meta[65];
     gboolean action_ok;
@@ -81,6 +83,7 @@ static void start(Hosts *, Job *);
 static void render(Hosts *);
 static void present_review(Hosts *, const Job *);
 static void present_import(Hosts *, const char *);
+static void present_announcements(Hosts *, const MdPublicHosts *);
 static void kick(Hosts *);
 static gboolean member_set(json_t *, const char *, gboolean);
 
@@ -111,6 +114,7 @@ static void free_edit(gpointer data) {
 }
 static void free_job(gpointer data) {
     Job *j = data;
+    g_free(j->announcements);
     g_free(j->directory); g_free(j->key); g_strfreev(j->relays);
     g_free(j->address); g_free(j->route); g_free(j->coordinate);
     g_clear_object(&j->file); g_clear_error(&j->error);
@@ -231,6 +235,16 @@ static void work(GTask *task, gpointer source, gpointer data, GCancellable *canc
         md_relay_plan_clear(&plan);
         break;
     }
+    case BROWSE_ANNOUNCEMENTS: {
+        MdRelayPlan plan = {0};
+        gboolean valid = TRUE;
+        for (size_t i = 0; j->relays && j->relays[i] && valid; ++i)
+            valid = md_relay_plan_add(&plan, j->relays[i], MD_RELAY_CONFIGURED);
+        j->announcements = g_new0(MdPublicHosts,1);
+        if (valid) md_host_announcement_browse(&plan, j->key, j->announcements);
+        md_relay_plan_clear(&plan);
+        break;
+    }
     case RESOLVE:
         j->resolution = md_identity_resolve(j->address, NULL, &j->identity);
         break;
@@ -337,6 +351,7 @@ static void completed(GObject *source, GAsyncResult *result, gpointer unused) {
         if (j->action == EDIT || j->action == RETRY) gtk_label_set_text(p->error, store_error(j->result));
         render(p);
         if (j->action == RESOLVE) present_review(p, j);
+        if (j->action == BROWSE_ANNOUNCEMENTS) present_announcements(p, j->announcements);
         if (j->action == IMPORT) {
             if (j->exchange) present_import(p, j->exchange);
             else gtk_label_set_text(p->error, j->error ? j->error->message : "This file is not a supported metadesk-hosts/1 address book");
@@ -923,6 +938,44 @@ static void review_entry(GtkWidget *widget, gpointer data) {
     if (reject_secret(p, GTK_EDITABLE(p->address)) || reject_secret(p, GTK_EDITABLE(p->route))) return;
     resolve(p, gtk_editable_get_text(GTK_EDITABLE(p->address)), gtk_editable_get_text(GTK_EDITABLE(p->route)));
 }
+static void present_announcements(Hosts *p, const MdPublicHosts *result) {
+    GString *text = g_string_new(NULL);
+    time_t now = time(NULL);
+    for (size_t i = 0; result && i < result->count; ++i) {
+        const MdPublicHost *host = &result->hosts[i];
+        gint64 expires = host->created_at + MD_HOST_ANNOUNCEMENT_TTL;
+        if (expires <= now) continue;
+        g_autoptr(GDateTime) end = g_date_time_new_from_unix_local(expires);
+        g_autofree char *stamp = end ? g_date_time_format(end,"%X") : NULL;
+        g_string_append_printf(text,"%s%s\nExpires at %s\n",text->len ? "\n" : "",host->author,stamp ? stamp : "—");
+    }
+    const char *detail = !result || !result->requested ? "Configure address book relays to browse." :
+        result->complete < result->requested ? "Some relays did not finish the query. Results may be incomplete." :
+        !text->len ? "No unexpired announcement found on these relays. Host availability is unknown." :
+        "These host accounts were publicly announced. An announcement does not confirm that a host is connectable.";
+    AdwAlertDialog *dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new("Public Announcements",detail));
+    if (text->len) {
+        GtkWidget *scroll = gtk_scrolled_window_new();
+        gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll),280);
+        gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll),TRUE);
+        GtkWidget *list = label(text->str);
+        gtk_label_set_selectable(GTK_LABEL(list),TRUE);
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll),list);
+        adw_alert_dialog_set_extra_child(dialog,scroll);
+    }
+    g_string_free(text,TRUE);
+    adw_alert_dialog_add_response(dialog,"close","_Close");
+    adw_dialog_present(ADW_DIALOG(dialog),p->page);
+}
+static void browse_announcements(GtkWidget *button, gpointer data) {
+    Hosts *p = data;
+    if (p->busy) return;
+    Job *j = g_new0(Job,1);
+    j->action = BROWSE_ANNOUNCEMENTS;
+    j->key = g_strdup(g_object_get_data(G_OBJECT(button),"host-key"));
+    j->relays = g_strdupv(p->relays);
+    start(p,j);
+}
 static void review_saved(GtkWidget *button, gpointer data) {
     Hosts *p = data;
     const char *key = g_object_get_data(G_OBJECT(button), "host-key");
@@ -1055,6 +1108,13 @@ static void add_host_row(Hosts *p, GtkListBox *list, const char *key, const char
     adw_action_row_add_suffix(row, connect);
     adw_action_row_set_activatable_widget(row, connect);
     if (list == p->saved) {
+        GtkWidget *announcement = gtk_button_new_from_icon_name("network-workgroup-symbolic");
+        gtk_widget_set_valign(announcement,GTK_ALIGN_CENTER);
+        gtk_widget_set_tooltip_text(announcement,"Check Public Announcement");
+        gtk_accessible_update_property(GTK_ACCESSIBLE(announcement),GTK_ACCESSIBLE_PROPERTY_LABEL,"Check Public Announcement",-1);
+        g_object_set_data_full(G_OBJECT(announcement),"host-key",g_strdup(key),g_free);
+        g_signal_connect(announcement,"clicked",G_CALLBACK(browse_announcements),p);
+        adw_action_row_add_suffix(row,announcement);
         GtkWidget *edit = gtk_button_new_from_icon_name("document-edit-symbolic");
         gtk_widget_set_valign(edit, GTK_ALIGN_CENTER);
         gtk_widget_set_tooltip_text(edit, "Edit Saved Host");
@@ -1624,6 +1684,7 @@ GtkWidget *md_manager_hosts_page_new(void) {
     p->tag_filter = entry(p, "Filter by _tag", "Tag label", 64);
     g_signal_connect(p->tag_filter, "changed", G_CALLBACK(search_changed), p);
     p->saved = section(p, "Saved Hosts");
+    gtk_box_append(p->content,button("Browse Public _Announcements…",G_CALLBACK(browse_announcements),p));
     p->import_button = GTK_BUTTON(button("_Import Hosts…", G_CALLBACK(import_clicked), p));
     gtk_box_append(p->content, GTK_WIDGET(p->import_button));
     p->export_button = GTK_BUTTON(button("_Export Hosts…", G_CALLBACK(export_clicked), p));

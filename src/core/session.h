@@ -41,10 +41,11 @@ typedef enum {
 } MdTreeFormat;
 
 /* Default keepalive interval in milliseconds */
-#define MD_SESSION_KEEPALIVE_DEFAULT_MS 5000
+#define MD_SESSION_KEEPALIVE_DEFAULT_MS 1000
 
-/* Timeout multiplier: session is dead after this many missed keepalives */
-#define MD_SESSION_KEEPALIVE_TIMEOUT_MULT 3
+/* Silence is time since the last inbound packet, not a missed-ping counter. */
+#define MD_SESSION_KEEPALIVE_TIMEOUT_MULT 6
+#define MD_SESSION_SILENCE_MS (MD_SESSION_KEEPALIVE_DEFAULT_MS * MD_SESSION_KEEPALIVE_TIMEOUT_MULT)
 
 /* Session context */
 typedef struct {
@@ -91,7 +92,7 @@ bool md_session_on_ping(MdSession *s, uint64_t timestamp_ms);
  * stream binds so a peer that never answers is also detected. */
 void md_session_on_pong(MdSession *s, uint64_t timestamp_ms);
 
-/* True once an ACTIVE session has heard nothing from its peer for more than
+/* True once an ACTIVE session has heard nothing from its peer for at least
  * keepalive_ms * MD_SESSION_KEEPALIVE_TIMEOUT_MULT; the caller must then
  * treat the connection as lost (a silent partition sends no FIN/RST). */
 bool md_session_is_timed_out(const MdSession *s, uint64_t now_ms);

@@ -1,0 +1,48 @@
+#ifndef MD_HOST_PRESENCE_H
+#define MD_HOST_PRESENCE_H
+
+#include "nostr.h"
+
+/* Proposed Metadesk kind, not reserved in the NIP registry. */
+enum { MD_HOST_ANNOUNCEMENT_KIND = 37474 };
+#define MD_HOST_ANNOUNCEMENT_D "metadesk-host-presence"
+#define MD_HOST_ANNOUNCEMENT_REFRESH 60
+#define MD_HOST_ANNOUNCEMENT_TTL 180
+#define MD_HOST_ANNOUNCEMENT_SKEW 30
+
+NostrEvent *md_host_announcement_event(const char *author, int64_t now);
+bool md_host_announcement_valid(const NostrEvent *ev, int64_t now);
+
+#define MD_HOST_ANNOUNCEMENT_LIMIT 64
+
+typedef struct {
+    char author[65], id[65];
+    int64_t created_at;
+} MdPublicHost;
+
+typedef struct {
+    MdPublicHost hosts[MD_HOST_ANNOUNCEMENT_LIMIT];
+    size_t count, complete, requested;
+} MdPublicHosts;
+
+/* Explicit, read-only history browse. No signer, no relay hints, no dialing
+ * discovered hosts. Optional author is a full hex key, never a prefix. */
+void md_host_announcement_browse(const MdRelayPlan *configured, const char *author,
+    MdPublicHosts *out);
+
+typedef struct MdHostAnnouncement MdHostAnnouncement;
+typedef struct {
+    bool enabled;
+    uint64_t revision;
+    const char *status;
+} MdHostAnnouncementState;
+
+MdHostAnnouncement *md_host_announcement_start(MdNostr *, MdAccountBinding *,
+    bool configured_relays, void (*changed)(void *), void *data);
+/* Interrupt scheduling and active work without invalidating IPC snapshots. */
+void md_host_announcement_shutdown(MdHostAnnouncement *);
+void md_host_announcement_stop(MdHostAnnouncement *);
+MdHostAnnouncementState md_host_announcement_state(MdHostAnnouncement *);
+/* NULL on success; otherwise an IPC error code. */
+const char *md_host_announcement_set(MdHostAnnouncement *, uint64_t revision, bool enabled);
+#endif

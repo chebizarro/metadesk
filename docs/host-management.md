@@ -102,10 +102,10 @@ needed to manage a running host. Syntax errors exit 2, operational/conflict erro
 exit 1, success exits 0. List output is JSON, including the coherent requests and
 session snapshot, not a plaintext token or a promise against later mutations.
 
-The Unix host attempts a management listener even in allowlist-only mode, so
+The host attempts a management listener even in allowlist-only mode, so
 sessions can be listed/kicked. If the default runtime endpoint is unsafe or
 unavailable, allowlist-only hosting warns and continues without management;
-`--attended` or explicit `--management-socket` instead makes this startup error
+`--managed`, `--attended` or explicit `--management-socket` instead makes this startup error
 fatal. No attended inbox is exposed without a working authenticated endpoint.
 
 ### Endpoint and peer trust
@@ -127,18 +127,60 @@ fatal. No attended inbox is exposed without a working authenticated endpoint.
 - No TCP listener, remote management command, key import, signer operation,
   arbitrary event publishing, or generic RPC forwarding exists here. Same-user
   native processes are inside this trust boundary, not sandboxed from each other.
-- Windows: `session`/`requests` CLI and `--attended`/`--management-socket` return
-  clear unsupported errors. Allowlist-only hosting is unchanged. Owner-only
-  named-pipe DACL and client-SID verification are tracked in **md-wmo6**; no
-  permissive pipe or TCP fallback is provided.
+- Windows: `\\.\pipe\metadesk-host-<user_sid>-<host_hex>` is the default. With
+  `--management-socket` or `--socket`, supply a local `\\.\pipe\NAME` (one
+  component, ASCII letters, digits, hyphens, underscores or dots). UNC network
+  pipe paths are not accepted. The server claims the first instance exclusively,
+  exposes eight byte-mode instances with a user-only DACL, and rejects network
+  clients in the kernel. Before dispatch it verifies the SID attached to the
+  first request by impersonating only to query the token, then reverting. The
+  CLI checks the server process token's user SID before writing. There is no
+  permissive pipe or TCP fallback.
+
+## Public announcement
+
+Public announcement is off for every host account until its owner enables it.
+Start the host with a saved host role and explicit `--relay` URLs. On the
+GTK Manager’s **Access** page or the macOS Manager’s **This Computer** page,
+connect to that local host and turn on **Public Announcement**. This setting
+is local to the host account; it is not synced or exported with saved hosts.
+
+The host publishes only to configured relays that advertise NIP-40 in their
+NIP-11 document. **Publicly announced** requires a relay’s positive publish
+acknowledgment. While serving live requests, the host refreshes the announcement
+every minute with a three-minute expiration. This reveals the host account and
+approximate uptime, but no client identities or access policy. Turning it off
+stops future sends; relays or other observers may retain earlier copies.
+
+Use **Browse Public Announcements** on the Hosts page to query the configured
+address-book relays. On a saved host, **Check Public Announcement** limits the
+query to that account. These are read-only observations: a public announcement
+neither grants access nor confirms a connection will succeed. No result means
+availability is unknown.
+
+The same-user `host.set_discovery` command accepts `public_announcement_enabled`
+(boolean), the current snapshot `generation`, and `host.discovery_revision`
+as `discovery_revision`. Discovery has its own revision so unrelated access
+changes cannot invalidate a settings edit. Revision zero means the running
+host does not provide announcement settings. If turning off fails to save,
+publication stops for this process but the previous setting may still be on disk.
+Retry turning it off before restarting the host.
 
 ## Version-1 wire protocol (for md-a9f2)
 
-AF_UNIX stream, UTF-8 JSON terminated by one LF. One command per connection;
-ordinary commands receive one response then EOF. Requests and responses are
-bounded to 8192 bytes. Invalid, duplicate/unknown fields, unsupported versions,
-nonintegral/negative/unsafe revisions, invalid exact capability masks and
-unsupported methods fail. At most eight peers run concurrently; incomplete reads
+AF_UNIX stream or Windows byte-mode pipe, UTF-8 JSON terminated by one LF.
+One command per connection. Ordinary commands receive one response, followed by
+EOF on Unix. On Windows close the client handle after reading the reply line
+rather than waiting for EOF (the server bounds this wait to five seconds and
+does not flush on stop). Requests are bounded to 8192 bytes and clients bound
+replies to 40 KiB to accommodate local deny records.
+
+Requests with invalid, duplicate, or unknown fields, unsupported versions,
+nonintegral/negative/unsafe revisions, invalid exact capability masks, or
+unsupported methods fail. Response readers must accept unknown optional members,
+including in `host`, without changing how they interpret existing fields.
+`v` identifies the wire schema, not state freshness. At most eight peers run
+concurrently; incomplete reads
 and blocked writes have five-second failure deadlines. These deadlines never
 mean successful relay history or successful publication.
 
@@ -165,12 +207,15 @@ teardown was requested; it is not an assertion that OS cleanup already finished.
 After teardown the session becomes null. No stream token is exposed.
 
 Subscribe installs its observer before taking the first snapshot, then sends a
-new full snapshot whenever revision changes or a pending request expires. It is
-server-output-only: client EOF, half-close or extra input ends it. A private
-notification pipe wakes the worker; it does not poll state or relays. Idle peer
-EOF releases the worker without needing another mutation. Revisions strictly
-increase within a generation, but can skip because intermediate states are
-coalesced. Every event is already a **complete reconciliation snapshot**, not a
+new full snapshot whenever the access `revision` or an independent state
+revision (such as `host.discovery_revision`) changes, or a pending request
+expires. It is server-output-only: client EOF, Unix half-close, or extra input
+ends it. A private notification pipe on Unix or event on Windows wakes the
+worker; it does not poll state or relays. Idle peer EOF releases the worker
+without needing another mutation. Each state revision increases within a
+generation when its own state changes, but can skip because intermediate states
+are coalesced. Consecutive snapshots may have the same access `revision` when
+only discovery changes. Every event is a **complete reconciliation snapshot**, not a
 delta; consumers need not reconstruct skipped changes. A new connection starts
 with a full snapshot, so no subscribe/snapshot race is required. If a separate
 snapshot is desired, subscribe first. Host generation changes require discarding
@@ -217,6 +262,14 @@ and deliberately mismatched expected UID (without changing process privileges),
 invalid descriptors, private paths, active-path/symlink/unsafe-parent rejection,
 idle subscription EOF reclamation and socket cleanup. It is not an actual
 cross-UID login test or Windows SID qualification.
+
+On Windows, `Windows management pipe` checks same-owner calls and subscriptions,
+rejection of an anonymous open and an anonymous-SQOS writer, duplicate-process
+startup, and overlapped I/O cancellation. Anonymous denial does not substitute
+for a second authenticated local account. `Windows management pipe rejects SMB`
+requires a same-DACL SMB positive control (and skips if SMB is unavailable).
+`Windows host/client loopback recovery` also exercises the real CLI's management
+kick and fresh authenticated reconnect without a desktop.
 
 `attended real host client private relay` launches real binaries on this Mac
 (and Linux), throwaway host/client roles, NIP-5F signers with real cryptography,

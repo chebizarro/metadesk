@@ -1672,12 +1672,12 @@ static void test_relay_rebind(const char *url) {
     const char *host_pk = md_nostr_get_npub(host);
     MdAgentConfig cfg = {.tree_format = MD_TREE_FORMAT_COMPACT};
     MdAgent *agent = NULL;
-    MdSessionRequest first = {0}; MdSessionAccept old_accept = {0};
+    MdSessionRequest first = {0}, successor = {0}; MdSessionAccept old_accept = {0};
     for (unsigned round = 0; round < 3; round++) {
         NextSession next = {.ctx = &ctx, .nostr = host, .agent = &agent, .cfg = &cfg};
         pthread_t thread;
         MD_CHECK(pthread_create(&thread, NULL, next_session_thread, &next) == 0);
-        if (round == 1) {
+        if (round == 2) {
             /* Membership permits delivery, but current --no-input policy
              * grants none of this request. Drop it, then keep listening. */
             MdSessionRequest denied = {.capabilities = MD_CAP_INPUT};
@@ -1690,35 +1690,64 @@ static void test_relay_rebind(const char *url) {
             MD_CHECK(bad && md_nostr_send_session_request(client, host_pk, bad) == 0);
             free(bad);
             MD_CHECK(hist_wait(&hp, &hp.host_live, live_before + 1));
-            MD_CHECK(!host_has_request(&ctx));
+            MdHostAccessSnapshot idle;
+            md_host_access_snapshot(&access, time(NULL), &idle);
+            MD_CHECK(!idle.occupied);
             MD_CHECK(atomic_load(&reject_calls) == replies_before);
         }
         MdSessionRequest req = {.capabilities = MD_CAP_VIDEO,
                                 .tree_format = round == 1 ? MD_TREE_FORMAT_JSON : MD_TREE_FORMAT_COMPACT};
-        MD_CHECK(md_session_request_prepare(&req, (int64_t)time(NULL), 30) == 0);
-        if (!round) first = req;
-        pthread_mutex_lock(&cp.mu);
-        cp.req = req; cp.armed = true;
-        pthread_mutex_unlock(&cp.mu);
-        char *json = md_session_request_to_json(&req);
-        MD_CHECK(json && md_nostr_send_session_request(client, host_pk, json) == 0);
-        free(json);
+        char *json;
+        if (round == 1) req = successor; /* the only request was sent before host loss */
+        else {
+            MD_CHECK(md_session_request_prepare(&req, (int64_t)time(NULL), 30) == 0);
+            if (!round) first = req;
+            pthread_mutex_lock(&cp.mu);
+            cp.req = req; cp.armed = true;
+            pthread_mutex_unlock(&cp.mu);
+            json = md_session_request_to_json(&req);
+            MD_CHECK(json && md_nostr_send_session_request(client, host_pk, json) == 0);
+            free(json);
+        }
         MD_CHECK(pthread_join(thread, NULL) == 0 && next.result == 0);
         MD_CHECK(hist_wait(&cp, &cp.matched, round + 1));
         MD_CHECK(session.tree_format == req.tree_format && cfg.tree_format == req.tree_format);
         if (!round) old_accept = cp.accepted;
         if (round) {
+            MD_CHECK(strcmp(req.request_id, first.request_id));
+            MD_CHECK(strcmp(cp.accepted.session_id, old_accept.session_id));
             MD_CHECK(strcmp(cp.accepted.stream_token, old_accept.stream_token));
             Pair old = pair(); send_proof(old, &old_accept);
             MD_CHECK(host_bind_candidate(&ctx, old.host) < 0);
             closed(old); destroy_pair(old);
             MD_CHECK(session.state == MD_SESSION_NEGOTIATING);
         }
-        Pair p = pair(); send_proof(p, &cp.accepted);
-        MD_CHECK(host_bind_candidate(&ctx, p.host) == 0);
+        Pair p = pair(), downstream = {0};
         MdPacketHeader hdr; uint8_t *payload = NULL;
-        MD_CHECK(md_stream_recv(p.peer, &hdr, &payload, 1000) == 0);
-        MD_CHECK(hdr.type == MD_PKT_SESSION_INFO);
+        if (!round) {
+            /* Split the framed link at a controllable proxy. The victim's
+             * bind and ACK really cross both legs before the cut below. */
+            downstream = pair();
+            send_proof(downstream, &cp.accepted);
+            MD_CHECK(!md_stream_recv(downstream.host, &hdr, &payload, 1000));
+            MD_CHECK(!md_stream_send(p.peer, hdr.type, hdr.sequence, payload, hdr.payload_len));
+            free(payload);
+            payload = NULL;
+        } else send_proof(p, &cp.accepted);
+        MD_CHECK(host_bind_candidate(&ctx, p.host) == 0);
+        MD_CHECK(!md_stream_recv(p.peer, &hdr, &payload, 1000));
+        if (!round) {
+            MD_CHECK(!md_stream_send(downstream.host, hdr.type, hdr.sequence, payload, hdr.payload_len));
+            free(payload);
+            payload = NULL;
+            MD_CHECK(!md_stream_recv(downstream.peer, &hdr, &payload, 1000));
+        }
+        MD_CHECK(hdr.type == MD_PKT_SESSION_INFO && hdr.payload_len < MD_SESSION_JSON_MAX);
+        char ack_json[MD_SESSION_JSON_MAX + 1];
+        memcpy(ack_json, payload, hdr.payload_len); ack_json[hdr.payload_len] = '\0';
+        MdSessionAccept acked;
+        MD_CHECK(!md_session_accept_from_json(ack_json, &acked) && !acked.stream_token[0]);
+        MD_CHECK(!strcmp(acked.session_id, cp.accepted.session_id) && acked.granted == cp.accepted.granted);
         free(payload);
         MD_CHECK(host_start_writer(&ctx, p.host) == 0);
         /* Exercise the production capture-to-stream gate on each grant. */
@@ -1730,7 +1759,30 @@ static void test_relay_rebind(const char *url) {
         MD_CHECK(md_stream_recv(p.peer, &hdr, &payload, 1000) == 0);
         MD_CHECK(hdr.type == MD_PKT_VIDEO_FRAME && hdr.payload_len == sizeof(bytes));
         MD_CHECK(!memcmp(bytes, payload, sizeof(bytes))); free(payload);
+        payload = NULL;
         if (!round) {
+            /* Split-link fault: only the downstream leg sees EOF. The old
+             * host leg remains open. Stage ingress at the delivery barrier
+             * before arming its silence watchdog; no timing race between
+             * network publication and expiry is needed to exercise HELD. */
+            md_stream_close(downstream.host);
+            MD_CHECK(md_stream_recv(downstream.peer, &hdr, &payload, 1000) < 0);
+            destroy_pair(downstream);
+            MD_CHECK(md_stream_is_connected(p.host));
+            pthread_mutex_lock(&hp.mu);
+            unsigned received = hp.host_live + 1;
+            pthread_mutex_unlock(&hp.mu);
+            successor = (MdSessionRequest){.capabilities = MD_CAP_VIDEO, .tree_format = MD_TREE_FORMAT_JSON};
+            MD_CHECK(!md_session_request_prepare(&successor, time(NULL), 60));
+            json = md_session_request_to_json(&successor);
+            MD_CHECK(json && !md_nostr_send_session_request(client, host_pk, json));
+            free(json);
+            MD_CHECK(hist_wait(&hp, &hp.host_live, received));
+            MD_CHECK(md_host_access_valid(&access, req.request_id));
+            pthread_mutex_lock(&cp.mu);
+            MD_CHECK(cp.matched == 1);
+            pthread_mutex_unlock(&cp.mu);
+
             MdSessionRequest busy = {.capabilities = MD_CAP_VIDEO};
             MD_CHECK(!md_session_request_prepare(&busy, time(NULL), 30));
             pthread_mutex_lock(&cp.mu);
@@ -1744,13 +1796,33 @@ static void test_relay_rebind(const char *url) {
             MD_CHECK(!strcmp(cp.rejection_reason, "busy"));
             pthread_mutex_unlock(&cp.mu);
             MD_CHECK(md_host_access_valid(&access, req.request_id));
+            /* Restore correlation to the held request before owner teardown. */
+            pthread_mutex_lock(&cp.mu);
+            cp.req = successor; cp.armed = true;
+            pthread_mutex_unlock(&cp.mu);
+            MD_CHECK(!md_stream_start_liveness(p.host));
+            /* Only a partial frame arrives; it cannot renew the deadline. */
+            uint8_t partial = MD_PROTOCOL_VERSION;
+            MD_CHECK(md_socket_send(md_stream_get_fd(p.peer), &partial, 1, 0) == 1);
+            MD_CHECK(md_stream_recv(p.host, &hdr, &payload, 15000) < 0);
+            MD_CHECK(md_stream_silence_expired(p.host));
+        } else {
+            if (round == 2) {
+                /* Abortive close on this plaintext fixture leg sends RST. */
+                struct linger abortive = {.l_onoff = 1, .l_linger = 0};
+                MD_CHECK(!md_socket_setopt(md_stream_get_fd(p.peer), SOL_SOCKET, SO_LINGER,
+                                           &abortive, sizeof(abortive)));
+                md_stream_destroy(p.peer);
+                p.peer = NULL;
+            } else md_stream_close(p.peer);
+            MD_CHECK(md_stream_recv(p.host, &hdr, &payload, 1000) < 0);
         }
-        md_stream_close(p.peer);
-        payload = NULL;
-        MD_CHECK(md_stream_recv(p.host, &hdr, &payload, 1000) < 0); free(payload);
+        free(payload);
         host_finish_client(&ctx, p.host);
         md_stream_destroy(p.peer);
-        MD_CHECK(!ctx.client && !host_has_request(&ctx) && !session.stream_token[0]);
+        MD_CHECK(!ctx.client && !session.stream_token[0]);
+        if (!round) continue; /* next iteration must bind the held successor */
+        MD_CHECK(!host_has_request(&ctx));
         /* A new authenticated rumor can carry the same request ID. Vary
          * insignificant JSON whitespace so this exercises the admission
          * ledger, not the bridge's rumor-ID deduplication. */
@@ -1971,7 +2043,6 @@ static void test_quality_control(void) {
 /* Framed application fixture behind an encrypted-byte proxy. The payload
  * stands in for two large IDRs; no codec or desktop is needed in this gate. */
 #define SLOW_FRAME_BYTES (512u * 1024u)
-#define SLOW_RX_LIMIT_MS 6000u
 
 static MdSocket slow_accept(void *arg, uint32_t timeout_ms, char *peer, size_t peer_len) {
     (void)timeout_ms; (void)peer; (void)peer_len;
@@ -1996,7 +2067,8 @@ static void test_slow_host(MdSocket fd) {
     HostCtx ctx = context(&s);
     track_slow_write = true;
     if (!stream || pthread_mutex_init(&ctx.client_mu, NULL) ||
-        host_bind_candidate(&ctx, stream) || host_start_writer(&ctx, stream)) abort();
+        host_bind_candidate(&ctx, stream) || md_stream_start_liveness(stream) ||
+        host_start_writer(&ctx, stream)) abort();
     uint8_t *frame = malloc(SLOW_FRAME_BYTES);
     if (!frame) abort();
     for (int i = 1; i <= 2; i++) {
@@ -2005,7 +2077,7 @@ static void test_slow_host(MdSocket fd) {
         on_encoded(&pkt, &ctx);
     }
     free(frame);
-    uint64_t last_ping = md_now_ms(), last_rx = last_ping, end = last_ping + 18000;
+    uint64_t last_ping = md_now_ms(), end = last_ping + 18000;
     unsigned pongs = 0, requests = 0;
     bool eof = false;
     while (md_now_ms() < (int64_t)end && md_stream_is_connected(stream)) {
@@ -2016,16 +2088,10 @@ static void test_slow_host(MdSocket fd) {
         uint64_t now = md_now_ms();
         if (rc < 0) { eof = true; break; }
         if (!rc) {
-            last_rx = now;
             if (hdr.type == MD_PKT_PING) requests++;
             else MD_CHECK(hdr.type == MD_PKT_PONG && !hdr.payload_len);
             if (hdr.type == MD_PKT_PONG) pongs++;
             handle_client_packet(&ctx, &hdr, NULL);
-        }
-        if (now - last_rx >= SLOW_RX_LIMIT_MS) {
-            fprintf(stderr, "slow-link host: no complete inbound packet for %llu ms\n",
-                    (unsigned long long)(now - last_rx));
-            break;
         }
         if (now - last_ping >= 1000) {
             pthread_mutex_lock(&ctx.client_mu);
@@ -2034,6 +2100,9 @@ static void test_slow_host(MdSocket fd) {
             last_ping = now;
         }
     }
+    bool silent = md_stream_silence_expired(stream);
+    if (silent) fprintf(stderr, "slow-link host: receive-silence deadline expired\n");
+    MD_CHECK(!silent);
     host_finish_client(&ctx, stream);
     MD_CHECK(eof && requests == 1 && pongs > 0 && ctx.frames_sent == 2);
     MD_CHECK(longest_video_write_ms > MD_STREAM_WRITE_STALL_MS);
@@ -2050,14 +2119,16 @@ static void test_slow_peer(uint16_t port, const char *pin, const char *token) {
     snprintf(a.stream_token, sizeof(a.stream_token), "%s", token);
     send_proof(p, &a);
     ack(p, MD_CAP_VIDEO);
+    MD_CHECK(!md_stream_start_liveness(p.peer));
     unsigned frames = 0, pings = 0;
     uint32_t next_seq = 0, tx_seq = 1;
     bool pong = false;
     while (!pong && next_seq < 32) {
         MdPacketHeader hdr;
         uint8_t *body = NULL;
-        int rc = md_stream_recv(p.peer, &hdr, &body, SLOW_RX_LIMIT_MS);
-        if (rc) fprintf(stderr, "slow-link peer: recv rc=%d after %u complete frames\n", rc, frames);
+        int rc = md_stream_recv(p.peer, &hdr, &body, 15000);
+        if (rc) fprintf(stderr, "slow-link peer: recv rc=%d after %u complete frames (receive silence=%s)\n",
+                        rc, frames, md_stream_silence_expired(p.peer) ? "expired" : "not expired");
         MD_CHECK(rc == 0);
         if (rc) break;
         MD_CHECK(hdr.sequence == next_seq++);
@@ -2078,6 +2149,7 @@ static void test_slow_peer(uint16_t port, const char *pin, const char *token) {
         }
         free(body);
     }
+    MD_CHECK(!md_stream_silence_expired(p.peer));
     MD_CHECK(frames == 2 && pings > 0 && pong && md_stream_is_connected(p.peer));
     md_stream_destroy(p.peer);
 }
