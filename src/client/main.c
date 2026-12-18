@@ -638,7 +638,7 @@ static int negotiate_session(MdNostr *nostr, ClientCtx *ctx,
         fprintf(stderr, "ERROR: failed to send session request\n");
         free(req_json);
         pthread_mutex_lock(&g_negotiation_mu);
-        reset_session_accept_state(ctx);
+        ctx->request_pending = 0;
         pthread_mutex_unlock(&g_negotiation_mu);
         return -1;
     }
@@ -1063,7 +1063,7 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
     ctx->phase = MD_CLIENT_BINDING;
     launch_status(MD_LAUNCH_BIND);
     if (!client_owner_current(ctx) || bind_client_stream(stream, ctx) != 0 ||
-        !client_owner_current(ctx)) {
+        !client_owner_current(ctx) || md_stream_start_liveness(stream)) {
         fprintf(stderr, "ERROR: session binding/ACK failed\n");
         md_stream_destroy(stream);
         return NULL;
@@ -1074,9 +1074,6 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
                        ctx->accepted_tree_format);
     md_session_accept(session, ctx->accepted_session_id, ctx->granted_caps);
     md_session_activate(session);
-    /* The host pings every second; silence beyond the keepalive bound means
-     * the path is gone even though no FIN/RST arrived. */
-    md_session_on_pong(session, (uint64_t)md_now_ms());
 
     if (!client_owner_current(ctx)) {
         md_stream_destroy(stream);
@@ -1526,24 +1523,24 @@ static void *connect_worker(void *data) {
         job->pubkey = peer->identity->pubkey;
         job->port = peer->port;
     }
-    if (job->ctx->managed_caps) {
-        pthread_mutex_lock(&g_negotiation_mu);
-        job->ctx->request_pending = 0;
-        memset(&job->ctx->pending_req, 0, sizeof(job->ctx->pending_req));
-        pthread_mutex_unlock(&g_negotiation_mu);
-    }
+    pthread_mutex_lock(&g_negotiation_mu);
+    job->ctx->request_pending = 0;
+    memset(&job->ctx->pending_req, 0, sizeof(job->ctx->pending_req));
+    pthread_mutex_unlock(&g_negotiation_mu);
     job->result = connect_client_stream(job->host, job->npub, job->control,
         job->port, job->timeout, job->nostr, job->pubkey, job->ctx, job->session);
-    if (!job->result && job->ctx->managed_caps && !client_owner_current(job->ctx) &&
-        md_account_binding_is_current(job->ctx->owner) && job->ctx->pending_req.request_id[0]) {
-        /* No session-state mutation on the signaling callback: invalidate
-         * this request locally, then send the existing v1 cancel message. */
-        pthread_mutex_lock(&g_negotiation_mu);
-        job->ctx->request_pending = 0;
-        pthread_mutex_unlock(&g_negotiation_mu);
-        if (md_nostr_send_session_cancel(job->nostr, job->pubkey, job->ctx->pending_req.request_id) != 0)
-            fprintf(stderr, "client: could not confirm delivery of session cancellation\n");
-    }
+    /* A failed attempt may still be held by the host, even if publish OK
+     * never arrived. Cancel exactly this attempt, never the old bound ID. */
+    char abandoned[MD_SESSION_REQUEST_ID_LEN + 1] = {0};
+    pthread_mutex_lock(&g_negotiation_mu);
+    if (!job->result && job->ctx->session_accepted >= 0)
+        strcpy(abandoned, job->ctx->pending_req.request_id);
+    job->ctx->request_pending = 0;
+    memset(&job->ctx->pending_req, 0, sizeof(job->ctx->pending_req));
+    pthread_mutex_unlock(&g_negotiation_mu);
+    if (abandoned[0] && (!job->ctx->owner || md_account_binding_is_current(job->ctx->owner)) &&
+        md_nostr_send_session_cancel(job->nostr, job->pubkey, abandoned) != 0)
+        fprintf(stderr, "client: could not confirm delivery of session cancellation\n");
     if (!job->result && client_owner_current(job->ctx)) {
         switch (job->ctx->phase) {
         case MD_CLIENT_FIPS: job->ctx->error = MD_CLIENT_ERROR_FIPS; break;
@@ -2181,6 +2178,8 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
         }
         if (!stream || !md_stream_is_connected(stream)) {
             if (stream) {
+                if (md_stream_silence_expired(stream))
+                    fprintf(stderr, "client: host silent for %u ms; treating connection as lost\n", MD_SESSION_SILENCE_MS);
                 ctx.stream = NULL;
                 md_stream_destroy(stream);
                 stream = NULL;
@@ -2250,22 +2249,14 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
         int ret = md_stream_recv(stream, &hdr, &payload, 16 /* ~1 frame at 60fps */);
 
         if (ret == 1) {
-            if (!md_session_is_timed_out(&session, (uint64_t)md_now_ms())) {
-                /* Timeout — no data yet, keep UI responsive and loop back. */
-                render_client_overlay(&ctx, stream);
-                continue;
-            }
-            fprintf(stderr, "client: host silent for over %u ms; treating connection as lost\n",
-                    session.keepalive_ms * MD_SESSION_KEEPALIVE_TIMEOUT_MULT);
-            free(payload);
-            payload = NULL;
-            ret = -1;
+            render_client_overlay(&ctx, stream);
+            continue;
         }
-        if (ret == 0)
-            md_session_on_pong(&session, (uint64_t)md_now_ms());
         if (ret < 0) {
             /* Unexpected connection loss — enter reconnect loop. */
-                fprintf(stderr, "client: connection lost\n");
+            if (md_stream_silence_expired(stream))
+                fprintf(stderr, "client: host silent for %u ms; treating connection as lost\n", MD_SESSION_SILENCE_MS);
+            fprintf(stderr, "client: connection lost\n");
             ctx.stream = NULL;
             md_stream_destroy(stream);
             stream = NULL;

@@ -211,6 +211,11 @@ int md_stream_accept_binding_commit(MdStream *s, MdSession *session,
 bool md_stream_has_capability(const MdStream *s, uint32_t capabilities);
 /* Close the connection and wake readiness waits without destroying the stream; the caller must join
  * its I/O owners before destroying it. Also rejects an unbound candidate. */
+/* Start once, after bind, before publishing the stream to I/O workers.
+ * Only a complete inbound frame renews the deadline. Destroy joins the
+ * watchdog; close may still be called by any I/O owner. */
+int md_stream_start_liveness(MdStream *s);
+bool md_stream_silence_expired(const MdStream *s);
 void md_stream_close(MdStream *s);
 
 /* Send a ping packet. Records send timestamp for RTT measurement. */

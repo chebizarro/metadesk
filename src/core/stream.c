@@ -38,6 +38,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 
+
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -59,7 +60,17 @@
 #define RLX_STORE(field, v) atomic_store_explicit(&(field), (v), memory_order_relaxed)
 #define RLX_ADD(field, v) atomic_fetch_add_explicit(&(field), (v), memory_order_relaxed)
 
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_t thread;
+    pthread_cond_t wake;
+    uint64_t deadline_ns;
+    bool stop;
+    atomic_bool expired;
+} MdStreamLiveness;
+
 struct MdStream {
+    MdStreamLiveness *liveness;
     MdSocket          fd;
 #ifdef _WIN32
     MdSocket wake_read, wake_write; /* terminal-close notification for WSAPoll */
@@ -1197,6 +1208,72 @@ int md_stream_limit_send_backlog(MdStream *s) {
     return md_socket_setopt(s->fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
 }
 
+/* The receiver renews the deadline, but never needs to wake the timer early.
+ * Both expiry and renewal serialize here so a late frame cannot resurrect it. */
+static bool liveness_due(MdStream *s, uint64_t now) {
+    if (now < s->liveness->deadline_ns) return false;
+    if (RLX_LOAD(s->connected)) {
+        RLX_STORE(s->liveness->expired, true);
+        md_stream_close(s);
+    }
+    return true;
+}
+
+static void *watch_liveness(void *data) {
+    MdStream *s = data;
+    MdStreamLiveness *live = s->liveness;
+    pthread_mutex_lock(&live->mu);
+    while (!live->stop && RLX_LOAD(s->connected)) {
+        if (liveness_due(s, md_monotonic_ns())) break;
+        int rc = md_cond_timedwait_until(&live->wake, &live->mu, live->deadline_ns);
+        if (rc && rc != ETIMEDOUT) { md_stream_close(s); break; }
+    }
+    pthread_mutex_unlock(&live->mu);
+    return NULL;
+}
+
+int md_stream_start_liveness(MdStream *s) {
+    if (!s || !RLX_LOAD(s->connected) || s->liveness) return -1;
+    MdStreamLiveness *live = calloc(1, sizeof(*live));
+    if (!live) return -1;
+    if (pthread_mutex_init(&live->mu, NULL)) { free(live); return -1; }
+    if (!md_cond_init_monotonic(&live->wake)) {
+        atomic_init(&live->expired, false);
+        live->deadline_ns = md_monotonic_ns() + MD_SESSION_SILENCE_MS * UINT64_C(1000000);
+        s->liveness = live;
+        if (!pthread_create(&live->thread, NULL, watch_liveness, s)) return 0;
+        s->liveness = NULL;
+        pthread_cond_destroy(&live->wake);
+    }
+    pthread_mutex_destroy(&live->mu);
+    free(live);
+    return -1;
+}
+
+bool md_stream_silence_expired(const MdStream *s) {
+    return s && s->liveness && RLX_LOAD(s->liveness->expired);
+}
+
+static bool liveness_packet(const MdPacketHeader *hdr) {
+    switch (hdr->type) {
+    case MD_PKT_PING:
+    case MD_PKT_PONG:
+        return !hdr->payload_len;
+    case MD_PKT_VIDEO_FRAME:
+    case MD_PKT_ACTION:
+    case MD_PKT_UI_TREE:
+    case MD_PKT_UI_TREE_DELTA:
+    case MD_PKT_SCREENSHOT:
+    case MD_PKT_INPUT:
+    case MD_PKT_CLIPBOARD:
+    case MD_PKT_SESSION_CONTROL:
+    case MD_PKT_SESSION_STATE:
+        return hdr->payload_len != 0;
+    default:
+        return false;
+    }
+}
+
 int md_stream_recv(MdStream *s, MdPacketHeader *hdr,
                    uint8_t **payload_out, uint32_t timeout_ms) {
     if (!s || !RLX_LOAD(s->connected) || !hdr)
@@ -1239,6 +1316,15 @@ int md_stream_recv(MdStream *s, MdPacketHeader *hdr,
         if (ret != 0) goto incomplete;
     }
 
+    if (s->liveness) {
+        pthread_mutex_lock(&s->liveness->mu);
+        uint64_t now = md_monotonic_ns();
+        if (liveness_due(s, now) || !RLX_LOAD(s->connected)) ret = -1;
+        else if (liveness_packet(&s->recv_header))
+            s->liveness->deadline_ns = now + MD_SESSION_SILENCE_MS * UINT64_C(1000000);
+        pthread_mutex_unlock(&s->liveness->mu);
+        if (ret < 0) goto incomplete;
+    }
     *hdr = s->recv_header;
     if (payload_out) *payload_out = s->recv_payload;
     else free(s->recv_payload);
@@ -1383,6 +1469,17 @@ bool md_stream_is_tls(const MdStream *s) {
 
 void md_stream_destroy(MdStream *s) {
     if (!s) return;
+    MdStreamLiveness *live = s->liveness;
+    if (live) {
+        pthread_mutex_lock(&live->mu);
+        live->stop = true;
+        pthread_cond_signal(&live->wake);
+        pthread_mutex_unlock(&live->mu);
+        pthread_join(live->thread, NULL);
+        pthread_cond_destroy(&live->wake);
+        pthread_mutex_destroy(&live->mu);
+        free(live);
+    }
     if (s->ssl) {
         SSL_shutdown(s->ssl);
         SSL_free(s->ssl);
