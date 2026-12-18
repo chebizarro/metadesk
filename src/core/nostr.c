@@ -317,10 +317,9 @@ static void *publish_one_thread(void *arg) {
     bool extra = pa->target.url != NULL;
     if (extra && !is_stopped(n) && publish_ms_left(batch->deadline) &&
         md_relay_probe_auth_until(&pa->target, batch->deadline) != MD_RELAY_AUTH_REQUIRED &&
-        !is_stopped(n) && publish_ms_left(batch->deadline) &&
-        md_relay_target_check(&pa->target, earlier_deadline(batch->deadline, 2000000000ULL))) {
+        !is_stopped(n) && publish_ms_left(batch->deadline)) {
         /* Dedicated outbound transport: no filters, pool reconnect, or AUTH signer. */
-        relay = nostr_relay_new(NULL, pa->target.url, NULL);
+        relay = md_relay_target_new(&pa->target);
         uint64_t ms;
         if (relay && (!publish_ms_left(batch->deadline) ||
             !nostr_relay_connect_with_context(relay, n->publish_cancel.context, NULL) ||
@@ -1629,13 +1628,8 @@ static void discovery_state(NostrPoolSubscription *sub, NostrRelay *relay, const
     discovery_finish(data, relay);
 }
 
-static NostrRelay *route_relay(MdNostr *n, const MdRelayTarget *target, unsigned roles,
-                               uint64_t deadline) {
-    /* DNS is checked once at discovery and again before pool handoff. nostrc
-     * resolves independently at dial/reconnect; this is NOT rebinding-proof
-     * (md-dc2m). Without a matching TLS certificate, that window permits
-     * a connection attempt but not a WebSocket session. */
-    if (is_stopped(n) || !md_relay_target_check(target, deadline)) return NULL;
+static NostrRelay *route_relay(MdNostr *n, const MdRelayTarget *target, unsigned roles) {
+    if (is_stopped(n)) return NULL;
     NostrRelay *relay = NULL;
     size_t index = 0;
     pthread_mutex_lock(&n->pool->pool_mutex);
@@ -1647,10 +1641,7 @@ static NostrRelay *route_relay(MdNostr *n, const MdRelayTarget *target, unsigned
     bool existing = relay != NULL;
     if (!relay) {
         if (index >= ROUTE_RELAY_LIMIT) return NULL;
-        nostr_simple_pool_ensure_relay_async(n->pool, target->url);
-        pthread_mutex_lock(&n->pool->pool_mutex);
-        if (n->pool->relay_count > index) relay = n->pool->relays[index];
-        pthread_mutex_unlock(&n->pool->pool_mutex);
+        relay = md_relay_session_register(n->pool, target);
         if (!relay) return NULL;
     }
     /* Bootstrap relays are operator-approved. A peer's hint alone may not
@@ -1659,6 +1650,7 @@ static NostrRelay *route_relay(MdNostr *n, const MdRelayTarget *target, unsigned
         (existing && roles && !n->routes[index] && target->source != MD_RELAY_CONFIGURED))
         if (!register_auth(n, relay)) return NULL;
     n->routes[index] |= roles;
+    if (!existing) nostr_simple_pool_ensure_relay_async(n->pool, nostr_relay_get_url_const(relay));
     MD_LOG_I("relay %s (%s), roles=0x%x", target->url, md_relay_source_name(target->source), roles);
     return relay;
 }
@@ -1701,7 +1693,7 @@ static bool discover_routes(MdNostr *n, const MdRelayPlan *bootstrap, const MdId
         MdRelayTarget *target = &discovery.target[i];
         /* Self-connect must not put our own key on untrusted hint relays. */
         if (target->source != MD_RELAY_CONFIGURED && !strcmp(d.own, d.peer)) continue;
-        NostrRelay *relay = route_relay(n, target, 0, discovery_dns);
+        NostrRelay *relay = route_relay(n, target, 0);
         if (!relay) continue;
         d.relays[d.count] = relay;
         d.urls[d.count++] = target->url;
@@ -1757,11 +1749,10 @@ static bool discover_routes(MdNostr *n, const MdRelayPlan *bootstrap, const MdId
         if (j == selected) nostr_simple_pool_remove_relay(n->pool, d.urls[i]);
     }
     unsigned admitted = 0;
-    const uint64_t admission_deadline = md_monotonic_ns() + 10000000000ULL;
     for (size_t j = 0; j < selected; ++j)
-        if (route_relay(n, targets[j].target, targets[j].mask, admission_deadline)) admitted |= targets[j].mask;
-    /* A discovery connection can fail final safety validation. Remove it
-     * before taking the immutable relay snapshot; compact role bits as well. */
+        if (route_relay(n, targets[j].target, targets[j].mask)) admitted |= targets[j].mask;
+    /* Drop discovery-only connections before taking the immutable relay
+     * snapshot; compact role bits as well. */
     for (size_t i = n->pool->relay_count; i > 0; --i) {
         size_t index = i - 1;
         if (n->routes[index]) continue;
@@ -1776,7 +1767,7 @@ static bool discover_routes(MdNostr *n, const MdRelayPlan *bootstrap, const MdId
     if ((!n->managed_documents || n->cbs.presence_reply) && !(admitted & ROUTE_IN)) {
         MD_LOG_W("DM inbox targets failed admission; receiving on configured bootstrap relays");
         for (size_t i = 0; i < bootstrap->count; ++i)
-            if (route_relay(n, &bootstrap->target[i], ROUTE_IN, admission_deadline)) admitted |= ROUTE_IN;
+            if (route_relay(n, &bootstrap->target[i], ROUTE_IN)) admitted |= ROUTE_IN;
     }
     /* Keep listening on outgoing routes for older hosts and the configured
      * compatibility copy from upgraded hosts. */
@@ -2256,14 +2247,14 @@ static NostrPoolSubscription *presence_open(MdNostr *n) {
     size_t count = n->presence_relay_count;
     for (size_t i = 0; i < count; ++i) urls[i] = nostr_relay_get_url_const(n->presence_relays[i]);
     NostrFilters *filters = nostr_filters_new();
-    /* Initial REQ has no timestamp bound. The pin adds the same two-day
-     * + 300 s window as session wraps on recovery (follow-up md-84ok.22).
-     * Only the signed rumor's timestamp determines application freshness. */
+    /* Host presence is live-only. Preserve the filter across recovery;
+     * only the signed rumor's timestamp determines application freshness. */
     NostrFilter *f = nostr_filter_builder_build(nostr_filter_builder_tag(nostr_filter_builder_kinds(
         nostr_filter_builder_new(), MD_PRIVATE_PRESENCE_KIND, -1), "p", n->pk_hex));
     NostrPoolSubscription *sub = count && filters && f && nostr_filters_add(filters, f) ?
-        nostr_simple_pool_subscription_open(n->presence_in ? n->presence_in : n->pool, urls, count, filters, false,
-                                           presence_event, presence_state, n) : NULL;
+        nostr_simple_pool_subscription_open_full(n->presence_in ? n->presence_in : n->pool,
+            urls, count, filters, false, n->cbs.presence_host_caps != NULL,
+            presence_event, presence_state, n) : NULL;
     nostr_filter_free(f);
     nostr_filters_free(filters);
     return sub;
@@ -2317,7 +2308,10 @@ static bool presence_egress(MdNostr *n) {
     if (!pool) return false;
     nostr_simple_pool_set_auto_unsub_on_eose(pool, false);
     for (size_t i = 0; i < n->presence_bootstrap.count; ++i)
-        nostr_simple_pool_ensure_relay_async(pool, n->presence_bootstrap.target[i].url);
+        if (!md_relay_session_register(pool, &n->presence_bootstrap.target[i])) {
+            nostr_simple_pool_free(pool);
+            return false;
+        }
     n->presence_out = pool;
     nostr_simple_pool_start(pool);
     return true;
@@ -2363,8 +2357,8 @@ static bool presence_publish(PresenceSend *s, NostrEvent *wrap, const MdRelayPla
             }
         pthread_mutex_unlock(&n->presence_out->pool_mutex);
         bool extra = !relay;
-        if (extra && md_relay_target_check(target, earlier_deadline(s->deadline, UINT64_C(1000000000)))) {
-            relay = nostr_relay_new(NULL, target->url, NULL);
+        if (extra) {
+            relay = md_relay_target_new(target);
             if (relay && (!nostr_relay_connect_with_context(relay, s->cancel, NULL) ||
                 !nostr_relay_wait_established_with_context(relay, 1000, s->cancel, NULL))) {
                 nostr_relay_free(relay);
@@ -2520,9 +2514,9 @@ static bool presence_start(MdNostr *n, const MdNostrConfig *cfg) {
             for (size_t j = 0; j < n->presence_bootstrap.count; ++j)
                 if (!strcmp(n->presence_bootstrap.target[j].url, n->relay_urls[i])) configured = true;
             if (!(n->routes[i] & ROUTE_IN) && !configured) continue;
-            nostr_simple_pool_ensure_relay_async(n->presence_in, n->relay_urls[i]);
-            if (n->presence_in->relay_count <= n->presence_relay_count) return false;
-            NostrRelay *relay = n->presence_in->relays[n->presence_relay_count];
+            MdRelayTarget target = {n->relay_urls[i], configured ? MD_RELAY_CONFIGURED : MD_RELAY_DM_LIST};
+            NostrRelay *relay = md_relay_session_register(n->presence_in, &target);
+            if (!relay) return false;
             n->presence_relays[n->presence_relay_count++] = relay;
             /* A background relay challenge is not a user-authorized check. */
             if (!n->cbs.presence_check_context && !register_auth(n, relay)) return false;
@@ -2539,6 +2533,15 @@ static bool presence_start(MdNostr *n, const MdNostrConfig *cfg) {
     if (n->presence_enabled) n->presence_sub = presence_open(n);
     if (n->presence_in) nostr_simple_pool_start(n->presence_in);
     return !n->presence_enabled || n->presence_sub != NULL;
+}
+
+void md_nostr_presence_reconnect_now(MdNostr *n) {
+    if (!operation_begin(n)) return;
+    /* Only explicit user actions call this. The SDK coalesces each relay's
+     * wake and keeps AUTH and server CLOSED recovery on their own clocks. */
+    for (size_t i = 0; i < n->presence_relay_count; ++i)
+        nostr_relay_reconnect_now(n->presence_relays[i]);
+    operation_end(n);
 }
 
 bool md_nostr_presence_listen(MdNostr *n) {
@@ -2703,7 +2706,9 @@ MdNostr *md_nostr_create(const MdNostrConfig *cfg, const MdNostrCallbacks *cbs) 
             return NULL;
         }
     } else for (int i = 0; i < cfg->relay_count; i++) {
-        nostr_simple_pool_ensure_relay(n->pool, cfg->relay_urls[i]);
+        MdRelayTarget target = {(char *)cfg->relay_urls[i], MD_RELAY_CONFIGURED};
+        NostrRelay *relay = md_relay_session_register(n->pool, &target);
+        if (relay) nostr_simple_pool_ensure_relay(n->pool, nostr_relay_get_url_const(relay));
     }
 
     /* Snapshot relay pointers and URLs from pool.
