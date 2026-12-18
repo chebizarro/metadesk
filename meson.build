@@ -121,7 +121,9 @@ if _nostrc_mode == 'installed'
   endforeach
   foreach _dep : _nostrc_pc_deps
     _libdir = _dep.get_variable(pkgconfig : 'libdir')
-    if _libdir != _nostrc_libdir
+    # Relocatable .pc files can spell this directory via ${pcfiledir}/../...
+    # while other components use the absolute install path.
+    if not fs.is_samepath(_libdir, _nostrc_libdir)
       error('Installed nostrc components must share one libdir. Check PKG_CONFIG_PATH.')
     endif
   endforeach
@@ -597,7 +599,7 @@ foreach _component, _libraries : _signer_components
       _signer_lib = cc.find_library(_library, dirs : [_nostrc_build / 'nips' / _component])
     elif _component == 'nip04' or _component == 'nip46'
       _signer_lib = dependency(_component, method : 'pkg-config')
-      if _signer_lib.get_variable(pkgconfig : 'libdir') != _nostrc_libdir
+      if not fs.is_samepath(_signer_lib.get_variable(pkgconfig : 'libdir'), _nostrc_libdir)
         error(_component + ' must come from the selected nostrc installation.')
       endif
     else

@@ -35,7 +35,7 @@ the operator; `$SRC`, `$WORK` and `$NOSTRC` must not overlap output directories.
 
 Pin metadesk and nostrc by full Git SHA. An exported source tree must contain
 `.metadesk-commit` / `.nostrc-commit`, respectively (40 hex characters). Native
-spec pins nostrc `6f7a8d025768d497bef700fe55eea1c687dac328` and includes the
+spec pins nostrc `e69cea360ac94be52adcd91e43eaa9876e53b115` and includes the
 complete upstream source export **with its pinned submodules**, not a GitHub
 archive with empty submodule directories. Record the archive hashes in release
 provenance. Manifests include per-packaging-file hashes, source/nostrc revisions,
@@ -58,7 +58,7 @@ from **its own nostrc revision** (`NOSTRC_FIPS_REVISION` in the release
 workflow, `nostrc_fips_revision` in the spec; the export carries
 `.nostrc-commit` like the other). The archive holds private copies of the
 nostrc runtime it needs, so that revision is independent of the nostrc pin
-above; it provides libfipsnode ABI 5 (metadesk needs 3 or newer). `build.sh native` takes the
+above; it provides libfipsnode ABI 6 (metadesk needs 3 or newer). `build.sh native` takes the
 prefix in `MD_FIPSNODE_PREFIX` and refuses to build without it.
 `build-fipsnode.sh` stamps the prefix (`share/fipsnode`: revision, archive
 hash, licence texts); `build.sh` checks the archive against the stamp, checks

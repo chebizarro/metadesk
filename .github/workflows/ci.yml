@@ -6,9 +6,9 @@ permissions:
   contents: read
 
 env:
-  NOSTRC_REVISION: 6f7a8d025768d497bef700fe55eea1c687dac328
+  NOSTRC_REVISION: e69cea360ac94be52adcd91e43eaa9876e53b115
   # nostrc revision of the embedded FIPS node (libfipsnode); as in release.yml.
-  NOSTRC_FIPS_REVISION: 0d990723e4448b36de175f4e317ad2b772ca161d
+  NOSTRC_FIPS_REVISION: e69cea360ac94be52adcd91e43eaa9876e53b115
   NOSTRC_TEST_ISOLATION: '1'
 
 jobs:
@@ -116,7 +116,7 @@ jobs:
             ${{ runner.temp }}/md-deps/build/ffmpeg/install/lib
             ${{ runner.temp }}/md-deps/sources/nostrc
             ${{ runner.temp }}/md-deps/build/nostrc
-          key: nostrc-macos-${{ runner.arch }}-${{ steps.toolchain.outputs.version }}-${{ env.NOSTRC_REVISION }}-${{ hashFiles('packaging/macos/build-deps.py', 'packaging/macos/deps.lock.json', 'packaging/git_source.py', 'packaging/ffmpeg/build-minimal-lgpl.sh', '.github/workflows/ci.yml') }}
+          key: nostrc-macos-${{ runner.arch }}-${{ steps.toolchain.outputs.version }}-${{ env.NOSTRC_REVISION }}-${{ env.NOSTRC_FIPS_REVISION }}-${{ hashFiles('packaging/macos/build-deps.py', 'packaging/macos/deps.lock.json', 'packaging/git_source.py', 'packaging/ffmpeg/build-minimal-lgpl.sh', '.github/workflows/ci.yml') }}
       - name: Build pinned native dependencies and nostrc
         if: steps.nostrc.outputs.cache-hit != 'true'
         run: |

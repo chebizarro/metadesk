@@ -4,7 +4,8 @@ All backends default to off. Enable any combination with
 `-Dsigner_nip46=true`, `-Dsigner_nip55l=true`, and `-Dsigner_nip5f=true`.
 No local pkg-config descriptors are needed for signer discovery.
 
-Metadesk requires nostrc `6f7a8d025` or newer. Configure checks for the
+CI and packaging pin nostrc `e69cea360`. The minimum SDK revision is
+`6f7a8d025`. Configure checks for the
 context-aware relay publish and unsigned NIP-17 relay-list APIs in addition to
 the APIs used by enabled signers. Use a dedicated developer tree or a single
 installed SDK prefix, not a mixture.
