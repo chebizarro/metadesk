@@ -195,6 +195,41 @@ not sent to legacy peers. See [live access policy](access.md#how-policy-changes-
   `request_refused` reason; on the initial attempt it is a refusal, not `busy`.
   Cancelling an abandoned attempt targets only its request ID.
 
+## Local Manager launch protocol
+
+The GTK and macOS Managers use a private inherited channel to start and track
+`metadesk-client`. Its **version 3** is independent of the v1 network session
+protocol above. The channel carries bounded JSON configuration with `"v":3`,
+followed by typed status and control messages, not signer credentials. Linux
+uses two status/control bytes (version, message); macOS still packs the
+version in the high three bits and message in the low five bits of one byte.
+
+After the first successful handoff, a lost stream puts the managed client in
+`MD_LAUNCH_RETRYING` (18) once per recovery period. Both Managers keep
+**Disconnect** available. A new `MD_LAUNCH_CONNECTED` is sent only after a
+fresh successful bind and ACK, and records another connected outcome. Failed
+individual retries do not become failed launches. Disconnect stops retries.
+
+After a successful handoff, the terminal messages are:
+
+| Message | Manager text |
+|---|---|
+| `MD_LAUNCH_ENDED` (14) | Video session ended |
+| `MD_LAUNCH_REVOKED` (19) | The host removed access |
+| `MD_LAUNCH_REFUSED` (20) | The host declined the connection |
+| `MD_LAUNCH_FIPS_UNAVAILABLE` (21) | The FIPS route is unavailable |
+
+A child exit with no terminal reason after handoff is shown as a generic
+session end. The access-removal reason depends on receipt of the network
+revocation notice; an ordinary transport loss is not proof of revocation.
+Before handoff, failures retain their launch-stage diagnostics.
+
+Install the Manager and video client together. A v3 Manager receiving a v2
+child status displays “The Manager and video client versions do not match.
+Install them together.” This is a local reader result, not a wire message.
+A v3 child rejects v2 configuration before using it. Neither side negotiates
+a downgrade.
+
 ## Correlation test evidence
 
 Coverage: `session correlation retaining private relay` runs three host/client

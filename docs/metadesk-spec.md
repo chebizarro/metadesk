@@ -405,6 +405,13 @@ JSON sessions receive JSON delta arrays in `MD_PKT_UI_TREE_DELTA`, carrying chan
    correlation, deadlines, retry and mixed-version rules, and
    [host resolution](host-resolution.md) for relay routing.
 
+The [local Manager launch protocol](stream-binding.md#local-manager-launch-protocol)
+is version 3; network session messages and framing remain v1. After losing a
+bound session, the Manager shows **Retrying** with **Disconnect** available.
+It returns to Connected only after a fresh bind ACK, or displays the terminal
+reason if recovery ends. The Manager and its video client must use the same
+launch version.
+
 ### 4.2 Access Control
 
 - The host's private NIP-51 allowlist (kind 30000) grants capabilities per

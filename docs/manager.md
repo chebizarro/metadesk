@@ -131,10 +131,15 @@ the window. Standard window decorations are retained.
 - **This Computer:** when QR is enabled, the selected host role can display its
   public `nprofile` QR. Local host lifecycle controls remain separate.
 - **Video launch:** the only launch arguments are `--managed-session-fd 3`.
-  The private inherited channel carries a versioned launch configuration,
-  progress, cancellation, and outcome. The child independently restores its
-  signer from the OS credential store and verifies the selected key. Closing
-  the Manager cancels an unfinished launch; a connected video window survives.
+  The [private launch channel](stream-binding.md#local-manager-launch-protocol)
+  carries version-3 configuration, progress, controls, and outcome. The child
+  independently restores its signer from the OS credential store and verifies
+  the selected key. Closing the Manager cancels an unfinished launch; a video
+  client that has already connected survives. After a lost connection, the
+  Manager shows **Retrying** and keeps **Disconnect** available to stop retries.
+  It shows **Connected in video window** again only after a fresh bind ACK.
+  If the session ends, the Manager shows the reason when known. If the Manager
+  reports a version mismatch, install the Manager and client together.
 
 All account and file operations run on a serialized worker task, with no GTK
 objects accessed from that worker. The account controller is opened per

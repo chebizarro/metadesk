@@ -169,10 +169,15 @@ Version** or **Reapply My Edit**. Unknown schema and unreadable data are not
 treated as an empty book. Separate collections aren't atomic; review and retry any pending
 collections after partial acknowledgement.
 
-The separate video client reports launch phases and typed relay AUTH, CLOSED,
-and publication rejection outcomes. **Cancel Connection** stops an unfinished
-launch; **Disconnect** ends a connected session. Quitting the manager cancels
-an unfinished launch and leaves a connected video window running.
+The separate video client reports launch progress and relay failures.
+**Cancel Connection** stops an unfinished launch. If a connected stream drops,
+**Retrying** means the client is negotiating a new session. **Disconnect**
+stays available and stops retries. The Manager shows Connected again only after
+the host acknowledges a fresh bind. If the session ends, the Manager shows the
+reason when known, such as “The host removed access.” Quitting the Manager
+cancels an unfinished launch and leaves a handed-off video client running.
+If the Manager reports a version mismatch, reinstall the Manager and client
+together. See the [local launch protocol](stream-binding.md#local-manager-launch-protocol).
 
 ## This Computer and Access
 
