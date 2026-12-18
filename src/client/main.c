@@ -255,7 +255,9 @@ typedef struct {
     char          tls_cert_sha256[65]; /* authenticated DM pin, never an address-derived identity */
     char          host_fips_node[MD_SESSION_FIPS_NODE_MAX]; /* host's embedded node, from the same DM */
     char          stream_token[65];       /* ephemeral DM-only proof    */
-    atomic_uint   granted_caps;       /* from session_accept DM          */
+    atomic_uint   granted_caps;       /* initial acceptance, then receive/UI owner */
+    bool live_grants;
+    uint64_t grant_revision;
     MdTreeFormat  accepted_tree_format; /* confirmed tree format          */
     atomic_int    session_accepted;   /* 1 accepted, -1 refused; under mutex */
     int64_t        request_started_us; /* conservative token lifetime anchor */
@@ -399,6 +401,7 @@ static void on_session_dm(const char *sender_pubkey_hex, const char *content,
         memcpy(ctx->stream_token, acc.stream_token, sizeof(ctx->stream_token));
         snprintf(ctx->accepted_session_id, sizeof(ctx->accepted_session_id),
                  "%s", acc.session_id);
+        ctx->live_grants = acc.live_grants;
         ctx->granted_caps = acc.granted;
         ctx->accepted_tree_format = acc.tree_format;
         ctx->session_accepted = 1;
@@ -571,6 +574,8 @@ static void reset_session_accept_state(ClientCtx *ctx) {
     ctx->accepted_session_id[0] = '\0';
     OPENSSL_cleanse(ctx->stream_token, sizeof(ctx->stream_token));
     ctx->granted_caps = 0;
+    ctx->live_grants = false;
+    ctx->grant_revision = 0;
     ctx->accepted_tree_format = MD_TREE_FORMAT_COMPACT;
     ctx->session_accepted = 0;
     ctx->connection_status = NULL;
@@ -589,6 +594,7 @@ static int negotiate_session(MdNostr *nostr, ClientCtx *ctx,
             (ctx->clipboard_requested ? MD_CAP_CLIPBOARD : 0),
         .tree_format = MD_TREE_FORMAT_COMPACT,
         .clipboard_directions=ctx->clipboard_requested,
+        .live_grants = true,
         .quality = ctx->requested_quality, .quality_present = true,
     };
     strcpy(req.output,ctx->requested_output);
@@ -1278,7 +1284,7 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
         .bitrate_mbps = (float)rates.mbps,
         .encoder_name = NULL,
         .outputs = stream ? &ctx->outputs : NULL,
-        .quality_supported = stream && ctx->quality_supported,
+        .quality_supported = stream && (ctx->granted_caps & MD_CAP_VIDEO) && ctx->quality_supported,
         .quality = stream ? ctx->effective_quality : (MdQuality){0},
     };
 
@@ -1289,7 +1295,7 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
     md_overlay_new_frame(ctx->overlay);
     md_overlay_render(ctx->overlay, &overlay_stats);
     char output[32];
-    if (stream && md_overlay_take_output(ctx->overlay,output)) {
+    if (stream && md_overlay_take_output(ctx->overlay,output) && (ctx->granted_caps & MD_CAP_MONITOR)) {
         cJSON *root=cJSON_CreateObject();
         cJSON_AddStringToObject(root,"type","monitor"); cJSON_AddStringToObject(root,"output",output);
         char *json=cJSON_PrintUnformatted(root); cJSON_Delete(root);
@@ -1297,7 +1303,7 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
             (uint8_t*)json,(uint32_t)strlen(json))) md_stream_close(stream); free(json); }
     }
     MdQuality changed;
-    if (stream && md_overlay_take_quality(ctx->overlay, &changed)) {
+    if (stream && md_overlay_take_quality(ctx->overlay, &changed) && (ctx->granted_caps & MD_CAP_VIDEO)) {
         char *json = md_quality_control(&changed);
         if (json) {
             if (md_stream_send_progress(stream, MD_PKT_SESSION_CONTROL, ctx->input_seq++,
@@ -2276,6 +2282,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
         /* Handle packet by type */
         switch (hdr.type) {
         case MD_PKT_VIDEO_FRAME: {
+            if (ctx.live_grants && !(ctx.granted_caps & MD_CAP_VIDEO)) { md_stream_close(stream); break; }
             video_packets++;
 
             /* Forward input queued while the current frame is on screen
@@ -2315,6 +2322,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             break;
 
         case MD_PKT_UI_TREE:
+            if (ctx.live_grants && !(ctx.granted_caps & MD_CAP_AGENT)) { md_stream_close(stream); break; }
             /* Full UI tree snapshot from host agent.
              * Store the JSON for agent interaction / overlay display. */
             if (payload && hdr.payload_len > 0) {
@@ -2334,6 +2342,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             break;
 
         case MD_PKT_UI_TREE_DELTA:
+            if (ctx.live_grants && !(ctx.granted_caps & MD_CAP_AGENT)) { md_stream_close(stream); break; }
             /* Incremental UI tree delta from host agent.
              * Parse delta JSON and patch ui_tree_json in-place. */
             if (payload && hdr.payload_len > 0 && ctx.ui_tree_json) {
@@ -2376,6 +2385,43 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             memcpy(json, payload, hdr.payload_len); json[hdr.payload_len] = 0;
             cJSON *root = md_session_json_strings_safe(json) ? cJSON_ParseWithOpts(json, NULL, true) : NULL;
             cJSON *type=cJSON_GetObjectItemCaseSensitive(root,"type");
+            if (cJSON_IsString(type) && (!strcmp(type->valuestring,"session_grants") ||
+                                         !strcmp(type->valuestring,"session_end"))) {
+                uint32_t previous = ctx.granted_caps;
+                MdSessionGrants grants = {ctx.grant_revision, previous};
+                MdSessionGrantResult result = md_session_grants_receive(root, ctx.live_grants,
+                    session.session_id, &grants);
+                cJSON_Delete(root);
+                if (result == MD_GRANTS_INVALID) md_stream_close(stream);
+                else if (result == MD_GRANTS_REVOKED) {
+                    fprintf(stderr, "client: session ended: revoked by host\n");
+                    ctx.granted_caps = 0;
+                    g_running = 0;
+                    md_stream_close(stream);
+                } else {
+                    ctx.grant_revision = grants.revision;
+                    ctx.granted_caps = grants.granted;
+                    uint32_t lost = previous & ~grants.granted;
+                    if (lost) fprintf(stderr, "client: live grants reduced to 0x%x\n", grants.granted);
+                    if (lost & MD_CAP_CLIPBOARD) {
+                        md_clipboard_destroy(ctx.clipboard);
+                        ctx.clipboard = NULL;
+                    }
+                    if (lost & MD_CAP_AGENT) {
+                        free(ctx.ui_tree_json);
+                        ctx.ui_tree_json = NULL;
+                        ctx.ui_tree_len = 0;
+                    }
+                    if (lost & MD_CAP_VIDEO) {
+                        md_decoder_destroy(decoder); /* do not flush old frames to the UI */
+                        decoder = NULL;
+                        ctx.uploaded = ctx.shown = (FrameTag){0};
+                        md_renderer_reset_frame(ctx.renderer);
+                    }
+                    if (lost & MD_CAP_MONITOR) ctx.outputs.switch_supported = false;
+                }
+                break;
+            }
             if (cJSON_IsString(type) && !strcmp(type->valuestring,"outputs")) {
                 bool present;
                 if (md_session_outputs_read(root,&ctx.outputs,&present) || !present) md_stream_close(stream);
@@ -2440,7 +2486,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
     printf("\nclient: shutting down...\n");
 
     md_clipboard_destroy(ctx.clipboard); ctx.clipboard=NULL;
-    md_decoder_flush(decoder, on_decoded, &ctx);
+    if (decoder) md_decoder_flush(decoder, on_decoded, &ctx);
     md_decoder_destroy(decoder);
     md_stream_destroy(stream);
 

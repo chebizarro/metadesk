@@ -83,6 +83,7 @@ typedef struct {
 typedef struct {
     HostSendPacket control_slots[HOST_CONTROL_PACKETS], video_slots[HOST_VIDEO_PACKETS];
     HostSendQueue control, video;
+    MdStream *stream; /* writer may own a terminal-only stream, not published to producers */
     pthread_cond_t ready;
     pthread_t thread;
     bool started, awaiting_idr;
@@ -245,11 +246,36 @@ static void host_enqueue_control(HostCtx *ctx, uint8_t type, uint32_t caps,
     host_enqueue(ctx, type, caps, data, len, 0, false);
 }
 
+static MdHostGrantUpdate host_grant_update(HostCtx *ctx) {
+    return ctx->access ? md_host_access_grant_update(ctx->access, ctx->pending_req.request_id) :
+        (MdHostGrantUpdate){.grants.granted = ctx->session->capabilities};
+}
+
 static void *host_write_packets(void *arg) {
     HostCtx *ctx = arg;
     HostWriter *w = &ctx->writer;
     pthread_mutex_lock(&ctx->client_mu);
-    while (md_stream_is_connected(ctx->client)) {
+    MdStream *client = w->stream;
+    uint64_t sent_revision = 0;
+    while (w->started && md_stream_is_connected(client)) {
+        MdHostGrantUpdate update = host_grant_update(ctx);
+        if (!update.grants.granted || update.grants.revision != sent_revision) {
+            uint32_t seq = ctx->pkt_seq++;
+            pthread_mutex_unlock(&ctx->client_mu);
+            char *json = update.send_end ? md_session_end_json(ctx->session->session_id) :
+                md_session_grants_json(ctx->session->session_id, update.grants);
+            int rc = json ? md_stream_send_until(client, MD_PKT_SESSION_STATE, seq,
+                (const uint8_t *)json, (uint32_t)strlen(json),
+                (uint64_t)md_now_ms() + MD_STREAM_WRITE_STALL_MS) : -1;
+            free(json);
+            if (rc || update.send_end) {
+                md_stream_close(client);
+                return NULL;
+            }
+            sent_revision = update.grants.revision;
+            pthread_mutex_lock(&ctx->client_mu);
+            continue;
+        }
         HostSendQueue *q = w->control.count ? &w->control : &w->video;
         if (!q->count) {
             pthread_cond_wait(&w->ready, &ctx->client_mu);
@@ -260,7 +286,6 @@ static void *host_write_packets(void *arg) {
             free(pkt.data);
             continue;
         }
-        MdStream *client = ctx->client;
         uint32_t seq = ctx->pkt_seq++;
         if (pkt.type == MD_PKT_VIDEO_FRAME) {
             /* Commit geometry with the wire sequence, before a fast peer can
@@ -290,12 +315,14 @@ static int host_start_writer(HostCtx *ctx, MdStream *client) {
     w->video = (HostSendQueue){.slots = w->video_slots, .capacity = HOST_VIDEO_PACKETS};
     if (pthread_cond_init(&w->ready, NULL)) return -1;
     pthread_mutex_lock(&ctx->client_mu);
-    if (!host_policy_permit(ctx, 0) || !md_stream_is_connected(client)) {
+    MdHostGrantUpdate update = host_grant_update(ctx);
+    if (!host_running() || (!update.grants.granted && !update.send_end) || !md_stream_is_connected(client)) {
         pthread_mutex_unlock(&ctx->client_mu);
         pthread_cond_destroy(&w->ready);
         return -1;
     }
-    ctx->client = client;
+    w->stream = client;
+    ctx->client = update.grants.granted ? client : NULL;
     ctx->pkt_seq = ctx->video_seq_end = 0;
     host_capture_sync_reset_sequence(&ctx->sync);
     ctx->frames_sent = ctx->frames_encoded = 0;
@@ -305,7 +332,7 @@ static int host_start_writer(HostCtx *ctx, MdStream *client) {
     if (rc) ctx->client = NULL;
     else {
         w->started = true;
-        host_request_initial_frame(ctx);
+        if (ctx->client) host_request_initial_frame(ctx);
     }
     pthread_mutex_unlock(&ctx->client_mu);
     if (rc) pthread_cond_destroy(&w->ready);
@@ -1071,11 +1098,26 @@ static int host_commit_proof(MdSession *session, const uint8_t *proof, size_t le
 }
 
 /* Projection broadcasts the access condition without touching the socket.
- * This joined watcher owns the interrupt, including during proof or ACK I/O. */
+ * The watcher interrupts legacy/invalid candidates, including during proof
+ * or ACK I/O. A bound opt-in removal instead lets the writer send after ACK. */
 static void *host_watch_connection_policy(void *data) {
     HostCtx *ctx = data;
-    if (md_host_access_wait_invalid(ctx->access, ctx->pending_req.request_id, &ctx->policy_wait_done))
-        md_stream_close(ctx->policy_stream);
+    MdHostGrantUpdate update;
+    uint64_t revision = 0;
+    while (md_host_access_wait_grants(ctx->access, ctx->pending_req.request_id, revision,
+                                      &ctx->policy_wait_done, &update)) {
+        if (!update.grants.granted && !update.send_end) md_stream_close(ctx->policy_stream);
+        pthread_mutex_lock(&ctx->client_mu);
+        if (!(update.grants.granted & MD_CAP_MONITOR) && ctx->output_pending) {
+            ctx->output_pending = false;
+            ctx->output_revision++;
+            pthread_cond_broadcast(&ctx->capture_control_cv);
+        }
+        if (ctx->writer.started) pthread_cond_signal(&ctx->writer.ready);
+        pthread_mutex_unlock(&ctx->client_mu);
+        if (!update.grants.granted) break;
+        revision = update.grants.revision;
+    }
     return NULL;
 }
 
@@ -1108,7 +1150,8 @@ static int host_bind_candidate(HostCtx *ctx, MdStream *candidate) {
         }
     }
     int rc = md_stream_accept_binding_commit(candidate, ctx->session, host_commit_proof, ctx);
-    if (rc || !host_policy_permit(ctx, 0)) {
+    MdHostGrantUpdate update = host_grant_update(ctx);
+    if (rc || !host_running() || (!update.grants.granted && !update.send_end)) {
         host_stop_policy_watch(ctx);
         md_stream_close(candidate);
         return -1;
@@ -1133,13 +1176,17 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
     /* Each control operation checks its own independent capability below. */
     if (hdr->type == MD_PKT_INPUT) needed = MD_CAP_INPUT;
     if (hdr->type == MD_PKT_ACTION) needed = MD_CAP_AGENT | MD_CAP_INPUT;
-    if (!host_policy_permit(ctx, needed) || hdr->type == MD_PKT_SESSION_INFO ||
+    if (!host_policy_permit(ctx, 0)) return; /* watcher/writer owns policy close */
+    if (hdr->type == MD_PKT_SESSION_INFO ||
         !md_stream_has_capability(ctx->client, needed)) {
         fprintf(stderr, "host: rejecting stream packet type=0x%02x: capability/proof violation\n",
                 hdr->type);
         md_stream_close(ctx->client);
         return;
     }
+    /* A packet authorized by the bind may already be in flight when a bit
+     * is removed. Drop it, rather than killing an opted-in reduced session. */
+    if (!host_policy_permit(ctx, needed)) return;
     switch (hdr->type) {
     case MD_PKT_CLIPBOARD:
         if (md_clipboard_receive(ctx->clipboard,payload,hdr->payload_len)) {
@@ -1159,8 +1206,7 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
         if (cJSON_IsString(type) && !strcmp(type->valuestring,"monitor")) {
             cJSON *output=cJSON_GetObjectItemCaseSensitive(root,"output");
             pthread_mutex_lock(&ctx->client_mu);
-            bool allowed=host_policy_permit(ctx, MD_CAP_MONITOR) &&
-                md_stream_has_capability(ctx->client,MD_CAP_MONITOR) &&
+            bool allowed=md_stream_has_capability(ctx->client,MD_CAP_MONITOR) &&
                 cJSON_GetArraySize(root)==2 && cJSON_IsString(output) &&
                 strlen(output->valuestring)<sizeof(ctx->desired_output) &&
                 md_capture_output_id_valid(output->valuestring) && !strstr(json,"\\u0000");
@@ -1168,7 +1214,12 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
             for (size_t i=0;allowed && i<ctx->outputs.count;i++)
                 if (!strcmp(output->valuestring,ctx->outputs.items[i].id)) known=true;
             if (!allowed) md_stream_close(ctx->client);
-            else if (!known || !ctx->outputs.switch_supported) {
+            if (!allowed || !host_policy_permit(ctx, MD_CAP_MONITOR)) {
+                pthread_mutex_unlock(&ctx->client_mu);
+                cJSON_Delete(root);
+                break;
+            }
+            if (!known || !ctx->outputs.switch_supported) {
                 char *reply=md_session_outputs_json(&ctx->outputs,
                     "switch unavailable; Linux portal selection requires new local consent");
                 if (reply) {
@@ -1192,7 +1243,7 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
         pthread_mutex_lock(&ctx->client_mu);
         if (!host_policy_permit(ctx, MD_CAP_VIDEO)) {
             pthread_mutex_unlock(&ctx->client_mu);
-            cJSON_Delete(root); md_stream_close(ctx->client); break;
+            cJSON_Delete(root); break;
         }
         MdQuality next=md_quality_clamp(&requested,&ctx->quality_policy);
         uint32_t w,h;
@@ -1802,6 +1853,7 @@ static int host_run(int argc, char **argv) {
     uint32_t fips_ready_timeout_ms = 10000;
     const char *relay_urls[16];
     int relay_count = 0;
+    bool announcement_relays_configured = false;
 
     /* Parse args */
     for (int i = 1; i < argc; i++) {
@@ -1928,6 +1980,7 @@ static int host_run(int argc, char **argv) {
         else if (strcmp(argv[i], "--relay") == 0 && i + 1 < argc) {
             if (relay_count < 16)
                 relay_urls[relay_count++] = argv[++i];
+            announcement_relays_configured = relay_count > 0;
         }
         /* Wayland input options: kept together, independent of capture flags. */
         else if (strcmp(argv[i], "--input-backend") == 0 ||
@@ -2370,8 +2423,9 @@ static int host_run(int argc, char **argv) {
 
             char *host_key = NULL;
             if (md_signer_get_pubkey(signer, &host_key) == 0)
-                management = (managed ? md_management_start_managed : md_management_start)(&access, nostr, host_key, management_socket,
-                    ctx.supported_caps, host_management_wake, &ctx);
+                management = md_management_start_host(&access, nostr, host_key, management_socket,
+                    ctx.supported_caps, host_management_wake, &ctx, managed, account.binding,
+                    announcement_relays_configured && !ctx.route.embedded_unavailable);
             free(host_key);
             if (!management) {
 #ifdef _WIN32
@@ -2731,12 +2785,10 @@ signaling_ready:
         }
 
         /* Bind ACK is already on the wire; from now on only the writer sends. */
-        if (!host_policy_permit(&ctx, session.capabilities)) {
-            host_finish_client(&ctx, client);
-            continue;
-        }
-        ctx.clipboard=md_clipboard_create(session.capabilities,md_clipboard_reverse(session.clipboard_directions));
-        if ((session.capabilities&MD_CAP_CLIPBOARD) && !ctx.clipboard) {
+        uint32_t current_caps = host_grant_update(&ctx).grants.granted;
+        if (host_policy_permit(&ctx, MD_CAP_CLIPBOARD))
+            ctx.clipboard=md_clipboard_create(current_caps,md_clipboard_reverse(session.clipboard_directions));
+        if (!ctx.clipboard && host_policy_permit(&ctx, MD_CAP_CLIPBOARD)) {
             fprintf(stderr,"host: %s\n",md_clipboard_unavailable_reason());
             host_finish_client(&ctx, client);
             continue;
@@ -2771,12 +2823,17 @@ signaling_ready:
          * signal that frees this session for the next authorized peer. */
         md_session_on_pong(ctx.session, (uint64_t)md_now_ms());
 
-        while (host_running() && !atomic_load(&ctx.capture_failed) &&
-               (!ctx.access || md_host_access_valid(ctx.access, ctx.pending_req.request_id)) &&
-               md_stream_is_connected(client)) {
+        while (host_running() && !atomic_load(&ctx.capture_failed) && md_stream_is_connected(client)) {
+            if (ctx.clipboard && !host_policy_permit(&ctx, MD_CAP_CLIPBOARD)) {
+                md_clipboard_destroy(ctx.clipboard);
+                ctx.clipboard = NULL;
+            }
+            if (initial_tree && !host_policy_permit(&ctx, MD_CAP_AGENT)) {
+                free(md_agent_tree_finish(initial_tree));
+                initial_tree = NULL;
+            }
             char *clipboard_text=NULL; size_t clipboard_size=0;
-            int clipboard_result = host_policy_permit(&ctx, MD_CAP_CLIPBOARD) &&
-                md_stream_has_capability(client, MD_CAP_CLIPBOARD) ?
+            int clipboard_result = host_policy_permit(&ctx, MD_CAP_CLIPBOARD) ?
                 md_clipboard_poll(ctx.clipboard,&clipboard_text,&clipboard_size) : 0;
             if (clipboard_result==1) {
                 pthread_mutex_lock(&ctx.client_mu);
@@ -2854,7 +2911,7 @@ signaling_ready:
             }
 
             bool silent = md_session_is_timed_out(ctx.session, (uint64_t)md_now_ms());
-            if (silent) {
+            if (silent && !host_grant_update(&ctx).send_end) {
                 fprintf(stderr, "host: client silent for over %u ms; dropping connection\n",
                         ctx.session->keepalive_ms * MD_SESSION_KEEPALIVE_TIMEOUT_MULT);
                 break;

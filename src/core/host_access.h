@@ -47,6 +47,8 @@ typedef struct {
     pthread_cond_t changed;
     MdHostAccessSnapshot view;
     bool stopped;
+    bool live_grants, policy_removed;
+    uint64_t grant_revision;
     uint64_t acl_version;
     MdHostPrincipal *remembered[MD_HOST_REMEMBERED_PRINCIPALS];
     struct { char peer[65]; MdHostReplayId replay; } attended[MD_HOST_ATTENDED_IDS];
@@ -98,7 +100,13 @@ bool md_host_access_permit(MdHostAccess *a, const char *id, uint32_t required);
 void md_host_access_release(MdHostAccess *a, const char *id);
 /* Joined connection watcher; done is initialized before launch and thereafter
  * read/written only under the access mutex. No I/O in the wake path. */
-bool md_host_access_wait_invalid(MdHostAccess *a, const char *id, const bool *done);
+typedef struct {
+    MdSessionGrants grants; /* zero mask means invalid for dispatch */
+    bool send_end;          /* an opted-in, bound policy removal */
+} MdHostGrantUpdate;
+MdHostGrantUpdate md_host_access_grant_update(MdHostAccess *a, const char *id);
+bool md_host_access_wait_grants(MdHostAccess *a, const char *id, uint64_t revision,
+                               const bool *done, MdHostGrantUpdate *update);
 void md_host_access_cancel_wait(MdHostAccess *a, bool *done);
 void md_host_access_cancel(MdHostAccess *a, const char *peer, const char *id);
 void md_host_access_revoke_peer(MdHostAccess *a, const char *peer);

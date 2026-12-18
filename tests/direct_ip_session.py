@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 sys.dont_write_bytecode = True
-from account_startup_fixture import Peer, Relay, PrivateUnixServer
+from account_startup_fixture import Peer, Relay, PrivateUnixServer, matches
 from test_access_cli import Signer, HOST_PK, CLIENT_PK, HOST_NPUB, CLIENT_NPUB
 from test_client_startup import env_for
 
@@ -120,21 +120,71 @@ class StartupControl(socketserver.StreamRequestHandler):
         self.wfile.write(json.dumps({"status": "ok", "data": data}).encode() + b"\n")
 
 
-def seed_allowlist(relay, crypto, env):
-    def rpc(method, params):
-        result = subprocess.run([crypto, "host"], input=json.dumps({"method": method, "params": params}),
-                                env=env, capture_output=True, text=True, timeout=15, check=True)
-        return json.loads(result.stdout)
+def sign_policy(crypto, env, caps, timestamp):
+    items = [["p", CLIENT_PK], ["metadesk-caps", CLIENT_PK, f"v1:{caps}"]] if caps else []
+    encrypted = subprocess.run([crypto, "host"], input=json.dumps(
+        {"method": "nip44_encrypt", "params": {"peer_pub": HOST_PK, "plaintext": json.dumps(items)}}),
+        env=env, capture_output=True, text=True, timeout=15, check=True)
+    event = {"kind": 30000, "pubkey": HOST_PK, "created_at": timestamp,
+             "tags": [["d", "metadesk-allowlist"]], "content": json.loads(encrypted.stdout)}
+    signed = subprocess.run([crypto, "host"], input=json.dumps(
+        {"method": "sign_event", "params": {"event": event}}),
+        env=env, capture_output=True, text=True, check=True, timeout=15)
+    return json.loads(signed.stdout)
 
-    items = [["p", CLIENT_PK], ["metadesk-caps", CLIENT_PK, "v1:video"]]
-    encrypted = rpc("nip44_encrypt", {"peer_pub": HOST_PK, "plaintext": json.dumps(items)})
-    event = rpc("sign_event", {"event": {"kind": 30000, "pubkey": HOST_PK,
-                "created_at": int(time.time()), "tags": [["d", "metadesk-allowlist"]],
-                "content": encrypted}})
+
+def deliver_policy(relay, event):
+    # Inject a pre-signed, committed winner through the existing live REQ.
+    with relay.lock:
+        relay.events[event["id"]] = event
+        delivered = 0
+        for peer in relay.peers:
+            for sid, filters in peer.subs.items():
+                if any(matches(event, f) for f in filters):
+                    peer.send(["EVENT", sid, event])
+                    delivered += 1
+        assert delivered, "no live ACL subscription"
+
+
+def check_live_grants(mode, relay, crypto, env, timestamp, host, client, acceptances, proxy):
+    live = mode == "both-new"
+    assert len(acceptances) == 1
+    first = acceptances[0]
+    assert first["granted"] == ["video", "agent"], first["granted"]
+    assert (first.get("live_grants") is True) if live else ("live_grants" not in first)
+    deliver_policy(relay, sign_policy(crypto, env, "video", timestamp + 1))
+    if live:
+        client.wait("client: live grants reduced to 0x1")
+        assert len(acceptances) == 1
+        with proxy.lock:
+            assert len(proxy.connections) == 1
+    else:
+        client.wait("client: connection lost")
+        client.wait("client: reconnected")
+        host.wait("host: streaming to client #2")
+        assert len(acceptances) == 2 and acceptances[1]["granted"] == ["video"]
+        assert "live_grants" not in acceptances[1]
+    deliver_policy(relay, sign_policy(crypto, env, None, timestamp + 2))
+    if live:
+        client.wait("client: session ended: revoked by host")
+        assert client.p.wait(timeout=10) == 0
+        assert sum("sending session request DM" in line for line in client.lines) == 1
+    else:
+        client.wait("client: connection lost", count=2)
+        client.wait("sending session request DM", count=3)
+        assert not any("live grants reduced" in line or "revoked by host" in line for line in client.lines)
+    assert host.p.poll() is None
+    print(f"PASS: {mode}: signed ACL reduction and removal, native loopback bind and recovery behavior")
+
+
+def seed_allowlist(relay, crypto, env, caps="video"):
+    timestamp = int(time.time())
+    event = sign_policy(crypto, env, caps, timestamp)
     relay.events[event["id"]] = event
+    return timestamp
 
 
-def run(host, client, crypto, route_recovery=False):
+def run(host, client, crypto, route_recovery=False, live_grants=None):
     with tempfile.TemporaryDirectory(prefix="md-w12-direct-") as tmp:
         root = Path(tmp).resolve()
         config = "Library/Application Support" if sys.platform == "darwin" else ".config"
@@ -147,7 +197,7 @@ def run(host, client, crypto, route_recovery=False):
             relay.release_eose = threading.Event()
             relay.RequestHandlerClass = StartupRelayPeer
         url = f"ws://127.0.0.1:{relay.server_address[1]}"
-        seed_allowlist(relay, crypto, env)
+        timestamp = seed_allowlist(relay, crypto, env, "video,agent" if live_grants else "video")
         signers = [PrivateUnixServer(str(root / (role + ".sock")), Signer)
                    for role in ("host", "client")]
         for server, role in zip(signers, ("host", "client")):
@@ -252,8 +302,9 @@ def run(host, client, crypto, route_recovery=False):
                     assert len(proxy.connections) == before, "unauthorized client reached TCP"
                 assert hp.p.poll() is None
             # Host identity itself is not in its allowlist: signed != authorized.
-            assert_unauthorized_no_tcp()
-            print("PASS: non-allowlisted signed client times out without dialing TCP")
+            if not live_grants:
+                assert_unauthorized_no_tcp()
+                print("PASS: non-allowlisted signed client times out without dialing TCP")
             cp = Process([*args, "--timeout", "5000", "--socket-signer", str(root / "client.sock")], env)
             children.append(cp)
             cp.wait("client: receiving stream")
@@ -261,6 +312,9 @@ def run(host, client, crypto, route_recovery=False):
             assert cp.p.poll() is None and hp.p.poll() is None
             assert not any("FIPS daemon" in line for line in cp.lines), cp.lines
             print("PASS: allowlisted binary client negotiates over private Nostr, binds IPv4 TCP and receives ACK")
+            if live_grants:
+                check_live_grants(live_grants, relay, crypto, env, timestamp, hp, cp, acceptances, proxy)
+                return
             # After a valid bind the same bytes cannot authorize a second peer.
             with proxy.lock:
                 proof = bytes(proxy.proofs[0][0])
@@ -355,4 +409,13 @@ def run(host, client, crypto, route_recovery=False):
 
 
 if __name__ == "__main__":
-    run(*map(os.path.abspath, sys.argv[1:4]), route_recovery=sys.argv[4:] == ["--route-recovery"])
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("host", type=os.path.abspath)
+    parser.add_argument("client", type=os.path.abspath)
+    parser.add_argument("crypto", type=os.path.abspath)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--route-recovery", action="store_true")
+    mode.add_argument("--live-grants", choices=("both-new", "new-host", "new-client"),
+                      help="mixed modes take the corresponding pre-P2.2 peer binary")
+    run(**vars(parser.parse_args()))

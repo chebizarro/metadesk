@@ -17,6 +17,9 @@ MdManagementIpc *md_management_start(MdHostAccess *access, MdNostr *nostr,
  * The empty .lock file persists so concurrent starters share one lock inode. */
 MdManagementIpc *md_management_start_managed(MdHostAccess *access, MdNostr *nostr,
     const char *host_key, const char *path, uint32_t supported, void (*wake)(void *), void *data);
+MdManagementIpc *md_management_start_host(MdHostAccess *access, MdNostr *nostr,
+    const char *host_key, const char *path, uint32_t supported, void (*wake)(void *), void *data,
+    bool managed, MdAccountBinding *owner, bool configured_relays);
 /* Stop nostr before joining: a pending remember may be waiting for relay OK. */
 void md_management_stop(MdManagementIpc *s);
 int md_management_path(const char *host_key, char *out, size_t size);

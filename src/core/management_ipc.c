@@ -19,6 +19,7 @@
 #include <sddl.h>
 #endif
 #include "md_time.h"
+#include "host_presence.h"
 #include "managed_store.h"
 #ifdef __APPLE__
 #include "macos_permissions.h"
@@ -29,16 +30,17 @@
 #ifdef _WIN32
 typedef struct {
     struct MdManagementIpc *server;
-    HANDLE pipe, io;
+    HANDLE pipe, io, discovery_wake;
     pthread_t thread;
     bool used;
 } Peer;
 #else
-typedef struct { struct MdManagementIpc *server; int fd; pthread_t thread; bool used, done; } Peer;
+typedef struct { struct MdManagementIpc *server; int fd; pthread_t thread; bool used, done; int *discovery_wake; } Peer;
 #endif
 struct MdManagementIpc {
     MdHostAccess *access;
     MdNostr *nostr;
+    MdHostAnnouncement *announcement;
     uint32_t supported;
     void (*wake)(void *);
     void *data;
@@ -170,7 +172,8 @@ static bool schema(const cJSON *j) {
         if (strcmp(a->string,"v") && strcmp(a->string,"method") && strcmp(a->string,"generation") &&
             strcmp(a->string,"revision") && strcmp(a->string,"request_id") && strcmp(a->string,"session_id") &&
             strcmp(a->string,"decision") && strcmp(a->string,"caps") && strcmp(a->string,"remember") &&
-            strcmp(a->string,"peer") && strcmp(a->string,"policy_version")) return false;
+            strcmp(a->string,"peer") && strcmp(a->string,"policy_version") &&
+            strcmp(a->string,"discovery_revision") && strcmp(a->string,"public_announcement_enabled")) return false;
     }
     uint64_t v; return number(j,"v",&v) && v == 1 && str(j,"method");
 }
@@ -184,8 +187,9 @@ static cJSON *request_json(const MdHostRequest *q) {
     cJSON_AddStringToObject(j,"state",q->state == MD_HOST_PENDING ? "pending" : q->state == MD_HOST_REMEMBERING ? "remembering" : "approved");
     return j;
 }
-static cJSON *snapshot(MdHostAccess *a, const char *error) {
-    MdHostAccessSnapshot v; md_host_access_snapshot(a, (int64_t)time(NULL), &v);
+static cJSON *snapshot(MdManagementIpc *s, const char *error) {
+    MdHostAnnouncementState discovery = md_host_announcement_state(s->announcement);
+    MdHostAccessSnapshot v; md_host_access_snapshot(s->access, (int64_t)time(NULL), &v);
     cJSON *j = cJSON_CreateObject();
     cJSON_AddNumberToObject(j,"v",1);
     cJSON_AddBoolToObject(j,"ok",!error);
@@ -201,6 +205,9 @@ static cJSON *snapshot(MdHostAccess *a, const char *error) {
 #endif
     cJSON_AddStringToObject(host,"state",v.lifecycle[0] ? v.lifecycle : "starting");
     cJSON_AddStringToObject(host,"mode","user-session");
+    cJSON_AddBoolToObject(host,"public_announcement_enabled",discovery.enabled);
+    cJSON_AddStringToObject(host,"public_announcement_status",discovery.status);
+    cJSON_AddNumberToObject(host,"discovery_revision",(double)discovery.revision);
     cJSON *qs = cJSON_AddArrayToObject(j,"requests");
     for (size_t i=0; i<v.count; ++i) cJSON_AddItemToArray(qs, request_json(&v.requests[i]));
     if (v.occupied) {
@@ -224,12 +231,12 @@ static void add_local_denies(MdManagementIpc *s, cJSON *j) {
     }
 }
 static cJSON *management_snapshot(MdManagementIpc *s, const char *error) {
-    cJSON *j = snapshot(s->access, error);
+    cJSON *j = snapshot(s, error);
     add_local_denies(s, j);
     return j;
 }
 static cJSON *policy_snapshot(MdManagementIpc *s, const char *error) {
-    cJSON *j = snapshot(s->access, error);
+    cJSON *j = snapshot(s, error);
     MdAllowlistEntry *entries = NULL; size_t count = 0; uint64_t version = 0;
     bool available = s->nostr && md_nostr_allowlist_state(s->nostr) == MD_NOSTR_ACL_LOADED &&
         !md_nostr_allowlist_snapshot_version(s->nostr, &entries, &count, &version);
@@ -337,7 +344,20 @@ static const char *dispatch(MdManagementIpc *s, cJSON *j) {
         !strcmp(method,"session.list") || !strcmp(method,"requests.list") || !strcmp(method,"access.list"))
         return cJSON_GetArraySize(j) == 2 ? NULL : "invalid";
     const char *g = str(j,"generation"); uint64_t rev;
-    if (!g || !number(j,"revision",&rev)) return "invalid";
+    if (!g) return "invalid";
+    if (!strcmp(method,"host.set_discovery")) {
+        uint64_t discovery_revision;
+        cJSON *enabled = item(j,"public_announcement_enabled");
+        if (cJSON_GetArraySize(j) != 5 || !cJSON_IsBool(enabled) ||
+            !number(j,"discovery_revision",&discovery_revision)) return "invalid";
+        MdHostAccessSnapshot current;
+        md_host_access_snapshot(s->access,(int64_t)time(NULL),&current);
+        /* Generation is immutable per management process; discovery owns
+         * its revision independently of admissions and policy activity. */
+        if (strcmp(g,current.generation)) return "conflict";
+        return md_host_announcement_set(s->announcement,discovery_revision,cJSON_IsTrue(enabled));
+    }
+    if (!number(j,"revision",&rev)) return "invalid";
     if (!strcmp(method,"access.set") || !strcmp(method,"access.remove") || !strcmp(method,"access.revoke_local")) {
         /* A delayed successful re-allow must not erase a second owner's local
          * removal. Serialize access edits without holding the server lock over I/O. */
@@ -415,6 +435,28 @@ static void notify_pipe(void *data) {
     do { n = write(fd,&byte,1); } while (n < 0 && errno == EINTR);
     /* EAGAIN already means a wake is pending. */
 }
+#else
+static void notify_event(void *data) { SetEvent((HANDLE)data); }
+#endif
+
+static void discovery_changed(void *data) {
+    MdManagementIpc *s = data;
+    pthread_mutex_lock(&s->mu);
+    for (size_t i = 0; i < PEERS; ++i) {
+        if (!s->peers[i].discovery_wake) continue;
+#ifdef _WIN32
+        notify_event(s->peers[i].discovery_wake);
+#else
+        notify_pipe(s->peers[i].discovery_wake);
+#endif
+    }
+    pthread_mutex_unlock(&s->mu);
+}
+static uint64_t discovery_revision(const cJSON *reply) {
+    return (uint64_t)cJSON_GetNumberValue(item(item(reply,"host"),"discovery_revision"));
+}
+
+#ifndef _WIN32
 static void *serve_peer(void *data) {
     Peer *p = data; MdManagementIpc *s = p->server;
     cJSON *j = read_json(p->fd, REQUEST_MAX_BYTES);
@@ -428,13 +470,22 @@ static void *serve_peer(void *data) {
             watched = flags && md_host_access_watch(s->access,notify_pipe,&wake[1]) == 0;
         }
         if (!watched) { subscribe=false; error="subscription_unavailable"; }
+        else {
+            pthread_mutex_lock(&s->mu);
+            p->discovery_wake = &wake[1];
+            pthread_mutex_unlock(&s->mu);
+        }
     }
     cJSON *reply = dispatch_reply(s,j,error);
-    uint64_t sent_revision = 0;
+    uint64_t sent_revision = 0, sent_discovery = 0;
+    bool first = true;
     while (reply) {
         if (!item(reply,"supported")) cJSON_AddNumberToObject(reply,"supported",s->supported);
         uint64_t revision = (uint64_t)item(reply,"revision")->valuedouble;
-        bool sent = revision == sent_revision || send_json(p->fd,reply);
+        uint64_t discovery = discovery_revision(reply);
+        bool sent = (!first && revision == sent_revision && discovery == sent_discovery) || send_json(p->fd,reply);
+        first = false;
+        sent_discovery = discovery;
         cJSON_Delete(reply); reply = NULL;
         sent_revision = revision;
         if (!sent || !subscribe) break;
@@ -457,6 +508,9 @@ static void *serve_peer(void *data) {
         if (stop) break;
         reply=management_snapshot(s,NULL);
     }
+    pthread_mutex_lock(&s->mu);
+    p->discovery_wake = NULL;
+    pthread_mutex_unlock(&s->mu);
     if (watched) md_host_access_unwatch(s->access,&wake[1]);
     for (int i=0;i<2;++i) if (wake[i]>=0) close(wake[i]);
     cJSON_Delete(j);
@@ -493,7 +547,9 @@ static void *accept_peers(void *data) {
             if (!p->used && !slot) slot = p;
         }
         if (!slot) { close(fd); continue; }
+        pthread_mutex_lock(&s->mu);
         *slot = (Peer){ .server=s, .fd=fd, .used=true };
+        pthread_mutex_unlock(&s->mu);
         if (pthread_create(&slot->thread,NULL,serve_peer,slot)) { close(fd); slot->used=false; }
     }
     return NULL;
@@ -519,7 +575,8 @@ static bool claim_managed_endpoint(MdManagementIpc *s) {
     return unlink(s->path)==0;
 }
 static MdManagementIpc *management_start(MdHostAccess *a, MdNostr *n, const char *key,
-    const char *path, uint32_t supported, void (*wake)(void *), void *data, bool managed) {
+    const char *path, uint32_t supported, void (*wake)(void *), void *data, bool managed,
+    MdAccountBinding *owner, bool configured_relays) {
     MdManagementIpc *s = calloc(1,sizeof(*s)); if (!s) return NULL;
     s->lock_fd = -1;
     s->listener = -1; s->stop_pipe[0] = s->stop_pipe[1] = -1; s->access=a; s->nostr=n; s->supported=supported; s->wake=wake; s->data=data;
@@ -541,7 +598,11 @@ static MdManagementIpc *management_start(MdHostAccess *a, MdNostr *n, const char
             fcntl(s->stop_pipe[i],F_SETFL,O_NONBLOCK)) goto bound_fail;
     }
     if (pthread_mutex_init(&s->mu,NULL)) goto bound_fail;
-    if (pthread_create(&s->thread,NULL,accept_peers,s)) { pthread_mutex_destroy(&s->mu); goto bound_fail; }
+    s->announcement = md_host_announcement_start(n, owner, configured_relays, discovery_changed, s);
+    if (pthread_create(&s->thread,NULL,accept_peers,s)) {
+        md_host_announcement_stop(s->announcement);
+        pthread_mutex_destroy(&s->mu); goto bound_fail;
+    }
     return s;
 bound_fail:
     unlink(s->path);
@@ -553,14 +614,20 @@ fail:
 }
 MdManagementIpc *md_management_start(MdHostAccess *a, MdNostr *n, const char *key,
     const char *path, uint32_t caps, void (*wake)(void *), void *data) {
-    return management_start(a,n,key,path,caps,wake,data,false);
+    return management_start(a,n,key,path,caps,wake,data,false,NULL,false);
 }
 MdManagementIpc *md_management_start_managed(MdHostAccess *a, MdNostr *n, const char *key,
     const char *path, uint32_t caps, void (*wake)(void *), void *data) {
-    return management_start(a,n,key,path,caps,wake,data,true);
+    return management_start(a,n,key,path,caps,wake,data,true,NULL,false);
+}
+MdManagementIpc *md_management_start_host(MdHostAccess *a, MdNostr *n, const char *key,
+    const char *path, uint32_t caps, void (*wake)(void *), void *data, bool managed,
+    MdAccountBinding *owner, bool configured_relays) {
+    return management_start(a,n,key,path,caps,wake,data,managed,owner,configured_relays);
 }
 void md_management_stop(MdManagementIpc *s) {
     if (!s) return;
+    md_host_announcement_shutdown(s->announcement);
     md_host_access_stop(s->access);
     pthread_mutex_lock(&s->mu); s->stopping = true; pthread_mutex_unlock(&s->mu);
     char stop = 1;
@@ -572,6 +639,7 @@ void md_management_stop(MdManagementIpc *s) {
         pthread_mutex_unlock(&s->mu);
         pthread_join(s->peers[i].thread,NULL);
     }
+    md_host_announcement_stop(s->announcement);
     close(s->listener);
     close(s->stop_pipe[0]); close(s->stop_pipe[1]);
     struct stat st;
@@ -646,8 +714,6 @@ static bool pipe_read_line(HANDLE pipe, HANDLE io, HANDLE stop, char *buf, size_
     return false;
 }
 
-static void notify_event(void *data) { SetEvent((HANDLE)data); }
-
 static uint64_t next_expiry(const MdHostAccessSnapshot *v) {
     int64_t now = (int64_t)time(NULL);
     uint64_t deadline = UINT64_MAX, tick = GetTickCount64();
@@ -678,14 +744,21 @@ static void serve_pipe(Peer *p) {
         wake = CreateEventA(NULL,FALSE,FALSE,NULL);
         watched = wake && md_host_access_watch(s->access,notify_event,wake) == 0;
         if (!watched) error = "subscription_unavailable";
+        else {
+            pthread_mutex_lock(&s->mu);
+            p->discovery_wake = wake;
+            pthread_mutex_unlock(&s->mu);
+        }
     }
     cJSON *reply = dispatch_reply(s,j,error);
     cJSON_Delete(j);
-    uint64_t sent_revision = 0;
+    uint64_t sent_revision = 0, sent_discovery = 0;
+    bool first = true;
     for (;;) {
         cJSON *rev = item(reply,"revision");
         uint64_t revision = rev ? (uint64_t)rev->valuedouble : 0;
-        bool sent = rev && (sent_revision == revision ||
+        uint64_t discovery = discovery_revision(reply);
+        bool sent = rev && ((!first && sent_revision == revision && sent_discovery == discovery) ||
             pipe_send_json(p->pipe,p->io,s->stop,reply,MD_MANAGEMENT_REPLY_MAX));
         cJSON_Delete(reply);
         if (!sent) break;
@@ -696,13 +769,18 @@ static void serve_pipe(Peer *p) {
             md_ipc_pipe_read(p->pipe,p->io,s->stop,NULL,GetTickCount64()+5000,&extra,1);
             break;
         }
+        first = false;
         sent_revision = revision;
+        sent_discovery = discovery;
         MdHostAccessSnapshot v;
         md_host_access_snapshot(s->access,(int64_t)time(NULL),&v);
         if (v.revision == sent_revision &&
             md_ipc_pipe_read(p->pipe,p->io,s->stop,wake,next_expiry(&v),&extra,1) != 0) break;
         reply = dispatch_reply(s,NULL,NULL);
     }
+    pthread_mutex_lock(&s->mu);
+    p->discovery_wake = NULL;
+    pthread_mutex_unlock(&s->mu);
     if (watched) md_host_access_unwatch(s->access,wake);
     if (wake) CloseHandle(wake);
 }
@@ -729,13 +807,16 @@ static void destroy_pipes(MdManagementIpc *s) {
         if (p->pipe && p->pipe != INVALID_HANDLE_VALUE) CloseHandle(p->pipe);
         if (p->io) CloseHandle(p->io);
     }
+    md_host_announcement_stop(s->announcement);
     if (s->stop) CloseHandle(s->stop);
     pthread_mutex_destroy(&s->mu);
     free(s);
 }
 
-MdManagementIpc *md_management_start(MdHostAccess *a,MdNostr *n,const char *key,const char *path,
-    uint32_t caps,void (*wake)(void *),void *data) {
+static MdManagementIpc *management_start(MdHostAccess *a,MdNostr *n,const char *key,const char *path,
+    uint32_t caps,void (*wake)(void *),void *data,bool managed,
+    MdAccountBinding *owner,bool configured_relays) {
+    (void)managed; /* Named pipes have no stale filesystem endpoint to reclaim. */
     char name[MD_IPC_LOCAL_PIPE_PATH_MAX];
     if (!path) {
         if (md_management_path(key,name,sizeof(name))) return NULL;
@@ -756,6 +837,7 @@ MdManagementIpc *md_management_start(MdHostAccess *a,MdNostr *n,const char *key,
         p->io = CreateEventA(NULL,TRUE,FALSE,NULL);
         if (!p->io) goto fail;
     }
+    s->announcement = md_host_announcement_start(n,owner,configured_relays,discovery_changed,s);
     pthread_mutex_lock(&s->mu);
     for (size_t i=0; i<PEERS; ++i) {
         Peer *p = &s->peers[i];
@@ -775,7 +857,15 @@ fail:
 
 MdManagementIpc *md_management_start_managed(MdHostAccess *a,MdNostr *n,const char *key,const char *path,
     uint32_t caps,void (*wake)(void *),void *data) {
-    return md_management_start(a,n,key,path,caps,wake,data);
+    return management_start(a,n,key,path,caps,wake,data,true,NULL,false);
+}
+MdManagementIpc *md_management_start(MdHostAccess *a,MdNostr *n,const char *key,const char *path,
+    uint32_t caps,void (*wake)(void *),void *data) {
+    return management_start(a,n,key,path,caps,wake,data,false,NULL,false);
+}
+MdManagementIpc *md_management_start_host(MdHostAccess *a,MdNostr *n,const char *key,const char *path,
+    uint32_t caps,void (*wake)(void *),void *data,bool managed,MdAccountBinding *owner,bool configured_relays) {
+    return management_start(a,n,key,path,caps,wake,data,managed,owner,configured_relays);
 }
 void md_management_quiesce(MdManagementIpc *s) {
     if (!s) return;
@@ -783,6 +873,7 @@ void md_management_quiesce(MdManagementIpc *s) {
     s->stopping = true;
     pthread_mutex_unlock(&s->mu);
     SetEvent(s->stop);
+    md_host_announcement_shutdown(s->announcement);
     md_host_access_stop(s->access);
 }
 void md_management_stop(MdManagementIpc *s) {

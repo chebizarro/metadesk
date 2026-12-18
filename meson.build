@@ -759,6 +759,7 @@ core_sources = files(
   'src/core/mcp_bridge.c',
   'src/core/mcp_http.c',
   'src/core/nostr.c',
+  'src/core/host_presence.c',
   'src/core/discovery_http.c',
   'src/core/identity_resolver.c',
   'src/core/relay_plan.c',
@@ -1365,6 +1366,12 @@ test_host_binding = executable('test_host_binding', host_binding_sources,
   dependencies : [dep_metadesk] + dep_oh_fetch)
 test('host_binding', test_host_binding, timeout : 30)
 if host_os != 'windows'
+  test_host_announcement = executable('test_host_announcement', 'tests/test_host_announcement.c',
+    dependencies : [dep_metadesk])
+  test('public host announcement', find_program('python3'),
+    args : [files('tests/host_announcement_fixture.py'), test_host_announcement], timeout : 110)
+endif
+if host_os != 'windows'
   # Only this fixture binary can use automated literal-loopback WS routes.
   test_host_inbox = executable('test_host_inbox', host_binding_sources +
     files('src/core/nostr.c', 'src/core/relay_plan.c'),
@@ -1384,6 +1391,10 @@ if enable_nip5f and (host_os == 'linux' or host_os == 'darwin')
     timeout : 90)
 endif
 if enable_nip5f and enable_client and (host_os == 'linux' or host_os == 'darwin')
+  test('live grants real host/client loopback', accounts_python,
+    args : [files('tests/direct_ip_session.py'), metadesk_host, metadesk_client,
+            access_signer_fixture, '--live-grants', 'both-new'],
+    timeout : 90)
   test('host first FIPS route failure recovery', accounts_python,
     args : [files('tests/direct_ip_session.py'), metadesk_host, metadesk_client,
             access_signer_fixture, '--route-recovery'],

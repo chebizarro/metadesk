@@ -720,7 +720,66 @@ static void test_fips_node_field(void) {
     }
 }
 
+static MdSessionGrantResult receive_grants(const char *json, bool live, MdSessionGrants *current) {
+    cJSON *root = cJSON_Parse(json);
+    MdSessionGrantResult result = md_session_grants_receive(root, live, "bound", current);
+    cJSON_Delete(root);
+    return result;
+}
+
+static void test_live_grants(void) {
+    MdSessionRequest req;
+    MdSessionAccept acc;
+    MD_CHECK(!md_session_request_from_json("{\"type\":\"session_request\"}", &req) && !req.live_grants);
+    MD_CHECK(!md_session_accept_from_json("{\"type\":\"session_accept\"}", &acc) && !acc.live_grants);
+    MD_CHECK(!md_session_request_from_json("{\"type\":\"session_request\",\"live_grants\":false}", &req) && !req.live_grants);
+    MD_CHECK(md_session_request_from_json("{\"type\":\"session_request\",\"live_grants\":1}", &req) < 0);
+    MD_CHECK(md_session_accept_from_json("{\"type\":\"session_accept\",\"live_grants\":true,\"live_grants\":false}", &acc) < 0);
+
+    MdSessionGrants current = {0, MD_CAP_VIDEO | MD_CAP_AGENT | MD_CAP_INPUT};
+    char *json = md_session_grants_json("bound", (MdSessionGrants){2, MD_CAP_VIDEO | MD_CAP_AGENT});
+    MD_CHECK(json && receive_grants(json, false, &current) == MD_GRANTS_INVALID);
+    MD_CHECK(json && receive_grants(json, true, &current) == MD_GRANTS_REDUCED);
+    MD_CHECK(json && receive_grants(json, true, &current) == MD_GRANTS_UNCHANGED);
+    free(json);
+    json = md_session_grants_json("bound", (MdSessionGrants){1, MD_CAP_VIDEO | MD_CAP_AGENT | MD_CAP_INPUT});
+    MD_CHECK(json && receive_grants(json, true, &current) == MD_GRANTS_UNCHANGED);
+    free(json);
+    json = md_session_grants_json("bound", (MdSessionGrants){2, MD_CAP_VIDEO});
+    MD_CHECK(json && receive_grants(json, true, &current) == MD_GRANTS_INVALID);
+    free(json);
+    json = md_session_grants_json("bound", (MdSessionGrants){3, MD_CAP_VIDEO | MD_CAP_INPUT});
+    MD_CHECK(json && receive_grants(json, true, &current) == MD_GRANTS_INVALID);
+    free(json);
+
+    const char *bad_revision[] = {"0", "-1", "1.25", "9007199254740992", "null", "\"3\"", "1e999"};
+    char invalid[256];
+    for (size_t i = 0; i < sizeof(bad_revision)/sizeof(*bad_revision); ++i) {
+        snprintf(invalid, sizeof(invalid), "{\"type\":\"session_grants\",\"v\":1,"
+                 "\"session_id\":\"bound\",\"revision\":%s,\"granted\":[\"video\"]}", bad_revision[i]);
+        MD_CHECK(receive_grants(invalid, true, &current) == MD_GRANTS_INVALID);
+    }
+    const char *bad_masks[] = {"[]", "[\"video\",\"video\"]", "[\"unknown\"]", "[\"agent\",\"video\"]"};
+    for (size_t i = 0; i < sizeof(bad_masks)/sizeof(*bad_masks); ++i) {
+        snprintf(invalid, sizeof(invalid), "{\"type\":\"session_grants\",\"v\":1,"
+                 "\"session_id\":\"bound\",\"revision\":3,\"granted\":%s}", bad_masks[i]);
+        MD_CHECK(receive_grants(invalid, true, &current) == MD_GRANTS_INVALID);
+    }
+    json = md_session_grants_json("bound", (MdSessionGrants){UINT64_C(9007199254740991), MD_CAP_VIDEO});
+    MD_CHECK(json && receive_grants(json, true, &current) == MD_GRANTS_REDUCED);
+    MD_CHECK(current.granted == MD_CAP_VIDEO && current.revision == UINT64_C(9007199254740991));
+    free(json);
+    json = md_session_end_json("other");
+    MD_CHECK(json && receive_grants(json, true, &current) == MD_GRANTS_INVALID);
+    free(json);
+    json = md_session_end_json("bound");
+    MD_CHECK(json && receive_grants(json, false, &current) == MD_GRANTS_INVALID);
+    MD_CHECK(json && receive_grants(json, true, &current) == MD_GRANTS_REVOKED);
+    free(json);
+}
+
 int main(void) {
+    test_live_grants();
     test_tls_signaling();
     test_fips_node_field();
     printf("test_session (JSON + state machine):\n");

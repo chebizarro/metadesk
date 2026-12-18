@@ -185,6 +185,20 @@ int main(int argc,char **argv) {
     check_client_auth(path);
     cJSON *r = call(path,list);
     MD_CHECK(good(r) && cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(r,"locally_denied")));
+    const cJSON *host = cJSON_GetObjectItemCaseSensitive(r,"host");
+    const cJSON *discovery = cJSON_GetObjectItemCaseSensitive(host,"discovery_revision");
+    const char *status = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(host,"public_announcement_status"));
+    MD_CHECK(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(host,"public_announcement_enabled")));
+    MD_CHECK(cJSON_IsNumber(discovery) && discovery->valuedouble == 0);
+    MD_CHECK(status && !strcmp(status,"unavailable"));
+    const char *generation = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(r,"generation"));
+    MD_CHECK(generation);
+    if (generation) {
+        char cmd[256];
+        snprintf(cmd,sizeof(cmd),"{\"v\":1,\"method\":\"host.set_discovery\",\"generation\":\"%s\","
+                 "\"discovery_revision\":0,\"public_announcement_enabled\":true}",generation);
+        check_error(path,cmd,"announcement_unavailable");
+    }
     cJSON_Delete(r);
     check_error(path,"{\"v\":1,\"method\":\"session.kick\",\"generation\":\"stale\",\"revision\":1,\"session_id\":\"wrong\"}","conflict");
     check_error(path,"{\"v\":1,\"method\":\"access.revoke_local\",\"generation\":\"stale\",\"revision\":1,\"peer\":\"1111111111111111111111111111111111111111111111111111111111111111\"}","policy_unavailable");
