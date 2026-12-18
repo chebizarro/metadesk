@@ -1363,6 +1363,11 @@ test_host_binding = executable('test_host_binding',
     'src/host/capture_sync.c', 'src/host/lifecycle.c', 'src/host/capture_cli.c'),
   dependencies : [dep_metadesk] + dep_oh_fetch)
 test('host_binding', test_host_binding, timeout : 30)
+if host_os != 'windows'
+  test('host disjoint NIP-17 inbox reply', find_program('python3'),
+    args : [files('tests/inbox_reply_fixture.py'), test_host_binding], timeout : 50,
+    should_fail : true)
+endif
 test('host saturated TLS send', test_host_binding,
   args : ['--saturated-send'], timeout : 20)
 if host_os != 'windows'
