@@ -298,9 +298,16 @@ int md_nostr_send_session_request(MdNostr *n, const char *host_pubkey_hex,
 /* Best-effort cancellation of an exact pending session-v1 request. */
 int md_nostr_send_session_cancel(MdNostr *, const char *host_pubkey_hex, const char *request_id);
 
-/* Send a session accept to client_pubkey_hex. Returns 0 on publish success. */
+/* Configured-only response (e.g. an explicit attended Deny, which does not
+ * authorize discovering or dialing the sender's inbox). */
 int md_nostr_send_session_accept(MdNostr *n, const char *client_pubkey_hex,
                                  const char *json_payload);
+/* Reply to an admitted request, or a policy-eligible, rate-limited busy
+ * request. Caller owns admission; never call on receipt of an unvetted DM.
+ * One positive relay OK is success; other routes continue independently
+ * within the request's Unix-second correlation window. */
+int md_nostr_send_session_reply(MdNostr *n, const char *peer, const char *json,
+                                int64_t expires_at);
 
 /* ── Access control (NIP-51 allowlists) ───────────────────────
  * The host maintains a kind:30000 addressable event (NIP-51 list)

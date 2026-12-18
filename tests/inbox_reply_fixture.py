@@ -11,14 +11,37 @@ from account_startup_fixture import Peer, Relay
 
 class ObservedPeer(Peer):
     def dispatch(self, msg):
-        with self.server.lock:
-            self.server.frames.append(msg)
+        relay = self.server
+        with relay.lock:
+            relay.frames.append(msg)
+            client = next((e["pubkey"] for e in relay.events.values() if e["kind"] == 10050
+                           and e["tags"] == [["relay", relay.client_inbox]]), None)
+        if relay.role == "ingress":
+            if msg[0] == "REQ" and any(f.get("kinds") == [10050] for f in msg[2:]):
+                # The initial metadata EOSE is causally after configured publication.
+                # A publisher that waits for discovery before its configured EVENT stalls here.
+                relay.configured_reply.wait(4)  # fixture watchdog
+            if msg[0] == "EVENT" and msg[1]["kind"] == 1059 and ["p", client] in msg[1]["tags"]:
+                if relay.configured_reply.is_set():
+                    relay.rejected.append(msg[1])
+                    self.send(["OK", msg[1]["id"], False, "blocked: fixture compatibility rejection"])
+                    return
+                super().dispatch(msg)
+                relay.configured_reply.set()
+                return
+        if relay.role == "inbox" and msg[0] == "EVENT" and msg[1]["kind"] == 1059:
+            # Peer-only routes must never sign, even if a relay surprises us with AUTH.
+            self.send(["AUTH", "unexpected-peer-challenge"])
         super().dispatch(msg)
 
 
 class ObservedRelay(Relay):
-    def __init__(self):
+    def __init__(self, role):
         super().__init__()
+        self.role = role
+        self.client_inbox = None
+        self.configured_reply = threading.Event()
+        self.rejected = []
         self.connections = 0
         self.frames = []
         self.RequestHandlerClass = ObservedPeer
@@ -34,7 +57,8 @@ class ObservedRelay(Relay):
 
 
 def run(binary):
-    ingress, inbox, canary = relays = [ObservedRelay() for _ in range(3)]
+    ingress, inbox, canary = relays = [ObservedRelay(role) for role in ("ingress", "inbox", "canary")]
+    ingress.client_inbox = inbox.url
     threads = [threading.Thread(target=r.serve_forever) for r in relays]
     for thread in threads:
         thread.start()
@@ -56,9 +80,11 @@ def run(binary):
             assert len(filters) == 1, filters
             assert filters[0] == {"kinds": [10050], "authors": [client], "limit": 1}, filters
             wraps = [e for e in inbox.events.values() if e["kind"] == 1059]
-            assert len(wraps) == 1
-            assert wraps[0] == ingress.events[wraps[0]["id"]], "reply fan-out changed wrap ID"
-            assert len([e for e in ingress.events.values() if e["kind"] == 1059]) == 3
+            assert len(wraps) == 2
+            assert ingress.configured_reply.is_set() and len(ingress.rejected) == 1
+            assert all(e == ingress.events.get(e["id"]) or e in ingress.rejected for e in wraps), (
+                "reply fan-out changed wrap ID")
+            assert len([e for e in ingress.events.values() if e["kind"] == 1059]) == 4
             assert not any(msg[0] == "AUTH" for msg in inbox.frames)
         print("PASS: correlated answer reached the disjoint inbox; no stranger lookup or dial")
     finally:
