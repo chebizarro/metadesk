@@ -53,6 +53,14 @@ signing, expect Keychain items to be tied to the exact Manager build that
 created them. After an update, macOS may prompt or refuse access, and pairings
 may need to be made again. These are expected behaviors, not tested results.
 
+Both packaged apps include a versioned certificate authority (CA) bundle at
+`Contents/Resources/cacert.pem` for secure relay WebSockets and HTTPS host
+lookup. The bundle is found relative to the app, not the working directory or
+build machine. If it is missing or unreadable, reinstall the app; TLS does not
+bypass verification. Developer executables outside an app use their default
+trust configuration. Desktop-stream TLS uses the host's certificate pin, not
+this bundle.
+
 Coverage is limited to fixture tests and an offline smoke of the packaged
 `dev.metadesk.Manager` executable. The smoke opens the real AppKit window and
 quits normally without exercising connections, signers, Keychain, host IPC,
@@ -134,6 +142,8 @@ stored but unused. Direct IP routes don't read these settings.
    verify the new key with the host and type its exact fingerprint to enable
    **Replace Key**. Review again before connecting. **Scan QR Code…** reads one QR code from
    a local image, accepts only a valid public `nprofile`, and sends it through the same review as typed text.
+   Opening or pasting a `metadesk://connect/<nprofile>` link also enters review.
+   See [host resolution](host-resolution.md#share-or-open-a-host-address).
    `nsec` and `ncryptsec` are cleared and refused, including when scanned. No
    camera or camera permission is used.
 3. Search saved hosts from the toolbar, filter by tag, or switch the list to
@@ -167,7 +177,10 @@ an unfinished launch and leaves a connected video window running.
 ## This Computer and Access
 
 **Show Host QR Code** displays the saved host role's public `nprofile` and
-fingerprint. It does not contact the signer or check whether the host is running.
+fingerprint. From there you can copy a connection link. It does not contact
+the signer or check whether the host is running. For the optional
+[Private Availability and Public Announcement](host-management.md#private-availability)
+settings, connect to the local host first.
 
 When you open This Computer or Access, the manager connects to the saved host
 role's standard [management socket](host-management.md#endpoint-and-peer-trust)
@@ -206,7 +219,11 @@ review of exactly the request it announced, or nothing if that request has
 gone. Remembered clients load when the host connects; View > Refresh reloads
 them before editing with **Edit Access…**. **Revoke…**
 removes the grant and ends that client's admission. **Disconnect and Revoke…**
-uses the same host operation for the selected active client. A failed reply does not prove the grant is gone.
+uses the same host operation for the selected active client. The host blocks
+that client locally before attempting the relay update; local removal and
+unconfirmed relay removal are not the same result. Use **Allow Again** to
+choose a new nonzero grant for a locally blocked client. See
+[local removal](access.md#remove-access-on-this-host) for storage and relay failure behavior.
 
 A signed app may post an open-to-review notification only when already authorized.
 Notifications cannot approve and are withdrawn on expiry, cancellation and other

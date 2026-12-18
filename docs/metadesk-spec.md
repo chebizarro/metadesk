@@ -91,12 +91,17 @@ The normal runtime uses an external FIPS daemon plus metadesk host/client proces
 
 ### 2.2.1 External FIPS Runtime Contract
 
-The first supported migration scope is Linux and macOS. Both platforms use a Unix-domain FIPS control socket; Windows and OpenWrt are outside this first-pass metadesk integration scope, even though nostrc's `fipsd` ships a Windows ARM64 build.
-
-metadesk requires nostrc's `fipsd` (0.1.0 or later), the only FIPS implementation it targets, with these capabilities enabled or available:
+Daemon mode targets nostrc's `fipsd` (0.1.0 or later). Linux and macOS use a
+Unix-domain control socket. Windows uses bounded TCP on `127.0.0.1:21210` by
+default, or the numeric port configured with `--fips-control`. The Windows
+control transport does not authenticate the daemon; readiness replies are
+routing hints and cannot replace account authentication, pinned TLS, or the
+stream proof. See [Windows qualification](testing/windows-build.md) for which
+checks have run. Embedded FIPS and explicit direct TCP do not require the
+external daemon. Daemon-mode requirements are:
 
 - TUN adapter routing for `fd00::/8` and `.fips` DNS/address derivation.
-- Control socket enabled, with `show_status`, `show_peers`, and `show_sessions` available for readiness checks.
+- Control endpoint enabled, with `show_status`, `show_peers`, and `show_sessions` available for readiness checks.
 - Peer reachability configured in FIPS, either by static peers or by Nostr overlay discovery (`node.rendezvous.nostr.enabled`, operator-selected `node.rendezvous.nostr.advert_relays` and `node.rendezvous.nostr.dm_relays`, `peers[].via_nostr`, and appropriate UDP/TCP/Tor advert settings).
 - FIPS-owned overlay adverts, traversal signaling, STUN, UDP hole punching, retry/cooldown, ACLs, and mesh route maintenance.
 
@@ -384,43 +389,42 @@ JSON sessions receive JSON delta arrays in `MD_PKT_UI_TREE_DELTA`, carrying chan
 
 ### 4.1 Flow
 
-```
-Client                                    Host
-──────                                    ────
-1. Query local FIPS control socket for daemon readiness
-   show_status / show_peers / show_sessions →
-                                     ←   daemon ready and host route usable or converging
-
-2. Send NIP-44 DM to host npub:
-   { "type": "session_request",
-     "v": 1,
-     "capabilities": ["video","agent","input"],
-     "tree_format": "compact",
-     "fips_addr": "npub1client..." }  →
-
-                                     ←   Check NIP-51 allowlist
-                                     ←   If not listed: emit approval event
-                                         (human or bunker approves)
-
-                                     ←   { "type": "session_accept",
-                                           "session_id": "<uuid>",
-                                           "fips_addr": "npub1host...",
-                                           "granted": ["video","agent"] }
-
-3. Open TCP connection to host
-   fd00::npub1host...:7700           →
-   Send MD_PKT_SESSION_INFO          →
-                                     ←   MD_PKT_SESSION_INFO (ack)
-   Streaming begins
-```
+1. Resolve and verify the host account. When using a FIPS daemon, check local
+   daemon health before signaling, not the route to the host account.
+2. Send a fresh, correlated v1 `session_request` in a sealed NIP-17 direct
+   message (DM). The host checks live delivery, freshness and authorization.
+   If accepted, it replies with `session_accept` naming the same request ID,
+   the session and grant, a certificate pin and a one-use stream token.
+3. Use an explicit TCP route or the FIPS node named by the acceptance (the
+   pinned account key if no node is named). Verify the pinned TLS 1.3
+   certificate before sending `session_bind` in `MD_PKT_SESSION_INFO`.
+   The host checks the exact grant before consuming the token and sending a
+   token-free ACK. The client verifies it before using the stream.
+4. After transport loss, a reconnect starts again with a new request and
+   proof, not a resumed grant. See [stream binding](stream-binding.md) for
+   correlation, deadlines, retry and mixed-version rules, and
+   [host resolution](host-resolution.md) for relay routing.
 
 ### 4.2 Access Control
 
-- Host maintains a NIP-51 list (kind:30000) of authorised client npubs
-- List entries carry a `caps` tag limiting granted capabilities per npub
-- Unlisted npubs trigger a metadesk approval notification that the UI or bunker listens for; this is separate from FIPS overlay discovery
-- Session tokens are NIP-44 encrypted; relay cannot read session content
-- Revocation is immediate: remove from NIP-51 list, active sessions receive a disconnect packet within one keepalive interval
+- The host's private NIP-51 allowlist (kind 30000) grants capabilities per
+  client key. Remembered admission requires loaded policy and a positive
+  intersection of the requested, listed and locally supported capabilities.
+  Unattended requests without a grant get no signed reply. Explicit attended
+  mode permits local operator approval, including **Allow Once**.
+- Each winning policy replacement is enforced as it is applied. Removal,
+  zero grants, or an unreadable or review-only winner invalidate remembered
+  authority. A reduction before bind aborts the negotiation; after bind it
+  narrows a `live_grants` stream or disconnects a legacy client. Increases
+  never widen a bound stream. A relay outage alone does not revoke a bound
+  grant; new remembered admissions require loaded policy. Allow Once is
+  independent of remembered policy.
+- A local management removal denies that client here before relay publication.
+  A remote re-add does not override a still-present local block. An opted-in
+  client stops automatic retry if it receives the authenticated `session_end`
+  revocation notice; the notice is best-effort, not a condition of enforcement.
+  See [headless session access](access.md) for grant syntax, local durability
+  and **Allow Again**. Discovery never confers authority.
 
 ### 4.3 Ports
 
@@ -801,13 +805,16 @@ The captured size can change during a session. Causes include a display mode cha
 
 ### 10.1 Connection
 
-An agent connects by initiating a standard metadesk session with capability `agent` declared. The host responds with the negotiated tree format. Video capability is optional for agent clients — a pure agent session carries only the UI tree and action channels, no video stream.
+An agent connects through standard session negotiation with `agent` requested.
+The host responds with the negotiated tree format. Video is optional. Tree
+access requires `agent`; actions additionally require `input`.
 
 ### 10.2 Interaction Loop
 
 ```
-1. Verify host npub readiness through the local FIPS daemon control socket
-2. Negotiate: capabilities=["agent"], tree_format="compact"
+1. Verify the host key; in daemon mode, check local daemon health
+2. Request capabilities=["agent","input"], tree_format="compact"; bind as in §4
+   (for read-only tree access, request only "agent")
 3. Receive MD_PKT_UI_TREE (full tree on connect)
 4. Agent reasons about tree, emits MD_PKT_ACTION
 5. Host injects action via input HAL, waits for a11y change event

@@ -2,6 +2,13 @@
 
 ## Status
 
+CI defines a native Windows ARM64 MSYS2 compile-only job for pushes and pull
+requests. A compile result does not run the native session fixture below or
+qualify capture, FIPS routing, or the installer. The authenticated local
+[management pipe](../host-management.md#endpoint-and-peer-trust) is separate
+from FIPS control. A second local Windows user account has not been tested
+against that pipe. Windows mDNS is not yet available.
+
 Round 2 ports metadesk master `0b5d93861e29b4926c0dbe82c7a42b812764ce50`
 on lane `md/l9-windows-build`. Native Windows host and client now build and
 print usage; the host captures a real local frame in the interactive console.

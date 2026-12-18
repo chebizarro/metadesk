@@ -58,21 +58,24 @@ not grant capabilities, enable input, or weaken relay/stream authorization.
   bundled host. The independent signed helper/TCC identity and actual
   SMAppService registration UI remain **md-wdi3**; this lane provides the agent
   layout, not that qualification. OS-mandated privacy reminders are OS policy.
-* **Windows:** use the logged-in user's desktop, never session 0. The existing
-  authenticated management IPC is still unsupported on Windows; no insecure
-  substitute pipe has been enabled. Attended management options still refuse.
+* **Windows:** use the logged-in user's desktop, never session 0. Local
+  management uses an [authenticated named pipe](host-management.md#endpoint-and-peer-trust).
+  Managed or attended startup requires a secure endpoint; there is no TCP or
+  permissive fallback. This does not add Windows saved-account persistence.
 
 ### Status and exit policy
 
-The authenticated Unix `management.snapshot` / `management.subscribe` responses
+The authenticated local `management.snapshot` / `management.subscribe` responses
 (and request/session lists) add:
 
 ```json
 {"host":{"managed":true,"pid":1234,"mode":"user-session","state":"waiting"}}
 ```
 
-States are `starting`, `waiting` (signaling ready, **not capture ready**),
-`serving` (stream listener established), `needs_interaction`, and `stopping`.
+States include `starting`, `waiting` (waiting for live requests, **not proof of
+signaling or capture readiness**), `degraded` (built-in embedded rendezvous
+unusable), `serving` (stream listener established), `needs_interaction`, and
+`stopping`.
 Lifecycle changes advance the same revision and notify existing subscriptions.
 Final states are best-effort before EOF, not a delivery acknowledgement. Before
 an account identity/endpoint exists, startup failures are reported in supervisor
@@ -86,6 +89,17 @@ platform-specific start command, not repeatedly probe/restart (W16 owns UI).
 | 78 | Missing/invalid account, identity/credential intervention, interactive-only option, managed capture needs consent | Do not restart until operator correction |
 | 1 | Runtime/setup failure, signer connection/timeout, busy metadata or temporarily unavailable credential backend | Restart with bounded policy |
 | Signal/crash | Unexpected termination | Restart with bounded policy |
+
+Once the Nostr bridge (the relay connection and subscription layer) is created,
+startup keeps it through relay outages. If the ten-second history wait does not
+confirm catch-up, the host logs a warning and continues waiting for live delivery.
+Only requests delivered after their relay's end-of-stored-events marker (EOSE)
+can be admitted. A per-request FIPS route failure, including on the first
+request, releases the reservation and leaves the process waiting for another
+request. Bridge creation failure itself is fatal; the host does not retry the
+constructor in process. If built-in embedded rendezvous has no suitable relay,
+correct the configuration and restart the degraded host; it never falls back
+to direct TCP.
 
 Signals only set a signal-safe flag/event; cleanup remains in normal host code:
 stop capture/threads and stream resources, stop relay producers, join management
@@ -248,9 +262,9 @@ ranges were widened where individual hits did not show resource ownership.
   changed. Start commands and unavailable-status semantics are documented here.
 * md-wdi3 owns actual SMAppService approval/registration UX, stable separate
   signed helper/TCC identity, release floor/signing and permission qualification.
-* Windows authenticated management IPC remains md-trex's explicit unsupported
-  boundary. Full Windows product/MSI and hostile-user IPC qualification remain
-  required; authoring/native lifecycle fixtures are not substitutes.
+* This historical lifecycle run predates the Windows named pipe. Full Windows
+  product/MSI and second-local-user IPC qualification are separate from these
+  lifecycle fixtures.
 * Linux managed no-prompt video is intentionally unsupported until a portal
   contract can guarantee no consent UI. W14 receives the Background-portal
   handoff above; its package directories were not edited.

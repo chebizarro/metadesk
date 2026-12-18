@@ -174,12 +174,51 @@ invalid so unrelated edits cannot normalize them into authorization. Newest
 replaceable ordering, fail-closed readiness and positive-OK staged publication
 apply to private grants exactly as before.
 
-A winning removal, zero grant, or unreadable or review-only policy invalidates
-remembered negotiations and disconnects active remembered sessions. A nonzero
-reduction aborts an in-flight negotiation or disconnects a bound client; there
-is no live grant update on the wire. An increase never widens a bound session.
-Relay unavailability denies new remembered admissions, but does not revoke a
-bound session by itself. Allow Once is independent of remembered policy.
+### How policy changes affect a session
+
+The host applies each winning allowlist replacement in order as part of the
+policy update, including acknowledged local edits. It does not wait for a
+Manager refresh or keepalive. A removal, zero grant, or newer unreadable or
+review-only list invalidates the affected remembered grant, even if a later
+list adds the client back. A nonzero reduction before bind commits aborts the
+negotiation rather than acknowledging a grant different from the acceptance.
+After bind, a reduction narrows the same stream if both peers opted in to
+`live_grants`; otherwise the host disconnects the client. An increase never
+widens a bound grant. A relay outage alone blocks new remembered admissions
+while policy is unavailable, but leaves bound sessions at their last enforced
+grant. Remote changes cannot take effect until the host receives them.
+
+Once a reduction or revocation is applied, no new packet or backend operation
+starts with the lost permissions. Work already authorized may finish; bytes
+already sent and native actions already dispatched cannot be taken back. An
+opted-in client that receives `session_end` with `reason: "revoked"` stops
+automatic retry. Delivery is best-effort; older clients receive only a
+transport disconnect. See [stream binding](stream-binding.md#live-grants-and-revocation).
+**Allow Once** grants are independent of remembered policy; cancellation,
+ending the session locally, loss of the host role, or shutdown can still end them.
+
+### Remove access on this host
+
+Use the local Manager to remove a remembered client or set its grant to
+`none`. The host first blocks that client locally and attempts to save the
+block before publishing any relay edit. This affects only that client. If the
+save fails, the block still applies in the running process but may not survive
+restart. If publication fails, the saved block remains and remote removal is
+unconfirmed. The management API can also block a client when the relay list is
+unavailable, without making a remote edit.
+
+A newer usable list that no longer includes the client can confirm removal;
+the host clears the block only after saving that change. A remote re-add alone
+does not clear a still-present block. To restore access explicitly, choose
+**Allow Again** and select a nonzero grant: the host updates the private list
+before clearing the local block. The settings record is per host account and
+holds up to 256 blocks. A missing record blocks nobody; an unreadable record
+blocks all remembered sessions from starting until repaired. It does not
+prevent attended Allow Once. Older builds ignore this record, so confirm
+remote removal before rolling back.
+
+The headless `metadesk-host access remove` command edits the relay list only;
+it does not install an offline block. See [local management](host-management.md#manager-private-policy-operations-w16--md-a9f2).
 
 The same list can also authorize NIP-98 MCP HTTP agents: run the host with
 `--mcp-http --mcp-allow-host-list`, and an `agent` grant admits that npub live,
@@ -336,8 +375,8 @@ deny decisions without opening the default policy. `metadesk-host requests` and
 never export stream tokens. Remember reuses the private acknowledged writer
 described above. See [host management](host-management.md) for startup, CLI,
 request expiry/cancellation, kick completion, protocol version 1 for md-a9f2,
-platform support, and validation boundaries. Windows attended management fails
-unsupported pending md-wmo6; there is no insecure fallback.
+platform support, and validation boundaries. Windows uses an authenticated
+local named pipe; there is no insecure fallback.
 
 ## Session parity grants: monitors and clipboard
 

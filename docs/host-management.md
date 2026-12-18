@@ -8,19 +8,32 @@ unreadable, legacy/public, or unavailable policy never opens the host. Explicit
 local IPC. Starting a management client, connecting a socket, or opening a GUI
 never enables attended admission implicitly. Listed clients retain existing
 private-policy auto-admission; `--attended` is not a new unattended safety latch.
-Use `session kick` to end an active session without changing policy. W16's
-local `access.set` / `access.remove` also end that principal's existing admission
-authority after the private policy write succeeds. Dynamic relay-driven active revocation and the
-plan's persistent unattended latch are not introduced here.
+Use `session kick` to end an active session without changing policy. To block
+future remembered admission from that client, remove its access instead (see
+[local denial and live policy](access.md#remove-access-on-this-host)). There is
+no all-clients unattended switch.
 
-`MdHostAccess` owns a mutex-serialized inbox of at most **16** authenticated,
-live, freshness-checked requests, one per sender and request ID. The host's
-existing non-evicting replay fence retains every considered fresh ID through
-its authenticated lifetime plus clock skew, including refused requests.
-Expected-client pin mismatches and relay history never reach the approval queue.
-Distinct requests at the bound or while a session is reserved/active are refused.
-Multiple pending senders may coexist, but only one may be approved/remembering
-or occupy the host at once. Other pending items retain their original deadlines.
+### Admission limits
+
+The replay ledger keys requests by authenticated sender and request ID; entries
+survive cancellation and disconnection until request expiry plus the clock-skew
+window. Remembered admission records only eligible requests: up to 4,096
+client accounts with 32 unexpired IDs each. Full quotas drop new IDs without
+evicting other clients' entries. For attended approval there is a separate
+256-ID ledger, filled only when a request is queued. The inbox holds at most
+16 requests, one per sender and no duplicate pending ID even across senders
+(the management command selects by ID). The host does not queue new attended
+requests while its session slot is occupied or a successor is held.
+Expected-client pin mismatches and relay history do not reach the inbox. Multiple pending senders may coexist, but only one
+request can be approved/remembering or occupy the slot at once.
+
+An unattended stranger, a replay, or an overflow gets no signed reply.
+An operator's explicit Deny can send a correlated `request_refused`. An eligible
+request blocked by occupancy may get `busy`, a retryable result, with no more
+than one reply per client every two seconds and eight per second across the
+host. If the reply worker is occupied, the host can drop the reply instead of
+blocking admission. A [held successor](stream-binding.md#transport-limits-and-recovery)
+is not an eviction or an approval.
 
 Transitions:
 
@@ -135,15 +148,22 @@ fatal. No attended inbox is exposed without a working authenticated endpoint.
   clients in the kernel. Before dispatch it verifies the SID attached to the
   first request by impersonating only to query the token, then reverting. The
   CLI checks the server process token's user SID before writing. There is no
-  permissive pipe or TCP fallback.
+  permissive pipe or TCP fallback. The SID checks are implemented on both ends;
+  denial of a second local Windows user account has not been tested.
 
 ## Private availability
 
 **Private Availability** is a host-local setting, off by default, in GTK **Access** and macOS **This Computer**. When enabled, the host replies only to clients with a positive, currently loaded remembered grant and no local deny. Unlisted or locally blocked clients get no reply. The reply indicates availability to request a connection; it does not grant access or promise that a session can start.
 
-The Hosts page checks up to 64 saved hosts when shown, after relay recovery, or on **Refresh Availability**. It only renews observations after their five-minute validity expires; no reply means **Availability unknown**, not offline. Leaving the page cancels checks. The Manager checks only with an in-process signer known not to prompt. With NIP-46 or another possibly interactive signer, it shows Unknown and offers no per-host check.
+The Hosts page checks up to 64 saved hosts when shown, after relay recovery, or on **Refresh Availability**. While visible, it automatically renews expired five-minute observations; no reply means **Availability unknown**, not offline. Leaving the page cancels checks. The Manager checks only with an in-process signer known not to prompt. With NIP-46 or another possibly interactive signer, it shows Unknown and offers no per-host check.
 
-Queries and replies are sealed inside ephemeral kind-21059 wraps. Relays can still see recipient keys, connection addresses, timing, and approximate size. This can reveal roughly how many saved hosts are checked and when the Manager is in use. Presence lookup and publication do not authenticate with an account key; a relay that requires publication AUTH may leave availability unknown. The initial presence REQ has no timestamp bound; the current SDK adds a two-day-plus-five-minute recovery window on reconnect and after AUTH (`md-84ok.22`). Freshness is enforced on the authenticated rumor, not the randomized outer timestamp.
+Queries and replies are sealed inside ephemeral kind-21059 wraps (live relay
+messages, not stored session DMs). A v1 query carries a nonce and a ten-second
+authenticated validity window. A reply echoes the nonce and reports only
+`available_to_request`, valid for five minutes; it carries no grants, route,
+occupancy or schedule. Queries prefer the host's kind-10050 inbox with
+configured relay fallback; the host replies on configured and client inbox
+routes. This uses separate presence work, not a session slot. Relays can still see recipient keys, connection addresses, timing, and approximate size. This can reveal roughly how many saved hosts are checked and when the Manager is in use. Presence lookup and publication do not authenticate with an account key; a relay that requires publication AUTH may leave availability unknown. The initial presence REQ has no timestamp bound; the current SDK adds a two-day-plus-five-minute recovery window on reconnect and after AUTH (`md-84ok.22`). Freshness is enforced on the authenticated rumor, not the randomized outer timestamp.
 
 For `host.set_discovery`, send `private_presence_enabled` (boolean), the current snapshot `generation`, and `host.private_presence_revision` as `discovery_revision`. If disabling cannot be saved, replies stop for this process, and `host.private_presence_off_unsaved` reports that the saved setting may still enable them after restart.
 
@@ -155,8 +175,10 @@ GTK Manager’s **Access** page or the macOS Manager’s **This Computer** page,
 connect to that local host and turn on **Public Announcement**. This setting
 is local to the host account; it is not synced or exported with saved hosts.
 
-The host publishes only to configured relays that advertise NIP-40 in their
-NIP-11 document. **Publicly announced** requires a relay’s positive publish
+The announcement is a replaceable event at proposed kind **37474** (not a
+reserved Nostr kind), with `d=metadesk-host-presence`, content `{"v":1}`, and an
+`expiration` tag. The host publishes only to configured relays that advertise NIP-40 (event
+expiration) in their NIP-11 relay information document. **Publicly announced** requires a relay’s positive publish
 acknowledgment. While serving live requests, the host refreshes the announcement
 every minute with a three-minute expiration. This reveals the host account and
 approximate uptime, but no client identities or access policy. Turning it off
@@ -229,8 +251,8 @@ only discovery changes. Every event is a **complete reconciliation snapshot**, n
 delta; consumers need not reconstruct skipped changes. A new connection starts
 with a full snapshot, so no subscribe/snapshot race is required. If a separate
 snapshot is desired, subscribe first. Host generation changes require discarding
-old rows/decisions. W16 adds the bounded private-policy operations below; the plan's host-latch API
-is still not implemented.
+old rows/decisions. See the private-policy operations below for per-client
+local denial and re-allowing access.
 
 ### Mutate
 
@@ -259,8 +281,8 @@ input producer in this host loop.
 Nostr cancellation is an authenticated live DM payload:
 `{"type":"session_cancel","v":1,"request_id":"<32 lowercase hex>"}`. Only the
 matching sender and exact request/reservation may cancel. Old or foreign IDs
-never revoke a different session. This adds host-side cancellation handling,
-not a client UI or new client cancellation/reconnect policy.
+never revoke a different session. The client uses this message for best-effort
+cancellation of the exact abandoned attempt.
 
 ## Validation scope and protocol review
 
@@ -395,6 +417,7 @@ Version 1 additionally supports:
 {"v":1,"method":"access.list"}
 {"v":1,"method":"access.set","generation":"<32 hex>","revision":4,"policy_version":8,"peer":"<64 lowercase hex>","caps":1}
 {"v":1,"method":"access.remove","generation":"<32 hex>","revision":4,"policy_version":8,"peer":"<64 lowercase hex>"}
+{"v":1,"method":"access.revoke_local","generation":"<32 hex>","revision":4,"peer":"<64 lowercase hex>"}
 ```
 
 `access.list` and policy mutations return the ordinary full snapshot plus
@@ -406,16 +429,19 @@ clients; the 8192-byte framing bound is unchanged. Normal and subscription
 snapshots also expose `supported`, the host's locally restricted capability mask.
 
 Set replaces the exact known mask (zero means `none`); remove deletes the
-principal. Both use the host's existing private, self-encrypted acknowledged
-writer, never GUI relay publication. Generation/access revision are checked and
-`policy_version` is compared under the writer's ACL lock **before** staging.
-A stale policy yields `conflict`; writer/publication failures yield
-`publish_failed`. A positive result requires positive relay OK and an unchanged
-base. On any uncertain outcome, explicitly reconcile before retrying; a relay
-may already have stored the replacement. A successful set/remove cancels that
-principal's pending/remembering requests and revokes its active/pre-bind
-reservation, then wakes the host for cleanup. It does not silently change a
-running stream's grant. Subscription null-session is the cleanup receipt.
+client from the relay list. Both use the host's private list writer, never GUI
+relay publication. The host checks generation, access revision and policy
+version; a stale edit is not automatically retried. Zero and remove apply and
+save a per-client local deny before attempting relay publication.
+`access.revoke_local` checks generation and access revision but needs no policy
+version and edits no relay policy. Snapshots expose `locally_denied` rows with
+`peer` and `removal_unconfirmed`, and a `local_deny_unreadable` flag. `removed_here_unconfirmed` means the local
+deny is in force but publication was not confirmed. A nonzero set uses ordered
+policy projection, then clears that client's local deny if one exists. If
+saving that clearance fails, the client stays denied locally even though the
+relay edit may have succeeded. Reconcile explicitly after an uncertain result.
+See [access policy](access.md#how-policy-changes-affect-a-session) for effects
+on bound sessions. A null session in the subscription is the cleanup receipt.
 
 Policy listing is on connect, after decisions, and on explicit Refresh Private
 Policy. External relay policy changes are not a new policy subscription here:

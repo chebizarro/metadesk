@@ -107,7 +107,7 @@ meson test -C build
 
 ## FIPS Runtime Setup
 
-metadesk does not run or manage FIPS. Install nostrc's `fipsd` (its packages also ship `fipsctl`), then start and configure it before starting `metadesk-host` or connecting with `metadesk-client`. See [Connecting by host identity](docs/host-resolution.md) for address forms, pins, and relay selection.
+In daemon mode (the default), Metadesk does not run or manage FIPS. Install nostrc's `fipsd` (its packages also ship `fipsctl`), then start and configure it before starting `metadesk-host` or connecting with `metadesk-client`. See [Connecting by host identity](docs/host-resolution.md) for address forms, pins, and relay selection.
 
 Required daemon capabilities for the current metadesk path:
 
@@ -125,7 +125,12 @@ Readiness failures are reported before the TCP stream is opened:
 - peer not configured or not discovered by the local FIPS daemon;
 - peer present but route/session still converging before the bounded retry expires.
 
-The FIPS daemon control socket is the supported integration path for NAT traversal and discovery.
+On Windows the FIPS daemon control endpoint is loopback TCP at
+`127.0.0.1:21210` by default. `--fips-control PORT` takes a numeric port.
+It provides routing hints, not proof of the daemon or peer's identity. It is
+separate from the authenticated [host management named pipe](docs/host-management.md#endpoint-and-peer-trust).
+See [Windows build and qualification](docs/testing/windows-build.md) for the
+compile-only CI gate and the separate native fixture coverage.
 
 ### Embedded node (no daemon)
 
@@ -139,8 +144,8 @@ metadesk-client --fips-mode embedded --fips-stun stun:stun.example:3478 --npub <
 Neither side needs to know the other's address or node beforehand: the two nodes meet through the relays metadesk already uses for this account's signaling (`--relay`).
 
 - `--fips-stun URL` (repeatable, at least one) names the STUN server the node asks for its public address, which it needs in order to be found behind a NAT. None is built in: pick one you trust to see your IP address. The node then publishes a small advert under its own key on the `--relay` relays and accepts connection offers only from the one node named in the session being set up: the host admits the client's node when it accepts the session request, the client admits the host's node when it reads the acceptance, and each releases it when the session ends. Until then the node answers nobody. Two nodes behind the same NAT exchange their local addresses with each other so they can connect directly.
-- For built-in rendezvous, configure at least one shared `--relay` on both sides that advertises NIP-1 and NIP-40 (event expiration) in its NIP-11 document and requires neither payment nor proof of work. `libfipsnode` probes the configured relays; the default signaling relay is not guaranteed to qualify, and metadesk does not substitute another relay. Host and client say at start-up whether their node can be found (`FIPS node rendezvous: on 1 of 1 relay, address advert accepted`). If no configured relay can carry the rendezvous they stop there and say what a relay needs (with `--fips-config` they warn and go on, since the file may list peers); if the node is on a relay but has no address to give, the warning points at the STUN server. This needs libfipsnode ABI 5 or newer: with an older library the node only logs `rendezvous startup failed` and sessions time out.
-- `--fips-config FILE` replaces all of that with a `fipsd` YAML file (`transports`, `peers`, `node.rendezvous`) for static peers, other transports or LAN discovery; it cannot be combined with `--fips-stun`. Its `tun`, `dns`, `node.control` and `node.native_api` sections are ignored.
+- For built-in rendezvous, configure at least one shared `--relay` on both sides that advertises NIP-1 and NIP-40 (event expiration) in its NIP-11 document and requires neither payment nor proof of work. `libfipsnode` probes the configured relays; the default signaling relay is not guaranteed to qualify, and metadesk does not substitute another relay. Host and client say at start-up whether their node can be found (`FIPS node rendezvous: on 1 of 1 relay, address advert accepted`). If no configured relay can carry built-in rendezvous, the host stays up in a degraded state and the client reports the unusable configuration; correct the relays and restart the host. With `--fips-config` they warn and can still try listed peers; if the node is on a relay but has no address to give, the warning points at the STUN server. This needs libfipsnode ABI 5 or newer: with an older library the node only logs `rendezvous startup failed` and sessions time out.
+- `--fips-config FILE` replaces all of that with a `fipsd` YAML file (`transports`, `peers`, `node.rendezvous`) for static peers or other transports; it cannot be combined with `--fips-stun`. Its `tun`, `dns`, `node.control` and `node.native_api` sections are ignored.
 - Known limits: the relay rendezvous is not available on Windows yet (use `--fips-config` with listed peers there), and, with a libfipsnode older than ABI 5, a client closed and reopened within about half a minute can fail to reconnect on its first try (with ABI 5 it reconnects, in about nine seconds on loopback).
 - The node has its own key, not the account key, so it works with every signer including remote ones. It is created on first use, one per role (host, client). Where it is kept depends on how metadesk was installed:
   - **OS packages** (`.deb`, the macOS app, the Windows installer; built with `-Dstorage_profile=native`): the OS secure store (Secret Service, Keychain, or DPAPI-protected storage) as a "Metadesk secret" item. On a machine with no usable secure store, such as a headless host with no unlocked keyring, it falls back to the owner-only file below and logs a warning saying so. If the store has no key yet when it becomes usable, that key moves into it and the file is removed. If the store already holds a key (a desktop machine where the host is sometimes started over SSH, say), the file is a second node identity used only while the store is out of reach; sessions work with either, but a peer that allow-lists the node by key sees two nodes.
@@ -149,11 +154,19 @@ Neither side needs to know the other's address or node beforehand: the two nodes
   The start-up log names the location used. The state directory may also hold the node's `peers.allow`, `peers.deny` and `hosts` files. Removing the key (the file, or the store item) gives that role a new node identity.
 - Each side's account names its node in the encrypted session request and acceptance (`fips_node`). The client dials the node the host named; the host admits only the node the client named. The pinned TLS certificate and the one-use token are required as in every other mode.
 - `--fips-mode auto` chooses at start-up and prints the choice: if a `fipsd` answers on its control socket (the default path, or `--fips-control`), it uses the daemon; otherwise it starts the embedded node, provided `--fips-stun` or `--fips-config` was given and the build has it. With `--bind`/`--host`, or with neither of those two options, it stays on the daemon path. `auto` is not the default yet.
-- In the GTK manager these are preferences, passed to the client when it starts a session (the host and client never read a preference store themselves). OS-package installs keep them in GSettings: `gsettings set org.metadesk.Manager fips-mode auto`, `gsettings set org.metadesk.Manager fips-stun-servers "['stun:stun.example:3478']"`, and `fips-config` for a file. One-click installs keep them in `~/.config/metadesk/manager.ini`, as a `[fips]` group with `mode=`, `stun-servers=` (separated by `;`) and `config=`. A combination the client cannot use stops the launch with the reason instead of falling back to another transport. There is no preferences page in the manager yet, and the macOS manager and the host service do not take these preferences yet.
+- Both Managers validate the same FIPS preferences for new client connections.
+  Use **Preferences** in the GTK Manager (GSettings when the schema is
+  installed, otherwise the `[fips]` group in `manager.ini`), or see
+  [macOS FIPS preferences](docs/manager-macos.md#fips-preferences). Choose
+  `daemon`, `embedded` or `auto`; use an absolute configuration path or STUN
+  servers, not both, when applicable. Invalid applicable settings stop the
+  launch instead of changing transports. Explicit direct routes ignore these
+  preferences. The settings are local, not synced with hosts or applied to
+  the host service.
 - `--fips-mode daemon` (the default) is the daemon path described above. `--fips-mode embedded` excludes `--bind`/`--host` and `--fips-control`.
 - The two sides of a session need not use the same mode:
   - **Embedded client, daemon host.** A host behind `fipsd` names no node, so the client dials the node that carries the host account's own key, which is the daemon's. With the built-in configuration the client looks for it over the relays, so the host's daemon has to run Nostr rendezvous on one of them and accept the client's node (its discovery policy decides; the client's node key is not its account key). With `--fips-config`, list the daemon as a peer.
-  - **Daemon client, embedded host.** The client first asks its daemon for a node with the host account's key, for up to `--timeout`; finding none, it sends the request anyway and dials the node the host's acceptance names. The host answers only a node carrying the client account's key, so the client's daemon must run with that key. The daemon must also be able to find the host's node: by rendezvous on a shared relay, or with the node listed as a peer. If the host names no node either, the client stops with the usual peer set-up guidance.
+  - **Daemon client, embedded host.** The client checks local daemon health, sends the request, then dials the node the host's acceptance names. It does not wait for a route to the host account key before sending. The host answers only a node carrying the client account's key, so the client's daemon must run with that key. The daemon must also be able to find the host's node: by rendezvous on a shared relay, or with the node listed as a peer. If the host names no node either, the client stops with the usual peer set-up guidance.
 
   Both run in `meson test` against a stand-in for the daemon's mesh node, and have passed against a real `fipsd` and TUN device with statically listed peers on Linux (`tools/e2e/fips-mixed-daemon.sh`; see `docs/testing/e2e-matrix.md`). A daemon and an embedded node finding each other by relay rendezvous has not been run.
 
@@ -233,16 +246,18 @@ See [docs/AGENT_API.md](docs/AGENT_API.md) for the complete integration guide.
 
 ## Session Negotiation
 
-Sessions are established via Nostr DMs encrypted with NIP-44:
+Start with the host's public key, a [connection link or QR](docs/host-resolution.md#share-or-open-a-host-address),
+or a NIP-05 name. The Managers can show private availability for saved hosts
+and browse opt-in public announcements (see [discovery controls](docs/host-management.md#private-availability)).
+Neither status grants access, and Metadesk LAN discovery is not yet available.
 
-1. Client verifies the local FIPS daemon is reachable and ready via the control socket
-2. Client verifies the host npub is configured/discovered and has a usable or converging FIPS route
-3. Client sends a session request (NIP-44 encrypted DM) to the host's npub
-4. Host checks the NIP-51 allowlist — approved clients connect immediately; unknown clients require explicit approval
-5. Host replies with a session accept containing the granted capabilities
-6. Client opens a TCP connection over the FIPS TUN route to the host on port `7700`
-
-Access control is managed entirely through Nostr identity — no accounts, no passwords, no central servers.
+The client sends a fresh encrypted Nostr direct message to the verified host.
+The host checks its [private allowlist and local denies](docs/access.md), or an
+operator can approve a request in explicit attended mode. The acceptance names
+the granted capabilities, certificate pin and one-use stream proof. The
+client connects over FIPS or an explicitly configured direct route, verifies
+the pinned TLS 1.3 certificate and binds before streaming. On loss, a retry
+requires new authorization through [fresh negotiation](docs/stream-binding.md#transport-limits-and-recovery).
 
 ## Secret Storage
 
