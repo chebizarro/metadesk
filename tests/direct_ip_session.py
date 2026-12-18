@@ -111,6 +111,26 @@ class StartupRelayPeer(Peer):
         super().send(value, opcode)
 
 
+class SessionAckPeer(Peer):
+    def send(self, value, opcode=1):
+        if opcode == 1 and value[0] == "OK":
+            relay = self.server
+            event = relay.events.get(value[1], {})
+            if event.get("kind") == 1059 and ["p", HOST_PK] in event.get("tags", []):
+                if relay.hold_request_ok:
+                    relay.held_request_ok = (self, value)
+                    relay.hold_request_ok = False
+                    return  # deliver the EVENT normally; keep reading this socket
+                if relay.release_on_next_host_dm and relay.held_request_ok:
+                    # This second DM is the abandoned request's cancellation.
+                    # Release the first OK only after the client reached that barrier.
+                    peer, ack = relay.held_request_ok
+                    relay.held_request_ok = None
+                    super(SessionAckPeer, peer).send(ack)
+                    relay.late_request_ok = True
+        super().send(value, opcode)
+
+
 class StartupControl(socketserver.StreamRequestHandler):
     def handle(self):
         json.loads(self.rfile.readline(4096))
@@ -196,6 +216,10 @@ def run(host, client, crypto, route_recovery=False, live_grants=None):
         if route_recovery:
             relay.release_eose = threading.Event()
             relay.RequestHandlerClass = StartupRelayPeer
+        elif not live_grants:
+            relay.RequestHandlerClass = SessionAckPeer
+            relay.hold_request_ok = relay.release_on_next_host_dm = relay.late_request_ok = False
+            relay.held_request_ok = None
         url = f"ws://127.0.0.1:{relay.server_address[1]}"
         timestamp = seed_allowlist(relay, crypto, env, "video,agent" if live_grants else "video")
         signers = [PrivateUnixServer(str(root / (role + ".sock")), Signer)
@@ -286,6 +310,7 @@ def run(host, client, crypto, route_recovery=False, live_grants=None):
                 with proxy.lock:
                     before = len(proxy.connections)
                 with relay.lock:
+                    relay.hold_request_ok = relay.release_on_next_host_dm = True
                     wraps_before = {e['id'] for e in relay.events.values() if e.get('kind') == 1059}
                 denied = subprocess.run([*args, "--timeout", "1500", "--socket-signer",
                                          str(root / "host.sock")], env=env,
@@ -294,6 +319,8 @@ def run(host, client, crypto, route_recovery=False, live_grants=None):
                 assert "timed out waiting for session accept" in denied.stderr, denied
                 assert "sending session request DM (request_id=" in denied.stdout, denied
                 with relay.lock:
+                    assert relay.late_request_ok and relay.held_request_ok is None, (
+                        'client must reach its deadline and cancel without the request OK')
                     new_wraps = {e['id'] for e in relay.events.values() if e.get('kind') == 1059} - wraps_before
                 assert len(new_wraps) == 2, "expected only the client's request and exact cancel, no host reply"
                 assert f"client: connecting to 127.0.0.1:{proxy.server_address[1]}" not in denied.stdout, denied
@@ -301,16 +328,50 @@ def run(host, client, crypto, route_recovery=False, live_grants=None):
                 with proxy.lock:
                     assert len(proxy.connections) == before, "unauthorized client reached TCP"
                 assert hp.p.poll() is None
+            def assert_signer_in_answer_budget():
+                entered, release = threading.Event(), threading.Event()
+
+                def hold(rpc, value):
+                    if rpc.get('method') == 'nip44_encrypt' and not entered.is_set():
+                        entered.set()
+                        assert release.wait(20), 'signer barrier never released'
+                    observe(rpc, value)
+
+                signers[1].observe_result = hold
+                with relay.lock:
+                    before = set(relay.events)
+                pending = Process([*args, '--timeout', '1500', '--socket-signer', str(root / 'client.sock')], env)
+                children.append(pending)
+                try:
+                    assert entered.wait(15), pending.lines
+                    # The answer attempt must expire while the signer is still blocked.
+                    pending.wait('timed out waiting for session accept')
+                finally:
+                    release.set()
+                    signers[1].observe_result = observe
+                assert pending.p.wait(timeout=15) == 1, pending.lines
+                with relay.lock:
+                    assert not any(e['kind'] == 1059 for k, e in relay.events.items() if k not in before)
+                print('PASS: the answer deadline includes signing; releasing a late signer cannot publish')
+
             # Host identity itself is not in its allowlist: signed != authorized.
             if not live_grants:
+                assert_signer_in_answer_budget()
                 assert_unauthorized_no_tcp()
-                print("PASS: non-allowlisted signed client times out without dialing TCP")
+                print("PASS: delayed request OK cannot extend the answer attempt (released only on cancel)")
+                with relay.lock:
+                    relay.release_on_next_host_dm = False
+                    relay.hold_request_ok = True
             cp = Process([*args, "--timeout", "5000", "--socket-signer", str(root / "client.sock")], env)
             children.append(cp)
             cp.wait("client: receiving stream")
             hp.wait("host: streaming to client #1")
             assert cp.p.poll() is None and hp.p.poll() is None
             assert not any("FIPS daemon" in line for line in cp.lines), cp.lines
+            if not live_grants:
+                with relay.lock:
+                    assert relay.held_request_ok is not None, 'request OK was not withheld through bind'
+                print("PASS: valid acceptance and binding complete without the request OK")
             print("PASS: allowlisted binary client negotiates over private Nostr, binds IPv4 TCP and receives ACK")
             if live_grants:
                 check_live_grants(live_grants, relay, crypto, env, timestamp, hp, cp, acceptances, proxy)

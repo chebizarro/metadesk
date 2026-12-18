@@ -942,7 +942,8 @@ MdStream *md_stream_connect(const char *host, uint16_t port, uint32_t timeout_ms
         host = mapped;
     }
 #endif
-    /* Resolve hostname */
+    /* One connect budget across the resolver and every address candidate. */
+    uint64_t deadline = timeout_ms ? (uint64_t)md_now_ms() + timeout_ms : 0;
     struct addrinfo hints, *res, *rp;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;     /* IPv4 or IPv6 */
@@ -956,6 +957,7 @@ MdStream *md_stream_connect(const char *host, uint16_t port, uint32_t timeout_ms
 
     MdSocket fd = -1;
     for (rp = res; rp != NULL; rp = rp->ai_next) {
+        if (deadline && (uint64_t)md_now_ms() >= deadline) break;
         fd = md_socket_open(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (fd < 0) continue;
 
@@ -970,7 +972,9 @@ MdStream *md_stream_connect(const char *host, uint16_t port, uint32_t timeout_ms
             int ret = md_socket_connect(fd, rp->ai_addr, rp->ai_addrlen);
             if (ret < 0 && errno == EINPROGRESS) {
                 MdPollFd pfd = { .fd = fd, .events = POLLOUT };
-                ret = md_socket_poll(&pfd, 1, (int)timeout_ms);
+                uint64_t now = md_now_ms();
+                uint64_t left = now < deadline ? deadline - now : 0;
+                ret = left ? md_socket_poll(&pfd, 1, left > INT_MAX ? INT_MAX : (int)left) : 0;
                 if (ret <= 0) {
                     md_socket_close(fd);
                     fd = -1;
@@ -1104,6 +1108,7 @@ MdStream *md_stream_connect_fips(const char *npub, uint16_t port,
     if (!npub || !md_fips_is_npub(npub))
         return NULL;
 
+    uint64_t deadline = timeout_ms ? (uint64_t)md_now_ms() + timeout_ms : 0;
     /* Resolve npub → fd00::/8 IPv6 address.
      * md_fips_resolve tries DNS first (primes identity cache),
      * then falls back to direct computation. */
@@ -1115,7 +1120,12 @@ MdStream *md_stream_connect_fips(const char *npub, uint16_t port,
 
     MD_LOG_I("FIPS resolved %.*s... → %s", 12, npub, ipv6_str);
 
-    /* Connect using the resolved IPv6 address */
+    /* The DNS lookup consumes the same budget as TCP connect. */
+    if (deadline) {
+        uint64_t now = md_now_ms();
+        if (now >= deadline) return NULL;
+        timeout_ms = (uint32_t)(deadline - now);
+    }
     return md_stream_connect(ipv6_str, port, timeout_ms);
 }
 

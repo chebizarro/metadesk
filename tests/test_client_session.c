@@ -1,7 +1,12 @@
 /* Real client DM gate and negotiation wait; no renderer, signer or desktop. */
 #define main md_client_main_not_run
 #define md_stream_connect_fips test_fips_dial
-#define md_nostr_send_session_request test_request_publish
+#include <stdint.h>
+static uint64_t test_clock_ms(void);
+#define MD_CLIENT_CLOCK_MS test_clock_ms
+#define md_nostr_start_client_request test_request_publish
+#define md_nostr_client_routes_failed test_client_routes_failed
+#define md_nostr_finish_client_request test_finish_client_request
 #define md_nostr_get_npub test_client_pubkey
 #include "../src/client/main.c"
 #undef main
@@ -11,16 +16,28 @@ static const char *host_pk = "host-pinned-by-client";
 static ClientCtx *publishing_ctx;
 static const char *refusal_reason;
 static GoChannel *request_sent;
+static uint64_t fake_ms;
+
+static uint64_t test_clock_ms(void) { return fake_ms ? fake_ms : md_now_ms(); }
+
+bool test_client_routes_failed(MdNostr *nostr, bool rejected) { (void)nostr; return rejected; }
+bool test_finish_client_request(MdNostr *nostr, const char *id) { (void)nostr; (void)id; return true; }
 
 const char *test_client_pubkey(const MdNostr *nostr) {
     (void)nostr;
     return "fixture-client";
 }
-int test_request_publish(MdNostr *nostr, const char *peer, const char *json) {
+int test_request_publish(MdNostr *nostr, const char *peer, const char *json,
+    const char *request_id, uint64_t deadline_ns) {
     (void)nostr;
     MD_CHECK(!strcmp(peer, host_pk));
     MdSessionRequest req;
     MD_CHECK(md_session_request_from_json(json, &req) == 0);
+    MD_CHECK(!strcmp(request_id, req.request_id));
+    if (fake_ms) {
+        MD_CHECK(deadline_ns == (fake_ms + 20000) * 1000000ULL);
+        MD_CHECK(req.expires_at - req.issued_at == 20);
+    }
     if (request_sent) {
         go_channel_try_send(request_sent, (void *)(uintptr_t)1);
         return 0;
@@ -43,7 +60,8 @@ int test_request_publish(MdNostr *nostr, const char *peer, const char *json) {
     MD_CHECK(!publishing_ctx->session_accepted && !publishing_ctx->connection_status);
     free(other);
     on_session_dm(host_pk, answer, &info, publishing_ctx);
-    MD_CHECK(publishing_ctx->session_accepted == -1 && !publishing_ctx->request_pending);
+    MD_CHECK(publishing_ctx->session_accepted == (publishing_ctx->has_bound ?
+        CLIENT_NEGOTIATION_LEGACY_REFUSED : CLIENT_NEGOTIATION_REFUSED) && !publishing_ctx->request_pending);
     const char *status = publishing_ctx->connection_status;
     on_session_dm(host_pk, answer, &info, publishing_ctx); /* duplicate is inert */
     MD_CHECK(publishing_ctx->connection_status == status);
@@ -131,20 +149,14 @@ static void test_fips_retry(void) {
     MD_CHECK(listen(srv.fd, 3) == 0);
     pthread_t thread;
     MD_CHECK(pthread_create(&thread, NULL, retry_control, &srv) == 0);
-    ClientCtx ctx = {.session_ch = go_channel_create(1), .request_started_us = now_us()};
+    ClientCtx ctx = {.session_ch = go_channel_create(1), .route_deadline_ms = md_now_ms() + MD_CLIENT_ROUTE_MS};
     dial_calls = 0; dial_succeeds = true;
-    MD_CHECK(dial_fips_session("npub1peer", path, 1234, 5000, &ctx) == (MdStream *)(uintptr_t)1);
+    MD_CHECK(dial_fips_session("npub1peer", path, 1234, &ctx) == (MdStream *)(uintptr_t)1);
     MD_CHECK(dial_calls == 2); /* no renegotiation or dial without a link */
     pthread_join(thread, NULL);
-    ctx.request_started_us = now_us() - (int64_t)MD_SESSION_TOKEN_LIFETIME_MS * 1000;
-    MD_CHECK(!dial_fips_session("npub1peer", path, 1234, 5000, &ctx));
-    MD_CHECK(dial_calls == 2); /* expired proof never dials */
-    srv.count = 1; dial_calls = 0; dial_succeeds = false;
-    MD_CHECK(pthread_create(&thread, NULL, retry_control, &srv) == 0);
-    ctx.request_started_us = now_us() - (int64_t)MD_SESSION_TOKEN_LIFETIME_MS * 1000 + 80000;
-    MD_CHECK(!dial_fips_session("npub1peer", path, 1234, 5000, &ctx));
-    MD_CHECK(dial_calls == 1); /* backoff clipped to token deadline */
-    pthread_join(thread, NULL);
+    ctx.route_deadline_ms = md_now_ms();
+    MD_CHECK(!dial_fips_session("npub1peer", path, 1234, &ctx));
+    MD_CHECK(dial_calls == 2); /* expired route budget never dials */
     go_channel_unref(ctx.session_ch);
     close(srv.fd); unlink(path);
 }
@@ -191,7 +203,7 @@ static void test_bind_cancel(void) {
         MD_CHECK(peer);
         md_stream_server_destroy(server);
         ClientCtx ctx = {.cancel_ch = go_channel_create(1),
-                         .request_started_us = now_us(), .granted_caps = MD_CAP_VIDEO};
+                         .route_deadline_ms = md_now_ms() + MD_CLIENT_ROUTE_MS, .granted_caps = MD_CAP_VIDEO};
         snprintf(ctx.accepted_session_id, sizeof(ctx.accepted_session_id), "w6-binding");
         memset(ctx.stream_token, 'a', 64);
         BindCancel job = {peer, &ctx, after_proof == 2};
@@ -199,7 +211,7 @@ static void test_bind_cancel(void) {
         if (after_proof) MD_CHECK(pthread_create(&thread, NULL, cancel_after_bind, &job) == 0);
         else cancel_client_connect(&ctx);
         int64_t start = now_us();
-        MD_CHECK(bind_client_stream(client, &ctx) < 0);
+        MD_CHECK(bind_client_stream(client, &ctx, NULL) < 0);
         MD_CHECK(now_us() - start < 2000000); /* cancellation, not five-second ACK timeout */
         if (after_proof) pthread_join(thread, NULL);
         else {
@@ -312,26 +324,61 @@ done:
 }
 
 static void test_tls_acceptance_gate(void) {
-    for (unsigned supported = 0; supported < 2; supported++) {
+    fake_ms = 100000;
+    for (unsigned supported = 0; supported < 3; supported++) {
         ClientCtx ctx = {0};
         snprintf(ctx.expected_host_pk, sizeof(ctx.expected_host_pk), "%s", host_pk);
         MD_CHECK(md_session_request_prepare(&ctx.pending_req, time(NULL), 30) == 0);
         ctx.pending_req.capabilities = MD_CAP_VIDEO;
         ctx.request_pending = 1;
+        ctx.answer_deadline_ms = fake_ms + (supported == 2 ? 0 : 1);
         MdSessionAccept acc = {.session_id = "tls-session", .granted = MD_CAP_VIDEO};
         memcpy(acc.request_id, ctx.pending_req.request_id, sizeof(acc.request_id));
         memset(acc.stream_token, 'a', 64);
         if (supported) memset(acc.tls_cert_sha256, 'b', 64);
         char *json = md_session_accept_to_json(&acc);
         MdNostrDmInfo info = {.live = true, .rumor_created_at = ctx.pending_req.issued_at};
-        on_session_dm(host_pk, json, &info, &ctx);
+        if (supported == 2) {
+            on_client_request_result(ctx.pending_req.request_id, true, &ctx); /* late OK */
+            on_session_dm(host_pk, json, &info, &ctx);
+            MD_CHECK(ctx.answer_deadline_ms == fake_ms && !ctx.session_accepted);
+            MD_CHECK(!ctx.route_deadline_ms && !ctx.stream_token[0]);
+            free(json);
+            continue;
+        }
+        on_session_dm(host_pk, json, &info, &ctx); /* no publish callback */
         MD_CHECK(ctx.session_accepted == (supported ? 1 : -1));
+        if (supported) MD_CHECK(ctx.route_deadline_ms == fake_ms + 10000);
         MD_CHECK(!ctx.request_pending);
         if (supported) MD_CHECK(!strcmp(ctx.tls_cert_sha256, acc.tls_cert_sha256));
         else MD_CHECK(!ctx.stream_token[0] && strstr(ctx.connection_status, "TLS 1.3"));
         free(json);
         reset_session_accept_state(&ctx);
         MD_CHECK(!ctx.tls_cert_sha256[0] && !ctx.stream_token[0]);
+    }
+    fake_ms = 0;
+}
+
+static uint32_t lowest(uint32_t range) { MD_CHECK(range > 1); return 0; }
+static uint32_t highest(uint32_t range) { MD_CHECK(range > 1); return range - 1; }
+
+static void test_attempt_policy(void) {
+    MD_CHECK(md_client_answer_budget(5000) == 10000);
+    MD_CHECK(md_client_answer_budget(90001) == 180000);
+    MD_CHECK(md_client_answer_budget(UINT32_MAX) == 180000);
+    uint64_t deadline = md_client_route_deadline(20000, 19999);
+    MD_CHECK(deadline == 29999);
+    MD_CHECK(md_client_route_deadline(20000, 20000) == 0);
+    MD_CHECK(md_client_budget_left(deadline, 19999, MD_CLIENT_DIAL_MS) == 1000);
+    MD_CHECK(md_client_budget_left(deadline, 22000, MD_CLIENT_ROUTE_MS) == 7999);
+    MD_CHECK(md_client_budget_left(deadline, 22000, MD_SESSION_BIND_TIMEOUT_MS) == 5000);
+    MD_CHECK(md_client_budget_left(deadline, 28000, MD_SESSION_BIND_TIMEOUT_MS) == 1999);
+    MD_CHECK(md_client_budget_left(deadline, 29999, MD_SESSION_BIND_TIMEOUT_MS) == 0);
+    uint32_t lo = MD_CLIENT_RETRY_FIRST_MS, hi = MD_CLIENT_RETRY_FIRST_MS;
+    const uint32_t bounds[] = {500, 1000, 2000, 4000, 8000, 10000, 10000};
+    for (size_t i = 0; i < sizeof(bounds) / sizeof(bounds[0]); i++) {
+        MD_CHECK(md_client_retry_delay(&lo, lowest) == bounds[i] / 2);
+        MD_CHECK(md_client_retry_delay(&hi, highest) == bounds[i]);
     }
 }
 
@@ -411,6 +458,7 @@ int main(int argc, char **argv) {
 #endif
     test_quick_connect_cancel();
     test_tls_acceptance_gate();
+    test_attempt_policy();
     test_input_grants();
     const char *reasons[] = {"capture_unavailable", "request_refused", "tls_required"};
     for (unsigned i = 0; i < sizeof(reasons) / sizeof(reasons[0]); i++) {
@@ -420,14 +468,23 @@ int main(int argc, char **argv) {
         publishing_ctx = &ctx;
         refusal_reason = reasons[i];
         MdSessionRequest out = {0};
+        fake_ms = 100000;
         MD_CHECK(negotiate_session((MdNostr *)(uintptr_t)1, &ctx, host_pk, 10000, &out) < 0);
-        MD_CHECK(ctx.session_accepted == -1 && !ctx.stream_token[0] && !ctx.granted_caps);
+        fake_ms = 0;
+        MD_CHECK(ctx.session_accepted == CLIENT_NEGOTIATION_REFUSED && !ctx.stream_token[0] && !ctx.granted_caps);
         MD_CHECK(ctx.connection_status && strstr(ctx.connection_status, "host"));
         if (!i) MD_CHECK(strstr(ctx.connection_status, "authorize screen sharing"));
         pthread_mutex_lock(&g_negotiation_mu);
         reset_session_accept_state(&ctx);
         pthread_mutex_unlock(&g_negotiation_mu);
-        MD_CHECK(!ctx.connection_status && !ctx.session_accepted);
+        MD_CHECK(!ctx.session_accepted && ctx.recovery.end_reason == MD_CLIENT_END_REFUSED);
+        if (!strcmp(refusal_reason, "request_refused")) {
+            ctx.has_bound = true;
+            ctx.recovery.end_reason = MD_CLIENT_END_NONE;
+            MD_CHECK(negotiate_session((MdNostr *)(uintptr_t)1, &ctx, host_pk, 10000, &out) ==
+                     CLIENT_NEGOTIATION_LEGACY_REFUSED);
+            MD_CHECK(ctx.recovery.end_reason == MD_CLIENT_END_NONE);
+        }
         go_channel_close(ctx.session_ch);
         go_channel_unref(ctx.session_ch);
     }
