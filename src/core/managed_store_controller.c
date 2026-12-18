@@ -1,5 +1,7 @@
 #include "managed_store_controller.h"
 #include "nostr.h"
+#include "host_presence.h"
+#include "platform.h"
 #include "md_time.h"
 #include "log.h"
 #define MD_LOG_TAG "managed-store"
@@ -21,7 +23,22 @@ typedef struct Document {
     MdDocumentHistory histories[MD_RELAY_TARGET_MAX];
 } Document;
 
+typedef struct {
+    char key[65], nonce[33];
+    int64_t issued;
+    uint64_t expiry, pending;
+    unsigned age_minutes;
+    bool due;
+} PresenceRow;
+
 struct MdStoreController {
+    pthread_t presence_thread;
+    MdNostr *presence_bridge;
+    CancelContextResult presence_cancel;
+    bool presence_started, presence_stopping, presence_busy, presence_visible, presence_refresh, presence_reload;
+    uint64_t presence_generation, presence_next;
+    PresenceRow presence[MD_PRESENCE_REFRESH_LIMIT];
+    size_t presence_count;
     pthread_mutex_t mu;
     pthread_cond_t cv;
     MdAccountBinding *client;
@@ -37,6 +54,226 @@ struct MdStoreController {
 };
 
 static void notify(MdStoreController *c) { if (c->changed) c->changed(c->data); }
+typedef struct {
+    MdStoreController *c;
+    uint64_t generation;
+    const PresenceRow *row;
+} PresenceAttempt;
+
+static bool presence_current(void *data) {
+    PresenceAttempt *a = data;
+    MdStoreController *c = a->c;
+    pthread_mutex_lock(&c->mu);
+    bool current = c->presence_visible && c->presence_bridge && c->presence_generation == a->generation && !c->presence_reload;
+    pthread_mutex_unlock(&c->mu);
+    return current;
+}
+
+static bool presence_wait_reply(void *data, uint64_t deadline) {
+    PresenceAttempt *a = data;
+    MdStoreController *c = a->c;
+    bool replied = false;
+    pthread_mutex_lock(&c->mu);
+    while (c->presence_visible && c->presence_bridge && c->presence_generation == a->generation &&
+           !c->presence_reload) {
+        for (size_t i = 0; i < c->presence_count; ++i) {
+            PresenceRow *row = &c->presence[i];
+            if (!strcmp(row->key, a->row->key) && !strcmp(row->nonce, a->row->nonce) &&
+                !row->pending && row->expiry) replied = true;
+        }
+        if (replied || md_cond_timedwait_until(&c->cv, &c->mu, deadline)) break;
+    }
+    pthread_mutex_unlock(&c->mu);
+    return replied;
+}
+
+static bool presence_accepting(void *data) {
+    MdStoreController *c = data;
+    pthread_mutex_lock(&c->mu);
+    bool active = c->presence_visible && c->presence_bridge;
+    pthread_mutex_unlock(&c->mu);
+    return active;
+}
+
+static void presence_cancel_locked(MdStoreController *c) {
+    if (c->presence_cancel.context) c->presence_cancel.cancel(c->presence_cancel.context);
+}
+
+static void presence_saved_hosts_changed_locked(MdStoreController *c, const char *coordinate) {
+    if (c->presence_visible && !strcmp(coordinate, MD_STORE_HOSTS)) {
+        c->presence_reload = true;
+        presence_cancel_locked(c);
+        pthread_cond_broadcast(&c->cv);
+    }
+}
+
+static void presence_boundary(bool refresh, void *data) {
+    MdStoreController *c = data;
+    pthread_mutex_lock(&c->mu);
+    if (refresh && c->presence_visible) c->presence_refresh = true;
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+}
+
+static void presence_reply(const char *peer, const char *nonce, int64_t issued, void *data) {
+    MdStoreController *c = data;
+    bool changed = false;
+    pthread_mutex_lock(&c->mu);
+    uint64_t now = md_monotonic_ns();
+    int64_t left = MD_PRESENCE_REPLY_TTL - (time(NULL) - issued);
+    for (size_t i = 0; c->presence_visible && c->presence_bridge && left > 0 && i < c->presence_count; ++i) {
+        PresenceRow *row = &c->presence[i];
+        if (!strcmp(peer, row->key) && row->pending > now && !strcmp(nonce, row->nonce)) {
+            row->pending = 0;
+            row->due = false;
+            row->issued = issued;
+            row->age_minutes = (unsigned)(MD_PRESENCE_REPLY_TTL - left) / 60;
+            row->expiry = now + left * UINT64_C(1000000000);
+            changed = true;
+            break;
+        }
+    }
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+    if (changed) notify(c);
+}
+
+/* Read only the saved-host winner. The eligible signer is in-process, and
+ * the document and its projection change under the same controller lock. */
+static void presence_reload(MdStoreController *c, bool all) {
+    char revision[65], *plain = NULL;
+    md_managed_store_read(c->store, MD_STORE_HOSTS, revision, &plain, NULL);
+    json_t *winner = plain ? json_loads(plain, 0, NULL) : NULL;
+    if (plain) { md_secure_zero(plain, strlen(plain)); free(plain); }
+    PresenceRow next[MD_PRESENCE_REFRESH_LIMIT] = {0};
+    size_t count = 0, i;
+    json_t *entry;
+    json_array_foreach(winner, i, entry) {
+        if (count == MD_PRESENCE_REFRESH_LIMIT) break;
+        const char *tag = json_string_value(json_array_get(entry, 0));
+        const char *key = json_string_value(json_array_get(entry, 1));
+        if (!tag || strcmp(tag, "p") || !key || strlen(key) != 64 || strspn(key, "0123456789abcdef") != 64)
+            continue;
+        memcpy(next[count].key, key, 65);
+        next[count].due = true;
+        for (size_t j = 0; j < c->presence_count; ++j)
+            if (!strcmp(c->presence[j].key, key)) {
+                next[count] = c->presence[j];
+                if (all) next[count].due = true;
+                break;
+            }
+        ++count;
+    }
+    md_managed_store_discard_plaintext(winner);
+    memcpy(c->presence, next, sizeof(next));
+    c->presence_count = count;
+    c->presence_refresh = c->presence_reload = false;
+}
+
+static void *presence_schedule(void *data) {
+    MdStoreController *c = data;
+    pthread_mutex_lock(&c->mu);
+    while (!c->presence_stopping) {
+        if (!c->presence_visible || !c->presence_bridge) {
+            pthread_cond_wait(&c->cv, &c->mu);
+            continue;
+        }
+        if (c->presence_refresh || c->presence_reload) presence_reload(c, c->presence_refresh);
+        uint64_t now = md_monotonic_ns(), wake = UINT64_MAX;
+        bool changed = false;
+        PresenceRow *send = NULL;
+        for (size_t i = 0; i < c->presence_count; ++i) {
+            PresenceRow *row = &c->presence[i];
+            if (row->expiry && row->expiry <= now) {
+                row->expiry = 0; row->issued = 0; row->due = true;
+                changed = true;
+            }
+            if (row->pending && row->pending <= now) row->pending = 0;
+            if (row->expiry) {
+                uint64_t elapsed = MD_PRESENCE_REPLY_TTL * UINT64_C(1000000000) - (row->expiry - now);
+                unsigned minutes = (unsigned)(elapsed / UINT64_C(60000000000));
+                if (minutes != row->age_minutes) { row->age_minutes = minutes; changed = true; }
+                uint64_t display = now + UINT64_C(60000000000) - elapsed % UINT64_C(60000000000);
+                if (display < wake) wake = display;
+                if (row->expiry < wake) wake = row->expiry;
+            }
+            if (row->pending && row->pending < wake) wake = row->pending;
+            if (row->due && !row->pending && !send) send = row;
+        }
+        if (changed) notify(c);
+        if (send && md_nostr_presence_ready(c->presence_bridge)) {
+            if (now >= c->presence_next) {
+                send->due = false;
+                if (!md_presence_nonce(send->nonce)) continue;
+                send->pending = now + MD_PRESENCE_QUERY_TTL * UINT64_C(1000000000);
+                PresenceRow attempt = *send;
+                PresenceAttempt a = {c, c->presence_generation, &attempt};
+                MdNostr *bridge = c->presence_bridge;
+                c->presence_cancel = md_nostr_publish_context(bridge);
+                GoContext *cancel = c->presence_cancel.context;
+                c->presence_busy = true;
+                pthread_mutex_unlock(&c->mu);
+                bool ack = md_nostr_presence_query(bridge, attempt.key, attempt.nonce, cancel, presence_current, presence_wait_reply, &a);
+                if (!ack && presence_current(&a))
+                    MD_LOG_D("private presence query not acknowledged");
+                pthread_mutex_lock(&c->mu);
+                presence_cancel_locked(c);
+                if (cancel) go_context_unref(cancel);
+                c->presence_cancel.context = NULL;
+                c->presence_busy = false;
+                c->presence_next = md_monotonic_ns() + UINT64_C(125000000);
+                pthread_cond_broadcast(&c->cv);
+                continue;
+            }
+            if (c->presence_next < wake) wake = c->presence_next;
+        }
+        if (wake == UINT64_MAX) pthread_cond_wait(&c->cv, &c->mu);
+        else md_cond_timedwait_until(&c->cv, &c->mu, wake);
+    }
+    pthread_mutex_unlock(&c->mu);
+    return NULL;
+}
+
+bool md_store_controller_presence_eligible(MdStoreController *c) {
+    /* External backends have no guaranteed noninteractive contract. No
+     * presence REQ, decrypt, signing or explicit check for those signers. */
+    return c && md_signer_get_type(md_account_binding_signer(c->client)) == MD_SIGNER_DIRECT_KEY;
+}
+
+void md_store_controller_presence_visible(MdStoreController *c, bool visible) {
+    if (!md_store_controller_presence_eligible(c)) return;
+    pthread_mutex_lock(&c->mu);
+    bool changed = c->presence_visible != visible;
+    if (changed) {
+        ++c->presence_generation;
+        c->presence_visible = visible;
+        if (visible) c->presence_refresh = true;
+        else { c->presence_count = 0; presence_cancel_locked(c); }
+        pthread_cond_broadcast(&c->cv);
+    }
+    pthread_mutex_unlock(&c->mu);
+    if (changed) notify(c);
+}
+
+void md_store_controller_presence_refresh(MdStoreController *c) {
+    if (!md_store_controller_presence_eligible(c)) return;
+    presence_boundary(true, c);
+}
+
+size_t md_store_controller_presence_snapshot(MdStoreController *c, MdPresenceObservation *out) {
+    if (!md_store_controller_presence_eligible(c)) return 0;
+    pthread_mutex_lock(&c->mu);
+    uint64_t now = md_monotonic_ns();
+    size_t count = 0;
+    for (size_t i = 0; c->presence_visible && i < c->presence_count; ++i)
+        if (c->presence[i].expiry > now) {
+            memcpy(out[count].key, c->presence[i].key, 65);
+            out[count++].issued = c->presence[i].issued;
+        }
+    pthread_mutex_unlock(&c->mu);
+    return count;
+}
+
 static void route_changed(void *data) {
     MdStoreController *c = data;
     pthread_mutex_lock(&c->mu);
@@ -85,6 +322,7 @@ static void receive_event(const char *relay, const char *event, void *data) {
     MdStoreController *c = p->owner;
     pthread_mutex_lock(&c->mu);
     MdStoreResult r = event ? md_managed_store_receive(c->store, p->coordinate, event, time(NULL)) : MD_STORE_IO;
+    if (r == MD_STORE_OK) presence_saved_hosts_changed_locked(c, p->coordinate);
     /* A relay's reconnect cursor advanced before local admission. Do not
      * let a later EOSE unlock edits when the missing event may be skipped. */
     if (r == MD_STORE_IO || r == MD_STORE_SIGNER) {
@@ -167,7 +405,17 @@ bool md_store_controller_watch(MdStoreController *c, const char *coordinate) {
 
 static void stop(MdStoreController *c) {
     if (!c->bridge) return;
+    pthread_mutex_lock(&c->mu);
+    c->presence_bridge = NULL;
+    presence_cancel_locked(c);
+    c->presence_count = 0;
+    ++c->presence_generation;
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mu);
     md_nostr_stop(c->bridge);
+    pthread_mutex_lock(&c->mu);
+    while (c->presence_busy) pthread_cond_wait(&c->cv, &c->mu);
+    pthread_mutex_unlock(&c->mu);
     for (Document *p = c->documents; p; p = p->next) {
         md_nostr_document_close(p->subscription);
         p->subscription = NULL;
@@ -207,6 +455,13 @@ MdStoreController *md_store_controller_open(MdAccountBinding *client, const char
     c->store = store;
     c->changed = changed;
     c->data = data;
+    if (md_store_controller_presence_eligible(c)) {
+        if (pthread_create(&c->presence_thread, NULL, presence_schedule, c)) {
+            md_store_controller_close(c);
+            return NULL;
+        }
+        c->presence_started = true;
+    }
     if (!md_store_controller_watch(c, MD_STORE_HOSTS) || !md_store_controller_watch(c, MD_STORE_FAVORITES) ||
         !md_store_controller_watch(c, MD_STORE_MANAGEMENT)) { md_store_controller_close(c); return NULL; }
     return c;
@@ -215,6 +470,13 @@ MdStoreController *md_store_controller_open(MdAccountBinding *client, const char
 void md_store_controller_close(MdStoreController *c) {
     if (!c) return;
     stop(c);
+    if (c->presence_started) {
+        pthread_mutex_lock(&c->mu);
+        c->presence_stopping = true;
+        pthread_cond_broadcast(&c->cv);
+        pthread_mutex_unlock(&c->mu);
+        pthread_join(c->presence_thread, NULL);
+    }
     while (c->documents) {
         Document *p = c->documents;
         c->documents = p->next;
@@ -248,10 +510,21 @@ bool md_store_controller_start(MdStoreController *c, const MdRelayPlan *bootstra
     MdNostrCallbacks callbacks = {.on_owner_revoked = route_changed, .owner_userdata = c,
                                   .on_document_route = route_changed, .on_document_ok = negative_ok,
                                   .document_userdata = c};
+    if (c->presence_started) {
+        callbacks.presence_reply = presence_reply;
+        callbacks.presence_boundary = presence_boundary;
+        callbacks.presence_accepting = presence_accepting;
+        callbacks.presence_userdata = c;
+    }
     c->bridge = md_nostr_create(&cfg, &callbacks);
     bool good = c->bridge != NULL;
     if (good) {
         pthread_mutex_lock(&c->mu);
+        if (c->presence_started) {
+            c->presence_bridge = c->bridge;
+            c->presence_refresh = c->presence_visible;
+            pthread_cond_broadcast(&c->cv);
+        }
         c->nfetch = md_nostr_document_routes(c->bridge, false, c->fetch);
         c->nwrite = md_nostr_document_routes(c->bridge, true, c->write);
         pthread_mutex_unlock(&c->mu);
@@ -351,6 +624,7 @@ MdStoreResult md_store_controller_flush(MdStoreController *c, const char *d) {
             pthread_mutex_lock(&c->mu);
             r = md_managed_store_record_result(c->store, d, c->write[i], c->pending[i].id,
                                                MD_STORE_RELAY_ACKNOWLEDGED);
+            if (r == MD_STORE_OK) presence_saved_hosts_changed_locked(c, d);
             pthread_mutex_unlock(&c->mu);
             if (r == MD_STORE_IO || r == MD_STORE_REVOKED) { notify(c); return r; }
         }

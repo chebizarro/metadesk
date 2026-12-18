@@ -169,6 +169,24 @@ struct MdNostr {
     char               client_dispatched[MD_SESSION_REQUEST_ID_LEN + 1]; /* work_mu */
     ReplyPlan         *reply_cache[REPLY_CACHE_MAX]; /* work_mu */
     size_t             reply_connections, reply_lookups; /* work_mu */
+    /* Separate ingress budget and replay namespace, same envelope validator. */
+    NostrPoolSubscription *presence_sub; /* deny_write_mu for host changes */
+    NostrSimplePool *presence_in; /* client only: isolate recovery window from documents */
+    NostrRelay *presence_relays[MD_RELAY_TARGET_MAX]; /* borrowed from inbound pool(s) */
+    size_t presence_relay_count;
+    NostrSimplePool *presence_out; /* only the single purpose's send worker uses it */
+    MdRelayPlan presence_bootstrap;
+    pthread_t presence_thread;
+    bool presence_started, presence_enabled, presence_off_unsaved; /* enabled under work_mu */
+    uint64_t presence_revision, presence_epoch;
+    uint64_t *presence_eose; /* work_mu, indexed by relay snapshot */
+    char *presence_queue[16];
+    size_t presence_head, presence_count, presence_wrap_next, presence_rumor_next;
+    char presence_wrap_ids[MD_NOSTR_DM_DEDUP_CAPACITY][65];
+    char presence_rumor_ids[MD_NOSTR_DM_DEDUP_CAPACITY][65];
+    bool presence_wrap_live[MD_NOSTR_DM_DEDUP_CAPACITY], presence_rumor_live[MD_NOSTR_DM_DEDUP_CAPACITY];
+    struct { char peer[65]; uint64_t until; } presence_peers[256];
+    uint64_t presence_next;
     pthread_t          dm_thread;
     bool               dm_started;
     bool               dm_busy;
@@ -264,6 +282,7 @@ struct PublishBatch {
 };
 
 static void *discover_reply_routes(void *arg);
+static void presence_receive(MdNostr *, const char *, const char *, int64_t, uint64_t);
 
 static uint64_t publish_ms_left(uint64_t deadline) {
     uint64_t now = md_monotonic_ns();
@@ -563,6 +582,15 @@ static void md_nostr_subscription_handler(NostrRelay *relay, const char *state,
     /* Queued boundaries from a lost connection must not settle the new one.
      * The receive stamp, not callback delivery order, defines AUTH refusal. */
     if (!nostr_simple_pool_get_callback_info(n->pool, &info)) return;
+    /* The legacy global observer also sees scoped handles; a presence
+     * boundary must never make an unread ACL look loaded. */
+    const NostrSubscription *sub = nostr_simple_pool_get_callback_subscription(n->pool);
+    NostrFilters *filters = nostr_subscription_get_filters(sub);
+    if (filters && filters->count == 1) {
+        const IntArray *kinds = nostr_filter_get_kinds(&filters->filters[0]);
+        if (kinds && kinds->size == 1 && int_array_get(kinds, 0) == MD_PRIVATE_PRESENCE_KIND)
+            return;
+    }
     test_point(n, MD_NOSTR_TEST_SUBSCRIPTION_QUEUED);
     bool closed = !strcmp(state, "CLOSED"), report = false, refused = false;
     MdRelayClosed kind = closed ? classify_closed(reason) : MD_RELAY_CLOSED_NONE;
@@ -781,12 +809,23 @@ static MdNostrDmResult check_wrap_replay(MdNostr *n, const char *id, bool live) 
     return result;
 }
 
-static MdNostrDmResult unwrap_dm(MdNostr *n, NostrEvent *wrap, bool live) {
+static MdNostrDmResult unwrap_dm(MdNostr *n, NostrEvent *wrap, bool live, uint64_t presence_epoch) {
     char wrap_id[65], rumor_id[65];
-    MdNostrDmResult result = validate_wrap(n, wrap, wrap_id);
-    if (result != MD_NOSTR_DM_OK) return result;
-    result = check_wrap_replay(n, wrap_id, live);
-    if (result != MD_NOSTR_DM_OK) return result;
+    MdNostrDmResult result;
+    int slot;
+    if (presence_epoch) {
+        if (nostr_event_get_kind(wrap) != MD_PRIVATE_PRESENCE_KIND ||
+            nostr_event_validate(wrap, wrap_id) != NOSTR_EVENT_VALIDATION_OK ||
+            !addressed_to(wrap, n->pk_hex)) return MD_NOSTR_DM_INVALID_WRAP;
+        if (seen_before(n->presence_wrap_ids, n->presence_wrap_live, wrap_id, true, &slot))
+            return MD_NOSTR_DM_DUPLICATE;
+        remember_id(n->presence_wrap_ids, n->presence_wrap_live, &n->presence_wrap_next, slot, wrap_id, true);
+    } else {
+        result = validate_wrap(n, wrap, wrap_id);
+        if (result != MD_NOSTR_DM_OK) return result;
+        result = check_wrap_replay(n, wrap_id, live);
+        if (result != MD_NOSTR_DM_OK) return result;
+    }
     NostrEvent *seal = NULL, *rumor = NULL;
     char *seal_json = NULL, *rumor_json = NULL;
     int rumor_slot;
@@ -809,7 +848,7 @@ static MdNostrDmResult unwrap_dm(MdNostr *n, NostrEvent *wrap, bool live) {
     result = MD_NOSTR_DM_STOPPED;
     if (is_stopped(n)) goto done;
     result = MD_NOSTR_DM_TOO_LARGE;
-    if (strlen(rumor_json) > MD_NOSTR_DM_MAX_BYTES) goto done;
+    if (strlen(rumor_json) > (presence_epoch ? MD_PRESENCE_RUMOR_MAX : MD_NOSTR_DM_MAX_BYTES)) goto done;
     rumor = event_from_json(rumor_json);
     result = MD_NOSTR_DM_INVALID_RUMOR;
     if (!rumor || nostr_event_get_kind(rumor) != NOSTR_KIND_DIRECT_MESSAGE ||
@@ -821,6 +860,15 @@ static MdNostrDmResult unwrap_dm(MdNostr *n, NostrEvent *wrap, bool live) {
     result = MD_NOSTR_DM_WRONG_RECIPIENT;
     if (!addressed_to(rumor, n->pk_hex)) goto done;
     result = MD_NOSTR_DM_DUPLICATE;
+    if (presence_epoch) {
+        if (seen_before(n->presence_rumor_ids, n->presence_rumor_live, rumor_id, true, &rumor_slot)) goto done;
+        remember_id(n->presence_rumor_ids, n->presence_rumor_live, &n->presence_rumor_next,
+                    rumor_slot, rumor_id, true);
+        presence_receive(n, nostr_event_get_pubkey(rumor), nostr_event_get_content(rumor),
+                         nostr_event_get_created_at(rumor), presence_epoch);
+        result = MD_NOSTR_DM_OK;
+        goto done;
+    }
     if (seen_before(n->rumor_ids, n->rumor_live, rumor_id, live, &rumor_slot)) goto done;
     /* Never use the randomized seal/wrap timestamps for freshness. */
     pthread_mutex_lock(&n->work_mu);
@@ -868,7 +916,7 @@ static void *dm_worker(void *arg) {
         pthread_mutex_unlock(&n->work_mu);
         NostrEvent *wrap = event_from_json(json);
         free(json);
-        MdNostrDmResult result = wrap ? unwrap_dm(n, wrap, live) : MD_NOSTR_DM_INVALID_WRAP;
+        MdNostrDmResult result = wrap ? unwrap_dm(n, wrap, live, 0) : MD_NOSTR_DM_INVALID_WRAP;
         if (wrap) nostr_event_free(wrap);
         if (result != MD_NOSTR_DM_OK && !is_stopped(n)) {
             /* An account's stored mail is mostly not ours to understand, and
@@ -1612,7 +1660,7 @@ static NostrRelay *route_relay(MdNostr *n, const MdRelayTarget *target, unsigned
     return relay;
 }
 
-static NostrPoolSubscription *discover_subscribe(MdNostr *n, RelayDiscovery *d,
+static NostrPoolSubscription *discover_subscribe(NostrSimplePool *pool, RelayDiscovery *d,
     size_t offset, size_t count, bool include_own) {
     if (!count) return NULL;
     NostrFilters *filters = nostr_filters_new();
@@ -1630,7 +1678,7 @@ static NostrPoolSubscription *discover_subscribe(MdNostr *n, RelayDiscovery *d,
         }
     }
     NostrPoolSubscription *sub = filters ? nostr_simple_pool_subscription_open(
-        n->pool, d->urls + offset, count, filters, true, discovery_event, discovery_state, d) : NULL;
+        pool, d->urls + offset, count, filters, true, discovery_event, discovery_state, d) : NULL;
     nostr_filters_free(filters);
     if (!sub) for (size_t i = offset; i < offset + count; ++i) discovery_finish(d, d->relays[i]);
     return sub;
@@ -1659,8 +1707,8 @@ static bool discover_routes(MdNostr *n, const MdRelayPlan *bootstrap, const MdId
     d.pending = d.observers = d.count;
     for (size_t i = 0; i < d.count; ++i)
         nostr_relay_set_state_callback_full(d.relays[i], discovery_connection, &d, discovery_observer_release);
-    NostrPoolSubscription *base = discover_subscribe(n, &d, 0, d.bootstrap_count, true);
-    NostrPoolSubscription *hints = discover_subscribe(n, &d, d.bootstrap_count,
+    NostrPoolSubscription *base = discover_subscribe(n->pool, &d, 0, d.bootstrap_count, true);
+    NostrPoolSubscription *hints = discover_subscribe(n->pool, &d, d.bootstrap_count,
         d.count - d.bootstrap_count, false);
     nostr_simple_pool_start(n->pool);
     const uint64_t history_deadline = md_monotonic_ns() + 10000000000ULL;
@@ -1686,14 +1734,14 @@ static bool discover_routes(MdNostr *n, const MdRelayPlan *bootstrap, const MdId
      * received metadata unusable or force all subsequent DNS checks to fail. */
     const uint64_t planning_deadline = md_monotonic_ns() + 10000000000ULL;
     for (size_t p = 0; p < 4; ++p) {
-        if (n->managed_documents && (roles[p] == ROUTE_IN || roles[p] == ROUTE_OUT)) continue;
+        if (n->managed_documents && (roles[p] == ROUTE_OUT || (roles[p] == ROUTE_IN && !n->cbs.presence_reply))) continue;
         if (roles[p] == ROUTE_FETCH && !n->managed_documents && !n->quality_preferences && !owns_host(n)) continue;
         plans[p].deadline_ns = planning_deadline;
         bool outgoing = roles[p] == ROUTE_OUT;
         md_relay_plan_build(&plans[p], purposes[p], bootstrap, outgoing ? peer : NULL,
                             outgoing ? &d.remote : &d.local);
     }
-    if (!n->managed_documents && !plans[0].count) {
+    if ((!n->managed_documents || n->cbs.presence_reply) && !plans[0].count) {
         MD_LOG_W("%s; receiving on configured bootstrap relays",
             d.local.dm ? "local DM relay list has no usable targets" : "no local DM relay list");
         md_relay_plan_build(&plans[0], MD_RELAY_BOOTSTRAP, bootstrap, NULL, NULL);
@@ -1722,7 +1770,7 @@ static bool discover_routes(MdNostr *n, const MdRelayPlan *bootstrap, const MdId
             n->routes[n->pool->relay_count] = 0;
         }
     }
-    if (!n->managed_documents && !(admitted & ROUTE_IN)) {
+    if ((!n->managed_documents || n->cbs.presence_reply) && !(admitted & ROUTE_IN)) {
         MD_LOG_W("DM inbox targets failed admission; receiving on configured bootstrap relays");
         for (size_t i = 0; i < bootstrap->count; ++i)
             if (route_relay(n, &bootstrap->target[i], ROUTE_IN, admission_deadline)) admitted |= ROUTE_IN;
@@ -1739,39 +1787,49 @@ static bool discover_routes(MdNostr *n, const MdRelayPlan *bootstrap, const MdId
         (admitted & (ROUTE_IN | ROUTE_OUT)) == (ROUTE_IN | ROUTE_OUT);
 }
 
-/* Only the post-admission reply publisher reaches this code. The pool and
- * its configured relay snapshot remain unchanged, including AUTH policy. */
-static bool lookup_reply_plan(PublishBatch *batch, MdRelayPlan *plan) {
-    MdNostr *n = batch->bridge;
-    if (is_stopped(n) || !publish_ms_left(batch->deadline)) return false;
-    uint64_t deadline = earlier_deadline(batch->deadline, 2000000000ULL); /* failed REQ watchdog */
-    RelayDiscovery d = {.own = n->pk_hex, .peer = batch->author, .inbox_only = true};
-    for (size_t i = 0; i < n->relay_count; ++i) {
-        d.urls[d.count] = n->relay_urls[i];
-        d.relays[d.count++] = n->relays[i];
+/* Shared kind-10050 routing. Presence uses an anonymous discovery pool;
+ * session replies retain the configured host pool and its AUTH behavior. */
+static bool lookup_inbox_plan(MdNostr *n, NostrSimplePool *pool, const char *peer,
+    const MdRelayPlan *configured, uint64_t send_deadline, GoContext *cancel, MdRelayPlan *plan) {
+    if (is_stopped(n) || !publish_ms_left(send_deadline) || go_context_is_canceled(cancel)) return false;
+    uint64_t deadline = earlier_deadline(send_deadline, UINT64_C(2000000000));
+    RelayDiscovery d = {.own = n->pk_hex, .peer = peer, .inbox_only = true};
+    pthread_mutex_lock(&pool->pool_mutex);
+    for (size_t i = 0; i < pool->relay_count && i < MD_RELAY_TARGET_MAX; ++i) {
+        d.relays[d.count] = pool->relays[i];
+        d.urls[d.count++] = nostr_relay_get_url_const(pool->relays[i]);
     }
+    pthread_mutex_unlock(&pool->pool_mutex);
     pthread_mutex_init(&d.mu, NULL);
     md_cond_init_monotonic(&d.cv);
-    d.pending = d.bootstrap_count = d.count;
-    NostrPoolSubscription *sub = discover_subscribe(n, &d, 0, d.count, false);
+    d.pending = d.count;
+    d.bootstrap_count = pool == n->pool ? d.count : 0;
+    NostrPoolSubscription *sub = discover_subscribe(pool, &d, 0, d.count, false);
     pthread_mutex_lock(&d.mu);
-    while (d.pending && !is_stopped(n) && !md_cond_timedwait_until(&d.cv, &d.mu, deadline)) {}
+    while (d.pending && !is_stopped(n) && !go_context_is_canceled(cancel) &&
+           !md_cond_timedwait_until(&d.cv, &d.mu, deadline)) {}
     bool complete = sub && !d.pending;
     pthread_mutex_unlock(&d.mu);
     nostr_pool_subscription_free(sub);
     pthread_cond_destroy(&d.cv);
     pthread_mutex_destroy(&d.mu);
-
-    if (d.remote.dm && !is_stopped(n) && publish_ms_left(batch->deadline)) {
-        MdRelayPlan configured = {0};
-        for (size_t i = 0; i < n->relay_count; ++i)
-            md_relay_plan_add(&configured, n->relay_urls[i], MD_RELAY_CONFIGURED);
-        plan->deadline_ns = earlier_deadline(batch->deadline, 2000000000ULL);
-        md_relay_plan_build(plan, MD_RELAY_DM_IN, &configured, NULL, &d.remote);
-        md_relay_plan_clear(&configured);
+    if (d.remote.dm && !is_stopped(n) && publish_ms_left(send_deadline) && !go_context_is_canceled(cancel)) {
+        plan->deadline_ns = earlier_deadline(send_deadline, UINT64_C(2000000000));
+        md_relay_plan_build(plan, MD_RELAY_DM_IN, configured, NULL, &d.remote);
     }
     md_relay_metadata_clear(&d.local);
     md_relay_metadata_clear(&d.remote);
+    return complete;
+}
+
+static bool lookup_reply_plan(PublishBatch *batch, MdRelayPlan *plan) {
+    MdNostr *n = batch->bridge;
+    MdRelayPlan configured = {0};
+    for (size_t i = 0; i < n->relay_count; ++i)
+        md_relay_plan_add(&configured, n->relay_urls[i], MD_RELAY_CONFIGURED);
+    bool complete = lookup_inbox_plan(n, n->pool, batch->author, &configured,
+        batch->deadline, n->publish_cancel.context, plan);
+    md_relay_plan_clear(&configured);
     return complete;
 }
 
@@ -2125,6 +2183,392 @@ static int md_nostr_subscribe(MdNostr *n) {
     return added > 0 ? 0 : -1;
 }
 
+/* ── Private availability: neither session admission nor public discovery ── */
+
+#define PRESENCE_PACE_NS UINT64_C(125000000)
+
+bool md_nostr_presence_ready(MdNostr *n) {
+    if (!n || !n->presence_eose || is_stopped(n)) return false;
+    pthread_mutex_lock(&n->work_mu);
+    bool ready = false;
+    for (size_t i = 0; i < n->presence_relay_count && !ready; ++i)
+        ready = n->presence_eose[i] && nostr_relay_is_connected(n->presence_relays[i]) &&
+            n->presence_eose[i] == nostr_relay_get_connection_generation(n->presence_relays[i]);
+    pthread_mutex_unlock(&n->work_mu);
+    return ready;
+}
+
+static void presence_event(NostrPoolSubscription *sub, NostrIncomingEvent *in, void *data) {
+    (void)sub;
+    MdNostr *n = data;
+    NostrEvent *ev = in->event;
+    NostrTag *tag = ev && nostr_tags_size(ev->tags) == 1 ? nostr_tags_get(ev->tags, 0) : NULL;
+    if ((!n->cbs.presence_accepting || n->cbs.presence_accepting(n->cbs.presence_userdata)) &&
+        ev && ev->kind == MD_PRIVATE_PRESENCE_KIND && ev->content &&
+        strnlen(ev->content, 4097) <= 4096 && tag && nostr_tag_size(tag) == 2 &&
+        ev->pubkey && strlen(ev->pubkey) == 64 && ev->id && strlen(ev->id) == 64 &&
+        ev->sig && strlen(ev->sig) == 128 && addressed_to(ev, n->pk_hex) && nostr_simple_pool_get_callback_live_since(n->presence_in ? n->presence_in : n->pool) > 0) {
+        pthread_mutex_lock(&n->work_mu);
+        if (!n->closing && n->presence_enabled && n->presence_count < 16) {
+            char *json = nostr_event_serialize_compact(ev);
+            if (json) {
+                n->presence_queue[(n->presence_head + n->presence_count++) % 16] = json;
+                pthread_cond_broadcast(&n->work_cv);
+            }
+        }
+        pthread_mutex_unlock(&n->work_mu);
+    }
+    nostr_event_free(ev);
+}
+
+static void presence_state(NostrPoolSubscription *sub, NostrRelay *relay, const char *state,
+    const char *reason, const NostrPoolCallbackInfo *info, void *data) {
+    (void)sub; (void)reason;
+    MdNostr *n = data;
+    uint64_t gen = info->frame.connection_generation;
+    if (is_stopped(n) || gen != nostr_relay_get_connection_generation(relay)) return;
+    bool eose = !strcmp(state, "EOSE");
+    if (!eose && strcmp(state, "CLOSED")) return;
+    bool changed = false;
+    pthread_mutex_lock(&n->work_mu);
+    for (size_t i = 0; i < n->presence_relay_count; ++i) if (n->presence_relays[i] == relay) {
+        changed = n->presence_eose[i] != (eose ? gen : 0);
+        n->presence_eose[i] = eose ? gen : 0;
+        break;
+    }
+    pthread_mutex_unlock(&n->work_mu);
+    if (changed && n->cbs.presence_boundary)
+        n->cbs.presence_boundary(eose, n->cbs.presence_userdata);
+}
+
+static NostrPoolSubscription *presence_open(MdNostr *n) {
+    const char *urls[MD_RELAY_TARGET_MAX];
+    size_t count = n->presence_relay_count;
+    for (size_t i = 0; i < count; ++i) urls[i] = nostr_relay_get_url_const(n->presence_relays[i]);
+    NostrFilters *filters = nostr_filters_new();
+    /* Initial REQ has no timestamp bound. The pin adds the same two-day
+     * + 300 s window as session wraps on recovery (follow-up md-84ok.22).
+     * Only the signed rumor's timestamp determines application freshness. */
+    NostrFilter *f = nostr_filter_builder_build(nostr_filter_builder_tag(nostr_filter_builder_kinds(
+        nostr_filter_builder_new(), MD_PRIVATE_PRESENCE_KIND, -1), "p", n->pk_hex));
+    NostrPoolSubscription *sub = count && filters && f && nostr_filters_add(filters, f) ?
+        nostr_simple_pool_subscription_open(n->presence_in ? n->presence_in : n->pool, urls, count, filters, false,
+                                           presence_event, presence_state, n) : NULL;
+    nostr_filter_free(f);
+    nostr_filters_free(filters);
+    return sub;
+}
+
+static bool presence_host_allowed(MdNostr *n, const char *peer, uint64_t epoch) {
+    if (is_stopped(n)) return false;
+    pthread_mutex_lock(&n->allowlist_mu);
+    pthread_mutex_lock(&n->work_mu);
+    bool enabled = n->presence_enabled && epoch == n->presence_epoch && !n->closing;
+    pthread_mutex_unlock(&n->work_mu);
+    bool allowed = enabled && n->acl_state == MD_NOSTR_ACL_LOADED &&
+        (projected_grant(n, peer) & n->cbs.presence_host_caps(peer, n->cbs.presence_userdata));
+    pthread_mutex_unlock(&n->allowlist_mu);
+    return allowed;
+}
+
+static NostrEvent *presence_make_event(MdNostr *n, const char *peer, const MdPresenceMessage *message) {
+    char *content = md_presence_encode(message);
+    if (!content) return NULL;
+    NostrEvent *rumor = nostr_nip17_create_rumor(n->pk_hex, peer, content, 0);
+    free(content);
+    char id[65];
+    char *plain = NULL, *encrypted = NULL;
+    NostrEvent *seal = NULL, *signed_seal = NULL, *result = NULL;
+    int64_t timestamp;
+    if (!rumor || nostr_event_compute_id(rumor, id) != NOSTR_EVENT_VALIDATION_OK ||
+        !(rumor->id = strdup(id)) || !(plain = nostr_event_serialize_compact(rumor)) ||
+        strlen(plain) > MD_PRESENCE_RUMOR_MAX || !md_presence_randomize_time(&timestamp) ||
+        md_signer_nip44_encrypt_cancellable(n->signer, peer, plain, &encrypted, n->signer_cancel) ||
+        !(seal = nostr_event_new()) || is_stopped(n)) goto done;
+    nostr_event_set_kind(seal, NOSTR_KIND_SEAL);
+    nostr_event_set_content(seal, encrypted);
+    nostr_event_set_pubkey(seal, n->pk_hex);
+    nostr_event_set_created_at(seal, timestamp);
+    signed_seal = sign_event_cancellable(n->signer, seal, n->signer_cancel);
+    if (signed_seal && !is_stopped(n)) result = md_presence_wrap(signed_seal, peer);
+done:
+    if (plain) { md_secure_zero(plain, strlen(plain)); free(plain); }
+    free(encrypted);
+    nostr_event_free(rumor);
+    nostr_event_free(seal);
+    nostr_event_free(signed_seal);
+    return result;
+}
+
+static bool presence_egress(MdNostr *n) {
+    if (n->presence_out) return true;
+    NostrSimplePool *pool = nostr_simple_pool_new();
+    if (!pool) return false;
+    nostr_simple_pool_set_auto_unsub_on_eose(pool, false);
+    for (size_t i = 0; i < n->presence_bootstrap.count; ++i)
+        nostr_simple_pool_ensure_relay_async(pool, n->presence_bootstrap.target[i].url);
+    n->presence_out = pool;
+    nostr_simple_pool_start(pool);
+    return true;
+}
+
+typedef struct {
+    MdNostr *n;
+    const char *peer;
+    bool (*current)(void *);
+    bool (*wait_reply)(void *, uint64_t deadline);
+    void *data;
+    uint64_t epoch, deadline;
+    GoContext *cancel;
+} PresenceSend;
+
+static bool presence_can_send(PresenceSend *s) {
+    return publish_ms_left(s->deadline) && !go_context_is_canceled(s->cancel) && !is_stopped(s->n) &&
+        (s->current ? s->current(s->data) && md_nostr_presence_ready(s->n) :
+                      presence_host_allowed(s->n, s->peer, s->epoch));
+}
+
+typedef struct {
+    const char *urls[2 * MD_RELAY_TARGET_MAX]; /* borrowed until both plans are cleared */
+    size_t count;
+} PresenceTargets;
+
+static bool presence_publish(PresenceSend *s, NostrEvent *wrap, const MdRelayPlan *route, PresenceTargets *attempted, size_t limit) {
+    MdNostr *n = s->n;
+    bool acknowledged = false;
+    for (size_t i = 0; wrap && i < route->count && i < limit && presence_can_send(s); ++i) {
+        const MdRelayTarget *target = &route->target[i];
+        bool tried = false;
+        for (size_t j = 0; j < attempted->count; ++j)
+            if (!strcmp(target->url, attempted->urls[j])) tried = true;
+        if (tried) continue;
+        NostrRelay *relay = NULL;
+        pthread_mutex_lock(&n->presence_out->pool_mutex);
+        for (size_t j = 0; j < n->presence_out->relay_count; ++j)
+            if (!strcmp(nostr_relay_get_url_const(n->presence_out->relays[j]), target->url)) {
+                relay = n->presence_out->relays[j]; break;
+            }
+        pthread_mutex_unlock(&n->presence_out->pool_mutex);
+        bool extra = !relay;
+        if (extra && md_relay_target_check(target, earlier_deadline(s->deadline, UINT64_C(1000000000)))) {
+            relay = nostr_relay_new(NULL, target->url, NULL);
+            if (relay && (!nostr_relay_connect_with_context(relay, s->cancel, NULL) ||
+                !nostr_relay_wait_established_with_context(relay, 1000, s->cancel, NULL))) {
+                nostr_relay_free(relay);
+                relay = NULL;
+            }
+        }
+        /* Last check before enqueue: visibility/generation on the client,
+         * current ACL, local deny and switch on the host. No lock over I/O. */
+        if (relay && !extra && !nostr_relay_is_connected(relay))
+            (void)nostr_relay_wait_established_with_context(relay, 750, s->cancel, NULL);
+        if (relay && presence_can_send(s)) {
+            attempted->urls[attempted->count++] = target->url;
+            uint64_t remaining = publish_ms_left(s->deadline);
+            bool ok = remaining && nostr_relay_publish_and_wait_with_context(relay, wrap,
+                remaining < 750 ? remaining : 750, s->cancel, NULL);
+            acknowledged |= ok;
+        }
+        if (extra && relay) nostr_relay_free(relay);
+    }
+    return acknowledged;
+}
+
+static bool presence_send(PresenceSend *s, const MdPresenceMessage *message) {
+    MdNostr *n = s->n;
+    if (!presence_can_send(s) || !presence_egress(n)) return false;
+    MdRelayPlan inbox = {0};
+    /* Replies start with the configured compatibility path, then send the
+     * same wrap ID to the client's inbox. A query prefers the host inbox. */
+    if (!message->reply)
+        lookup_inbox_plan(n, n->presence_out, s->peer, &n->presence_bootstrap, s->deadline, s->cancel, &inbox);
+    NostrEvent *wrap = presence_can_send(s) ? presence_make_event(n, s->peer, message) : NULL;
+    bool ack = false;
+    PresenceTargets attempted = {0};
+    if (wrap && message->reply) {
+        MdRelayPlan first = n->presence_bootstrap; /* borrowed, not cleared */
+        if (first.count > 1) first.count = 1;
+        ack = presence_publish(s, wrap, &first, &attempted, 1);
+        if (presence_can_send(s))
+            lookup_inbox_plan(n, n->presence_out, s->peer, &n->presence_bootstrap, s->deadline, s->cancel, &inbox);
+        ack |= presence_publish(s, wrap, &inbox, &attempted, MD_RELAY_TARGET_MAX);
+        ack |= presence_publish(s, wrap, &n->presence_bootstrap, &attempted, MD_RELAY_TARGET_MAX);
+    } else if (wrap) {
+        /* A positive OK proves relay acceptance, not delivery to the host.
+         * Reserve time for configured fallback and cancel it on the exact
+         * reply, not on the relay's OK. Reuse the wrap and nonce. */
+        uint64_t deadline = s->deadline;
+        s->deadline = earlier_deadline(deadline, UINT64_C(2000000000));
+        ack = presence_publish(s, wrap, &inbox, &attempted, MD_RELAY_TARGET_MAX);
+        s->deadline = deadline;
+        bool replied = ack && s->wait_reply(s->data, earlier_deadline(deadline, UINT64_C(1500000000)));
+        if (!replied) ack |= presence_publish(s, wrap, &n->presence_bootstrap, &attempted, MD_RELAY_TARGET_MAX);
+    }
+    md_relay_plan_clear(&inbox);
+    nostr_event_free(wrap);
+    return ack;
+}
+
+bool md_nostr_presence_query(MdNostr *n, const char *peer, const char *nonce, GoContext *cancel,
+    bool (*current)(void *), bool (*wait_reply)(void *, uint64_t), void *data) {
+    if (!n || !n->cbs.presence_reply || !cancel || !current || !wait_reply || !peer || strlen(peer) != 64 ||
+        strspn(peer, "0123456789abcdef") != 64 || !nonce || strlen(nonce) != 32 ||
+        md_signer_get_type(n->signer) != MD_SIGNER_DIRECT_KEY || !operation_begin(n)) return false;
+    MdPresenceMessage m = {0};
+    memcpy(m.nonce, nonce, sizeof(m.nonce));
+    PresenceSend s = {.n=n, .peer=peer, .current=current, .wait_reply=wait_reply, .data=data, .cancel=cancel,
+        .deadline=md_monotonic_ns() + MD_PRESENCE_QUERY_TTL * UINT64_C(1000000000)};
+    bool ok = presence_send(&s, &m);
+    operation_end(n);
+    return ok;
+}
+
+static void presence_receive(MdNostr *n, const char *peer, const char *content, int64_t issued, uint64_t epoch) {
+    MdPresenceMessage m;
+    int64_t now = time(NULL);
+    if (!md_presence_decode(content, issued, now, &m)) return;
+    if (m.reply) {
+        if (n->cbs.presence_reply) n->cbs.presence_reply(peer, m.nonce, issued, n->cbs.presence_userdata);
+        return;
+    }
+    if (!n->cbs.presence_host_caps || !presence_host_allowed(n, peer, epoch)) return;
+    uint64_t mono = md_monotonic_ns();
+    if (mono < n->presence_next) return;
+    size_t slot = sizeof(n->presence_peers) / sizeof(n->presence_peers[0]);
+    for (size_t i = 0; i < sizeof(n->presence_peers) / sizeof(n->presence_peers[0]); ++i) {
+        if (n->presence_peers[i].until <= mono) slot = i;
+        else if (!strcmp(n->presence_peers[i].peer, peer)) return;
+    }
+    if (slot == sizeof(n->presence_peers) / sizeof(n->presence_peers[0])) return;
+    memcpy(n->presence_peers[slot].peer, peer, 65);
+    n->presence_peers[slot].until = mono + UINT64_C(30000000000);
+    m.reply = true;
+    PresenceSend s = {.n=n, .peer=peer, .epoch=epoch, .cancel=n->publish_cancel.context,
+        .deadline=mono + (issued + MD_PRESENCE_QUERY_TTL - now) * UINT64_C(1000000000)};
+    if (!presence_send(&s, &m))
+        MD_LOG_D("private presence reply not acknowledged");
+    n->presence_next = md_monotonic_ns() + PRESENCE_PACE_NS;
+}
+
+static void presence_clear_queue(MdNostr *n) {
+    while (n->presence_count) {
+        free(n->presence_queue[n->presence_head]);
+        n->presence_head = (n->presence_head + 1) % 16;
+        --n->presence_count;
+    }
+}
+
+static void *presence_worker(void *data) {
+    MdNostr *n = data;
+    pthread_mutex_lock(&n->work_mu);
+    while (!n->closing) {
+        if (!n->presence_count) { pthread_cond_wait(&n->work_cv, &n->work_mu); continue; }
+        char *json = n->presence_queue[n->presence_head];
+        n->presence_head = (n->presence_head + 1) % 16;
+        --n->presence_count;
+        uint64_t epoch = n->presence_epoch;
+        pthread_mutex_unlock(&n->work_mu);
+        NostrEvent *ev = event_from_json(json);
+        free(json);
+        if (ev && (!n->cbs.presence_accepting || n->cbs.presence_accepting(n->cbs.presence_userdata)))
+            unwrap_dm(n, ev, true, epoch);
+        nostr_event_free(ev);
+        pthread_mutex_lock(&n->work_mu);
+    }
+    presence_clear_queue(n);
+    pthread_mutex_unlock(&n->work_mu);
+    return NULL;
+}
+
+static bool presence_start(MdNostr *n, const MdNostrConfig *cfg) {
+    if (!n->cbs.presence_host_caps && !n->cbs.presence_reply) return true;
+    for (int i = 0; i < cfg->relay_count; ++i)
+        if (n->presence_bootstrap.count < MD_RELAY_TARGET_MAX)
+            md_relay_plan_add(&n->presence_bootstrap, cfg->relay_urls[i], MD_RELAY_CONFIGURED);
+    if (n->cbs.presence_reply) {
+        /* Still owned by this bridge. The pin's recovery policy is per pool;
+         * applying the wrap window to managed-document REQs would hide older
+         * address-book winners on a reconnect or AUTH recovery. */
+        n->presence_in = nostr_simple_pool_new();
+        if (!n->presence_in || !nostr_simple_pool_set_recovery_window(n->presence_in, 2 * 86400 + 300))
+            return false;
+        nostr_simple_pool_set_auto_unsub_on_eose(n->presence_in, false);
+    }
+    for (size_t i = 0; i < n->relay_count && n->presence_relay_count < MD_RELAY_TARGET_MAX; ++i) {
+        if (!n->presence_in) n->presence_relays[n->presence_relay_count++] = n->relays[i];
+        else {
+            bool configured = false;
+            for (size_t j = 0; j < n->presence_bootstrap.count; ++j)
+                if (!strcmp(n->presence_bootstrap.target[j].url, n->relay_urls[i])) configured = true;
+            if (!(n->routes[i] & ROUTE_IN) && !configured) continue;
+            nostr_simple_pool_ensure_relay_async(n->presence_in, n->relay_urls[i]);
+            if (n->presence_in->relay_count <= n->presence_relay_count) return false;
+            NostrRelay *relay = n->presence_in->relays[n->presence_relay_count];
+            n->presence_relays[n->presence_relay_count++] = relay;
+            if (!register_auth(n, relay)) return false;
+        }
+    }
+    n->presence_eose = calloc(n->presence_relay_count, sizeof(*n->presence_eose));
+    if (!n->presence_eose || !n->presence_relay_count) return false;
+    n->presence_epoch = 1;
+    n->presence_revision = 1;
+    n->presence_enabled = n->cbs.presence_reply || md_host_settings_private_presence(n->host_settings);
+    if (pthread_create(&n->presence_thread, NULL, presence_worker, n)) return false;
+    n->presence_started = true;
+    if (n->presence_enabled) n->presence_sub = presence_open(n);
+    if (n->presence_in) nostr_simple_pool_start(n->presence_in);
+    return !n->presence_enabled || n->presence_sub != NULL;
+}
+
+bool md_nostr_presence_enabled(MdNostr *n, uint64_t *revision, bool *off_unsaved) {
+    if (revision) *revision = 0;
+    if (off_unsaved) *off_unsaved = false;
+    if (!n || !n->cbs.presence_host_caps) return false;
+    pthread_mutex_lock(&n->work_mu);
+    bool enabled = n->presence_enabled && !n->closing;
+    if (revision) *revision = n->presence_revision;
+    if (off_unsaved) *off_unsaved = n->presence_off_unsaved;
+    pthread_mutex_unlock(&n->work_mu);
+    return enabled;
+}
+
+const char *md_nostr_presence_set(MdNostr *n, uint64_t revision, bool enabled) {
+    if (!n || !n->cbs.presence_host_caps || !operation_begin(n)) return "unavailable";
+    pthread_mutex_lock(&n->deny_write_mu);
+    const char *error = NULL;
+    if (is_stopped(n)) error = "unavailable";
+    else if (revision != n->presence_revision) error = "conflict";
+    else {
+        if (!enabled) {
+            pthread_mutex_lock(&n->work_mu);
+            n->presence_enabled = false;
+            ++n->presence_epoch;
+            presence_clear_queue(n);
+            pthread_mutex_unlock(&n->work_mu);
+            nostr_pool_subscription_free(n->presence_sub);
+            n->presence_sub = NULL;
+        } else if (!n->presence_sub) {
+            n->presence_sub = presence_open(n);
+            if (!n->presence_sub) error = "unavailable";
+        }
+        if (!error && (!ensure_host_settings(n) || !md_host_settings_set_private_presence(n->host_settings, enabled))) {
+            error = "settings_write_failed";
+            if (enabled && !md_nostr_presence_enabled(n, NULL, NULL)) {
+                nostr_pool_subscription_free(n->presence_sub);
+                n->presence_sub = NULL;
+            }
+        }
+        pthread_mutex_lock(&n->work_mu);
+        if (!error) { n->presence_enabled = enabled; n->presence_off_unsaved = false; }
+        else if (!enabled) n->presence_off_unsaved = true;
+        ++n->presence_revision;
+        pthread_mutex_unlock(&n->work_mu);
+    }
+    pthread_mutex_unlock(&n->deny_write_mu);
+    operation_end(n);
+    return error;
+}
+
 MdNostr *md_nostr_create(const MdNostrConfig *cfg, const MdNostrCallbacks *cbs) {
     if (!cfg || !cfg->relay_urls || cfg->relay_count <= 0)
         return NULL;
@@ -2319,6 +2763,11 @@ MdNostr *md_nostr_create(const MdNostrConfig *cfg, const MdNostrCallbacks *cbs) 
         pthread_mutex_unlock(&n->allowlist_mu);
     }
 
+    if (!presence_start(n, cfg)) {
+        md_nostr_destroy(n);
+        return NULL;
+    }
+
     /* Publish the revocation watch only after the immutable relay snapshot
      * and every AUTH registration exist. A role revoked during construction
      * calls back synchronously here and we unwind; stop can never race the
@@ -2357,6 +2806,9 @@ void md_nostr_stop(MdNostr *n) {
     for (size_t i = 0; i < n->relay_count; i++)
         nostr_relay_set_auth_signer_full(n->relays[i], NOSTR_RELAY_AUTH_ON_CHALLENGE,
                                         0, NULL, NULL, NULL, NULL);
+    if (n->presence_in) for (size_t i = 0; i < n->presence_relay_count; ++i)
+        nostr_relay_set_auth_signer_full(n->presence_relays[i], NOSTR_RELAY_AUTH_ON_CHALLENGE,
+                                        0, NULL, NULL, NULL, NULL);
     pthread_mutex_lock(&n->allowlist_mu);
     pthread_cond_broadcast(&n->allowlist_cv);
     pthread_mutex_unlock(&n->allowlist_mu);
@@ -2369,20 +2821,27 @@ void md_nostr_destroy(MdNostr *n) {
 
     /* Stop relay producers before draining consumers. Keep the pool,
      * allowlist and callbacks alive while accepted work still uses them. */
+    nostr_pool_subscription_free(n->presence_sub);
     nostr_pool_subscription_free(n->inbox_sub);
     nostr_pool_subscription_free(n->documents_sub);
     if (n->pool) nostr_simple_pool_stop(n->pool);
+    if (n->presence_in) nostr_simple_pool_stop(n->presence_in);
     /* Routing can fail before the normal relay snapshot is allocated. */
     if (n->routed && n->pool) for (size_t i = 0; i < n->pool->relay_count; ++i)
         nostr_relay_set_auth_signer_full(n->pool->relays[i], NOSTR_RELAY_AUTH_ON_CHALLENGE,
                                         0, NULL, NULL, NULL, NULL);
     test_point(n, MD_NOSTR_TEST_DRAINING);
 
+    if (n->presence_started) pthread_join(n->presence_thread, NULL);
     if (n->dm_started) pthread_join(n->dm_thread, NULL);
     pthread_mutex_lock(&n->work_mu);
     while (n->active_ops || n->auth_signers) pthread_cond_wait(&n->work_cv, &n->work_mu);
     pthread_mutex_unlock(&n->work_mu);
     if (n->pool) nostr_simple_pool_free(n->pool);
+    if (n->presence_out) nostr_simple_pool_free(n->presence_out);
+    if (n->presence_in) nostr_simple_pool_free(n->presence_in);
+    md_relay_plan_clear(&n->presence_bootstrap);
+    free(n->presence_eose);
     if (n->allowlist)
         nostr_nip51_list_free(n->allowlist);
     cJSON_Delete(n->acl_private_unknown);
@@ -2508,7 +2967,7 @@ bool md_nostr_set_announcement_enabled(MdNostr *n, bool enabled) {
     return ok;
 }
 
-CancelContextResult md_nostr_announcement_context(MdNostr *n) {
+CancelContextResult md_nostr_publish_context(MdNostr *n) {
     return go_context_with_cancel(n->publish_cancel.context);
 }
 

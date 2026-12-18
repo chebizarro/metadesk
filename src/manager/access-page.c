@@ -10,7 +10,7 @@ struct _MdManagerAccess {
     GtkStack *pages;
     MdManagerHost *host;
     AdwEntryRow *endpoint;
-    AdwSwitchRow *announcement;
+    AdwSwitchRow *announcement, *presence;
     GtkLabel *announcement_status;
     gboolean rendering_announcement;
     AdwBanner *connection, *activity_connection;
@@ -262,12 +262,14 @@ static void toggle_announcement(AdwSwitchRow *row, GParamSpec *property, MdManag
     (void)property;
     if (self->rendering_announcement) return;
     const cJSON *s = md_manager_host_snapshot(self->host);
-    guint64 revision = md_manager_json_uint(cJSON_GetObjectItemCaseSensitive(s,"host"),"discovery_revision");
+    gboolean presence = row == self->presence;
+    guint64 revision = md_manager_json_uint(cJSON_GetObjectItemCaseSensitive(s,"host"),
+        presence ? "private_presence_revision" : "discovery_revision");
     cJSON *j = revision ? md_manager_host_mutation(s,"host.set_discovery") : NULL;
     if (j) {
         cJSON_DeleteItemFromObjectCaseSensitive(j,"revision");
         cJSON_AddNumberToObject(j,"discovery_revision",(double)revision);
-        cJSON_AddBoolToObject(j,"public_announcement_enabled",adw_switch_row_get_active(row));
+        cJSON_AddBoolToObject(j,presence ? "private_presence_enabled" : "public_announcement_enabled",adw_switch_row_get_active(row));
         md_manager_host_command(self->host,j);
         cJSON_Delete(j);
     }
@@ -287,6 +289,13 @@ static void render(MdManagerAccess *self) {
     gboolean unsaved = !strcmp(announcement_status,"off_unsaved");
     adw_switch_row_set_active(self->announcement,on || unsaved);
     gtk_widget_set_sensitive(GTK_WIDGET(self->announcement),enabled && configurable);
+    gboolean presence_unsaved = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(host,"private_presence_off_unsaved"));
+    adw_switch_row_set_active(self->presence,presence_unsaved ||
+        cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(host,"private_presence_enabled")));
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(self->presence), presence_unsaved ?
+        "Stopped for this run. Switch off again to save the change." :
+        "Reply privately to allowed clients. Relays can see recipient keys, timing, and approximate size.");
+    gtk_widget_set_sensitive(GTK_WIDGET(self->presence),enabled && md_manager_json_uint(host,"private_presence_revision"));
     self->rendering_announcement = FALSE;
     gtk_label_set_text(self->announcement_status,!configurable ? "Public announcement settings unavailable" :
         unsaved ? "Stopped for this run. Turning off was not saved; switch off again to retry." :
@@ -385,6 +394,13 @@ MdManagerAccess *md_manager_access_new(GtkWindow *window,GtkStack *pages) {
     adw_action_row_set_subtitle(ADW_ACTION_ROW(self->announcement),
         "Shares this host’s public account and approximate uptime on configured relays. Turning it off cannot erase copies; the announcement may appear until it expires.");
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(discovery),GTK_WIDGET(self->announcement));
+    self->presence = ADW_SWITCH_ROW(adw_switch_row_new());
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->presence),"Private _Availability");
+    adw_preferences_row_set_use_underline(ADW_PREFERENCES_ROW(self->presence),TRUE);
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(self->presence),
+        "Reply privately to allowed clients. Relays can see recipient keys, timing, and approximate size.");
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(discovery),GTK_WIDGET(self->presence));
+    g_signal_connect_object(self->presence,"notify::active",G_CALLBACK(toggle_announcement),self,0);
     gtk_box_append(GTK_BOX(box),discovery);
     self->announcement_status = GTK_LABEL(label(""));
     gtk_box_append(GTK_BOX(box),GTK_WIDGET(self->announcement_status));

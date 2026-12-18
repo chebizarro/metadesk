@@ -4,6 +4,7 @@
 @interface MDHostsPage : NSViewController <NSMenuItemValidation, NSUserInterfaceValidations>
 - (instancetype)initWithWorker:(MDHostsWorker *)worker;
 - (void)activate;
+- (void)setPresencePageSelected:(BOOL)selected;
 - (void)suspendForRoleEdit:(dispatch_block_t)ready;
 - (void)resumeAfterRoleEdit;
 - (void)close:(dispatch_block_t)drained;

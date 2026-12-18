@@ -114,6 +114,8 @@ static NSTextField *Field(NSString *placeholder, NSString *value) {
     MDHostsWorker *_worker;
     MDHostsBook *_book;
     MDHostsLaunch *_launch;
+    BOOL _presencePageSelected;
+    NSView *_presenceControls;
     atomic_bool _closing, _dirty, _wakeQueued;
     BOOL _busy, _launched, _started, _roleEditing;
     NSUInteger _generation, _launchGeneration;
@@ -161,6 +163,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     star.headerToolTip = @"Favorite";
     star.sortDescriptorPrototype = [NSSortDescriptor sortDescriptorWithKey:@"favorite" ascending:NO];
     MDColumnNamed(table, @"Name", @"Name", 180, @"title").minWidth = 110;
+    MDColumnNamed(table, @"Availability", @"Availability", 168, nil).minWidth = 130;
     MDColumnNamed(table, @"Alias", @"NIP-05", 120, @"alias").minWidth = 80;
     MDColumnNamed(table, @"Tags", @"Tags", 90, @"tagText").minWidth = 60;
     NSTableColumn *last = MDColumnNamed(table, @"Last", @"Last Connected", 112, nil);
@@ -263,9 +266,12 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     NSStackView *hostActions = MDRow(@[_copyKey, _edit]); hostActions.alignment = NSLayoutAttributeCenterY;
     [hostActions addView:_saved inGravity:NSStackViewGravityTrailing];
 
+    NSButton *refreshAvailability = MDButton(@"Refresh Availability", self, @selector(refreshAvailability:));
+    _presenceControls = MDRow(@[refreshAvailability, MDNote(
+        @"Relays can see recipient keys, timing, and approximate size. This can reveal how many hosts you saved and when the Manager is in use.")]);
     NSStackView *stack = nil;
     _content = MDPage(@[_banner, connect, _message, _connectionRow, _rotation, MDSeparator(), header, syncRow, _issueRow,
-                        list, _details, _noSelection, hostActions], &stack);
+                        _presenceControls, list, _details, _noSelection, hostActions], &stack);
     [stack setCustomSpacing:MDGroupSpacing afterView:_banner];
     [stack setCustomSpacing:MDGroupSpacing afterView:_rotation];
     [stack setCustomSpacing:MDGroupSpacing afterView:stack.arrangedSubviews[5]];
@@ -281,6 +287,10 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     }
     self.view = root;
     [self relaySettingsView];
+    for (NSNotificationName name in @[NSWindowDidChangeOcclusionStateNotification,
+            NSWindowDidMiniaturizeNotification, NSWindowDidDeminiaturizeNotification,
+            NSApplicationDidHideNotification, NSApplicationDidUnhideNotification])
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(presenceWindowChanged:) name:name object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(secretRefused:) name:MDSecretRefusedNotification object:nil];
     [self render];
 }
@@ -293,6 +303,17 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     MDHostsState state = _book.state;
     return !_book || _roleEditing || state == MDHostsOpening || (state >= MDHostsNoClientRole && state <= MDHostsCacheUnavailable);
 }
+- (void)presenceWindowChanged:(NSNotification *)note {
+    (void)note;
+    NSWindow *window = self.sheetWindow;
+    [_worker setPresenceVisible:!self.closing && !_roleEditing && _presencePageSelected &&
+        window.isVisible && !window.isMiniaturized && !NSApp.hidden];
+}
+- (void)setPresencePageSelected:(BOOL)selected {
+    _presencePageSelected = selected;
+    [self presenceWindowChanged:nil];
+}
+- (void)refreshAvailability:(id)sender { (void)sender; [_worker refreshPresence]; }
 - (void)activate {
     if (!_started) { _started = YES; [self reloadBook]; }
     else if (_identityDirty) [self reconcileIdentity];
@@ -327,7 +348,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
  * book is closed (later suspensions queue behind the first one's close). */
 - (void)suspendForRoleEdit:(dispatch_block_t)ready {
     BOOL first = _suspensions++ == 0;
-    _roleEditing = YES; ++_ownerEpoch; ++_generation; _book = nil; [self render];
+    _roleEditing = YES; [self presenceWindowChanged:nil]; ++_ownerEpoch; ++_generation; _book = nil; [self render];
     if (_launch && _phase < MD_LAUNCH_CONNECTED) {
         [_launch close:nil]; _launch=nil; ++_launchGeneration; _launched=NO;
         [self showConnection:@"Unfinished connection cancelled before changing the client role." kind:MDStatusInfo];
@@ -339,11 +360,13 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
 }
 - (void)resumeAfterRoleEdit {
     if (!_suspensions || --_suspensions) return; /* another suspension is still outstanding */
-    _roleEditing=NO; ++_ownerEpoch;
+    _roleEditing=NO; [self presenceWindowChanged:nil]; ++_ownerEpoch;
     if (!self.closing && _started) [self reloadBook];
 }
 - (void)close:(dispatch_block_t)drained {
     atomic_store(&_closing, true);
+    [self presenceWindowChanged:nil];
+    [NSNotificationCenter.defaultCenter removeObserver:self];
     [NSNotificationCenter.defaultCenter removeObserver:self name:MDSecretRefusedNotification object:nil];
     MDHostsLaunch *launch = _launch;
     _launch = nil; _book = nil; _rows = nil; _lastOwner = nil; _lastOwnerHosts = nil;
@@ -512,6 +535,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     }
 }
 - (void)render {
+    _presenceControls.hidden = !_book.presenceEligible;
     NSString *status = _book.status ?: @"Opening the address book…";
     if (_roleEditing) status = @"Reloading the client role…";
     [_sync setText:status kind:[self syncKind]];
@@ -610,6 +634,15 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
         return cell;
     }
     if ([identifier isEqual:@"Name"]) return MDCell(table, @"NameCell", r[@"title"]);
+    if ([identifier isEqual:@"Availability"]) {
+        long long issued = [_book.presence[r[@"key"]] longLongValue];
+        long long elapsed = (long long)NSDate.date.timeIntervalSince1970 - issued;
+        NSString *status = @"Availability unknown";
+        if (issued && elapsed >= 0 && elapsed < MD_PRESENCE_REPLY_TTL)
+            status = elapsed < 60 ? @"Available, checked just now" :
+                [NSString stringWithFormat:@"Available, checked %lld min ago", elapsed / 60];
+        return MDCell(table, @"AvailabilityCell", status);
+    }
     if ([identifier isEqual:@"Alias"]) return MDCell(table, @"AliasCell", [r[@"alias"] length] ? r[@"alias"] : @"—");
     if ([identifier isEqual:@"Tags"]) return MDCell(table, @"TagsCell", MDHostBoundText(r[@"tagText"], 512));
     NSString *when = @"Never";

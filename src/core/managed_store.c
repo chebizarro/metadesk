@@ -985,6 +985,19 @@ MdManagedStore *md_host_settings_open(MdAccountBinding *binding, const char *key
     return store;
 }
 
+bool md_host_settings_private_presence(MdManagedStore *s) {
+    if (!current(s) || !s->host_settings) return false;
+    FileState state;
+    json_t *j = read_json(s, "private-presence", &state);
+    bool enabled = state == FILE_OK && json_is_true(j);
+    json_decref(j);
+    return enabled;
+}
+
+bool md_host_settings_set_private_presence(MdManagedStore *s, bool enabled) {
+    return current(s) && s->host_settings && write_json(s, "private-presence", json_boolean(enabled));
+}
+
 bool md_host_settings_public_announcement(MdManagedStore *s) {
     if (!current(s) || !s->host_settings || md_account_binding_role(s->binding) != MD_ACCOUNT_HOST) return false;
     FileState state;

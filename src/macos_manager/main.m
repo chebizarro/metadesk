@@ -233,6 +233,7 @@ static NSMenu *Submenu(NSMenu *bar, NSString *title) {
 }
 - (void)sectionChanged:(NSString *)section {
     if (self.smokeQuit) return; // Don’t read or sync host/account state.
+    [_hostsPage setPresencePageSelected:[section isEqual:@"Hosts"]];
     if ([section isEqual:@"Hosts"]) [_hostsPage activate];
     if ([section isEqual:@"Relays"]) [_hostsPage relaysAppeared];
     if ([section isEqual:@"Identity"]) [_identity activate];

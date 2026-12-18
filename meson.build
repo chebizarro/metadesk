@@ -1358,6 +1358,21 @@ test_signer = executable('test_signer',
   dependencies : [dep_metadesk],
 )
 test('signer abstraction', test_signer)
+test_private_presence = executable('test_private_presence', 'tests/test_private_presence.c',
+  dependencies : [dep_metadesk])
+test('private presence envelope and validity', test_private_presence)
+if host_os != 'windows'
+  test('private presence recovery and quiet replies', find_program('python3'),
+    args : [files('tests/private_presence_refire_fixture.py'), test_private_presence], timeout : 100)
+  # Match the session-inbox fixture's literal-loopback-only route policy.
+  test_private_presence_inbox = executable('test_private_presence_inbox',
+    files('tests/test_private_presence.c', 'src/core/nostr.c', 'src/core/relay_plan.c',
+          'src/core/managed_store_controller.c'),
+    c_args : ['-DMD_TEST_INBOX_LOOPBACK'], dependencies : [dep_metadesk])
+  test('private presence fallback after inbox OK', find_program('python3'),
+    args : [files('tests/private_presence_refire_fixture.py'), test_private_presence_inbox, '--disjoint'], timeout : 70)
+endif
+
 
 host_binding_sources = files('tests/test_host_binding.c', 'src/core/encode_openh264_fetch.c',
   'src/host/mcp_nostr_acl.c', 'src/host/mcp_proxy.c', 'src/host/capture_sync.c',

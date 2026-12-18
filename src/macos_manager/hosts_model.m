@@ -183,6 +183,8 @@ static json_t *Ensure(json_t *obj, const char *key) {
 @end
 
 @interface MDHostsBook ()
+@property(nonatomic, readwrite, copy) NSDictionary<NSString *, NSNumber *> *presence;
+@property(nonatomic, readwrite) BOOL presenceEligible;
 @property(nonatomic, readwrite) NSString *owner, *unavailable;
 @property(nonatomic) MDHostsState blocker;
 @property(nonatomic) BOOL hasRelays;
@@ -546,7 +548,8 @@ NSString *MDHostsBootstrap(NSString *input, NSString **error) {
 
 @interface MDHostsWorker () {
     MdAccountStartup _account;
-    MdStoreController *_store;
+    MdStoreController *_store, *_presenceStore;
+    BOOL _presenceVisible;
     MdRelayPlan _relays;
     NSString *_owner, *_unavailable;
     MDHostsState _blocker;
@@ -595,7 +598,17 @@ static const char *ApplyFipsDefaults(NSUserDefaults *defaults, MdManagedLaunch *
 }
 - (void)notify { if (_changed) _changed(); }
 - (void)dealloc { NSCAssert(!_store && !_account.accounts, @"Close the Hosts worker on its owning queue first"); }
+- (void)setPresenceVisible:(BOOL)visible {
+    @synchronized (self) {
+        _presenceVisible = visible;
+        md_store_controller_presence_visible(_presenceStore, visible);
+    }
+}
+- (void)refreshPresence {
+    @synchronized (self) { md_store_controller_presence_refresh(_presenceStore); }
+}
 - (void)close {
+    @synchronized (self) { _presenceStore = NULL; }
     md_store_controller_close(_store); _store = NULL;
     md_account_startup_clear(&_account);
     md_relay_plan_clear(&_relays);
@@ -606,6 +619,10 @@ static const char *ApplyFipsDefaults(NSUserDefaults *defaults, MdManagedLaunch *
     _owner = signer ? Text(signer->pubkey_hex) : nil;
     _store = _owner && directory.isAbsolutePath ? md_store_controller_open(binding, directory.fileSystemRepresentation,
         ControllerChanged, (__bridge void *)self) : NULL;
+    @synchronized (self) {
+        _presenceStore = _store;
+        md_store_controller_presence_visible(_presenceStore, _presenceVisible);
+    }
     return _store != NULL;
 }
 - (BOOL)openBinding:(MdAccountBinding *)binding directory:(NSString *)directory {
@@ -669,6 +686,12 @@ static const char *ApplyFipsDefaults(NSUserDefaults *defaults, MdManagedLaunch *
         if (md_store_controller_watch(_store, coordinate.UTF8String)) docs[coordinate] = ReadDoc(_store, coordinate);
     }
     book.documents = docs;
+    book.presenceEligible = md_store_controller_presence_eligible(_store);
+    MdPresenceObservation available[MD_PRESENCE_REFRESH_LIMIT];
+    size_t count = md_store_controller_presence_snapshot(_store, available);
+    NSMutableDictionary *presence = [NSMutableDictionary dictionaryWithCapacity:count];
+    for (size_t i = 0; i < count; ++i) presence[Text(available[i].key)] = @(available[i].issued);
+    book.presence = presence;
     json_t *recents = Parse(md_store_controller_recents(_store));
     [book project:recents];
     md_managed_store_discard_plaintext(recents);

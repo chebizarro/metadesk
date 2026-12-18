@@ -38,4 +38,12 @@ MdStoreResult md_store_controller_edit(MdStoreController *, const char *coordina
 MdStoreResult md_store_controller_flush(MdStoreController *, const char *coordinate);
 char *md_store_controller_recents(MdStoreController *);
 MdStoreResult md_store_controller_record(MdStoreController *, const char *, MdRecentOutcome);
+#define MD_PRESENCE_REFRESH_LIMIT 64
+typedef struct { char key[65]; int64_t issued; } MdPresenceObservation;
+/* Visibility, manual refresh and snapshot are safe from the UI thread while
+ * the owner holds the controller alive. */
+bool md_store_controller_presence_eligible(MdStoreController *);
+void md_store_controller_presence_visible(MdStoreController *, bool);
+void md_store_controller_presence_refresh(MdStoreController *);
+size_t md_store_controller_presence_snapshot(MdStoreController *, MdPresenceObservation out[MD_PRESENCE_REFRESH_LIMIT]);
 #endif

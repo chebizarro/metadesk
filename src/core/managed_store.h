@@ -28,6 +28,8 @@ typedef enum {
  * private application directory. The store holds an exclusive owner lock. */
 MdManagedStore *md_managed_store_open(MdAccountBinding *client, const char *state_directory);
 /* Host-role-only settings, separate from the client document store. */
+bool md_host_settings_private_presence(MdManagedStore *);
+bool md_host_settings_set_private_presence(MdManagedStore *, bool);
 bool md_host_settings_public_announcement(MdManagedStore *store);
 bool md_host_settings_set_public_announcement(MdManagedStore *store, bool enabled);
 

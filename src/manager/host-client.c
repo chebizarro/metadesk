@@ -55,6 +55,9 @@ gboolean md_manager_host_validate(const cJSON *j, GError **error) {
           strlen(md_manager_json_string(session,"session_id")) < 64))) goto invalid;
     if (cJSON_GetObjectItemCaseSensitive(j,"supported") && !uint_field(j,"supported",G_MAXUINT32)) goto invalid;
     const cJSON *host = cJSON_GetObjectItemCaseSensitive(j,"host");
+    if (cJSON_GetObjectItemCaseSensitive(host,"private_presence_revision") &&
+        (!uint_field(host,"private_presence_revision",9007199254740991.0) ||
+         !cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(host,"private_presence_enabled")))) return FALSE;
     if (cJSON_GetObjectItemCaseSensitive(host,"discovery_revision")) {
         const char *status = md_manager_json_string(host,"public_announcement_status");
         if (!uint_field(host,"discovery_revision",9007199254740991.0) ||
@@ -184,6 +187,20 @@ static gboolean apply(MdManagerHost *self, cJSON *j) {
         cJSON *host = cJSON_GetObjectItemCaseSensitive(next,"host");
         const cJSON *newest = new_access ? current : incoming;
         const char *fields[] = {"discovery_revision", "public_announcement_enabled", "public_announcement_status"};
+        if (host) for (size_t i = 0; i < G_N_ELEMENTS(fields); ++i) {
+            cJSON *value = cJSON_Duplicate(cJSON_GetObjectItemCaseSensitive(newest,fields[i]),TRUE);
+            if (value) {
+                cJSON_DeleteItemFromObjectCaseSensitive(host,fields[i]);
+                cJSON_AddItemToObject(host,fields[i],value);
+            }
+        }
+    }
+    guint64 p_rev = md_manager_json_uint(incoming,"private_presence_revision");
+    guint64 p_prev = md_manager_json_uint(current,"private_presence_revision");
+    if ((new_access && p_prev > p_rev) || (!new_access && p_rev > p_prev)) {
+        cJSON *host = cJSON_GetObjectItemCaseSensitive(next,"host");
+        const cJSON *newest = new_access ? current : incoming;
+        const char *fields[] = {"private_presence_revision", "private_presence_enabled", "private_presence_off_unsaved"};
         if (host) for (size_t i = 0; i < G_N_ELEMENTS(fields); ++i) {
             cJSON *value = cJSON_Duplicate(cJSON_GetObjectItemCaseSensitive(newest,fields[i]),TRUE);
             if (value) {
