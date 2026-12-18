@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 from urllib.parse import urlsplit
 
+from bundle_app import sign
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -27,6 +29,9 @@ def main():
         root = Path(temp)
         app = root / args.app.name
         shutil.copytree(args.app, app, symlinks=True)
+        for path in app.rglob('*'):
+            if path.is_symlink() and not path.resolve().is_relative_to(app):
+                raise SystemExit(f'scratch app contains an external symlink: {path}')
         resources = app / 'Contents/Resources'
         bundle = resources / 'cacert.pem'
         manifest = json.loads((resources / 'metadesk-bundle.json').read_text())
@@ -38,6 +43,9 @@ def main():
         subprocess.run(['/usr/bin/clang', '-Wall', '-Wextra', '-Werror',
                         str(Path(__file__).with_suffix('.c')), str(metadesk),
                         '-Wl,-rpath,@executable_path/../Frameworks', '-o', str(probe)], check=True)
+        # Re-sign rewritten Mach-O files and seal the probe into the scratch
+        # bundle. This is local ad-hoc signing, not the release signing step.
+        sign(app, '-', hardened=False, entitlements=None)
         env = {'PATH': '/usr/bin:/bin', 'HOME': temp, 'TMPDIR': temp,
                'DYLD_PRINT_LIBRARIES': '1'}
 
@@ -52,7 +60,8 @@ def main():
             ):
                 raise SystemExit(f'{label}: unexpected dyld closure (exit {result.returncode})\n{output}')
             if result.returncode != expected or (message and message not in output):
-                raise SystemExit(f'{label}: unexpected exit {result.returncode}\n{output}')
+                diagnostics = '\n'.join(line for line in output.splitlines() if not line.startswith('dyld['))
+                raise SystemExit(f'{label}: unexpected exit {result.returncode}\n{diagnostics}')
             print(f'{label}: exit {result.returncode}' + (f': {message}' if message else ''), flush=True)
 
         check('relocated bundle', 0, 'verified WSS upgrade')
@@ -68,11 +77,15 @@ def main():
                         '-nodes', '-subj', '/CN=Unrelated test root', '-days', '1',
                         '-keyout', str(root / 'fixture.key'), '-out', str(bundle)],
                        check=True, capture_output=True, env=env)
+        subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', str(app)],
+                       check=True, capture_output=True)
         check('relay certificate untrusted by replacement CA', 1, 'unable to get local issuer certificate')
         if args.https_discovery:
             check('HTTPS peer untrusted by replacement CA', 1,
                   'HTTPS discovery peer certificate verification failed', https)
         bundle.unlink()
+        subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', str(app)],
+                       check=True, capture_output=True)
         check('missing packaged CA', 1, 'reinstall the Metadesk app')
         if args.https_discovery:
             check('missing packaged CA for HTTPS', 1, 'reinstall the Metadesk app', https)

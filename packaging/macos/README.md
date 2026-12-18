@@ -41,7 +41,9 @@ check copies the app there and uses the relocated app's own libnostr and
 private TLS libraries to wait for a verified WebSocket upgrade. It does not
 use signer credentials or send Nostr messages. It also proves that a valid
 but unrelated CA and a missing CA are rejected, even with `SSL_CERT_FILE`
-pointing to the working PEM. No original app files are modified.
+pointing to the working PEM. The check ad-hoc signs only the scratch copy,
+so it also works with an unsigned local assembly. No original app files are
+modified and no release signing identity is used.
 
 ```sh
 python3 packaging/macos/check-relay-tls.py /path/to/Metadesk.app --scratch /path/to/scratch --https-discovery
