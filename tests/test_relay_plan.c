@@ -34,7 +34,6 @@ static void expect(const MdRelayPlan *p, size_t i, const char *url, MdRelaySourc
     CHECK(i < p->count);
     CHECK(!strcmp(p->target[i].url, url));
     CHECK(p->target[i].source == source);
-    CHECK(md_relay_target_check(&p->target[i], 0));
 }
 
 static void test_connection_budget(void) {
@@ -76,15 +75,13 @@ int main(void) {
         "wss://[::ffff:10.0.0.1]", "wss://user@8.8.8.8", "wss://8.8.8.8/#x",
         "wss://8.8.8.8:0", "wss://8.8.8.8:65536", "ws://8.8.8.8", "http://8.8.8.8"};
     for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); i++) {
-        MdRelayTarget t = {(char *)invalid[i], MD_RELAY_NIP05};
         CHECK(!md_relay_plan_add(&p, invalid[i], MD_RELAY_NIP05));
-        CHECK(!md_relay_target_check(&t, 0));
     }
-    MdRelayTarget expired = {"wss://8.8.8.8", MD_RELAY_NIP05};
-    CHECK(!md_relay_target_check(&expired, 1));
-    CHECK(md_relay_target_check(&expired, 0));
-    MdRelayTarget nat64 = {"wss://[64:ff9b::808:808]", MD_RELAY_NIP05};
-    CHECK(md_relay_target_check(&nat64, 0));
+    p.deadline_ns = 1;
+    CHECK(!md_relay_plan_add(&p, "wss://8.8.8.8", MD_RELAY_NIP05));
+    md_relay_plan_clear(&p);
+    CHECK(md_relay_plan_add(&p, "wss://[64:ff9b::808:808]", MD_RELAY_NIP05));
+    md_relay_plan_clear(&p);
     CHECK(md_relay_plan_add(&bootstrap, "ws://127.0.0.1:80/", MD_RELAY_CONFIGURED));
     CHECK(md_relay_plan_add(&bootstrap, "ws://127.0.0.1", MD_RELAY_CONFIGURED));
     CHECK(bootstrap.count == 1);

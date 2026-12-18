@@ -260,6 +260,8 @@ typedef struct {
 
 /* Open the manual client subscription once, from the controller worker. */
 bool md_nostr_presence_listen(MdNostr *);
+/* Explicit refresh/check only. Never called from automatic presence work. */
+void md_nostr_presence_reconnect_now(MdNostr *);
 bool md_nostr_presence_ready(MdNostr *);
 CancelContextResult md_nostr_publish_context(MdNostr *);
 bool md_nostr_presence_query(MdNostr *, const char *peer, const char *nonce, GoContext *,

@@ -41,7 +41,7 @@ class PresenceRelayPeer(Peer):
                 self.server.presence.append((event, getattr(self, 'identified', False)))
                 self.send(['OK', event['id'], True, ''])
                 # Ephemeral: not in the history dictionary. The actual
-                # filter, including an SDK recovery since, gates live delivery.
+                # subscription filter gates live delivery.
                 for peer in list(self.server.peers):
                     for sid, filters in peer.subs.items():
                         if any(matches(event, f) for f in filters):
@@ -109,9 +109,10 @@ def refire(binary, mode):
             peer.send(['CLOSED', sid, 'auth-required: fixture'])
             peer.send(['AUTH', 'presence-fixture'])
             assert relay.auths.get(timeout=10), 'fixture AUTH failed'
-        _, _, again = relay.requests.get(timeout=20)
+        recovered_peer, _, again = relay.requests.get(timeout=20)
         line(b'EOSE')
-        assert {k: v for k, v in again[0].items() if k != 'since'} == initial[0], again
+        assert (recovered_peer is peer) == (mode != 'reconnect')
+        assert again == initial, (initial, again)
         command(b'f')
         line(b'DELIVERED')
         print(f'{mode}: fresh two-day-backdated query reached the post-EOSE subscription')

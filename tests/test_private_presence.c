@@ -325,8 +325,8 @@ static int refire(const char *url) {
         nostr_filter_builder_new(), MD_PRIVATE_PRESENCE_KIND, -1), "p", pk));
     CHECK(filters && f && nostr_filters_add(filters, f));
     nostr_filter_free(f);
-    NostrPoolSubscription *sub = nostr_simple_pool_subscription_open(pool, &url, 1, filters,
-        false, delivery, boundary, pool);
+    NostrPoolSubscription *sub = nostr_simple_pool_subscription_open_full(pool, &url, 1, filters,
+        false, true, delivery, boundary, pool);
     nostr_filters_free(filters);
     CHECK(sub);
     nostr_simple_pool_start(pool);

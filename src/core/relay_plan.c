@@ -4,6 +4,8 @@
 #include <curl/curl.h>
 #include <nostr-event.h>
 #include <nostr-kinds.h>
+#include <nostr-relay.h>
+#include <nostr-simple-pool.h>
 #include <nostr/nip11/nip11.h>
 #include <nostr/nip17/nip17.h>
 #include <nostr/nip65/nip65.h>
@@ -64,12 +66,33 @@ static char *relay_url(const char *url, bool explicit, uint64_t deadline_ns) {
     return out;
 }
 
-bool md_relay_target_check(const MdRelayTarget *target, uint64_t deadline_ns) {
-    if (!deadline_ns) deadline_ns = md_monotonic_ns() + 10000000000ULL;
-    char *url = target ? relay_url(target->url, target->source == MD_RELAY_CONFIGURED, deadline_ns) : NULL;
-    bool valid = url != NULL;
-    free(url);
-    return valid;
+NostrRelay *md_relay_target_new(const MdRelayTarget *target) {
+    bool explicit = target->source == MD_RELAY_CONFIGURED || local_fixture(target->url);
+    return nostr_relay_new_with_dial_policy(NULL, target->url,
+        explicit ? NULL : &md_discovery_dial_policy, NULL);
+}
+
+NostrRelay *md_relay_session_register(NostrSimplePool *pool, const MdRelayTarget *target) {
+    static const NostrRelayReconnectPolicy policy = {
+        .initial_delay_ms = 500, .max_delay_ms = 15000, .jitter_percent = 25,
+        .ws_ping_seconds = 10, .ws_hangup_seconds = 25,
+    };
+    NostrRelay *relay = md_relay_target_new(target);
+    if (!relay || !nostr_relay_set_reconnect_policy(relay, &policy)) {
+        nostr_relay_free(relay);
+        return NULL;
+    }
+    /* Mixed provenance: install the individually constructed relay before
+     * any pool operation that could construct a legacy relay for this URL. */
+    nostr_simple_pool_add_relay(pool, relay);
+    pthread_mutex_lock(&pool->pool_mutex);
+    bool registered = false;
+    for (size_t i = 0; i < pool->relay_count; ++i)
+        if (pool->relays[i] == relay) { registered = true; break; }
+    pthread_mutex_unlock(&pool->pool_mutex);
+    if (registered) return relay;
+    nostr_relay_free(relay);
+    return NULL;
 }
 
 bool md_relay_plan_add(MdRelayPlan *plan, const char *url, MdRelaySource source) {

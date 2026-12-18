@@ -309,7 +309,13 @@ void md_store_controller_presence_visible(MdStoreController *c, bool visible) {
 
 void md_store_controller_presence_refresh(MdStoreController *c) {
     if (!md_store_controller_presence_eligible(c)) return;
-    presence_boundary(true, c);
+    pthread_mutex_lock(&c->mu);
+    if (c->presence_visible) {
+        md_nostr_presence_reconnect_now(c->presence_bridge);
+        c->presence_refresh = true;
+        pthread_cond_broadcast(&c->cv);
+    }
+    pthread_mutex_unlock(&c->mu);
 }
 
 bool md_store_controller_presence_check(MdStoreController *c, const char *key) {
@@ -338,6 +344,7 @@ bool md_store_controller_presence_check(MdStoreController *c, const char *key) {
         }
         if (row && row->pending <= now && row->requested_until <= now) {
             row->requested_until = now + MD_PRESENCE_QUERY_TTL * UINT64_C(1000000000);
+            md_nostr_presence_reconnect_now(c->presence_bridge);
             accepted = true;
             pthread_cond_broadcast(&c->cv);
         }

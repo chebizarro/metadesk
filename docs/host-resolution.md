@@ -70,15 +70,16 @@ an ACL or host inbox connection. Peer-only reply routes do not receive host
 AUTH signatures. One positive publish `OK` is not a quorum or a guarantee of
 cross-relay replication.
 
-Automatic relay URLs must use `wss://` and pass a public-address check at
-selection and again just before pool admission. The check and the nostrc
-dial/reconnect resolve DNS independently: dial-time address pinning is not yet
-available and **this is not rebinding-proof**
-(`md-dc2m`). In the time-of-check/time-of-use window a private address can
-receive a connection attempt; verified TLS prevents a WebSocket session if
-that address cannot present a matching certificate. An operator can explicitly
-configure local and `ws://` relays; plaintext use is flagged. Metadata can
-assign a role to an exact operator-approved URL without widening that approval.
-The proposed faster nostrc relay reconnect policy and the dependency update
-needed to use it are not available. Client session retry is separate from SDK
-WebSocket reconnect.
+Automatic relay URLs (including kind-10050, NIP-65 and address hints) must use
+`wss://` and pass a public-address check at selection. Every dial, including
+reconnect, resolves again and rejects the entire answer if any address is not
+public. The relay connects directly to a checked numeric address without a
+proxy or redirect and verifies TLS against the original hostname. An operator
+can explicitly configure local and `ws://` relays; plaintext use is flagged.
+Metadata can assign a role to an exact operator-approved URL without widening
+that approval.
+
+Persistent bridge relays use a 500 ms initial reconnect delay with 25% jitter
+and a 15 s cap after jitter. WebSocket idle ping and hangup are 10 s and 25 s.
+Client session retry and relay-imposed AUTH and rate-limit recovery are separate
+from WebSocket reconnect backoff.
