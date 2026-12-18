@@ -60,6 +60,16 @@ gboolean md_manager_host_validate(const cJSON *j, GError **error) {
         for (other=q->next; other; other=other->next)
             if (!strcmp(md_manager_json_string(q,"request_id"),md_manager_json_string(other,"request_id"))) goto invalid;
     }
+    const cJSON *denies = cJSON_GetObjectItemCaseSensitive(j,"locally_denied");
+    const cJSON *unreadable = cJSON_GetObjectItemCaseSensitive(j,"local_deny_unreadable");
+    if (denies || unreadable) {
+        if (!cJSON_IsBool(unreadable) || !cJSON_IsArray(denies) || cJSON_GetArraySize(denies) > 256) goto invalid;
+        cJSON_ArrayForEach(q,denies) {
+            if (!hex_field(q,"peer",64) || !cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(q,"removal_unconfirmed"))) goto invalid;
+            for (other=q->next; other; other=other->next)
+                if (!strcmp(md_manager_json_string(q,"peer"),md_manager_json_string(other,"peer"))) goto invalid;
+        }
+    }
     const cJSON *clients = cJSON_GetObjectItemCaseSensitive(j,"clients");
     if (clients) {
         if (!cJSON_IsArray(clients) || !uint_field(j,"policy_version",9007199254740991.0) ||
@@ -172,7 +182,7 @@ static void read_done(GObject *source, GAsyncResult *result, gpointer data) {
     if (size<=0) { failed(self,"Host disconnected — no approval authority is available"); operation_free(op); return; }
     for (gssize i=0;i<size;++i) {
         char ch=op->bytes[i];
-        if (!ch || self->line->len>=8192) { failed(self,"Invalid or oversized host management frame"); break; }
+        if (!ch || self->line->len>=MD_MANAGEMENT_REPLY_MAX) { failed(self,"Invalid or oversized host management frame"); break; }
         if (ch!='\n') { g_string_append_c(self->line,ch); continue; }
         cJSON *j=cJSON_ParseWithOpts(self->line->str,NULL,TRUE);
         g_string_truncate(self->line,0);
@@ -249,7 +259,13 @@ static void command_done(GObject *source,GAsyncResult *result,gpointer data) {
             if (strcmp(md_manager_json_string(op->command,"method"),"access.list")) status(self,"Connected to the local host");
         }
         else {
-            g_autofree char *message=g_strdup_printf("Not completed: %s. Review current state before retrying; a policy publication may already be durable.",md_manager_json_string(j,"error"));
+            const char *error=md_manager_json_string(j,"error"), *detail=NULL;
+            if (!strcmp(error,"removed_here_unconfirmed")) detail="Removed here; removal not confirmed on relays.";
+            else if (!strcmp(error,"removed_here_not_durable")) detail="Removed here for now; the host couldn’t confirm it will stay removed after restart.";
+            else if (!strcmp(error,"local_reallow_write_failed")) detail="The client is still blocked here. The host couldn’t save the change.";
+            else if (!strcmp(error,"local_deny_limit")) detail="The local removal list is full. No new removal was made.";
+            g_autofree char *message=detail?g_strdup_printf("Not completed: %s",detail):
+                g_strdup_printf("Not completed: %s. Review current state before retrying; a policy publication may already be durable.",error);
             status(self,message);
         }
         changed(self);

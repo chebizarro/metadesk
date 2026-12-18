@@ -197,12 +197,25 @@ const char *md_nostr_dm_result_name(MdNostrDmResult result);
 typedef struct {
     uint64_t version;
     bool loaded;
+    bool local_change; /* Reproject the overlay without changing the remote version. */
     uint32_t (*grant)(const void *policy, const char *peer);
     const void *policy;
 } MdNostrAclView;
 typedef void (*MdNostrAclVisit)(const MdNostrAclView *, void *);
 
 int md_nostr_with_host_acl(MdNostr *n, MdNostrAclVisit visit, void *data);
+
+typedef struct MdLocalDeny MdLocalDeny;
+typedef enum {
+    MD_LOCAL_DENY_OK, MD_LOCAL_DENY_CONFLICT, MD_LOCAL_DENY_UNAVAILABLE,
+    MD_LOCAL_DENY_LIMIT, MD_LOCAL_DENY_IO, MD_LOCAL_DENY_UNREADABLE
+} MdLocalDenyResult;
+/* The fence runs under allowlist_mu and may only check the access revision. */
+MdLocalDenyResult md_nostr_local_revoke(MdNostr *, const char *peer, const uint64_t *version,
+                                      bool (*fence)(void *), void *);
+/* Call only after a successful explicit nonzero access.set. */
+MdLocalDenyResult md_nostr_local_reallow(MdNostr *, const char *peer);
+bool md_nostr_local_deny_snapshot(MdNostr *, MdLocalDeny *);
 int md_nostr_allowlist_add_committed(MdNostr *n, const char *peer, const char *caps,
                                      MdNostrAclVisit commit, void *data);
 

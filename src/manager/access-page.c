@@ -100,7 +100,7 @@ typedef struct {
     MdManagerHost *host;
     cJSON *command;
     GtkCheckButton *checks[5];
-    gboolean policy;
+    gboolean policy, reallow;
     GtkCheckButton *remember;
     gboolean valid;
 } Decision;
@@ -116,13 +116,14 @@ static guint32 selected(Decision *d) {
 static void selection_changed(GtkCheckButton *button,gpointer data) {
     (void)button; AdwAlertDialog *dialog=data;
     Decision *d=g_object_get_data(G_OBJECT(dialog),"decision");
-    adw_alert_dialog_set_response_enabled(dialog,"once",d->valid && selected(d)!=0);
+    adw_alert_dialog_set_response_enabled(dialog,d->reallow?"save":"once",d->valid && selected(d)!=0);
 
 }
 static void response(AdwAlertDialog *dialog,const char *name,gpointer data) {
     (void)dialog; Decision *d=data;
     if (!strcmp(name,"cancel") || !d->valid) return;
     if (d->policy) {
+        if (d->reallow && !selected(d)) return;
         if (!strcmp(name,"revoke")) cJSON_SetValuestring(cJSON_GetObjectItemCaseSensitive(d->command,"method"),"access.remove");
         else cJSON_AddNumberToObject(d->command,"caps",selected(d));
     } else if (strcmp(name,"kick")) {
@@ -144,9 +145,10 @@ static void review(MdManagerAccess *self,const cJSON *item,gboolean policy,gbool
     const cJSON *snapshot=md_manager_host_snapshot(self->host);
     if (adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(self->window))) return;
     if (!snapshot || !md_manager_host_ready(self->host) || md_manager_host_busy(self->host)) return;
-    AdwDialog *dialog=adw_alert_dialog_new(kick?"End This Session?":policy?"Client Access":"Review Access Request",NULL);
+    gboolean reallow=policy && cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(item,"removal_unconfirmed"));
+    AdwDialog *dialog=adw_alert_dialog_new(kick?"End This Session?":reallow?"Allow This Client Again?":policy?"Client Access":"Review Access Request",NULL);
     AdwAlertDialog *alert=ADW_ALERT_DIALOG(dialog);
-    Decision *d=g_new0(Decision,1); d->host=g_object_ref(self->host); d->policy=policy; d->valid=TRUE;
+    Decision *d=g_new0(Decision,1); d->host=g_object_ref(self->host); d->policy=policy; d->reallow=reallow; d->valid=TRUE;
     d->command=md_manager_host_mutation(snapshot,kick?"session.kick":policy?"access.set":"requests.decide");
     cJSON_AddStringToObject(d->command,kick?"session_id":policy?"peer":"request_id",md_manager_json_string(item,kick?"session_id":policy?"peer":"request_id"));
     if (policy) cJSON_AddNumberToObject(d->command,"policy_version",(double)md_manager_json_uint(md_manager_host_policy(self->host),"policy_version"));
@@ -166,11 +168,11 @@ static void review(MdManagerAccess *self,const cJSON *item,gboolean policy,gbool
                 md_manager_json_string(item,"request_id"),caps,expires);
             gtk_box_append(GTK_BOX(box),label(detail));
         }
-        gtk_box_append(GTK_BOX(box),label(policy?"Save replaces the exact grant and ends any current session. Revoke removes the remembered client and ends its session. No permissions are implied by another permission.":
+        gtk_box_append(GTK_BOX(box),label(reallow?"Select the permissions to restore. This removes the local block and saves the selected permissions in the host’s private allowlist.":policy?"Save replaces the exact grant. Revoke blocks this client on this host immediately and asks the relays to remove its remembered access.":
             "Select exact permissions. Accessibility actions need both the tree and input permissions. Remember saves only this selection in the host’s private allowlist."));
         static const char *names[]={"_Video","_Accessibility tree","_Input","_Monitor selection","_Clipboard"};
         guint32 current=0;
-        if (policy) {
+        if (policy && !reallow) {
             editable=md_nostr_parse_caps(md_manager_json_string(item,"caps"),&current)==0;
             if (!editable) gtk_box_append(GTK_BOX(box),label("This manager cannot edit unknown permissions. Revoke Access is still available."));
         }
@@ -190,7 +192,11 @@ static void review(MdManagerAccess *self,const cJSON *item,gboolean policy,gbool
     adw_alert_dialog_add_response(alert,"cancel","_Cancel");
     adw_alert_dialog_set_close_response(alert,"cancel"); adw_alert_dialog_set_default_response(alert,"cancel");
     if (kick) { adw_alert_dialog_add_response(alert,"kick","_End Session"); adw_alert_dialog_set_response_appearance(alert,"kick",ADW_RESPONSE_DESTRUCTIVE); }
-    else if (policy) {
+    else if (reallow) {
+        adw_alert_dialog_add_response(alert,"save","_Allow Again");
+        adw_alert_dialog_set_response_enabled(alert,"save",FALSE);
+        for (guint i=0;i<G_N_ELEMENTS(d->checks);++i) g_signal_connect_object(d->checks[i],"toggled",G_CALLBACK(selection_changed),alert,0);
+    } else if (policy) {
         adw_alert_dialog_add_responses(alert,"revoke","_Revoke Access","save","_Save",NULL);
         adw_alert_dialog_set_response_appearance(alert,"revoke",ADW_RESPONSE_DESTRUCTIVE);
         adw_alert_dialog_set_response_enabled(alert,"save",editable);
@@ -221,7 +227,11 @@ static void sync_dialog(MdManagerAccess *self) {
                 md_manager_json_uint(q,"expires_at")>(guint64)time(NULL)) pending=TRUE;
         current &= pending;
     }
-    if (d->policy) current &= md_manager_json_uint(d->command,"policy_version")==md_manager_json_uint(md_manager_host_policy(self->host),"policy_version");
+    if (d->policy) {
+        const cJSON *policy=md_manager_host_policy(self->host);
+        current &= cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(policy,"policy_available")) &&
+            md_manager_json_uint(d->command,"policy_version")==md_manager_json_uint(policy,"policy_version");
+    }
     if (current) return;
     d->valid=FALSE;
     const char *responses[]={"once","deny","save","revoke","kick"};
@@ -237,7 +247,8 @@ static void review_clicked(GtkButton *button,gpointer data) {
 static void add_item(MdManagerAccess *self,GtkListBox *list,const cJSON *item,const char *detail,gboolean policy,gboolean kick,gboolean enabled) {
     const char *peer=md_manager_json_string(item,"peer");
     g_autofree char *title=g_strdup_printf("%.8s…%.8s",peer,peer+56);
-    GtkWidget *w=row(title,detail), *button=gtk_button_new_with_mnemonic(kick?"_End Session…":policy?"_Edit Access…":"_Review…");
+    gboolean reallow=cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(item,"removal_unconfirmed"));
+    GtkWidget *w=row(title,detail), *button=gtk_button_new_with_mnemonic(kick?"_End Session…":reallow?"_Allow Again…":policy?"_Edit Access…":"_Review…");
     gtk_widget_set_valign(button,GTK_ALIGN_CENTER); gtk_widget_set_sensitive(button,enabled);
     g_object_set_data_full(G_OBJECT(button),"item",cJSON_Duplicate(item,TRUE),(GDestroyNotify)cJSON_Delete);
     g_object_set_data(G_OBJECT(button),"policy",GINT_TO_POINTER(policy)); g_object_set_data(G_OBJECT(button),"kick",GINT_TO_POINTER(kick));
@@ -259,15 +270,27 @@ static void render(MdManagerAccess *self) {
         add_item(self,self->requests,q,detail,FALSE,FALSE,enabled&&!strcmp(md_manager_json_string(q,"state"),"pending"));
     }
     if (!gtk_widget_get_first_child(GTK_WIDGET(self->requests))) gtk_list_box_append(self->requests,row(snapshot?"No Pending Requests":"Requests Unavailable",snapshot?"Only authenticated, unexpired requests appear here":"Connect to a running host to review requests"));
+    const cJSON *denies=cJSON_GetObjectItemCaseSensitive(snapshot,"locally_denied"), *d;
+    gboolean available=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(policy,"policy_available"));
+    gboolean unreadable=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(snapshot,"local_deny_unreadable"));
+    if (unreadable) gtk_list_box_append(self->clients,row("Local Access Settings Unavailable",
+        "Remembered clients are blocked. Repair the host’s local access settings and restart the host."));
+    cJSON_ArrayForEach(d,denies) {
+        gboolean unconfirmed=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(d,"removal_unconfirmed"));
+        add_item(self,self->clients,d,unconfirmed?"Removed here; removal not confirmed on relays":"Local block remains on this host",
+            TRUE,FALSE,enabled&&available&&!unreadable);
+    }
     cJSON_ArrayForEach(q,cJSON_GetObjectItemCaseSensitive(policy,"clients")) {
+        gboolean denied=FALSE;
+        cJSON_ArrayForEach(d,denies) if (!strcmp(md_manager_json_string(d,"peer"),md_manager_json_string(q,"peer"))) denied=TRUE;
+        if (denied) continue;
         gboolean legacy=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(q,"review_required"));
         guint32 bits;
         gboolean known=md_nostr_parse_caps(md_manager_json_string(q,"caps"),&bits)==0;
         g_autofree char *detail=g_strdup_printf("%s%s",md_manager_json_string(q,"caps"),legacy?" · Legacy policy — migrate with the host CLI":!known?" · Unknown permissions — update the manager to edit":"");
-        add_item(self,self->clients,q,detail,TRUE,FALSE,enabled&&!legacy);
+        add_item(self,self->clients,q,detail,TRUE,FALSE,enabled&&available&&!legacy&&!unreadable);
     }
     if (!gtk_widget_get_first_child(GTK_WIDGET(self->clients))) {
-        gboolean available=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(policy,"policy_available"));
         gtk_list_box_append(self->clients,row(available?"No Remembered Clients":"Private Policy Unavailable",available?"Use Approve and Remember for an incoming request":"The host must load its private policy before access can be edited"));
     }
     const cJSON *session=cJSON_GetObjectItemCaseSensitive(snapshot,"session");
@@ -324,7 +347,7 @@ MdManagerAccess *md_manager_access_new(GtkWindow *window,GtkStack *pages) {
     GtkWidget *button=gtk_button_new_with_mnemonic("_Connect to Host"); gtk_widget_set_halign(button,GTK_ALIGN_END);
     g_signal_connect_object(button,"clicked",G_CALLBACK(connect_clicked),self,0); adw_preferences_group_add(ADW_PREFERENCES_GROUP(g),button); gtk_box_append(GTK_BOX(box),g);
     group(box,"Pending Requests","Review the full public key and exact permissions. Notification activation only opens this request.",&self->requests);
-    group(box,"Remembered Clients","Private host policy. Edits replace exact permissions and end the client’s current session. Refresh to reconcile external policy changes.",&self->clients);
+    group(box,"Remembered Clients","Manage private permissions and clients removed on this host.",&self->clients);
     button=gtk_button_new_with_mnemonic("_Refresh Private Policy"); gtk_widget_set_halign(button,GTK_ALIGN_END);
     g_signal_connect_object(button,"clicked",G_CALLBACK(refresh_clicked),self,0); gtk_box_append(GTK_BOX(box),button);
     page(self,"Activity",&self->activity_connection,&box);

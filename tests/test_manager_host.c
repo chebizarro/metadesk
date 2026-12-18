@@ -1,4 +1,5 @@
 #include "host-client.h"
+#include "management_ipc.h"
 #include "md_test.h"
 #include <time.h>
 #include "manager_fake_host.h"
@@ -21,6 +22,12 @@ static gpointer release_last_reference(gpointer object) {
     g_object_unref(object);
     return NULL;
 }
+typedef struct { gboolean done, ok; } WriteReceipt;
+static void wrote(GObject *source,GAsyncResult *result,gpointer data) {
+    WriteReceipt *receipt=data;
+    receipt->ok=g_output_stream_write_all_finish(G_OUTPUT_STREAM(source),result,NULL,NULL);
+    receipt->done=TRUE;
+}
 int main(void) {
     /* Force worker-thread finalization. Joining it must not update main-context
      * state; only dispatching the explicit receipt may complete the wait. */
@@ -41,6 +48,12 @@ int main(void) {
     MD_CHECK(!md_manager_host_validate(j,&error)); g_clear_error(&error); cJSON_Delete(j);
     j=cJSON_Parse("{\"v\":1,\"v\":1}"); MD_CHECK(!md_manager_host_validate(j,&error)); g_clear_error(&error); cJSON_Delete(j);
     ManagerFakeHost fake; fake_start(&fake);
+#ifdef __APPLE__
+    /* On macOS /tmp is an alias; production accepts only canonical parents. */
+    char *canonical=realpath(fake.path,NULL);
+    if (!canonical) { fake_stop(&fake); return 1; }
+    g_free(fake.path); fake.path=g_strdup(canonical); free(canonical);
+#endif
     g_autoptr(MdManagerHost) host=md_manager_host_new();
     md_manager_host_connect(host,fake.path);
     MANAGER_WAIT(md_manager_host_policy(host)&&!md_manager_host_busy(host));
@@ -68,10 +81,35 @@ int main(void) {
     fake.wrong_version=FALSE;
     md_manager_host_connect(host,fake.path);
     MANAGER_WAIT(md_manager_host_policy(host)&&!md_manager_host_busy(host));
-    // The client has a fixed-size framing buffer, even without a terminating LF.
-    char oversized[8194]; memset(oversized,'x',sizeof(oversized)); gsize written=0;
-    MD_CHECK(g_output_stream_write_all(g_io_stream_get_output_stream(G_IO_STREAM(fake.subscriber)),oversized,sizeof(oversized),&written,NULL,NULL));
-    MANAGER_WAIT(!md_manager_host_ready(host));
+    j=fake_snapshot(7,FALSE);
+    cJSON_SetValuestring(cJSON_GetObjectItemCaseSensitive(j,"generation"),
+        md_manager_json_string(md_manager_host_snapshot(host),"generation"));
+    cJSON_AddBoolToObject(j,"local_deny_unreadable",FALSE);
+    cJSON *denies=cJSON_AddArrayToObject(j,"locally_denied");
+    for (unsigned i=0;i<256;++i) {
+        char peer[65]; g_snprintf(peer,sizeof(peer),"%064x",i);
+        cJSON *row=cJSON_CreateObject();
+        cJSON_AddStringToObject(row,"peer",peer);
+        cJSON_AddBoolToObject(row,"removal_unconfirmed",TRUE);
+        cJSON_AddItemToArray(denies,row);
+    }
+    g_autofree char *frame=cJSON_PrintUnformatted(j);
+    cJSON_Delete(j);
+    gsize len=strlen(frame); frame[len]='\n';
+    GOutputStream *stream=g_io_stream_get_output_stream(G_IO_STREAM(fake.subscriber));
+    WriteReceipt receipt={0};
+    /* A full snapshot can exceed the socket buffer. Let the main context
+     * consume it while the write is outstanding. */
+    g_output_stream_write_all_async(stream,frame,len+1,G_PRIORITY_DEFAULT,NULL,wrote,&receipt);
+    MANAGER_WAIT(receipt.done);
+    MD_CHECK(receipt.ok);
+    MANAGER_WAIT(md_manager_json_uint(md_manager_host_snapshot(host),"revision")==7);
+    MD_CHECK(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(md_manager_host_snapshot(host),"locally_denied"))==256);
+    // The client still rejects an oversized frame without a terminating LF.
+    char oversized[MD_MANAGEMENT_REPLY_MAX+2]; memset(oversized,'x',sizeof(oversized));
+    receipt=(WriteReceipt){0};
+    g_output_stream_write_all_async(stream,oversized,sizeof(oversized),G_PRIORITY_DEFAULT,NULL,wrote,&receipt);
+    MANAGER_WAIT(receipt.done && !md_manager_host_ready(host));
     MD_CHECK(strstr(md_manager_host_status(host),"oversized"));
     md_manager_host_connect(host,fake.path);
     MANAGER_WAIT(md_manager_host_policy(host)&&!md_manager_host_busy(host));

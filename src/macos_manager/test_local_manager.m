@@ -34,6 +34,17 @@ static int Decisions(void) {
     CHECK(!MDPolicyCaps(@"input,video",&bits) && !MDPolicyCaps(@"video,unknown",&bits));
     CHECK([MDAccessCaps(1u<<30) containsString:@"Unknown"]);
     CHECK(!MDParseHostFrame([@"{\"v\":1,\"v\":1}" dataUsingEncoding:NSUTF8StringEncoding]));
+    NSDictionary *local = @{ @"peer":@KEY, @"removal_unconfirmed":@YES };
+    NSMutableDictionary *raw = [s mutableCopy];
+    [raw addEntriesFromDictionary:@{ @"v":@1, @"session":NSNull.null, @"locally_denied":@[local], @"local_deny_unreadable":@NO,
+                                     @"clients":@[], @"policy_available":@YES, @"policy_version":@9 }];
+    NSDictionary *parsed = MDParseHostFrame([NSJSONSerialization dataWithJSONObject:raw options:0 error:NULL]);
+    CHECK([parsed[@"locally_denied"] isEqual:@[local]]);
+    NSDictionary *restore = MDPolicyCommand(parsed,parsed,local,MD_CAP_VIDEO,NO,nil);
+    CHECK([restore[@"method"] isEqual:@"access.set"] && [restore[@"peer"] isEqual:@KEY] && [restore[@"policy_version"] isEqual:@9]);
+    CHECK(!MDPolicyCommand(parsed,parsed,local,0,NO,nil));
+    raw[@"locally_denied"] = @[local,local];
+    CHECK(!MDParseHostFrame([NSJSONSerialization dataWithJSONObject:raw options:0 error:NULL]));
     return md_test_report();
 }
 
