@@ -1334,6 +1334,10 @@ test_fips_embed = executable('test_fips_embed',
   dependencies : [dep_metadesk, dep_threads],
 )
 test('FIPS embedded node stream', test_fips_embed, timeout : 60, is_parallel : false)
+# Native multicast needs a usable LAN interface and may need OS permission.
+# Opt in with MD_TEST_NATIVE_LAN=1; this gate never substitutes a fixture.
+test('FIPS native LAN snapshot and exact-peer dial', test_fips_embed,
+  args : ['lan-opt-in'], timeout : 60, is_parallel : false)
 test_fips_node_key = executable('test_fips_node_key', files('tests/test_fips_node_key.c'),
   dependencies : [dep_metadesk, dep_threads])
 test('FIPS embedded node key storage', test_fips_node_key)

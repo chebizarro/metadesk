@@ -13,6 +13,7 @@
 #include "fips_embed.h"
 #include "md_socket.h"
 #include "md_test.h"
+#include "md_time.h"
 #include "packet.h"
 
 #include <errno.h>
@@ -79,13 +80,43 @@ static int free_udp_port(void) {
 
 /* ── client process ──────────────────────────────────────────── */
 
+static int browse_for_host(const char *host, MdFipsLanSnapshot *hints) {
+    MdFipsEmbed *browser = md_fips_embed_lan_browser();
+    if (!browser) return errno;
+    int r = ETIMEDOUT;
+    MdPollFd fd = {.fd = md_fips_embed_lan_fd(browser), .events = POLLIN};
+    int64_t deadline = md_now_ms() + 8000;
+    while (md_now_ms() < deadline) {
+        r = md_fips_embed_lan_read(browser, hints);
+        if (r) break;
+        for (size_t i = 0; i < hints->count; ++i) {
+            if (!strcmp(host, hints->nodes[i].npub) && hints->nodes[i].count) goto out;
+        }
+        r = ETIMEDOUT;
+        int64_t now = md_now_ms();
+        if (now >= deadline || md_socket_poll(&fd, 1, (int)(deadline - now)) <= 0) break;
+    }
+out:
+    md_fips_embed_stop(browser);
+    return r;
+}
+
 static int run_client(const char *host_npub, const char *udp_port, const char *pin) {
+    bool lan = !strcmp(udp_port, "lan");
+    MdFipsLanSnapshot hints;
+    if (lan) {
+        int r = browse_for_host(host_npub, &hints);
+        if (r) { fprintf(stderr, "client: LAN snapshot: %s\n", strerror(r)); return 1; }
+        fprintf(stderr, "client: exact host found in native LAN snapshot\n");
+    }
     char yaml[512], err[256];
     snprintf(yaml, sizeof(yaml),
              "transports:\n  udp: {bind_addr: '127.0.0.1:0'}\n"
              "peers:\n  - npub: '%s'\n    addresses: [{transport: udp, addr: '127.0.0.1:%s'}]\n",
              host_npub, udp_port);
-    MdFipsEmbedConfig cfg = { .yaml = yaml };
+    /* In LAN mode the mesh has neither mDNS nor a configured peer. Its only
+     * route can come from the explicit dial using the report-only copy. */
+    MdFipsEmbedConfig cfg = { .yaml = lan ? "transports:\n  udp: {bind_addr: '0.0.0.0:0'}\n" : yaml };
     MdFipsEmbed *node = md_fips_embed_start(&cfg, err, sizeof(err));
     if (!node) { fprintf(stderr, "client: start: %s\n", err); return 1; }
 
@@ -93,6 +124,25 @@ static int run_client(const char *host_npub, const char *udp_port, const char *p
     MdStream *s = NULL;
     uint8_t *expect = malloc(PAYLOAD_LEN), *got = NULL;
     MdFipsPeerReadiness ready;
+    if (lan) {
+        char own[MD_FIPS_EMBED_NPUB_MAX];
+        if (md_fips_embed_identity(node, own, NULL) ||
+            md_fips_embed_lan_dial(node, own, &hints) != ENOENT) {
+            fprintf(stderr, "client: a nonmatching key must not select a LAN endpoint\n");
+            goto out;
+        }
+        MdFipsLanSnapshot off_link = {.count = 1};
+        strcpy(off_link.nodes[0].npub, host_npub);
+        off_link.nodes[0].count = 1;
+        off_link.nodes[0].endpoints[0] = (MdFipsLanEndpoint){
+            .address = {127, 0, 0, 1}, .address_len = 4, .port = 9};
+        if (md_fips_embed_lan_dial(node, host_npub, &off_link) != ENOENT) {
+            fprintf(stderr, "client: exact key must not select an off-link endpoint\n");
+            goto out;
+        }
+        int r = md_fips_embed_lan_dial(node, host_npub, &hints);
+        if (r) { fprintf(stderr, "client: exact LAN dial: %s\n", strerror(r)); goto out; }
+    }
     if (md_fips_embed_wait_peer_ready(node, host_npub, WAIT_MS, &ready) != MD_FIPS_PEER_READY) {
         fprintf(stderr, "client: host route not ready: %s\n", ready.detail);
         goto out;
@@ -180,13 +230,21 @@ static void test_invalid_arguments(void) {
     MD_CHECK(strlen(md_fips_rendezvous_describe(&m, tiny, sizeof(tiny))) == 7);
     MD_CHECK(md_fips_rendezvous_describe(NULL, text, sizeof(text))[0] != '\0');
     md_fips_embed_stop(NULL);
+    if (!md_fips_embed_lan_supported()) {
+        MdFipsLanSnapshot snap = {.generation = 42};
+        MD_CHECK(md_fips_embed_lan_browser() == NULL && errno == ENOTSUP);
+        MD_CHECK(md_fips_embed_lan_read(NULL, &snap) == ENOTSUP && snap.generation == 42);
+        MD_CHECK(md_fips_embed_lan_dial(NULL, "npub1x", NULL) == ENOTSUP);
+    }
 }
 
-static void test_two_process_session(const char *self) {
-    int udp_port = free_udp_port();
-    MD_CHECK(udp_port > 0);
-    char yaml[128], err[256], port_arg[16];
-    snprintf(yaml, sizeof(yaml), "transports:\n  udp: {bind_addr: '127.0.0.1:%d'}\n", udp_port);
+static void test_two_process_session(const char *self, bool lan) {
+    int udp_port = lan ? 0 : free_udp_port();
+    MD_CHECK(lan || udp_port > 0);
+    char yaml[160], err[256], port_arg[16];
+    snprintf(yaml, sizeof(yaml), "%stransports:\n  udp: {bind_addr: '%s:%d'}\n",
+             lan ? "node: {rendezvous: {lan: {enabled: true}}}\n" : "",
+             lan ? "0.0.0.0" : "127.0.0.1", udp_port);
     snprintf(port_arg, sizeof(port_arg), "%d", udp_port);
 
     MdFipsEmbedConfig cfg = { .yaml = yaml };
@@ -225,7 +283,7 @@ static void test_two_process_session(const char *self) {
     MD_CHECK(md_fips_embed_listen(node, STREAM_PORT, &tls) == NULL);
 
     /* A fixed argv[0]: _spawnv does not quote, and the path may hold spaces. */
-    char *argv[] = { "test_fips_embed", "client", npub, port_arg, pin, NULL };
+    char *argv[] = { "test_fips_embed", "client", npub, lan ? "lan" : port_arg, pin, NULL };
     ChildProc child = srv ? spawn_client(self, argv) : -1;
     MD_CHECK(child != -1);
 
@@ -264,6 +322,12 @@ int main(int argc, char **argv) {
     if (argc == 5 && strcmp(argv[1], "client") == 0)
         return run_client(argv[2], argv[3], argv[4]);
 
+    bool opt_in = argc == 2 && !strcmp(argv[1], "lan-opt-in");
+    const char *native = getenv("MD_TEST_NATIVE_LAN");
+    if (opt_in && (!native || strcmp(native, "1"))) {
+        puts("SKIP: set MD_TEST_NATIVE_LAN=1 for native multicast");
+        return 77;
+    }
     test_invalid_arguments();
     if (!md_fips_embed_supported()) {
         MdFipsEmbedConfig cfg = { .yaml = "transports: {}\n" };
@@ -274,6 +338,15 @@ int main(int argc, char **argv) {
         printf("SKIP: built without the embedded FIPS node\n");
         return 77;
     }
-    test_two_process_session(argv[0]);
+    bool lan = opt_in || (argc == 2 && !strcmp(argv[1], "lan"));
+    if (lan) {
+        MdFipsEmbed *browser = md_fips_embed_lan_browser();
+        if (!browser && errno == ENOTSUP) return 77;
+        MD_CHECK(browser != NULL);
+        if (!browser) { perror("LAN browser"); return md_test_report(); }
+        MD_CHECK(md_fips_embed_identity(browser, NULL, NULL) == -1);
+        md_fips_embed_stop(browser);
+    }
+    test_two_process_session(argv[0], lan);
     return md_test_report();
 }

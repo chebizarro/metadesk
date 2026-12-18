@@ -6,6 +6,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <stdatomic.h>
 #include "host_presence.h"
+#include "fips_embed.h"
 
 static NSTextField *Field(NSString *placeholder, NSString *value) {
     NSTextField *field = MDKeyField(placeholder, placeholder);
@@ -275,8 +276,11 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     _presenceControls = MDRow(@[refreshAvailability, MDNote(
         @"Relays can see recipient keys, timing, and approximate size. This can reveal how many hosts you saved and when the Manager is in use.")]);
     NSStackView *stack = nil;
-    _content = MDPage(@[_banner, connect, _message, _connectionRow, _rotation, MDSeparator(), header, syncRow, _issueRow,
-                        _presenceControls, list, _details, _noSelection, hostActions], &stack);
+    NSMutableArray<NSView *> *content = [@[_banner, connect, _message, _connectionRow, _rotation,
+                                         MDSeparator(), header, syncRow, _issueRow, _presenceControls] mutableCopy];
+    if (!md_fips_embed_lan_supported()) [content addObject:MDNote(@MD_FIPS_LAN_UNAVAILABLE)];
+    [content addObjectsFromArray:@[list, _details, _noSelection, hostActions]];
+    _content = MDPage(content, &stack);
     [stack setCustomSpacing:MDGroupSpacing afterView:_banner];
     [stack setCustomSpacing:MDGroupSpacing afterView:_rotation];
     [stack setCustomSpacing:MDGroupSpacing afterView:stack.arrangedSubviews[5]];

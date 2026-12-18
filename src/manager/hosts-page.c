@@ -6,6 +6,7 @@
 #include "launch.h"
 #include "managed_store_controller.h"
 #include "host_presence.h"
+#include "fips_embed.h"
 #include "model.h"
 #include "md_time.h"
 #include "session.h"
@@ -1829,6 +1830,8 @@ GtkWidget *md_manager_hosts_page_new(void) {
     gtk_box_append(GTK_BOX(p->presence_controls),
         button("Refresh _Availability", G_CALLBACK(presence_refresh_clicked), p));
     gtk_box_append(p->content, p->presence_controls);
+    if (!md_fips_embed_lan_supported())
+        gtk_box_append(p->content, label(MD_FIPS_LAN_UNAVAILABLE));
     p->saved = section(p, "Saved Hosts");
     gtk_box_append(p->content,button("Browse Public _Announcements…",G_CALLBACK(browse_announcements),p));
     p->import_button = GTK_BUTTON(button("_Import Hosts…", G_CALLBACK(import_clicked), p));
