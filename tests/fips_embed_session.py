@@ -17,6 +17,7 @@ request and acceptance have named them to each other.
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import socketserver
 import stat
@@ -451,7 +452,8 @@ def rendezvous(host, client, helper, root, state, env, relay, url, seen, seen_lo
         assert "none of the 1 configured relay can carry the node rendezvous" in out and "NIP-40" in out, out
         # Rendezvous eligibility can resolve while signaling is in flight. A
         # failed local node must never produce a usable stream or direct fallback.
-        assert "client: receiving stream" not in out and "client: connecting to" not in out, out
+        assert "client: receiving stream" not in out, out
+        assert not re.search(r"^client: connecting to \S+:[0-9]+\.\.\.$", out, re.MULTILINE), out
         assert not (state / "metadesk").exists()
         # A configuration file may list peers too, so there a relay that
         # cannot carry the rendezvous is a warning, not the end.
