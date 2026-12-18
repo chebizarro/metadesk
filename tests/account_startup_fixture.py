@@ -75,7 +75,7 @@ class Peer(socketserver.StreamRequestHandler):
         self.send_lock = threading.Lock()
         self.subs = {}
         # A deadlock safety bound, not a message-delivery/completion timer.
-        self.request.settimeout(45)
+        self.request.settimeout(getattr(self.server, "connection_watchdog", 45))
         try:
             request = self.rfile.readline(8192)
             if not request:

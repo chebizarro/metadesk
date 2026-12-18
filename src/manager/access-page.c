@@ -10,6 +10,9 @@ struct _MdManagerAccess {
     GtkStack *pages;
     MdManagerHost *host;
     AdwEntryRow *endpoint;
+    AdwSwitchRow *announcement;
+    GtkLabel *announcement_status;
+    gboolean rendering_announcement;
     AdwBanner *connection, *activity_connection;
     GtkListBox *requests, *clients, *sessions;
     GHashTable *notifications;
@@ -244,12 +247,40 @@ static void add_item(MdManagerAccess *self,GtkListBox *list,const cJSON *item,co
     g_signal_connect_object(button,"clicked",G_CALLBACK(review_clicked),self,0);
     adw_action_row_add_suffix(ADW_ACTION_ROW(w),button); gtk_list_box_append(list,w);
 }
+static void toggle_announcement(AdwSwitchRow *row, GParamSpec *property, MdManagerAccess *self) {
+    (void)property;
+    if (self->rendering_announcement) return;
+    const cJSON *s = md_manager_host_snapshot(self->host);
+    guint64 revision = md_manager_json_uint(cJSON_GetObjectItemCaseSensitive(s,"host"),"discovery_revision");
+    cJSON *j = revision ? md_manager_host_mutation(s,"host.set_discovery") : NULL;
+    if (j) {
+        cJSON_DeleteItemFromObjectCaseSensitive(j,"revision");
+        cJSON_AddNumberToObject(j,"discovery_revision",(double)revision);
+        cJSON_AddBoolToObject(j,"public_announcement_enabled",adw_switch_row_get_active(row));
+        md_manager_host_command(self->host,j);
+        cJSON_Delete(j);
+    }
+    render(self);
+}
 static void render(MdManagerAccess *self) {
     if (self->stopped) return;
     const cJSON *snapshot=md_manager_host_snapshot(self->host), *policy=md_manager_host_policy(self->host), *q;
     const char *status=md_manager_host_status(self->host);
     adw_banner_set_title(self->connection,status); adw_banner_set_title(self->activity_connection,status);
     gboolean enabled=md_manager_host_ready(self->host)&&!md_manager_host_busy(self->host);
+    const cJSON *host = cJSON_GetObjectItemCaseSensitive(snapshot,"host");
+    const char *announcement_status = md_manager_json_string(host,"public_announcement_status");
+    gboolean on = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(host,"public_announcement_enabled"));
+    gboolean configurable = md_manager_json_uint(host,"discovery_revision") > 0;
+    self->rendering_announcement = TRUE;
+    gboolean unsaved = !strcmp(announcement_status,"off_unsaved");
+    adw_switch_row_set_active(self->announcement,on || unsaved);
+    gtk_widget_set_sensitive(GTK_WIDGET(self->announcement),enabled && configurable);
+    self->rendering_announcement = FALSE;
+    gtk_label_set_text(self->announcement_status,!configurable ? "Public announcement settings unavailable" :
+        unsaved ? "Stopped for this run. Turning off was not saved; switch off again to retry." :
+        !on ? "Not announcing" : !strcmp(announcement_status,"published") ?
+        "Publicly announced — this does not grant access" : "Enabled — no relay has confirmed this announcement");
     sync_dialog(self);
     notifications(self,snapshot); clear(self->requests); clear(self->clients); clear(self->sessions);
     cJSON_ArrayForEach(q,cJSON_GetObjectItemCaseSensitive(snapshot,"requests")) {
@@ -323,6 +354,18 @@ MdManagerAccess *md_manager_access_new(GtkWindow *window,GtkStack *pages) {
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(g),GTK_WIDGET(self->endpoint));
     GtkWidget *button=gtk_button_new_with_mnemonic("_Connect to Host"); gtk_widget_set_halign(button,GTK_ALIGN_END);
     g_signal_connect_object(button,"clicked",G_CALLBACK(connect_clicked),self,0); adw_preferences_group_add(ADW_PREFERENCES_GROUP(g),button); gtk_box_append(GTK_BOX(box),g);
+    GtkWidget *discovery = adw_preferences_group_new();
+    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(discovery),"Discovery");
+    self->announcement = ADW_SWITCH_ROW(adw_switch_row_new());
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->announcement),"_Public Announcement");
+    adw_preferences_row_set_use_underline(ADW_PREFERENCES_ROW(self->announcement),TRUE);
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(self->announcement),
+        "Shares this host’s public account and approximate uptime on configured relays. Turning it off cannot erase copies; the announcement may appear until it expires.");
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(discovery),GTK_WIDGET(self->announcement));
+    gtk_box_append(GTK_BOX(box),discovery);
+    self->announcement_status = GTK_LABEL(label(""));
+    gtk_box_append(GTK_BOX(box),GTK_WIDGET(self->announcement_status));
+    g_signal_connect_object(self->announcement,"notify::active",G_CALLBACK(toggle_announcement),self,0);
     group(box,"Pending Requests","Review the full public key and exact permissions. Notification activation only opens this request.",&self->requests);
     group(box,"Remembered Clients","Private host policy. Edits replace exact permissions and end the client’s current session. Refresh to reconcile external policy changes.",&self->clients);
     button=gtk_button_new_with_mnemonic("_Refresh Private Policy"); gtk_widget_set_halign(button,GTK_ALIGN_END);

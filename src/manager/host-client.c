@@ -54,6 +54,13 @@ gboolean md_manager_host_validate(const cJSON *j, GError **error) {
           cJSON_IsString(cJSON_GetObjectItemCaseSensitive(session,"session_id")) &&
           strlen(md_manager_json_string(session,"session_id")) < 64))) goto invalid;
     if (cJSON_GetObjectItemCaseSensitive(j,"supported") && !uint_field(j,"supported",G_MAXUINT32)) goto invalid;
+    const cJSON *host = cJSON_GetObjectItemCaseSensitive(j,"host");
+    if (cJSON_GetObjectItemCaseSensitive(host,"discovery_revision")) {
+        const char *status = md_manager_json_string(host,"public_announcement_status");
+        if (!uint_field(host,"discovery_revision",9007199254740991.0) ||
+            !cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(host,"public_announcement_enabled")) ||
+            (strcmp(status,"off") && strcmp(status,"off_unsaved") && strcmp(status,"unavailable") && strcmp(status,"published"))) goto invalid;
+    }
     const cJSON *q, *other;
     cJSON_ArrayForEach(q,qs) {
         if (!request_valid(q)) goto invalid;
@@ -157,9 +164,25 @@ static gboolean apply(MdManagerHost *self, cJSON *j) {
     if (self->snapshot && strcmp(generation,md_manager_json_string(self->snapshot,"generation"))) {
         failed(self,"Host restarted — reconnect to review the new generation"); return FALSE;
     }
-    if (!self->snapshot || md_manager_json_uint(j,"revision") >= md_manager_json_uint(self->snapshot,"revision")) {
-        cJSON_Delete(self->snapshot); self->snapshot=cJSON_Duplicate(j,TRUE);
+    gboolean new_access = !self->snapshot || md_manager_json_uint(j,"revision") >= md_manager_json_uint(self->snapshot,"revision");
+    const cJSON *incoming = cJSON_GetObjectItemCaseSensitive(j,"host");
+    const cJSON *current = cJSON_GetObjectItemCaseSensitive(self->snapshot,"host");
+    guint64 revision = md_manager_json_uint(incoming,"discovery_revision");
+    guint64 previous = md_manager_json_uint(current,"discovery_revision");
+    cJSON *next = new_access ? cJSON_Duplicate(j,TRUE) : self->snapshot;
+    if ((new_access && previous > revision) || (!new_access && revision > previous)) {
+        cJSON *host = cJSON_GetObjectItemCaseSensitive(next,"host");
+        const cJSON *newest = new_access ? current : incoming;
+        const char *fields[] = {"discovery_revision", "public_announcement_enabled", "public_announcement_status"};
+        if (host) for (size_t i = 0; i < G_N_ELEMENTS(fields); ++i) {
+            cJSON *value = cJSON_Duplicate(cJSON_GetObjectItemCaseSensitive(newest,fields[i]),TRUE);
+            if (value) {
+                cJSON_DeleteItemFromObjectCaseSensitive(host,fields[i]);
+                cJSON_AddItemToObject(host,fields[i],value);
+            }
+        }
     }
+    if (new_access) { cJSON_Delete(self->snapshot); self->snapshot = next; }
     self->ready=TRUE;
     return TRUE;
 }

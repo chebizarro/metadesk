@@ -759,6 +759,7 @@ core_sources = files(
   'src/core/mcp_bridge.c',
   'src/core/mcp_http.c',
   'src/core/nostr.c',
+  'src/core/host_presence.c',
   'src/core/discovery_http.c',
   'src/core/identity_resolver.c',
   'src/core/relay_plan.c',
@@ -1364,6 +1365,12 @@ host_binding_sources = files('tests/test_host_binding.c', 'src/core/encode_openh
 test_host_binding = executable('test_host_binding', host_binding_sources,
   dependencies : [dep_metadesk] + dep_oh_fetch)
 test('host_binding', test_host_binding, timeout : 30)
+if host_os != 'windows'
+  test_host_announcement = executable('test_host_announcement', 'tests/test_host_announcement.c',
+    dependencies : [dep_metadesk])
+  test('public host announcement', find_program('python3'),
+    args : [files('tests/host_announcement_fixture.py'), test_host_announcement], timeout : 110)
+endif
 if host_os != 'windows'
   # Only this fixture binary can use automated literal-loopback WS routes.
   test_host_inbox = executable('test_host_inbox', host_binding_sources +

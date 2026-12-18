@@ -132,6 +132,35 @@ fatal. No attended inbox is exposed without a working authenticated endpoint.
   named-pipe DACL and client-SID verification are tracked in **md-wmo6**; no
   permissive pipe or TCP fallback is provided.
 
+## Public announcement
+
+Public announcement is off for every host account until its owner enables it.
+Start the host with a saved host role and explicit `--relay` URLs. On the
+GTK Manager’s **Access** page or the macOS Manager’s **This Computer** page,
+connect to that local host and turn on **Public Announcement**. This setting
+is local to the host account; it is not synced or exported with saved hosts.
+
+The host publishes only to configured relays that advertise NIP-40 in their
+NIP-11 document. **Publicly announced** requires a relay’s positive publish
+acknowledgment. While serving live requests, the host refreshes the announcement
+every minute with a three-minute expiration. This reveals the host account and
+approximate uptime, but no client identities or access policy. Turning it off
+stops future sends; relays or other observers may retain earlier copies.
+
+Use **Browse Public Announcements** on the Hosts page to query the configured
+address-book relays. On a saved host, **Check Public Announcement** limits the
+query to that account. These are read-only observations: a public announcement
+neither grants access nor confirms a connection will succeed. No result means
+availability is unknown.
+
+The same-user `host.set_discovery` command accepts `public_announcement_enabled`
+(boolean), the current snapshot `generation`, and `host.discovery_revision`
+as `discovery_revision`. Discovery has its own revision so unrelated access
+changes cannot invalidate a settings edit. Revision zero means the running
+host does not provide announcement settings. If turning off fails to save,
+publication stops for this process but the previous setting may still be on disk.
+Retry turning it off before restarting the host.
+
 ## Version-1 wire protocol (for md-a9f2)
 
 AF_UNIX stream, UTF-8 JSON terminated by one LF. One command per connection;

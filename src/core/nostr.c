@@ -23,6 +23,7 @@
  */
 #include "nostr.h"
 #include "managed_store.h"
+#include "host_presence.h"
 #include <nostr-connection.h>
 #include <nostr-subscription.h>
 #include <errno.h>
@@ -2159,6 +2160,123 @@ static NostrEvent *sign_event_cancellable(MdSigner *signer, NostrEvent *ev,
     free(signed_json);
 
     return signed_ev;
+}
+
+/* ── Public host announcement (configured host bridge only) ─── */
+
+CancelContextResult md_nostr_announcement_context(MdNostr *n) {
+    return go_context_with_cancel(n->publish_cancel.context);
+}
+
+void md_nostr_announcement_wake(MdNostr *n) {
+    pthread_mutex_lock(&n->allowlist_mu);
+    pthread_cond_broadcast(&n->allowlist_cv);
+    pthread_mutex_unlock(&n->allowlist_mu);
+}
+
+static bool announcement_cancelled(void *context) { return go_context_is_canceled(context); }
+
+static bool announcement_auth_ready(MdNostr *n, NostrRelay *relay, uint64_t generation,
+    uint64_t deadline, GoContext *cancel, const uint64_t *after, uint64_t *observed) {
+    bool ready = false;
+    pthread_mutex_lock(&n->allowlist_mu);
+    while (!is_stopped(n) && !go_context_is_canceled(cancel)) {
+        NostrRelayAuthStatus auth;
+        if (!nostr_relay_get_auth_status(relay, &auth) || auth.connection_generation != generation) break;
+        if ((!after && auth.state == NOSTR_RELAY_AUTH_STATE_NONE) ||
+            (auth.state == NOSTR_RELAY_AUTH_STATE_ACCEPTED && (!after || auth.auth_generation > *after))) {
+            if (observed) *observed = auth.auth_generation;
+            ready = true; break;
+        }
+        if (auth.state == NOSTR_RELAY_AUTH_STATE_REJECTED || auth.state == NOSTR_RELAY_AUTH_STATE_FAILED ||
+            md_cond_timedwait_until(&n->allowlist_cv, &n->allowlist_mu, deadline)) break;
+    }
+    pthread_mutex_unlock(&n->allowlist_mu);
+    return ready;
+}
+
+static bool announcement_ready_locked(MdNostr *n) {
+    for (size_t i = 0; i < n->relay_count; ++i)
+        if (n->relay_states[i].history_ok &&
+            n->relay_states[i].connection_generation == nostr_relay_get_connection_generation(n->relays[i]) &&
+            nostr_relay_get_connection_state(n->relays[i]) == NOSTR_RELAY_STATE_CONNECTED) return true;
+    return false;
+}
+
+bool md_nostr_publish_host_announcement(MdNostr *n, GoContext *cancel,
+    const MdSignerCancel *signer_cancel, size_t *cursor) {
+    if (!owns_host(n) || !n->owner || !n->live_only_dms || !cancel || !signer_cancel || !cursor ||
+        go_context_is_canceled(cancel) || !operation_begin(n))
+        return false;
+    bool accepted = false;
+    uint64_t deadline = md_monotonic_ns() + 15000000000ULL;
+    /* EOSE/reconnect callbacks wake this initial wait. The timeout is a
+     * failed publish opportunity, not evidence of live readiness. */
+    pthread_mutex_lock(&n->allowlist_mu);
+    while (!announcement_ready_locked(n) && !is_stopped(n) && !go_context_is_canceled(cancel))
+        if (md_cond_timedwait_until(&n->allowlist_cv, &n->allowlist_mu, deadline)) break;
+    bool ready = announcement_ready_locked(n);
+    pthread_mutex_unlock(&n->allowlist_mu);
+    NostrEvent *signed_ev = NULL;
+    if (!ready) goto done;
+
+    for (size_t visited = 0; visited < n->relay_count; ++visited) {
+        if (is_stopped(n) || go_context_is_canceled(cancel) || !publish_ms_left(deadline)) break;
+        /* Continue with the first unvisited relay next refresh if the
+         * overall budget runs out on an earlier relay. */
+        size_t i = *cursor;
+        *cursor = (i + 1) % n->relay_count;
+        NostrRelay *relay = n->relays[i];
+        if (nostr_relay_get_connection_state(relay) != NOSTR_RELAY_STATE_CONNECTED) continue;
+        uint64_t generation = nostr_relay_get_connection_generation(relay);
+        MdRelayTarget target = {.url = n->relay_urls[i], .source = MD_RELAY_CONFIGURED};
+        uint64_t auth_generation;
+        if (!md_relay_advertises_expiration(&target, deadline, announcement_cancelled, cancel) ||
+            !announcement_auth_ready(n, relay, generation, earlier_deadline(deadline, 3000000000ULL),
+                cancel, NULL, &auth_generation) || go_context_is_canceled(cancel) || is_stopped(n)) continue;
+        if (!signed_ev) {
+            int64_t now = (int64_t)time(NULL);
+            NostrEvent *ev = md_host_announcement_event(n->pk_hex, now);
+            signed_ev = sign_event_cancellable(n->signer, ev, signer_cancel);
+            nostr_event_free(ev);
+            if (!md_host_announcement_valid(signed_ev, now) ||
+                nostr_event_get_created_at(signed_ev) != now ||
+                strcmp(nostr_event_get_pubkey(signed_ev), n->pk_hex)) break;
+        }
+        pthread_mutex_lock(&n->allowlist_mu);
+        ready = announcement_ready_locked(n);
+        pthread_mutex_unlock(&n->allowlist_mu);
+        if (!ready || is_stopped(n) || go_context_is_canceled(cancel)) break;
+        uint64_t relay_deadline = earlier_deadline(deadline, 5000000000ULL);
+        for (unsigned attempt = 0; attempt < 2; ++attempt) {
+            uint64_t ms = publish_ms_left(relay_deadline);
+            if (!ms || go_context_is_canceled(cancel) ||
+                nostr_relay_get_connection_generation(relay) != generation ||
+                nostr_relay_get_connection_state(relay) != NOSTR_RELAY_STATE_CONNECTED) break;
+            Error *error = NULL;
+            bool ok = nostr_relay_publish_and_wait_with_context(relay, signed_ev, ms, cancel, &error);
+            accepted |= ok;
+            const char *message = error && error->message ? error->message : "no positive OK";
+            /* The SDK renders a rejected EVENT as `relay rejected event <id>: <reason>`.
+             * An AUTH ACK never counts as an EVENT ACK. Retry the same event
+             * at most once, only after a new AUTH on this connection. */
+            const char *reason = !strncmp(message, "relay rejected event ", 21) ? strstr(message, ": ") : NULL;
+            bool auth_required = reason && !strncmp(reason + 2, "auth-required:", 14);
+            if (!ok && !go_context_is_canceled(cancel))
+                MD_LOG_W("public announcement not accepted on %s: %s", target.url, message);
+            if (error) free_error(error);
+            if (ok || attempt || !auth_required || !announcement_auth_ready(n, relay, generation,
+                relay_deadline, cancel, &auth_generation, NULL)) break;
+            pthread_mutex_lock(&n->allowlist_mu);
+            ready = announcement_ready_locked(n);
+            pthread_mutex_unlock(&n->allowlist_mu);
+            if (!ready) break;
+        }
+    }
+done:
+    nostr_event_free(signed_ev);
+    operation_end(n);
+    return accepted;
 }
 
 /* ── Session signaling (NIP-17 gift-wrapped DMs) ────────────── */

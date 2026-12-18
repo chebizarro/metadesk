@@ -434,6 +434,13 @@ int md_nostr_sign_event_json(MdSigner *signer, NostrEvent *ev,
  */
 int md_nostr_publish_signed_json(MdNostr *n, const char *signed_event_json);
 
+/* Host bridge with explicitly configured URLs only. True requires positive OK.
+ * Child cancellation is scoped to one announcement without stopping the bridge. */
+CancelContextResult md_nostr_announcement_context(MdNostr *n);
+void md_nostr_announcement_wake(MdNostr *n);
+bool md_nostr_publish_host_announcement(MdNostr *n, GoContext *cancel,
+    const MdSignerCancel *signer_cancel, size_t *cursor);
+
 /* ── Key utilities (delegates to nostrc) ──────────────────── */
 
 /* Generate a new random Nostr keypair. Caller frees both strings. */

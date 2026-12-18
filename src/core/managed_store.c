@@ -133,8 +133,9 @@ static bool owned(int fd, bool directory) {
 }
 #endif
 
-static MdManagedStore *open_store(MdAccountBinding *binding, const char *path, bool read_only) {
-    if (!path || !binding || md_account_binding_role(binding) != MD_ACCOUNT_CLIENT ||
+static MdManagedStore *open_role_store(MdAccountBinding *binding, const char *path,
+                                       bool read_only, MdAccountRole role) {
+    if (!path || !binding || md_account_binding_role(binding) != role ||
         !md_account_binding_is_current(binding)) return NULL;
     char *owner = NULL;
     if (md_signer_get_pubkey(md_account_binding_signer(binding), &owner) || !hex(owner, 64)) {
@@ -179,6 +180,10 @@ static MdManagedStore *open_store(MdAccountBinding *binding, const char *path, b
     if (!opened || !s->ready || !current(s)) { md_managed_store_close(s); return NULL; }
     return s;
 }
+static MdManagedStore *open_store(MdAccountBinding *binding, const char *path, bool read_only) {
+    return open_role_store(binding, path, read_only, MD_ACCOUNT_CLIENT);
+}
+
 char *md_managed_store_default_directory(void) {
 #ifdef _WIN32
     return md_win_default_directory("\\metadesk");
@@ -905,6 +910,55 @@ MdStoreResult md_managed_store_keep_remote(MdManagedStore *s, const char *d,
 done:
     nostr_event_free(event); json_decref(targets); dispose(&j);
     return current(s) ? r : MD_STORE_REVOKED;
+}
+
+#ifndef _WIN32
+/* Create ancestors as needed, then let open_role_store verify the private
+ * final directory and take the per-account writer lock. */
+static bool make_state_directory(char *path) {
+    if (!mkdir(path, 0700) || errno == EEXIST) return true;
+    if (errno != ENOENT) return false;
+    char *slash = strrchr(path, '/');
+    if (!slash || slash == path) return false;
+    *slash = 0;
+    bool parent = make_state_directory(path);
+    *slash = '/';
+    return parent && (!mkdir(path, 0700) || errno == EEXIST);
+}
+#endif
+
+MdManagedStore *md_host_settings_open(MdAccountBinding *binding) {
+#ifdef _WIN32
+    /* There is no host management transport on Windows yet. */
+    (void)binding;
+    return NULL;
+#else
+    if (md_account_binding_role(binding) != MD_ACCOUNT_HOST) return NULL;
+    char *base = md_managed_store_default_directory();
+    if (!base) return NULL;
+    size_t size = strlen(base) + sizeof("/host-settings");
+    char *path = malloc(size);
+    if (path) snprintf(path, size, "%s/host-settings", base);
+    MdManagedStore *store = path && make_state_directory(path) ?
+        open_role_store(binding, path, false, MD_ACCOUNT_HOST) : NULL;
+    free(path);
+    free(base);
+    return store;
+#endif
+}
+
+bool md_host_settings_public_announcement(MdManagedStore *s) {
+    if (!current(s) || md_account_binding_role(s->binding) != MD_ACCOUNT_HOST) return false;
+    FileState state;
+    json_t *j = read_json(s, "public-announcement", &state);
+    bool enabled = state == FILE_OK && json_is_true(j);
+    json_decref(j);
+    return enabled;
+}
+
+bool md_host_settings_set_public_announcement(MdManagedStore *s, bool enabled) {
+    return current(s) && md_account_binding_role(s->binding) == MD_ACCOUNT_HOST &&
+           write_json(s, "public-announcement", json_boolean(enabled));
 }
 
 bool md_managed_store_unattended(MdManagedStore *s) {
