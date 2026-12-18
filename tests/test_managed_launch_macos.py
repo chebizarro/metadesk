@@ -12,11 +12,11 @@ CLIENT = sys.argv[1]
 KEY = 'ab' * 32
 SIGNER = 'cd' * 32
 NO_FIPS = dict(mode='', stun=[], config='')
-CONFIG = dict(v=2, address=KEY, pin=KEY, signer=SIGNER, route='127.0.0.1',
+CONFIG = dict(v=3, address=KEY, pin=KEY, signer=SIGNER, route='127.0.0.1',
               port=7700, caps=1, relays=['ws://127.0.0.1:1'], fips=NO_FIPS)
 MESH = dict(CONFIG, route='')  # a session over the mesh, where the FIPS preferences apply
-FAILED = b'\x4a'   # version 2 in the top three bits
-RESOLVE = b'\x41'
+FAILED = b'\x6a'   # version 3 in the top three bits
+RESOLVE = b'\x61'
 
 
 def frame(config):
@@ -56,11 +56,11 @@ with tempfile.TemporaryDirectory(prefix='md-launch-darwin-') as home:
     managed(env, frame(CONFIG), RESOLVE + FAILED, b'no usable display')
     managed(env, frame(dict(CONFIG, pin=SIGNER)), FAILED, bad)
     managed(env, frame(dict(CONFIG, address='127.0.0.1')), FAILED, bad)
-    managed(env, frame(dict(CONFIG, v=1)), FAILED, bad)   # an older manager
-    managed(env, frame(dict(CONFIG, v=3)), FAILED, bad)
-    v1 = dict(CONFIG)
-    del v1['fips']
-    managed(env, frame(v1), FAILED, bad)
+    for version in (1, 2, 4):
+        managed(env, frame(dict(CONFIG, v=version)), FAILED, b'Manager and video client versions do not match')
+    missing_fips = dict(CONFIG)
+    del missing_fips['fips']
+    managed(env, frame(missing_fips), FAILED, bad)
     # The manager's FIPS preferences (md-yqcl.11): the client takes them as
     # it would take --fips-mode, --fips-stun and --fips-config.
     stun = ['stun:stun.example:3478']

@@ -22,8 +22,8 @@ NSString *MDHostLaunchText(MdLaunchMessage m, MdLaunchMessage phase) {
     if ((unsigned)m < sizeof(progress)/sizeof(*progress)) return progress[m];
     if (m == MD_LAUNCH_FAILED) return (unsigned)phase < sizeof(failed)/sizeof(*failed) ? failed[phase] : @"Connection failed";
     if (m == MD_LAUNCH_CANCELLED) return @"Connection cancelled";
-    if (m == MD_LAUNCH_ENDED) return @"Video session ended";
-    return @"";
+    const char *text = md_managed_launch_status_text(m);
+    return text ? @(text) : @"";
 }
 NSString *MDHostLaunchDiagnostic(MdLaunchMessage m) {
     switch (m) {
@@ -69,7 +69,7 @@ NSString *MDHostClientPath(NSString *manager, NSString *bundle, NSString *path) 
     int _fd;
     MdLaunchMessage _phase;
     unsigned _diagnostics;
-    BOOL _final, _active, _cancelled, _closed;
+    BOOL _final, _active, _retrying, _cancelled, _closed;
 }
 @end
 
@@ -124,20 +124,32 @@ static BOOL WatchClientExit(pid_t pid, dispatch_queue_t queue) {
         int rc = md_managed_launch_message_read(_fd, &m, true);
         if (rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
         if (rc <= 0 || m == MD_LAUNCH_CANCEL || m == MD_LAUNCH_DISCONNECT) {
-            if (_active) [self emit:MD_LAUNCH_ENDED];
+            if (rc < 0 && errno == EPROTONOSUPPORT) [self emit:MD_LAUNCH_VERSION_MISMATCH];
+            else if (_active) [self emit:MD_LAUNCH_ENDED];
             else if (!_final) [self emit:_cancelled ? MD_LAUNCH_CANCELLED : MD_LAUNCH_FAILED];
             _active = NO; _final = YES;
             [self disposeChannel]; return;
         }
-        if (m >= MD_LAUNCH_RELAY_AUTH) {
+        if (_active) {
+            if (m == MD_LAUNCH_ENDED || (m >= MD_LAUNCH_REVOKED && m <= MD_LAUNCH_FIPS_UNAVAILABLE)) {
+                _active = NO; [self emit:m]; [self disposeChannel];
+            } else if (m == MD_LAUNCH_RETRYING && !_retrying) {
+                _retrying = YES; [self emit:m];
+            } else if (m == MD_LAUNCH_CONNECTED && _retrying) {
+                _retrying = NO; [self emit:m];
+            }
+            continue;
+        }
+        if (_final) continue;
+        if (m >= MD_LAUNCH_RELAY_AUTH && m <= MD_LAUNCH_RELAY_REJECTED) {
             unsigned bit = 1u << (m - MD_LAUNCH_RELAY_AUTH);
-            if (!_final && !(_diagnostics & bit)) { _diagnostics |= bit; [self emit:m]; }
-        } else if (m == MD_LAUNCH_ENDED) {
-            if (_active) { _active = NO; [self emit:m]; [self disposeChannel]; }
-        } else if (!_final && m >= MD_LAUNCH_CONNECTED) {
+            if (!(_diagnostics & bit)) { _diagnostics |= bit; [self emit:m]; }
+        } else if (m > MD_LAUNCH_CANCELLED) {
+            _final = YES; [self emit:MD_LAUNCH_FAILED]; [self disposeChannel];
+        } else if (m >= MD_LAUNCH_CONNECTED) {
             _final = YES; _active = m == MD_LAUNCH_CONNECTED;
             [self emit:m]; if (!_active) [self disposeChannel];
-        } else if (!_final && m > _phase) { _phase = m; [self emit:m]; }
+        } else if (m > _phase) { _phase = m; [self emit:m]; }
     }
 }
 - (void)start:(const MdManagedLaunch *)config manager:(NSString *)manager bundle:(NSString *)bundle path:(NSString *)path {
