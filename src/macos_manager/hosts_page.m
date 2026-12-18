@@ -116,6 +116,8 @@ static NSTextField *Field(NSString *placeholder, NSString *value) {
     MDHostsLaunch *_launch;
     BOOL _presencePageSelected;
     NSView *_presenceControls;
+    NSButton *_checkAvailability;
+    NSDictionary<NSString *, NSNumber *> *_manualPresence;
     atomic_bool _closing, _dirty, _wakeQueued;
     BOOL _busy, _launched, _started, _roleEditing;
     NSUInteger _generation, _launchGeneration;
@@ -188,6 +190,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     _queue = dispatch_queue_create("metadesk.macos-manager.hosts", DISPATCH_QUEUE_SERIAL);
     __weak MDHostsPage *weakSelf = self;
     if (!_worker) _worker = [[MDHostsWorker alloc] initWithChange:^{ [weakSelf signalChanged]; }];
+    _worker.presenceChanged = ^{ dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf manualPresenceChanged]; }); };
     _relayDraft = @""; _directoryDraft = @""; _query = @"";
 
     /* Connect: an aligned form with its actions in a trailing column. */
@@ -263,7 +266,9 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     _edit = MDButton(@"Edit…", self, @selector(edit:));
     _copyKey = MDButton(@"Copy Public Key", self, @selector(copyPublicKey:));
     _saved.toolTip = @"Review the selected host, then connect";
-    NSStackView *hostActions = MDRow(@[_copyKey, _edit]); hostActions.alignment = NSLayoutAttributeCenterY;
+    _checkAvailability = MDButton(@"Check availability", self, @selector(checkAvailability:));
+    _checkAvailability.toolTip = @"Check this host’s private availability. Your signer may ask for approval.";
+    NSStackView *hostActions = MDRow(@[_copyKey, _edit, _checkAvailability]); hostActions.alignment = NSLayoutAttributeCenterY;
     [hostActions addView:_saved inGravity:NSStackViewGravityTrailing];
 
     NSButton *refreshAvailability = MDButton(@"Refresh Availability", self, @selector(refreshAvailability:));
@@ -314,6 +319,18 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     [self presenceWindowChanged:nil];
 }
 - (void)refreshAvailability:(id)sender { (void)sender; [_worker refreshPresence]; }
+- (void)checkAvailability:(id)sender {
+    (void)sender;
+    if ([self canPerform:_cmd]) [_worker checkPresenceForKey:self.selected[@"key"]];
+}
+- (void)manualPresenceChanged {
+    if (self.closing || _roleEditing || !_book || _book.presenceEligible) return;
+    _manualPresence = [_worker presenceSnapshot];
+    NSInteger column = [_table columnWithIdentifier:@"Availability"];
+    if (column >= 0 && _rows.count)
+        [_table reloadDataForRowIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, _rows.count)]
+                          columnIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)column]];
+}
 - (void)activate {
     if (!_started) { _started = YES; [self reloadBook]; }
     else if (_identityDirty) [self reconcileIdentity];
@@ -444,6 +461,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
         _lastOwnerHosts = names;
     }
     _book = book;
+    _manualPresence = book && !book.presenceEligible ? [_worker presenceSnapshot] : nil;
     [self render];
 }
 /* Feedback for the last action: what happened, or what to do next. */
@@ -635,7 +653,8 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     }
     if ([identifier isEqual:@"Name"]) return MDCell(table, @"NameCell", r[@"title"]);
     if ([identifier isEqual:@"Availability"]) {
-        long long issued = [_book.presence[r[@"key"]] longLongValue];
+        NSDictionary *presence = _book.presenceEligible ? _book.presence : _manualPresence;
+        long long issued = [presence[r[@"key"]] longLongValue];
         long long elapsed = (long long)NSDate.date.timeIntervalSince1970 - issued;
         NSString *status = @"Availability unknown";
         if (issued && elapsed >= 0 && elapsed < MD_PRESENCE_REPLY_TTL)
@@ -678,6 +697,8 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     _saved.enabled = [self can:@selector(reviewSaved:) sheet:NO];
     _edit.enabled = [self can:@selector(edit:) sheet:NO];
     _copyKey.enabled = [self can:@selector(copyPublicKey:) sheet:NO];
+    _checkAvailability.hidden = !row || !_book || _book.presenceEligible;
+    _checkAvailability.enabled = [self can:@selector(checkAvailability:) sheet:NO];
     _details.hidden = !row;
     _noSelection.hidden = row != nil || !_rows.count;
     if (!row) return;
@@ -809,6 +830,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     if (action == @selector(focusSearch:) || action == @selector(editRelays:)) return !self.closing && !(checkSheet && self.sheetWindow.attachedSheet);
     if (action == @selector(refresh:) || action == @selector(browseAnnouncements:)) return idle;
     if (action == @selector(checkAnnouncement:)) return idle && row != nil;
+    if (action == @selector(checkAvailability:)) return idle && row && _book && !_book.presenceEligible;
     if (action == @selector(reviewEntry:) || action == @selector(scanQR:)) return idle && !_launched && _book.canReviewKey;
     if (action == @selector(reviewSaved:)) return idle && !_launched && _book.canReviewKey && row &&
         [_book addressForKey:row[@"key"]] && (![row[@"alias"] length] || _book.canReview);

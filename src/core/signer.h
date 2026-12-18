@@ -216,6 +216,9 @@ int md_signer_nip44_decrypt(MdSigner *s, const char *peer_pubkey_hex,
  * keeps the token alive until all calls using it have returned. */
 typedef struct MdSignerCancel MdSignerCancel;
 MdSignerCancel *md_signer_cancel_new(void);
+/* Absolute monotonic deadline in nanoseconds; zero means no deadline. */
+MdSignerCancel *md_signer_cancel_new_until(uint64_t deadline);
+MdSignerCancel *md_signer_cancel_ref(MdSignerCancel *);
 void md_signer_cancel(MdSignerCancel *cancel);
 bool md_signer_cancelled(const MdSignerCancel *cancel);
 void md_signer_cancel_free(MdSignerCancel *cancel);

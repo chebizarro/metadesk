@@ -180,7 +180,7 @@ struct MdNostr {
     bool presence_started, presence_enabled, presence_off_unsaved; /* enabled under work_mu */
     uint64_t presence_revision, presence_epoch;
     uint64_t *presence_eose; /* work_mu, indexed by relay snapshot */
-    char *presence_queue[16];
+    struct { char *json; MdSignerCancel *cancel; } presence_queue[16];
     size_t presence_head, presence_count, presence_wrap_next, presence_rumor_next;
     char presence_wrap_ids[MD_NOSTR_DM_DEDUP_CAPACITY][65];
     char presence_rumor_ids[MD_NOSTR_DM_DEDUP_CAPACITY][65];
@@ -809,7 +809,9 @@ static MdNostrDmResult check_wrap_replay(MdNostr *n, const char *id, bool live) 
     return result;
 }
 
-static MdNostrDmResult unwrap_dm(MdNostr *n, NostrEvent *wrap, bool live, uint64_t presence_epoch) {
+static MdNostrDmResult unwrap_dm(MdNostr *n, NostrEvent *wrap, bool live, uint64_t presence_epoch,
+                                const MdSignerCancel *cancel) {
+    if (md_signer_cancelled(cancel)) return MD_NOSTR_DM_STOPPED;
     char wrap_id[65], rumor_id[65];
     MdNostrDmResult result;
     int slot;
@@ -831,7 +833,7 @@ static MdNostrDmResult unwrap_dm(MdNostr *n, NostrEvent *wrap, bool live, uint64
     int rumor_slot;
     result = MD_NOSTR_DM_DECRYPT_FAILED;
     if (md_signer_nip44_decrypt_cancellable(n->signer, nostr_event_get_pubkey(wrap),
-                              nostr_event_get_content(wrap), &seal_json, n->signer_cancel) != 0)
+                              nostr_event_get_content(wrap), &seal_json, cancel) != 0)
         goto done;
     result = MD_NOSTR_DM_STOPPED;
     if (is_stopped(n)) goto done;
@@ -843,7 +845,7 @@ static MdNostrDmResult unwrap_dm(MdNostr *n, NostrEvent *wrap, bool live, uint64
         nostr_tags_size(nostr_event_get_tags(seal)) != 0) goto done;
     result = MD_NOSTR_DM_DECRYPT_FAILED;
     if (md_signer_nip44_decrypt_cancellable(n->signer, nostr_event_get_pubkey(seal),
-                              nostr_event_get_content(seal), &rumor_json, n->signer_cancel) != 0)
+                              nostr_event_get_content(seal), &rumor_json, cancel) != 0)
         goto done;
     result = MD_NOSTR_DM_STOPPED;
     if (is_stopped(n)) goto done;
@@ -861,6 +863,7 @@ static MdNostrDmResult unwrap_dm(MdNostr *n, NostrEvent *wrap, bool live, uint64
     if (!addressed_to(rumor, n->pk_hex)) goto done;
     result = MD_NOSTR_DM_DUPLICATE;
     if (presence_epoch) {
+        if (md_signer_cancelled(cancel)) goto done;
         if (seen_before(n->presence_rumor_ids, n->presence_rumor_live, rumor_id, true, &rumor_slot)) goto done;
         remember_id(n->presence_rumor_ids, n->presence_rumor_live, &n->presence_rumor_next,
                     rumor_slot, rumor_id, true);
@@ -916,7 +919,7 @@ static void *dm_worker(void *arg) {
         pthread_mutex_unlock(&n->work_mu);
         NostrEvent *wrap = event_from_json(json);
         free(json);
-        MdNostrDmResult result = wrap ? unwrap_dm(n, wrap, live, 0) : MD_NOSTR_DM_INVALID_WRAP;
+        MdNostrDmResult result = wrap ? unwrap_dm(n, wrap, live, 0, n->signer_cancel) : MD_NOSTR_DM_INVALID_WRAP;
         if (wrap) nostr_event_free(wrap);
         if (result != MD_NOSTR_DM_OK && !is_stopped(n)) {
             /* An account's stored mail is mostly not ours to understand, and
@@ -2208,15 +2211,22 @@ static void presence_event(NostrPoolSubscription *sub, NostrIncomingEvent *in, v
         strnlen(ev->content, 4097) <= 4096 && tag && nostr_tag_size(tag) == 2 &&
         ev->pubkey && strlen(ev->pubkey) == 64 && ev->id && strlen(ev->id) == 64 &&
         ev->sig && strlen(ev->sig) == 128 && addressed_to(ev, n->pk_hex) && nostr_simple_pool_get_callback_live_since(n->presence_in ? n->presence_in : n->pool) > 0) {
+        MdSignerCancel *cancel = n->cbs.presence_check_context ?
+            n->cbs.presence_check_context(n->cbs.presence_userdata) : NULL;
         pthread_mutex_lock(&n->work_mu);
-        if (!n->closing && n->presence_enabled && n->presence_count < 16) {
+        if (!n->closing && n->presence_enabled && n->presence_count < 16 &&
+            (!n->cbs.presence_check_context || (cancel && !md_signer_cancelled(cancel)))) {
             char *json = nostr_event_serialize_compact(ev);
             if (json) {
-                n->presence_queue[(n->presence_head + n->presence_count++) % 16] = json;
+                size_t slot = (n->presence_head + n->presence_count++) % 16;
+                n->presence_queue[slot].json = json;
+                n->presence_queue[slot].cancel = cancel;
+                cancel = NULL;
                 pthread_cond_broadcast(&n->work_cv);
             }
         }
         pthread_mutex_unlock(&n->work_mu);
+        md_signer_cancel_free(cancel);
     }
     nostr_event_free(ev);
 }
@@ -2271,7 +2281,8 @@ static bool presence_host_allowed(MdNostr *n, const char *peer, uint64_t epoch) 
     return allowed;
 }
 
-static NostrEvent *presence_make_event(MdNostr *n, const char *peer, const MdPresenceMessage *message) {
+static NostrEvent *presence_make_event(MdNostr *n, const char *peer, const MdPresenceMessage *message,
+                                      const MdSignerCancel *cancel) {
     char *content = md_presence_encode(message);
     if (!content) return NULL;
     NostrEvent *rumor = nostr_nip17_create_rumor(n->pk_hex, peer, content, 0);
@@ -2283,13 +2294,13 @@ static NostrEvent *presence_make_event(MdNostr *n, const char *peer, const MdPre
     if (!rumor || nostr_event_compute_id(rumor, id) != NOSTR_EVENT_VALIDATION_OK ||
         !(rumor->id = strdup(id)) || !(plain = nostr_event_serialize_compact(rumor)) ||
         strlen(plain) > MD_PRESENCE_RUMOR_MAX || !md_presence_randomize_time(&timestamp) ||
-        md_signer_nip44_encrypt_cancellable(n->signer, peer, plain, &encrypted, n->signer_cancel) ||
+        md_signer_nip44_encrypt_cancellable(n->signer, peer, plain, &encrypted, cancel) ||
         !(seal = nostr_event_new()) || is_stopped(n)) goto done;
     nostr_event_set_kind(seal, NOSTR_KIND_SEAL);
     nostr_event_set_content(seal, encrypted);
     nostr_event_set_pubkey(seal, n->pk_hex);
     nostr_event_set_created_at(seal, timestamp);
-    signed_seal = sign_event_cancellable(n->signer, seal, n->signer_cancel);
+    signed_seal = sign_event_cancellable(n->signer, seal, cancel);
     if (signed_seal && !is_stopped(n)) result = md_presence_wrap(signed_seal, peer);
 done:
     if (plain) { md_secure_zero(plain, strlen(plain)); free(plain); }
@@ -2320,10 +2331,12 @@ typedef struct {
     void *data;
     uint64_t epoch, deadline;
     GoContext *cancel;
+    const MdSignerCancel *signer_cancel;
 } PresenceSend;
 
 static bool presence_can_send(PresenceSend *s) {
-    return publish_ms_left(s->deadline) && !go_context_is_canceled(s->cancel) && !is_stopped(s->n) &&
+    return publish_ms_left(s->deadline) && !go_context_is_canceled(s->cancel) &&
+        !md_signer_cancelled(s->signer_cancel) && !is_stopped(s->n) &&
         (s->current ? s->current(s->data) && md_nostr_presence_ready(s->n) :
                       presence_host_allowed(s->n, s->peer, s->epoch));
 }
@@ -2382,7 +2395,8 @@ static bool presence_send(PresenceSend *s, const MdPresenceMessage *message) {
      * same wrap ID to the client's inbox. A query prefers the host inbox. */
     if (!message->reply)
         lookup_inbox_plan(n, n->presence_out, s->peer, &n->presence_bootstrap, s->deadline, s->cancel, &inbox);
-    NostrEvent *wrap = presence_can_send(s) ? presence_make_event(n, s->peer, message) : NULL;
+    NostrEvent *wrap = presence_can_send(s) ? presence_make_event(n, s->peer, message,
+        s->signer_cancel ? s->signer_cancel : n->signer_cancel) : NULL;
     bool ack = false;
     PresenceTargets attempted = {0};
     if (wrap && message->reply) {
@@ -2410,13 +2424,15 @@ static bool presence_send(PresenceSend *s, const MdPresenceMessage *message) {
 }
 
 bool md_nostr_presence_query(MdNostr *n, const char *peer, const char *nonce, GoContext *cancel,
-    bool (*current)(void *), bool (*wait_reply)(void *, uint64_t), void *data) {
+    const MdSignerCancel *signer_cancel, bool (*current)(void *), bool (*wait_reply)(void *, uint64_t), void *data) {
     if (!n || !n->cbs.presence_reply || !cancel || !current || !wait_reply || !peer || strlen(peer) != 64 ||
         strspn(peer, "0123456789abcdef") != 64 || !nonce || strlen(nonce) != 32 ||
-        md_signer_get_type(n->signer) != MD_SIGNER_DIRECT_KEY || !operation_begin(n)) return false;
+        (n->cbs.presence_check_context ? !signer_cancel : md_signer_get_type(n->signer) != MD_SIGNER_DIRECT_KEY) ||
+        !operation_begin(n)) return false;
     MdPresenceMessage m = {0};
     memcpy(m.nonce, nonce, sizeof(m.nonce));
     PresenceSend s = {.n=n, .peer=peer, .current=current, .wait_reply=wait_reply, .data=data, .cancel=cancel,
+        .signer_cancel=signer_cancel,
         .deadline=md_monotonic_ns() + MD_PRESENCE_QUERY_TTL * UINT64_C(1000000000)};
     bool ok = presence_send(&s, &m);
     operation_end(n);
@@ -2452,7 +2468,8 @@ static void presence_receive(MdNostr *n, const char *peer, const char *content, 
 
 static void presence_clear_queue(MdNostr *n) {
     while (n->presence_count) {
-        free(n->presence_queue[n->presence_head]);
+        free(n->presence_queue[n->presence_head].json);
+        md_signer_cancel_free(n->presence_queue[n->presence_head].cancel);
         n->presence_head = (n->presence_head + 1) % 16;
         --n->presence_count;
     }
@@ -2463,7 +2480,8 @@ static void *presence_worker(void *data) {
     pthread_mutex_lock(&n->work_mu);
     while (!n->closing) {
         if (!n->presence_count) { pthread_cond_wait(&n->work_cv, &n->work_mu); continue; }
-        char *json = n->presence_queue[n->presence_head];
+        char *json = n->presence_queue[n->presence_head].json;
+        MdSignerCancel *cancel = n->presence_queue[n->presence_head].cancel;
         n->presence_head = (n->presence_head + 1) % 16;
         --n->presence_count;
         uint64_t epoch = n->presence_epoch;
@@ -2471,7 +2489,8 @@ static void *presence_worker(void *data) {
         NostrEvent *ev = event_from_json(json);
         free(json);
         if (ev && (!n->cbs.presence_accepting || n->cbs.presence_accepting(n->cbs.presence_userdata)))
-            unwrap_dm(n, ev, true, epoch);
+            unwrap_dm(n, ev, true, epoch, cancel ? cancel : n->signer_cancel);
+        md_signer_cancel_free(cancel);
         nostr_event_free(ev);
         pthread_mutex_lock(&n->work_mu);
     }
@@ -2505,7 +2524,8 @@ static bool presence_start(MdNostr *n, const MdNostrConfig *cfg) {
             if (n->presence_in->relay_count <= n->presence_relay_count) return false;
             NostrRelay *relay = n->presence_in->relays[n->presence_relay_count];
             n->presence_relays[n->presence_relay_count++] = relay;
-            if (!register_auth(n, relay)) return false;
+            /* A background relay challenge is not a user-authorized check. */
+            if (!n->cbs.presence_check_context && !register_auth(n, relay)) return false;
         }
     }
     n->presence_eose = calloc(n->presence_relay_count, sizeof(*n->presence_eose));
@@ -2515,9 +2535,20 @@ static bool presence_start(MdNostr *n, const MdNostrConfig *cfg) {
     n->presence_enabled = n->cbs.presence_reply || md_host_settings_private_presence(n->host_settings);
     if (pthread_create(&n->presence_thread, NULL, presence_worker, n)) return false;
     n->presence_started = true;
+    if (n->cbs.presence_check_context) return true;
     if (n->presence_enabled) n->presence_sub = presence_open(n);
     if (n->presence_in) nostr_simple_pool_start(n->presence_in);
     return !n->presence_enabled || n->presence_sub != NULL;
+}
+
+bool md_nostr_presence_listen(MdNostr *n) {
+    if (!n || !n->cbs.presence_check_context || is_stopped(n)) return false;
+    if (!n->presence_sub) {
+        n->presence_sub = presence_open(n);
+        if (!n->presence_sub) return false;
+        nostr_simple_pool_start(n->presence_in);
+    }
+    return true;
 }
 
 bool md_nostr_presence_enabled(MdNostr *n, uint64_t *revision, bool *off_unsaved) {

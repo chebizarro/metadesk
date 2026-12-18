@@ -31,22 +31,34 @@
 #include "log.h"
 #define MD_LOG_TAG "signer"
 #include "platform.h"
+#include "md_time.h"
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 
-struct MdSignerCancel { atomic_bool cancelled; };
-MdSignerCancel *md_signer_cancel_new(void) {
+struct MdSignerCancel { atomic_bool cancelled; atomic_uint refs; uint64_t deadline; };
+MdSignerCancel *md_signer_cancel_new_until(uint64_t deadline) {
     MdSignerCancel *c = malloc(sizeof(*c));
-    if (c) atomic_init(&c->cancelled, false);
+    if (c) {
+        atomic_init(&c->cancelled, false);
+        atomic_init(&c->refs, 1);
+        c->deadline = deadline;
+    }
     return c;
 }
+MdSignerCancel *md_signer_cancel_new(void) { return md_signer_cancel_new_until(0); }
 void md_signer_cancel(MdSignerCancel *c) {
     if (c) atomic_store(&c->cancelled, true);
 }
-void md_signer_cancel_free(MdSignerCancel *c) { free(c); }
+MdSignerCancel *md_signer_cancel_ref(MdSignerCancel *c) {
+    if (c) atomic_fetch_add_explicit(&c->refs, 1, memory_order_relaxed);
+    return c;
+}
+void md_signer_cancel_free(MdSignerCancel *c) {
+    if (c && atomic_fetch_sub(&c->refs, 1) == 1) free(c);
+}
 bool md_signer_cancelled(const MdSignerCancel *c) {
-    return c && atomic_load(&c->cancelled);
+    return c && (atomic_load(&c->cancelled) || (c->deadline && md_monotonic_ns() >= c->deadline));
 }
 
 struct MdSignerSync {

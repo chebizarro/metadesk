@@ -252,12 +252,18 @@ typedef struct {
     void (*presence_reply)(const char *peer, const char *nonce, int64_t issued, void *);
     void (*presence_boundary)(bool refresh, void *);
     bool (*presence_accepting)(void *);
+    /* Manual client only: defer listening, and return a retained signer
+     * context only while an explicit check can still receive its reply. */
+    MdSignerCancel *(*presence_check_context)(void *);
     void *presence_userdata;
 } MdNostrCallbacks;
 
+/* Open the manual client subscription once, from the controller worker. */
+bool md_nostr_presence_listen(MdNostr *);
 bool md_nostr_presence_ready(MdNostr *);
 CancelContextResult md_nostr_publish_context(MdNostr *);
 bool md_nostr_presence_query(MdNostr *, const char *peer, const char *nonce, GoContext *,
+    const MdSignerCancel *,
     bool (*current)(void *), bool (*wait_reply)(void *, uint64_t deadline_ns), void *);
 bool md_nostr_presence_enabled(MdNostr *, uint64_t *revision, bool *off_unsaved);
 const char *md_nostr_presence_set(MdNostr *, uint64_t revision, bool enabled);

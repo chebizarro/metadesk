@@ -20,9 +20,12 @@ from host_announcement_fixture import call
 class PresenceRelayPeer(Peer):
     def dispatch(self, msg):
         if msg[0] == 'REQ':
-            super().dispatch(msg)
-            if any(21059 in f['kinds'] for f in msg[2:]):
+            presence = any(21059 in f['kinds'] for f in msg[2:])
+            if presence:
                 self.server.requests.put((self, msg[1], msg[2:]))
+                if self.server.manual_eose is not None:
+                    assert self.server.manual_eose.wait(15), 'no manual check barrier'
+            super().dispatch(msg)
             return
         if msg[0] == 'AUTH':
             self.identified = True
@@ -58,6 +61,7 @@ def fixture():
         relay.reqs = relay.oks = relay.eoses = 0
         relay.requests, relay.auths = queue.Queue(), queue.Queue()
         relay.presence = []
+        relay.manual_eose = None
         relay.url = f'ws://127.0.0.1:{relay.server_address[1]}'
         thread = threading.Thread(target=relay.serve_forever)
         thread.start()
@@ -144,26 +148,47 @@ def end_to_end(binary, disjoint=False):
             assert client_key != host_key
             command(b'g')
             line(b'OBSERVED', timeout=25)
+            assert relay.requests.empty(), 'possibly interactive signer subscribed automatically'
+            assert [e['tags'] for e, _ in relay.presence] == [[['p', host_key]]] * 3 + [[['p', client_key]]]
+            command(b'r')
+            line(b'RESTARTED')
+            _, _, filters = relay.requests.get(timeout=5)
+            assert filters[0]['#p'] == [host_key]
+            relay.manual_eose = threading.Event()
+            command(b'm')
+            line(b'REQUESTED')
+            _, _, filters = relay.requests.get(timeout=5)
+            assert len(relay.presence) == 4, 'manual query sent before EOSE'
+            relay.manual_eose.set()
+            assert set(filters[0]) == {'#p', 'kinds'} and filters[0]['kinds'] == [21059]
+            remote_key = filters[0]['#p'][0]
+            assert remote_key not in (client_key, host_key)
+            line(b'CANCELLED')
+            command(b'a')
+            line(b'MANUAL OBSERVED')
+            assert relay.requests.empty()
             command(b'x')
         events = relay.presence
-        # Two quiet refusals, one authorized check, one reply. The hidden
-        # refreshes and the possibly-interactive signer add no traffic.
-        assert [e['tags'] for e, _ in events] == [[['p', host_key]]] * 3 + [[['p', client_key]]], events
-        assert len({e['pubkey'] for e, _ in events}) == 4
+        # Two quiet refusals, the unchanged automatic pair, and exactly one
+        # manual query/reply pair (no query to the second saved host).
+        assert [e['tags'] for e, _ in events] == (
+            [[['p', host_key]]] * 3 + [[['p', client_key]], [['p', host_key]], [['p', remote_key]]]
+        ), events
+        assert len({e['pubkey'] for e, _ in events}) == 6
         for event, identified in events:
             assert set(event) == {'id', 'sig', 'pubkey', 'kind', 'created_at', 'tags', 'content'}, event
-            assert event['pubkey'] not in (host_key, client_key)
+            assert event['pubkey'] not in (host_key, client_key, remote_key)
             assert 'presence_query' not in event['content'] and 'available_to_request' not in event['content']
-        # The first two sends were fixture injectors. Both production sends
+        # The first two sends were fixture injectors. Production sends
         # used a connection with no account EVENT or AUTH.
         assert not any(identified for _, identified in events[2:])
         assert not any(e['kind'] in (1059, 21059) for e in relay.events.values())
         if disjoint:
             # The advertised inbox accepted the query but had no recipient
             # REQ. A positive relay OK must not prevent compatibility routing.
-            assert len(alternate.presence) == 1, alternate.presence
-            assert not alternate.presence[0][1]
-            assert alternate.presence[0][0] == events[2][0], (alternate.presence, events)
+            assert len(alternate.presence) == 2, alternate.presence
+            assert not any(identified for _, identified in alternate.presence)
+            assert [e for e, _ in alternate.presence] == [events[2][0], events[4][0]], (alternate.presence, events)
             assert alternate.requests.empty()
 
 
