@@ -1358,6 +1358,9 @@ test_signer = executable('test_signer',
   dependencies : [dep_metadesk],
 )
 test('signer abstraction', test_signer)
+test_private_presence = executable('test_private_presence', 'tests/test_private_presence.c',
+  dependencies : [dep_metadesk])
+test('private presence envelope and validity', test_private_presence)
 
 host_binding_sources = files('tests/test_host_binding.c', 'src/core/encode_openh264_fetch.c',
   'src/host/mcp_nostr_acl.c', 'src/host/mcp_proxy.c', 'src/host/capture_sync.c',

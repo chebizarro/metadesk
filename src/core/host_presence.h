@@ -45,4 +45,22 @@ void md_host_announcement_stop(MdHostAnnouncement *);
 MdHostAnnouncementState md_host_announcement_state(MdHostAnnouncement *);
 /* NULL on success; otherwise an IPC error code. */
 const char *md_host_announcement_set(MdHostAnnouncement *, uint64_t revision, bool enabled);
+
+/* Private, ephemeral presence envelopes. Transport and policy are separate. */
+enum {
+    MD_PRIVATE_PRESENCE_KIND = 21059,
+    MD_PRESENCE_QUERY_TTL = 10,
+    MD_PRESENCE_REPLY_TTL = 300,
+    MD_PRESENCE_RUMOR_MAX = 1024,
+};
+
+typedef struct {
+    char nonce[33];
+    bool reply;
+} MdPresenceMessage;
+
+bool md_presence_nonce(char out[33]);
+char *md_presence_encode(const MdPresenceMessage *);
+bool md_presence_decode(const char *, int64_t issued, int64_t now, MdPresenceMessage *);
+NostrEvent *md_presence_wrap(NostrEvent *seal, const char *recipient);
 #endif

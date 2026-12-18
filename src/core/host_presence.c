@@ -1,10 +1,14 @@
 #include "host_presence.h"
 #include "md_time.h"
+#include "platform.h"
+#include <openssl/rand.h>
+#include <jansson.h>
 #define MD_LOG_TAG "host-presence"
 #include "log.h"
 #include <nostr-filter.h>
 #include <nostr-event.h>
 #include <nostr-tag.h>
+#include <nostr-utils.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -327,4 +331,99 @@ const char *md_host_announcement_set(MdHostAnnouncement *a, uint64_t revision, b
     pthread_mutex_unlock(&a->mu);
     if (!enabled) md_nostr_announcement_wake(a->nostr);
     return error;
+}
+
+bool md_presence_nonce(char out[33]) {
+    unsigned char bytes[16];
+    if (RAND_bytes(bytes, sizeof(bytes)) != 1) return false;
+    for (size_t i = 0; i < sizeof(bytes); ++i) snprintf(out + i * 2, 3, "%02x", bytes[i]);
+    return true;
+}
+
+char *md_presence_encode(const MdPresenceMessage *message) {
+    if (!message || message->nonce[32] || strspn(message->nonce, "0123456789abcdef") != 32) return NULL;
+    json_t *j = json_pack("{s:s,s:i,s:s}", "type", message->reply ? "presence_reply" : "presence_query",
+                         "v", 1, "nonce", message->nonce);
+    if (!j) return NULL;
+    if (message->reply && json_object_set_new(j, "available_to_request", json_true())) {
+        json_decref(j);
+        return NULL;
+    }
+    char *wire = json_dumps(j, JSON_COMPACT);
+    json_decref(j);
+    return wire;
+}
+
+bool md_presence_decode(const char *wire, int64_t issued, int64_t now, MdPresenceMessage *out) {
+    if (!wire || !out || strnlen(wire, MD_PRESENCE_RUMOR_MAX + 1) > MD_PRESENCE_RUMOR_MAX ||
+        issued <= 0 || issued > now) return false;
+    json_t *j = json_loads(wire, JSON_REJECT_DUPLICATES, NULL);
+    json_t *type_value = json_object_get(j, "type");
+    const char *type = json_string_value(type_value);
+    if (type && strlen(type) != json_string_length(type_value)) type = NULL;
+    json_t *nonce = json_object_get(j, "nonce");
+    const char *hex = json_string_value(nonce);
+    bool reply = type && !strcmp(type, "presence_reply");
+    bool ok = type && (reply || !strcmp(type, "presence_query")) &&
+        json_object_size(j) == (reply ? 4U : 3U) && json_integer_value(json_object_get(j, "v")) == 1 &&
+        (!reply || json_is_true(json_object_get(j, "available_to_request"))) &&
+        hex && json_string_length(nonce) == 32 && strspn(hex, "0123456789abcdef") == 32 &&
+        now - issued < (reply ? MD_PRESENCE_REPLY_TTL : MD_PRESENCE_QUERY_TTL);
+    if (ok) {
+        out->reply = reply;
+        memcpy(out->nonce, hex, sizeof(out->nonce));
+    }
+    json_decref(j);
+    return ok;
+}
+
+static bool randomize_presence_time(int64_t *out) {
+    const uint32_t window = 2 * 86400;
+    uint32_t random;
+    do {
+        if (RAND_bytes((unsigned char *)&random, sizeof(random)) != 1) return false;
+    } while (random >= UINT32_MAX - UINT32_MAX % window);
+    int64_t now = time(NULL);
+    if (now < window) return false;
+    *out = now - random % window;
+    return true;
+}
+
+/* The pinned NIP-17 builder always signs kind 1059. Build the ephemeral
+ * envelope with the same NIP-44 and Schnorr primitives, without ever
+ * constructing (or falling back to) an event of that stored kind. */
+NostrEvent *md_presence_wrap(NostrEvent *seal, const char *recipient) {
+    if (!seal || !recipient || strlen(recipient) != 64 || !nostr_nip17_validate_seal(seal, NULL) ||
+        nostr_tags_size(nostr_event_get_tags(seal)) != 0) return NULL;
+    char *secret = nostr_key_generate_private();
+    if (!secret) return NULL;
+    char *plain = nostr_event_serialize_compact(seal), *cipher = NULL;
+    unsigned char secret_bytes[32], recipient_bytes[32];
+    NostrEvent *wrap = NULL, *result = NULL;
+    NostrTag *tag = NULL;
+    int64_t timestamp;
+    if (plain &&
+        nostr_hex2bin(secret_bytes, secret, sizeof(secret_bytes)) &&
+        nostr_hex2bin(recipient_bytes, recipient, sizeof(recipient_bytes)) &&
+        randomize_presence_time(&timestamp) &&
+        !nostr_nip44_encrypt_v2(secret_bytes, recipient_bytes, (const uint8_t *)plain, strlen(plain), &cipher) &&
+        cipher && (wrap = nostr_event_new()) && (tag = nostr_tag_new("p", recipient, NULL))) {
+        NostrTags *tags = nostr_tags_new(1, tag);
+        if (tags) {
+            tag = NULL;
+            nostr_event_set_tags(wrap, tags);
+            nostr_event_set_kind(wrap, MD_PRIVATE_PRESENCE_KIND);
+            nostr_event_set_content(wrap, cipher);
+            nostr_event_set_created_at(wrap, timestamp);
+            if (!nostr_event_sign(wrap, secret)) { result = wrap; wrap = NULL; }
+        }
+    }
+    if (tag) nostr_tag_free(tag);
+    nostr_event_free(wrap);
+    if (plain) { md_secure_zero(plain, strlen(plain)); free(plain); }
+    free(cipher);
+    md_secure_zero(secret_bytes, sizeof(secret_bytes));
+    md_secure_zero(secret, strlen(secret));
+    free(secret);
+    return result;
 }
