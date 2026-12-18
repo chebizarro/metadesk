@@ -9,9 +9,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "md_socket.h"
+#include <pthread.h>
 #ifndef _WIN32
 #include <errno.h>
-#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -19,15 +20,13 @@
 #endif
 
 
+#ifndef _WIN32
 static int run_fips_dir_exists(void)
 {
-#ifndef _WIN32
     struct stat st;
     return stat("/run/fips", &st) == 0 && S_ISDIR(st.st_mode);
-#else
-    return 0;
-#endif
 }
+#endif
 
 #if defined(__APPLE__) || defined(__FreeBSD__)
 static int var_run_fips_dir_exists(void)
@@ -50,9 +49,17 @@ static void test_result_strings(void)
 static void test_path_override(void)
 {
     char path[MD_FIPS_CONTROL_PATH_MAX];
+#ifdef _WIN32
+    MD_CHECK(md_fips_control_resolve_socket_path("12345", path, sizeof(path)) == 0);
+    MD_CHECK(strcmp(path, "12345") == 0);
+    const char *bad[] = {"0", "65536", "-1", " 21210", "127.0.0.1:21210", "localhost"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++)
+        MD_CHECK(md_fips_control_resolve_socket_path(bad[i], path, sizeof(path)) < 0);
+#else
     MD_CHECK(md_fips_control_resolve_socket_path("/tmp/custom-fips.sock",
                                                path, sizeof(path)) == 0);
     MD_CHECK(strcmp(path, "/tmp/custom-fips.sock") == 0);
+#endif
     PASS("explicit socket path override");
 }
 
@@ -96,7 +103,8 @@ static void test_default_path_order(void)
         free(old_xdg_copy);
     }
 #else
-    MD_CHECK(md_fips_control_resolve_socket_path(NULL, path, sizeof(path)) < 0);
+    MD_CHECK(md_fips_control_resolve_socket_path(NULL, path, sizeof(path)) == 0);
+    MD_CHECK(strcmp(path, "21210") == 0);
 #endif
 
     PASS("default socket path order");
@@ -193,7 +201,7 @@ static void test_params_must_be_object(void)
     cJSON *params = cJSON_CreateArray();
     MD_CHECK(params != NULL);
     MdFipsControlResponse resp = {0};
-    MdFipsControlResult r = md_fips_control_request("/tmp/unused-fips.sock",
+    MdFipsControlResult r = md_fips_control_request(NULL,
                                                     "connect", params, 10, &resp);
     MD_CHECK(r == MD_FIPS_CONTROL_INVALID_ARGUMENT);
     MD_CHECK(resp.result == MD_FIPS_CONTROL_INVALID_ARGUMENT);
@@ -202,9 +210,8 @@ static void test_params_must_be_object(void)
     PASS("params object validation");
 }
 
-#ifndef _WIN32
 typedef struct {
-    int srv_fd;
+    MdSocket srv_fd;
     const char *response;
     char request[512];
     ssize_t request_len;
@@ -213,13 +220,13 @@ typedef struct {
 static void *fake_server_thread(void *arg)
 {
     FakeServer *srv = arg;
-    int fd = accept(srv->srv_fd, NULL, NULL);
+    MdSocket fd = md_socket_accept(srv->srv_fd, NULL, NULL);
     MD_CHECK(fd >= 0);
 
     size_t off = 0;
     while (off + 1 < sizeof(srv->request)) {
         char ch;
-        ssize_t n = read(fd, &ch, 1);
+        ssize_t n = md_socket_recv(fd, &ch, 1, 0);
         MD_CHECK(n == 1);
         srv->request[off++] = ch;
         if (ch == '\n') break;
@@ -227,15 +234,34 @@ static void *fake_server_thread(void *arg)
     srv->request[off] = '\0';
     srv->request_len = (ssize_t)off;
 
-    size_t response_len = strlen(srv->response);
-    ssize_t written = write(fd, srv->response, response_len);
-    MD_CHECK(written == (ssize_t)response_len);
-    close(fd);
+    if (srv->response) {
+        size_t response_len = strlen(srv->response);
+        ssize_t written = md_socket_send(fd, srv->response, response_len, 0);
+        MD_CHECK(written == (ssize_t)response_len);
+    } else {
+        char unused;
+        MD_CHECK(md_socket_recv(fd, &unused, 1, 0) == 0);
+    }
+    md_socket_close(fd);
     return NULL;
 }
 
-static int make_fake_listener(const char *path)
+static MdSocket make_fake_listener(char *path, size_t cap, const char *label)
 {
+#ifdef _WIN32
+    (void)label;
+    MdSocket fd = md_socket_open(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    MD_CHECK(fd >= 0);
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(addr);
+    MD_CHECK(md_socket_listener_reuse(fd) == 0);
+    MD_CHECK(md_socket_bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    MD_CHECK(md_socket_getname(fd, (struct sockaddr *)&addr, &len) == 0);
+    snprintf(path, cap, "%u", (unsigned)ntohs(addr.sin_port));
+#else
+    snprintf(path, cap, "/tmp/md-fips-%s-%d.sock", label, (int)getpid());
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     MD_CHECK(fd >= 0);
 
@@ -247,17 +273,26 @@ static int make_fake_listener(const char *path)
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
 
     MD_CHECK(bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
-    MD_CHECK(listen(fd, 1) == 0);
+#endif
+    MD_CHECK(md_socket_listen(fd, 1) == 0);
     return fd;
+}
+
+static void close_fake_listener(MdSocket fd, const char *path)
+{
+    md_socket_close(fd);
+#ifndef _WIN32
+    unlink(path);
+#else
+    (void)path;
+#endif
 }
 
 static void test_one_shot_request(void)
 {
     char path[108];
-    snprintf(path, sizeof(path), "/tmp/metadesk-fips-control-%d.sock", (int)getpid());
-
     FakeServer srv = {
-        .srv_fd = make_fake_listener(path),
+        .srv_fd = make_fake_listener(path, sizeof(path), "status"),
         .response = "{\"status\":\"ok\",\"data\":{\"state\":\"running\"}}\n",
         .request = {0},
         .request_len = 0,
@@ -282,8 +317,7 @@ static void test_one_shot_request(void)
     MD_CHECK(strstr(srv.request, "fips-nat") == NULL);
 
     md_fips_control_response_free(&resp);
-    close(srv.srv_fd);
-    unlink(path);
+    close_fake_listener(srv.srv_fd, path);
     PASS("one-shot line-delimited request");
 }
 
@@ -292,14 +326,14 @@ static void test_one_shot_request(void)
 static void test_auto_mode_choice(void)
 {
     char path[108], why[512] = "";
-    snprintf(path, sizeof(path), "/tmp/metadesk-fips-auto-%d.sock", (int)getpid());
-    unlink(path);
+    MdSocket unused = make_fake_listener(path, sizeof(path), "missing-auto");
+    close_fake_listener(unused, path);
     MD_CHECK(md_fips_embed_auto(path, 200, why, sizeof(why)) == md_fips_embed_supported());
     MD_CHECK(strstr(why, "no FIPS daemon answers on ") != NULL && strstr(why, path) != NULL);
     MD_CHECK((strstr(why, "this build has no embedded node") == NULL) == md_fips_embed_supported());
 
     FakeServer srv = {
-        .srv_fd = make_fake_listener(path),
+        .srv_fd = make_fake_listener(path, sizeof(path), "auto"),
         .response = "{\"status\":\"ok\",\"data\":{\"state\":\"running\"}}\n",
     };
     pthread_t tid;
@@ -314,17 +348,15 @@ static void test_auto_mode_choice(void)
     MD_CHECK(pthread_create(&tid, NULL, fake_server_thread, &srv) == 0);
     MD_CHECK(md_fips_embed_auto(path, 1000, NULL, 0) == md_fips_embed_supported());
     MD_CHECK(pthread_join(tid, NULL) == 0);
-    close(srv.srv_fd);
-    unlink(path);
+    close_fake_listener(srv.srv_fd, path);
     PASS("auto mode prefers an answering daemon");
 }
 
 static void test_daemon_unavailable(void)
 {
     char path[108];
-    snprintf(path, sizeof(path), "/tmp/metadesk-fips-control-missing-%d.sock",
-             (int)getpid());
-    unlink(path);
+    MdSocket unused = make_fake_listener(path, sizeof(path), "missing");
+    close_fake_listener(unused, path);
 
     MdFipsControlResponse resp = {0};
     MdFipsControlResult r = md_fips_control_request(path, "show_status", NULL,
@@ -341,10 +373,8 @@ static void test_daemon_unavailable(void)
 static void test_peer_ready_from_show_peers(void)
 {
     char path[108];
-    snprintf(path, sizeof(path), "/tmp/metadesk-fips-ready-%d.sock", (int)getpid());
-
     FakeServer srv = {
-        .srv_fd = make_fake_listener(path),
+        .srv_fd = make_fake_listener(path, sizeof(path), "ready"),
         .response = "{\"status\":\"ok\",\"data\":{\"peers\":[{\"npub\":\"npub1peer\",\"connectivity\":\"connected\",\"link_id\":7}]}}\n",
         .request = {0},
         .request_len = 0,
@@ -364,8 +394,7 @@ static void test_peer_ready_from_show_peers(void)
     MD_CHECK(pthread_join(tid, NULL) == 0);
     MD_CHECK(strstr(srv.request, "\"command\":\"show_peers\"") != NULL);
 
-    close(srv.srv_fd);
-    unlink(path);
+    close_fake_listener(srv.srv_fd, path);
     PASS("peer readiness from show_peers");
 }
 static void *stale_session_server(void *data) {
@@ -377,9 +406,8 @@ static void *stale_session_server(void *data) {
 }
 static void test_stale_session_not_ready(void) {
     char path[108];
-    snprintf(path, sizeof(path), "/tmp/md-w6-stale-%d.sock", getpid());
     FakeServer srv = {
-        .srv_fd = make_fake_listener(path),
+        .srv_fd = make_fake_listener(path, sizeof(path), "stale"),
         .response = "{\"status\":\"ok\",\"data\":{\"peers\":[{\"npub\":\"npub1peer\",\"connectivity\":\"disconnected\"}]}}\n",
     };
     pthread_t tid;
@@ -389,14 +417,26 @@ static void test_stale_session_not_ready(void) {
              == MD_FIPS_PEER_CONVERGING);
     MD_CHECK(strstr(ready.detail, "route unverified"));
     pthread_join(tid, NULL);
-    close(srv.srv_fd); unlink(path);
+    close_fake_listener(srv.srv_fd, path);
     PASS("stale established session without link is not ready");
 }
-#else
-static void test_one_shot_request(void) { PASS("one-shot request skipped on Windows"); }
-static void test_daemon_unavailable(void) { PASS("daemon unavailable skipped on Windows"); }
-static void test_peer_ready_from_show_peers(void) { PASS("peer readiness skipped on Windows"); }
-#endif
+
+static void test_stalled_response(void)
+{
+    char path[108];
+    FakeServer srv = { .srv_fd = make_fake_listener(path, sizeof(path), "stall") };
+    pthread_t tid;
+    MD_CHECK(pthread_create(&tid, NULL, fake_server_thread, &srv) == 0);
+    MdFipsControlResponse resp = {0};
+    MD_CHECK(md_fips_control_request(path, "show_status", NULL, 200, &resp) ==
+             MD_FIPS_CONTROL_DAEMON_UNAVAILABLE);
+    MD_CHECK(strstr(resp.message, "read timeout") != NULL);
+    MD_CHECK(pthread_join(tid, NULL) == 0);
+    MD_CHECK(strstr(srv.request, "show_status") != NULL);
+    close_fake_listener(srv.srv_fd, path);
+    md_fips_control_response_free(&resp);
+    PASS("stalled response times out and closes socket");
+}
 
 int main(void)
 {
@@ -414,8 +454,7 @@ int main(void)
     test_daemon_unavailable();
     test_auto_mode_choice();
     test_peer_ready_from_show_peers();
-#ifndef _WIN32
     test_stale_session_not_ready();
-#endif
+    test_stalled_response();
     return md_test_report();
 }

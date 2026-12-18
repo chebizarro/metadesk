@@ -983,8 +983,8 @@ if host_os == 'linux' or host_os == 'darwin'
   endif
 endif
 
-# Opt-in Linux full-process session fixture; never installed (md-pss).
-if enable_nip46 and host_os == 'linux'
+# Full-process session fixture; never installed (md-pss, md-oht6).
+if enable_nip46 and (host_os == 'linux' or host_os == 'windows')
   access_bunker_fixture = executable('access_bunker_fixture',
     'tests/access_bunker_fixture.c', dependencies : [dep_metadesk])
 endif
@@ -1395,6 +1395,13 @@ if enable_nip5f and enable_client and (host_os == 'linux' or host_os == 'darwin'
   test('private allowlist real host/client loopback', accounts_python,
     args : [files('tests/access_private_session.py'), metadesk_host, metadesk_client, access_signer_fixture],
     timeout : 90)
+endif
+if host_os == 'windows' and enable_client and enable_nip46
+  windows_session_crypto = executable('windows_session_crypto',
+    'tests/access_signer_fixture.c', dependencies : [dep_metadesk])
+  test('Windows host/client loopback recovery', find_program('python3'),
+    args : [files('tests/windows_session.py'), metadesk_host, metadesk_client,
+            access_bunker_fixture, windows_session_crypto], timeout : 140)
 endif
 # Real host and client, each with its own embedded FIPS node, over a private
 # relay and loopback UDP: no daemon, TUN or privileges.

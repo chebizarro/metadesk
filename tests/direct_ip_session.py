@@ -22,10 +22,10 @@ from test_client_startup import env_for
 
 
 class Process:
-    def __init__(self, args, env):
+    def __init__(self, args, env, stdin=None):
         self.lines = []
         self.changed = threading.Condition()
-        self.p = subprocess.Popen(args, env=env, stdout=subprocess.PIPE,
+        self.p = subprocess.Popen(args, env=env, stdin=stdin, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True)
         def read():
             for line in self.p.stdout:
@@ -93,6 +93,7 @@ class Proxy(socketserver.BaseRequestHandler):
                             return
                         with self.server.lock:
                             captured[0 if source is self.request else 1].extend(data)
+                            self.server.lock.notify_all()
                         (upstream if source is self.request else self.request).sendall(data)
         except (EOFError, OSError):
             pass
@@ -176,6 +177,13 @@ def check_live_grants(mode, relay, crypto, env, timestamp, host, client, accepta
     print(f"PASS: {mode}: signed ACL reduction and removal, native loopback bind and recovery behavior")
 
 
+def seed_allowlist(relay, crypto, env, caps="video"):
+    timestamp = int(time.time())
+    event = sign_policy(crypto, env, caps, timestamp)
+    relay.events[event["id"]] = event
+    return timestamp
+
+
 def run(host, client, crypto, route_recovery=False, live_grants=None):
     with tempfile.TemporaryDirectory(prefix="md-w12-direct-") as tmp:
         root = Path(tmp).resolve()
@@ -189,9 +197,7 @@ def run(host, client, crypto, route_recovery=False, live_grants=None):
             relay.release_eose = threading.Event()
             relay.RequestHandlerClass = StartupRelayPeer
         url = f"ws://127.0.0.1:{relay.server_address[1]}"
-        timestamp = int(time.time())
-        event = sign_policy(crypto, env, "video,agent" if live_grants else "video", timestamp)
-        relay.events[event["id"]] = event
+        timestamp = seed_allowlist(relay, crypto, env, "video,agent" if live_grants else "video")
         signers = [PrivateUnixServer(str(root / (role + ".sock")), Signer)
                    for role in ("host", "client")]
         for server, role in zip(signers, ("host", "client")):
@@ -216,7 +222,7 @@ def run(host, client, crypto, route_recovery=False, live_grants=None):
             port_socket.bind(("127.0.0.1", 0))
             port = port_socket.getsockname()[1]
         proxy = ProxyServer(("127.0.0.1", 0), Proxy)
-        proxy.target, proxy.lock = port, threading.Lock()
+        proxy.target, proxy.lock = port, threading.Condition()
         proxy.proofs, proxy.connections = [], []
         proxy.blackholed, proxy.release = set(), threading.Event()
         servers = [relay, *signers, proxy]
