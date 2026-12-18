@@ -92,7 +92,8 @@ typedef struct MdLocalDeny {
 } MdLocalDeny;
 
 /* Host-local settings have a separate namespace and writer lock. No relay sync. */
-MdManagedStore *md_host_settings_open(MdAccountBinding *, const char *host_key);
+/* On startup, only a positively absent settings directory is reported as missing. */
+MdManagedStore *md_host_settings_open(MdAccountBinding *, const char *host_key, bool create, bool *missing);
 bool md_host_settings_read_denies(MdManagedStore *, MdLocalDeny *);
 bool md_host_settings_write_denies(MdManagedStore *, const MdLocalDeny *);
 

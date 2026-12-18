@@ -1,4 +1,5 @@
 #include "host-client.h"
+#include "management_ipc.h"
 #include "md_test.h"
 #include <time.h>
 #include "manager_fake_host.h"
@@ -41,6 +42,12 @@ int main(void) {
     MD_CHECK(!md_manager_host_validate(j,&error)); g_clear_error(&error); cJSON_Delete(j);
     j=cJSON_Parse("{\"v\":1,\"v\":1}"); MD_CHECK(!md_manager_host_validate(j,&error)); g_clear_error(&error); cJSON_Delete(j);
     ManagerFakeHost fake; fake_start(&fake);
+#ifdef __APPLE__
+    /* On macOS /tmp is an alias; production accepts only canonical parents. */
+    char *canonical=realpath(fake.path,NULL);
+    if (!canonical) { fake_stop(&fake); return 1; }
+    g_free(fake.path); fake.path=g_strdup(canonical); free(canonical);
+#endif
     g_autoptr(MdManagerHost) host=md_manager_host_new();
     md_manager_host_connect(host,fake.path);
     MANAGER_WAIT(md_manager_host_policy(host)&&!md_manager_host_busy(host));
@@ -68,8 +75,21 @@ int main(void) {
     fake.wrong_version=FALSE;
     md_manager_host_connect(host,fake.path);
     MANAGER_WAIT(md_manager_host_policy(host)&&!md_manager_host_busy(host));
-    // The client has a fixed-size framing buffer, even without a terminating LF.
-    char oversized[8194]; memset(oversized,'x',sizeof(oversized)); gsize written=0;
+    j=fake_snapshot(7,FALSE);
+    cJSON_AddBoolToObject(j,"local_deny_unreadable",FALSE);
+    cJSON *denies=cJSON_AddArrayToObject(j,"locally_denied");
+    for (unsigned i=0;i<256;++i) {
+        char peer[65]; g_snprintf(peer,sizeof(peer),"%064x",i);
+        cJSON *row=cJSON_CreateObject();
+        cJSON_AddStringToObject(row,"peer",peer);
+        cJSON_AddBoolToObject(row,"removal_unconfirmed",TRUE);
+        cJSON_AddItemToArray(denies,row);
+    }
+    fake_push(&fake,j);
+    MANAGER_WAIT(md_manager_json_uint(md_manager_host_snapshot(host),"revision")==7);
+    MD_CHECK(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(md_manager_host_snapshot(host),"locally_denied"))==256);
+    // The client still rejects an oversized frame without a terminating LF.
+    char oversized[MD_MANAGEMENT_REPLY_MAX+2]; memset(oversized,'x',sizeof(oversized)); gsize written=0;
     MD_CHECK(g_output_stream_write_all(g_io_stream_get_output_stream(G_IO_STREAM(fake.subscriber)),oversized,sizeof(oversized),&written,NULL,NULL));
     MANAGER_WAIT(!md_manager_host_ready(host));
     MD_CHECK(strstr(md_manager_host_status(host),"oversized"));

@@ -1184,6 +1184,22 @@ static void confirm_local_removals(MdNostr *n) {
     }
 }
 
+/* Caller holds deny_write_mu. A missing record is read-only at startup.
+ * If another process created a deny before we took the writer lock, don't
+ * overwrite it with our process's older empty baseline. */
+static bool write_local_denies(MdNostr *n, const MdLocalDeny *denies) {
+    if (!n->host_settings) {
+        MdManagedStore *store = md_host_settings_open(n->owner, n->pk_hex, true, NULL);
+        MdLocalDeny disk;
+        if (!md_host_settings_read_denies(store, &disk) || disk.count) {
+            md_managed_store_close(store);
+            return false;
+        }
+        n->host_settings = store;
+    }
+    return md_host_settings_write_denies(n->host_settings, denies);
+}
+
 /* Clear only after a successful atomic replacement. A winner arriving during
  * the write may mark more rows; those rows remain for the next flush. */
 static bool flush_local_denies(MdNostr *n, const char *reallow) {
@@ -1198,7 +1214,7 @@ static bool flush_local_denies(MdNostr *n, const char *reallow) {
     }
     bool write = next.count != n->local_denies.count;
     pthread_mutex_unlock(&n->allowlist_mu);
-    bool ok = !write || md_host_settings_write_denies(n->host_settings, &next);
+    bool ok = !write || write_local_denies(n, &next);
     if (write && ok) {
         pthread_mutex_lock(&n->allowlist_mu);
         for (size_t i = 0, j = 0; i < n->local_denies.count; ++i)
@@ -1274,7 +1290,7 @@ MdLocalDenyResult md_nostr_local_revoke(MdNostr *n, const char *peer, const uint
         snapshot = n->local_denies;
     }
     pthread_mutex_unlock(&n->allowlist_mu);
-    if (rc == MD_LOCAL_DENY_OK && !md_host_settings_write_denies(n->host_settings, &snapshot))
+    if (rc == MD_LOCAL_DENY_OK && !write_local_denies(n, &snapshot))
         rc = MD_LOCAL_DENY_IO;
     pthread_mutex_unlock(&n->deny_write_mu);
     operation_end(n);
@@ -2048,8 +2064,9 @@ MdNostr *md_nostr_create(const MdNostrConfig *cfg, const MdNostrCallbacks *cbs) 
         n->cbs = *cbs;
 
     if (owns_host(n) && n->cbs.on_acl_winner) {
-        n->host_settings = md_host_settings_open(n->owner, n->pk_hex);
-        n->deny_unreadable = !md_host_settings_read_denies(n->host_settings, &n->local_denies);
+        bool missing;
+        n->host_settings = md_host_settings_open(n->owner, n->pk_hex, false, &missing);
+        n->deny_unreadable = !missing && !md_host_settings_read_denies(n->host_settings, &n->local_denies);
         if (n->deny_unreadable) MD_LOG_W("host local deny record unavailable; remembered access disabled");
     }
 

@@ -929,7 +929,24 @@ static bool make_settings_path(char *path) {
 }
 #endif
 
-MdManagedStore *md_host_settings_open(MdAccountBinding *binding, const char *key) {
+static bool settings_directory_missing(const char *path) {
+#ifdef _WIN32
+    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    wchar_t *wide = len > 0 ? malloc((size_t)len * sizeof(*wide)) : NULL;
+    if (!wide) return false;
+    DWORD error = ERROR_INVALID_NAME;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, len) &&
+        GetFileAttributesW(wide) == INVALID_FILE_ATTRIBUTES) error = GetLastError();
+    free(wide);
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+#else
+    struct stat st;
+    return lstat(path, &st) && errno == ENOENT;
+#endif
+}
+
+MdManagedStore *md_host_settings_open(MdAccountBinding *binding, const char *key, bool create, bool *missing) {
+    if (missing) *missing = false;
     if (!hex(key, 64)) return NULL;
     if (binding) {
         char *actual = NULL;
@@ -940,19 +957,28 @@ MdManagedStore *md_host_settings_open(MdAccountBinding *binding, const char *key
     }
     char *base = md_managed_store_default_directory();
     if (!base) return NULL;
-    size_t size = strlen(base) + sizeof("/host-settings");
+    size_t parent_size = strlen(base) + sizeof("/host-settings");
+    size_t size = parent_size + 65;
     char *path = malloc(size);
     MdManagedStore *store = NULL;
     if (path) {
 #ifdef _WIN32
-        snprintf(path, size, "%s\\host-settings", base);
-        MdWinDirectory *dir = md_win_directory(path, true);
-        if (dir) store = open_store_role(binding, path, false, key);
-        md_win_directory_close(dir);
+        snprintf(path, size, "%s\\host-settings\\%s", base, key);
 #else
-        snprintf(path, size, "%s/host-settings", base);
-        if (make_settings_path(path)) store = open_store_role(binding, path, false, key);
+        snprintf(path, size, "%s/host-settings/%s", base, key);
 #endif
+        bool absent = !create && settings_directory_missing(path);
+        if (missing) *missing = absent;
+        path[parent_size - 1] = 0;
+        if (!absent) {
+#ifdef _WIN32
+            MdWinDirectory *dir = md_win_directory(path, create);
+            if (dir) store = open_store_role(binding, path, false, key);
+            md_win_directory_close(dir);
+#else
+            if (!create || make_settings_path(path)) store = open_store_role(binding, path, false, key);
+#endif
+        }
     }
     free(path);
     free(base);

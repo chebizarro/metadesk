@@ -79,7 +79,9 @@ def run(binding, crypto, relay, root):
                         continue
                     phase = line[4:]
                     if phase == "deny-write-fail":
-                        assert not record.exists()
+                        assert not (root / "state").exists(), "startup with no deny record must not create settings"
+                        store.parent.mkdir(mode=0o700, parents=True)
+                        store.mkdir(mode=0o700)
                         scratch.mkdir()
                     elif phase == "deny-publish-fail":
                         assert not record.exists() and not relay.edits, "failed write must not publish"
