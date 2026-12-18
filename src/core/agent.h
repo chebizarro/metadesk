@@ -46,6 +46,11 @@ typedef struct {
 /* Create agent handler. Takes shared references (does NOT own them). */
 MdAgent *md_agent_create(const MdAgentConfig *cfg);
 
+/* Execute an action and return its owned full tree or delta without doing I/O
+ * on a stream. A successful action may have no update. */
+int md_agent_action_update(MdAgent *agent, const uint8_t *payload, uint32_t payload_len,
+                           char **update, bool *is_delta);
+
 /* Handle an incoming MD_PKT_ACTION packet.
  * Parses the JSON, resolves target, injects action, computes delta,
  * and sends the response packet(s) on the stream.

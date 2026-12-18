@@ -1,0 +1,81 @@
+"""Two pinned TLS fixture peers through a 1 Mbit/s host-upload loopback proxy."""
+
+import concurrent.futures
+import errno
+import socket
+import subprocess
+import sys
+import time
+
+
+BYTES_PER_SECOND = 1_000_000 / 8
+FRAME_BYTES = 512 * 1024
+
+
+def forward(source, dest, paced):
+    delivered = 0
+    started = time.monotonic()
+    release = started
+    while data := source.recv(4096):
+        if paced:
+            # Pace encrypted bytes on a monotonic schedule. Carry scheduling
+            # jitter forward instead of charging it to every chunk. Idle
+            # credit is at most one chunk. This sleep only shapes traffic.
+            release = max(release + len(data) / BYTES_PER_SECOND, time.monotonic())
+            time.sleep(max(0, release - time.monotonic()))
+        dest.sendall(data)
+        delivered += len(data)
+    try:
+        dest.shutdown(socket.SHUT_WR)
+    except OSError as error:
+        if error.errno != errno.ENOTCONN:
+            raise
+    return delivered, time.monotonic() - started
+
+
+def main(binary):
+    upstream, host_fd = socket.socketpair()
+    # The host uses the same acceptor seam as embedded FIPS. A local stream
+    # pair avoids putting a second autotuned TCP receive window *before* the
+    # rate limiter, which would allow the host to send ahead of the link.
+    with upstream, host_fd, socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(10)
+        upstream.settimeout(12)
+        fd = host_fd.fileno()
+        with subprocess.Popen([binary, "--slow-host", str(fd)], pass_fds=(fd,),
+                              stdout=subprocess.PIPE, text=True) as host:
+            try:
+                host_fd.close()
+                pin, token = host.stdout.readline().split()
+                with subprocess.Popen([binary, "--slow-peer", str(listener.getsockname()[1]),
+                                       pin, token]) as peer:
+                    try:
+                        downstream, _ = listener.accept()
+                        with downstream, concurrent.futures.ThreadPoolExecutor(2) as executor:
+                            downstream.settimeout(12)
+                            downstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                            upload = executor.submit(forward, upstream, downstream, True)
+                            download = executor.submit(forward, downstream, upstream, False)
+                            assert peer.wait(timeout=20) == 0
+                            host_rc = host.wait(timeout=5)
+                            host_output = host.stdout.read()
+                            assert host_rc == 0, host_output
+                            print(host_output, end="")
+                            sent, seconds = upload.result(timeout=5)
+                            download.result(timeout=5)
+                            assert sent >= 2 * FRAME_BYTES
+                            assert seconds >= sent / BYTES_PER_SECOND
+                            print(f"Verified two framed IDRs and bidirectional keepalives: "
+                                  f"{sent} encrypted bytes paced at 1 Mbit/s in {seconds:.2f} s")
+                    finally:
+                        if peer.poll() is None:
+                            peer.kill()
+            finally:
+                if host.poll() is None:
+                    host.kill()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

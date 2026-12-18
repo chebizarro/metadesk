@@ -119,6 +119,10 @@ void md_stream_server_set_peer_filter(MdStreamServer *srv, MdStreamPeerFilter fi
  * Returns a connected MdStream, or NULL on timeout/error. */
 MdStream *md_stream_server_accept(MdStreamServer *srv, uint32_t timeout_ms);
 
+/* Drain at most one extra connection without starting a handshake.
+ * timeout_ms must be positive (zero is an unbounded accept). */
+void md_stream_server_reject_one(MdStreamServer *srv, uint32_t timeout_ms);
+
 /* Where an accepted stream came from: the remote address for a TCP server,
  * the acceptor's label otherwise (the peer node's npub for an embedded FIPS
  * listener, where the mesh session has authenticated it). "" for an
@@ -169,6 +173,21 @@ int md_stream_start_tls(MdStream *s, uint32_t timeout_ms, const MdStreamTlsConfi
  * Returns 0 on success, -1 on error. */
 int md_stream_send(MdStream *s, uint8_t type, uint32_t seq,
                    const uint8_t *payload, uint32_t payload_len);
+
+/* One monotonic deadline for the entire packet, including partial progress.
+ * Invalid arguments do not write; any I/O failure or expiry closes the stream. */
+int md_stream_send_until(MdStream *s, uint8_t type, uint32_t seq,
+                         const uint8_t *payload, uint32_t payload_len,
+                         uint64_t deadline_ms);
+
+/* Application writer: close after 2 s without write progress, not after
+ * a fixed frame duration. Same failure/close contract as send_until. */
+#define MD_STREAM_WRITE_STALL_MS 2000u
+int md_stream_send_progress(MdStream *s, uint8_t type, uint32_t seq,
+                            const uint8_t *payload, uint32_t payload_len);
+
+/* Limit queued kernel data before starting the application writer. */
+int md_stream_limit_send_backlog(MdStream *s);
 
 /* Receive a framed packet from the stream.
  * Blocks until a complete packet is available, timeout, or error.
