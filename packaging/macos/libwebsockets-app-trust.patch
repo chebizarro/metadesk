@@ -1,0 +1,20 @@
+--- a/lib/tls/openssl/openssl-client.c
++++ b/lib/tls/openssl/openssl-client.c
+@@ -35,0 +36 @@
++#include "macos_ca.h"
+@@ -928,0 +930,7 @@
++	char app_ca[PATH_MAX];
++	int app_trust = md_macos_ca_file(app_ca);
++	if (app_trust < 0)
++		return 1;
++	if (app_trust)
++		ca_filepath = app_ca;
++
+@@ -1216 +1224 @@
+-	if (!lws_check_opt(vh->options, LWS_SERVER_OPTION_DISABLE_OS_CA_CERTS))
++	if (!app_trust && !lws_check_opt(vh->options, LWS_SERVER_OPTION_DISABLE_OS_CA_CERTS))
+@@ -1246,0 +1255,4 @@
++			if (app_trust) {
++				lwsl_err("TLS: reinstall the Metadesk app to restore its CA bundle\n");
++				return 1;
++			}

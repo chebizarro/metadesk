@@ -21,6 +21,33 @@ build that created an item: an update may prompt or refuse access, and you may
 need to pair remote signers again. Download approval and Keychain upgrade behavior have
 not been tested. Signed on-screen qualification remains open (`md-8xlg`, `md-wdi3`).
 
+## Bundled TLS trust
+
+Both apps ship the [2026-12-03 curl Mozilla CA extract](https://curl.se/ca/cacert-2026-12-03.pem)
+(MPL 2.0). The bundler checks its pinned SHA-256 and records the version and
+hash in `metadesk-bundle.json`. On CA updates, verify the dated upstream PEM
+and checksum, update the pin, and run the relocation check for both apps.
+The release build patches the pinned libwebsockets client context because
+nostrc does not supply a CA path. Relay WSS and HTTPS discovery use
+`Contents/Resources/cacert.pem` relative to the running app, without an
+OpenSSL default-store fallback. Unbundled developer builds keep their
+existing trust settings. Desktop-stream pinning is unchanged. The release bundles pinned libcurl
+built against OpenSSL: Apple’s libcurl can still trust Keychain roots even
+when given an explicit CA file.
+
+Run the opt-in live gate against each assembled release app. `--scratch`
+should name an existing directory outside its producer directories. The
+check copies the app there and uses the relocated app's own libnostr and
+private TLS libraries to wait for a verified WebSocket upgrade. It does not
+use signer credentials or send Nostr messages. It also proves that a valid
+but unrelated CA and a missing CA are rejected, even with `SSL_CERT_FILE`
+pointing to the working PEM. No original app files are modified.
+
+```sh
+python3 packaging/macos/check-relay-tls.py /path/to/Metadesk.app --scratch /path/to/scratch --https-discovery
+python3 packaging/macos/check-relay-tls.py '/path/to/Metadesk Manager.app' --scratch /path/to/scratch --https-discovery
+```
+
 In `deps.lock.json`, `type: git` pins the repository URL and full `commit`
 and `tree` object IDs. The builder shallow-fetches the exact commit and checks
 both IDs before exporting a clean source tree with local `git archive`; the
@@ -58,8 +85,8 @@ export MD_DEPS_PREFIX=/private/tmp/md-release-new/deps/prefix MD_MACOS_MIN=13.0
 
 No target libraries are installed system-wide. Tools may be Homebrew
 executables, but target pkg-config discovery is isolated, CMake ignores host
-package prefixes, and Meson receives `macos_deps_prefix`. Apple SDK libcurl,
-uuid, zlib and frameworks remain OS-owned. The profile uses real SDL2, libyuv
+package prefixes, and Meson receives `macos_deps_prefix`. Apple SDK uuid,
+zlib and frameworks remain OS-owned. The profile uses real SDL2, libyuv
 without JPEG, OpenSSL 3 and nostrc built without GLib, with NIP-46/NIP-5F. NIP-55L is off.
 OpenH264 is neither downloaded nor bundled. FFmpeg uses the existing shared
 `packaging/ffmpeg/build-minimal-lgpl.sh macos` interface unchanged.

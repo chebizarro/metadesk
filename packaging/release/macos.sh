@@ -94,7 +94,8 @@ git -C "$work/proxy-libintl" fetch -q --depth=1 "$(jq -er .url <<< "$pin")" "$co
 git -C "$work/proxy-libintl" archive --format=tar "$commit" \
     > "$closure/proxy-libintl-$(jq -er .version <<< "$pin").tar"
 cp packaging/macos/GLIB-SOURCE.md "$closure/README.md"
-cp packaging/macos/build-deps.py packaging/git_source.py "$deps/deps.lock.json" "$closure/"
+cp packaging/macos/build-deps.py packaging/macos/macos_ca.h \
+    packaging/macos/libwebsockets-app-trust.patch packaging/git_source.py "$deps/deps.lock.json" "$closure/"
 
 python3 packaging/macos/measure_dmg.py "$mountpoint" "$deps/deps.lock.json" > "$work/inventory.json"
 # Enforce existing reviewed routes on the measured payload before recording it.
