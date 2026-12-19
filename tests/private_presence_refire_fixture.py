@@ -46,6 +46,8 @@ class PresenceRelayPeer(Peer):
                     for sid, filters in peer.subs.items():
                         if any(matches(event, f) for f in filters):
                             peer.send(['EVENT', sid, event])
+                if self.server.presence_events is not None:
+                    self.server.presence_events.put(event)
             return
         if msg[0] == 'EVENT':
             self.identified = True
@@ -53,7 +55,7 @@ class PresenceRelayPeer(Peer):
 
 
 @contextmanager
-def fixture():
+def fixture(presence_events=None):
     with socketserver.ThreadingTCPServer(('127.0.0.1', 0), PresenceRelayPeer) as relay:
         relay.daemon_threads = True
         relay.lock = threading.RLock()
@@ -61,6 +63,7 @@ def fixture():
         relay.reqs = relay.oks = relay.eoses = 0
         relay.requests, relay.auths = queue.Queue(), queue.Queue()
         relay.presence = []
+        relay.presence_events = presence_events
         relay.manual_eose = None
         relay.url = f'ws://127.0.0.1:{relay.server_address[1]}'
         thread = threading.Thread(target=relay.serve_forever)
@@ -193,8 +196,49 @@ def end_to_end(binary, disjoint=False):
             assert alternate.requests.empty()
 
 
+def overlap(binary, mode):
+    events = queue.Queue()
+    with tempfile.TemporaryDirectory(prefix='presence-overlap-', dir='/tmp') as tmp, fixture(events) as relay:
+        root = Path(tmp).resolve()
+        host_dir = root / 'host'
+        host_dir.mkdir(mode=0o700)
+        sock = root / 'host.sock'
+        env = dict(os.environ, HOME=str(root), XDG_STATE_HOME=str(root / 'state'),
+                   XDG_CONFIG_HOME=str(root / 'config'), XDG_CACHE_HOME=str(root / 'cache'))
+        with program([binary, relay.url, str(host_dir), str(sock), mode], env=env) as (line, command, _):
+            line(b'HOST READY')
+            snapshot = call(sock, 'management.snapshot')
+            host = snapshot['host']
+            enabled = call(sock, 'host.set_discovery', generation=snapshot['generation'],
+                           discovery_revision=host['private_presence_revision'], private_presence_enabled=True)
+            assert enabled['ok'] and enabled['host']['private_presence_enabled'], enabled
+            _, _, filters = relay.requests.get(timeout=5)
+            host_key, = filters[0]['#p']
+            assert filters == [{'kinds': [21059], '#p': [host_key]}], filters
+            before = call(sock, 'management.snapshot')
+            command(b'g')
+            line(b'EXACT: 0 decrypts, 0 queued')
+            result = (b'FULL: 34 offer decrypts, query dropped' if mode == 'full'
+                      else b'QUIET: 2 offer decrypts, 2 wrong-type decrypts')
+            line(result)
+            assert call(sock, 'management.snapshot') == before
+            sent = 22 if mode == 'full' else 6
+            for _ in range(sent):
+                event = events.get(timeout=5)
+                assert [tag for tag in event['tags'] if tag[0] == 'p'] == [['p', host_key]], event
+            assert events.empty(), 'stray wrap elicited a reply'
+            command(b'q')
+            reply = events.get(timeout=5)
+            assert len(reply['tags']) == 1 and reply['tags'][0][0] == 'p' and reply['tags'][0][1] != host_key, reply
+            command(b'x')
+        assert events.empty(), 'unexpected extra presence publication'
+        print(f'EXACT: 0 decrypts, 0 queued; {result.decode()}; fresh query answered')
+
+
 if __name__ == '__main__':
-    if len(sys.argv) > 2 and sys.argv[2] == '--disjoint':
+    if len(sys.argv) == 4 and sys.argv[2] == '--overlap':
+        overlap(sys.argv[1], sys.argv[3])
+    elif len(sys.argv) > 2 and sys.argv[2] == '--disjoint':
         end_to_end(sys.argv[1], disjoint=True)
     else:
         refire(sys.argv[1], 'reconnect')
