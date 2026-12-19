@@ -418,11 +418,11 @@ Phases ship independently. All items are filed in beads under the epic `md-84ok`
 
 **Status on 2026-12-18 (branch `hardening`).** Built item by item in separate worktrees and merged after each item's tests passed on the merged tree.
 
-- **Merged:** P0.1, P0.3, P1.1, P1.2, P1.3, P1.4, P2.1, P2.2, P2.3, P2.4, P3.1, P3.2, P3.5, P4.1, P4.2, P4.3, P5.1, P5.2, P6.1, P6.2, P6.3, P6.4, P7.
+- **Merged:** every item in the table below except P0.2. The nostrc changes (P3.3a, the upstream half of P3.4, P5.3a, P6.5 and the recovery-filter option) are on branch `metadesk-hardening` in nostrc at `79950243`, pushed but not merged into nostrc `master`; both Metadesk pins point at that revision.
 - **P0.2:** the separate fails-first run on unpatched code was not done; the lockout case is covered by the limit-filling tests merged with P1.3.
-- **Not started (all need changes in the nostrc repository first):** P3.3a, P3.3b, P3.4, P5.3a, P5.3b, P5.4, P6.5.
-- **Deviations from this plan in the merged code:** Darwin caps the send buffer at 128 KiB, not 256 KiB (§4A); the presence subscription's recovery re-issue carries the SDK's `since` window of two days plus five minutes, which loses no fresh query (§4E1, `md-84ok.22`); the per-host **Check availability** action is not offered for remote or possibly interactive signers (§4E1); the host has no retry around bridge creation at startup (§4D).
-- **Checks still open:** a second local Windows user against the management pipe (P6.2); the native GTK Manager on a Linux desktop (hosted Linux CI builds and tests it); the opt-in Linux access e2e (P0.3); the receive-silence rule with frames that take longer than 6 s to arrive (`md-84ok.23`); hosted macOS CI fails one test that also fails before this work (`md-yuvn`).
+- **Owner decisions after the first pass:** kind 37474 is adopted for the public announcement and a NIP is to be drafted (`md-84ok.24`), which closes Q1 in §8; a user-requested **Check availability** may prompt the signer; a second local Windows account was created for the management-pipe test and removed afterwards.
+- **Deviations from this plan in the merged code:** Darwin caps the send buffer at 128 KiB, not 256 KiB (§4A); the host has no retry around bridge creation at startup (§4D); the private presence reply carries an optional FIPS node key, which §4E3 requires for the LAN mark although §4E1 says the reply carries only availability; Metadesk's Windows build does not use embedded FIPS, so LAN discovery is not available there even though the library now supports mDNS on Windows (P6.5).
+- **Checks still open:** the native GTK Manager on a Linux desktop (hosted Linux CI builds and tests it); the opt-in Linux access e2e (P0.3); the receive-silence rule with frames that take longer than 6 s to arrive (`md-84ok.23`); hosted macOS CI fails one test that also fails before this work (`md-yuvn`); the mixed embedded-and-daemon FIPS test fails intermittently (`md-84ok.26`); bracketed IPv6 literals in discovered relay URLs are rejected by the SDK before resolution (`md-dc2m`).
 
 | # | Work item | Bead | Goal | Done when | Key files | Depends on | Size |
 |---|---|---|---|---|---|---|---|
