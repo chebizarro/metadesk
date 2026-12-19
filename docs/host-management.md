@@ -165,10 +165,12 @@ wrap of [NIP-59](https://github.com/nostr-protocol/nips/blob/master/59.md)
 signals. The sealed payload's `type` identifies a presence message. A host
 that uses the external FIPS daemon has one key for its account and its FIPS
 node, so on a relay both use, its presence subscription also receives FIPS
-traversal signals addressed to it. Metadesk decrypts those and discards them
-as not being presence messages. A v1 query carries a nonce and a ten-second
-authenticated validity window. A v1 reply has `type`, `v`, `nonce`, and
-`available_to_request: true`, and is valid for five minutes. An embedded FIPS
+traversal signals addressed to it. FIPS traversal wraps carry a NIP-40
+`expiration` tag, but the presence path accepts only wraps whose single tag
+is the recipient `p` tag, so it rejects them before decryption. A v1 query
+carries a nonce and a ten-second authenticated validity window. A v1 reply
+has `type`, `v`, `nonce`, and `available_to_request: true`, and is valid for
+five minutes. An embedded FIPS
 host also includes its own canonical lowercase `npub` as the optional
 `fips_node` field. Unknown fields are rejected. This key is inside the
 recipient-scoped sealed reply, after the same remembered-access and local-deny
