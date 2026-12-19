@@ -32,8 +32,23 @@ the standard QR or address text.
 
 See [host management](host-management.md#private-availability) for private
 availability and optional public announcements. Neither is authorization.
-Metadesk LAN discovery is not yet available: no FIPS ABI 6 LAN snapshots, LAN
-mark in the Managers, or exact-node LAN dial; Windows mDNS is not available.
+
+## LAN discovery
+
+With libfipsnode ABI 6 and a working LAN backend, GTK and macOS Managers
+can show **Seen on LAN** when a saved host's current sealed private reply names
+a node in the local discovery snapshot. Otherwise, unsupported builds show
+**LAN discovery unavailable**; a missing match doesn't mean the host is offline.
+
+After authenticated session acceptance, an embedded client can try on-link
+endpoints for the exact node named by the host, within the normal route budget.
+It still requires FIPS peer authentication, pinned TLS and the session bind.
+A LAN advert alone identifies neither a host account nor an authorized peer.
+
+The pinned nostrc library now implements mDNS on Windows. Metadesk's Windows
+producer does not build `libfipsnode`, and Metadesk's LAN browser and exact-node
+LAN dial are not enabled on Windows. The hosted Windows compile job does not
+exercise the library's mDNS backend.
 
 ## Relay selection
 

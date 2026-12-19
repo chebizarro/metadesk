@@ -2,8 +2,8 @@
   "nostrc": {
     "type": "git",
     "url": "https://github.com/chebizarro/nostrc.git",
-    "commit": "e69cea360ac94be52adcd91e43eaa9876e53b115",
-    "tree": "aec0a5d89263c0473b18ef3affae5774304b257f"
+    "commit": "7995024342139df84555304e4b27c585b51c56e8",
+    "tree": "b60e9de9cc2e66e3abc8e7fef2bee34c9eeefbec"
   },
   "ffmpeg": {
     "type": "git",

@@ -6,8 +6,13 @@ CI defines a native Windows ARM64 MSYS2 compile-only job for pushes and pull
 requests. A compile result does not run the native session fixture below or
 qualify capture, FIPS routing, or the installer. The authenticated local
 [management pipe](../host-management.md#endpoint-and-peer-trust) is separate
-from FIPS control. The opt-in second-local-user gate below is not part of hosted
-CI. Windows mDNS is not yet available.
+from FIPS control. The opt-in second-local-user gate below passed in native
+Windows testing; the hosted compile job does not run it.
+
+The pinned nostrc library includes a Windows mDNS backend. This producer
+builds nostrc with `BUILD_FIPS=OFF`, and Metadesk also excludes Windows from
+its LAN browser and exact-node LAN dial. The compile job does not exercise
+Windows mDNS.
 
 Round 2 ports metadesk master `0b5d93861e29b4926c0dbe82c7a42b812764ce50`
 on lane `md/l9-windows-build`. Native Windows host and client now build and
@@ -233,14 +238,14 @@ openssl        4.1.0
 
 ## Build nostrc from source
 
-Use the current packaging pin, `e69cea360ac94be52adcd91e43eaa9876e53b115`,
+Use the current packaging pin, `7995024342139df84555304e4b27c585b51c56e8`,
 in a private directory. The L9 results above are historical and used a
 different revision. With nostrdb disabled, the selected targets do not need
 source submodules.
 
 ```sh
 cd /c/Users/bizarro/md-6u0a
-rev=e69cea360ac94be52adcd91e43eaa9876e53b115
+rev=7995024342139df84555304e4b27c585b51c56e8
 curl -fL "https://github.com/chebizarro/nostrc/archive/$rev.tar.gz" -o nostrc.tar.gz
 mkdir nostrc
 tar -xzf nostrc.tar.gz --strip-components=1 -C nostrc
