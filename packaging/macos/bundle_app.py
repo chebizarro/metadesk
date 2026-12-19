@@ -285,10 +285,13 @@ def main():
         'CFBundleInfoDictionaryVersion': '6.0',
         'LSMinimumSystemVersion': effective,
         'NSHighResolutionCapable': True,
+        'CFBundleIconFile': 'AppIcon',
     }
     if manager_plist:
         plist = manager_plist
         plist['LSMinimumSystemVersion'] = max(effective, plist['LSMinimumSystemVersion'], key=version_key)
+    icon = 'MetadeskManager.icns' if manager_plist else 'Metadesk.icns'
+    shutil.copyfile(Path(__file__).with_name(icon), resources / (plist['CFBundleIconFile'] + '.icns'))
     with open(contents / 'Info.plist', 'wb') as f:
         plistlib.dump(plist, f)
     manifest = {
