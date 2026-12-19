@@ -159,7 +159,14 @@ fatal. No attended inbox is exposed without a working authenticated endpoint.
 The Hosts page checks up to 64 saved hosts when shown, after relay recovery, or on **Refresh Availability**. While visible, it automatically renews expired five-minute observations; no reply means **Availability unknown**, not offline. Leaving the page cancels checks. Automatic checks run only with an in-process signer known not to prompt. With NIP-46 or another possibly interactive signer, choose **Check availability** for a saved host. This checks only that host, once, and your signer may ask for approval. The Manager does not authenticate the manual reply subscription with the signer; if a relay requires AUTH for that subscription, it may leave availability unknown.
 
 Queries and replies are sealed inside ephemeral kind-21059 wraps (live relay
-messages, not stored session DMs). A v1 query carries a nonce and a ten-second
+messages, not stored session DMs). Kind 21059 is the standard ephemeral gift
+wrap of [NIP-59](https://github.com/nostr-protocol/nips/blob/master/59.md)
+(section 4), not a Metadesk kind; FIPS uses the same kind for its traversal
+signals. The sealed payload's `type` identifies a presence message. A host
+that uses the external FIPS daemon has one key for its account and its FIPS
+node, so on a relay both use, its presence subscription also receives FIPS
+traversal signals addressed to it. Metadesk decrypts those and discards them
+as not being presence messages. A v1 query carries a nonce and a ten-second
 authenticated validity window. A v1 reply has `type`, `v`, `nonce`, and
 `available_to_request: true`, and is valid for five minutes. An embedded FIPS
 host also includes its own canonical lowercase `npub` as the optional
