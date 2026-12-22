@@ -667,6 +667,11 @@ endif
 # Also consumed by the backend-specific integration tests below.
 if enable_nip46
   dep_nip46 = _signer_libraries['nostr_nip46_core']
+  # Keep the published pin buildable until the diagnostic SDK is integrated.
+  if cc.has_function('nostr_nip46_client_get_public_key_rpc_diagnostic',
+      args : _signer_check_args, dependencies : core_deps)
+    signer_c_args += '-DMD_NIP46_IDENTITY_DIAGNOSTIC'
+  endif
 endif
 if enable_nip5f
   dep_nip5f = _signer_libraries['nostr_nip5f_core']

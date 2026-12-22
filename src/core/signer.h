@@ -64,6 +64,12 @@ typedef enum {
     MD_SIGNER_ERR_NO_KEY     = -8,  /* no key available in backend       */
     MD_SIGNER_ERR_KEY_CHANGED = -9, /* live identity differs from pin    */
     MD_SIGNER_ERR_CANCELLED  = -10, /* signer has been shut down         */
+    MD_SIGNER_ERR_NIP46_RELAY_START = -11, /* signer response transport did not start */
+    MD_SIGNER_ERR_NIP46_UNVERIFIED = -12,  /* transport started; identity RPC failed */
+    MD_SIGNER_ERR_NIP46_UNANSWERED = -13, /* positive relay OK, no signer response */
+    MD_SIGNER_ERR_NIP46_REFUSED = -14,    /* authenticated signer returned an error */
+    MD_SIGNER_ERR_NIP46_NO_OK = -15,      /* no confirmed delivery or signer response */
+    MD_SIGNER_ERR_NIP46_REJECTED = -16,   /* relay rejected publication */
 } MdSignerError;
 
 /* ── Vtable (operation dispatch) ─────────────────────────────── */
@@ -266,6 +272,8 @@ int md_signer_probe(MdSigner *s);
  * operations do not fetch the live key. Drift is latched: explicitly create
  * a new instance to bind a different (backend, pubkey) account. */
 int md_signer_check_connection(MdSigner *s);
+/* Optional caller-owned, bounded display detail for this live check. */
+int md_signer_check_connection_detail(MdSigner *, char *detail, size_t size);
 
 /* Custom backends use the same serialization, pinning and lifetime rules.
  * Takes ownership of backend on success only. Ops must outlive the signer. */

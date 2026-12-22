@@ -74,6 +74,22 @@ status fields, supervisor registration and exit/restart policy. Managed Unix
 startup can recover a checked, refused stale endpoint under a lifetime lock;
 interactive startup retains the no-unlink behavior described below.
 
+Saved signer verification happens before the host opens its management
+endpoint. A failed restore therefore appears in host/supervisor logs, not
+in a live host snapshot. Managed startup leaves retries to the existing
+supervisor policy: exit 1 for transport or unconfirmed delivery, and exit 78
+for a typed signer refusal or confirmed identity mismatch. Builds with the old
+signer SDK treat their unclassified RPC failure as restartable. An existing
+signaling bridge can survive a relay outage, but an unverified signer cannot
+start a bridge or advertise the host.
+
+Both Managers receive typed **client** launch outcomes via launch protocol 5;
+update Manager and client together. Neither Manager receives a typed host
+launch result from the platform supervisor. A same-user host startup status
+handoff before management IPC opens is tracked in `md-et80`. See
+[remote signer recovery](accounts.md#restore-a-remote-signer-after-a-restart).
+
+
 On macOS, `host.permissions` is a read-only extension to the v1 wire protocol.
 It is available in every macOS host build, including the default build without
 `-Dmacos_manager`, so the companion and host can be built independently. Older

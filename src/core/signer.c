@@ -312,18 +312,54 @@ typedef struct {
     char              *remote_pubkey_hex;
 } Nip46State;
 
+#ifdef MD_NIP46_IDENTITY_DIAGNOSTIC
+static void nip46_format_detail(const NostrNip46IdentityDiagnostic *d, char *out, size_t cap) {
+    if (!out || !cap) return;
+    if (d->outcome == NOSTR_NIP46_IDENTITY_SIGNER_ERROR) {
+        snprintf(out, cap, "signer said: %s", d->signer_error);
+        return;
+    }
+    size_t used = 0;
+    for (size_t i = 0; i < d->relay_count; ++i) {
+        const NostrNip46RelayDiagnostic *r = &d->relays[i];
+        int n = snprintf(out + used, cap - used, "%s%s (%s)", used ? ", " : "signer relays: ",
+            r->origin[0] ? r->origin : "[origin unavailable]",
+            r->outcome == NOSTR_NIP46_RELAY_ACCEPTED ? "accepted" :
+            r->reason[0] ? r->reason : "no publish result");
+        if (n < 0 || (size_t)n >= cap - used) return;
+        used += (size_t)n;
+    }
+    if (d->relays_truncated && used) snprintf(out + used, cap - used, ", ...");
+}
+
+static int nip46_get_pubkey_detail(MdSigner *s, char **out, char *detail, size_t size) {
+    Nip46State *st = s->backend;
+    NostrNip46IdentityDiagnostic d;
+    if (!nostr_nip46_client_get_public_key_rpc_diagnostic(st->session, NULL, out, &d))
+        return MD_SIGNER_OK;
+    nip46_format_detail(&d, detail, size);
+    switch (d.outcome) {
+    case NOSTR_NIP46_IDENTITY_TRANSPORT: return MD_SIGNER_ERR_NIP46_RELAY_START;
+    case NOSTR_NIP46_IDENTITY_UNANSWERED: return MD_SIGNER_ERR_NIP46_UNANSWERED;
+    case NOSTR_NIP46_IDENTITY_SIGNER_ERROR: return MD_SIGNER_ERR_NIP46_REFUSED;
+    case NOSTR_NIP46_IDENTITY_NO_OK: return MD_SIGNER_ERR_NIP46_NO_OK;
+    case NOSTR_NIP46_IDENTITY_REJECTED: return MD_SIGNER_ERR_NIP46_REJECTED;
+    case NOSTR_NIP46_IDENTITY_CANCELLED: return MD_SIGNER_ERR_CANCELLED;
+    default: return MD_SIGNER_ERR_NIP46_UNVERIFIED;
+    }
+}
+#endif
+
 static int nip46_get_pubkey(MdSigner *s, char **out) {
     if (!s || !s->backend || !out)
         return MD_SIGNER_ERR_INVALID;
+#ifdef MD_NIP46_IDENTITY_DIAGNOSTIC
+    return nip46_get_pubkey_detail(s, out, NULL, 0);
+#else
     Nip46State *st = s->backend;
-
-    char *pk = NULL;
-    int ret = nostr_nip46_client_get_public_key_rpc(st->session, &pk);
-    if (ret != 0 || !pk)
-        return MD_SIGNER_ERR_CONNECT;
-
-    *out = pk;
-    return MD_SIGNER_OK;
+    return nostr_nip46_client_get_public_key_rpc(st->session, out) || !*out ?
+        MD_SIGNER_ERR_NIP46_UNVERIFIED : MD_SIGNER_OK;
+#endif
 }
 
 static int nip46_sign_event(MdSigner *s, const char *event_json,
@@ -762,11 +798,19 @@ static bool signer_identity_can_switch(const MdSigner *s) {
 }
 
 /* Never replace an established pin on identity drift. */
-static int signer_check_key(MdSigner *s) {
+static int signer_check_key(MdSigner *s, char *detail, size_t size) {
     int state = signer_state(s);
     if (state != MD_SIGNER_OK) return state;
     char *pk = NULL;
-    int ret = s->ops->get_pubkey(s, &pk);
+    int ret;
+#ifdef MD_NIP46_IDENTITY_DIAGNOSTIC
+    if (s->ops == &nip46_ops && detail && size)
+        ret = nip46_get_pubkey_detail(s, &pk, detail, size);
+    else
+#else
+    (void)detail; (void)size;
+#endif
+        ret = s->ops->get_pubkey(s, &pk);
     if (ret == MD_SIGNER_OK) {
         uint8_t bytes[32];
         if (!pk || hex_to_bin(pk, bytes, sizeof(bytes)) != 0) {
@@ -797,7 +841,7 @@ static int signer_ensure_key(MdSigner *s, bool live) {
         }
         return MD_SIGNER_OK;
     }
-    return signer_check_key(s);
+    return signer_check_key(s, NULL, 0);
 }
 
 int md_signer_get_pubkey(MdSigner *s, char **out_pubkey_hex) {
@@ -924,10 +968,15 @@ bool md_signer_is_ready(const MdSigner *s) {
 }
 
 int md_signer_check_connection(MdSigner *s) {
+    return md_signer_check_connection_detail(s, NULL, 0);
+}
+
+int md_signer_check_connection_detail(MdSigner *s, char *detail, size_t size) {
+    if (detail && size) detail[0] = 0;
     if (!s || !s->ops || !s->ops->get_pubkey) return MD_SIGNER_ERR_INVALID;
     md_signer_ref(s);
     signer_lock(s);
-    int ret = signer_check_key(s);
+    int ret = signer_check_key(s, detail, size);
     pthread_mutex_unlock(&s->sync->op_mu);
     md_signer_destroy(s);
     return ret;

@@ -19,13 +19,18 @@ static int fixture(int argc, char **argv) {
     g_assert_cmpstr(config.signer, ==, signer);
     g_assert_cmpstr(config.route, ==, "::1");
     g_assert_cmpint(config.port, >=, 7700);
-    g_assert_cmpint(config.port, <=, 7703);
+    g_assert_cmpint(config.port, <=, 7710);
     g_assert_cmpint(config.capabilities, ==, MD_CAP_VIDEO);
     g_assert_cmpuint(config.relay_count, ==, 1);
     g_assert_cmpstr(config.relays[0], ==, "ws://127.0.0.1:9999");
     if (config.port == 7703) {
-        const unsigned char old[] = {2, MD_LAUNCH_CONNECTED};
+        const unsigned char old[] = {4, MD_LAUNCH_CONNECTED};
         g_assert_cmpint(write(3, old, sizeof(old)), ==, sizeof(old));
+        return 0;
+    }
+    if (config.port >= 7704) {
+        g_assert_true(md_managed_launch_message_write(3, MD_LAUNCH_SIGNER));
+        g_assert_true(md_managed_launch_message_write(3, MD_LAUNCH_SIGNER_RELAY_START + config.port - 7704));
         return 0;
     }
     if (config.port != 7700) {
@@ -60,6 +65,13 @@ static void status(MdLaunchMessage msg, gpointer data) {
     if (check->scenario == 3) {
         g_assert_cmpint(msg, ==, MD_LAUNCH_VERSION_MISMATCH);
         g_main_loop_quit(check->loop);
+        return;
+    }
+    if (check->scenario >= 4) {
+        g_assert_cmpuint(check->count, <=, 2);
+        g_assert_cmpint(msg, ==, check->count == 1 ? MD_LAUNCH_SIGNER :
+            MD_LAUNCH_SIGNER_RELAY_START + check->scenario - 4);
+        if (check->count == 2) g_main_loop_quit(check->loop);
         return;
     }
     if (check->scenario) {
@@ -97,14 +109,14 @@ int main(int argc, char **argv) {
     g_assert_cmpint(dup2(dummy, 17), ==, 17);
     g_autoptr(GError) error = NULL;
     Check check = {.loop = g_main_loop_new(NULL, FALSE)};
-    for (check.scenario = 0; check.scenario < 4; ++check.scenario) {
+    for (check.scenario = 0; check.scenario < 11; ++check.scenario) {
         check.count = 0;
         config.port = 7700 + check.scenario;
         check.launch = md_manager_launch_start(argv[0], &config, status, &check, &error);
         g_assert_no_error(error);
         g_assert_nonnull(check.launch);
         g_main_loop_run(check.loop);
-        g_assert_cmpuint(check.count, ==, check.scenario == 0 ? 42 : check.scenario == 3 ? 1 : 5);
+        g_assert_cmpuint(check.count, ==, check.scenario == 0 ? 42 : check.scenario == 3 ? 1 : check.scenario >= 4 ? 2 : 5);
         md_manager_launch_free(check.launch);
     }
     close(17);

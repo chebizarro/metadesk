@@ -1250,7 +1250,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
         return;
     }
     NSString *phase = MDHostLaunchText(m, _phase);
-    if (m == MD_LAUNCH_CONNECTED || m == MD_LAUNCH_FAILED) {
+    if (m == MD_LAUNCH_CONNECTED || m == MD_LAUNCH_FAILED || md_managed_launch_signer_failed(m)) {
         MdRecentOutcome outcome = MDHostLaunchOutcome(m, _phase);
         dispatch_async(_queue, ^{ @autoreleasepool {
             if (!self.closing) { [self->_worker recordKey:key owner:owner outcome:outcome]; [self signalChanged]; }
@@ -1263,7 +1263,8 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     } else if (m >= MD_LAUNCH_FAILED) {
         _launched = NO; [_launch close:nil]; _launch = nil;
         if (m != MD_LAUNCH_FAILED) _diagnosticText = nil;
-        kind = m == MD_LAUNCH_FAILED || m == MD_LAUNCH_VERSION_MISMATCH ? MDStatusError : MDStatusInfo;
+        kind = m == MD_LAUNCH_FAILED || m == MD_LAUNCH_VERSION_MISMATCH ||
+            md_managed_launch_signer_failed(m) ? MDStatusError : MDStatusInfo;
     }
     [self showConnection:phase kind:kind];
     if (m <= MD_LAUNCH_CONNECTED) _phase = m;

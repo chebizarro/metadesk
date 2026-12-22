@@ -144,6 +144,8 @@ static BOOL WatchClientExit(pid_t pid, dispatch_queue_t queue) {
         if (m >= MD_LAUNCH_RELAY_AUTH && m <= MD_LAUNCH_RELAY_REJECTED) {
             unsigned bit = 1u << (m - MD_LAUNCH_RELAY_AUTH);
             if (!(_diagnostics & bit)) { _diagnostics |= bit; [self emit:m]; }
+        } else if (md_managed_launch_signer_failed(m)) {
+            _final = YES; [self emit:m]; [self disposeChannel];
         } else if (m > MD_LAUNCH_CANCELLED) {
             _final = YES; [self emit:MD_LAUNCH_FAILED]; [self disposeChannel];
         } else if (m >= MD_LAUNCH_CONNECTED) {

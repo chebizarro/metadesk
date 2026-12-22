@@ -37,6 +37,11 @@ static gboolean read_status(int fd, GIOCondition condition, gpointer data) {
             launch->status(msg, launch->data);
             continue;
         }
+        if (md_managed_launch_signer_failed(msg)) {
+            launch->final = TRUE;
+            launch->status(msg, launch->data);
+            continue;
+        }
         if (msg > MD_LAUNCH_CANCELLED) { errno = EPROTO; rc = -1; break; }
         launch->final = msg >= MD_LAUNCH_CONNECTED;
         launch->active = msg == MD_LAUNCH_CONNECTED;
