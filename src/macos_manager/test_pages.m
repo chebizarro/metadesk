@@ -11,6 +11,10 @@
 #include <nostr/nip19/nip19.h>
 #include <stdatomic.h>
 #include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <CommonCrypto/CommonDigest.h>
 
 #define CHECK(x) do { MD_CHECK(x); if (md_test_failures) return NO; } while (0)
 #define KEY "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
@@ -1036,6 +1040,87 @@ static BOOL RelaysSave(MDManagerApp *app, NSWindow *window) {
     CHECK(Await(^BOOL{ return LabelContains(root,@"Relays cleared"); }) && ![saved() containsString:@"relay-one"]);
     return YES;
 }
+/* A private loopback relay for Check Relays: NIP-11 and the WebSocket upgrade
+ * on one port. It counts upgrades and any text frame (REQ, EVENT or AUTH). */
+static atomic_int relayUpgrades, relayFrames, relayHangups;
+static void ServeRelayPeer(int fd) {
+    char request[4096]; size_t used=0;
+    while (used<sizeof(request)-1 && !strstr(request,"\r\n\r\n")) {
+        ssize_t n=read(fd,request+used,sizeof(request)-1-used);
+        if (n<=0) { close(fd); return; }
+        used+=(size_t)n; request[used]=0;
+    }
+    const char *key=strcasestr(request,"Sec-WebSocket-Key:");
+    if (!key) {
+        const char *json="{\"supported_nips\":[1,11,40],\"limitation\":{\"auth_required\":false}}";
+        dprintf(fd,"HTTP/1.1 200 OK\r\nContent-Type: application/nostr+json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",strlen(json),json);
+        close(fd); return;
+    }
+    key+=18; while (*key==' ') ++key;
+    char seed[128]; size_t length=strcspn(key,"\r\n");
+    snprintf(seed,sizeof(seed),"%.*s258EAFA5-E914-47DA-95CA-C5AB0DC85B11",(int)length,key);
+    unsigned char digest[CC_SHA1_DIGEST_LENGTH];
+    CC_SHA1(seed,(CC_LONG)strlen(seed),digest);
+    NSString *accept=[[NSData dataWithBytes:digest length:sizeof(digest)] base64EncodedStringWithOptions:0];
+    dprintf(fd,"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",accept.UTF8String);
+    atomic_fetch_add(&relayUpgrades,1);
+    unsigned char head[2], body[256];
+    while (read(fd,head,2)==2) {
+        if ((head[0]&15)==1) atomic_fetch_add(&relayFrames,1);
+        size_t skip=(head[1]&127)+((head[1]&128)?4:0);
+        if ((head[0]&15)==8 || (head[1]&127)>125 || read(fd,body,skip)!=(ssize_t)skip) break;
+    }
+    atomic_fetch_add(&relayHangups,1);
+    close(fd);
+}
+static int LoopbackRelay(unsigned *port) {
+    int fd=socket(AF_INET,SOCK_STREAM,0);
+    struct sockaddr_in a={.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+    socklen_t len=sizeof(a);
+    CHECK(fd>=0 && !bind(fd,(struct sockaddr *)&a,sizeof(a)) && !listen(fd,8) && !getsockname(fd,(struct sockaddr *)&a,&len));
+    *port=ntohs(a.sin_port);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+        for (int peer; (peer=accept(fd,NULL,NULL))>=0;)
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{ @autoreleasepool { ServeRelayPeer(peer); } });
+    });
+    return fd;
+}
+/* Check Relays reports each listed relay with the shared wording: reachable
+ * with neutral NIP-11 detail, or why not. It neither saves nor sends a frame. */
+static BOOL RelaysCheck(MDManagerApp *app, NSWindow *window) {
+    [app showSection:@"Relays"];
+    NSView *root=window.contentView;
+    NSTextField *relays=Field(root,@"Bootstrap relays");
+    NSButton *check=Button(root,@"Check Relays");
+    CHECK(relays && check && Visible(check) && check.enabled);
+    unsigned port, refused;
+    int listener=LoopbackRelay(&port);
+    int gone=socket(AF_INET,SOCK_STREAM,0);
+    struct sockaddr_in a={.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+    socklen_t len=sizeof(a);
+    CHECK(gone>=0 && !bind(gone,(struct sockaddr *)&a,sizeof(a)) && !getsockname(gone,(struct sockaddr *)&a,&len));
+    refused=ntohs(a.sin_port); close(gone);
+    NSString *prefs=[[@(getenv("XDG_CONFIG_HOME")) stringByAppendingPathComponent:@"metadesk"] stringByAppendingPathComponent:@"manager-relays.ini"];
+    NSString *before=[NSString stringWithContentsOfFile:prefs encoding:NSUTF8StringEncoding error:NULL];
+    NSString *good=[NSString stringWithFormat:@"ws://127.0.0.1:%u/",port], *closed=[NSString stringWithFormat:@"ws://127.0.0.1:%u/",refused];
+    relays.stringValue=[NSString stringWithFormat:@"%@ %@ https://not-a-relay.fixture.invalid/",good,closed];
+    [check performClick:nil];
+    CHECK(LabelContains(root,[good stringByAppendingString:@" — Checking… · Unencrypted"]));
+    CHECK(Await(^BOOL{ return LabelContains(root,[good stringByAppendingString:@" — Reachable · No sign-in required · Unencrypted"]) &&
+        LabelContains(root,[closed stringByAppendingString:@" — Can’t reach relay: the connection was refused"]) &&
+        LabelContains(root,@"https://not-a-relay.fixture.invalid/ — Not a valid relay address"); }));
+    /* The check hung up, and its connection was read to the end, before frames are counted. */
+    CHECK(Await(^BOOL{ return atomic_load(&relayHangups)==atomic_load(&relayUpgrades); }));
+    CHECK(atomic_load(&relayUpgrades)==1 && atomic_load(&relayFrames)==0);
+    NSString *after=[NSString stringWithContentsOfFile:prefs encoding:NSUTF8StringEncoding error:NULL];
+    CHECK(before==after || [before isEqual:after]); /* checking saves nothing */
+    /* An empty field says what to do instead of checking nothing. */
+    relays.stringValue=@"";
+    [check performClick:nil];
+    CHECK(LabelContains(root,@"Add a relay to check it.") && !LabelContains(root,@"Reachable"));
+    close(listener);
+    return YES;
+}
 /* F2: first-run guidance follows accounts, and its buttons reach the app. */
 static BOOL Onboarding(MDManagerApp *app, NSWindow *window, MDHostsPage *hosts, FixtureHosts *worker, MDIdentityPage *identity, NSString *directory) {
     hosts.accountCount=^NSUInteger{ return MDIdentityAccounts(directory,NULL).count; };
@@ -1939,6 +2024,7 @@ static BOOL Run(NSString *directory) {
     CHECK(ClientStale(app,hosts,worker,window));
     CHECK(RelaysField(app,window));
     CHECK(RelaysSave(app,window));
+    CHECK(RelaysCheck(app,window));
     MdSignerType backend=MDIdentitySupportsBackend(MD_SIGNER_NIP46) ? MD_SIGNER_NIP46 :
         MDIdentitySupportsBackend(MD_SIGNER_NIP5F) ? MD_SIGNER_NIP5F : MD_SIGNER_NIP55L;
     [app showSection:@"Identity"];

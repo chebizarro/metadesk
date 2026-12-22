@@ -264,15 +264,22 @@ MdRelayAuth md_relay_auth_from_json(const char *json) {
     return auth;
 }
 
+bool md_relay_information_url(const char *url, char *out, size_t size) {
+    bool tls = url && !strncmp(url, "wss://", 6);
+    if (!url || (!tls && strncmp(url, "ws://", 5))) return false;
+    int n = snprintf(out, size, "%s://%s", tls ? "https" : "http", url + (tls ? 6 : 5));
+    return n > 0 && (size_t)n < size;
+}
+
 static char *relay_information_until(const MdRelayTarget *target, uint64_t deadline_ns,
     bool (*cancelled)(void *), void *data) {
     bool explicit = target && (target->source == MD_RELAY_CONFIGURED || local_fixture(target->url));
     char *url = target ? relay_url(target->url, explicit, 0) : NULL;
     if (!url) return NULL;
     char http[MD_RELAY_URL_MAX + 8];
-    bool tls = !strncmp(url, "wss://", 6);
-    snprintf(http, sizeof(http), "%s://%s", tls ? "https" : "http", url + (tls ? 6 : 5));
+    bool ok = md_relay_information_url(url, http, sizeof(http));
     free(url);
+    if (!ok) return NULL;
     /* Do not let an operator-approved local URL delegate trust via redirects. */
     uint64_t now = md_monotonic_ns();
     if (now >= deadline_ns || deadline_ns - now < 1000000ULL) return NULL;
@@ -299,8 +306,4 @@ bool md_relay_advertises_expiration(const MdRelayTarget *target, uint64_t deadli
     nostr_nip11_free_info(info);
     free(json);
     return supported;
-}
-
-MdRelayAuth md_relay_probe_auth(const MdRelayTarget *target) {
-    return md_relay_probe_auth_until(target, md_monotonic_ns() + 3000000000ULL);
 }

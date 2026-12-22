@@ -14,6 +14,7 @@
 #include <curl/curl.h>
 #include "windows_ca.h"
 #include <select.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -195,10 +196,50 @@ static int transfer_progress(void *ptr, curl_off_t dl, curl_off_t downloaded,
     return cancel->cancelled(cancel->data);
 }
 
+#ifdef _WIN32
+#define MD_REFUSED WSAECONNREFUSED
+#define MD_TIMEDOUT WSAETIMEDOUT
+#else
+#define MD_REFUSED ECONNREFUSED
+#define MD_TIMEDOUT ETIMEDOUT
+#endif
+static MdHttpOutcome http_outcome(CURL *curl, CURLcode result, long status, bool blocked) {
+    long os_error = 0;
+    switch (result) {
+    case CURLE_OK: return status == 200 ? MD_HTTP_OK : MD_HTTP_ANSWERED;
+    case CURLE_COULDNT_RESOLVE_HOST: return MD_HTTP_DNS;
+    case CURLE_COULDNT_CONNECT:
+        if (blocked) return MD_HTTP_BLOCKED;
+        (void)curl_easy_getinfo(curl, CURLINFO_OS_ERRNO, &os_error);
+        return os_error == MD_REFUSED ? MD_HTTP_REFUSED :
+            os_error == MD_TIMEDOUT ? MD_HTTP_TIMEOUT : MD_HTTP_UNREACHABLE;
+    case CURLE_OPERATION_TIMEDOUT: return MD_HTTP_TIMEOUT;
+    case CURLE_ABORTED_BY_CALLBACK: return MD_HTTP_CANCELLED;
+    case CURLE_SSL_CONNECT_ERROR: case CURLE_PEER_FAILED_VERIFICATION:
+    case CURLE_SSL_CERTPROBLEM: case CURLE_SSL_CIPHER: case CURLE_SSL_CACERT_BADFILE:
+    case CURLE_SSL_ISSUER_ERROR: case CURLE_SSL_PINNEDPUBKEYNOTMATCH:
+    case CURLE_SSL_INVALIDCERTSTATUS: case CURLE_SSL_CRL_BADFILE:
+        return MD_HTTP_TLS;
+    /* Something answered, but not with a usable HTTP document. */
+    case CURLE_WEIRD_SERVER_REPLY: case CURLE_WRITE_ERROR: return MD_HTTP_ANSWERED;
+    default: return blocked ? MD_HTTP_BLOCKED : MD_HTTP_FAILED;
+    }
+}
+
 char *md_discovery_http_get_cancellable(const char *url, const char *accept, bool public_only,
     long timeout_ms, bool *unsafe, bool (*cancelled)(void *), void *data) {
-    if (unsafe) *unsafe = false;
-    if (cancelled && cancelled(data)) return NULL;
+    MdHttpOutcome outcome;
+    char *body = md_discovery_http_fetch(url, accept, public_only, timeout_ms, cancelled, data, &outcome);
+    if (unsafe) *unsafe = outcome == MD_HTTP_BLOCKED;
+    return body;
+}
+
+char *md_discovery_http_fetch(const char *url, const char *accept, bool public_only,
+    long timeout_ms, bool (*cancelled)(void *), void *data, MdHttpOutcome *outcome) {
+    MdHttpOutcome ignored;
+    if (!outcome) outcome = &ignored;
+    *outcome = MD_HTTP_FAILED;
+    if (cancelled && cancelled(data)) { *outcome = MD_HTTP_CANCELLED; return NULL; }
     TransferCancel cancel = {cancelled, data};
     /* NOSIGNAL cannot bound a synchronous resolver. Do not start a transfer
      * unless the runtime libcurl can enforce the DNS portion of its timeout. */
@@ -253,14 +294,17 @@ char *md_discovery_http_get_cancellable(const char *url, const char *accept, boo
     else if (app_trust && result == CURLE_PEER_FAILED_VERIFICATION)
         fprintf(stderr, "TLS: HTTPS discovery peer certificate verification failed\n");
 #endif
-    ok = result == CURLE_OK &&
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) == CURLE_OK && status == 200;
+    if (result == CURLE_OK && curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) != CURLE_OK)
+        status = 0;
+    ok = result == CURLE_OK && status == 200;
+    *outcome = http_outcome(curl, result, status, blocked);
 #undef SET
  done:
     curl_easy_cleanup(curl);
     curl_slist_free_all(headers);
-    if (unsafe) *unsafe = !ok && blocked;
+    if (!ok && blocked) *outcome = MD_HTTP_BLOCKED;
     if (ok && (!cancelled || !cancelled(data))) return body.json;
+    if (ok) *outcome = MD_HTTP_CANCELLED;
     free(body.json);
     return NULL;
 }

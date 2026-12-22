@@ -772,6 +772,7 @@ core_sources = files(
   'src/core/discovery_http.c',
   'src/core/identity_resolver.c',
   'src/core/relay_plan.c',
+  'src/core/relay_check.c',
   'src/core/session_log.c',
   'src/core/packet.c',
   'src/core/stream.c',
@@ -1177,6 +1178,11 @@ foreach name : ['identity_resolver', 'relay_plan']
     dependencies : dep_metadesk))
 endforeach
 if host_os != 'windows'
+  test_relay_check = executable('test_relay_check', 'tests/test_relay_check.c',
+    dependencies : dep_metadesk)
+  test('manager relay check', test_relay_check, timeout : 30)
+  test('manager relay check against loopback relays', find_program('python3'),
+    args : [files('tests/relay_check_fixture.py'), test_relay_check], timeout : 120)
   test_relay_dial = executable('test_relay_dial',
     files('tests/test_relay_dial.c', 'src/core/discovery_http.c', 'src/core/relay_plan.c'),
     c_args : ['-Dgetaddrinfo=md_test_getaddrinfo'], dependencies : dep_metadesk)

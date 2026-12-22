@@ -186,14 +186,14 @@
                                             <child>
                                               <object class="AdwPreferencesGroup">
                                                 <property name="title">Bootstrap Relays</property>
-                                                <property name="description">Choose relays explicitly. No public relay is selected automatically. These local settings are not yet used by the connection or discovery backend (md-2l87).</property>
+                                                <property name="description">The address book, host lookup, signer pairing and connections started from this window use only these relays. No public relay is selected automatically.</property>
                                                 <child><object class="GtkListBox" id="relay_list"><property name="selection-mode">none</property><style><class name="boxed-list"/></style></object></child>
                                               </object>
                                             </child>
                                             <child>
                                               <object class="AdwPreferencesGroup">
                                                 <property name="title">Add a Relay</property>
-                                                <property name="description">Prefer wss:// for encrypted transport. ws:// is unencrypted. Credentials and query parameters cannot be stored here. Saving a URL does not test connectivity.</property>
+                                                <property name="description">Prefer wss:// for encrypted transport. ws:// is unencrypted. Credentials and query parameters cannot be stored here. Saving does not check the relay; use Check Relay on a saved relay.</property>
                                                 <child><object class="AdwEntryRow" id="relay_url"><property name="title">Relay _URL</property><property name="use-underline">True</property></object></child>
                                                 <child><object class="GtkButton" id="add_relay"><property name="label">_Save Relay</property><property name="use-underline">True</property><property name="halign">end</property><property name="margin-top">8</property></object></child>
                                               </object>
