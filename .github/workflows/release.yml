@@ -6,9 +6,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Draft release name (this does not create a Git tag)
+        description: Prerelease name (this does not create a Git tag)
         type: string
         default: v0.1.0-alpha.6
+      create_draft:
+        description: Attach the assembled assets to a GitHub draft (off for a dry run)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -143,6 +147,7 @@ jobs:
       - name: Assemble exact-SHA source, CycloneDX SBOM, notes and checksums
         run: python3 packaging/release/assemble.py "$RUNNER_TEMP/packages" "$RUNNER_TEMP/assets"
       - name: Attach assets to draft (publish only for an existing pushed tag)
+        if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.create_draft)
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash packaging/release/github.sh "$RUNNER_TEMP/assets"

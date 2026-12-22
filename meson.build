@@ -1510,7 +1510,11 @@ test_session = executable('test_session',
 test('session JSON + state machine', test_session)
 test_quality = executable('test_quality', 'tests/test_quality.c', dependencies : dep_metadesk)
 test('session quality policy + scaling', test_quality)
-test_outputs = executable('test_outputs', 'tests/test_outputs.c', dependencies : dep_metadesk)
+test_outputs_deps = [dep_metadesk]
+if host_os == 'darwin'
+  test_outputs_deps += dependency('appleframeworks', modules : ['CoreGraphics'])
+endif
+test_outputs = executable('test_outputs', 'tests/test_outputs.c', dependencies : test_outputs_deps)
 test('session outputs wire contract', test_outputs)
 test('session outputs native enumeration', test_outputs, args : ['--native'])
 test_clipboard = executable('test_clipboard', 'tests/test_clipboard.c', dependencies : dep_metadesk)

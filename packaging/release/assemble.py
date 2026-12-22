@@ -196,7 +196,20 @@ def assemble(packages, out):
             '- The client now hears the host’s answer when your account’s message relays differ from the host’s '
             'relay. Before, it timed out.\n'
             '- A host on GNOME 46 no longer stops with “required input unavailable” after you allow remote control. '
-            'Update the host for this.'),
+            'Update the host for this.\n'
+            '- An unavailable remote signer now reports where restore failed instead of a generic signer error. '
+            'After a bunker restart, restore can send the NIP-46 connect request again. Update the client and '
+            'Manager together: managed launch uses protocol v5.\n'
+            '- A large frame that is still making progress no longer looks like a silent peer. Busy relay inboxes '
+            'make room for session traffic, and embedded FIPS shutdown is bounded.\n'
+            '- Embedded FIPS handles traversal offers that arrive before peer admission and tries private '
+            'candidates for peers that share a public address.\n'
+            '- Windows builds use the shipped CA bundle for relay TLS. If video cannot deliver its first frame, '
+            'the host reports that reason and stays available for the next connection. Windows installers are '
+            'not part of this prerelease.\n'
+            '- Release checks now exercise a real TCP-refused relay dial, distinguish an inactive Mac display '
+            'from a capture regression, build both Manager snapshot test executables, and check notification '
+            'retry intervals at the writer.'),
         'KNOWN_LIMITATIONS': (
             'On Linux, someone at the host has to accept the desktop’s prompt for screen sharing and Wayland control. '
             'Wayland control was tried on a live GNOME 46 desktop only; on Ubuntu 26.04 and Debian 13 the packages '

@@ -8,6 +8,7 @@
 #include "mcp_resources.h"
 #include "mcp_bridge.h"
 #include "jsonrpc.h"
+#include "md_time.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2287,6 +2288,7 @@ static void test_hint_coalescing_cap(void)
 typedef struct {
     int fail_count;
     atomic_int calls;
+    uint64_t attempt_ns[3];
     TestLatch attempts, delivered;
 } RetrySink;
 
@@ -2294,6 +2296,7 @@ static int retry_notify_write(const char *json, size_t len, void *userdata)
 {
     RetrySink *sink = userdata;
     int attempt = atomic_fetch_add(&sink->calls, 1) + 1;
+    if (attempt <= 3) sink->attempt_ns[attempt - 1] = md_monotonic_ns();
     latch_post(&sink->attempts);
     if (attempt <= sink->fail_count) return -1;
     return hint_notify_write(json, len, &sink->delivered);
@@ -2317,11 +2320,14 @@ static void test_hint_notification_retry(int fail_count)
     ctx.notifier = md_mcp_notify_coalescer_create(server, 20);
     MD_CHECK(ctx.notifier != NULL);
     md_mcp_a11y_change_cb(NULL, 0, &ctx);
-    MD_CHECK(latch_wait_ms(&sink.attempts, 2000));
-    /* Retries must wait a cap window, not spin on a failing sink. */
-    MD_CHECK(!latch_wait_ms(&sink.attempts, 100));
-    MD_CHECK(latch_wait_ms(&sink.attempts, 2000));
-    MD_CHECK(latch_wait_ms(&sink.attempts, 2000));
+    /* Check the producer's monotonic timestamps, not whether the consumer
+     * happens to run within 100 ms of the first attempt. */
+    for (size_t i = 0; i < 3; i++) {
+        bool seen = latch_wait_ms(&sink.attempts, 2000);
+        MD_CHECK(seen);
+        if (!seen) break;
+        if (i) MD_CHECK(sink.attempt_ns[i] >= sink.attempt_ns[i - 1] + 200000000ULL);
+    }
     if (fail_count == 2) MD_CHECK(latch_wait_ms(&sink.delivered, 2000));
     MD_CHECK(!latch_wait_ms(&sink.attempts, 300));
     MD_CHECK(latch_count(&sink.delivered) == 0);
