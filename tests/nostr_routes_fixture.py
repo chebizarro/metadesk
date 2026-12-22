@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Routed bridge against private loopback relays; boundaries are protocol frames."""
-import errno
 import json
 import socket
 import subprocess
@@ -81,8 +80,15 @@ def run(binary, silent, fallback=False):
                 refused_address = closed_port.getsockname()
                 closed_port.close()
                 with socket.socket() as probe:
-                    probe.settimeout(1)
-                    assert probe.connect_ex(refused_address) == errno.ECONNREFUSED
+                    # Winsock can take about two seconds to report refusal
+                    # even on loopback. A pending connect is not a refusal.
+                    probe.settimeout(5 if sys.platform == "win32" else 1)
+                    try:
+                        probe.connect(refused_address)
+                    except ConnectionRefusedError:
+                        pass
+                    else:
+                        raise AssertionError(f"fixture port accepted a connection: {refused_address}")
             result = subprocess.run([binary, *urls, *(["fallback"] if fallback else [])],
                                     capture_output=True, text=True, timeout=35)
             assert result.returncode == 0, (result.stdout, result.stderr)
