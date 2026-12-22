@@ -82,6 +82,8 @@ typedef struct MdInputBackend {
     void  (*destroy)(MdInputCtx *ctx);
     /* Optional synchronized readiness accessor for stateful backends. */
     bool  (*is_ready)(const MdInputCtx *ctx);
+    /* Optional one-shot repeat; NULL leaves repeat to the OS/compositor. */
+    int   (*key_repeat)(MdInputCtx *ctx, uint32_t keysym);
 } MdInputBackend;
 
 /* ── Input context ───────────────────────────────────────────── */
@@ -138,6 +140,9 @@ int md_input_mouse_move(MdInput *inp, int x, int y);
 int md_input_button_down(MdInput *inp, int x, int y, int button);
 int md_input_button_up(MdInput *inp, int button, bool move, int x, int y);
 int md_input_key_edge(MdInput *inp, const char *key, bool down);
+/* Inject one repeat only for a repeatable key already held by this input. */
+int md_input_key_repeat(MdInput *inp, const char *key);
+bool md_input_key_is_repeatable(const char *key);
 int md_input_release_held(MdInput *inp);
 
 int md_input_click(MdInput *inp, int x, int y, int button);

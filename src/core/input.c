@@ -385,6 +385,33 @@ int md_input_key_edge(MdInput *inp, const char *key, bool down) {
     return inp->vtable->key_event(inp, sym, 1);
 }
 
+static bool keysym_is_repeatable(uint32_t sym) {
+    switch (sym) {
+    case 0:
+    case 0x001D: case 0x0061: /* Ctrl */
+    case 0x002A: case 0x0036: /* Shift */
+    case 0x0038: case 0x0064: /* Alt */
+    case 0x007D: case 0x007E: /* Super */
+    case 0x003A: case 0x0045: case 0x0046: /* Caps/Num/Scroll Lock */
+        return false;
+    default:
+        return true;
+    }
+}
+
+bool md_input_key_is_repeatable(const char *key) {
+    return keysym_is_repeatable(md_input_keysym_from_name(key));
+}
+
+int md_input_key_repeat(MdInput *inp, const char *key) {
+    if (!inp || !inp->vtable) return -1;
+    if (!inp->vtable->key_repeat) return 0;
+    uint32_t sym = md_input_keysym_from_name(key);
+    if (!keysym_is_repeatable(sym) || held_key_index(inp, sym) == inp->held_key_count)
+        return 0;
+    return inp->vtable->key_repeat(inp, sym);
+}
+
 int md_input_release_held(MdInput *inp) {
     if (!inp) return 0;
     int rc = 0;

@@ -298,7 +298,7 @@ The human video client forwards mouse and keyboard input as a little-endian bina
 
 ```
 offset 0   u8   kind        1 MOVE, 2 BUTTON (click), 3 WHEEL, 4 KEY (combo), 5 TEXT
-                            6 BUTTON_DOWN, 7 BUTTON_UP, 8 KEY_DOWN, 9 KEY_UP
+                            6 BUTTON_DOWN, 7 BUTTON_UP, 8 KEY_DOWN, 9 KEY_UP, 10 KEY_REPEAT
 offset 1   u8   detail      buttons: 1 left, 2 middle, 3 right; legacy KEY: modifier mask
 offset 2   i16  x           MOVE/button events: frame x; WHEEL: dx
 offset 4   i16  y           MOVE/button events: frame y; WHEEL: dy
@@ -334,10 +334,22 @@ Held input is a separate, additive v1 extension:
   do nothing. Key edges use the key name, zero detail and no coordinates.
   In edge mode the viewer sends physical US positions, including punctuation
   and distinct left/right modifiers. F1 and Escape remain local controls.
-  SDL repeat downs are ignored: the host desktop's keyboard repeat, where
-  supported for injected keys, is authoritative; the protocol does not
-  synthesize repeat or turn it into taps. Legacy SDL repeats and the TEXT
-  operation are unchanged.
+- Each SDL repeat for a still-held key other than a modifier or lock emits
+  `KEY_REPEAT` (kind 10, key name, zero detail and no coordinates). This is a
+  one-shot event, not a new down, tap, or repeat lease. The host requires an
+  active INPUT grant and that the named key is still in its held set. Windows
+  sends another down without an intervening up; macOS posts a CGEvent down
+  marked as autorepeat. Linux uinput and GNOME portal ignore kind 10: uinput
+  exposes `EV_REP`, and the compositor/toolkit handles repeat for held portal
+  keys. This keeps repeat at a single source per backend.
+- Windows/macOS software repeat follows the viewer's configured delay and
+  rate. It incurs link latency and can show jitter; it never schedules more
+  events on the host if the input stream stalls. Linux keeps its native
+  timing and stops on release or the existing receive-silence teardown.
+  `8129a78` hosts safely ignore unknown kind 10; old edge viewers do not send
+  it, so explicit repeat on Windows/macOS needs both peers updated. Peers
+  without `input_edges` keep legacy SDL repeats and the TEXT operation is
+  unchanged.
 - The viewer releases its pointer holds on window leave or overlay pointer
   capture, and its key holds on overlay keyboard capture. Focus loss,
   local overlay shortcuts, and deliberate disconnect release both. A held

@@ -854,7 +854,18 @@ static int test_set_bounds(void) {
 
 /* ── Main ────────────────────────────────────────────────────── */
 
+static void test_native_repeat_passthrough(void) {
+    MockInputData data = {0};
+    MdInput inp = make_mock_input(&data, &mock_backend); /* no explicit repeat hook */
+    MD_CHECK(!md_input_key_edge(&inp, "a", true));
+    MD_CHECK(!md_input_key_repeat(&inp, "a"));
+    MD_CHECK(data.key_event_calls == 1 && inp.held_key_count == 1);
+    MD_CHECK(!md_input_release_held(&inp));
+    MD_CHECK(data.key_event_calls == 2 && data.key_pressed[1] == 0 && !inp.held_key_count);
+}
+
 int main(void) {
+    test_native_repeat_passthrough();
     printf("test_input: input HAL tests (desktop devices opt-in only)\n");
 
     if (access("/dev/uinput", W_OK) != 0) {

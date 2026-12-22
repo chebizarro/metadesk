@@ -1,5 +1,6 @@
 #include "viewer_input.h"
 #include "input_event.h"
+#include "input.h"
 #include <string.h>
 
 const char *md_viewer_us_key(SDL_Scancode code) {
@@ -111,7 +112,10 @@ void md_viewer_input_event(MdViewerInput *s, const SDL_Event *ev, bool edges,
             if (ev->type == SDL_KEYUP) {
                 if (s->keys[key]) emit(user, MD_INPUT_EV_KEY_UP, 0, 0, 0, s->keys[key]);
                 s->keys[key] = NULL;
-            } else if (!ev->key.repeat && !s->keys[key]) {
+            } else if (ev->key.repeat) {
+                if (s->keys[key] && md_input_key_is_repeatable(name))
+                    emit(user, MD_INPUT_EV_KEY_REPEAT, 0, 0, 0, name);
+            } else if (!s->keys[key]) {
                 s->keys[key] = name;
                 emit(user, MD_INPUT_EV_KEY_DOWN, 0, 0, 0, name);
             }

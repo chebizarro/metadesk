@@ -320,6 +320,11 @@ static int si_key_event(MdInputCtx *ctx, uint32_t keysym, int pressed) {
     return (SendInput(1, &input, sizeof(INPUT)) == 1) ? 0 : -1;
 }
 
+static int si_key_repeat(MdInputCtx *ctx, uint32_t keysym) {
+    /* Another key-down without a key-up gives WM_KEYDOWN previous-state=1. */
+    return si_key_event(ctx, keysym, 1);
+}
+
 static int si_type_text(MdInputCtx *ctx, const char *utf8) {
     (void)ctx;
     if (!utf8) return -1;
@@ -376,6 +381,7 @@ static const MdInputBackend sendinput_backend = {
     si_type_text,
     si_destroy,
     nullptr, /* is_ready: stateless, ctx->ready is set by init */
+    si_key_repeat,
 };
 
 extern "C"
