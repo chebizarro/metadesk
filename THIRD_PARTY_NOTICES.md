@@ -12,7 +12,7 @@ The vendored client dependency is `imgui_vendor/` (Dear ImGui 1.90.4;
 `LICENSE.txt`, MIT, Copyright 2014–2024 Omar Cornut). Its embedded stb headers
 carry their own MIT/public-domain alternatives; retain those header notices.
 nostrc is an external dependency (installed SDK or separate build tree).
-Current producers pin `aeaa387efcf52c62e79079873df4fb54fd303a17`. Its root
+Current producers pin `b5ce43a070a54c27bbf052685e1193518fc68197`. Its root
 `LICENSE` is MIT (Chris Daley); `third_party/nsync/LICENSE` is Apache-2.0.
 
 The embedded FIPS node (md-yqcl.5) is nostrc's `libfipsnode`, linked as one
@@ -147,7 +147,7 @@ with a macOS 13.0 deployment target.
 | libb2 | 0.98.1 | CC0-1.0; native-CPU tuning/OpenMP disabled |
 | secp256k1 | 0.8.0 | MIT; recovery enabled |
 | nsync | 1.30.0 | Apache-2.0; shared |
-| nostrc | `aeaa387efcf52c62e79079873df4fb54fd303a17` | MIT; static core/NIPs + shared nostr-json, GLib-free, NIP-46/NIP-5F enabled |
+| nostrc | `b5ce43a070a54c27bbf052685e1193518fc68197` | MIT; static core/NIPs + shared nostr-json, GLib-free, NIP-46/NIP-5F enabled |
 | Dear ImGui | 1.90.4 (vendored) | MIT; embedded stb notices retained in source |
 
 Apple uuid, zlib and platform frameworks are OS-owned. No GLib,

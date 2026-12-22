@@ -20,9 +20,9 @@ concurrency:
 env:
   TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v0.1.0-alpha.6' }}
   PUBLISH: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
-  NOSTRC_REVISION: aeaa387efcf52c62e79079873df4fb54fd303a17
+  NOSTRC_REVISION: b5ce43a070a54c27bbf052685e1193518fc68197
   # nostrc revision of the embedded FIPS node (libfipsnode); see packaging/linux/README.md.
-  NOSTRC_FIPS_REVISION: aeaa387efcf52c62e79079873df4fb54fd303a17
+  NOSTRC_FIPS_REVISION: b5ce43a070a54c27bbf052685e1193518fc68197
   FEDORA: registry.fedoraproject.org/fedora@sha256:e47bc35e0f02d8b490f17c9a11dee69c87a393de8d4e5bc81a3fa04b7a7c7ab9
 
 jobs:
