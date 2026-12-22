@@ -1,0 +1,831 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Metadesk — remote desktop for humans and AI agents</title>
+<meta name="description" content="Metadesk is a remote desktop that gives AI agents the native accessibility tree and humans H.264 video, over the FIPS encrypted mesh, with Nostr keypairs as identity.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#07060d">
+<meta property="og:title" content="Metadesk — remote desktop for humans and AI agents">
+<meta property="og:description" content="Accessibility trees for agents, H.264 video for humans. Nostr keypairs as identity. Zero central authority.">
+<meta property="og:type" content="website">
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+<style>
+:root {
+  --bg: #07060d;
+  --bg-2: #0d0b18;
+  --panel: rgba(255, 255, 255, .035);
+  --panel-2: rgba(255, 255, 255, .06);
+  --line: rgba(255, 255, 255, .09);
+  --line-2: rgba(255, 255, 255, .16);
+  --text: #ece9f7;
+  --muted: #a49fbd;
+  --dim: #736e8c;
+  --purple: #8b45f5;
+  --purple-2: #b08cff;
+  --teal: #1fe3cf;
+  --teal-2: #7ff5e8;
+  --orange: #ff7043;
+  --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Inter", "Cantarell", "Noto Sans", sans-serif;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", "DejaVu Sans Mono", Menlo, Consolas, monospace;
+  --radius: 16px;
+  --wrap: 1120px;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 84px; -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 16px/1.6 var(--sans); -webkit-font-smoothing: antialiased; overflow-x: hidden;
+}
+a { color: var(--teal-2); text-decoration: none; }
+a:hover { text-decoration: underline; text-underline-offset: 3px; }
+img { max-width: 100%; display: block; }
+code, pre, kbd { font-family: var(--mono); }
+:focus-visible { outline: 2px solid var(--teal); outline-offset: 3px; border-radius: 6px; }
+.wrap { width: min(var(--wrap), 100% - 40px); margin-inline: auto; }
+
+/* ------------------------------------------------------------ backdrop */
+.backdrop { position: fixed; inset: 0; z-index: -1; pointer-events: none; overflow: hidden; }
+.backdrop::before {
+  content: ""; position: absolute; inset: 0;
+  background:
+    radial-gradient(60vw 50vw at 12% -8%, rgba(139, 69, 245, .34), transparent 62%),
+    radial-gradient(55vw 46vw at 96% 4%, rgba(31, 227, 207, .22), transparent 60%),
+    radial-gradient(34vw 30vw at 52% 44%, rgba(255, 112, 67, .07), transparent 65%),
+    radial-gradient(70vw 50vw at 50% 118%, rgba(139, 69, 245, .18), transparent 60%);
+}
+.backdrop::after {
+  content: ""; position: absolute; inset: 0;
+  background-image:
+    linear-gradient(rgba(255, 255, 255, .045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, .045) 1px, transparent 1px);
+  background-size: 56px 56px;
+  -webkit-mask-image: radial-gradient(ellipse 80% 60% at 50% 0%, #000 30%, transparent 78%);
+          mask-image: radial-gradient(ellipse 80% 60% at 50% 0%, #000 30%, transparent 78%);
+}
+
+/* ------------------------------------------------------------ nav */
+.nav {
+  position: sticky; top: 0; z-index: 20;
+  backdrop-filter: saturate(160%) blur(14px); -webkit-backdrop-filter: saturate(160%) blur(14px);
+  background: rgba(7, 6, 13, .68); border-bottom: 1px solid var(--line);
+}
+.nav .wrap { display: flex; align-items: center; gap: 20px; height: 62px; }
+.brand { display: flex; align-items: center; gap: 10px; color: var(--text); font-weight: 700; letter-spacing: -.01em; font-size: 17px; }
+.brand:hover { text-decoration: none; }
+.brand img { width: 30px; height: 30px; }
+.nav nav { display: flex; gap: 4px; margin-left: auto; }
+.nav nav a { color: var(--muted); padding: 7px 11px; border-radius: 9px; font-size: 14.5px; }
+.nav nav a:hover { color: var(--text); background: var(--panel-2); text-decoration: none; }
+.nav .gh { color: var(--text); border: 1px solid var(--line-2); }
+@media (max-width: 760px) { .nav nav a:not(.gh) { display: none; } }
+
+/* ------------------------------------------------------------ hero */
+.hero { padding: 76px 0 40px; }
+.hero .wrap { display: grid; grid-template-columns: 1.15fr .85fr; gap: 40px; align-items: center; }
+.pill {
+  display: inline-flex; align-items: center; gap: 9px; padding: 6px 13px 6px 10px; border-radius: 999px;
+  border: 1px solid var(--line-2); background: var(--panel); color: var(--muted); font-size: 13.5px;
+}
+.pill:hover { text-decoration: none; border-color: rgba(31, 227, 207, .5); color: var(--text); }
+.pill .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--orange); box-shadow: 0 0 12px var(--orange); }
+.pill b { color: var(--text); font-weight: 600; font-family: var(--mono); font-size: 12.5px; }
+h1 {
+  font-size: clamp(40px, 6.4vw, 72px); line-height: 1.02; letter-spacing: -.035em; margin: 22px 0 20px; font-weight: 800;
+}
+.grad {
+  background: linear-gradient(100deg, var(--purple-2) 0%, var(--purple) 28%, var(--teal) 78%, var(--teal-2) 100%);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.lede { font-size: clamp(17px, 1.9vw, 20px); color: var(--muted); max-width: 56ch; margin: 0 0 30px; }
+.lede strong { color: var(--text); font-weight: 600; }
+.cta { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 22px; }
+.btn {
+  display: inline-flex; align-items: center; gap: 9px; padding: 12px 20px; border-radius: 12px; font-weight: 650;
+  font-size: 15.5px; border: 1px solid var(--line-2); color: var(--text); background: var(--panel); cursor: pointer;
+  transition: transform .15s ease, border-color .15s ease, background .15s ease;
+}
+.btn:hover { text-decoration: none; transform: translateY(-1px); border-color: rgba(255, 255, 255, .32); }
+.btn.primary { border: 0; color: #07060d; background: linear-gradient(100deg, var(--purple-2), var(--teal)); box-shadow: 0 10px 36px -12px rgba(31, 227, 207, .6); }
+.hero-art { position: relative; display: grid; place-items: center; }
+.hero-art::before {
+  content: ""; position: absolute; width: 88%; aspect-ratio: 1; border-radius: 50%;
+  background: conic-gradient(from 210deg, rgba(139, 69, 245, .55), rgba(31, 227, 207, .5), rgba(255, 112, 67, .35), rgba(139, 69, 245, .55));
+  filter: blur(70px); opacity: .7;
+}
+.hero-art picture { position: relative; display: block; width: min(400px, 82%); }
+.hero-art img { width: 100%; height: auto; filter: drop-shadow(0 30px 50px rgba(0, 0, 0, .55)); animation: float 7s ease-in-out infinite; }
+@keyframes float { 50% { transform: translateY(-14px) rotate(-1.2deg); } }
+@media (max-width: 900px) {
+  .hero { padding-top: 44px; }
+  .hero .wrap { grid-template-columns: 1fr; }
+  .hero-art { order: -1; }
+  .hero-art picture { width: min(230px, 56%); }
+}
+
+/* ------------------------------------------------------------ terminal */
+.term { border: 1px solid var(--line-2); border-radius: 14px; background: rgba(5, 4, 10, .78); overflow: hidden; box-shadow: 0 24px 60px -30px #000; }
+.term-bar { display: flex; align-items: center; gap: 7px; padding: 10px 14px; border-bottom: 1px solid var(--line); color: var(--dim); font-size: 12.5px; font-family: var(--mono); }
+.term-bar i { width: 10px; height: 10px; border-radius: 50%; background: var(--line-2); }
+.term-bar i:nth-child(1) { background: var(--orange); }
+.term-bar i:nth-child(2) { background: var(--purple); }
+.term-bar i:nth-child(3) { background: var(--teal); }
+.term-bar span { margin-left: 8px; }
+.term-body { display: flex; align-items: flex-start; gap: 12px; padding: 16px 14px 16px 18px; }
+.term-body pre { margin: 0; flex: 1; min-width: 0; overflow-x: auto; font-size: 14px; line-height: 1.65; color: #dcd7f2; white-space: pre; }
+.term-body pre .p { color: var(--teal); user-select: none; }
+.term-body pre .c { color: var(--dim); }
+.term-body pre .k { color: var(--purple-2); }
+.term-body pre .s { color: var(--teal-2); }
+.term.wrapcmd pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.nb { white-space: nowrap; }
+.copy {
+  flex: none; font: 600 12.5px var(--sans); color: var(--muted); background: var(--panel-2); border: 1px solid var(--line-2);
+  border-radius: 8px; padding: 6px 11px; cursor: pointer;
+}
+.copy:hover { color: var(--text); border-color: rgba(255, 255, 255, .32); }
+.copy.done { color: var(--teal); border-color: rgba(31, 227, 207, .5); }
+.fine { color: var(--dim); font-size: 13.5px; margin: 12px 2px 0; }
+
+/* ------------------------------------------------------------ sections */
+section { padding: 72px 0; }
+.eyebrow { font: 600 12.5px var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--teal); margin: 0 0 12px; }
+h2 { font-size: clamp(28px, 3.8vw, 42px); line-height: 1.1; letter-spacing: -.028em; margin: 0 0 14px; font-weight: 780; }
+h3 { font-size: 18.5px; letter-spacing: -.01em; margin: 0 0 8px; }
+.sub { color: var(--muted); max-width: 66ch; margin: 0 0 34px; font-size: 17px; }
+.card { border: 1px solid var(--line); background: var(--panel); border-radius: var(--radius); padding: 24px; }
+.card p { color: var(--muted); margin: 0; font-size: 15.5px; }
+code.i { font-size: .88em; padding: .14em .42em; border-radius: 6px; background: rgba(255, 255, 255, .08); border: 1px solid var(--line); color: #e3ddff; white-space: nowrap; }
+
+/* modes */
+.modes { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+.mode { position: relative; overflow: hidden; padding: 28px; }
+.mode::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 3px; }
+.mode.agent::before { background: linear-gradient(90deg, var(--purple), transparent); }
+.mode.human::before { background: linear-gradient(90deg, var(--teal), transparent); }
+.tag { display: inline-block; font: 600 12px var(--mono); padding: 4px 9px; border-radius: 7px; margin-bottom: 14px; }
+.agent .tag { color: var(--purple-2); background: rgba(139, 69, 245, .16); }
+.human .tag { color: var(--teal-2); background: rgba(31, 227, 207, .13); }
+.mode pre { margin: 18px 0 0; padding: 14px 16px; border-radius: 12px; background: rgba(5, 4, 10, .7); border: 1px solid var(--line); font-size: 12.8px; line-height: 1.6; overflow-x: auto; color: #d6d0ee; }
+.mode pre .c { color: var(--dim); } .mode pre .s { color: var(--teal-2); } .mode pre .k { color: var(--purple-2); }
+.stack { margin: 18px 0 0; padding: 0; list-style: none; display: grid; gap: 9px; }
+.stack li { display: flex; gap: 12px; align-items: baseline; padding: 11px 14px; border-radius: 12px; background: rgba(5, 4, 10, .5); border: 1px solid var(--line); font-size: 14.5px; color: var(--muted); }
+.stack li b { flex: none; width: 76px; color: var(--text); font: 600 12.5px var(--mono); }
+.features { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; margin-top: 18px; }
+.feature .ico { width: 38px; height: 38px; border-radius: 11px; display: grid; place-items: center; margin-bottom: 14px; background: linear-gradient(135deg, rgba(139, 69, 245, .3), rgba(31, 227, 207, .22)); border: 1px solid var(--line-2); }
+.feature .ico svg { width: 19px; height: 19px; stroke: var(--text); fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+@media (max-width: 900px) { .modes { grid-template-columns: 1fr; } .features { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 600px) { .features { grid-template-columns: 1fr; } }
+
+/* install */
+.split { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; align-items: start; }
+@media (max-width: 900px) { .split { grid-template-columns: 1fr; } }
+table { width: 100%; border-collapse: collapse; font-size: 14.5px; }
+th, td { text-align: left; padding: 11px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--dim); font: 600 12px var(--mono); letter-spacing: .08em; text-transform: uppercase; }
+tr:last-child td { border-bottom: 0; }
+td { color: var(--muted); } td:first-child { color: var(--text); }
+.tablecard { padding: 6px 8px; overflow-x: auto; }
+.stackv { display: grid; gap: 18px; }
+
+/* downloads */
+.relbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin-bottom: 22px; color: var(--muted); font-size: 14.5px; }
+.badge { font: 600 13px var(--mono); padding: 5px 11px; border-radius: 8px; border: 1px solid var(--line-2); color: var(--text); background: var(--panel); }
+.badge.pre { color: var(--orange); border-color: rgba(255, 112, 67, .45); background: rgba(255, 112, 67, .08); }
+.dl-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+@media (max-width: 960px) { .dl-grid { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 640px) { .dl-grid { grid-template-columns: 1fr; } }
+.dl { display: flex; flex-direction: column; gap: 4px; }
+.dl.you { border-color: rgba(31, 227, 207, .55); box-shadow: 0 0 0 1px rgba(31, 227, 207, .22), 0 24px 60px -34px rgba(31, 227, 207, .7); }
+.dl-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.you-tag { display: none; font: 600 11px var(--mono); color: var(--teal); letter-spacing: .08em; text-transform: uppercase; }
+.dl.you .you-tag { display: inline; }
+.dl .what { color: var(--dim); font-size: 13.5px; margin: 0 0 12px; }
+.dl-rows { display: grid; gap: 8px; margin-top: auto; }
+.dl-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; font-size: 14px; color: var(--muted); }
+.dl-row > span { white-space: nowrap; }
+.dl-row .links { display: flex; gap: 6px; }
+.chip {
+  display: inline-flex; align-items: baseline; gap: 6px; font: 600 12.5px var(--mono); padding: 5px 10px; border-radius: 8px;
+  white-space: nowrap; color: var(--text); background: var(--panel-2); border: 1px solid var(--line-2);
+}
+.chip small { color: var(--dim); font-weight: 500; font-size: 11px; }
+.chip:hover { text-decoration: none; border-color: var(--teal); color: var(--teal-2); }
+.dl-empty { color: var(--dim); font-size: 13.5px; }
+.dl-extra { margin-top: 22px; display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; color: var(--dim); font-size: 14px; }
+.note { margin-top: 22px; padding: 14px 18px; border-radius: 12px; border: 1px solid rgba(255, 112, 67, .3); background: rgba(255, 112, 67, .06); color: var(--muted); font-size: 14.5px; }
+.note b { color: var(--text); }
+
+/* steps */
+.steps { display: grid; gap: 18px; counter-reset: step; }
+.step { display: grid; grid-template-columns: 52px 1fr; gap: 20px; }
+.step::before {
+  counter-increment: step; content: counter(step); width: 44px; height: 44px; border-radius: 13px; display: grid; place-items: center;
+  font: 700 17px var(--mono); color: var(--text); background: linear-gradient(135deg, rgba(139, 69, 245, .45), rgba(31, 227, 207, .3)); border: 1px solid var(--line-2);
+}
+.step > div { min-width: 0; }
+.step p { color: var(--muted); margin: 0 0 14px; max-width: 74ch; }
+.step .term + p, .step .term + .term { margin-top: 14px; }
+.step ul { color: var(--muted); margin: 0 0 14px; padding-left: 20px; max-width: 74ch; }
+.step li { margin-bottom: 6px; }
+@media (max-width: 600px) { .step { grid-template-columns: 1fr; gap: 10px; } }
+.doclinks { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-top: 34px; }
+@media (max-width: 900px) { .doclinks { grid-template-columns: 1fr 1fr; } }
+.doclink { display: block; padding: 16px 18px; border-radius: 14px; border: 1px solid var(--line); background: var(--panel); color: var(--text); font-weight: 600; font-size: 15px; }
+.doclink span { display: block; color: var(--dim); font-weight: 400; font-size: 13.5px; margin-top: 3px; }
+.doclink:hover { text-decoration: none; border-color: rgba(31, 227, 207, .5); transform: translateY(-1px); }
+
+/* screenshots */
+.shots { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; }
+@media (max-width: 800px) { .shots { grid-template-columns: 1fr; } }
+figure { margin: 0; }
+.shot {
+  display: block; width: 100%; padding: 0; cursor: zoom-in; border-radius: 14px; overflow: hidden; background: #1b1a24;
+  border: 1px solid var(--line-2); box-shadow: 0 30px 70px -34px #000, 0 0 0 1px rgba(0, 0, 0, .4);
+  transition: transform .2s ease, border-color .2s ease, box-shadow .2s ease;
+}
+.shot:hover { transform: translateY(-3px); border-color: rgba(31, 227, 207, .5); box-shadow: 0 34px 80px -34px rgba(31, 227, 207, .45); }
+.shot img { width: 100%; height: auto; }
+figcaption { margin-top: 12px; color: var(--muted); font-size: 14.5px; }
+figcaption b { color: var(--text); font-weight: 600; }
+.narrow { display: grid; grid-template-columns: repeat(3, 1fr); gap: 22px; margin-top: 30px; padding: 30px; border-radius: 20px; border: 1px solid var(--line); background: linear-gradient(135deg, rgba(139, 69, 245, .1), rgba(31, 227, 207, .07)); }
+.narrow .shot { max-width: 280px; margin-inline: auto; }
+.narrow figcaption { text-align: center; }
+@media (max-width: 700px) { .narrow { grid-template-columns: 1fr; } }
+dialog { border: 0; padding: 0; background: transparent; max-width: min(96vw, 1100px); max-height: 94vh; }
+dialog::backdrop { background: rgba(4, 3, 9, .86); backdrop-filter: blur(6px); }
+dialog img { max-width: 100%; max-height: 86vh; border-radius: 12px; border: 1px solid var(--line-2); margin-inline: auto; cursor: zoom-out; }
+dialog p { color: var(--muted); text-align: center; margin: 12px 0 0; font-size: 14.5px; }
+
+/* footer */
+footer { border-top: 1px solid var(--line); padding: 38px 0 54px; color: var(--dim); font-size: 14.5px; }
+footer .wrap { display: flex; flex-wrap: wrap; gap: 14px 28px; align-items: center; justify-content: space-between; }
+footer .links { display: flex; flex-wrap: wrap; gap: 8px 20px; }
+footer a { color: var(--muted); }
+.nsite { display: inline-flex; align-items: center; gap: 8px; }
+.nsite i { width: 7px; height: 7px; border-radius: 50%; background: var(--teal); box-shadow: 0 0 10px var(--teal); }
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .hero-art img { animation: none; }
+  .btn, .shot, .doclink { transition: none; }
+}
+</style>
+</head>
+<body>
+<div class="backdrop" aria-hidden="true"></div>
+
+<header class="nav">
+  <div class="wrap">
+    <a class="brand" href="#top"><img src="assets/favicon.png" width="30" height="30" alt="">Metadesk</a>
+    <nav aria-label="Sections">
+      <a href="#install">Install</a>
+      <a href="#downloads">Downloads</a>
+      <a href="#start">Get started</a>
+      <a href="#screenshots">Screenshots</a>
+      <a class="gh" href="https://github.com/chebizarro/metadesk">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+
+<!-- ================================================================ hero -->
+<div class="hero">
+  <div class="wrap">
+    <div>
+      <a class="pill" href="#downloads"><span class="dot"></span>Latest build <b data-rel="tag">v0.1.0-alpha.5</b> <span data-rel="kind">pre-release</span></a>
+      <h1>Remote desktop for <span class="grad">humans and AI agents.</span></h1>
+      <p class="lede">Agents get the <strong>native accessibility tree</strong> and act on elements by ID. Humans get <strong>H.264 video</strong>. Both reach the same host over the FIPS encrypted mesh, with <strong>Nostr keypairs as identity</strong> and zero central authority.</p>
+
+      <div class="term wrapcmd">
+        <div class="term-bar"><i></i><i></i><i></i><span>Linux · macOS (Apple silicon)</span></div>
+        <div class="term-body">
+          <pre><span class="p">$ </span><span id="cmd-install">curl -fsSL https://raw.githubusercontent.com/chebizarro/metadesk/master/install.sh | sh</span></pre>
+          <button class="copy" type="button" data-copy="cmd-install">Copy</button>
+        </div>
+      </div>
+      <div class="cta">
+        <a class="btn primary" href="#downloads">Download packages</a>
+        <a class="btn" href="#start">Get started</a>
+      </div>
+    </div>
+    <div class="hero-art">
+      <picture>
+        <source srcset="assets/logo.webp" type="image/webp">
+        <img src="assets/logo.png" width="640" height="640" alt="Metadesk logo: an interlocking purple and teal M around an orange block">
+      </picture>
+    </div>
+  </div>
+</div>
+
+<!-- ================================================================ what -->
+<section id="what">
+  <div class="wrap">
+    <p class="eyebrow">Two clients, one host</p>
+    <h2>Stop making agents squint at pixels.</h2>
+    <p class="sub">Metadesk hands an agent the same semantic structure a screen reader uses, so it reads real UI elements and clicks them by ID. A human can watch, or drive, the same desktop at the same time.</p>
+
+    <div class="modes">
+      <div class="card mode agent">
+        <span class="tag">AGENT · MCP (JSON-RPC 2.0)</span>
+        <h3>Accessibility tree and named actions</h3>
+        <p>A Model Context Protocol server with 9 tools and 2 resources, over stdio or HTTP+SSE. Every action returns a delta of what changed in the UI.</p>
+<pre><span class="c">// read the UI tree</span>
+{<span class="k">"method"</span>:<span class="s">"resources/read"</span>,
+ <span class="k">"params"</span>:{<span class="k">"uri"</span>:<span class="s">"metadesk://ui-tree"</span>}}
+
+<span class="c">// click a button by its node ID</span>
+{<span class="k">"method"</span>:<span class="s">"tools/call"</span>,
+ <span class="k">"params"</span>:{<span class="k">"name"</span>:<span class="s">"metadesk_click"</span>,
+           <span class="k">"arguments"</span>:{<span class="k">"target_id"</span>:<span class="s">"btn_save"</span>}}}</pre>
+      </div>
+      <div class="card mode human">
+        <span class="tag">HUMAN · H.264 video</span>
+        <h3>A fast, native video client</h3>
+        <p>An SDL2 window with a Dear ImGui overlay. Quick connect to saved hosts, clipboard sync and monitor switching when the host grants them.</p>
+        <ul class="stack">
+          <li><b>Capture</b><span>PipeWire on Linux, ScreenCaptureKit on macOS</span></li>
+          <li><b>A11y</b><span>AT-SPI2 on Linux, AXUIElement on macOS</span></li>
+          <li><b>Input</b><span>portal or uinput on Linux, CGEvent on macOS</span></li>
+          <li><b>Transport</b><span>TCP over FIPS, pinned TLS, one-use token</span></li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="features">
+      <div class="card feature">
+        <div class="ico"><svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12l8-8M16 7l2.5 2.5M14 9l2 2"/></svg></div>
+        <h3>Your key is your account</h3>
+        <p>Hosts and clients are Nostr keypairs. No sign-up, no passwords, no central server. Keys stay in your signer: NIP-46 bunker, NIP-55L or NIP-5F.</p>
+      </div>
+      <div class="card feature">
+        <div class="ico"><svg viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.500-7-10V6z"/><path d="M9 12l2 2 4-4"/></svg></div>
+        <h3>Access you approve</h3>
+        <p>Sessions are requested over NIP-44 encrypted messages. Known clients on your allowlist connect; unknown ones wait for you to grant exact permissions.</p>
+      </div>
+      <div class="card feature">
+        <div class="ico"><svg viewBox="0 0 24 24"><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="18" r="2"/><path d="M7 6h10M6 8l5 8M18 8l-5 8"/></svg></div>
+        <h3>Mesh, not a relay service</h3>
+        <p>Traffic rides the FIPS encrypted mesh. Run it with the <code class="i">fipsd</code> daemon, or let Metadesk carry an embedded node: no TUN adapter, no root.</p>
+      </div>
+      <div class="card feature">
+        <div class="ico"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg></div>
+        <h3>Both at once</h3>
+        <p>Agent and human modes connect to the same host daemon and can run simultaneously. Supervise an agent live, or take over.</p>
+      </div>
+      <div class="card feature">
+        <div class="ico"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/></svg></div>
+        <h3>A Manager for the rest</h3>
+        <p>A graphical Manager handles hosts, identities, relays, access requests and live sessions. GTK 4 and libadwaita on Linux, a native AppKit app on macOS.</p>
+      </div>
+      <div class="card feature">
+        <div class="ico"><svg viewBox="0 0 24 24"><path d="M8 6l-6 6 6 6M16 6l6 6-6 6"/></svg></div>
+        <h3>Small, open, C17</h3>
+        <p>One cross-platform core library, MIT licensed. Bundled builds use LGPL-only FFmpeg with hardware and OS H.264 encoders.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================================================================ install -->
+<section id="install">
+  <div class="wrap">
+    <p class="eyebrow">Install</p>
+    <h2>One line. It picks what fits.</h2>
+    <p class="sub">The install script takes the newest release, chooses the right package for your system, and checks every download against the release's <code class="i">SHA256SUMS</code> before installing anything. Run it again to update.</p>
+
+    <div class="split">
+      <div class="stackv">
+        <div class="term wrapcmd">
+          <div class="term-bar"><i></i><i></i><i></i><span>install</span></div>
+          <div class="term-body">
+            <pre><span class="p">$ </span><span id="cmd-install2">curl -fsSL https://raw.githubusercontent.com/chebizarro/metadesk/master/install.sh | sh</span></pre>
+            <button class="copy" type="button" data-copy="cmd-install2">Copy</button>
+          </div>
+        </div>
+        <div class="term wrapcmd">
+          <div class="term-bar"><i></i><i></i><i></i><span>see what it would do first</span></div>
+          <div class="term-body">
+            <pre><span class="p">$ </span><span id="cmd-dry">curl -fsSL https://raw.githubusercontent.com/chebizarro/metadesk/master/install.sh | sh <span class="nb">-s --</span> <span class="nb">--dry-run</span></span></pre>
+            <button class="copy" type="button" data-copy="cmd-dry">Copy</button>
+          </div>
+        </div>
+        <div class="term wrapcmd">
+          <div class="term-bar"><i></i><i></i><i></i><span>Linux: add the graphical Manager</span></div>
+          <div class="term-body">
+            <pre><span class="p">$ </span><span id="cmd-mgr">curl -fsSL https://raw.githubusercontent.com/chebizarro/metadesk/master/install.sh | sh <span class="nb">-s --</span> <span class="nb">--manager</span></span></pre>
+            <button class="copy" type="button" data-copy="cmd-mgr">Copy</button>
+          </div>
+        </div>
+        <p class="fine">Prefer to read it first? <a href="https://github.com/chebizarro/metadesk/blob/master/install.sh">install.sh</a> is about 370 lines of POSIX shell. Options go after <code class="i">sh -s --</code>.</p>
+      </div>
+
+      <div class="stackv">
+        <div class="card tablecard">
+          <table>
+            <thead><tr><th>System</th><th>Installed</th><th>Needs</th></tr></thead>
+            <tbody>
+              <tr><td>Ubuntu 24.04 and 26.04, Debian 13, and systems based on them</td><td>host and client (<code class="i">.deb</code>)</td><td><code class="i">sudo</code></td></tr>
+              <tr><td>Fedora 44</td><td>host and client (<code class="i">.rpm</code>)</td><td><code class="i">sudo</code></td></tr>
+              <tr><td>Other Linux with glibc 2.39 or newer</td><td>client only, in <code class="i">~/.local</code></td><td>nothing</td></tr>
+              <tr><td>macOS 13 or newer, Apple silicon</td><td>Metadesk.app and Metadesk Manager.app</td><td>nothing</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="card tablecard">
+          <table>
+            <thead><tr><th>Option</th><th>What it does</th></tr></thead>
+            <tbody>
+              <tr><td><code class="i">--dry-run</code></td><td>Say what would be installed, and change nothing</td></tr>
+              <tr><td><code class="i">--portable</code></td><td>Linux: install only the client, in <code class="i">~/.local</code>, without root</td></tr>
+              <tr><td><code class="i">--manager</code></td><td>Linux: also install the Manager, as a <code class="i">.deb</code> on Ubuntu and Debian, a per-user Flatpak elsewhere</td></tr>
+              <tr><td><code class="i">--version TAG</code></td><td>Install a specific release</td></tr>
+              <tr><td><code class="i">--app-dir DIR</code></td><td>macOS: where to put the apps (default <code class="i">/Applications</code>, or <code class="i">~/Applications</code>)</td></tr>
+              <tr><td><code class="i">--from DIR</code></td><td>Use release files already downloaded to DIR</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================================================================ downloads -->
+<section id="downloads">
+  <div class="wrap">
+    <p class="eyebrow">Downloads</p>
+    <h2>Grab a package directly.</h2>
+    <div class="relbar">
+      <span class="badge" data-rel="tag">v0.1.0-alpha.5</span>
+      <span class="badge pre" data-rel="kind">pre-release</span>
+      <span data-rel="date">Published 2026-12-16</span>
+      <a data-rel="notes" href="https://github.com/chebizarro/metadesk/releases/tag/v0.1.0-alpha.5">Release notes</a>
+      <a href="https://github.com/chebizarro/metadesk/releases">All releases</a>
+    </div>
+
+    <div class="dl-grid" id="dl-grid">
+      <noscript><p class="sub">Download links are built with JavaScript. Without it, get every package from the <a href="https://github.com/chebizarro/metadesk/releases">releases page</a>.</p></noscript>
+    </div>
+
+    <div class="dl-extra" id="dl-extra"></div>
+
+    <div class="note"><b>These are pre-releases and are not signed.</b> The checksums prove a download is intact, not who made it. The macOS build is ad-hoc signed and not notarized, so the install script is the recommended route there. There is no Windows or Intel Mac package yet.</div>
+
+    <div class="term" style="margin-top:22px">
+      <div class="term-bar"><i></i><i></i><i></i><span>verify a download (in the folder holding it and SHA256SUMS)</span></div>
+      <div class="term-body">
+        <pre><span class="p">$ </span><span id="cmd-sum">sha256sum --ignore-missing -c SHA256SUMS</span>      <span class="c"># macOS: shasum -a 256 --ignore-missing -c SHA256SUMS</span></pre>
+        <button class="copy" type="button" data-copy="cmd-sum">Copy</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================================================================ get started -->
+<section id="start">
+  <div class="wrap">
+    <p class="eyebrow">Get started</p>
+    <h2>From install to first session.</h2>
+    <p class="sub">You need two machines: a <strong>host</strong> to be controlled and a <strong>client</strong> to control it. Each uses a Nostr key held by a signer, and both must share at least one relay.</p>
+
+    <div class="steps">
+      <div class="step"><div>
+        <h3>Install on both machines</h3>
+        <p>Run the install script on each. The <code class="i">.deb</code>, <code class="i">.rpm</code> and macOS packages contain the host and the client; the portable Linux install is the client only.</p>
+        <p>On macOS the command line tools live inside the app, for example <code class="i">/Applications/Metadesk.app/Contents/MacOS/metadesk-client</code>. The first time the host runs, macOS asks for screen recording and accessibility access.</p>
+      </div></div>
+
+      <div class="step"><div>
+        <h3>Pick a signer for each side</h3>
+        <p>Metadesk never asks for your secret key. Create or import keys in an external signer, then point the host and client at it with one of these options:</p>
+        <ul>
+          <li><code class="i">--auto-signer</code> finds a local signer (NIP-5F Unix socket or NIP-55L D-Bus)</li>
+          <li><code class="i">--socket-signer</code> or <code class="i">--dbus-signer</code> names the kind explicitly</li>
+          <li><code class="i">--bunker URI</code> uses a remote NIP-46 Nostr Connect bunker</li>
+        </ul>
+        <p>In the Manager this is the <strong>Identity</strong> page: add a signer account, then assign it the client role, the host role, or both.</p>
+      </div></div>
+
+      <div class="step"><div>
+        <h3>Start the host</h3>
+        <p>The quickest way onto the mesh is the embedded FIPS node, where the build includes it: no daemon, no TUN adapter, no root. Name a STUN server you trust to see your IP address (none is built in) and the relay both sides will use.</p>
+        <div class="term">
+          <div class="term-bar"><i></i><i></i><i></i><span>on the machine to be controlled</span></div>
+          <div class="term-body">
+<pre><span class="p">$ </span><span id="cmd-host">metadesk-host --attended --auto-signer --relay wss://relay.example \
+    --fips-mode embedded --fips-stun stun:stun.example:3478</span></pre>
+            <button class="copy" type="button" data-copy="cmd-host">Copy</button>
+          </div>
+        </div>
+        <p>At start-up the host says whether its node can be found, for example <code class="i">FIPS node rendezvous: on 1 of 1 relay, address advert accepted</code>. The relay must support NIP-40 and must not require payment or proof of work.</p>
+        <p>Already running nostrc's <code class="i">fipsd</code>? Leave out the two <code class="i">--fips-</code> options: the default mode uses the daemon and its TUN route. See <a href="https://github.com/chebizarro/metadesk#fips-runtime-setup">FIPS runtime setup</a>.</p>
+      </div></div>
+
+      <div class="step"><div>
+        <h3>Connect from the client</h3>
+        <p>Address the host by its public key. Neither side needs to know the other's network address: the two nodes meet through the relay.</p>
+        <div class="term">
+          <div class="term-bar"><i></i><i></i><i></i><span>on the machine you are sitting at</span></div>
+          <div class="term-body">
+<pre><span class="p">$ </span><span id="cmd-client">metadesk-client --npub npub1…host --auto-signer --relay wss://relay.example \
+    --fips-mode embedded --fips-stun stun:stun.example:3478</span></pre>
+            <button class="copy" type="button" data-copy="cmd-client">Copy</button>
+          </div>
+        </div>
+        <p>The identity can be an npub, an nprofile, 64-character hex or a <code class="i">name@domain</code> address. Add <code class="i">--pin KEY</code> to require that a name resolves to the key you expect.</p>
+      </div></div>
+
+      <div class="step"><div>
+        <h3>Approve the request on the host</h3>
+        <p>Clients on the host's allowlist connect straight away. With <code class="i">--attended</code>, a request from anyone else waits for you: open <strong>Access</strong> in the Manager, review the full public key, and grant exactly what you want out of video, accessibility tree and input. Tick <em>Remember this exact grant</em> to save it to the host's private allowlist. <strong>Activity</strong> shows the live session and can end it.</p>
+        <p>To let a client in ahead of time instead, add it to the allowlist from the command line:</p>
+        <div class="term">
+          <div class="term-bar"><i></i><i></i><i></i><span>grant video and input to one client</span></div>
+          <div class="term-body">
+<pre><span class="p">$ </span><span id="cmd-access">metadesk-host access add npub1…client video,input</span></pre>
+            <button class="copy" type="button" data-copy="cmd-access">Copy</button>
+          </div>
+        </div>
+        <p>Capabilities are any of <code class="i">video</code>, <code class="i">agent</code>, <code class="i">input</code>, <code class="i">monitor</code> and <code class="i">clipboard</code>, in that order. <code class="i">metadesk-host access list</code> shows who is on it.</p>
+      </div></div>
+
+      <div class="step"><div>
+        <h3>Plug in an agent</h3>
+        <p>Start the host with its MCP server and hand it to your agent. Stdio is the simplest; HTTP+SSE listens on port 7710 and is bound to <code class="i">::1</code> by default.</p>
+        <div class="term">
+          <div class="term-bar"><i></i><i></i><i></i><span>MCP</span></div>
+          <div class="term-body">
+<pre><span class="p">$ </span>metadesk-host --mcp          <span class="c"># JSON-RPC 2.0 on stdio</span>
+<span class="p">$ </span>metadesk-host --mcp-http     <span class="c"># HTTP+SSE on port 7710</span></pre>
+          </div>
+        </div>
+        <p>The agent reads <code class="i">metadesk://ui-tree</code>, calls tools such as <code class="i">metadesk_click</code> with a node ID, and gets back the delta. <code class="i">--no-input</code> makes it read-only. The <a href="https://github.com/chebizarro/metadesk/blob/master/docs/AGENT_API.md">Agent API guide</a> documents every tool.</p>
+      </div></div>
+    </div>
+
+    <div class="doclinks">
+      <a class="doclink" href="https://github.com/chebizarro/metadesk/blob/master/docs/AGENT_API.md">Agent API guide<span>MCP tools, resources, examples</span></a>
+      <a class="doclink" href="https://github.com/chebizarro/metadesk/blob/master/docs/host-resolution.md">Connecting by identity<span>Address forms, pins, relays</span></a>
+      <a class="doclink" href="https://github.com/chebizarro/metadesk/blob/master/docs/manager.md">The Manager<span>Screens and boundaries</span></a>
+      <a class="doclink" href="https://github.com/chebizarro/metadesk/blob/master/docs/metadesk-spec.md">Full specification<span>Architecture and wire formats</span></a>
+    </div>
+  </div>
+</section>
+
+<!-- ================================================================ screenshots -->
+<section id="screenshots">
+  <div class="wrap">
+    <p class="eyebrow">Screenshots</p>
+    <h2>Metadesk Manager in action.</h2>
+    <p class="sub">The Linux Manager, built with GTK 4 and libadwaita. Click any shot to enlarge it.</p>
+
+    <div class="shots">
+      <figure>
+        <button class="shot" type="button"><img src="assets/shots/review.png" width="990" height="730" loading="lazy" alt="Review Access Request dialog showing the requester's npub, the requested permissions, and checkboxes for Video, Accessibility tree, Input and Remember this exact grant"></button>
+        <figcaption><b>Review an access request.</b> See the full public key and grant exact permissions.</figcaption>
+      </figure>
+      <figure>
+        <button class="shot" type="button"><img src="assets/shots/access.png" width="990" height="730" loading="lazy" alt="Access page connected to the local host, with one pending request and the remembered clients list"></button>
+        <figcaption><b>Access.</b> Pending requests and the clients this host remembers.</figcaption>
+      </figure>
+      <figure>
+        <button class="shot" type="button"><img src="assets/shots/activity.png" width="990" height="730" loading="lazy" alt="Activity page showing one current video session with an End Session button"></button>
+        <figcaption><b>Activity.</b> Live sessions, with a button to end each one.</figcaption>
+      </figure>
+      <figure>
+        <button class="shot" type="button"><img src="assets/shots/identity.png" width="990" height="890" loading="lazy" alt="Identity page listing signer accounts, client and host account roles, and a form to add a signer account"></button>
+        <figcaption><b>Identity.</b> Signer accounts and which one fills the host and client roles.</figcaption>
+      </figure>
+    </div>
+
+    <div class="narrow">
+      <figure>
+        <button class="shot" type="button"><img src="assets/shots/access-narrow.png" width="350" height="690" loading="lazy" alt="Access page at phone width with a remembered client and an Edit Access button"></button>
+        <figcaption><b>Adaptive.</b> The same Access page at 360 px.</figcaption>
+      </figure>
+      <figure>
+        <button class="shot" type="button"><img src="assets/shots/identity-narrow.png" width="350" height="590" loading="lazy" alt="Identity page at phone width"></button>
+        <figcaption><b>Identity</b> on a narrow screen.</figcaption>
+      </figure>
+      <figure>
+        <button class="shot" type="button"><img src="assets/shots/relays-narrow.png" width="350" height="590" loading="lazy" alt="Relays page at phone width with one saved bootstrap relay and a form to add another"></button>
+        <figcaption><b>Relays.</b> Chosen explicitly, never picked for you.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    <span class="nsite"><i></i>This page is an nsite: published on Nostr, served from Blossom.</span>
+    <div class="links">
+      <a href="https://github.com/chebizarro/metadesk">Source</a>
+      <a href="https://github.com/chebizarro/metadesk/releases">Releases</a>
+      <a href="https://github.com/chebizarro/metadesk/issues">Issues</a>
+      <a href="https://github.com/chebizarro/metadesk/blob/master/LICENSE">MIT License</a>
+      <a href="https://github.com/chebizarro/metadesk/blob/master/THIRD_PARTY_NOTICES.md">Third-party notices</a>
+    </div>
+  </div>
+</footer>
+
+<dialog id="lightbox" aria-label="Screenshot"><img alt=""><p></p></dialog>
+
+<script>
+(function () {
+  'use strict';
+  var REPO = 'chebizarro/metadesk';
+
+  // Shown until, or instead of, the live lookup. Sizes in bytes.
+  var FALLBACK = {
+    tag_name: 'v0.1.0-alpha.5', prerelease: true, published_at: '2026-12-16T14:53:19Z',
+    assets: [
+      ['Metadesk-v0.1.0-alpha.5-macos-arm64-adhoc.dmg', 20358395],
+      ['metadesk-v0.1.0-alpha.5-ubuntu24.04-amd64.deb', 1640170],
+      ['metadesk-v0.1.0-alpha.5-ubuntu24.04-arm64.deb', 1631690],
+      ['metadesk-v0.1.0-alpha.5-ubuntu26.04-amd64.deb', 1654164],
+      ['metadesk-v0.1.0-alpha.5-ubuntu26.04-arm64.deb', 1698170],
+      ['metadesk-v0.1.0-alpha.5-debian13-amd64.deb', 1526188],
+      ['metadesk-v0.1.0-alpha.5-debian13-arm64.deb', 1425468],
+      ['metadesk-v0.1.0-alpha.5-fedora44-x86_64.rpm', 1633709],
+      ['metadesk-v0.1.0-alpha.5-fedora44-aarch64.rpm', 1600123],
+      ['Metadesk-v0.1.0-alpha.5-x86_64.AppImage', 22366712],
+      ['Metadesk-v0.1.0-alpha.5-aarch64.AppImage', 21625352],
+      ['org.metadesk.Client-v0.1.0-alpha.5-x86_64.flatpak', 10776280],
+      ['org.metadesk.Client-v0.1.0-alpha.5-aarch64.flatpak', 4666176],
+      ['org.metadesk.Manager-v0.1.0-alpha.5-x86_64.flatpak', 10823304],
+      ['org.metadesk.Manager-v0.1.0-alpha.5-aarch64.flatpak', 4711096],
+      ['SHA256SUMS', 3352], ['install.sh', 14764], ['metadesk.cdx.json', 103442],
+      ['metadesk-0.1.0-alpha.5-source.tar.gz', 4366335]
+    ].map(function (a) { return { name: a[0], size: a[1] }; })
+  };
+
+  // Same shapes install.sh accepts: nothing from the API reaches a URL unchecked.
+  var TAG_RE = /^v[0-9]+(\.[0-9]+)+([.-][0-9A-Za-z]+)*$/;
+  var NAME_RE = /^[0-9A-Za-z][0-9A-Za-z._~+-]*$/;
+  var ARCH = { amd64: 'x86_64', x86_64: 'x86_64', arm64: 'arm64', aarch64: 'arm64' };
+  var DISTRO = { 'ubuntu24.04': '24.04', 'ubuntu26.04': '26.04', debian13: 'Debian 13' };
+
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+  }
+  function size(bytes) {
+    return bytes >= 1048576 ? (bytes / 1048576).toFixed(bytes >= 10485760 ? 0 : 1) + ' MB' : Math.max(1, Math.round(bytes / 1024)) + ' kB';
+  }
+  function url(tag, name) {
+    return 'https://github.com/' + REPO + '/releases/download/' + encodeURIComponent(tag) + '/' + encodeURIComponent(name);
+  }
+  function chip(tag, asset, label) {
+    var a = el('a', 'chip', label);
+    a.href = url(tag, asset.name);
+    a.title = asset.name;
+    a.appendChild(el('small', null, size(asset.size)));
+    return a;
+  }
+
+  function platform() {
+    var ua = navigator.userAgent || '';
+    if (/Android|iPhone|iPad/.test(ua)) return 'other';
+    if (/Mac/.test(ua)) return 'mac';
+    if (/Ubuntu/.test(ua)) return 'ubuntu';
+    if (/Fedora/.test(ua)) return 'fedora';
+    if (/Debian/.test(ua)) return 'debian';
+    if (/Linux|X11/.test(ua)) return 'linux';
+    return 'other';
+  }
+
+  function render(rel) {
+    var tag = rel.tag_name;
+    if (!TAG_RE.test(tag)) return false;
+    var assets = (rel.assets || []).filter(function (a) { return a && NAME_RE.test(a.name) && a.size >= 0; });
+    if (!assets.length) return false;
+
+    // rows[card][label] -> [chip, ...]
+    var cards = [
+      { id: 'mac', title: 'macOS', what: 'Apple silicon, macOS 13 or newer. Host, client and Manager.', rows: {} },
+      { id: 'ubuntu', title: 'Ubuntu', what: 'Host and client. Also fits systems based on these releases.', rows: {} },
+      { id: 'debian', title: 'Debian', what: 'Host and client.', rows: {} },
+      { id: 'fedora', title: 'Fedora', what: 'Host and client.', rows: {} },
+      { id: 'linux', title: 'Any Linux', what: 'AppImage with the client only. Needs glibc 2.39 or newer.', rows: {} },
+      { id: 'flatpak', title: 'Flatpak', what: 'Per-user bundles of the client and the Manager.', rows: {} }
+    ];
+    var by = {}; cards.forEach(function (c) { by[c.id] = c; });
+    var extra = [];
+    function add(card, row, asset, label) { (by[card].rows[row] = by[card].rows[row] || []).push(chip(tag, asset, label)); }
+
+    assets.forEach(function (a) {
+      var m, n = a.name;
+      if ((m = /^Metadesk-.*-macos-arm64(-adhoc)?\.dmg$/.exec(n))) add('mac', 'Disk image', a, 'arm64 .dmg');
+      else if ((m = /^metadesk-v.*-(ubuntu24\.04|ubuntu26\.04|debian13)-(amd64|arm64)\.deb$/.exec(n)))
+        add(m[1] === 'debian13' ? 'debian' : 'ubuntu', DISTRO[m[1]], a, ARCH[m[2]]);
+      else if ((m = /^metadesk-manager-v.*-(ubuntu24\.04|ubuntu26\.04|debian13)-(amd64|arm64)\.deb$/.exec(n)))
+        add(m[1] === 'debian13' ? 'debian' : 'ubuntu', DISTRO[m[1]] + ' Manager', a, ARCH[m[2]]);
+      else if ((m = /^metadesk-v.*-fedora([0-9]+)-(x86_64|aarch64)\.rpm$/.exec(n))) add('fedora', 'Fedora ' + m[1], a, ARCH[m[2]]);
+      else if ((m = /^Metadesk-.*-(x86_64|aarch64)\.AppImage$/.exec(n))) add('linux', 'AppImage', a, ARCH[m[1]]);
+      else if ((m = /^org\.metadesk\.(Client|Manager)-.*-(x86_64|aarch64)\.flatpak$/.exec(n))) add('flatpak', m[1], a, ARCH[m[2]]);
+      else if (n === 'SHA256SUMS') extra.push([0, chip(tag, a, 'SHA256SUMS')]);
+      else if (n === 'install.sh') extra.push([1, chip(tag, a, 'install.sh')]);
+      else if (/^metadesk-[0-9].*-source\.tar\.gz$/.test(n)) extra.push([2, chip(tag, a, 'source .tar.gz')]);
+      else if (n === 'metadesk.cdx.json') extra.push([3, chip(tag, a, 'SBOM (CycloneDX)')]);
+    });
+
+    var grid = document.getElementById('dl-grid');
+    var me = platform();
+    var frag = document.createDocumentFragment();
+    cards.forEach(function (c) {
+      var card = el('div', 'card dl' + (c.id === me ? ' you' : ''));
+      var head = el('div', 'dl-head');
+      head.appendChild(el('h3', null, c.title));
+      head.appendChild(el('span', 'you-tag', 'Your system'));
+      card.appendChild(head);
+      card.appendChild(el('p', 'what', c.what));
+      var rows = el('div', 'dl-rows');
+      var labels = Object.keys(c.rows).sort();
+      labels.forEach(function (label) {
+        var row = el('div', 'dl-row');
+        row.appendChild(el('span', null, label));
+        var links = el('div', 'links');
+        c.rows[label].sort(function (x, y) { return y.firstChild.nodeValue < x.firstChild.nodeValue ? -1 : 1; })
+          .forEach(function (l) { links.appendChild(l); });
+        row.appendChild(links);
+        rows.appendChild(row);
+      });
+      if (!labels.length) rows.appendChild(el('p', 'dl-empty', 'Not in this release.'));
+      card.appendChild(rows);
+      frag.appendChild(card);
+    });
+    grid.replaceChildren(frag);
+
+    var ex = document.getElementById('dl-extra');
+    ex.replaceChildren(el('span', null, 'Also in this release:'));
+    extra.sort(function (a, b) { return a[0] - b[0]; }).forEach(function (e) { ex.appendChild(e[1]); });
+
+    var kind = rel.prerelease ? 'pre-release' : 'release';
+    document.querySelectorAll('[data-rel="tag"]').forEach(function (n) { n.textContent = tag; });
+    document.querySelectorAll('[data-rel="kind"]').forEach(function (n) {
+      n.textContent = kind;
+      if (n.classList.contains('badge')) n.classList.toggle('pre', !!rel.prerelease);
+    });
+    var date = /^\d{4}-\d{2}-\d{2}/.exec(rel.published_at || '');
+    document.querySelectorAll('[data-rel="date"]').forEach(function (n) { n.textContent = date ? 'Published ' + date[0] : ''; });
+    document.querySelectorAll('[data-rel="notes"]').forEach(function (n) {
+      n.href = 'https://github.com/' + REPO + '/releases/tag/' + encodeURIComponent(tag);
+    });
+    return true;
+  }
+
+  render(FALLBACK);
+
+  // The newest full release, or the newest pre-release while there is none
+  // (the order install.sh uses). On any failure the list above stays.
+  function getJSON(u) {
+    return fetch(u, { headers: { Accept: 'application/vnd.github+json' } }).then(function (r) {
+      if (!r.ok) throw new Error(String(r.status));
+      return r.json();
+    });
+  }
+  if (window.fetch) {
+    var api = 'https://api.github.com/repos/' + REPO + '/releases';
+    getJSON(api + '/latest')
+      .catch(function () { return getJSON(api + '?per_page=1').then(function (l) { if (!l.length) throw new Error('none'); return l[0]; }); })
+      .then(function (rel) { if (rel && !rel.draft) render(rel); })
+      .catch(function () {});
+  }
+
+  // Copy buttons
+  document.querySelectorAll('[data-copy]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var text = document.getElementById(b.getAttribute('data-copy')).textContent.replace(/\\\n\s+/g, '');
+      var done = function () {
+        b.textContent = 'Copied'; b.classList.add('done');
+        setTimeout(function () { b.textContent = 'Copy'; b.classList.remove('done'); }, 1600);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, function () {});
+    });
+  });
+
+  // Screenshot lightbox
+  var box = document.getElementById('lightbox');
+  if (box && box.showModal) {
+    document.querySelectorAll('.shot').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var img = b.querySelector('img'), cap = b.parentNode.querySelector('figcaption');
+        box.querySelector('img').src = img.src;
+        box.querySelector('img').alt = img.alt;
+        box.querySelector('p').textContent = cap ? cap.textContent : '';
+        box.showModal();
+      });
+    });
+    box.addEventListener('click', function () { box.close(); });
+  }
+})();
+</script>
+</body>
+</html>

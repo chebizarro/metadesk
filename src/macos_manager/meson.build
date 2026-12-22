@@ -28,9 +28,9 @@ macos_manager_bin = executable('metadesk-macos-manager', 'main.m',
 macos_manager_plist = configure_file(input : 'Info.plist.in', output : 'Info.plist',
   configuration : {'VERSION': meson.project_version()})
 custom_target('macos-manager-app',
-  input : [macos_manager_bin, macos_manager_plist],
+  input : [macos_manager_bin, macos_manager_plist, '../../packaging/macos/MetadeskManager.icns'],
   output : 'Metadesk Manager.app',
-  command : [find_program('sh'), files('bundle.sh'), '@OUTPUT@', '@INPUT0@', '@INPUT1@'],
+  command : [find_program('sh'), files('bundle.sh'), '@OUTPUT@', '@INPUT0@', '@INPUT1@', '@INPUT2@'],
   build_by_default : true)
 
 macos_manager_test = executable('test_macos_manager', 'test_model.m',
