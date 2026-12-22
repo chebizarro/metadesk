@@ -8,6 +8,7 @@
 #include "host_presence.h"
 #include "fips_embed.h"
 #include "md_time.h"
+#include "relay_check.h"
 
 static NSTextField *Field(NSString *placeholder, NSString *value) {
     NSTextField *field = MDKeyField(placeholder, placeholder);
@@ -150,6 +151,11 @@ static NSTextField *Field(NSString *placeholder, NSString *value) {
     MDStatusView *_relayStatus, *_relayMessage;
     BOOL _relayRequest, _identityDirty; /* a save from the Relays section; accounts or roles changed */
     BOOL _relaysLoaded;                 /* the Relays page shows the persisted list */
+    NSButton *_checkRelays;
+    NSStackView *_relayChecks;          /* one status line per checked relay */
+    NSMutableArray<NSValue *> *_runningChecks; /* MdRelayCheck *, owned and freed on main */
+    dispatch_group_t _checkGroup;
+    NSUInteger _checkGeneration;
     NSUInteger _suspensions;            /* outstanding suspendForRoleEdit: calls not yet resumed */
     NSUInteger _ownerEpoch;             /* advances when the book's owner is suspended, resumed or known stale */
     NSString *_expectedClient;          /* client-role key from Identity's last reload ("" = none, nil = unknown) */
@@ -204,6 +210,8 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
 - (void)loadView {
     atomic_init(&_closing, false); atomic_init(&_dirty, false); atomic_init(&_wakeQueued, false);
     _queue = dispatch_queue_create("metadesk.macos-manager.hosts", DISPATCH_QUEUE_SERIAL);
+    _runningChecks = [NSMutableArray array];
+    _checkGroup = dispatch_group_create();
     __weak MDHostsPage *weakSelf = self;
     if (!_worker) _worker = [[MDHostsWorker alloc] initWithChange:^{ [weakSelf signalChanged]; }];
     _worker.presenceChanged = ^{ dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf presenceChanged]; }); };
@@ -473,6 +481,9 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     MDHostsLaunch *launch = _launch;
     _launch = nil; _book = nil; _rows = nil; _lastOwner = nil; _lastOwnerHosts = nil;
     dispatch_group_t group = dispatch_group_create();
+    [self cancelRelayChecks];
+    dispatch_group_enter(group);
+    dispatch_group_notify(_checkGroup, dispatch_get_main_queue(), ^{ dispatch_group_leave(group); });
     if (launch) {
         dispatch_group_enter(group);
         [launch close:^{ dispatch_group_leave(group); }];
@@ -645,6 +656,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     [_sync setText:status kind:[self syncKind]];
     [_relayStatus setText:status kind:[self syncKind]];
     _saveRelays.enabled = _relaysLoaded && !_roleEditing && !_busy && !self.closing;
+    _checkRelays.enabled = !self.closing;
     _review.enabled = [self can:@selector(reviewEntry:) sheet:NO];
     _scan.enabled = [self can:@selector(scanQR:) sheet:NO];
     _address.enabled = _route.enabled = !_roleEditing && !self.closing;
@@ -954,18 +966,72 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     _relayField.target = self; _relayField.action = @selector(saveRelays:);
     _directoryField = MDKeyField(@"Default", @"Private state folder");
     _saveRelays = MDButton(@"Save and Sync", self, @selector(saveRelays:));
+    _checkRelays = MDButton(@"Check Relays", self, @selector(checkRelays:));
+    _checkRelays.toolTip = @"Connect to each listed relay and read its relay information. Nothing is saved or published.";
+    _relayChecks = MDColumn(@[], MDItemSpacing);
+    _relayChecks.accessibilityLabel = @"Relay check results";
     _relayStatus = [MDStatusView new];
     _relayMessage = [MDStatusView new];
-    NSStackView *save = MDRow(@[_saveRelays]);
+    NSStackView *save = MDRow(@[_saveRelays, _checkRelays]);
     NSGridView *form = MDForm(@[@[@"Relays", _relayField],
         @[NSNull.null, MDNote(@"Separate several relays with spaces. Nothing is used unless you list it; ws:// addresses are unencrypted. Enter international hostnames in their xn-- form.")],
         @[@"State folder", _directoryField],
         @[NSNull.null, MDNote(@"Leave empty unless you keep a separate private cache.")],
-        @[NSNull.null, save], @[NSNull.null, _relayMessage], @[NSNull.null, _relayStatus]]);
+        @[NSNull.null, save], @[NSNull.null, _relayChecks], @[NSNull.null, _relayMessage], @[NSNull.null, _relayStatus]]);
     [_relayMessage setText:nil kind:MDStatusNone];
     _relayView = MDColumn(@[MDHeader(@"Address Book Relays"),
         MDNote(@"Your encrypted host list syncs through these bootstrap relays. The Linux Manager uses the same list."), form], MDRowSpacing);
     return _relayView;
+}
+/* Check Relays: each relay listed in the field (saved or not) is dialled and
+ * its NIP-11 document read by the shared core check, in parallel. Results
+ * use the same wording as the Linux Manager. Nothing is saved or published. */
+- (void)cancelRelayChecks {
+    for (NSValue *check in _runningChecks) md_relay_check_cancel(check.pointerValue);
+}
+- (void)checkRelays:(id)sender {
+    (void)sender;
+    if (self.closing) return;
+    [self cancelRelayChecks];
+    NSUInteger generation = ++_checkGeneration;
+    for (NSView *line in _relayChecks.arrangedSubviews.copy) [line removeFromSuperview];
+    NSMutableOrderedSet<NSString *> *urls = [NSMutableOrderedSet orderedSet];
+    for (NSString *token in [_relayField.stringValue componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet])
+        if (token.length && urls.count < MD_RELAY_TARGET_MAX) [urls addObject:token];
+    if (!urls.count) {
+        MDStatusView *line = [MDStatusView new];
+        [line setText:@"Add a relay to check it." kind:MDStatusInfo];
+        [_relayChecks addArrangedSubview:line];
+        return;
+    }
+    for (NSString *url in urls) {
+        MDStatusView *line = [MDStatusView new];
+        char pending[64];
+        [line setText:[NSString stringWithFormat:@"%@ — %@", url, @(md_relay_check_pending(url.UTF8String, true, pending, sizeof(pending)))]
+                 kind:MDStatusWorking];
+        [_relayChecks addArrangedSubview:line];
+        MdRelayCheck *check = md_relay_check_new();
+        if (!check) { [line setText:[url stringByAppendingString:@" — Not checked"] kind:MDStatusError]; continue; }
+        NSValue *handle = [NSValue valueWithPointer:check];
+        [_runningChecks addObject:handle];
+        dispatch_group_enter(_checkGroup);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
+            MdRelayCheckResult result;
+            md_relay_check_run(check, url.UTF8String, MD_RELAY_CHECK_TIMEOUT_MS, &result);
+            char text[256];
+            md_relay_check_describe(&result, text, sizeof(text));
+            NSString *summary = @(text);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self->_runningChecks removeObject:handle];
+                md_relay_check_free(check);
+                if (generation == self->_checkGeneration && !self.closing)
+                    [line setText:[NSString stringWithFormat:@"%@ — %@", url, summary]
+                             kind:result.reach == MD_RELAY_CHECK_REACHABLE ? MDStatusOK :
+                                  result.reach == MD_RELAY_CHECK_CANCELLED ? MDStatusNone : MDStatusError];
+                dispatch_group_leave(self->_checkGroup);
+            });
+        } });
+    }
 }
 /* The Relays page shows the persisted list every time it appears, whether
  * or not Hosts has been opened; Save stays off until it has loaded. */

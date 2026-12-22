@@ -144,26 +144,59 @@ static GtkWidget *button_with_tooltip(GtkWidget *widget, const char *tooltip) {
     return NULL;
 }
 
-static gboolean nip11_request(GSocketService *service, GSocketConnection *connection,
+/* A private loopback relay on one port: NIP-11 over HTTP and the WebSocket
+ * upgrade. Runs on the service's threads; counts what the check asked for. */
+static gint relay_info_requests, relay_upgrades, relay_frames, relay_hangups;
+static gboolean relay_request(GThreadedSocketService *service, GSocketConnection *connection,
                               GObject *source, gpointer data) {
-    (void)service; (void)source;
-    g_socket_set_timeout(g_socket_connection_get_socket(connection), 2);
+    (void)service; (void)source; (void)data;
+    /* A deadlock safety bound for the fixture, not a completion timer. */
+    g_socket_set_timeout(g_socket_connection_get_socket(connection), 20);
     GInputStream *in = g_io_stream_get_input_stream(G_IO_STREAM(connection));
+    GOutputStream *out = g_io_stream_get_output_stream(G_IO_STREAM(connection));
     g_autoptr(GDataInputStream) lines = g_data_input_stream_new(in);
     g_data_input_stream_set_newline_type(lines, G_DATA_STREAM_NEWLINE_TYPE_CR_LF);
     g_autofree char *request = g_data_input_stream_read_line(lines, NULL, NULL, NULL);
+    g_autofree char *key = NULL;
     gboolean accept = FALSE;
-    for (unsigned i = 0; i < 16; ++i) {
+    for (unsigned i = 0; i < 32; ++i) {
         g_autofree char *line = g_data_input_stream_read_line(lines, NULL, NULL, NULL);
         if (!line || !*line) break;
         accept |= !g_ascii_strcasecmp(line, "Accept: application/nostr+json");
+        if (!g_ascii_strncasecmp(line, "Sec-WebSocket-Key:", 18)) key = g_strstrip(g_strdup(line + 18));
     }
-    *(gboolean *)data = accept && request && g_str_has_prefix(request, "GET /probe HTTP/");
-    const char *json = "{\"limitation\":{\"auth_required\":true}}";
-    g_autofree char *reply = g_strdup_printf("HTTP/1.1 200 OK\r\nContent-Type: application/nostr+json\r\n"
-        "Connection: close\r\nContent-Length: %zu\r\n\r\n%s", strlen(json), json);
-    g_output_stream_write_all(g_io_stream_get_output_stream(G_IO_STREAM(connection)),
-                              reply, strlen(reply), NULL, NULL, NULL);
+    if (!request || !g_str_has_prefix(request, "GET /probe HTTP/")) return TRUE;
+    if (key) {
+        g_autofree char *seed = g_strconcat(key, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", NULL);
+        guint8 digest[20];
+        gsize length = sizeof(digest);
+        g_autoptr(GChecksum) sha1 = g_checksum_new(G_CHECKSUM_SHA1);
+        g_checksum_update(sha1, (const guchar *)seed, -1);
+        g_checksum_get_digest(sha1, digest, &length);
+        g_autofree char *accepted = g_base64_encode(digest, length);
+        g_autofree char *reply = g_strdup_printf("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+            "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accepted);
+        g_output_stream_write_all(out, reply, strlen(reply), NULL, NULL, NULL);
+        g_atomic_int_inc(&relay_upgrades);
+        /* Until the check hangs up; any text frame would be a REQ, EVENT or AUTH. */
+        guint8 head[2];
+        gsize got;
+        while (g_input_stream_read_all(G_INPUT_STREAM(lines), head, 2, &got, NULL, NULL) && got == 2) {
+            if ((head[0] & 15) == 1) g_atomic_int_inc(&relay_frames);
+            if ((head[0] & 15) == 8) break;
+            gsize skip = (head[1] & 127) + ((head[1] & 128) ? 4 : 0);
+            guint8 body[256];
+            if ((head[1] & 127) > 125 || !g_input_stream_read_all(G_INPUT_STREAM(lines), body, skip, &got, NULL, NULL)) break;
+        }
+        g_atomic_int_inc(&relay_hangups);
+        g_main_context_wakeup(NULL);
+    } else if (accept) {
+        g_atomic_int_inc(&relay_info_requests);
+        const char *json = "{\"supported_nips\":[1,11,40],\"limitation\":{\"auth_required\":true}}";
+        g_autofree char *reply = g_strdup_printf("HTTP/1.1 200 OK\r\nContent-Type: application/nostr+json\r\n"
+            "Connection: close\r\nContent-Length: %zu\r\n\r\n%s", strlen(json), json);
+        g_output_stream_write_all(out, reply, strlen(reply), NULL, NULL, NULL);
+    }
     g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
     return TRUE;
 }
@@ -484,7 +517,7 @@ int main(void) {
     MD_CHECK(saved && saved[0] && !strcmp(saved[0], "wss://operator.example/"));
     GtkListBox *relay_list = GTK_LIST_BOX(child(window, "relay_list"));
     AdwActionRow *relay = ADW_ACTION_ROW(gtk_list_box_get_row_at_index(relay_list, 0));
-    MD_CHECK(!strcmp(adw_action_row_get_subtitle(relay), "Saved locally — not connected"));
+    MD_CHECK(!strcmp(adw_action_row_get_subtitle(relay), "Not checked"));
     check_pairing_code(window);
     check_frame_width(window, GTK_WIDGET(child(window, "relay_form")));
     save_render(window, "fixture-relays-360.png");
@@ -496,29 +529,43 @@ int main(void) {
         g_signal_emit_by_name(navigation, "row-activated", gtk_list_box_get_row_at_index(navigation, 4));
     }
 
-    /* The probe uses NIP-11 HTTP on the selected URL, not a WebSocket or a public relay. */
-    gboolean requested_info = FALSE;
-    g_autoptr(GSocketService) service = g_socket_service_new();
+    /* Check Relay dials the selected relay's WebSocket and reads its NIP-11
+     * document; it never sends a frame. Only a private loopback relay is used. */
+    g_autoptr(GSocketService) service = g_threaded_socket_service_new(4);
     g_autoptr(GInetAddress) loopback = g_inet_address_new_loopback(G_SOCKET_FAMILY_IPV4);
     g_autoptr(GSocketAddress) bind_addr = g_inet_socket_address_new(loopback, 0);
     g_autoptr(GSocketAddress) effective = NULL;
     MD_CHECK(g_socket_listener_add_address(G_SOCKET_LISTENER(service), bind_addr,
                  G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_TCP, NULL, &effective, NULL));
     if (effective) {
-        g_signal_connect(service, "incoming", G_CALLBACK(nip11_request), &requested_info);
+        g_signal_connect(service, "run", G_CALLBACK(relay_request), NULL);
         g_autofree char *url = g_strdup_printf("ws://127.0.0.1:%u/probe",
             g_inet_socket_address_get_port(G_INET_SOCKET_ADDRESS(effective)));
         gtk_editable_set_text(GTK_EDITABLE(child(window, "relay_url")), url);
         activate_button(window, "add_relay");
         GtkListBoxRow *row = gtk_list_box_get_row_at_index(relay_list, 1);
-        GtkWidget *button = row ? button_with_tooltip(GTK_WIDGET(row), "Check Relay Authentication") : NULL;
+        GtkWidget *button = row ? button_with_tooltip(GTK_WIDGET(row), "Check Relay") : NULL;
         MD_CHECK(button);
         if (button) {
+            MD_CHECK(!strcmp(adw_action_row_get_subtitle(ADW_ACTION_ROW(row)), "Not checked · Unencrypted"));
             g_signal_emit_by_name(button, "clicked");
+            MD_CHECK(!strcmp(adw_action_row_get_subtitle(ADW_ACTION_ROW(row)), "Checking… · Unencrypted"));
             WAIT_UNTIL(!busy(window));
-            MD_CHECK(requested_info);
-            MD_CHECK(strstr(adw_action_row_get_subtitle(ADW_ACTION_ROW(row)), "requires Nostr authentication"));
+            MD_CHECK(g_atomic_int_get(&relay_info_requests) == 1 && g_atomic_int_get(&relay_upgrades) == 1);
+            MD_CHECK(!strcmp(adw_action_row_get_subtitle(ADW_ACTION_ROW(row)),
+                             "Reachable · Sign-in required · Unencrypted"));
+            /* The result stays with the relay when the list is rebuilt. */
+            gtk_editable_set_text(GTK_EDITABLE(child(window, "relay_url")), "wss://second.example");
+            activate_button(window, "add_relay");
+            row = gtk_list_box_get_row_at_index(relay_list, 1);
+            MD_CHECK(row && !strcmp(adw_action_row_get_subtitle(ADW_ACTION_ROW(row)),
+                                    "Reachable · Sign-in required · Unencrypted"));
+            save_render(window, "fixture-relays-checked-360.png");
         }
+        /* Every upgraded connection has been read to its end before counting frames. */
+        WAIT_UNTIL(g_atomic_int_get(&relay_hangups) == g_atomic_int_get(&relay_upgrades));
+        g_socket_service_stop(service);
+        MD_CHECK(g_atomic_int_get(&relay_frames) == 0);
     }
 
     /* Traverse with the same GTK focus-navigation path used by Tab/Shift+Tab. */

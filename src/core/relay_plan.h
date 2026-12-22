@@ -53,7 +53,8 @@ typedef enum { MD_RELAY_AUTH_UNKNOWN, MD_RELAY_AUTH_NOT_ADVERTISED,
 MdRelayAuth md_relay_auth_from_json(const char *json);
 bool md_relay_advertises_expiration(const MdRelayTarget *target, uint64_t deadline_ns,
     bool (*cancelled)(void *), void *data);
-MdRelayAuth md_relay_probe_auth(const MdRelayTarget *target);
+/* The NIP-11 HTTP(S) URL for a canonical ws:// or wss:// relay URL. */
+bool md_relay_information_url(const char *url, char *out, size_t size);
 MdRelayAuth md_relay_probe_auth_until(const MdRelayTarget *target, uint64_t deadline_ns);
 
 #endif

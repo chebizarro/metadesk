@@ -119,8 +119,15 @@ stored but unused. Direct IP routes don't read these settings.
    and **Save and Sync** stays unavailable until it has loaded. Save writes
    exactly the validated list shown — an empty list is saved and nothing
    connects — and its confirmations and results appear in the Relays
-   section. View > Refresh is separate: it syncs the saved list and never
-   writes or offers to replace the file. Without relays, or while they are
+   section. **Check Relays** checks every relay in the field, saved or not,
+   with the same shared check and wording as the Linux Manager's **Check
+   Relay**: each relay gets one line saying whether it is reachable, with
+   neutral NIP-11 detail (sign-in, payment, restricted posting, NIP-40 for
+   host announcements), or why it can't be reached (name not found, refused,
+   network unreachable, secure connection failed, no answer in time, not a
+   relay). Checking saves nothing, publishes nothing and uses no signer; it is
+   cancelled when the window closes. View > Refresh is separate: it syncs the
+   saved list and never writes or offers to replace the file. Without relays, or while they are
    unreachable or catching up, Hosts shows any readable cached hosts and
    explains which actions can proceed. Both managers use the same per-user
    `$XDG_CONFIG_HOME/metadesk/manager-relays.ini` file (default `~/.config/metadesk`).
