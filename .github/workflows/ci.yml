@@ -6,9 +6,9 @@ permissions:
   contents: read
 
 env:
-  NOSTRC_REVISION: 7995024342139df84555304e4b27c585b51c56e8
+  NOSTRC_REVISION: 256e7b71c93e9a159f30e964c96bf3bfaf354203
   # nostrc revision of the embedded FIPS node (libfipsnode); as in release.yml.
-  NOSTRC_FIPS_REVISION: 7995024342139df84555304e4b27c585b51c56e8
+  NOSTRC_FIPS_REVISION: 256e7b71c93e9a159f30e964c96bf3bfaf354203
   NOSTRC_TEST_ISOLATION: '1'
 
 jobs:

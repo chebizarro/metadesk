@@ -70,7 +70,7 @@ To pass options, add them after `sh -s --`: `--dry-run` only says what it would 
 
 ### Prerequisites
 
-**All platforms:** FFmpeg (≥6.0), libyuv, libsecp256k1, libwebsockets, cJSON, libb2, [nostrc](https://github.com/chebizarro/nostrc) (CI and packaging pin `799502434`; installed SDK requires libnostr ≥2.6.0)
+**All platforms:** FFmpeg (≥6.0), libyuv, libsecp256k1, libwebsockets, cJSON, libb2, [nostrc](https://github.com/chebizarro/nostrc) (CI and packaging pin `256e7b71c`; installed SDK requires libnostr ≥2.6.0)
 
 **FIPS runtime:** nostrc's `fipsd` (0.1.0 or later), running as an external daemon with TUN enabled, `.fips` DNS/address derivation available, the control socket enabled, and peer discovery/reachability owned by FIPS. This is the only FIPS implementation metadesk targets; the pin used for the container mesh reference is recorded in [mesh-validation.md](deploy/containers/reference/mesh-validation.md).
 

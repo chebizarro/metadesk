@@ -4,8 +4,8 @@
 %global _smp_build_ncpus 2
 %global _smp_mflags -j2
 %global _lto_cflags -flto=2 -ffat-lto-objects
-%global nostrc_revision 7995024342139df84555304e4b27c585b51c56e8
-%global nostrc_fips_revision 7995024342139df84555304e4b27c585b51c56e8
+%global nostrc_revision 256e7b71c93e9a159f30e964c96bf3bfaf354203
+%global nostrc_fips_revision 256e7b71c93e9a159f30e964c96bf3bfaf354203
 %global base_version 0.1.0
 # A release build passes its tag's suffix: --define "prerelease alpha.5".
 %bcond_with manager

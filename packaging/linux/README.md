@@ -35,7 +35,7 @@ the operator; `$SRC`, `$WORK` and `$NOSTRC` must not overlap output directories.
 
 Pin metadesk and nostrc by full Git SHA. An exported source tree must contain
 `.metadesk-commit` / `.nostrc-commit`, respectively (40 hex characters). Native
-spec pins nostrc `7995024342139df84555304e4b27c585b51c56e8` and includes the
+spec pins nostrc `256e7b71c93e9a159f30e964c96bf3bfaf354203` and includes the
 complete upstream source export **with its pinned submodules**, not a GitHub
 archive with empty submodule directories. Record the archive hashes in release
 provenance. Manifests include per-packaging-file hashes, source/nostrc revisions,

@@ -62,6 +62,16 @@ class RendezvousPeer(Peer):
     """The fixture relay plus what the node's rendezvous asks of a relay:
     NIP-40 expiry, and NIP-01 ephemeral kinds delivered but never stored."""
 
+    def send(self, value, opcode=1):
+        # Hold the application's gift wrap for the client account, not the
+        # ephemeral traversal wrap for its separate FIPS node.
+        if opcode == 1 and value[0] == "EVENT":
+            with self.server.lock:
+                if self.server.hold_client_accept and matches(value[2], {"kinds": [1059], "#p": [CLIENT_PK]}):
+                    self.server.held_accepts.append((self, value))
+                    return
+        super().send(value, opcode)
+
     def dispatch(self, msg):
         with self.server.lock:
             for event_id in [i for i, e in self.server.events.items() if expired(e)]:
@@ -104,6 +114,16 @@ class RendezvousRelay(Relay):
         super().__init__()
         self.RequestHandlerClass = RendezvousPeer
         self.ephemeral = 0
+        self.hold_client_accept = False
+        self.held_accepts = []
+
+    def release_client_accept(self):
+        with self.lock:
+            self.hold_client_accept = False
+            for peer, value in self.held_accepts:
+                if peer in self.peers and value[1] in peer.subs:
+                    peer.send(value)
+            self.held_accepts.clear()
 
 
 class FakeDaemon(socketserver.StreamRequestHandler):
@@ -481,8 +501,21 @@ def rendezvous(host, client, helper, root, state, env, relay, url, seen, seen_lo
         assert any("host: FIPS node rendezvous: on 1 of 1 relay, address advert accepted" in line for line in hp.lines), hp.lines
     assert any("host: FIPS mode auto: embedded node (no FIPS daemon answers on " in line for line in hp.lines), hp.lines
     assert any("meets each session's client node over the relays" in line for line in hp.lines)
-    cp = Process(client_args, env)
+    with relay.lock:
+        relay.hold_client_accept = True
+    cp = Process(client_args, dict(env, MD_LOG_LEVEL="debug"))
     children.append(cp)
+    # Release the acceptance only after the client FIPS runtime saw the
+    # host's offer. Old libraries refuse it; that still opens the barrier so
+    # the regression checks recovery rather than a withheld acceptance.
+    with cp.changed:
+        assert cp.changed.wait_for(
+            lambda: any("offer held pending runtime admission" in line or
+                        "offers from non-traversal peers refused" in line for line in cp.lines) or
+                    cp.p.poll() is not None, timeout=25), cp.lines
+        assert not any("admitted node" in line for line in cp.lines), cp.lines
+    relay.release_client_accept()
+    cp.wait("replaying deferred traversal offer after runtime admission")
     cp.wait("client: receiving stream")
     hp.wait("host: streaming to client #1")
     assert any("client: FIPS mode auto: embedded node (no FIPS daemon answers on " in line for line in cp.lines), cp.lines
@@ -496,8 +529,8 @@ def rendezvous(host, client, helper, root, state, env, relay, url, seen, seen_lo
                  for line in hp.lines if "accepted connection from " in line]
     assert connected == [client_node], connected
     assert len(stun.clients) >= 2, stun.clients
-    print("PASS: two nodes with no peer configuration meet over the relay once the sealed "
-          "request and acceptance name them, and stream over pinned TLS")
+    print("PASS: the early host offer is taken only after the sealed acceptance names its node; "
+          "two embedded nodes with no preconfigured peers stream over pinned TLS")
 
     # The session ends: the host stops answering that node, and the next
     # negotiation names another.
