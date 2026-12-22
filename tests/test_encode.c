@@ -208,6 +208,9 @@ static int test_encode_frames(void) {
 
     g_encoded_count = 0;
 
+    /* DXGI may submit just one frame until the screen changes. MF must emit
+     * it without another submission or an end-of-stream flush. */
+    bool mf = strcmp(md_encoder_get_name(enc), "h264_mf") == 0;
     /* Encode 10 frames */
     for (int i = 0; i < 10; i++) {
         fill_solid(buf, TEST_W, TEST_H, stride,
@@ -215,6 +218,8 @@ static int test_encode_frames(void) {
         int ret = md_encoder_submit(enc, buf, stride, MD_PIX_FMT_BGRX,
                                     (int64_t)i, on_encode, NULL);
         MD_CHECK(ret == 0);
+        if (mf && i == 0) MD_CHECK(g_encoded_count == 1);
+        if (mf) MD_CHECK((i + 1) - g_encoded_count <= 2);
     }
 
     /* Flush remaining */
