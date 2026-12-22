@@ -1508,8 +1508,11 @@ static void test_capture_admission(void) {
         MdCaptureCtx cap = {.vtable = &backend, .backend_data = &cases[i]};
         uint32_t w = 0, h = 0;
         HostCtx snapshot = {0};
-        bool ready = host_start_capture(&cap, &w, &h, &snapshot) == 0;
-        MD_CHECK(ready == (i == 4));
+        const int expected[] = { MD_CAPTURE_ERROR, MD_CAPTURE_ERROR,
+                                 MD_CAPTURE_IDLE, MD_CAPTURE_ERROR, 0 };
+        int status = host_start_capture(&cap, &w, &h, &snapshot);
+        MD_CHECK(status == expected[i]);
+        bool ready = status == 0;
         MD_CHECK(cases[i].pulls == (i == 0 ? 0 : 1));
         MD_CHECK(cases[i].releases == (i >= 3 ? 1 : 0));
         if (i) MD_CHECK(cases[i].timeout == HOST_CAPTURE_FIRST_FRAME_WAIT_MS);
@@ -1526,7 +1529,8 @@ static void test_capture_admission(void) {
         } else {
             MD_CHECK(host_publish_session_accept(&ctx, NULL) < 0);
             MD_CHECK(publish_calls == accepts && !session.stream_token[0]);
-            MD_CHECK(host_reject_request(&ctx, "capture_unavailable") == 0);
+            MD_CHECK(host_reject_request(&ctx, host_capture_start_rejection(status)) == 0);
+            MD_CHECK(!strcmp(rejected.reason, i == 2 ? "capture_no_frame" : "capture_unavailable"));
             MD_CHECK(reject_calls == rejects + 1 && session.state == MD_SESSION_IDLE);
             MD_CHECK(!strcmp(rejected.request_id, ctx.pending_req.request_id));
             MD_CHECK(md_session_reject_matches_request(&rejected, &ctx.pending_req,

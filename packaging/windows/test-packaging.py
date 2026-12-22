@@ -2,6 +2,7 @@
 """Portable authoring tests; native MSI gates live in test-install.ps1."""
 import importlib.util
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -11,6 +12,9 @@ spec = importlib.util.spec_from_file_location('harvest', ROOT / 'harvest.py')
 harvest = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(harvest)
 N = {'w': harvest.NS}
+spec = importlib.util.spec_from_file_location('stage', ROOT / 'stage.py')
+stage_module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(stage_module)
 
 
 class PackagingTests(unittest.TestCase):
@@ -37,6 +41,25 @@ class PackagingTests(unittest.TestCase):
             harvest.harvest(stage, two)
             new = {c.get('Id'): c.get('Guid') for c in ET.parse(two).findall('.//w:Component', N)}
             self.assertTrue(all(new[k] == v for k, v in old.items()))
+
+    def test_ca_bundle_staged_and_harvested(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build, stage = root / 'build', root / 'stage'
+            build.mkdir()
+            (stage / 'licenses').mkdir(parents=True)
+            source = ROOT.parent / 'macos/ca/cacert-2026-12-03.pem'
+            shutil.copyfile(source, build / 'cacert.pem')
+            receipt = stage_module.stage_ca(ROOT.parent.parent, build, stage)
+            self.assertEqual(receipt['license'], 'MPL-2.0')
+            self.assertEqual(receipt['sha256'], stage_module.sha(stage / 'cacert.pem'))
+            wxs = root / 'payload.wxs'
+            harvest.harvest(stage, wxs)
+            names = {Path(node.get('Source').replace(chr(92), '/')).name for node in ET.parse(wxs).findall('.//w:File', N)}
+            self.assertTrue({'cacert.pem', 'cacert-MPL-2.0.txt'} <= names)
+            (build / 'cacert.pem').write_bytes(b'not the pinned bundle')
+            with self.assertRaisesRegex(ValueError, 'CA bundle SHA256 mismatch'):
+                stage_module.stage_ca(ROOT.parent.parent, build, stage)
 
     def test_scope_upgrade_and_path(self):
         root = ET.parse(ROOT / 'Metadesk.wxs')

@@ -294,6 +294,25 @@ Use the corrected task-local FFmpeg runtime described in
 before qualifying those tests. Do not force another encoder, submit extra
 frames, relax assertions or extend timeouts to hide this dependency bug.
 
+The ARM64 MSI build uses the private minimal LGPL FFmpeg profile, **not** the
+MSYS2 DLLs. Its staging gate checks the carried MF patch and patched source
+hash and takes `avcodec` and `avutil` from the private profile output. The
+compiled encoders are NVENC, AMF and MF (no x264 or FFmpeg OpenH264). Native
+build/test lanes should use the same corrected runtime to qualify idle capture.
+If `make` and `patch` are missing, the documented producer run extracted them
+into its own lane without installing system packages.
+
+For a Windows session START check, run the host in the interactive console
+with a private relay, a single throwaway video grant and no helper window.
+On an awake, idle desktop one DXGI frame is sufficient: confirm the client
+decodes it without another submission or flush. Compare host `frames` and
+`sent` before disconnect, both at idle and while the desktop is updating.
+An initialized DXGI capture that delivers no first frame is refused as
+`capture_no_frame`. That is not proof the display is asleep and does not
+trigger a power change or a consent prompt. The host drops the reservation
+and waits for a **new** authorized request, which can succeed after the
+display wakes. Use clients updated with the new refusal codes for this check.
+
 Export the assigned metadesk tree, including `imgui_vendor`, this port's `src`
 and `tests`, and Meson files, to `md-6u0a/metadesk`; omit `.git`, `.beads` and
 local build directories. Do not install nostrc globally or use a sibling tree.
@@ -553,3 +572,35 @@ mingw-w64-clang-aarch64-xvidcore 1.3.7-5
 mingw-w64-clang-aarch64-zimg 3.0.6-3
 mingw-w64-clang-aarch64-zvbi 0.2.46-1
 ```
+
+## App-local TLS trust qualification
+
+Windows Meson configuration copies the release CA bundle to the build root
+beside the host and client executables. When collecting an app-local DLL closure
+from a reference build, **do not copy its `libmetadesk-*.dll` over the new one**.
+For MSI staging see [Windows packaging](../../packaging/windows/README.md#tls-trust).
+
+From the lane directory in CLANGARM64, build the probe and check the app-local
+DLL layout. Pass a current PEM chain (leaf first, then intermediates), captured
+from a public HTTPS service and verified offline by the probe. For example,
+capture it on the build machine using OpenSSL, not WinHTTP, Schannel or .NET:
+
+```sh
+openssl s_client -connect letsencrypt.org:443 -servername letsencrypt.org \
+  -showcerts </dev/null 2>/dev/null |
+  awk '/BEGIN CERTIFICATE/{p=1} p; /END CERTIFICATE/{p=0}' > public-chain.pem
+meson compile -C build -j2 test_win_tls_trust metadesk-host metadesk-client
+python metadesk/packaging/windows/check-tls.py build build/test_win_tls_trust.exe \
+  /clangarm64/bin/openssl.exe public-chain.pem letsencrypt.org
+```
+
+The script runs the probe from a different current directory than its
+relocated executable and DLLs, with only Windows system directories on
+`PATH` and no inherited `SSL_CERT_FILE` or `SSL_CERT_DIR`. It verifies the
+public chain using only the bundled CA file (not the Windows root store),
+then checks a hostname mismatch and missing/unrelated bundles. It also
+requires an actual WebSocket upgrade through the app-local libwebsockets
+and an HTTPS response through Metadesk's discovery client on a private
+loopback TLS fixture. Both clients must reject that fixture before HTTP
+when its cert is not trusted. This is not a live public relay, authenticated
+signer session, or installer acceptance test.

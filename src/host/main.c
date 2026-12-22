@@ -38,6 +38,7 @@
 #include "host_mcp.h"
 #include "capture_sync.h"
 #include "md_time.h"
+#include "windows_ca.h"
 #include "host_access.h"
 #include "management_ipc.h"
 
@@ -675,9 +676,9 @@ static int host_start_capture(MdCaptureCtx *capture,
     int start_status = md_capture_start(capture);
     if (start_status != 0) return start_status;
     MdFrame frame;
-    if (md_capture_get_frame(capture, &frame,
-                             HOST_CAPTURE_FIRST_FRAME_WAIT_MS) != 0)
-        return -1;
+    int frame_status = md_capture_get_frame(capture, &frame,
+                                            HOST_CAPTURE_FIRST_FRAME_WAIT_MS);
+    if (frame_status != 0) return frame_status;
     bool valid = host_dimensions_are_valid(frame.width, frame.height) &&
                  host_cache_frame(ctx, &frame);
     if (valid) {
@@ -685,7 +686,15 @@ static int host_start_capture(MdCaptureCtx *capture,
         *height = frame.height;
     }
     md_capture_release_frame(capture, &frame);
-    return valid ? 0 : -1;
+    return valid ? 0 : MD_CAPTURE_ERROR;
+}
+
+static const char *host_capture_start_rejection(int status) {
+    switch (status) {
+    case MD_CAPTURE_IDLE: return "capture_no_frame";
+    case MD_CAPTURE_DESKTOP_LOCKED: return "desktop_locked";
+    default: return "capture_unavailable";
+    }
 }
 
 /* ── Capture thread: pull frames and encode ──────────────────── */
@@ -1718,6 +1727,14 @@ static bool host_prepare_request(HostCtx *ctx, MdNostr *nostr, bool no_input) {
     return false;
 }
 
+static bool host_wait_prepared_request(HostCtx *ctx, MdNostr *nostr,
+                                       bool no_input, MdAccountBinding *owner) {
+    while (host_wait_request(ctx) && (!owner || md_account_binding_is_current(owner))) {
+        if (host_prepare_request(ctx, nostr, no_input)) return true;
+    }
+    return false;
+}
+
 static int host_replace_agent(HostCtx *ctx, MdAgent **agent, MdAgentConfig *cfg) {
     cfg->tree_format = ctx->session->tree_format;
     MdAgent *next = md_agent_create(cfg);
@@ -2481,10 +2498,8 @@ static int host_run(int argc, char **argv) {
             if (history_ready && !ctx.route.embedded_unavailable)
                 printf("host: nostr bridge ready, waiting for session requests...\n");
 
-            while (host_wait_request(&ctx) &&
-                (!account.binding || md_account_binding_is_current(account.binding))) {
-                if (host_prepare_request(&ctx, nostr, no_input)) break;
-            }
+            if (!host_wait_prepared_request(&ctx, nostr, no_input, account.binding))
+                goto signaling_failed;
         } else {
             if (fips_npub || account.binding) {
                 fprintf(stderr, "ERROR: nostr bridge creation failed; authorized hosting cannot fall back to direct TCP\n");
@@ -2527,25 +2542,6 @@ signaling_failed:
     return startup_status;
 signaling_ready:
     ;
-    /* Create TCP server */
-    MdStreamTlsConfig stream_tls = { .enabled = true };
-    MdStreamServer *srv = fips_node
-        ? md_fips_embed_listen(fips_node, port, &stream_tls)
-        : md_stream_server_create_tls(bind_addr, port, &stream_tls);
-    if (!srv) {
-        fprintf(stderr, "ERROR: failed to %s on port %u\n",
-                fips_node ? "listen on the embedded FIPS node" : "bind TCP server", port);
-        goto signaling_failed;
-    }
-    if (fips_node) md_stream_server_set_peer_filter(srv, host_fips_peer_filter, &ctx);
-    if (md_stream_server_tls_fingerprint(srv, ctx.tls_cert_sha256) != 0) {
-        md_stream_server_destroy(srv);
-        goto signaling_failed;
-    }
-    md_host_access_lifecycle(&access, managed, "serving");
-    printf("host: listening on %sport %u (pinned TLS 1.3 required)\n",
-           fips_node ? "embedded FIPS node, " : "", port);
-
     /* Start capture first so encoder/input dimensions match the negotiated
      * capture size instead of assuming a fixed desktop resolution. */
     MdCaptureCtx *capture = NULL;
@@ -2557,7 +2553,7 @@ signaling_ready:
 
     bool pair_portal = false;
     MdInputConfig input_cfg = input_options;
-    if (do_capture) {
+    while (do_capture) {
 #ifdef MD_HAVE_PORTAL_INPUT
         if (!no_input) {
             const char *backend = input_cfg.backend;
@@ -2592,19 +2588,29 @@ signaling_ready:
             if (capture_status == MD_CAPTURE_DESKTOP_LOCKED) {
                 fprintf(stderr, "ERROR: desktop locked: unlock locally and retry screen sharing\n");
                 md_host_lifecycle_event("desktop_locked", startup_status);
+            } else if (capture_status == MD_CAPTURE_IDLE) {
+                fprintf(stderr, "ERROR: screen capture started but delivered no first frame; "
+                        "check that the host display is awake and retry\n");
+            } else if (capture_status == MD_CAPTURE_INTERACTION_REQUIRED) {
+                fprintf(stderr, "ERROR: capture requires local screen sharing authorization\n");
             } else {
-                fprintf(stderr, "ERROR: capture unavailable: authorize screen sharing and retry; "
-                        "refusing video session (use --no-capture only for fixtures)\n");
+                fprintf(stderr, "ERROR: screen capture backend could not start or deliver a usable first frame\n");
             }
             if (managed && capture_status == MD_CAPTURE_INTERACTION_REQUIRED) {
                 startup_status = MD_HOST_EXIT_CONFIG;
                 md_host_access_lifecycle(&access, managed, "needs_interaction");
                 md_host_lifecycle_event("needs_interaction", startup_status);
             }
-            host_reject_request(&ctx, capture_status == MD_CAPTURE_DESKTOP_LOCKED
-                ? "desktop_locked" : "capture_unavailable");
-            if (capture) md_capture_destroy(capture);
-            md_stream_server_destroy(srv);
+            host_reject_request(&ctx, host_capture_start_rejection(capture_status));
+            md_capture_destroy(capture);
+#ifdef _WIN32
+            /* DXGI startup is per-request, not process readiness. A fresh
+             * authorized request may arrive after the display becomes usable. */
+            host_rearm_request(&ctx);
+            printf("host: capture start failed; waiting for a fresh session request\n");
+            if (host_wait_prepared_request(&ctx, nostr, no_input, account.binding))
+                continue;
+#endif
             goto signaling_failed;
         }
         md_capture_outputs(&ctx.outputs);
@@ -2617,7 +2623,29 @@ signaling_ready:
         }
         printf("host: capture ready (%ux%u, first frame received)\n",
                display_width, display_height);
+        break;
     }
+
+    /* Create TCP server */
+    MdStreamTlsConfig stream_tls = { .enabled = true };
+    MdStreamServer *srv = fips_node
+        ? md_fips_embed_listen(fips_node, port, &stream_tls)
+        : md_stream_server_create_tls(bind_addr, port, &stream_tls);
+    if (!srv) {
+        fprintf(stderr, "ERROR: failed to %s on port %u\n",
+                fips_node ? "listen on the embedded FIPS node" : "bind TCP server", port);
+        md_capture_destroy(capture);
+        goto signaling_failed;
+    }
+    if (fips_node) md_stream_server_set_peer_filter(srv, host_fips_peer_filter, &ctx);
+    if (md_stream_server_tls_fingerprint(srv, ctx.tls_cert_sha256) != 0) {
+        md_stream_server_destroy(srv);
+        md_capture_destroy(capture);
+        goto signaling_failed;
+    }
+    md_host_access_lifecycle(&access, managed, "serving");
+    printf("host: listening on %sport %u (pinned TLS 1.3 required)\n",
+           fips_node ? "embedded FIPS node, " : "", port);
 
     if (!host_dimensions_are_valid(display_width, display_height)) {
         host_apply_fallback_dimensions(&display_width, &display_height,
@@ -3071,6 +3099,7 @@ signaling_ready:
 int main(int argc, char **argv) {
 #ifdef _WIN32
     if (argc == 2 && !strcmp(argv[1], "--managed-stop")) return md_host_lifecycle_stop();
+    if (!md_windows_ca_init()) return 1;
 #endif
     int status = host_run(argc, argv);
     /* Drain the process-wide network runtime before ExitProcess kills its

@@ -767,6 +767,10 @@ const char *md_session_reject_message(const MdSessionReject *reject) {
         return "requested output unavailable or monitor grant missing; Linux portal switching requires new local consent";
     if (!strcmp(reject->reason, "tls_required"))
         return "Pinned TLS 1.3 required; upgrade both host and client";
+    if (!strcmp(reject->reason, "capture_no_frame"))
+        return "host screen capture started but delivered no first frame; check that the host display is awake and retry";
+    if (!strcmp(reject->reason, "desktop_locked"))
+        return "host desktop is locked; unlock it locally and retry";
     if (!strcmp(reject->reason, "capture_unavailable"))
         return "host screen capture unavailable; authorize screen sharing on the host and retry";
     if (!strcmp(reject->reason, "request_refused"))

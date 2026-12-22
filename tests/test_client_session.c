@@ -460,7 +460,8 @@ int main(int argc, char **argv) {
     test_tls_acceptance_gate();
     test_attempt_policy();
     test_input_grants();
-    const char *reasons[] = {"capture_unavailable", "request_refused", "tls_required"};
+    const char *reasons[] = {"capture_unavailable", "capture_no_frame", "desktop_locked",
+                             "request_refused", "tls_required"};
     for (unsigned i = 0; i < sizeof(reasons) / sizeof(reasons[0]); i++) {
         ClientCtx ctx = {0};
         snprintf(ctx.expected_host_pk, sizeof(ctx.expected_host_pk), "%s", host_pk);
@@ -473,7 +474,13 @@ int main(int argc, char **argv) {
         fake_ms = 0;
         MD_CHECK(ctx.session_accepted == CLIENT_NEGOTIATION_REFUSED && !ctx.stream_token[0] && !ctx.granted_caps);
         MD_CHECK(ctx.connection_status && strstr(ctx.connection_status, "host"));
-        if (!i) MD_CHECK(strstr(ctx.connection_status, "authorize screen sharing"));
+        if (!strcmp(refusal_reason, "capture_unavailable"))
+            MD_CHECK(strstr(ctx.connection_status, "authorize screen sharing"));
+        if (!strcmp(refusal_reason, "capture_no_frame"))
+            MD_CHECK(strstr(ctx.connection_status, "delivered no first frame") &&
+                     !strstr(ctx.connection_status, "authorize"));
+        if (!strcmp(refusal_reason, "desktop_locked"))
+            MD_CHECK(strstr(ctx.connection_status, "desktop is locked"));
         pthread_mutex_lock(&g_negotiation_mu);
         reset_session_accept_state(&ctx);
         pthread_mutex_unlock(&g_negotiation_mu);

@@ -34,6 +34,7 @@
 #include "input_event.h"
 #include "md_socket.h"
 #include "md_time.h"
+#include "windows_ca.h"
 #include "managed_launch.h"
 #include "managed_store.h"
 #include <jansson.h>
@@ -2612,6 +2613,9 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    if (!md_windows_ca_init()) return 1;
+#endif
     md_identity_scrub_environment();
     MdIdentity identity = {0};
     MdRelayPlan bootstrap = {0};

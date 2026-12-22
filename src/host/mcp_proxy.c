@@ -30,6 +30,7 @@
 
 #include <cjson/cJSON.h>
 #include <curl/curl.h>
+#include "windows_ca.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -286,6 +287,12 @@ static CURL *new_request(Proxy *p, const char *auth, struct curl_slist **headers
                          bool event_stream) {
     CURL *curl = curl_easy_init();
     if (!curl) return NULL;
+#ifdef _WIN32
+    if (!md_windows_ca_curl(curl)) {
+        curl_easy_cleanup(curl);
+        return NULL;
+    }
+#endif
     *headers = curl_slist_append(NULL, auth);
     *headers = curl_slist_append(*headers, event_stream
         ? "Accept: text/event-stream" : "Accept: application/json, text/event-stream");
