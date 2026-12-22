@@ -9,7 +9,6 @@
 #define CLIENT "0000000000000000000000000000000000000000000000000000000000000001"
 #define HOST "0000000000000000000000000000000000000000000000000000000000000002"
 #define WRONG_NONCE "00000000000000000000000000000001"
-#define DROPPED_NONCE "00000000000000000000000000000002"
 #define QUERY_NONCE "00000000000000000000000000000003"
 
 static pthread_mutex_t probe_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -152,7 +151,7 @@ int main(int argc, char **argv) {
     CHECK(argc == 5 && !strncmp(argv[1], "ws://127.0.0.1:", 15));
     bool full = !strcmp(argv[4], "full");
     CHECK(full || !strcmp(argv[4], "quiet"));
-    query_decrypt = full ? 35 : 5;
+    query_decrypt = full ? 33 : 5;
     CHECK(!md_cond_init_monotonic(&probe_cv));
     MdSigner *signer = md_signer_create_direct(HOST);
     CHECK(signer);
@@ -206,7 +205,7 @@ int main(int argc, char **argv) {
 
     if (full) {
         for (unsigned i = 0; i < 16; ++i) send_offer(relay, client, host_key, 10 + i, false);
-        send_query(relay, client, host_key, DROPPED_NONCE);
+        send_query(relay, client, host_key, QUERY_NONCE);
         send_offer(relay, client, host_key, 30, true); /* query enqueue decision is complete */
         wait_for(&arrivals, 22);
         check_queue(host, 16);
@@ -219,16 +218,11 @@ int main(int argc, char **argv) {
         check_queue(host, 2);
     }
     release_worker();
-    if (full) {
-        wait_for(&decrypts, 34); /* 17 offers have each reached both decrypt calls. */
-        check_queue(host, 0);
-        send_query(relay, client, host_key, QUERY_NONCE);
-    }
     wait_for(&decrypts, query_decrypt);
     /* The genuine query's first decrypt is held; all preceding work has
      * finished, and no stray should have consumed a reply cooldown. */
     CHECK(!host->presence_next);
-    puts(full ? "FULL: 34 offer decrypts, query dropped" : "QUIET: 2 offer decrypts, 2 wrong-type decrypts");
+    puts(full ? "FULL: 32 offer decrypts before fresh query" : "QUIET: 2 offer decrypts, 2 wrong-type decrypts");
     fflush(stdout);
     CHECK(getchar() == 'q');
     release_worker();

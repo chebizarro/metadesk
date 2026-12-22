@@ -87,6 +87,7 @@ struct MdStream {
     bool         recv_header_ready;
     uint8_t     *recv_payload;
     size_t       recv_payload_bytes;
+    uint64_t     recv_frame_deadline_ns;
 
     /* TLS (NULL when plaintext). ssl_mu serialises every call into ssl and
      * is never held across a wait (md-z6nw). */
@@ -255,13 +256,16 @@ static int ssl_io(MdStream *s, bool write, void *buf, size_t len, int *ssl_err,
     return r;
 }
 
+static int record_receive_progress(MdStream *s, uint64_t frame_deadline_ns, bool renew);
+
 /* Read exactly n bytes, handling partial reads.
  * Uses SSL_read when TLS is active (see ssl_io), md_socket_recv otherwise.
  * timeout_ms is a deadline for the whole read, not a per-syscall
  * budget — a peer dribbling bytes cannot extend it.
  * Returns 0 on success, -1 on error/EOF, 1 on timeout. */
 static int read_exact_progress(MdStream *s, uint8_t *buf, size_t n,
-                               size_t *received, uint32_t timeout_ms) {
+                               size_t *received, uint32_t timeout_ms,
+                               uint64_t frame_deadline_ns) {
     size_t total = *received;
     MdSocket fd = s->fd;
     const uint64_t deadline = timeout_ms > 0
@@ -284,6 +288,8 @@ static int read_exact_progress(MdStream *s, uint8_t *buf, size_t n,
             if (r > 0) {
                 total += (size_t)r;
                 *received = total;
+                if (frame_deadline_ns && record_receive_progress(s, frame_deadline_ns, true))
+                    return -1;
                 continue;
             }
             if (err == SSL_ERROR_ZERO_RETURN)
@@ -323,7 +329,7 @@ static int read_exact_progress(MdStream *s, uint8_t *buf, size_t n,
 /* Binding reads have a single bounded attempt and close on failure. */
 static int read_exact(MdStream *s, uint8_t *buf, size_t n, uint32_t timeout_ms) {
     size_t received = 0;
-    return read_exact_progress(s, buf, n, &received, timeout_ms);
+    return read_exact_progress(s, buf, n, &received, timeout_ms, 0);
 }
 
 /* A TLS 1.3 write (every context here pins 1.3) never waits on a read once
@@ -1218,8 +1224,11 @@ int md_stream_limit_send_backlog(MdStream *s) {
     return md_socket_setopt(s->fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
 }
 
-/* The receiver renews the deadline, but never needs to wake the timer early.
- * Both expiry and renewal serialize here so a late frame cannot resurrect it. */
+#define RECEIVE_SILENCE_NS (MD_SESSION_SILENCE_MS * UINT64_C(1000000))
+/* The minimum supported upload is 1 Mbit/s (125,000 bytes/s). */
+#define RECEIVE_NS_PER_BYTE (UINT64_C(1000000000) / 125000)
+
+/* Expiry and renewal serialize here so late progress cannot resurrect it. */
 static bool liveness_due(MdStream *s, uint64_t now) {
     if (now < s->liveness->deadline_ns) return false;
     if (RLX_LOAD(s->connected)) {
@@ -1227,6 +1236,22 @@ static bool liveness_due(MdStream *s, uint64_t now) {
         md_stream_close(s);
     }
     return true;
+}
+
+/* A nonzero frame deadline is used only for authenticated payload reads. */
+static int record_receive_progress(MdStream *s, uint64_t frame_deadline_ns, bool renew) {
+    MdStreamLiveness *live = s->liveness;
+    pthread_mutex_lock(&live->mu);
+    uint64_t now = md_monotonic_ns();
+    int ret = -1;
+    if (!liveness_due(s, now) && RLX_LOAD(s->connected)) {
+        uint64_t next = now + RECEIVE_SILENCE_NS;
+        if (frame_deadline_ns && frame_deadline_ns < next) next = frame_deadline_ns;
+        if (renew) live->deadline_ns = next;
+        ret = 0;
+    }
+    pthread_mutex_unlock(&live->mu);
+    return ret;
 }
 
 static void *watch_liveness(void *data) {
@@ -1249,7 +1274,7 @@ int md_stream_start_liveness(MdStream *s) {
     if (pthread_mutex_init(&live->mu, NULL)) { free(live); return -1; }
     if (!md_cond_init_monotonic(&live->wake)) {
         atomic_init(&live->expired, false);
-        live->deadline_ns = md_monotonic_ns() + MD_SESSION_SILENCE_MS * UINT64_C(1000000);
+        live->deadline_ns = md_monotonic_ns() + RECEIVE_SILENCE_NS;
         s->liveness = live;
         if (!pthread_create(&live->thread, NULL, watch_liveness, s)) return 0;
         s->liveness = NULL;
@@ -1294,7 +1319,7 @@ int md_stream_recv(MdStream *s, MdPacketHeader *hdr,
     int ret = 0;
     if (!s->recv_header_ready) {
         ret = read_exact_progress(s, s->recv_header_buf, MD_PACKET_HEADER_SIZE,
-                                  &s->recv_header_bytes, timeout_ms);
+                                  &s->recv_header_bytes, timeout_ms, 0);
         if (ret != 0) goto incomplete;
         if (md_packet_header_read(&s->recv_header, s->recv_header_buf,
                                   sizeof(s->recv_header_buf)) < 0 ||
@@ -1312,6 +1337,13 @@ int md_stream_recv(MdStream *s, MdPacketHeader *hdr,
                 goto incomplete;
             }
         }
+        /* Only a recognized payload on a bound TLS stream can refresh on
+         * partial reads. Bound the whole frame too, so trickle traffic
+         * can't keep a partial frame (and its allocation) alive forever. */
+        if (s->liveness && s->ssl &&
+            s->recv_header.payload_len && liveness_packet(&s->recv_header))
+            s->recv_frame_deadline_ns = md_monotonic_ns() + RECEIVE_SILENCE_NS +
+                s->recv_header.payload_len * RECEIVE_NS_PER_BYTE;
         s->recv_header_ready = true;
     }
     if (s->recv_header.payload_len > s->recv_payload_bytes) {
@@ -1322,17 +1354,12 @@ int md_stream_recv(MdStream *s, MdPacketHeader *hdr,
             remaining -= elapsed;
         }
         ret = read_exact_progress(s, s->recv_payload, s->recv_header.payload_len,
-                                  &s->recv_payload_bytes, remaining);
+                                  &s->recv_payload_bytes, remaining, s->recv_frame_deadline_ns);
         if (ret != 0) goto incomplete;
     }
 
     if (s->liveness) {
-        pthread_mutex_lock(&s->liveness->mu);
-        uint64_t now = md_monotonic_ns();
-        if (liveness_due(s, now) || !RLX_LOAD(s->connected)) ret = -1;
-        else if (liveness_packet(&s->recv_header))
-            s->liveness->deadline_ns = now + MD_SESSION_SILENCE_MS * UINT64_C(1000000);
-        pthread_mutex_unlock(&s->liveness->mu);
+        ret = record_receive_progress(s, 0, liveness_packet(&s->recv_header));
         if (ret < 0) goto incomplete;
     }
     *hdr = s->recv_header;
@@ -1340,6 +1367,7 @@ int md_stream_recv(MdStream *s, MdPacketHeader *hdr,
     else free(s->recv_payload);
     s->recv_payload = NULL;
     s->recv_payload_bytes = s->recv_header_bytes = 0;
+    s->recv_frame_deadline_ns = 0;
     s->recv_header_ready = false;
     RLX_ADD(s->bytes_recv, (uint64_t)MD_PACKET_HEADER_SIZE + hdr->payload_len);
     RLX_ADD(s->packets_recv, 1);
@@ -1351,6 +1379,7 @@ incomplete:
         free(s->recv_payload);
         s->recv_payload = NULL;
         s->recv_payload_bytes = s->recv_header_bytes = 0;
+        s->recv_frame_deadline_ns = 0;
         s->recv_header_ready = false;
     }
     return ret;

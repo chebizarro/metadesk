@@ -128,6 +128,12 @@ int md_fips_embed_admit(MdFipsEmbed *node, const char *npub);
  * afterwards. NULL is a no-op. */
 void md_fips_embed_stop(MdFipsEmbed *node);
 
+/* Host shutdown: consume the node and its last server, after all application
+ * stream/accept owners have stopped. Stop the runtime before releasing that
+ * listener to avoid a synchronous unlisten against the running stack.
+ * With a NULL node this just destroys the (ordinary TCP) server. */
+void md_fips_embed_stop_with_listener(MdFipsEmbed *node, MdStreamServer *server);
+
 /* The running node's identity. Either output may be NULL. 0, or -1. */
 int md_fips_embed_identity(MdFipsEmbed *node,
                            char npub[MD_FIPS_EMBED_NPUB_MAX],

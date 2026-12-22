@@ -11,7 +11,7 @@ import time
 
 BYTES_PER_SECOND = 1_000_000 / 8
 MAX_CATCHUP_SECONDS = 0.25
-FRAME_BYTES = 512 * 1024
+FRAME_BYTES = 960 * 1024
 
 
 def forward(source, dest, paced):

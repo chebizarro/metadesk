@@ -179,6 +179,15 @@ schedule. Queries prefer the host's kind-10050 inbox with
 configured relay fallback; the host replies on configured and client inbox
 routes. This uses separate presence work, not a session slot. Relays can still see recipient keys, connection addresses, timing, and approximate size. This can reveal roughly how many saved hosts are checked and when the Manager is in use. Presence lookup and publication do not authenticate with an account key; a relay that requires publication AUTH may leave availability unknown. The host keeps the same kind-and-recipient filter, without a timestamp bound, on the initial presence REQ and on re-issue after reconnect or AUTH. Freshness is enforced on the authenticated rumor, not the randomized outer timestamp.
 
+Before decryption the host cannot tell a genuine query from unrelated
+single-tag wraps. The separate presence queue keeps at most 16 pending wraps
+plus one in flight. When full it evicts the oldest pending wrap for a newer
+one, so a finite burst cannot leave the queue closed to a fresh query. It
+starts at most eight unwraps per second, at up to two signer decrypts per
+unwrap. This does not guarantee availability during a sustained flood or
+when the signer cannot finish before the query expires; availability can
+remain unknown without affecting session authorization.
+
 Both Managers show **Seen on LAN** only if a current private reply for a saved
 host names exactly a node in the local FIPS discovery snapshot. A visible
 Hosts page uses a browse-only mDNS node while it has a naming reply to match;

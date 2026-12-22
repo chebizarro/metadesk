@@ -260,7 +260,10 @@ MdFipsEmbed *md_fips_embed_start(const MdFipsEmbedConfig *config,
     return NULL;
 }
 
-void md_fips_embed_stop(MdFipsEmbed *node) { (void)node; }
+void md_fips_embed_stop_with_listener(MdFipsEmbed *node, MdStreamServer *server) {
+    (void)node;
+    md_stream_server_destroy(server);
+}
 
 int md_fips_embed_admit(MdFipsEmbed *node, const char *npub) {
     (void)node;
@@ -424,9 +427,20 @@ MdFipsEmbed *md_fips_embed_start(const MdFipsEmbedConfig *config,
     return start_node(config, false, err, err_len);
 }
 
-void md_fips_embed_stop(MdFipsEmbed *e) {
+void md_fips_embed_stop_with_listener(MdFipsEmbed *e, MdStreamServer *server) {
+    if (e) {
+        /* Stop the accept pump and stack before closing the listener.
+         * Closing on a live stack does a synchronous unlisten with no
+         * timeout. Once stopped, listener close only releases its local
+         * handles; the node still owns the stack storage. */
+        MD_LOG_D("shutdown: stopping embedded FIPS runtime");
+        fips_node_stop(e->node, FIPS_NODE_STOP_GRACEFUL);
+    }
+    if (server) {
+        MD_LOG_D("shutdown: releasing stream listener");
+        md_stream_server_destroy(server);
+    }
     if (!e) return;
-    fips_node_stop(e->node, FIPS_NODE_STOP_GRACEFUL);
     fips_node_destroy(e->node);
     pthread_mutex_destroy(&e->wait_mu);
     pthread_mutex_destroy(&e->admit_mu);
@@ -684,6 +698,10 @@ MdStreamServer *md_fips_embed_listen(MdFipsEmbed *e, uint16_t port,
 }
 
 #endif /* MD_HAVE_FIPS_EMBED */
+
+void md_fips_embed_stop(MdFipsEmbed *node) {
+    md_fips_embed_stop_with_listener(node, NULL);
+}
 
 #if defined(MD_HAVE_FIPS_EMBED) && FIPS_NODE_ABI_VERSION >= 6 && !defined(_WIN32)
 

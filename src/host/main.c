@@ -34,6 +34,7 @@
 #include "mcp_http.h"
 #include "bitrate_ctrl.h"
 #include "session_log.h"
+#include "log.h"
 #include "host_mcp.h"
 #include "capture_sync.h"
 #include "md_time.h"
@@ -54,6 +55,7 @@
 #include <openssl/crypto.h>
 
 #include "lifecycle.h"
+#define MD_LOG_TAG "host"
 static atomic_bool g_running = true;
 static bool host_running(void) {
     return atomic_load(&g_running) && !md_host_lifecycle_stopping();
@@ -3057,13 +3059,17 @@ signaling_ready:
         printf("host: handled %u agent actions\n", md_agent_get_action_count(agent));
         md_agent_destroy(agent);
     }
-    if (a11y)
+    if (a11y) {
+        MD_LOG_D("shutdown: accessibility backend");
         md_a11y_destroy(a11y);
-    if (input)
+    }
+    if (input) {
+        MD_LOG_D("shutdown: input backend");
         md_input_destroy(input);
+    }
 
-    md_stream_server_destroy(srv);
-    md_fips_embed_stop(fips_node);
+    md_fips_embed_stop_with_listener(fips_node, srv);
+    MD_LOG_D("shutdown: signaling and management");
 
 #ifdef _WIN32
     md_management_quiesce(management);
