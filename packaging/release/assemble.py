@@ -163,6 +163,13 @@ def assemble(packages, out):
     if script.count(unset) != 1:
         raise ValueError('install.sh has no single release line to fill in')
     (out / 'install.sh').write_text(script.replace(unset, f'tag={tag}\n'))
+    dmg = next(receipt['asset'] for receipt in manifest if receipt['platform'] == 'dmg')
+    cask = out / 'metadesk.rb'
+    with cask.open('w') as stream:
+        subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / 'homebrew/render.py'),
+                        version, f'{base}/releases/download/{tag}/{dmg}', sha(out / dmg)],
+                       stdout=stream, check=True)
+    components.append(component('file', cask.name, hashes=hashes(cask)))
     components.append(component('file', 'install.sh', hashes=hashes(out / 'install.sh')))
     components.append(component('file', source, hashes=hashes(out / source)))
     components.append(component('library', 'nostrc', version=nostrc, externalReferences=[
