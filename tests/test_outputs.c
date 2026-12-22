@@ -5,6 +5,8 @@
 #include <string.h>
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <CoreGraphics/CoreGraphics.h>
 #endif
 static int native_outputs(void) {
 #ifdef _WIN32
@@ -14,7 +16,16 @@ static int native_outputs(void) {
     }
 #endif
     MdCaptureOutputs out={0};
-    MD_CHECK(!md_capture_outputs(&out) && out.count>0 && out.count<=MD_CAPTURE_OUTPUTS_MAX);
+    int rc = md_capture_outputs(&out);
+#ifdef __APPLE__
+    uint32_t active = 0;
+    if (out.count == 0 && CGGetActiveDisplayList(0, NULL, &active) == kCGErrorSuccess &&
+        active == 0) {
+        fprintf(stderr, "SKIP: native display enumeration requires an active macOS display\n");
+        return 77;
+    }
+#endif
+    MD_CHECK(!rc && out.count>0 && out.count<=MD_CAPTURE_OUTPUTS_MAX);
     printf("native outputs: %zu, switch support: %d\n",out.count,out.switch_supported);
     for (size_t i=0;i<out.count;i++) MD_CHECK(md_capture_output_id_valid(out.items[i].id));
     for (size_t i=0;i<out.count;i++) printf("%s %s\n",out.items[i].id,out.items[i].name);
