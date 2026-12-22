@@ -77,7 +77,7 @@ int md_host_access_cli(int argc, char **argv) {
     if (rc || !binding) {
         fprintf(stderr, "access: host account restore: %s%s%s\n",
                 md_accounts_error_string(rc ? rc : MD_ACCOUNTS_NOT_FOUND),
-                detail.relay_origins[0] ? "; signer relay origins: " : "", detail.relay_origins);
+                detail.text[0] ? "; " : "", detail.text);
         if (!rc) rc = MD_ACCOUNTS_NOT_FOUND;
         goto done;
     }

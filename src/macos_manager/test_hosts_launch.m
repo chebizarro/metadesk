@@ -15,7 +15,7 @@ static int Child(void) {
     CHECK(md_managed_launch_read(3, &c));
     CHECK(!strcmp(c.pin, KEY) && c.capabilities == MD_CAP_VIDEO);
     if (c.port == 7703) {
-        const unsigned char old = (3 << 5) | MD_LAUNCH_CONNECTED;
+        const unsigned char old = (4 << 5) | MD_LAUNCH_CONNECTED;
         CHECK(write(3, &old, 1) == 1);
         return md_test_report();
     }
@@ -87,7 +87,7 @@ int main(int argc, char **argv) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8000000000LL), dispatch_get_main_queue(), ^{
             MD_CHECK(false); exit(md_test_report());
         });
-        for (unsigned scenario = 0; scenario < 7; ++scenario) {
+        for (unsigned scenario = 0; scenario < 11; ++scenario) {
             NSArray<NSNumber *> *expected = scenario == 0 ? @[@(MD_LAUNCH_SIGNER), @(MD_LAUNCH_RELAY_AUTH),
                 @(MD_LAUNCH_RELAY_CLOSED), @(MD_LAUNCH_RELAY_REJECTED), @(MD_LAUNCH_CANCELLED)] :
                 scenario == 3 ? @[@(MD_LAUNCH_VERSION_MISMATCH)] :

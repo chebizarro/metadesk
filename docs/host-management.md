@@ -77,12 +77,17 @@ interactive startup retains the no-unlink behavior described below.
 Saved signer verification happens before the host opens its management
 endpoint. A failed restore therefore appears in host/supervisor logs, not
 in a live host snapshot. Managed startup leaves retries to the existing
-supervisor policy (exit 1 for relay setup or an unclassified identity RPC
-failure; exit 78 for a confirmed identity mismatch). The hardening recovery
-path that retains an established signaling bridge during outages does not
-start a bridge or advertise the host with an unverified signer. For client
-launches, both Managers show the signer failure stage using launch protocol 4;
-update Manager and client together. See [remote signer recovery](accounts.md#restore-a-remote-signer-after-a-restart).
+supervisor policy: exit 1 for transport or unconfirmed delivery, and exit 78
+for a typed signer refusal or confirmed identity mismatch. Builds with the old
+signer SDK treat their unclassified RPC failure as restartable. An existing
+signaling bridge can survive a relay outage, but an unverified signer cannot
+start a bridge or advertise the host.
+
+Both Managers receive typed **client** launch outcomes via launch protocol 5;
+update Manager and client together. Neither Manager receives a typed host
+launch result from the platform supervisor. A same-user host startup status
+handoff before management IPC opens is tracked in `md-et80`. See
+[remote signer recovery](accounts.md#restore-a-remote-signer-after-a-restart).
 
 
 On macOS, `host.permissions` is a read-only extension to the v1 wire protocol.

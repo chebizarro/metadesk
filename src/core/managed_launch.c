@@ -146,7 +146,7 @@ const char *md_managed_launch_apply_fips(MdManagedLaunch *c, const char *mode,
 }
 
 bool md_managed_launch_signer_failed(MdLaunchMessage msg) {
-    return msg >= MD_LAUNCH_SIGNER_RELAY_START && msg <= MD_LAUNCH_SIGNER_KEY_CHANGED;
+    return msg >= MD_LAUNCH_SIGNER_RELAY_START && msg <= MD_LAUNCH_SIGNER_RELAY_REJECTED;
 }
 
 const char *md_managed_launch_status_text(MdLaunchMessage msg) {
@@ -159,6 +159,10 @@ const char *md_managed_launch_status_text(MdLaunchMessage msg) {
         case MD_LAUNCH_SIGNER_RELAY_START: return "Could not reach the signer relays. Check the network and TLS trust.";
         case MD_LAUNCH_SIGNER_UNVERIFIED: return "Could not verify the signer. Bring it online on the saved relays, reauthorize this client, or pair again.";
         case MD_LAUNCH_SIGNER_KEY_CHANGED: return "The signer identity differs from the pinned account. Check the selected account.";
+        case MD_LAUNCH_SIGNER_UNANSWERED: return "A relay accepted the request, but the signer did not answer. It may be offline or listening on other relays.";
+        case MD_LAUNCH_SIGNER_REFUSED: return "The signer refused the request. Check its permissions or pair again.";
+        case MD_LAUNCH_SIGNER_NO_OK: return "No relay confirmed the signer request, and the signer did not answer.";
+        case MD_LAUNCH_SIGNER_RELAY_REJECTED: return "The signer relay rejected the request. Check relay policy or authentication.";
         case MD_LAUNCH_VERSION_MISMATCH: return "The Manager and video client versions do not match. Install them together.";
         default: return NULL;
     }
@@ -263,12 +267,12 @@ bool md_managed_launch_read(int fd, MdManagedLaunch *out) {
 }
 
 bool md_managed_launch_message_write(int fd, MdLaunchMessage msg) {
-    if (msg < MD_LAUNCH_RESOLVE || msg > MD_LAUNCH_SIGNER_KEY_CHANGED) return false;
+    if (msg < MD_LAUNCH_RESOLVE || msg > MD_LAUNCH_SIGNER_RELAY_REJECTED) return false;
 #ifdef __linux__
     unsigned char wire[] = {MD_MANAGED_LAUNCH_VERSION, (unsigned char)msg};
     return send_packet(fd, wire, sizeof(wire));
 #else
-    _Static_assert(MD_MANAGED_LAUNCH_VERSION <= 7 && MD_LAUNCH_SIGNER_KEY_CHANGED <= 31,
+    _Static_assert(MD_MANAGED_LAUNCH_VERSION <= 7 && MD_LAUNCH_SIGNER_RELAY_REJECTED <= 31,
                    "managed launch message no longer fits in one byte");
     unsigned char wire = (MD_MANAGED_LAUNCH_VERSION << 5) | (unsigned char)msg;
     ssize_t n;
@@ -295,7 +299,7 @@ int md_managed_launch_message_read(int fd, MdLaunchMessage *out, bool nonblockin
         errno = EPROTONOSUPPORT;
         return -1;
     }
-    if (message < MD_LAUNCH_RESOLVE || message > MD_LAUNCH_SIGNER_KEY_CHANGED) {
+    if (message < MD_LAUNCH_RESOLVE || message > MD_LAUNCH_SIGNER_RELAY_REJECTED) {
         errno = EPROTO;
         return -1;
     }

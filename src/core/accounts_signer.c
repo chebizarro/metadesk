@@ -39,25 +39,26 @@ int md_account_startup_open(MdAccountRole role, MdAccountStartup *s) {
     return md_account_startup_open_pinned(role, NULL, s);
 }
 
-#ifdef MD_SIGNER_ENABLE_NIP46
+#if defined(MD_SIGNER_ENABLE_NIP46) && !defined(MD_NIP46_IDENTITY_DIAGNOSTIC)
 static void describe_relay_origins(MdAccountRestoreDetail *detail, const MdNip46Credentials *c) {
     if (!detail) return;
-    size_t used = 0;
+    strcpy(detail->text, "signer relay origins: ");
+    size_t used = strlen(detail->text);
     for (size_t i = 0; i < c->relay_count; i++) {
         const char *url = c->relays[i];
         size_t scheme = strncmp(url, "wss://", 6) == 0 ? 6 : 5;
         size_t length = scheme + strcspn(url + scheme, "/?");
-        size_t sep = used ? 2 : 0;
-        if (used + sep + length + 6 > sizeof(detail->relay_origins)) {
-            strcpy(detail->relay_origins + used, used ? ", ..." : "...");
+        size_t sep = i ? 2 : 0;
+        if (used + sep + length + 6 > sizeof(detail->text)) {
+            strcpy(detail->text + used, i ? ", ..." : "...");
             break;
         }
-        if (sep) { memcpy(detail->relay_origins + used, ", ", sep); used += sep; }
+        if (sep) { memcpy(detail->text + used, ", ", sep); used += sep; }
         for (size_t j = 0; j < length; j++) {
             unsigned char ch = (unsigned char)url[j];
-            detail->relay_origins[used++] = ch < 127 ? (char)ch : '?';
+            detail->text[used++] = ch < 127 ? (char)ch : '?';
         }
-        detail->relay_origins[used] = 0;
+        detail->text[used] = 0;
     }
 }
 #endif
@@ -83,7 +84,9 @@ int md_accounts_connect_signer_detail(MdSignerType type, const char *pubkey,
         MdNip46Credentials *c = NULL;
         int rc = md_credential_store_get(store, pubkey, &c);
         if (rc) return rc;
+#ifndef MD_NIP46_IDENTITY_DIAGNOSTIC
         describe_relay_origins(detail, c);
+#endif
         NostrNip46Session *session = nostr_nip46_client_new();
         bool configured = session &&
             !nostr_nip46_client_set_secret(session, c->client_secret) &&
@@ -92,7 +95,9 @@ int md_accounts_connect_signer_detail(MdSignerType type, const char *pubkey,
         if (!configured) rc = MD_SIGNER_ERR_INTERNAL;
         else {
             nostr_nip46_client_set_timeout(session, 30000);
+#ifndef MD_NIP46_IDENTITY_DIAGNOSTIC
             if (nostr_nip46_client_start(session)) rc = MD_SIGNER_ERR_NIP46_RELAY_START;
+#endif
         }
         /* A pairing token authorizes a new connection, not unattended
          * recovery of a forgotten or revoked client grant. */
@@ -113,7 +118,13 @@ int md_accounts_connect_signer_detail(MdSignerType type, const char *pubkey,
     default: return MD_ACCOUNTS_INVALID;
     }
     if (!s) return MD_SIGNER_ERR_CONNECT;
-    int rc = md_signer_check_connection(s);
+    int rc;
+#ifdef MD_NIP46_IDENTITY_DIAGNOSTIC
+    rc = md_signer_check_connection_detail(s, detail ? detail->text : NULL,
+                                          detail ? sizeof(detail->text) : 0);
+#else
+    rc = md_signer_check_connection(s);
+#endif
     char *live = NULL;
     if (!rc) rc = md_signer_get_pubkey(s, &live);
     if (!rc && strcmp(pubkey, live)) rc = MD_SIGNER_ERR_KEY_CHANGED;

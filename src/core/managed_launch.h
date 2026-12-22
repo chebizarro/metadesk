@@ -8,10 +8,10 @@
 
 /* Private local channel. Only the client endpoint is inherited. It carries
  * public configuration, never signer credentials: the child restores the
- * OS-backed client binding and verifies its public key. Version 4 adds
+ * OS-backed client binding and verifies its public key. Version 5 adds
  * terminal signer restore statuses; manager and client ship together,
  * so a reader accepts its own version only. */
-#define MD_MANAGED_LAUNCH_VERSION 4
+#define MD_MANAGED_LAUNCH_VERSION 5
 #define MD_MANAGED_ADDRESS_MAX 8192
 #define MD_MANAGED_FIPS_STUN_MAX 8      /* MD_FIPS_EMBED_STUN_MAX */
 #define MD_MANAGED_FIPS_URL_MAX 255
@@ -58,6 +58,8 @@ typedef enum {
     MD_LAUNCH_RETRYING = 18, MD_LAUNCH_REVOKED, MD_LAUNCH_REFUSED,
     MD_LAUNCH_FIPS_UNAVAILABLE,
     MD_LAUNCH_SIGNER_RELAY_START, MD_LAUNCH_SIGNER_UNVERIFIED, MD_LAUNCH_SIGNER_KEY_CHANGED,
+    MD_LAUNCH_SIGNER_UNANSWERED, MD_LAUNCH_SIGNER_REFUSED, MD_LAUNCH_SIGNER_NO_OK,
+    MD_LAUNCH_SIGNER_RELAY_REJECTED,
     /* Local status from a Manager's reader, not a wire message. */
     MD_LAUNCH_VERSION_MISMATCH
 } MdLaunchMessage;

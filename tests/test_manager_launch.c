@@ -19,12 +19,12 @@ static int fixture(int argc, char **argv) {
     g_assert_cmpstr(config.signer, ==, signer);
     g_assert_cmpstr(config.route, ==, "::1");
     g_assert_cmpint(config.port, >=, 7700);
-    g_assert_cmpint(config.port, <=, 7706);
+    g_assert_cmpint(config.port, <=, 7710);
     g_assert_cmpint(config.capabilities, ==, MD_CAP_VIDEO);
     g_assert_cmpuint(config.relay_count, ==, 1);
     g_assert_cmpstr(config.relays[0], ==, "ws://127.0.0.1:9999");
     if (config.port == 7703) {
-        const unsigned char old[] = {3, MD_LAUNCH_CONNECTED};
+        const unsigned char old[] = {4, MD_LAUNCH_CONNECTED};
         g_assert_cmpint(write(3, old, sizeof(old)), ==, sizeof(old));
         return 0;
     }
@@ -109,7 +109,7 @@ int main(int argc, char **argv) {
     g_assert_cmpint(dup2(dummy, 17), ==, 17);
     g_autoptr(GError) error = NULL;
     Check check = {.loop = g_main_loop_new(NULL, FALSE)};
-    for (check.scenario = 0; check.scenario < 7; ++check.scenario) {
+    for (check.scenario = 0; check.scenario < 11; ++check.scenario) {
         check.count = 0;
         config.port = 7700 + check.scenario;
         check.launch = md_manager_launch_start(argv[0], &config, status, &check, &error);

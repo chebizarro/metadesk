@@ -87,8 +87,8 @@ int md_account_binding_decrypt(MdAccountBinding *, const char *peer, const char 
  * Direct keys must be supplied by an explicit integration via bind_role. */
 int md_accounts_connect_signer(MdSignerType, const char *pubkey,
     MdCredentialStore *, MdSigner **out);
-/* Optional diagnostics; only origins are copied (no paths or query tokens). */
-typedef struct { char relay_origins[1024]; } MdAccountRestoreDetail;
+/* Optional bounded display text for the failed live check. */
+typedef struct { char text[2048]; } MdAccountRestoreDetail;
 int md_accounts_connect_signer_detail(MdSignerType, const char *pubkey,
     MdCredentialStore *, MdSigner **out, MdAccountRestoreDetail *);
 /* Restore and verify the saved selection; NOT_FOUND means no selected role.

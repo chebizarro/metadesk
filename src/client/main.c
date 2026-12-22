@@ -153,6 +153,10 @@ static void launch_account_failure(int rc) {
     switch (rc) {
     case MD_SIGNER_ERR_NIP46_RELAY_START: launch_failure = MD_LAUNCH_SIGNER_RELAY_START; break;
     case MD_SIGNER_ERR_NIP46_UNVERIFIED: launch_failure = MD_LAUNCH_SIGNER_UNVERIFIED; break;
+    case MD_SIGNER_ERR_NIP46_UNANSWERED: launch_failure = MD_LAUNCH_SIGNER_UNANSWERED; break;
+    case MD_SIGNER_ERR_NIP46_REFUSED: launch_failure = MD_LAUNCH_SIGNER_REFUSED; break;
+    case MD_SIGNER_ERR_NIP46_NO_OK: launch_failure = MD_LAUNCH_SIGNER_NO_OK; break;
+    case MD_SIGNER_ERR_NIP46_REJECTED: launch_failure = MD_LAUNCH_SIGNER_RELAY_REJECTED; break;
     case MD_SIGNER_ERR_KEY_CHANGED: launch_failure = MD_LAUNCH_SIGNER_KEY_CHANGED; break;
     default: break;
     }
@@ -2013,9 +2017,9 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
     if (!explicit_signer) {
         int rc = md_account_startup_open_pinned(MD_ACCOUNT_CLIENT, launch ? launch->signer : NULL, &account);
         if (rc) {
-            const char *origins = account.detail.relay_origins;
+            const char *detail = account.detail.text;
             fprintf(stderr, "ERROR: client account restore: %s%s%s\n", md_accounts_error_string(rc),
-                    *origins ? "; signer relay origins: " : "", origins);
+                    *detail ? "; " : "", detail);
             launch_account_failure(rc);
             return 1;
         }

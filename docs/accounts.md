@@ -70,20 +70,23 @@ treats the bunker link secret as single-use, and a client-initiated QR secret
 proves the *initial* response, not a new grant. Do not reuse an old link to
 recover an unattended host.
 
-- If signer relay setup failed, check network connectivity and TLS trust. The
-  restore diagnostic lists configured relay origins; use the adjacent relay
-  transport logs for the concrete error. These are signer relays, not the
-  host/client signaling relays set with `--relay`.
-- If the signer could not be verified after setup, check the relay logs for
-  acceptance, rejection, or failure to publish. If the relay accepted the
-  event but no signer answered, bring the signer online on the saved relays.
-  If the signer refused the client, restore the original client grant on the
-  signer or pair again with a fresh link/QR. The pinned nostrc identity RPC
-  does not expose which of those failures occurred, and setup success by itself
-  does not prove a completed WebSocket handshake or positive relay OK.
-- If the signer returns a different account key, check the account selected
-  on the signer. Restore never adopts the returned key or falls back to a
-  different account.
+- If no signer relay could be reached, check the network and TLS trust. The
+  diagnostic reports relay origins and the observed transport reason. These are
+  signer relays, not signaling relays set with `--relay`.
+- If a relay accepted the request but the signer did not answer, bring the
+  signer online on the listed relays. An explicit relay rejection (including
+  `auth-required`) or lack of a relay OK is reported separately; neither
+  proves that the signer is offline.
+- If the signer returned an error, check the reported reason in the signer.
+  Restore its authorization for this client or pair again with a fresh
+  link/QR. Restore never uses a signer refusal to start a fresh pairing.
+- A different account key is a separate error. Restore never adopts the new
+  key or falls back to another identity.
+
+Typed results require the SDK with
+`nostr_nip46_client_get_public_key_rpc_diagnostic`. Builds against the older
+SDK still verify the pinned identity but report an unclassified identity
+RPC failure after startup.
 
 A restartable bunker must keep the same signer identity, relay configuration
 and authorization for the Metadesk **client transport public key**, which is
@@ -187,13 +190,18 @@ filters by recipient and recent timestamp, checks the expected sender, and
 correlates responses to the outstanding request. The RPC deadline bounds a
 failure, rather than establishing catch-up readiness. The
 [pinned client transport](https://github.com/chebizarro/nostrc/blob/7995024342139df84555304e4b27c585b51c56e8/nips/nip46/src/core/nip46_session.c)
-still checks late relay connections and publication backoff in wait slices,
-allows an OK-silent publish to proceed in case a valid response arrives, and
-does not surface client subscription CLOSED/AUTH or per-relay transport reasons
-through the identity API. A typed identity result needs to distinguish
-confirmed OK from missing OK, not merely expose the current timeout enum.
-No live NIP-11 capability or NIP-42 authentication claim is made for the
-restore transport.
+now keeps positive OK, negative OK, no OK and transport failure separate.
+It requires an established WebSocket to publish, and still accepts an
+authenticated response when the relay did not return OK. It reports an explicit
+AUTH-related NACK or an observed challenge when the relay is silent, but it
+does not send a NIP-42 proof from this restore flow: which identity may be
+disclosed and authorized on a private signer relay is a separate policy.
+Subscription CLOSED is not attributed to the individual identity RPC; a relay
+can accept the publish and close the response subscription, which can still
+end as accepted-but-unanswered. The existing late-connect/backoff handling
+uses slices of the response wait; no new polling, subscription timeouts or
+NIP-11 probe were added.
+
 
 ## Tests
 

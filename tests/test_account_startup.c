@@ -158,7 +158,7 @@ static void bunker_request(NostrNip46BunkerRequest *request, void *data) {
     const NostrNip46Request *rpc = nostr_nip46_bunker_request_rpc(request);
     if (!atomic_load(&b->authorized) || strcmp(nostr_nip46_bunker_request_client(request), b->client_pk)) {
         atomic_fetch_add(&b->refusals, 1);
-        nostr_nip46_bunker_request_complete(request, NULL, "unauthorized transport owner");
+        nostr_nip46_bunker_request_complete(request, NULL, "unauthorized transport owner\nfixture");
         return;
     }
     atomic_fetch_add(&b->requests, 1);
@@ -204,19 +204,27 @@ static void test_real_restore(const char *directory, const char *relay, const ch
     MD_CHECK(md_accounts_add(a, MD_SIGNER_NIP46, b.user_pk, "private bunker") == 0);
     MdSigner *signer = NULL;
     /* The relay answers OK but no bunker has subscribed yet. */
-    MD_CHECK(md_accounts_connect_signer(MD_SIGNER_NIP46, b.user_pk, store, &signer) ==
-             MD_SIGNER_ERR_NIP46_UNVERIFIED && !signer);
+    MdAccountRestoreDetail detail;
+    int rc = md_accounts_connect_signer_detail(MD_SIGNER_NIP46, b.user_pk, store, &signer, &detail);
+#ifdef MD_NIP46_IDENTITY_DIAGNOSTIC
+    MD_CHECK(rc == MD_SIGNER_ERR_NIP46_UNANSWERED && !signer);
+    MD_CHECK(strstr(detail.text, relay) && strstr(detail.text, "(accepted)"));
+#else
+    MD_CHECK(rc == MD_SIGNER_ERR_NIP46_UNVERIFIED && !signer);
+#endif
     char offline_url[128];
     snprintf(offline_url, sizeof(offline_url), "%s/private?fixture=omit", unreachable);
     const char *offline_relays[] = {offline_url};
     creds.relays = (char **)offline_relays;
     MD_CHECK(md_credential_store_put(store, &creds) == 0);
-    MdAccountRestoreDetail detail;
-    int rc = md_accounts_connect_signer_detail(MD_SIGNER_NIP46, b.user_pk, store, &signer, &detail);
-    /* The pinned SDK can mark a queued WebSocket handshake as connected.
-     * Either stage can report the refused connection; neither proves a signer. */
+    rc = md_accounts_connect_signer_detail(MD_SIGNER_NIP46, b.user_pk, store, &signer, &detail);
+#ifdef MD_NIP46_IDENTITY_DIAGNOSTIC
+    MD_CHECK(rc == MD_SIGNER_ERR_NIP46_RELAY_START && !signer);
+    MD_CHECK(strchr(detail.text, '(') && strstr(detail.text, unreachable));
+#else
     MD_CHECK((rc == MD_SIGNER_ERR_NIP46_RELAY_START || rc == MD_SIGNER_ERR_NIP46_UNVERIFIED) && !signer);
-    MD_CHECK(!strcmp(detail.relay_origins, unreachable));
+#endif
+    MD_CHECK(strstr(detail.text, unreachable) && !strstr(detail.text, "fixture=omit"));
     creds.relays = (char **)relays;
     MD_CHECK(md_credential_store_put(store, &creds) == 0);
     MD_CHECK(nostr_nip46_bunker_listen(bunker, relays, 1) == 0);
@@ -259,8 +267,13 @@ static void test_real_restore(const char *directory, const char *relay, const ch
     MD_CHECK(nostr_nip46_bunker_listen(bunker, relays, 1) == 0);
     MD_CHECK(md_accounts_open_snapshot(directory, store, &a) == 0);
     host = NULL;
-    MD_CHECK(md_accounts_restore_role(a, MD_ACCOUNT_HOST, &host) ==
-             MD_SIGNER_ERR_NIP46_UNVERIFIED && !host);
+    rc = md_accounts_restore_role_detail(a, MD_ACCOUNT_HOST, &host, &detail);
+#ifdef MD_NIP46_IDENTITY_DIAGNOSTIC
+    MD_CHECK(rc == MD_SIGNER_ERR_NIP46_REFUSED && !host);
+    MD_CHECK(!strcmp(detail.text, "signer said: unauthorized transport owner?fixture"));
+#else
+    MD_CHECK(rc == MD_SIGNER_ERR_NIP46_UNVERIFIED && !host);
+#endif
     MD_CHECK(!md_accounts_acquire_role(a, MD_ACCOUNT_HOST));
     MD_CHECK(atomic_load(&b.refusals) > 0);
     /* Operator reauthorizes the same client key. Neither the saved pairing
