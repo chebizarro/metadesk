@@ -238,14 +238,14 @@ openssl        4.1.0
 
 ## Build nostrc from source
 
-Use the current packaging pin, `256e7b71c93e9a159f30e964c96bf3bfaf354203`,
+Use the current packaging pin, `aeaa387efcf52c62e79079873df4fb54fd303a17`,
 in a private directory. The L9 results above are historical and used a
 different revision. With nostrdb disabled, the selected targets do not need
 source submodules.
 
 ```sh
 cd /c/Users/bizarro/md-6u0a
-rev=256e7b71c93e9a159f30e964c96bf3bfaf354203
+rev=aeaa387efcf52c62e79079873df4fb54fd303a17
 curl -fL "https://github.com/chebizarro/nostrc/archive/$rev.tar.gz" -o nostrc.tar.gz
 mkdir nostrc
 tar -xzf nostrc.tar.gz --strip-components=1 -C nostrc
