@@ -55,7 +55,7 @@ and `tree` object IDs. The builder shallow-fetches the exact commit and checks
 both IDs before exporting a clean source tree with local `git archive`; the
 archive bytes are not part of the lock. For nostrc it reads the objects from
 the supplied repository without modifying it or using its working tree. The
-current nostrc pin is `b5ce43a070a54c27bbf052685e1193518fc68197`. Submodules
+current nostrc pin is `e61df5198abef58f079a22ff1e1b5b9971879eee`. Submodules
 are not fetched. The nostrc libraries stay GLib-free and keep explicit
 build-tree discovery: upstream's full install at this revision also builds
 NIP-55L, whose macOS Keychain code needs GLib headers.
