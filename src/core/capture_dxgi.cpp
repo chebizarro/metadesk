@@ -71,7 +71,7 @@
  * the composited pointer: a move while visible, show, hide, or a new shape
  * while visible. The pointer is then repainted over the previous copy (the
  * pixels it covered are restored first) without copying the desktop again.
- * The first frame after (re)duplicating is always delivered: the caller has
+ * The first update acquired after (re)duplicating is delivered: the caller has
  * no image yet, and that frame carries the whole desktop.
  *
  * Pointer: Desktop Duplication never draws the pointer into the desktop

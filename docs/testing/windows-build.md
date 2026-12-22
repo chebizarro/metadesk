@@ -294,6 +294,25 @@ Use the corrected task-local FFmpeg runtime described in
 before qualifying those tests. Do not force another encoder, submit extra
 frames, relax assertions or extend timeouts to hide this dependency bug.
 
+The ARM64 MSI build uses the private minimal LGPL FFmpeg profile, **not** the
+MSYS2 DLLs. Its staging gate checks the carried MF patch and patched source
+hash and takes `avcodec` and `avutil` from the private profile output. The
+compiled encoders are NVENC, AMF and MF (no x264 or FFmpeg OpenH264). Native
+build/test lanes should use the same corrected runtime to qualify idle capture.
+If `make` and `patch` are missing, the documented producer run extracted them
+into its own lane without installing system packages.
+
+For a Windows session START check, run the host in the interactive console
+with a private relay, a single throwaway video grant and no helper window.
+On an awake, idle desktop one DXGI frame is sufficient: confirm the client
+decodes it without another submission or flush. Compare host `frames` and
+`sent` before disconnect, both at idle and while the desktop is updating.
+An initialized DXGI capture that delivers no first frame is refused as
+`capture_no_frame`. That is not proof the display is asleep and does not
+trigger a power change or a consent prompt. The host drops the reservation
+and waits for a **new** authorized request, which can succeed after the
+display wakes. Use clients updated with the new refusal codes for this check.
+
 Export the assigned metadesk tree, including `imgui_vendor`, this port's `src`
 and `tests`, and Meson files, to `md-6u0a/metadesk`; omit `.git`, `.beads` and
 local build directories. Do not install nostrc globally or use a sibling tree.
