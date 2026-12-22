@@ -679,3 +679,16 @@ is not for long-lived processes (phase 0).
 6. **First platform.**
    *Recommendation:* Windows first, because it is the owner's VM case and has no
    OS consent barrier. macOS needs md-wdi3 first, and GNOME needs question 2.
+
+## Owner decisions (2026-12-22)
+
+These override the recommendations above where they differ.
+
+1. No separate test-host mode: having a catalogue is the opt-in, with a warning on the Access page. Accepted.
+2. Off-by-default unattended portal restore on GNOME test VMs. Accepted; first verify GNOME honours saved tokens.
+3. Launched apps are kept 120 s after a network drop. Accepted.
+4. Bearer-token MCP clients do not get `launch` in the first phase. Accepted.
+5. Getting test output files off the host is out of scope here and is filed as a future research spike (`md-186e`).
+6. **Changed:** the first implementation covers all supported platforms (Windows, Linux GNOME, macOS), not Windows first. The Windows-only phasing above is superseded; macOS work depends on `md-wdi3`.
+
+Work is tracked as `md-uf86.1`–`md-uf86.10`. Not part of `v0.1.0-alpha.6`.
