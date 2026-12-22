@@ -1385,7 +1385,7 @@ if host_os != 'windows'
     dependencies : [dep_metadesk])
   test('private presence rejects FIPS traversal overlap', find_program('python3'),
     args : [files('tests/private_presence_refire_fixture.py'), test_presence_overlap, '--overlap', 'quiet'], timeout : 60)
-  test('private presence queue drops query behind traversal wraps', find_program('python3'),
+  test('private presence queue retains a fresh query when full', find_program('python3'),
     args : [files('tests/private_presence_refire_fixture.py'), test_presence_overlap, '--overlap', 'full'], timeout : 60)
   # Match the session-inbox fixture's literal-loopback-only route policy.
   test_private_presence_inbox = executable('test_private_presence_inbox',

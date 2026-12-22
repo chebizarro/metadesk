@@ -218,11 +218,11 @@ def overlap(binary, mode):
             before = call(sock, 'management.snapshot')
             command(b'g')
             line(b'EXACT: 0 decrypts, 0 queued')
-            result = (b'FULL: 34 offer decrypts, query dropped' if mode == 'full'
+            result = (b'FULL: 32 offer decrypts before fresh query' if mode == 'full'
                       else b'QUIET: 2 offer decrypts, 2 wrong-type decrypts')
             line(result)
             assert call(sock, 'management.snapshot') == before
-            sent = 22 if mode == 'full' else 6
+            sent = 21 if mode == 'full' else 6
             for _ in range(sent):
                 event = events.get(timeout=5)
                 assert [tag for tag in event['tags'] if tag[0] == 'p'] == [['p', host_key]], event

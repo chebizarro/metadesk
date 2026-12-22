@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import socketserver
 import stat
@@ -278,9 +279,13 @@ def mixed(host, client, standin, root, state, env, url, seen, seen_lock, servers
     cp = Process([*client_base, "--timeout", "5000", "--port", str(port),
                   "--fips-mode", "embedded", "--fips-config", str(client_yaml)], env)
     children.append(cp)
+    # Distinguish a host that never published its acceptance from a client
+    # that couldn't receive it, or a route that failed after signaling.
+    hp.wait("host: waiting for client...")
+    cp.wait("client: connecting via embedded FIPS node")
+    node.wait("standin: carrying a connection")
     cp.wait("client: receiving stream")
     hp.wait("host: streaming to client #1")
-    node.wait("standin: carrying a connection")
     client_node = node_of(cp, "client")
     requests, accepts = sealed()
     assert len(requests) == 1 and len(accepts) == 1, (requests, accepts)
@@ -291,6 +296,7 @@ def mixed(host, client, standin, root, state, env, url, seen, seen_lock, servers
     assert any("TLS" in line for line in cp.lines), cp.lines
     assert cp.p.poll() is None and hp.p.poll() is None
     cp.stop()
+    node.wait("standin: connection ended")
     hp.wait("ready for next authorized session request")
     print("PASS: an embedded client reaches a daemon-mode host at the host account's own node, over pinned TLS")
 
@@ -775,6 +781,13 @@ def run(host, client, crypto, intruder, mode="static", standin=None):
             assert sum("TLS handshake complete" in line for line in hp.lines) == 2, hp.lines
             print("PASS: a node the request did not name is hung up on before any TLS handshake, "
                   "and the named client is served")
+            # Stop the embedded host with a bound client still connected, as
+            # in the shutdown incident. The finally block can reap failed
+            # fixtures, but a SIGKILL there must not count as a clean stop.
+            hp.p.send_signal(signal.SIGINT)
+            assert hp.p.wait(timeout=10) == 0, hp.lines
+            hp.wait("host: done. served 2 client(s)")
+            print("PASS: embedded host exits cleanly on SIGINT with a bound session")
             assert relay.reqs == relay.eoses
             print(f"Private relay: {relay.reqs} REQ/EOSE, {relay.oks} OK; loopback UDP between nodes; no public relays")
         finally:

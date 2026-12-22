@@ -2042,7 +2042,7 @@ static void test_quality_control(void) {
 }
 /* Framed application fixture behind an encrypted-byte proxy. The payload
  * stands in for two large IDRs; no codec or desktop is needed in this gate. */
-#define SLOW_FRAME_BYTES (512u * 1024u)
+#define SLOW_FRAME_BYTES (960u * 1024u)
 
 static MdSocket slow_accept(void *arg, uint32_t timeout_ms, char *peer, size_t peer_len) {
     (void)timeout_ms; (void)peer; (void)peer_len;
@@ -2077,7 +2077,7 @@ static void test_slow_host(MdSocket fd) {
         on_encoded(&pkt, &ctx);
     }
     free(frame);
-    uint64_t last_ping = md_now_ms(), end = last_ping + 18000;
+    uint64_t last_ping = md_now_ms(), end = last_ping + 22000;
     unsigned pongs = 0, requests = 0;
     bool eof = false;
     while (md_now_ms() < (int64_t)end && md_stream_is_connected(stream)) {
@@ -2123,10 +2123,19 @@ static void test_slow_peer(uint16_t port, const char *pin, const char *token) {
     unsigned frames = 0, pings = 0;
     uint32_t next_seq = 0, tx_seq = 1;
     bool pong = false;
+    int64_t last_keepalive = md_now_ms();
     while (!pong && next_seq < 32) {
         MdPacketHeader hdr;
         uint8_t *body = NULL;
-        int rc = md_stream_recv(p.peer, &hdr, &body, 15000);
+        int rc = md_stream_recv(p.peer, &hdr, &body, 250);
+        if (rc == 1) {
+            int64_t now = md_now_ms();
+            if (now - last_keepalive >= 1000) {
+                MD_CHECK(!md_stream_send_progress(p.peer, MD_PKT_PONG, tx_seq++, NULL, 0));
+                last_keepalive = now;
+            }
+            continue;
+        }
         if (rc) fprintf(stderr, "slow-link peer: recv rc=%d after %u complete frames (receive silence=%s)\n",
                         rc, frames, md_stream_silence_expired(p.peer) ? "expired" : "not expired");
         MD_CHECK(rc == 0);

@@ -112,6 +112,8 @@ typedef struct {
 enum { ROUTE_IN = 1, ROUTE_OUT = 2, ROUTE_FETCH = 4, ROUTE_STORE = 8,
        ROUTE_RELAY_LIMIT = MD_RELAY_CONNECTION_MAX };
 
+#define PRESENCE_QUEUE_CAPACITY 16
+
 struct MdNostr {
     bool routed;
     unsigned routes[ROUTE_RELAY_LIMIT]; /* immutable after create */
@@ -180,7 +182,7 @@ struct MdNostr {
     bool presence_started, presence_enabled, presence_off_unsaved; /* enabled under work_mu */
     uint64_t presence_revision, presence_epoch;
     uint64_t *presence_eose; /* work_mu, indexed by relay snapshot */
-    struct { char *json; MdSignerCancel *cancel; } presence_queue[16];
+    struct { char *json; MdSignerCancel *cancel; } presence_queue[PRESENCE_QUEUE_CAPACITY];
     size_t presence_head, presence_count, presence_wrap_next, presence_rumor_next;
     char presence_wrap_ids[MD_NOSTR_DM_DEDUP_CAPACITY][65];
     char presence_rumor_ids[MD_NOSTR_DM_DEDUP_CAPACITY][65];
@@ -2192,6 +2194,14 @@ bool md_nostr_presence_ready(MdNostr *n) {
     return ready;
 }
 
+/* Caller holds work_mu. */
+static void presence_discard_oldest(MdNostr *n) {
+    free(n->presence_queue[n->presence_head].json);
+    md_signer_cancel_free(n->presence_queue[n->presence_head].cancel);
+    n->presence_head = (n->presence_head + 1) % PRESENCE_QUEUE_CAPACITY;
+    --n->presence_count;
+}
+
 static void presence_event(NostrPoolSubscription *sub, NostrIncomingEvent *in, void *data) {
     (void)sub;
     MdNostr *n = data;
@@ -2205,11 +2215,15 @@ static void presence_event(NostrPoolSubscription *sub, NostrIncomingEvent *in, v
         MdSignerCancel *cancel = n->cbs.presence_check_context ?
             n->cbs.presence_check_context(n->cbs.presence_userdata) : NULL;
         pthread_mutex_lock(&n->work_mu);
-        if (!n->closing && n->presence_enabled && n->presence_count < 16 &&
+        if (!n->closing && n->presence_enabled &&
             (!n->cbs.presence_check_context || (cancel && !md_signer_cancelled(cancel)))) {
             char *json = nostr_event_serialize_compact(ev);
             if (json) {
-                size_t slot = (n->presence_head + n->presence_count++) % 16;
+                /* No authenticated sender or message type yet. Keep the
+                 * freshest work, without adding signer backlog. */
+                if (n->presence_count == PRESENCE_QUEUE_CAPACITY)
+                    presence_discard_oldest(n);
+                size_t slot = (n->presence_head + n->presence_count++) % PRESENCE_QUEUE_CAPACITY;
                 n->presence_queue[slot].json = json;
                 n->presence_queue[slot].cancel = cancel;
                 cancel = NULL;
@@ -2464,22 +2478,26 @@ static void presence_receive(MdNostr *n, const char *peer, const char *content, 
 }
 
 static void presence_clear_queue(MdNostr *n) {
-    while (n->presence_count) {
-        free(n->presence_queue[n->presence_head].json);
-        md_signer_cancel_free(n->presence_queue[n->presence_head].cancel);
-        n->presence_head = (n->presence_head + 1) % 16;
-        --n->presence_count;
-    }
+    while (n->presence_count) presence_discard_oldest(n);
 }
 
 static void *presence_worker(void *data) {
     MdNostr *n = data;
     pthread_mutex_lock(&n->work_mu);
+    uint64_t next_unwrap = 0;
     while (!n->closing) {
         if (!n->presence_count) { pthread_cond_wait(&n->work_cv, &n->work_mu); continue; }
+        uint64_t now = md_monotonic_ns();
+        if (now < next_unwrap) {
+            md_cond_timedwait_until(&n->work_cv, &n->work_mu, next_unwrap);
+            continue;
+        }
+        /* At most eight unwrap attempts/s even when a fast signer drains
+         * the bounded queue. Leave work queued until a slot opens. */
+        next_unwrap = now + PRESENCE_PACE_NS;
         char *json = n->presence_queue[n->presence_head].json;
         MdSignerCancel *cancel = n->presence_queue[n->presence_head].cancel;
-        n->presence_head = (n->presence_head + 1) % 16;
+        n->presence_head = (n->presence_head + 1) % PRESENCE_QUEUE_CAPACITY;
         --n->presence_count;
         uint64_t epoch = n->presence_epoch;
         pthread_mutex_unlock(&n->work_mu);
