@@ -1007,6 +1007,7 @@ endif
 if enable_client
   client_sources = files(
     'src/client/main.c',
+    'src/client/viewer_input.c',
     'src/client/rates.c',
     'src/client/render.c',
     'src/client/ui.cpp',
@@ -1050,7 +1051,7 @@ if enable_client
       dependencies : [dep_metadesk, dep_sdl2])
   endif
   test_client_session = executable('test_client_session',
-    files('tests/test_client_session.c', 'src/client/rates.c',
+    files('tests/test_client_session.c', 'src/client/viewer_input.c', 'src/client/rates.c',
           'src/client/render.c', 'src/client/ui.cpp'),
     include_directories : [core_inc, include_directories('src/client')],
     dependencies : [dep_metadesk, dep_sdl2, dep_imgui])

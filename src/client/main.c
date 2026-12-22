@@ -32,6 +32,7 @@
 #include "ui.h"
 #include "packet.h"
 #include "input_event.h"
+#include "viewer_input.h"
 #include "md_socket.h"
 #include "md_time.h"
 #include "windows_ca.h"
@@ -291,6 +292,8 @@ typedef struct {
     char          stream_token[65];       /* ephemeral DM-only proof    */
     atomic_uint   granted_caps;       /* initial acceptance, then receive/UI owner */
     bool live_grants;
+    bool input_edges;
+    MdViewerInput viewer_input;
     uint64_t grant_revision;
     MdTreeFormat  accepted_tree_format; /* confirmed tree format          */
     atomic_int    session_accepted;   /* 1 accepted, -1 refused; under mutex */
@@ -453,6 +456,7 @@ static void on_session_dm(const char *sender_pubkey_hex, const char *content,
         snprintf(ctx->accepted_session_id, sizeof(ctx->accepted_session_id),
                  "%s", acc.session_id);
         ctx->live_grants = acc.live_grants;
+        ctx->input_edges = acc.input_edges;
         ctx->granted_caps = acc.granted;
         ctx->accepted_tree_format = acc.tree_format;
         ctx->route_deadline_ms = route_deadline;
@@ -645,6 +649,7 @@ static void reset_session_accept_state(ClientCtx *ctx) {
     OPENSSL_cleanse(ctx->stream_token, sizeof(ctx->stream_token));
     ctx->granted_caps = 0;
     ctx->live_grants = false;
+    ctx->input_edges = false;
     ctx->grant_revision = 0;
     ctx->accepted_tree_format = MD_TREE_FORMAT_COMPACT;
     ctx->session_accepted = 0;
@@ -666,6 +671,7 @@ static int negotiate_session(MdNostr *nostr, ClientCtx *ctx,
         .tree_format = MD_TREE_FORMAT_COMPACT,
         .clipboard_directions=ctx->clipboard_requested,
         .live_grants = true,
+        .input_edges = true,
         .quality = ctx->requested_quality, .quality_present = true,
     };
     strcpy(req.output,ctx->requested_output);
@@ -1184,32 +1190,6 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
     return stream;
 }
 
-/* Map an SDL non-text key to a name md_input understands, or NULL. */
-static const char *sdl_key_name(SDL_Keycode k) {
-    switch (k) {
-    case SDLK_RETURN: case SDLK_KP_ENTER: return "enter";
-    case SDLK_BACKSPACE: return "backspace";
-    case SDLK_TAB:       return "tab";
-    case SDLK_ESCAPE:    return "escape";
-    case SDLK_DELETE:    return "delete";
-    case SDLK_INSERT:    return "insert";
-    case SDLK_SPACE:     return "space";
-    case SDLK_UP:        return "up";
-    case SDLK_DOWN:      return "down";
-    case SDLK_LEFT:      return "left";
-    case SDLK_RIGHT:     return "right";
-    case SDLK_HOME:      return "home";
-    case SDLK_END:       return "end";
-    case SDLK_PAGEUP:    return "pageup";
-    case SDLK_PAGEDOWN:  return "pagedown";
-    case SDLK_F1: return "f1"; case SDLK_F2: return "f2"; case SDLK_F3: return "f3";
-    case SDLK_F4: return "f4"; case SDLK_F5: return "f5"; case SDLK_F6: return "f6";
-    case SDLK_F7: return "f7"; case SDLK_F8: return "f8"; case SDLK_F9: return "f9";
-    case SDLK_F10: return "f10"; case SDLK_F11: return "f11"; case SDLK_F12: return "f12";
-    default: return NULL;
-    }
-}
-
 /* Serialize and send one input event to the host, tagged with the frame on
  * screen: the host interprets points against that frame, not one it
  * captured since (md-383x). Events are pumped before each video packet is
@@ -1224,7 +1204,8 @@ static void send_input(ClientCtx *ctx, uint8_t kind, uint8_t button,
                                    text, tlen, fits ? (uint16_t)t->w : 0,
                                    fits ? (uint16_t)t->h : 0, t->pkt_seq);
     if (n == 0) return;
-    md_stream_send_progress(ctx->stream, MD_PKT_INPUT, ctx->input_seq++, buf, (uint32_t)n);
+    if (md_stream_send_progress(ctx->stream, MD_PKT_INPUT, ctx->input_seq++, buf, (uint32_t)n))
+        md_stream_close(ctx->stream);
 }
 
 /* Map window-point coordinates to remote frame pixels. */
@@ -1252,44 +1233,32 @@ static bool map_to_remote(ClientCtx *ctx, int wx, int wy,
     return true;
 }
 
-/* Translate an SDL input event to the remote and forward it, unless the
- * ImGui overlay is consuming it (pointer over the panel, widget focused). */
-static void forward_input_event(ClientCtx *ctx, const SDL_Event *ev) {
-    if (!ctx->stream)
-        return;
-    int16_t rx, ry;
-    switch (ev->type) {
-    case SDL_MOUSEMOTION:
-        if (md_overlay_wants_mouse(ctx->overlay)) return;
-        if (map_to_remote(ctx, ev->motion.x, ev->motion.y, &rx, &ry))
-            send_input(ctx, MD_INPUT_EV_MOVE, 0, rx, ry, NULL, 0);
-        break;
-    case SDL_MOUSEBUTTONDOWN:
-        if (md_overlay_wants_mouse(ctx->overlay)) return;
-        if (map_to_remote(ctx, ev->button.x, ev->button.y, &rx, &ry)) {
-            uint8_t b = ev->button.button == SDL_BUTTON_RIGHT  ? 3 :
-                        ev->button.button == SDL_BUTTON_MIDDLE ? 2 : 1;
-            send_input(ctx, MD_INPUT_EV_BUTTON, b, rx, ry, NULL, 0);
+static void emit_viewer_input(void *user, uint8_t kind, uint8_t button,
+                              int16_t x, int16_t y, const char *name) {
+    send_input(user, kind, button, x, y, name, name ? (uint16_t)strlen(name) : 0);
+}
+
+static void release_viewer_input(ClientCtx *ctx, bool mouse, bool keys) {
+    md_viewer_input_release(&ctx->viewer_input, mouse, keys, emit_viewer_input, ctx);
+}
+
+/* Overlay capture and local shortcuts must not swallow a remote up. */
+static void overlay_event_forward(void *event, void *userdata) {
+    ClientCtx *ctx = userdata;
+    const SDL_Event *ev = event;
+    bool local = md_overlay_handle_sdl_event(ctx->overlay, event);
+    unsigned mods = 0;
+    if (ev->type == SDL_KEYUP || ev->type == SDL_KEYDOWN) {
+        unsigned key = ev->key.keysym.scancode;
+        if (key < SDL_NUM_SCANCODES) {
+            if (ev->type == SDL_KEYUP || !ev->key.repeat) ctx->held_at_connect[key] = 0;
+            else if (ctx->held_at_connect[key]) return;
         }
-        break;
-    case SDL_MOUSEWHEEL:
-        if (md_overlay_wants_mouse(ctx->overlay)) return;
-        send_input(ctx, MD_INPUT_EV_WHEEL, 0,
-                   (int16_t)ev->wheel.x, (int16_t)ev->wheel.y, NULL, 0);
-        break;
-    case SDL_KEYDOWN: {
-        if (md_overlay_wants_keyboard(ctx->overlay)) return;
-        SDL_Keycode k = ev->key.keysym.sym;
-        if (k == SDLK_F1 || k == SDLK_ESCAPE) return;
-        char namebuf[2] = {0, 0};
-        const char *name = NULL;
-        if (k >= SDLK_a && k <= SDLK_z) { namebuf[0] = (char)k; name = namebuf; }
-        else if (k >= SDLK_0 && k <= SDLK_9) { namebuf[0] = (char)k; name = namebuf; }
-        else name = sdl_key_name(k);
-        if (!name) break;
-        /* Modifier bitmask: host rebuilds the key combo. Sending shift+"1"
-         * lets the host produce "!", shift+"a" -> "A", etc. */
-        uint8_t mods = 0;
+        if (local) {
+            if (ev->type == SDL_KEYDOWN && !ev->key.repeat)
+                release_viewer_input(ctx, true, true);
+            return;
+        }
         unsigned m = ev->key.keysym.mod;
         if (ctx->held_at_connect[SDL_SCANCODE_LCTRL]) m &= ~KMOD_LCTRL;
         if (ctx->held_at_connect[SDL_SCANCODE_RCTRL]) m &= ~KMOD_RCTRL;
@@ -1299,31 +1268,19 @@ static void forward_input_event(ClientCtx *ctx, const SDL_Event *ev) {
         if (ctx->held_at_connect[SDL_SCANCODE_RALT]) m &= ~KMOD_RALT;
         if (ctx->held_at_connect[SDL_SCANCODE_LGUI]) m &= ~KMOD_LGUI;
         if (ctx->held_at_connect[SDL_SCANCODE_RGUI]) m &= ~KMOD_RGUI;
-        if (m & KMOD_CTRL)  mods |= 1;
-        if (m & KMOD_SHIFT) mods |= 2;
-        if (m & KMOD_ALT)   mods |= 4;
-        if (m & KMOD_GUI)   mods |= 8;
-        send_input(ctx, MD_INPUT_EV_KEY, mods, 0, 0, name, (uint16_t)strlen(name));
-        break;
+        mods = !!(m & KMOD_CTRL) | (!!(m & KMOD_SHIFT) << 1) |
+               (!!(m & KMOD_ALT) << 2) | (!!(m & KMOD_GUI) << 3);
     }
-    default:
-        break;
-    }
-}
-
-/* Feed every SDL event to the overlay, then forward un-consumed input. */
-static void overlay_event_forward(void *event, void *userdata) {
-    ClientCtx *ctx = (ClientCtx *)userdata;
-    const SDL_Event *ev = event;
-    bool local = md_overlay_handle_sdl_event(ctx->overlay, event);
-    if (ev->type == SDL_KEYUP || ev->type == SDL_KEYDOWN) {
-        unsigned key = ev->key.keysym.scancode;
-        if (key < SDL_NUM_SCANCODES) {
-            if (ev->type == SDL_KEYUP || !ev->key.repeat) ctx->held_at_connect[key] = 0;
-            else if (ctx->held_at_connect[key]) local = true;
-        }
-    }
-    if (!local) forward_input_event(ctx, ev);
+    if (!ctx->stream || !(ctx->granted_caps & MD_CAP_INPUT)) return;
+    int16_t x = -1, y = -1;
+    if (ev->type == SDL_MOUSEMOTION)
+        map_to_remote(ctx, ev->motion.x, ev->motion.y, &x, &y);
+    else if (ev->type == SDL_MOUSEBUTTONDOWN || ev->type == SDL_MOUSEBUTTONUP)
+        map_to_remote(ctx, ev->button.x, ev->button.y, &x, &y);
+    md_viewer_input_event(&ctx->viewer_input, ev, ctx->input_edges,
+                          md_overlay_wants_mouse(ctx->overlay),
+                          md_overlay_wants_keyboard(ctx->overlay), x, y,
+                          mods, emit_viewer_input, ctx);
 }
 
 static json_t *read_quick_hosts(MdAccountBinding *owner, MdSignerCancel *cancel) {
@@ -1390,6 +1347,8 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
      * same back buffer is what stops the overlay leaving ghost trails. */
     md_renderer_begin_frame(ctx->renderer);
     md_overlay_new_frame(ctx->overlay);
+    release_viewer_input(ctx, md_overlay_wants_mouse(ctx->overlay),
+                              md_overlay_wants_keyboard(ctx->overlay));
     md_overlay_render(ctx->overlay, &overlay_stats);
     char output[32];
     if (stream && md_overlay_take_output(ctx->overlay,output) && (ctx->granted_caps & MD_CAP_MONITOR)) {
@@ -1414,6 +1373,7 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
 }
 
 static void reset_client_video(ClientCtx *ctx) {
+    ctx->viewer_input = (MdViewerInput){0};
     ctx->control_error[0]=0;
     md_clipboard_destroy(ctx->clipboard); ctx->clipboard=NULL;
     ctx->stream = NULL;
@@ -1438,6 +1398,7 @@ static bool client_select_host(ClientCtx *ctx, const char pin[65]) {
     memcpy(ctx->quick_target, pin, sizeof(ctx->quick_target));
     ctx->switch_requested = true;
     ctx->paused = true; /* stop any old-host reconnect countdown */
+    release_viewer_input(ctx, true, true);
     ctx->stream = NULL;
     return true;
 }
@@ -1462,6 +1423,7 @@ static void pump_client_ui(ClientCtx *ctx, MdStream *stream) {
         ctx->connection_status = "Disconnected by you";
         cancel_client_connect(ctx);
         close_quick_hosts(ctx);
+        release_viewer_input(ctx, true, true);
         ctx->stream = NULL; /* no input after explicit disconnect */
     } else if (action == MD_OVERLAY_RETRY && !ctx->connecting) {
         ctx->recovery.end_reason = MD_CLIENT_END_NONE;
@@ -2291,7 +2253,8 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             continue;
         }
         if (ctx.paused) {
-            launch_end_handoff(ctx.recovery.end_reason);
+            release_viewer_input(&ctx, true, true);
+    launch_end_handoff(ctx.recovery.end_reason);
             if (stream) {
                 md_stream_destroy(stream);
                 stream = NULL;
@@ -2528,6 +2491,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
                     ctx.granted_caps = grants.granted;
                     uint32_t lost = previous & ~grants.granted;
                     if (lost) fprintf(stderr, "client: live grants reduced to 0x%x\n", grants.granted);
+                    if (lost & MD_CAP_INPUT) ctx.viewer_input = (MdViewerInput){0};
                     if (lost & MD_CAP_CLIPBOARD) {
                         md_clipboard_destroy(ctx.clipboard);
                         ctx.clipboard = NULL;
@@ -2608,6 +2572,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
     }
 
     /* ── Shutdown ────────────────────────────────────────────── */
+    release_viewer_input(&ctx, true, true);
     launch_end_handoff(ctx.recovery.end_reason);
     printf("\nclient: shutting down...\n");
 

@@ -348,6 +348,7 @@ bool md_session_accept_matches_request(const MdSessionAccept *acc,
         strcmp(acc->request_id, req->request_id) == 0 &&
         acc->session_id[0] && strlen(acc->stream_token) == 64 &&
         (!acc->live_grants || req->live_grants) &&
+        (!acc->input_edges || (req->input_edges && (acc->granted & MD_CAP_INPUT))) &&
         acc->granted != 0 && (acc->granted & ~req->capabilities) == 0 &&
         (!acc->quality_present || md_quality_accepts(&req->quality,&acc->quality)) &&
         (acc->clipboard_directions & ~req->clipboard_directions)==0 &&
@@ -374,14 +375,14 @@ static int clipboard_read(const cJSON *root,uint8_t *out) {
     int d=cJSON_IsString(p) ? md_clipboard_directions_parse(p->valuestring) : -1;
     if (d<0) return -1; *out=(uint8_t)d; return 0;
 }
-static int read_live_grants(const cJSON *root, bool *live) {
+static int read_optional_flag(const cJSON *root, const char *name, bool *out) {
     const cJSON *value = NULL, *item;
     cJSON_ArrayForEach(item, root) {
-        if (!item->string || strcmp(item->string, "live_grants")) continue;
+        if (!item->string || strcmp(item->string, name)) continue;
         if (value || !cJSON_IsBool(item)) return -1;
         value = item;
     }
-    *live = cJSON_IsTrue(value);
+    *out = cJSON_IsTrue(value);
     return 0;
 }
 
@@ -395,6 +396,7 @@ char *md_session_request_to_json(const MdSessionRequest *req) {
 
     cJSON *caps_arr = NULL;
     char *json = NULL;
+    if (req->input_edges && !cJSON_AddBoolToObject(root, "input_edges", true)) goto fail;
     if (req->live_grants && !cJSON_AddBoolToObject(root, "live_grants", true)) goto fail;
     if (req->stream_tls && !cJSON_AddStringToObject(root, "stream_tls", "tls13-sha256"))
         goto fail;
@@ -469,7 +471,8 @@ int md_session_request_from_json(const char *json, MdSessionRequest *out) {
         return -1;
     }
 
-    if (read_live_grants(root, &out->live_grants) || clipboard_read(root,&out->clipboard_directions)) { cJSON_Delete(root); return -1; }
+    if (read_optional_flag(root, "live_grants", &out->live_grants) ||
+        read_optional_flag(root, "input_edges", &out->input_edges) || clipboard_read(root,&out->clipboard_directions)) { cJSON_Delete(root); return -1; }
     if (md_quality_read(root, &out->quality, &out->quality_present)) {
         cJSON_Delete(root); return -1;
     }
@@ -546,6 +549,7 @@ char *md_session_accept_to_json(const MdSessionAccept *acc) {
         !cJSON_AddStringToObject(root, "session_id", acc->session_id))
         goto fail;
 
+    if (acc->input_edges && !cJSON_AddBoolToObject(root, "input_edges", true)) goto fail;
     if (acc->live_grants && !cJSON_AddBoolToObject(root, "live_grants", true)) goto fail;
 
     if (acc->request_id[0] &&
@@ -620,7 +624,8 @@ int md_session_accept_from_json(const char *json, MdSessionAccept *out) {
     }
 
     if (md_session_outputs_read(root,&out->outputs,&out->outputs_present)) { cJSON_Delete(root); return -1; }
-    if (read_live_grants(root, &out->live_grants) || clipboard_read(root,&out->clipboard_directions)) { cJSON_Delete(root); return -1; }
+    if (read_optional_flag(root, "live_grants", &out->live_grants) ||
+        read_optional_flag(root, "input_edges", &out->input_edges) || clipboard_read(root,&out->clipboard_directions)) { cJSON_Delete(root); return -1; }
     /* tree_format (optional — defaults to JSON for backwards compat) */
     cJSON *tf = cJSON_GetObjectItem(root, "tree_format");
     if (cJSON_IsString(tf) && strcmp(tf->valuestring, "compact") == 0)

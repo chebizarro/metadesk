@@ -148,6 +148,7 @@ typedef struct {
     bool quality_present;
     uint32_t    capabilities;      /* bitwise OR of MdCapability */
     MdTreeFormat tree_format;
+    bool         input_edges;     /* optional raw input down/up */
     bool         live_grants;      /* optional v1 stream grant updates */
     bool         stream_tls;       /* supports pinned TLS 1.3 */
     char         fips_addr[128];   /* client's npub / FIPS addr  */
@@ -161,6 +162,7 @@ typedef struct {
 typedef struct {
     MdCaptureOutputs outputs;
     bool outputs_present;
+    bool input_edges;             /* echoed only with an INPUT grant */
     bool live_grants;              /* echoed only when requested */
     uint8_t clipboard_directions;
     MdQuality quality;

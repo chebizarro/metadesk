@@ -11,6 +11,7 @@ static uint64_t test_clock_ms(void);
 #include "../src/client/main.c"
 #undef main
 #include "md_test.h"
+#include "input.h"
 
 static const char *host_pk = "host-pinned-by-client";
 static ClientCtx *publishing_ctx;
@@ -323,6 +324,115 @@ done:
     md_stream_server_destroy(server);
 }
 
+typedef struct {
+    uint8_t kind[32], detail[32];
+    int16_t x[32];
+    char keys[32][16];
+    size_t n;
+} ViewerEvents;
+static void record_viewer(void *data, uint8_t kind, uint8_t detail,
+                          int16_t x, int16_t y, const char *name) {
+    (void)y;
+    ViewerEvents *r = data;
+    if (r->n >= sizeof(r->kind)) return;
+    size_t i = r->n++;
+    r->kind[i] = kind; r->detail[i] = detail; r->x[i] = x;
+    if (name) snprintf(r->keys[i], sizeof(r->keys[i]), "%s", name);
+}
+
+static void test_viewer_input(void) {
+    static const struct { SDL_Scancode code; const char *name; } map[] = {
+        {SDL_SCANCODE_MINUS,"-"}, {SDL_SCANCODE_EQUALS,"="},
+        {SDL_SCANCODE_LEFTBRACKET,"["}, {SDL_SCANCODE_RIGHTBRACKET,"]"},
+        {SDL_SCANCODE_BACKSLASH,"\\"}, {SDL_SCANCODE_SEMICOLON,";"},
+        {SDL_SCANCODE_APOSTROPHE,"'"}, {SDL_SCANCODE_GRAVE,"`"},
+        {SDL_SCANCODE_COMMA,","}, {SDL_SCANCODE_PERIOD,"."}, {SDL_SCANCODE_SLASH,"/"},
+        {SDL_SCANCODE_SPACE,"space"}, {SDL_SCANCODE_KP_ENTER,"kpenter"},
+        {SDL_SCANCODE_LCTRL,"lctrl"}, {SDL_SCANCODE_RCTRL,"rctrl"},
+        {SDL_SCANCODE_LSHIFT,"lshift"}, {SDL_SCANCODE_RSHIFT,"rshift"},
+        {SDL_SCANCODE_LALT,"lalt"}, {SDL_SCANCODE_RALT,"ralt"},
+        {SDL_SCANCODE_LGUI,"lsuper"}, {SDL_SCANCODE_RGUI,"rsuper"},
+    };
+    for (size_t i = 0; i < sizeof(map)/sizeof(*map); i++) {
+        const char *name = md_viewer_us_key(map[i].code);
+        MD_CHECK(name && !strcmp(name, map[i].name) && md_input_keysym_from_name(name));
+    }
+    for (int i = SDL_SCANCODE_A; i <= SDL_SCANCODE_Z; i++) {
+        const char *name = md_viewer_us_key((SDL_Scancode)i);
+        MD_CHECK(name && name[0] == 'a' + i - SDL_SCANCODE_A && !name[1]);
+    }
+    for (int i = SDL_SCANCODE_1; i <= SDL_SCANCODE_0; i++) {
+        const char *name = md_viewer_us_key((SDL_Scancode)i);
+        MD_CHECK(name && name[0] == "1234567890"[i - SDL_SCANCODE_1] && !name[1]);
+    }
+    for (int i = 0; i < SDL_NUM_SCANCODES; i++) {
+        const char *name = md_viewer_us_key((SDL_Scancode)i);
+        MD_CHECK(!name || md_input_keysym_from_name(name));
+    }
+    MD_CHECK(!md_viewer_us_key(SDL_SCANCODE_UNKNOWN));
+    MD_CHECK(!md_viewer_us_key(SDL_SCANCODE_F1) && !md_viewer_us_key(SDL_SCANCODE_ESCAPE));
+
+    MdViewerInput s = {0};
+    ViewerEvents r = {0};
+    SDL_Event key = {.key = {.type = SDL_KEYDOWN, .keysym.scancode = SDL_SCANCODE_LSHIFT}};
+    SDL_Event mouse = {.button = {.type = SDL_MOUSEBUTTONDOWN, .button = SDL_BUTTON_LEFT}};
+    SDL_Event motion = {.type = SDL_MOUSEMOTION};
+    SDL_Event leave = {.window = {.type = SDL_WINDOWEVENT, .event = SDL_WINDOWEVENT_LEAVE}};
+    SDL_Event focus = {.window = {.type = SDL_WINDOWEVENT, .event = SDL_WINDOWEVENT_FOCUS_LOST}};
+#define FEED(ev, edges, mb, kb, x, mods) \
+    md_viewer_input_event(&s, &(ev), edges, mb, kb, x, x, mods, record_viewer, &r)
+    FEED(key, true, false, false, -1, 0);
+    FEED(mouse, true, false, false, 12, 0);
+    FEED(motion, true, false, false, 22, 0);
+    FEED(leave, true, false, false, -1, 0);
+    FEED(focus, true, false, false, -1, 0);
+    key.key.repeat = 1;
+    FEED(key, true, false, false, -1, 0); /* repeat after focus loss */
+    mouse.type = SDL_MOUSEBUTTONUP;
+    FEED(mouse, true, false, false, 98, 0); /* orphan up */
+    const uint8_t drag[] = {MD_INPUT_EV_KEY_DOWN, MD_INPUT_EV_BUTTON_DOWN,
+        MD_INPUT_EV_MOVE, MD_INPUT_EV_BUTTON_UP, MD_INPUT_EV_KEY_UP};
+    MD_CHECK(r.n == sizeof(drag) && !memcmp(r.kind, drag, sizeof(drag)));
+    MD_CHECK(r.x[3] == -1 && !strcmp(r.keys[0], "lshift") && !strcmp(r.keys[4], "lshift"));
+    mouse.type = SDL_MOUSEBUTTONDOWN;
+    FEED(mouse, true, false, false, 30, 0);
+    FEED(motion, true, true, false, 44, 0); /* overlay capture cancels pointer */
+    MD_CHECK(r.n == 7 && r.kind[6] == MD_INPUT_EV_BUTTON_UP && r.x[6] == -1);
+    key.key.repeat = 0;
+    key.key.keysym.scancode = SDL_SCANCODE_MINUS;
+    key.key.keysym.sym = SDLK_MINUS;
+    FEED(key, true, false, false, -1, 0);
+    FEED(motion, true, false, true, -1, 0); /* overlay takes keyboard */
+    MD_CHECK(r.n == 9 && r.kind[8] == MD_INPUT_EV_KEY_UP && !strcmp(r.keys[8], "-"));
+
+    r.n = 0;
+    FEED(mouse, false, false, false, 34, 0);
+    mouse.type = SDL_MOUSEBUTTONUP;
+    FEED(mouse, false, false, false, 35, 0);
+    FEED(key, false, false, false, -1, 2);
+    MD_CHECK(r.n == 2 && r.kind[0] == MD_INPUT_EV_BUTTON && r.kind[1] == MD_INPUT_EV_KEY);
+    MD_CHECK(r.detail[1] == 2 && !strcmp(r.keys[1], "-"));
+#undef FEED
+}
+
+static void test_wire_edges(void) {
+    for (uint8_t kind = MD_INPUT_EV_BUTTON_DOWN; kind <= MD_INPUT_EV_KEY_UP; kind++) {
+        const bool button = kind <= MD_INPUT_EV_BUTTON_UP;
+        uint8_t buf[MD_INPUT_EVENT_MAX_LEN];
+        size_t n = md_input_event_pack(buf, sizeof(buf), kind, button ? 3 : 0, -1, 511,
+                                       button ? NULL : "rctrl", button ? 0 : 5, 640, 480, 0x12345678);
+        uint8_t k, b; int16_t x, y; const char *text;
+        uint16_t len, w, h; uint32_t seq;
+        MD_CHECK(n == (button ? 16 : 21) && buf[0] == kind && buf[1] == (button ? 3 : 0) &&
+                 buf[2] == 255 && buf[3] == 255 && buf[n-4] == 0x78 && buf[n-1] == 0x12);
+        MD_CHECK(md_input_event_unpack(buf,n-1,&k,&b,&x,&y,&text,&len,&w,&h,&seq) < 0);
+        MD_CHECK(!md_input_event_unpack(buf,n,&k,&b,&x,&y,&text,&len,&w,&h,&seq));
+        MD_CHECK(k == kind && b == (button ? 3 : 0) && x == -1 && y == 511 &&
+                 w == 640 && h == 480 && seq == 0x12345678);
+        MD_CHECK(button ? (text == NULL && len == 0) : (len == 5 && !memcmp(text,"rctrl",5)));
+    }
+}
+
 static void test_tls_acceptance_gate(void) {
     fake_ms = 100000;
     for (unsigned supported = 0; supported < 3; supported++) {
@@ -460,6 +570,8 @@ int main(int argc, char **argv) {
     test_tls_acceptance_gate();
     test_attempt_policy();
     test_input_grants();
+    test_viewer_input();
+    test_wire_edges();
     const char *reasons[] = {"capture_unavailable", "capture_no_frame", "desktop_locked",
                              "request_refused", "tls_required"};
     for (unsigned i = 0; i < sizeof(reasons) / sizeof(reasons[0]); i++) {

@@ -101,10 +101,38 @@ int test_action(MdAgent *a, const uint8_t *p, uint32_t n, char **update, bool *i
 }
 static int move_x, move_y;
 int test_move(MdInput *i, int x, int y) {
-    (void)i; move_x = x; move_y = y; input_calls++; return 0;
+    move_x = x; move_y = y; input_calls++;
+    return i && i->vtable && i->vtable->mouse_move ? i->vtable->mouse_move(i, x, y) : 0;
 }
 
 typedef struct { MdStream *peer, *host; } Pair;
+typedef struct {
+    int events[128];
+    unsigned len;
+} InputRecording;
+enum { REC_MOVE = 1000, REC_DOWN, REC_UP, REC_KEY_DOWN = 2000, REC_KEY_UP = 3000 };
+static int record_input(MdInput *input, int value) {
+    InputRecording *r = input->backend_data;
+    if (r && r->len < sizeof(r->events) / sizeof(r->events[0]))
+        r->events[r->len++] = value;
+    return 0;
+}
+static int record_move(MdInput *input, int x, int y) {
+    (void)x; (void)y;
+    return record_input(input, REC_MOVE);
+}
+static int record_button(MdInput *input, int button, int down) {
+    MD_CHECK(button == MD_MOUSE_LEFT);
+    return record_input(input, down ? REC_DOWN : REC_UP);
+}
+static int record_key(MdInput *input, uint32_t sym, int down) {
+    return record_input(input, (down ? REC_KEY_DOWN : REC_KEY_UP) + sym);
+}
+static const MdInputBackend record_backend = {
+    .mouse_move = record_move, .mouse_button = record_button, .key_event = record_key,
+};
+static MdInput empty_input; /* layout-only tests intercept MOVE above */
+
 static Pair pair(void) {
     MdStreamServer *srv = md_stream_server_create("::1", 0);
     MD_CHECK(srv);
@@ -163,7 +191,7 @@ static void closed(Pair p) {
 static const uint32_t test_pkt_seq = 1;
 static HostCtx context(MdSession *s) {
     HostCtx ctx = { .pending_req = {.stream_tls = true}, .tls_cert_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .session = s, .agent = (MdAgent *)(uintptr_t)1,
-                    .input = (MdInput *)(uintptr_t)1 };
+                    .input = &empty_input };
     host_capture_sync_init(&ctx.sync, NULL, NULL, NULL, &test_pkt_seq,
                            TEST_FRAME_W, TEST_FRAME_H, NULL);
     host_capture_sync_packet_sent(&ctx.sync,
@@ -273,6 +301,170 @@ static void test_candidate_and_second_client(void) {
     closed(replay); destroy_pair(replay);
     pthread_mutex_destroy(&ctx.client_mu);
 }
+static void dispatch_input(HostCtx *ctx, uint8_t kind, uint8_t button,
+                           int16_t x, const char *key, bool stale) {
+    uint8_t buf[MD_INPUT_EVENT_MAX_LEN];
+    MdPacketHeader hdr = {.type = MD_PKT_INPUT};
+    hdr.payload_len = md_input_event_pack(buf, sizeof(buf), kind, button, x, 10,
+        key, key ? (uint16_t)strlen(key) : 0, TEST_FRAME_W, TEST_FRAME_H, stale ? 3 : 0);
+    MD_CHECK(hdr.payload_len > 0);
+    handle_client_packet(ctx, &hdr, buf);
+}
+static void hold_input(HostCtx *ctx) {
+    dispatch_input(ctx, MD_INPUT_EV_KEY_DOWN, 0, 0, "lshift", false);
+    dispatch_input(ctx, MD_INPUT_EV_BUTTON_DOWN, 1, 10, NULL, false);
+}
+static void check_released(InputRecording *r) {
+    MD_CHECK(r->len >= 2 && r->events[r->len - 2] == REC_UP &&
+             r->events[r->len - 1] == REC_KEY_UP + 42);
+}
+
+static void test_input_edges(void) {
+    for (unsigned cause = 0; cause < 3; cause++) {
+        MdSession s;
+        MdSessionAccept acc = reserve(&s, MD_CAP_INPUT);
+        Pair p = pair();
+        HostCtx ctx = context(&s);
+        InputRecording r = {0};
+        MdInput input = {.vtable = &record_backend, .backend_data = &r};
+        ctx.input = &input;
+        pthread_mutex_init(&ctx.client_mu, NULL);
+        pthread_mutex_init(&ctx.input_mu, NULL);
+        ctx.sync.input_mu = &ctx.input_mu;
+        send_proof(p, &acc);
+        MD_CHECK(host_bind_candidate(&ctx, p.host) == 0);
+        ack(p, MD_CAP_INPUT);
+        ctx.client = p.host;
+        /* The old viewer gets exactly one click and stray edges are ignored. */
+        hold_input(&ctx);
+        MD_CHECK(r.len == 0);
+        dispatch_input(&ctx, MD_INPUT_EV_BUTTON, 1, 10, NULL, false);
+        dispatch_input(&ctx, MD_INPUT_EV_KEY, 0, 0, "-", false);
+        const int legacy[] = {REC_MOVE, REC_DOWN, REC_UP, REC_KEY_DOWN+12, REC_KEY_UP+12};
+        MD_CHECK(r.len == 5 && !memcmp(r.events, legacy, sizeof(legacy)));
+
+        ctx.input_edges = true;
+        r.len = 0;
+        hold_input(&ctx);
+        hold_input(&ctx); /* duplicate down must not re-inject or move */
+        dispatch_input(&ctx, MD_INPUT_EV_MOVE, 0, 20, NULL, false);
+        dispatch_input(&ctx, MD_INPUT_EV_MOVE, 0, 30, NULL, false);
+        dispatch_input(&ctx, MD_INPUT_EV_BUTTON_UP, 1, 40, NULL, true);
+        dispatch_input(&ctx, MD_INPUT_EV_BUTTON_UP, 1, 40, NULL, false);
+        dispatch_input(&ctx, MD_INPUT_EV_KEY_UP, 0, 0, "lshift", true);
+        const int drag[] = {REC_KEY_DOWN+42, REC_MOVE, REC_DOWN, REC_MOVE,
+                            REC_MOVE, REC_UP, REC_KEY_UP+42};
+        MD_CHECK(r.len == 7 && !memcmp(r.events, drag, sizeof(drag)));
+
+        r.len = 0;
+        hold_input(&ctx);
+        MdPacketHeader hdr; uint8_t *payload = NULL;
+        if (cause == 0) {
+            md_stream_close(p.peer);
+            MD_CHECK(md_stream_recv(p.host, &hdr, &payload, 1000) < 0);
+        } else if (cause == 1) {
+            g_running = 0; /* shutdown exits the serve loop with the socket still live */
+        } else {
+            MD_CHECK(md_stream_start_liveness(p.host) == 0);
+            MD_CHECK(md_stream_recv(p.host, &hdr, &payload, MD_SESSION_SILENCE_MS + 2000) < 0);
+            MD_CHECK(md_stream_silence_expired(p.host));
+        }
+        free(payload);
+        host_finish_client(&ctx, p.host);
+        check_released(&r);
+        MD_CHECK(r.len == 5 && !input.held_buttons[0] && !input.held_key_count);
+        g_running = 1;
+        md_stream_destroy(p.peer);
+        pthread_mutex_destroy(&ctx.input_mu);
+        pthread_mutex_destroy(&ctx.client_mu);
+    }
+}
+
+static uint32_t input_fixture_grant(const void *mask, const char *peer) {
+    (void)peer;
+    return *(const uint32_t *)mask;
+}
+
+static void test_input_grant_teardown(void) {
+    for (unsigned end = 0; end < 2; end++) {
+        uint32_t mask = MD_CAP_VIDEO | MD_CAP_INPUT;
+        MdNostrAclView policy = {.version = 1, .loaded = true, .policy = &mask,
+                                .grant = input_fixture_grant};
+        MdHostAccess access;
+        MD_CHECK(!md_host_access_init(&access));
+        md_host_access_project(&policy, &access);
+        MdSession s;
+        md_session_init(&s);
+        HostCtx ctx = context(&s);
+        ctx.access = &access;
+        ctx.input_edges = true;
+        InputRecording r = {0};
+        MdInput input = {.vtable = &record_backend, .backend_data = &r};
+        ctx.input = &input;
+        pthread_mutex_init(&ctx.client_mu, NULL);
+        pthread_mutex_init(&ctx.input_mu, NULL);
+        ctx.sync.input_mu = &ctx.input_mu;
+        const char *peer = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        MdSessionRequest *req = &ctx.pending_req;
+        req->capabilities = mask;
+        req->live_grants = true;
+        MD_CHECK(!md_session_request_prepare(req, time(NULL), 30));
+        MD_CHECK(md_host_access_auto(&access, peer, req, mask, time(NULL)) == MD_HOST_ADMISSION_RESERVED);
+        MD_CHECK(!md_session_request(&s, peer, mask, MD_TREE_FORMAT_COMPACT));
+        MD_CHECK(!md_session_accept(&s, "negotiated-id", mask));
+        MdSessionAccept acc;
+        MD_CHECK(md_host_access_prepare(&access, req->request_id, &s, &acc, true));
+        char *proof = md_session_bind_to_json(&acc);
+        MD_CHECK(proof && md_host_access_bound(&access, req->request_id, &s,
+                    (uint8_t *)proof, strlen(proof), true, UINT64_MAX));
+        free(proof);
+        /* Fixture transport has already exchanged a bind/ACK for the same
+         * ceiling; access above is a remembered, bound live-grants slot. */
+        MdSession fixture_session;
+        MdSessionAccept fixture_acc = reserve(&fixture_session, mask);
+        Pair p = pair();
+        send_proof(p, &fixture_acc);
+        MD_CHECK(!md_stream_accept_binding(p.host, &fixture_session));
+        ack(p, mask);
+        ctx.policy_stream = p.host;
+        MD_CHECK(!pthread_create(&ctx.policy_thread, NULL, host_watch_connection_policy, &ctx));
+        ctx.sync.packet_seq = &ctx.video_seq_end;
+        MD_CHECK(!host_start_writer(&ctx, p.host));
+        uint8_t video[] = {0, 0, 0, 1, 0x65};
+        MdEncodedPacket frame = {.data = video, .size = sizeof(video), .is_key = true,
+              .tag = host_frame_tag(ctx.control_epoch, host_capture_sync_frame_tag(&ctx.sync))};
+        on_encoded(&frame, &ctx);
+        MdPacketHeader hdr; uint8_t *payload = NULL;
+        MD_CHECK(!md_stream_recv(p.peer, &hdr, &payload, 1000) && hdr.type == MD_PKT_VIDEO_FRAME);
+        free(payload); payload = NULL;
+        hold_input(&ctx);
+        mask = end ? 0 : MD_CAP_VIDEO;
+        policy.version++;
+        md_host_access_project(&policy, &access);
+        MD_CHECK(!md_stream_recv(p.peer, &hdr, &payload, 1000) && hdr.type == MD_PKT_SESSION_STATE);
+        cJSON *state = cJSON_ParseWithLength((const char *)payload, hdr.payload_len);
+        MdSessionGrants grants = {0, MD_CAP_VIDEO | MD_CAP_INPUT};
+        MD_CHECK(md_session_grants_receive(state, true, s.session_id, &grants) ==
+                 (end ? MD_GRANTS_REVOKED : MD_GRANTS_REDUCED));
+        cJSON_Delete(state);
+        free(payload);
+        pthread_mutex_lock(&ctx.input_mu);
+        check_released(&r);
+        MD_CHECK(r.len == 5 && !input.held_buttons[0] && !input.held_key_count);
+        pthread_mutex_unlock(&ctx.input_mu);
+        if (!end) {
+            hold_input(&ctx); /* in-flight after narrowing, not injected */
+            MD_CHECK(md_stream_is_connected(p.host));
+        }
+        host_finish_client(&ctx, p.host);
+        MD_CHECK(r.len == 5);
+        md_stream_destroy(p.peer);
+        pthread_mutex_destroy(&ctx.input_mu);
+        pthread_mutex_destroy(&ctx.client_mu);
+        md_host_access_destroy(&access);
+    }
+}
+
 static void test_unbound_dispatch(void) {
     for (unsigned action = 0; action < 2; action++) {
         MdSession s; reserve(&s, MD_CAP_VIDEO | MD_CAP_AGENT | MD_CAP_INPUT);
@@ -323,7 +515,7 @@ static void test_bad_proofs(void) {
     closed(wrong); destroy_pair(wrong);
 }
 static void test_denied_capabilities(void) {
-    for (unsigned action = 0; action < 2; action++) {
+    for (unsigned action = 0; action < 3; action++) {
         MdSession s;
         MdSessionAccept acc = reserve(&s, MD_CAP_AGENT); /* No video/input. */
         HostCtx ctx = context(&s);
@@ -338,9 +530,10 @@ static void test_denied_capabilities(void) {
         unsigned trees = tree_calls; host_send_initial_tree(&ctx);
         MD_CHECK(tree_calls == trees + 1);
         uint8_t input[MD_INPUT_EVENT_HDR_LEN + MD_INPUT_EVENT_TAG_LEN];
-        MD_CHECK(md_input_event_pack(input, sizeof(input), MD_INPUT_EV_MOVE, 0, 12, 34,
+        MD_CHECK(md_input_event_pack(input, sizeof(input),
+                                     action == 2 ? MD_INPUT_EV_BUTTON_DOWN : MD_INPUT_EV_MOVE, 1, 12, 34,
                                      NULL, 0, TEST_FRAME_W, TEST_FRAME_H, 0));
-        MdPacketHeader hdr = { .type = action ? MD_PKT_ACTION : MD_PKT_INPUT,
+        MdPacketHeader hdr = { .type = action == 1 ? MD_PKT_ACTION : MD_PKT_INPUT,
                                .payload_len = sizeof(input) };
         unsigned moves = input_calls, actions = action_calls;
         handle_client_packet(&ctx, &hdr, input);
@@ -513,18 +706,24 @@ static void test_attended_tls_revocation(void) {
         MdHostAccess access;
         MD_CHECK(md_host_access_init(&access) == 0);
         MdSession session; md_session_init(&session);
-        HostCtx ctx = {.session = &session, .access = &access};
+        HostCtx ctx = context(&session);
+        ctx.access = &access;
+        InputRecording r = {0};
+        MdInput input = {.vtable = &record_backend, .backend_data = &r};
+        ctx.input = &input;
+        pthread_mutex_init(&ctx.input_mu, NULL);
+        ctx.sync.input_mu = &ctx.input_mu;
         pthread_mutex_init(&ctx.client_mu, NULL);
         ctx.session_req_ch = go_channel_create(1);
         const char *peer = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
         MdSessionRequest request = {.capabilities = MD_CAP_VIDEO | MD_CAP_INPUT,
-                                    .tree_format = MD_TREE_FORMAT_COMPACT};
+                                    .tree_format = MD_TREE_FORMAT_COMPACT, .input_edges = true};
         MD_CHECK(md_session_request_prepare(&request, time(NULL), 60) == 0);
         MD_CHECK(md_host_access_enqueue(&access, peer, &request, time(NULL)) == 0);
         MdHostAccessSnapshot v;
         md_host_access_snapshot(&access, time(NULL), &v);
         MD_CHECK(md_host_access_decide(&access, v.generation, v.revision,
-            request.request_id, true, false, MD_CAP_VIDEO, MD_HOST_ACCESS_CAPS,
+            request.request_id, true, false, MD_CAP_VIDEO | MD_CAP_INPUT, MD_HOST_ACCESS_CAPS,
             time(NULL), NULL) == 0);
         MD_CHECK(host_has_request(&ctx) && ctx.grant_source == MD_HOST_GRANT_ONCE);
         ctx.pending_req.stream_tls = false;
@@ -535,11 +734,11 @@ static void test_attended_tls_revocation(void) {
         MdStreamServer *server = md_stream_server_create_tls("::1", 0, &tls);
         MD_CHECK(server);
         MD_CHECK(md_stream_server_tls_fingerprint(server, ctx.tls_cert_sha256) == 0);
-        MD_CHECK(host_accept_request(&ctx, NULL, "negotiated-id", true) == 0);
+        MD_CHECK(host_accept_request(&ctx, NULL, "negotiated-id", false) == 0);
         MD_CHECK(host_publish_session_accept(&ctx, NULL) == 0);
         MD_CHECK(!strcmp(published.tls_cert_sha256, ctx.tls_cert_sha256));
         MD_CHECK(!strcmp(published.request_id, request.request_id));
-        MD_CHECK(published.granted == MD_CAP_VIDEO && published.stream_token[0]);
+        MD_CHECK(published.input_edges && published.granted == (MD_CAP_VIDEO | MD_CAP_INPUT) && published.stream_token[0]);
         AttendedTlsAccept accept = {.server = server};
         pthread_t thread;
         MD_CHECK(pthread_create(&thread, NULL, attended_tls_accept, &accept) == 0);
@@ -549,9 +748,10 @@ static void test_attended_tls_revocation(void) {
         MD_CHECK(p.peer && p.host && md_stream_is_tls(p.peer) && md_stream_is_tls(p.host));
         send_proof(p, &published); /* only after the pinned handshake above */
         MD_CHECK(host_bind_candidate(&ctx, p.host) == 0);
-        ack(p, MD_CAP_VIDEO);
+        ack(p, MD_CAP_VIDEO | MD_CAP_INPUT);
         MD_CHECK(!session.stream_token[0]);
         ctx.client = p.host;
+        hold_input(&ctx);
         if (cancel) {
             char json[128];
             snprintf(json, sizeof(json),
@@ -569,6 +769,8 @@ static void test_attended_tls_revocation(void) {
         handle_client_packet(&ctx, &hdr, NULL);
         closed(p);
         host_finish_client(&ctx, p.host);
+        check_released(&r);
+        MD_CHECK(r.len == 5);
         MD_CHECK(!ctx.client && session.state == MD_SESSION_IDLE && !session.stream_token[0]);
         md_host_access_snapshot(&access, time(NULL), &v);
         MD_CHECK(!v.occupied && !ctx.session_requested);
@@ -576,6 +778,7 @@ static void test_attended_tls_revocation(void) {
         md_stream_server_destroy(server);
         go_channel_close(ctx.session_req_ch); go_channel_unref(ctx.session_req_ch);
         pthread_mutex_destroy(&ctx.client_mu);
+        pthread_mutex_destroy(&ctx.input_mu);
         md_host_access_destroy(&access);
     }
 }
@@ -2233,6 +2436,8 @@ int main(int argc, char **argv) {
     test_agent_replacement_failure();
     test_candidate_and_second_client(); test_unbound_dispatch(); test_bad_proofs();
     test_attended_tls_revocation();
+    test_input_edges();
+    test_input_grant_teardown();
     test_legacy_tls_refusal();
     test_denied_capabilities(); test_late_publication(); test_expiry_and_strict_json();
     return md_test_report();

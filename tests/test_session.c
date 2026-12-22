@@ -779,7 +779,42 @@ static void test_live_grants(void) {
     free(json);
 }
 
+static void test_input_edge_negotiation(void) {
+    /* Legacy means no offer/echo, not a changed bind or packet version. */
+    for (unsigned pair = 0; pair < 4; pair++) {
+        bool new_viewer = pair & 1, new_host = pair & 2;
+        MdSessionRequest req = {.capabilities = MD_CAP_INPUT, .input_edges = new_viewer};
+        MD_CHECK(!md_session_request_prepare(&req, 100, 10));
+        char *json = md_session_request_to_json(&req);
+        MdSessionRequest received;
+        MD_CHECK(json && !md_session_request_from_json(json, &received));
+        free(json);
+        MD_CHECK(received.input_edges == new_viewer);
+        MdSessionAccept acc = {.session_id = "test", .granted = MD_CAP_INPUT,
+                               .input_edges = new_host && received.input_edges};
+        strcpy(acc.request_id, received.request_id);
+        memset(acc.stream_token, 'a', 64);
+        json = md_session_accept_to_json(&acc);
+        MdSessionAccept answer;
+        MD_CHECK(json && !md_session_accept_from_json(json, &answer));
+        free(json);
+        MD_CHECK(md_session_accept_matches_request(&answer, &req, 100));
+        MD_CHECK(answer.input_edges == (new_host && new_viewer));
+        answer.input_edges = true;
+        MD_CHECK(md_session_accept_matches_request(&answer, &req, 100) == new_viewer);
+        req.capabilities |= MD_CAP_VIDEO;
+        answer.granted = MD_CAP_VIDEO;
+        MD_CHECK(!md_session_accept_matches_request(&answer, &req, 100));
+    }
+    MdSessionRequest req;
+    MdSessionAccept acc;
+    MD_CHECK(md_session_request_from_json("{\"type\":\"session_request\",\"input_edges\":1}", &req) < 0);
+    MD_CHECK(md_session_accept_from_json("{\"type\":\"session_accept\",\"input_edges\":true,"
+                                         "\"input_edges\":false}", &acc) < 0);
+}
+
 int main(void) {
+    test_input_edge_negotiation();
     test_live_grants();
     test_tls_signaling();
     test_fips_node_field();
