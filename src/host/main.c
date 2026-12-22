@@ -1403,12 +1403,14 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
             break;
         }
         case MD_INPUT_EV_KEY_DOWN:
-        case MD_INPUT_EV_KEY_UP: {
+        case MD_INPUT_EV_KEY_UP:
+        case MD_INPUT_EV_KEY_REPEAT: {
             char key[32];
             if (button || !tlen || tlen >= sizeof(key) || memchr(text, 0, tlen)) break;
             memcpy(key, text, tlen);
             key[tlen] = 0;
-            rc = md_input_key_edge(ctx->input, key, kind == MD_INPUT_EV_KEY_DOWN);
+            rc = kind == MD_INPUT_EV_KEY_REPEAT ? md_input_key_repeat(ctx->input, key) :
+                 md_input_key_edge(ctx->input, key, kind == MD_INPUT_EV_KEY_DOWN);
             break;
         }
         case MD_INPUT_EV_WHEEL:

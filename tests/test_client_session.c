@@ -382,6 +382,8 @@ static void test_viewer_input(void) {
 #define FEED(ev, edges, mb, kb, x, mods) \
     md_viewer_input_event(&s, &(ev), edges, mb, kb, x, x, mods, record_viewer, &r)
     FEED(key, true, false, false, -1, 0);
+    key.key.repeat = 1;
+    FEED(key, true, false, false, -1, 0); /* held modifiers do not repeat */
     FEED(mouse, true, false, false, 12, 0);
     FEED(motion, true, false, false, 22, 0);
     FEED(leave, true, false, false, -1, 0);
@@ -402,8 +404,33 @@ static void test_viewer_input(void) {
     key.key.keysym.scancode = SDL_SCANCODE_MINUS;
     key.key.keysym.sym = SDLK_MINUS;
     FEED(key, true, false, false, -1, 0);
+    key.key.repeat = 1;
+    FEED(key, true, false, false, -1, 0);
+    FEED(key, true, false, false, -1, 0);
     FEED(motion, true, false, true, -1, 0); /* overlay takes keyboard */
-    MD_CHECK(r.n == 9 && r.kind[8] == MD_INPUT_EV_KEY_UP && !strcmp(r.keys[8], "-"));
+    FEED(key, true, false, false, -1, 0);
+    const uint8_t repeats[] = {MD_INPUT_EV_KEY_DOWN, MD_INPUT_EV_KEY_REPEAT,
+                               MD_INPUT_EV_KEY_REPEAT, MD_INPUT_EV_KEY_UP};
+    MD_CHECK(r.n == 7 + sizeof(repeats) && !memcmp(r.kind + 7, repeats, sizeof(repeats)));
+    for (unsigned i = 7; i < r.n; i++) MD_CHECK(!strcmp(r.keys[i], "-"));
+
+    r.n = 0;
+    key.key.repeat = 0;
+    FEED(key, true, false, false, -1, 0);
+    key.type = SDL_KEYUP;
+    FEED(key, true, false, false, -1, 0);
+    key.type = SDL_KEYDOWN;
+    key.key.repeat = 1;
+    FEED(key, true, false, false, -1, 0);
+    MD_CHECK(r.n == 2 && r.kind[1] == MD_INPUT_EV_KEY_UP);
+
+    r.n = 0;
+    key.key.repeat = 0;
+    FEED(key, true, false, false, -1, 0);
+    FEED(focus, true, false, false, -1, 0);
+    key.key.repeat = 1;
+    FEED(key, true, false, false, -1, 0);
+    MD_CHECK(r.n == 2 && r.kind[1] == MD_INPUT_EV_KEY_UP);
 
     r.n = 0;
     FEED(mouse, false, false, false, 34, 0);

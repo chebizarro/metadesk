@@ -5,7 +5,7 @@
  * (macOS) and host (Linux/Windows) agree regardless of struct padding.
  *
  * Payload layout (little-endian): an 8-byte fixed header, `text_len` bytes
- * of UTF-8 (key name for KEY/KEY_DOWN/KEY_UP, typed text for TEXT), then an 8-byte frame tag:
+ * of UTF-8 (key name for KEY/KEY_DOWN/KEY_UP/KEY_REPEAT, typed text for TEXT), then an 8-byte frame tag:
  *
  *   offset 0  u8   kind           (MdInputEventKind)
  *   offset 1  u8   button         (1=left 2=middle 3=right; legacy KEY modifier mask)
@@ -49,10 +49,11 @@ typedef enum {
     MD_INPUT_EV_BUTTON_UP   = 7,
     MD_INPUT_EV_KEY_DOWN    = 8,
     MD_INPUT_EV_KEY_UP      = 9,
+    MD_INPUT_EV_KEY_REPEAT  = 10, /* one repeat of an already held key */
 } MdInputEventKind;
 
 static inline int md_input_event_is_edge(uint8_t kind) {
-    return kind >= MD_INPUT_EV_BUTTON_DOWN && kind <= MD_INPUT_EV_KEY_UP;
+    return kind >= MD_INPUT_EV_BUTTON_DOWN && kind <= MD_INPUT_EV_KEY_REPEAT;
 }
 
 /* Serialize an input event into buf (must hold >= 16 + text_len bytes).

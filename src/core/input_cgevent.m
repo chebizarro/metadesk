@@ -309,7 +309,7 @@ static int cg_mouse_scroll(MdInputCtx *ctx, int dx, int dy) {
     return 0;
 }
 
-static int cg_key_event(MdInputCtx *ctx, uint32_t keysym, int pressed) {
+static int cg_post_key(MdInputCtx *ctx, uint32_t keysym, bool pressed, bool repeat) {
     CGEventState *st = ctx->backend_data;
     if (!st) return -1;
 
@@ -322,6 +322,7 @@ static int cg_key_event(MdInputCtx *ctx, uint32_t keysym, int pressed) {
     CGEventRef event = CGEventCreateKeyboardEvent(NULL, vk, pressed ? true : false);
     if (!event) return -1;
 
+    if (repeat) CGEventSetIntegerValueField(event, kCGKeyboardEventAutorepeat, 1);
     CGEventFlags flag = modifier_flag_for_keysym(keysym);
     if (flag) {
         st->modifiers[keysym] = !!pressed;
@@ -333,6 +334,14 @@ static int cg_key_event(MdInputCtx *ctx, uint32_t keysym, int pressed) {
     }
     cg_post_with_modifiers(st, event);
     return 0;
+}
+
+static int cg_key_event(MdInputCtx *ctx, uint32_t keysym, int pressed) {
+    return cg_post_key(ctx, keysym, !!pressed, false);
+}
+
+static int cg_key_repeat(MdInputCtx *ctx, uint32_t keysym) {
+    return cg_post_key(ctx, keysym, true, true);
 }
 
 static int cg_type_text(MdInputCtx *ctx, const char *utf8) {
@@ -387,6 +396,7 @@ static const MdInputBackend cgevent_backend = {
     .key_event    = cg_key_event,
     .type_text    = cg_type_text,
     .destroy      = cg_destroy,
+    .key_repeat   = cg_key_repeat,
 };
 
 const MdInputBackend *md_input_backend_create(void) {

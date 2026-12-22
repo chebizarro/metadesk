@@ -3,6 +3,7 @@
  * Tests for session JSON serialization and state machine.
  */
 #include "session.h"
+#include "input_event.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -779,6 +780,25 @@ static void test_live_grants(void) {
     free(json);
 }
 
+static void test_repeat_wire_extension(void) {
+    /* Preserve the old edge IDs and add a distinct kind in the same envelope. */
+    MD_CHECK(MD_INPUT_EV_KEY_DOWN == 8 && MD_INPUT_EV_KEY_UP == 9);
+    MD_CHECK(MD_INPUT_EV_KEY_REPEAT == 10 && md_input_event_is_edge(10));
+    uint8_t body[MD_INPUT_EVENT_MAX_LEN];
+    size_t n = md_input_event_pack(body, sizeof(body), MD_INPUT_EV_KEY_REPEAT,
+                                  0, 0, 0, "backspace", 9, 0, 0, 0);
+    uint8_t kind, detail;
+    int16_t x, y;
+    const char *key;
+    uint16_t len, w, h;
+    uint32_t seq;
+    MD_CHECK(n == 25 && body[0] == 10);
+    MD_CHECK(!md_input_event_unpack(body, n, &kind, &detail, &x, &y,
+                                    &key, &len, &w, &h, &seq));
+    MD_CHECK(kind == 10 && !detail && !x && !y && len == 9 &&
+             !memcmp(key, "backspace", len) && !w && !h && !seq);
+}
+
 static void test_input_edge_negotiation(void) {
     /* Legacy means no offer/echo, not a changed bind or packet version. */
     for (unsigned pair = 0; pair < 4; pair++) {
@@ -815,6 +835,7 @@ static void test_input_edge_negotiation(void) {
 
 int main(void) {
     test_input_edge_negotiation();
+    test_repeat_wire_extension();
     test_live_grants();
     test_tls_signaling();
     test_fips_node_field();
