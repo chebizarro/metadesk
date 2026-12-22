@@ -34,6 +34,11 @@ curl -fsSL https://raw.githubusercontent.com/chebizarro/metadesk/master/install.
 
 To pass options, add them after `sh -s --`: `--dry-run` only says what it would do, `--portable` installs just the client without root on any Linux, `--manager` adds the graphical Manager on Linux (the `metadesk-manager` package on Ubuntu and Debian, a Flatpak elsewhere), `--version TAG` picks a release; `--help` lists the rest. Run it again to update. Downloads are checked against the release's `SHA256SUMS`. The packages are pre-releases and not signed. There is no Windows or Intel Mac package yet.
 
+**macOS Homebrew prerelease (Apple silicon):** Once the personal tap is
+published, see the [cask install and first-launch guide](packaging/homebrew/README.md).
+The ad-hoc apps are not notarized; Homebrew does not remove macOS approval
+requirements.
+
 ## Architecture
 
 ```

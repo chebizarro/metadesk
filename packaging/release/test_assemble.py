@@ -74,7 +74,8 @@ class AssemblyTest(unittest.TestCase):
         job.mkdir(parents=True)
         self.output = root / 'assets'
         for platform, arch in assemble.MATRIX:
-            name = f'{platform}-{arch}.fixture'
+            name = ('Metadesk-v0.1.0-alpha.1-macos-arm64-adhoc.dmg' if platform == 'dmg'
+                    else f'{platform}-{arch}.fixture')
             (job / name).write_bytes(b'binary fixture')
             libraries = {f'{dll}.so.0': {'sha256': 'b' * 64} for dll in source_offers.FFMPEG}
             inventory = {'libraries': libraries}
@@ -118,7 +119,7 @@ class AssemblyTest(unittest.TestCase):
                 inventory['runtime'] = runtime_tree | {'sha256': 'c' * 64, 'license': 'fixture'}
             (job / (name + '.json')).write_text(json.dumps(dict(
                 asset=name, platform=platform, arch=arch, revision=self.commit, nostrc=self.nostrc,
-                signing='unsigned', inventory=inventory)))
+                signing='ad-hoc' if platform == 'dmg' else 'unsigned', inventory=inventory)))
             if platform in assemble.NATIVE:
                 continue
             receipt = job / (name + '.ffmpeg')
@@ -148,17 +149,23 @@ class AssemblyTest(unittest.TestCase):
         bom = json.loads((self.output / 'metadesk.cdx.json').read_text())
         self.assertEqual(bom['bomFormat'], 'CycloneDX')
         self.assertEqual(sum(c['type'] == 'application' for c in bom['components']), 21)
-        dmg = next(c for c in bom['components'] if c['name'].startswith('dmg-'))
+        dmg = next(c for c in bom['components'] if c['name'].endswith('.dmg'))
         manager = next(c for c in dmg['components'] if c['name'] == 'Metadesk Manager.app')
         self.assertEqual(manager['components'][0]['hashes'][0]['content'], 'b' * 64)
         manifest = json.loads((self.output / 'build-manifest.json').read_text())
         dmg_receipt = next(c for c in manifest if c['platform'] == 'dmg')
         self.assertIn('libavcodec.0.dylib', dmg_receipt['source_offers']['Metadesk Manager.app'])
         checks = (self.output / 'SHA256SUMS').read_text().splitlines()
-        self.assertEqual(len(checks), 35)
+        self.assertEqual(len(checks), 36)
         self.assertIn('\ntag=v0.1.0-alpha.1\n', (self.output / 'install.sh').read_text())
         self.assertIn('/download/v0.1.0-alpha.1/install.sh | sh', notes)
-        self.assertIn('dmg-arm64.fixture.closure-source.tar', notes)
+        self.assertIn('Metadesk-v0.1.0-alpha.1-macos-arm64-adhoc.dmg.closure-source.tar', notes)
+        cask = (self.output / 'metadesk.rb').read_text()
+        self.assertIn('version "0.1.0-alpha.1"', cask)
+        self.assertIn('https://github.com/owner/repo/releases/download/v#{version}/', cask)
+        self.assertIn('Metadesk-v#{version}-macos-arm64-adhoc.dmg', cask)
+        self.assertIn(f'sha256 "{assemble.sha(self.output / dmg_receipt["asset"])}"', cask)
+        self.assertTrue(any(row.endswith('  metadesk.rb') for row in checks))
         for row in checks:
             digest, name = row.split('  ', 1)
             self.assertEqual(assemble.sha(self.output / name), digest)
@@ -173,14 +180,14 @@ class AssemblyTest(unittest.TestCase):
         self.assertFalse((self.output / 'SHA256SUMS').exists())
 
     def test_missing_or_wrong_dmg_glib_source(self):
-        libintl = next(self.packages.glob('*/dmg-*.closure/proxy-libintl-*.tar'))
+        libintl = next(self.packages.glob('*/Metadesk-*.dmg.closure/proxy-libintl-*.tar'))
         # The right files minus one is not the source.
         (self.libintl / 'libintl.c').unlink()
         subprocess.run(['tar', '-cf', libintl, '-C', self.libintl, 'meson.build'], check=True)
         with self.assertRaisesRegex(ValueError, 'source of proxy-libintl does not match its pin'):
             assemble.assemble(self.packages, self.output)
         shutil.rmtree(self.output)
-        next(self.packages.glob('*/dmg-*.closure/glib-*')).unlink()
+        next(self.packages.glob('*/Metadesk-*.dmg.closure/glib-*')).unlink()
         with self.assertRaisesRegex(ValueError, 'missing corresponding source of glib'):
             assemble.assemble(self.packages, self.output)
         self.assertFalse((self.output / 'SHA256SUMS').exists())
@@ -195,7 +202,7 @@ class AssemblyTest(unittest.TestCase):
         self.assertFalse((self.output / 'SHA256SUMS').exists())
 
     def test_unclassified_manager_dylib(self):
-        path = next(self.packages.glob('*/dmg-*.json'))
+        path = next(self.packages.glob('*/Metadesk-*.dmg.json'))
         payload = json.loads(path.read_text())
         payload['inventory']['bundles']['Metadesk Manager.app']['private_libraries']['libunknown.dylib'] = {}
         path.write_text(json.dumps(payload))
@@ -204,13 +211,13 @@ class AssemblyTest(unittest.TestCase):
         self.assertFalse((self.output / 'SHA256SUMS').exists())
 
     def test_missing_manager_codec_receipt(self):
-        path = next(self.packages.glob('*/dmg-*.ffmpeg/records/codec-inventory.txt'))
+        path = next(self.packages.glob('*/Metadesk-*.dmg.ffmpeg/records/codec-inventory.txt'))
         path.write_text(path.read_text().split('Metadesk Manager.app')[0])
         with self.assertRaisesRegex(ValueError, 'missing runtime codec verification for both DMG apps'):
             assemble.assemble(self.packages, self.output)
 
     def test_unexpected_top_level_dmg_inventory_key(self):
-        path = next(self.packages.glob('*/dmg-*.json'))
+        path = next(self.packages.glob('*/Metadesk-*.dmg.json'))
         payload = json.loads(path.read_text())
         payload['inventory']['private_libraries'] = {'libunknown.dylib': {}}
         path.write_text(json.dumps(payload))
@@ -219,7 +226,7 @@ class AssemblyTest(unittest.TestCase):
         self.assertFalse((self.output / 'SHA256SUMS').exists())
 
     def test_missing_manager_inventory(self):
-        path = next(self.packages.glob('*/dmg-*.json'))
+        path = next(self.packages.glob('*/Metadesk-*.dmg.json'))
         payload = json.loads(path.read_text())
         del payload['inventory']['bundles']['Metadesk Manager.app']
         path.write_text(json.dumps(payload))

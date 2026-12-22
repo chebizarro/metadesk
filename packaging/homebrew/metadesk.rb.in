@@ -1,0 +1,54 @@
+# frozen_string_literal: true
+
+cask "metadesk" do
+  version "@VERSION@"
+  sha256 "@SHA256@"
+
+  url "https://github.com/@REPO@/releases/download/v#{version}/Metadesk-v#{version}-macos-arm64@SUFFIX@.dmg"
+  name "Metadesk"
+  desc "Remote desktop sharing and control"
+  homepage "https://github.com/@REPO@"
+
+  livecheck do
+    url :url
+    regex(/^v(\d+\.\d+\.\d+(?:-[\da-z]+(?:\.[\da-z]+)*)?)$/i)
+    strategy :github_releases do |json, regex|
+      json.filter_map do |release|
+        next if release["draft"] || !release["prerelease"]
+
+        tag = release["tag_name"]
+        next unless release["assets"].any? { |asset| asset["name"] == "Metadesk-#{tag}-macos-arm64@SUFFIX@.dmg" }
+
+        tag[regex, 1]
+      end
+    end
+  end
+
+  depends_on arch: :arm64, macos: :ventura
+
+  app "Metadesk.app"
+  app "Metadesk Manager.app"
+  binary "#{appdir}/Metadesk.app/Contents/MacOS/metadesk-client"
+  binary "#{appdir}/Metadesk.app/Contents/MacOS/metadesk-host"
+
+  zap trash: [
+    "~/Library/Preferences/dev.metadesk.Manager.plist",
+    "~/Library/Preferences/dev.metadesk.Metadesk.plist",
+    "~/Library/Saved Application State/dev.metadesk.Manager.savedState",
+    "~/Library/Saved Application State/dev.metadesk.Metadesk.savedState",
+  ]
+
+  caveats <<~EOS
+    This is the Metadesk prerelease channel. @SIGNING@
+    If macOS blocks an app you trust, try opening that app from Finder, then
+    use System Settings > Privacy & Security > Open Anyway, if offered.
+
+    Open Metadesk Manager from Applications. Start the host in a logged-in
+    desktop session with metadesk-host and your usual relay/account settings
+    (see metadesk-host --help). This cask does not register a background agent.
+
+    Grant Screen Recording and Accessibility to the process macOS identifies
+    for capture and control. Allow Local Network access if prompted and needed
+    for LAN peers or relays. Ad-hoc builds may need fresh approvals on upgrade.
+  EOS
+end
