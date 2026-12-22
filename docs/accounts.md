@@ -61,6 +61,44 @@ it externally and retry. Duplicate Secret Service items fail closed; remove the
 remote account and pair it again to recover. Removal deletes only
 Metadesk's remote credentials, not the remote signer's signing key.
 
+### Restore a remote signer after a restart
+
+Restore uses the existing client authorization and verifies the signer's live
+`get_public_key` reply against the pinned account. It does not replay
+`connect` or save enrollment tokens: [NIP-46](https://github.com/nostr-protocol/nips/blob/master/46.md#initiating-a-connection)
+treats the bunker link secret as single-use, and a client-initiated QR secret
+proves the *initial* response, not a new grant. Do not reuse an old link to
+recover an unattended host.
+
+- If signer relay setup failed, check network connectivity and TLS trust. The
+  restore diagnostic lists configured relay origins; use the adjacent relay
+  transport logs for the concrete error. These are signer relays, not the
+  host/client signaling relays set with `--relay`.
+- If the signer could not be verified after setup, check the relay logs for
+  acceptance, rejection, or failure to publish. If the relay accepted the
+  event but no signer answered, bring the signer online on the saved relays.
+  If the signer refused the client, restore the original client grant on the
+  signer or pair again with a fresh link/QR. The pinned nostrc identity RPC
+  does not expose which of those failures occurred, and setup success by itself
+  does not prove a completed WebSocket handshake or positive relay OK.
+- If the signer returns a different account key, check the account selected
+  on the signer. Restore never adopts the returned key or falls back to a
+  different account.
+
+A restartable bunker must keep the same signer identity, relay configuration
+and authorization for the Metadesk **client transport public key**, which is
+not the host/user account key. With [nak bunker](https://github.com/fiatjaf/nak/blob/master/bunker.go),
+use a protected persistent profile (where supported) or provision that client
+public key with `--authorized-keys` (`-k`). Starting with a pairing secret alone
+does not restore the previously learned client grants. If the grant was lost
+and cannot be restored, pair again interactively after enabling persistence.
+[Amber](https://github.com/greenart7c3/Amber) stores application permissions
+and [nsec.app](https://github.com/nostrband/noauth) checks application approval;
+manage the grant in the signer rather than sending a startup pairing prompt.
+The nostrc bunker exposes authorization policy to its embedding application;
+keeping the transport key does not itself guarantee retaining policy across
+processes.
+
 For headless host admission policy and a fresh host/client walkthrough, see
 [Session access CLI](access.md). `access` always restores the saved host role.
 
@@ -142,6 +180,21 @@ restrictions and dynamic active-stream revocation are not yet implemented.
 The private restore fixture does not qualify relay AUTH, CLOSED/rejection/
 reconnect handling or the full desktop session boundary.
 
+**Signer restore protocol review:** Metadesk opens the existing persistent
+kind-24133 response subscription and does not add polling, a timed
+subscription close, or automatic pairing. The pinned nostrc implementation
+filters by recipient and recent timestamp, checks the expected sender, and
+correlates responses to the outstanding request. The RPC deadline bounds a
+failure, rather than establishing catch-up readiness. The
+[pinned client transport](https://github.com/chebizarro/nostrc/blob/7995024342139df84555304e4b27c585b51c56e8/nips/nip46/src/core/nip46_session.c)
+still checks late relay connections and publication backoff in wait slices,
+allows an OK-silent publish to proceed in case a valid response arrives, and
+does not surface client subscription CLOSED/AUTH or per-relay transport reasons
+through the identity API. A typed identity result needs to distinguish
+confirmed OK from missing OK, not merely expose the current timeout enum.
+No live NIP-11 capability or NIP-42 authentication claim is made for the
+restore transport.
+
 ## Tests
 
 `meson test -C build accounts account_cli` runs the core/memory store and CLI
@@ -150,7 +203,10 @@ bridge cancellation and process startup/override contracts in a temporary HOME.
 With `-Dsigner_nip46=true` it also starts a private loopback WebSocket relay and
 real nostrc bunker/client transports, restores saved pairing material from an
 in-memory credential store, validates a signed event and refuses a wrong-owner
-restore. The fixture uses only deterministic throwaway keys, observes REQ/EOSE
+restore. It also checks that a refused relay connection, an acknowledged
+request without a bunker, and refusal by a restarted bunker all fail closed.
+Restoring the same saved pairing succeeds once the fixture reauthorizes the
+same client. The fixture uses only deterministic throwaway keys, observes REQ/EOSE
 and OK, and removes all files/connections; it never reads an OS keyring. macOS also runs `account_keychain` against a file
 Keychain created in a unique private temporary directory with an isolated HOME.
 Item queries target only that file. The test reads the search list after

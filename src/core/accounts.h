@@ -87,13 +87,20 @@ int md_account_binding_decrypt(MdAccountBinding *, const char *peer, const char 
  * Direct keys must be supplied by an explicit integration via bind_role. */
 int md_accounts_connect_signer(MdSignerType, const char *pubkey,
     MdCredentialStore *, MdSigner **out);
+/* Optional diagnostics; only origins are copied (no paths or query tokens). */
+typedef struct { char relay_origins[1024]; } MdAccountRestoreDetail;
+int md_accounts_connect_signer_detail(MdSignerType, const char *pubkey,
+    MdCredentialStore *, MdSigner **out, MdAccountRestoreDetail *);
 /* Restore and verify the saved selection; NOT_FOUND means no selected role.
  * Any other failure must not fall back to another identity. */
 int md_accounts_restore_role(MdAccounts *, MdAccountRole, MdAccountBinding **out);
+int md_accounts_restore_role_detail(MdAccounts *, MdAccountRole, MdAccountBinding **out,
+    MdAccountRestoreDetail *);
 typedef struct {
     MdAccounts *accounts;
     MdCredentialStore *store;
     MdAccountBinding *binding;
+    MdAccountRestoreDetail detail;
 } MdAccountStartup;
 /* Default snapshot + OS store (no prompt or plaintext fallback). No selection
  * succeeds with binding=NULL. Explicit signer flags should bypass this. */

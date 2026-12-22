@@ -2177,8 +2177,11 @@ static int host_run(int argc, char **argv) {
     if (!explicit_signer) {
         int rc = md_account_startup_open(MD_ACCOUNT_HOST, &account);
         if (rc) {
-            fprintf(stderr, "ERROR: host account restore: %s\n", md_accounts_error_string(rc));
-            if (rc == MD_SIGNER_ERR_CONNECT || rc == MD_SIGNER_ERR_TIMEOUT ||
+            const char *origins = account.detail.relay_origins;
+            fprintf(stderr, "ERROR: host account restore: %s%s%s\n", md_accounts_error_string(rc),
+                    *origins ? "; signer relay origins: " : "", origins);
+            if (rc == MD_SIGNER_ERR_NIP46_RELAY_START || rc == MD_SIGNER_ERR_NIP46_UNVERIFIED ||
+                rc == MD_SIGNER_ERR_CONNECT || rc == MD_SIGNER_ERR_TIMEOUT ||
                 rc == MD_ACCOUNTS_BUSY || rc == MD_CREDENTIAL_UNAVAILABLE) return 1;
             return managed ? MD_HOST_EXIT_CONFIG : 1;
         }

@@ -12,11 +12,11 @@ CLIENT = sys.argv[1]
 KEY = 'ab' * 32
 SIGNER = 'cd' * 32
 NO_FIPS = dict(mode='', stun=[], config='')
-CONFIG = dict(v=3, address=KEY, pin=KEY, signer=SIGNER, route='127.0.0.1',
+CONFIG = dict(v=4, address=KEY, pin=KEY, signer=SIGNER, route='127.0.0.1',
               port=7700, caps=1, relays=['ws://127.0.0.1:1'], fips=NO_FIPS)
 MESH = dict(CONFIG, route='')  # a session over the mesh, where the FIPS preferences apply
-FAILED = b'\x6a'   # version 3 in the top three bits
-RESOLVE = b'\x61'
+FAILED = b'\x8a'   # version 4 in the top three bits
+RESOLVE = b'\x81'
 
 
 def frame(config):
@@ -56,7 +56,7 @@ with tempfile.TemporaryDirectory(prefix='md-launch-darwin-') as home:
     managed(env, frame(CONFIG), RESOLVE + FAILED, b'no usable display')
     managed(env, frame(dict(CONFIG, pin=SIGNER)), FAILED, bad)
     managed(env, frame(dict(CONFIG, address='127.0.0.1')), FAILED, bad)
-    for version in (1, 2, 4):
+    for version in (1, 2, 3, 5):
         managed(env, frame(dict(CONFIG, v=version)), FAILED, b'Manager and video client versions do not match')
     missing_fips = dict(CONFIG)
     del missing_fips['fips']

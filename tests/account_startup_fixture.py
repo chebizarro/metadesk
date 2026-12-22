@@ -288,7 +288,11 @@ def main():
         thread = threading.Thread(target=relay.serve_forever, daemon=True)
         thread.start()
         try:
-            subprocess.run([executable, *map(str, dirs), f"ws://127.0.0.1:{relay.server_address[1]}"], env=env, check=True, timeout=90)
+            with socket.socket() as unlistened:
+                unlistened.bind(("127.0.0.1", 0))
+                unreachable = f"ws://127.0.0.1:{unlistened.getsockname()[1]}"
+                subprocess.run([executable, *map(str, dirs), f"ws://127.0.0.1:{relay.server_address[1]}", unreachable],
+                               env=env, check=True, timeout=90)
             startup_contracts(host, client[0] if client else None, home, env, nip5f)
             assert relay.reqs > 0 and relay.reqs == relay.eoses
             print(f"Private relay: {relay.reqs} REQ/EOSE, {relay.oks} acknowledged EVENT; fixture removed")

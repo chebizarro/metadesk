@@ -145,6 +145,10 @@ const char *md_managed_launch_apply_fips(MdManagedLaunch *c, const char *mode,
     return NULL;
 }
 
+bool md_managed_launch_signer_failed(MdLaunchMessage msg) {
+    return msg >= MD_LAUNCH_SIGNER_RELAY_START && msg <= MD_LAUNCH_SIGNER_KEY_CHANGED;
+}
+
 const char *md_managed_launch_status_text(MdLaunchMessage msg) {
     switch (msg) {
         case MD_LAUNCH_RETRYING: return "Retrying";
@@ -152,6 +156,9 @@ const char *md_managed_launch_status_text(MdLaunchMessage msg) {
         case MD_LAUNCH_REVOKED: return "The host removed access";
         case MD_LAUNCH_REFUSED: return "The host declined the connection";
         case MD_LAUNCH_FIPS_UNAVAILABLE: return "The FIPS route is unavailable";
+        case MD_LAUNCH_SIGNER_RELAY_START: return "Could not reach the signer relays. Check the network and TLS trust.";
+        case MD_LAUNCH_SIGNER_UNVERIFIED: return "Could not verify the signer. Bring it online on the saved relays, reauthorize this client, or pair again.";
+        case MD_LAUNCH_SIGNER_KEY_CHANGED: return "The signer identity differs from the pinned account. Check the selected account.";
         case MD_LAUNCH_VERSION_MISMATCH: return "The Manager and video client versions do not match. Install them together.";
         default: return NULL;
     }
@@ -256,12 +263,12 @@ bool md_managed_launch_read(int fd, MdManagedLaunch *out) {
 }
 
 bool md_managed_launch_message_write(int fd, MdLaunchMessage msg) {
-    if (msg < MD_LAUNCH_RESOLVE || msg > MD_LAUNCH_FIPS_UNAVAILABLE) return false;
+    if (msg < MD_LAUNCH_RESOLVE || msg > MD_LAUNCH_SIGNER_KEY_CHANGED) return false;
 #ifdef __linux__
     unsigned char wire[] = {MD_MANAGED_LAUNCH_VERSION, (unsigned char)msg};
     return send_packet(fd, wire, sizeof(wire));
 #else
-    _Static_assert(MD_MANAGED_LAUNCH_VERSION <= 7 && MD_LAUNCH_FIPS_UNAVAILABLE <= 31,
+    _Static_assert(MD_MANAGED_LAUNCH_VERSION <= 7 && MD_LAUNCH_SIGNER_KEY_CHANGED <= 31,
                    "managed launch message no longer fits in one byte");
     unsigned char wire = (MD_MANAGED_LAUNCH_VERSION << 5) | (unsigned char)msg;
     ssize_t n;
@@ -288,7 +295,7 @@ int md_managed_launch_message_read(int fd, MdLaunchMessage *out, bool nonblockin
         errno = EPROTONOSUPPORT;
         return -1;
     }
-    if (message < MD_LAUNCH_RESOLVE || message > MD_LAUNCH_FIPS_UNAVAILABLE) {
+    if (message < MD_LAUNCH_RESOLVE || message > MD_LAUNCH_SIGNER_KEY_CHANGED) {
         errno = EPROTO;
         return -1;
     }

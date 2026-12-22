@@ -64,6 +64,8 @@ typedef enum {
     MD_SIGNER_ERR_NO_KEY     = -8,  /* no key available in backend       */
     MD_SIGNER_ERR_KEY_CHANGED = -9, /* live identity differs from pin    */
     MD_SIGNER_ERR_CANCELLED  = -10, /* signer has been shut down         */
+    MD_SIGNER_ERR_NIP46_RELAY_START = -11, /* signer response transport did not start */
+    MD_SIGNER_ERR_NIP46_UNVERIFIED = -12,  /* transport started; identity RPC failed */
 } MdSignerError;
 
 /* ── Vtable (operation dispatch) ─────────────────────────────── */

@@ -631,7 +631,7 @@ static void launch_progress(MdLaunchMessage msg, gpointer data) {
     gtk_button_set_label(p->launch_cancel, disconnect ? "_Disconnect" : "_Cancel Connection");
     gtk_widget_set_visible(GTK_WIDGET(p->launch_cancel), disconnect || msg < MD_LAUNCH_FAILED);
     if (msg > 0 && msg < MD_LAUNCH_CONNECTED) p->phase = msg;
-    if (msg == MD_LAUNCH_CONNECTED || msg == MD_LAUNCH_FAILED) {
+    if (msg == MD_LAUNCH_CONNECTED || msg == MD_LAUNCH_FAILED || md_managed_launch_signer_failed(msg)) {
         static const MdRecentOutcome outcomes[] = {MD_RECENT_RESOLVE, MD_RECENT_RESOLVE, MD_RECENT_SIGNER,
             MD_RECENT_RELAY, MD_RECENT_FIPS, MD_RECENT_NEGOTIATION, MD_RECENT_FIPS, MD_RECENT_BIND, MD_RECENT_MEDIA};
         Job *j = g_new0(Job, 1);

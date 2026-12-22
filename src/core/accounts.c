@@ -399,6 +399,11 @@ int md_accounts_open_snapshot(const char *dir, MdCredentialStore *store, MdAccou
     return 0;
 }
 int md_accounts_restore_role(MdAccounts *a, MdAccountRole role, MdAccountBinding **out) {
+    return md_accounts_restore_role_detail(a, role, out, NULL);
+}
+int md_accounts_restore_role_detail(MdAccounts *a, MdAccountRole role, MdAccountBinding **out,
+    MdAccountRestoreDetail *detail) {
+    if (detail) *detail = (MdAccountRestoreDetail){0};
     if (!a || !out || !role_valid(role)) return MD_ACCOUNTS_INVALID;
     *out = NULL;
     const MdAccount *info = md_accounts_role(a, role);
@@ -406,7 +411,7 @@ int md_accounts_restore_role(MdAccounts *a, MdAccountRole role, MdAccountBinding
     MdSigner *s = NULL;
     int rc = md_accounts_bind_role(a, role, info->backend, info->pubkey, NULL);
     if (rc == MD_ACCOUNTS_NOT_READY) {
-        rc = md_accounts_connect_signer(info->backend, info->pubkey, a->store, &s);
+        rc = md_accounts_connect_signer_detail(info->backend, info->pubkey, a->store, &s, detail);
         if (!rc) rc = md_accounts_bind_role(a, role, info->backend, info->pubkey, s);
         md_signer_destroy(s);
     }
@@ -494,6 +499,8 @@ const char *md_accounts_error_string(int rc) {
     case MD_ACCOUNTS_UNSUPPORTED: return "operation is unsupported (snapshots cannot be saved)";
     case MD_ACCOUNTS_NOT_READY: return "role has no verified signer; supply or unlock its backend";
     case MD_ACCOUNTS_FIPS_KEY_MISMATCH: return "FIPS hosting refused: host-role pubkey differs from the FIPS node key";
+    case MD_SIGNER_ERR_NIP46_RELAY_START: return "could not open the signer relay connection; check network and TLS trust (see relay logs)";
+    case MD_SIGNER_ERR_NIP46_UNVERIFIED: return "could not verify the signer; see relay logs, bring the signer online on its saved relays, reauthorize this client, or pair again";
     case MD_SIGNER_ERR_KEY_CHANGED: return "signer identity differs from the pinned account; rebinding refused";
     case MD_SIGNER_ERR_CANCELLED: return "role generation revoked";
     default: return "signer connection or identity check failed";

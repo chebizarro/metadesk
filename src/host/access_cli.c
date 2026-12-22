@@ -72,10 +72,12 @@ int md_host_access_cli(int argc, char **argv) {
     MdAccountBinding *binding = NULL;
     MdNostr *nostr = NULL;
     int rc = md_accounts_open_snapshot(dir, store, &accounts);
-    if (!rc) rc = md_accounts_restore_role(accounts, MD_ACCOUNT_HOST, &binding);
+    MdAccountRestoreDetail detail = {0};
+    if (!rc) rc = md_accounts_restore_role_detail(accounts, MD_ACCOUNT_HOST, &binding, &detail);
     if (rc || !binding) {
-        fprintf(stderr, "access: host account restore: %s\n",
-                md_accounts_error_string(rc ? rc : MD_ACCOUNTS_NOT_FOUND));
+        fprintf(stderr, "access: host account restore: %s%s%s\n",
+                md_accounts_error_string(rc ? rc : MD_ACCOUNTS_NOT_FOUND),
+                detail.relay_origins[0] ? "; signer relay origins: " : "", detail.relay_origins);
         if (!rc) rc = MD_ACCOUNTS_NOT_FOUND;
         goto done;
     }

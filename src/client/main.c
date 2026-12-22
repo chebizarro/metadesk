@@ -141,9 +141,21 @@ static pthread_t launch_thread;
 static pthread_mutex_t launch_mu = PTHREAD_MUTEX_INITIALIZER;
 static bool launch_active, launch_cancelled, launch_cancel_reported, launch_thread_started;
 static atomic_bool launch_finished;
+static MdLaunchMessage launch_failure = MD_LAUNCH_FAILED;
 
 static void launch_status(MdLaunchMessage msg) {
     if (launch_fd >= 0 && !launch_finished) md_managed_launch_message_write(launch_fd, msg);
+}
+
+/* The main thread sends this outcome during finalization, after checking
+ * whether a Manager cancel already won. */
+static void launch_account_failure(int rc) {
+    switch (rc) {
+    case MD_SIGNER_ERR_NIP46_RELAY_START: launch_failure = MD_LAUNCH_SIGNER_RELAY_START; break;
+    case MD_SIGNER_ERR_NIP46_UNVERIFIED: launch_failure = MD_LAUNCH_SIGNER_UNVERIFIED; break;
+    case MD_SIGNER_ERR_KEY_CHANGED: launch_failure = MD_LAUNCH_SIGNER_KEY_CHANGED; break;
+    default: break;
+    }
 }
 
 static void *watch_launch(void *unused) {
@@ -221,6 +233,7 @@ static bool launch_open(const char *arg, MdManagedLaunch *launch) {
 }
 #else
 #define launch_status(msg) ((void)0)
+#define launch_account_failure(rc) ((void)0)
 #define launch_recovery_status(msg) ((void)0)
 #define launch_end_handoff(reason) ((void)0)
 #endif
@@ -2000,7 +2013,10 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
     if (!explicit_signer) {
         int rc = md_account_startup_open_pinned(MD_ACCOUNT_CLIENT, launch ? launch->signer : NULL, &account);
         if (rc) {
-            fprintf(stderr, "ERROR: client account restore: %s\n", md_accounts_error_string(rc));
+            const char *origins = account.detail.relay_origins;
+            fprintf(stderr, "ERROR: client account restore: %s%s%s\n", md_accounts_error_string(rc),
+                    *origins ? "; signer relay origins: " : "", origins);
+            launch_account_failure(rc);
             return 1;
         }
         if (managed && !account.binding) {
@@ -2638,7 +2654,7 @@ int main(int argc, char **argv) {
     if (launch) {
         pthread_mutex_lock(&launch_mu);
         if (!launch_active) {
-            if (!launch_cancel_reported) launch_status(launch_cancelled ? MD_LAUNCH_CANCELLED : MD_LAUNCH_FAILED);
+            if (!launch_cancel_reported) launch_status(launch_cancelled ? MD_LAUNCH_CANCELLED : launch_failure);
             status = 1;
         } else launch_status(MD_LAUNCH_ENDED);
         launch_finished = true;

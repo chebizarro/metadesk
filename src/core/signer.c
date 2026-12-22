@@ -320,7 +320,7 @@ static int nip46_get_pubkey(MdSigner *s, char **out) {
     char *pk = NULL;
     int ret = nostr_nip46_client_get_public_key_rpc(st->session, &pk);
     if (ret != 0 || !pk)
-        return MD_SIGNER_ERR_CONNECT;
+        return MD_SIGNER_ERR_NIP46_UNVERIFIED;
 
     *out = pk;
     return MD_SIGNER_OK;
