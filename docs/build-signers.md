@@ -4,7 +4,7 @@ All backends default to off. Enable any combination with
 `-Dsigner_nip46=true`, `-Dsigner_nip55l=true`, and `-Dsigner_nip5f=true`.
 No local pkg-config descriptors are needed for signer discovery.
 
-CI and packaging pin nostrc `799502434`. Installed SDK discovery requires
+CI and packaging pin nostrc `b5ce43a07`. Installed SDK discovery requires
 libnostr 2.6.0 or newer. Configure checks for the
 context-aware relay publish and unsigned NIP-17 relay-list APIs in addition to
 the APIs used by enabled signers. Use a dedicated developer tree or a single

@@ -130,14 +130,14 @@
     "name": "nostrc",
     "type": "git",
     "url": "https://github.com/chebizarro/nostrc.git",
-    "commit": "7995024342139df84555304e4b27c585b51c56e8",
+    "commit": "b5ce43a070a54c27bbf052685e1193518fc68197",
     "tree": "b60e9de9cc2e66e3abc8e7fef2bee34c9eeefbec"
   },
   {
     "name": "nostrc-fips",
     "type": "git",
     "url": "https://github.com/chebizarro/nostrc.git",
-    "commit": "7995024342139df84555304e4b27c585b51c56e8",
+    "commit": "b5ce43a070a54c27bbf052685e1193518fc68197",
     "tree": "b60e9de9cc2e66e3abc8e7fef2bee34c9eeefbec"
   }
 ]

@@ -1114,7 +1114,9 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
          * names none is behind a FIPS daemon, whose node carries the host
          * account's own key: the pinned identity this session was asked of. */
         const char *node = ctx->host_fips_node[0] ? ctx->host_fips_node : npub;
-        /* Meet that node, and only that one, over the rendezvous. */
+        /* Only the correlated, authenticated acceptance lets us add this
+         * node. Doing so before any dial also releases a fresh host offer
+         * that arrived over FIPS rendezvous ahead of the sealed acceptance. */
         int admitted = md_fips_embed_admit(g_fips_node, node);
         if (admitted) {
             fprintf(stderr, "ERROR: embedded FIPS node cannot admit the host's node: %s\n", strerror(admitted));
@@ -1144,6 +1146,9 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
     if (!stream) {
         if (embedded_rendezvous_failed(ctx)) return NULL;
         fprintf(stderr, "ERROR: %s connect failed\n", host ? "direct TCP" : "FIPS");
+        if (!host && g_fips_node)
+            fprintf(stderr, "  If NAT traversal is unavailable, use --fips-config with a static peer "
+                            "address reachable from this machine.\n");
         MdFipsRendezvous meeting;
         char text[320];
         MdFipsRendezvousState met = md_fips_embed_wait_rendezvous(g_fips_node, 0, &meeting);
@@ -2223,10 +2228,12 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
     if (launch && (!stream || !launch_handoff())) g_running = 0;
 #endif
     ctx.paused = !stream;
-    if (stream && g_running) printf("client: connected\n");
+    if (stream && g_running) {
+        printf("client: connected\n");
+        printf("client: receiving stream... (Ctrl+C to stop)\n\n");
+    }
 
     /* ── Main loop ───────────────────────────────────────────── */
-    printf("client: receiving stream... (Ctrl+C to stop)\n\n");
 
     uint32_t pkt_seq = 0;
     uint32_t last_stats_ms = md_stream_now_ms();
