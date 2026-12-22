@@ -5,13 +5,13 @@
  * (macOS) and host (Linux/Windows) agree regardless of struct padding.
  *
  * Payload layout (little-endian): an 8-byte fixed header, `text_len` bytes
- * of UTF-8 (key name for KEY, typed text for TEXT), then an 8-byte frame tag:
+ * of UTF-8 (key name for KEY/KEY_DOWN/KEY_UP, typed text for TEXT), then an 8-byte frame tag:
  *
  *   offset 0  u8   kind           (MdInputEventKind)
- *   offset 1  u8   button         (1=left 2=middle 3=right; 0 otherwise)
- *   offset 2  i16  x              MOVE/BUTTON: remote x;  WHEEL: dx
- *   offset 4  i16  y              MOVE/BUTTON: remote y;  WHEEL: dy
- *   offset 6  u16  text_len       trailing UTF-8 bytes (KEY name / TEXT)
+ *   offset 1  u8   button         (1=left 2=middle 3=right; legacy KEY modifier mask)
+ *   offset 2  i16  x              MOVE/BUTTON/BUTTON_DOWN/BUTTON_UP: remote x;  WHEEL: dx
+ *   offset 4  i16  y              MOVE/BUTTON/BUTTON_DOWN/BUTTON_UP: remote y;  WHEEL: dy
+ *   offset 6  u16  text_len       trailing UTF-8 bytes (key name / TEXT)
  *   offset 8  text_len bytes of UTF-8
  *   then      u16  frame_w        decoded frame the client mapped x/y onto:
  *             u16  frame_h        its size (0x0: no frame displayed) and the
@@ -45,7 +45,15 @@ typedef enum {
     MD_INPUT_EV_WHEEL  = 3,  /* scroll by (x=dx, y=dy)                  */
     MD_INPUT_EV_KEY    = 4,  /* single key by name (e.g. "Return")      */
     MD_INPUT_EV_TEXT   = 5,  /* type UTF-8 text                         */
+    MD_INPUT_EV_BUTTON_DOWN = 6,
+    MD_INPUT_EV_BUTTON_UP   = 7,
+    MD_INPUT_EV_KEY_DOWN    = 8,
+    MD_INPUT_EV_KEY_UP      = 9,
 } MdInputEventKind;
+
+static inline int md_input_event_is_edge(uint8_t kind) {
+    return kind >= MD_INPUT_EV_BUTTON_DOWN && kind <= MD_INPUT_EV_KEY_UP;
+}
 
 /* Serialize an input event into buf (must hold >= 16 + text_len bytes).
  * frame_w x frame_h and frame_pkt_seq describe the decoded frame (x, y)
@@ -58,7 +66,7 @@ static inline size_t md_input_event_pack(uint8_t *buf, size_t cap,
                                          uint16_t frame_w, uint16_t frame_h,
                                          uint32_t frame_pkt_seq)
 {
-    if (text_len > MD_INPUT_EVENT_MAX_TEXT)
+    if (text_len > MD_INPUT_EVENT_MAX_TEXT || (text_len && !text))
         return 0;
     const size_t total = (size_t)MD_INPUT_EVENT_HDR_LEN + text_len +
                          MD_INPUT_EVENT_TAG_LEN;

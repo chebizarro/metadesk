@@ -117,6 +117,8 @@ typedef struct {
 #endif
     MdNostr      *nostr;
     MdSession    *session;
+    bool input_edges;            /* negotiated per session, host thread only */
+    atomic_bool input_release_failed;
     MdHostAccess *access;
     bool attended;
     uint32_t supported_caps;
@@ -184,6 +186,7 @@ typedef struct {
 /* ── Bound connection writer and its producers ───────────────── */
 
 static void host_request_initial_frame(HostCtx *ctx);
+static void host_release_input(HostCtx *ctx);
 
 static HostSendPacket host_queue_pop(HostSendQueue *q) {
     HostSendPacket pkt = q->slots[q->head];
@@ -265,6 +268,7 @@ static void *host_write_packets(void *arg) {
         if (!update.grants.granted || update.grants.revision != sent_revision) {
             uint32_t seq = ctx->pkt_seq++;
             pthread_mutex_unlock(&ctx->client_mu);
+            if (!(update.grants.granted & MD_CAP_INPUT)) host_release_input(ctx);
             char *json = update.send_end ? md_session_end_json(ctx->session->session_id) :
                 md_session_grants_json(ctx->session->session_id, update.grants);
             int rc = json ? md_stream_send_until(client, MD_PKT_SESSION_STATE, seq,
@@ -343,6 +347,7 @@ static int host_start_writer(HostCtx *ctx, MdStream *client) {
 }
 
 static void host_stop_writer(HostCtx *ctx, MdStream *client) {
+    host_release_input(ctx);
     HostWriter *w = &ctx->writer;
     pthread_mutex_lock(&ctx->client_mu);
     if (ctx->client == client) {
@@ -464,6 +469,7 @@ static void host_rearm_request(HostCtx *ctx) {
     if (released) fprintf(stderr, "host: embedded FIPS node still answers the last client node: %s\n",
                           strerror(released));
     if (ctx->access) md_host_access_release(ctx->access, ctx->pending_req.request_id);
+    ctx->input_edges = false;
     ctx->approved_caps = 0;
     ctx->grant_source = MD_HOST_GRANT_NONE;
     memset(&ctx->pending_req, 0, sizeof(ctx->pending_req));
@@ -1040,6 +1046,8 @@ static int host_publish_session_accept(HostCtx *ctx, MdAccountBinding *owner) {
         (ctx->access && !md_host_access_valid(ctx->access,ctx->pending_req.request_id))) {
         OPENSSL_cleanse(acc.stream_token,sizeof(acc.stream_token)); return -1;
     }
+    acc.input_edges = ctx->input_edges = ctx->pending_req.input_edges &&
+        (acc.granted & MD_CAP_INPUT);
     acc.clipboard_directions=ctx->session->clipboard_directions;
     acc.quality = ctx->session->quality;
     acc.quality_present = ctx->session->quality_present;
@@ -1129,6 +1137,19 @@ static int host_commit_proof(MdSession *session, const uint8_t *proof, size_t le
     return host_binding_commit(&work) ? 0 : -1;
 }
 
+/* Called with no client_mu: capture maps points with input_mu -> client_mu.
+ * A native release failure fences further admissions; backend shutdown makes
+ * the final release attempt. No grant is needed to undo our own injections. */
+static void host_release_input(HostCtx *ctx) {
+    if (ctx->sync.input_mu) pthread_mutex_lock(ctx->sync.input_mu);
+    if (md_input_release_held(ctx->input) < 0) {
+        fprintf(stderr, "host: native input release failed; stopping host\n");
+        atomic_store(&ctx->input_release_failed, true);
+        g_running = 0;
+    }
+    if (ctx->sync.input_mu) pthread_mutex_unlock(ctx->sync.input_mu);
+}
+
 /* Projection broadcasts the access condition without touching the socket.
  * The watcher interrupts legacy/invalid candidates, including during proof
  * or ACK I/O. A bound opt-in removal instead lets the writer send after ACK. */
@@ -1138,6 +1159,7 @@ static void *host_watch_connection_policy(void *data) {
     uint64_t revision = 0;
     while (md_host_access_wait_grants(ctx->access, ctx->pending_req.request_id, revision,
                                       &ctx->policy_wait_done, &update)) {
+        if (!(update.grants.granted & MD_CAP_INPUT)) host_release_input(ctx);
         if (!update.grants.granted && !update.send_end) md_stream_close(ctx->policy_stream);
         pthread_mutex_lock(&ctx->client_mu);
         if (!(update.grants.granted & MD_CAP_MONITOR) && ctx->output_pending) {
@@ -1341,24 +1363,25 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
                                   &x, &y, &text, &tlen,
                                   &frame_w, &frame_h, &frame_pkt_seq) != 0)
             break;
-        /* Points are interpreted against the frame the client showed, which
-         * lags a resize by about one RTT (md-383x). */
+        bool edge = md_input_event_is_edge(kind);
+        if (edge && !ctx->input_edges) break;
+        if (edge && (kind == MD_INPUT_EV_BUTTON_DOWN || kind == MD_INPUT_EV_BUTTON_UP) &&
+            (button < 1 || button > 3 || tlen)) break;
+        /* Points are interpreted against the frame the client showed. A
+         * release must still run if the tag is stale or no point was shown. */
         int px = 0, py = 0;
+        bool point = false;
+        int rc = 0;
         if (ctx->sync.input_mu) pthread_mutex_lock(ctx->sync.input_mu);
-        if (kind == MD_INPUT_EV_MOVE || kind == MD_INPUT_EV_BUTTON) {
+        if (kind == MD_INPUT_EV_MOVE || kind == MD_INPUT_EV_BUTTON ||
+            kind == MD_INPUT_EV_BUTTON_DOWN || kind == MD_INPUT_EV_BUTTON_UP) {
             if (ctx->sync.geometry_mu) pthread_mutex_lock(ctx->sync.geometry_mu);
-            HostPointMap map = host_capture_sync_map_point(&ctx->sync, frame_w, frame_h,
-                                                           frame_pkt_seq, x, y, &px, &py);
+            point = host_capture_sync_map_point(&ctx->sync, frame_w, frame_h,
+                        frame_pkt_seq, x, y, &px, &py) != HOST_POINT_DROPPED;
             if (ctx->sync.geometry_mu) pthread_mutex_unlock(ctx->sync.geometry_mu);
-            if (map == HOST_POINT_DROPPED) {
-                if (ctx->sync.input_mu) pthread_mutex_unlock(ctx->sync.input_mu);
-                break;
-            }
+            if (!point && kind != MD_INPUT_EV_BUTTON_UP) goto input_done;
         }
-        if (!host_policy_permit(ctx, MD_CAP_INPUT)) {
-            if (ctx->sync.input_mu) pthread_mutex_unlock(ctx->sync.input_mu);
-            break;
-        }
+        if (!host_policy_permit(ctx, MD_CAP_INPUT)) goto input_done;
         switch (kind) {
         case MD_INPUT_EV_MOVE:
             md_input_mouse_move(ctx->input, px, py);
@@ -1368,6 +1391,24 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
              * uses 0=left, 1=right, 2=middle. */
             int mb = (button == 2) ? 2 : (button == 3) ? 1 : 0;
             md_input_click(ctx->input, px, py, mb);
+            break;
+        }
+        case MD_INPUT_EV_BUTTON_DOWN:
+        case MD_INPUT_EV_BUTTON_UP: {
+            const int mb = button == 2 ? MD_MOUSE_MIDDLE :
+                           button == 3 ? MD_MOUSE_RIGHT : MD_MOUSE_LEFT;
+            rc = kind == MD_INPUT_EV_BUTTON_DOWN ?
+                md_input_button_down(ctx->input, px, py, mb) :
+                md_input_button_up(ctx->input, mb, point, px, py);
+            break;
+        }
+        case MD_INPUT_EV_KEY_DOWN:
+        case MD_INPUT_EV_KEY_UP: {
+            char key[32];
+            if (button || !tlen || tlen >= sizeof(key) || memchr(text, 0, tlen)) break;
+            memcpy(key, text, tlen);
+            key[tlen] = 0;
+            rc = md_input_key_edge(ctx->input, key, kind == MD_INPUT_EV_KEY_DOWN);
             break;
         }
         case MD_INPUT_EV_WHEEL:
@@ -1401,7 +1442,13 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
         default:
             break;
         }
+input_done:
         if (ctx->sync.input_mu) pthread_mutex_unlock(ctx->sync.input_mu);
+        if (rc < 0) {
+            fprintf(stderr, "host: input edge injection failed; ending session\n");
+            host_release_input(ctx);
+            md_stream_close(ctx->client);
+        }
         break;
     }
 
@@ -3039,6 +3086,7 @@ signaling_ready:
         g_running = 0;
     }
 
+    if (atomic_load(&ctx.input_release_failed)) exit_status = 1;
     md_host_access_stop(&access);
     md_host_access_lifecycle(&access, managed, "stopping");
     md_host_lifecycle_event("stopping", 0);

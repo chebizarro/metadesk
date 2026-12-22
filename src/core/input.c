@@ -52,6 +52,8 @@ static const KeyNameEntry key_names[] = {
     { "alt",        0x0038 }, /* KEY_LEFTALT   */
     { "lalt",       0x0038 },
     { "ralt",       0x0064 }, /* KEY_RIGHTALT  */
+    { "lsuper",     0x007D },
+    { "rsuper",     0x007E },
     { "super",      0x007D }, /* KEY_LEFTMETA  */
     { "meta",       0x007D },
     { "win",        0x007D },
@@ -122,6 +124,30 @@ static const KeyNameEntry key_names[] = {
     { ".",            0x0034 },
     { "slash",        0x0035 }, /* KEY_SLASH      */
     { "/",            0x0035 },
+
+
+    /* Extended US keyboard */
+    { "kp0", 0x0052 },
+    { "kp1", 0x004F },
+    { "kp2", 0x0050 },
+    { "kp3", 0x0051 },
+    { "kp4", 0x004B },
+    { "kp5", 0x004C },
+    { "kp6", 0x004D },
+    { "kp7", 0x0047 },
+    { "kp8", 0x0048 },
+    { "kp9", 0x0049 },
+    { "kpdivide", 0x0062 },
+    { "kpmultiply", 0x0037 },
+    { "kpminus", 0x004A },
+    { "kpplus", 0x004E },
+    { "kpdecimal", 0x0053 },
+    { "kpenter", 0x0060 },
+    { "numlock", 0x0045 },
+    { "printscreen", 0x0063 },
+    { "scrolllock", 0x0046 },
+    { "pause", 0x0077 },
+    { "menu", 0x007F },
 
     { NULL, 0 }
 };
@@ -313,9 +339,66 @@ int md_input_mouse_move(MdInput *inp, int x, int y) {
     return inp->vtable->mouse_move(inp, x, y);
 }
 
+int md_input_button_down(MdInput *inp, int x, int y, int button) {
+    if (!inp || !inp->vtable || !inp->vtable->mouse_button || button < 0 || button > 2)
+        return -1;
+    if (inp->held_buttons[button]) return 0;
+    if (md_input_mouse_move(inp, x, y) < 0) return -1;
+    inp->held_buttons[button] = true;
+    return inp->vtable->mouse_button(inp, button, 1);
+}
+
+int md_input_button_up(MdInput *inp, int button, bool move, int x, int y) {
+    if (!inp || button < 0 || button > 2) return -1;
+    if (!inp->held_buttons[button]) return 0;
+    if (move) md_input_mouse_move(inp, x, y);
+    if (inp->vtable->mouse_button(inp, button, 0) < 0) return -1;
+    inp->held_buttons[button] = false;
+    return 0;
+}
+
+static unsigned held_key_index(const MdInput *inp, uint32_t sym) {
+    unsigned i = 0;
+    while (i < inp->held_key_count && inp->held_keys[i] != sym) i++;
+    return i;
+}
+
+static int release_key(MdInput *inp, unsigned i) {
+    if (inp->vtable->key_event(inp, inp->held_keys[i], 0) < 0) return -1;
+    inp->held_key_count--;
+    memmove(inp->held_keys + i, inp->held_keys + i + 1,
+            (inp->held_key_count - i) * sizeof(inp->held_keys[0]));
+    return 0;
+}
+
+int md_input_key_edge(MdInput *inp, const char *key, bool down) {
+    if (!inp || !inp->vtable || !inp->vtable->key_event) return -1;
+    uint32_t sym = md_input_keysym_from_name(key);
+    if (!sym) return 0;
+    unsigned i = held_key_index(inp, sym);
+    if (!down) return i == inp->held_key_count ? 0 : release_key(inp, i);
+    if (i != inp->held_key_count) return 0;
+    if (i >= sizeof(inp->held_keys) / sizeof(inp->held_keys[0])) return -1;
+    /* Record the attempted down too: a backend can fail after partially
+     * posting it (e.g. EV_KEY accepted but SYN_REPORT rejected). */
+    inp->held_keys[inp->held_key_count++] = (uint16_t)sym;
+    return inp->vtable->key_event(inp, sym, 1);
+}
+
+int md_input_release_held(MdInput *inp) {
+    if (!inp) return 0;
+    int rc = 0;
+    for (int b = 0; b < 3; b++)
+        if (md_input_button_up(inp, b, false, 0, 0) < 0) rc = -1;
+    for (unsigned i = inp->held_key_count; i > 0; i--)
+        if (release_key(inp, i - 1) < 0) rc = -1;
+    return rc;
+}
+
 int md_input_click(MdInput *inp, int x, int y, int button) {
     if (!inp || !inp->vtable || !inp->vtable->mouse_move ||
-        !inp->vtable->mouse_button)
+        !inp->vtable->mouse_button || button < 0 || button > 2 ||
+        inp->held_buttons[button])
         return -1;
 
     /* Move to position */
@@ -370,14 +453,16 @@ int md_input_key_combo(MdInput *inp, const char **keys, int key_count) {
 
     /* Press keys in order. If a press fails, release any keys that were
      * already pressed before reporting failure. */
+    uint32_t pressed[MD_INPUT_MAX_COMBO_KEYS];
     int pressed_count = 0;
     for (int i = 0; i < key_count; i++) {
+        if (held_key_index(inp, syms[i]) != inp->held_key_count) continue;
         if (inp->vtable->key_event(inp, syms[i], 1) < 0) {
             for (int j = pressed_count - 1; j >= 0; j--)
-                inp->vtable->key_event(inp, syms[j], 0);
+                inp->vtable->key_event(inp, pressed[j], 0);
             return -1;
         }
-        pressed_count++;
+        pressed[pressed_count++] = syms[i];
     }
 
     md_input_settle();
@@ -385,8 +470,8 @@ int md_input_key_combo(MdInput *inp, const char **keys, int key_count) {
     /* Release in reverse order. Keep releasing remaining keys even if one
      * release fails, then report the failure to the caller. */
     int ret = 0;
-    for (int i = key_count - 1; i >= 0; i--) {
-        if (inp->vtable->key_event(inp, syms[i], 0) < 0)
+    for (int i = pressed_count - 1; i >= 0; i--) {
+        if (inp->vtable->key_event(inp, pressed[i], 0) < 0)
             ret = -1;
     }
 
@@ -499,6 +584,8 @@ bool md_input_is_ready(const MdInput *inp) {
 
 void md_input_destroy(MdInput *inp) {
     if (!inp) return;
+    if (md_input_release_held(inp) < 0)
+        MD_LOG_E("could not release held input before backend shutdown");
     if (inp->vtable && inp->vtable->destroy)
         inp->vtable->destroy(inp);
     free(inp);

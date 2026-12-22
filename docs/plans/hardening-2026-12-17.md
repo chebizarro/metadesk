@@ -346,6 +346,7 @@ Owner decisions (2026-12-17): the deny is **per client**, and existing hosts kee
 
 | Change | New host, old client | Old host, new client |
 |---|---|---|
+| `input_edges` (optional, v1) | No offer, no echo; legacy combined clicks and key combos. | No echo; send only legacy combined clicks and key combos. |
 | `live_grants` (optional, v1) | Initial grant as today. A reduction disconnects the client cleanly. | Initial grant only. The client must not claim live enforcement. |
 | `busy` refusal reason | Old clients may ignore it and time out as today. | New clients treat the old generic refusal as "refused", not "busy". |
 | `session_end` reason | Sent only when `live_grants` was echoed. An old client gets a plain disconnect and keeps retrying. | Never sent; the client retries as today. |

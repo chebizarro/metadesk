@@ -297,25 +297,60 @@ The `sequence` of every host → client packet comes from one per-stream counter
 The human video client forwards mouse and keyboard input as a little-endian binary payload (`src/core/input_event.h`):
 
 ```
-offset 0   u8   kind        1 MOVE, 2 BUTTON (press + release), 3 WHEEL, 4 KEY, 5 TEXT
-offset 1   u8   button      BUTTON: 1 left, 2 middle, 3 right; KEY: modifier mask
-offset 2   i16  x           MOVE/BUTTON: frame x; WHEEL: dx
-offset 4   i16  y           MOVE/BUTTON: frame y; WHEEL: dy
-offset 6   u16  text_len    KEY name or TEXT bytes that follow (at most 256)
+offset 0   u8   kind        1 MOVE, 2 BUTTON (click), 3 WHEEL, 4 KEY (combo), 5 TEXT
+                            6 BUTTON_DOWN, 7 BUTTON_UP, 8 KEY_DOWN, 9 KEY_UP
+offset 1   u8   detail      buttons: 1 left, 2 middle, 3 right; legacy KEY: modifier mask
+offset 2   i16  x           MOVE/button events: frame x; WHEEL: dx
+offset 4   i16  y           MOVE/button events: frame y; WHEEL: dy
+offset 6   u16  text_len    key name or TEXT bytes that follow (at most 256)
 offset 8   text_len bytes of UTF-8
 then       u16  frame_w     the decoded frame the point was mapped onto:
            u16  frame_h     its size (0x0 when no frame is shown) and the
            u32  frame_seq   sequence of the video packet it was decoded from
 ```
 
-MOVE/BUTTON points are pixels of the decoded frame that is on screen. The 8-byte frame tag after the text lets the host interpret a point against that frame, even when the host has changed geometry since (§9.3, md-383x). The host ignores bytes after the tag; they are reserved for later fields.
+MOVE and button-event points are pixels of the decoded frame that is on screen. The 8-byte frame tag after the text lets the host interpret a point against that frame, even when the host has changed geometry since (§9.3, md-383x). The host ignores bytes after the tag; they are reserved for later fields.
 
 Compatibility: the tag was appended without a header `version` bump. The payload length tells the two forms apart, and a version bump would also break video for a mixed pair.
 
 - A host built before the tag parses the 8-byte header and the text, then ignores the trailing tag. It maps points as it always did.
 - A current host rejects a payload without the tag (`8 + text_len` bytes) and drops it, keys included. It does not guess the geometry of an untagged point.
 
-As with the stream binding (md-mrw, md-6ns), upgrade host and client together.
+The original frame-tag upgrade still requires compatible video/geometry peers.
+Held input is a separate, additive v1 extension:
+
+- The viewer offers optional boolean `input_edges: true` in its session
+  request. The host echoes true in the authenticated acceptance only if
+  offered and INPUT is granted. Missing/false means legacy; a viewer rejects
+  an unsolicited true or an echo without INPUT. Bind and ACK are unchanged.
+- Only when echoed does a viewer send button/key edges. A new viewer with
+  an old host sends one legacy click per mouse down and key combos with the
+  legacy modifier mask. An old viewer with a new host does the same. No
+  event is sent in both formats. The host ignores unnegotiated edge kinds
+  and applies the same INPUT authorization to every kind.
+- A button down maps its point as before. An up uses its point if it still
+  maps, otherwise releases at the current pointer location (the viewer can
+  send `(-1,-1)` for a positionless up). Orphan ups and duplicate downs
+  do nothing. Key edges use the key name, zero detail and no coordinates.
+  In edge mode the viewer sends physical US positions, including punctuation
+  and distinct left/right modifiers. F1 and Escape remain local controls.
+  SDL repeat downs are ignored: the host desktop's keyboard repeat, where
+  supported for injected keys, is authoritative; the protocol does not
+  synthesize repeat or turn it into taps. Legacy SDL repeats and the TEXT
+  operation are unchanged.
+- The viewer releases its pointer holds on window leave or overlay pointer
+  capture, and its key holds on overlay keyboard capture. Focus loss,
+  local overlay shortcuts, and deliberate disconnect release both. A held
+  key/button is not reasserted on focus return or reconnect. The host
+  releases buttons first, then keys in reverse press order on grant loss,
+  cancellation/revocation, disconnect, receive-silence expiry (6 seconds),
+  and shutdown. The reliable ordered stream carries every transition; no
+  separate input heartbeat is needed. The host stops admitting input if
+  its backend reports a teardown release failure.
+- Agent actions and MCP remain atomic, without new persistent primitives.
+  This keeps hold ownership tied to a live human stream, not to independent
+  RPC calls. An atomic combo does not release a key the viewer already holds;
+  a click on an already held button is refused.
 
 ### 3.2 Action Format (Agent → Host)
 

@@ -91,6 +91,12 @@ struct MdInputCtx {
     MdInputConfig         config;
     void                 *backend_data;  /* backend-private state */
     bool                  ready;
+    /* Human stream state, serialized with every injection/bounds change.
+     * Ordered so teardown drops buttons before modifiers, then keys in
+     * reverse press order. Atomic agent actions do not own these holds. */
+    bool                  held_buttons[3];
+    uint16_t              held_keys[128];
+    unsigned              held_key_count;
 };
 
 /* ── Factory ─────────────────────────────────────────────────── */
@@ -128,6 +134,12 @@ MdInput *md_input_create(const MdInputConfig *cfg);
 /* ── Mouse injection ─────────────────────────────────────────── */
 
 int md_input_mouse_move(MdInput *inp, int x, int y);
+/* Wire edge operations. A release must not depend on coordinates. */
+int md_input_button_down(MdInput *inp, int x, int y, int button);
+int md_input_button_up(MdInput *inp, int button, bool move, int x, int y);
+int md_input_key_edge(MdInput *inp, const char *key, bool down);
+int md_input_release_held(MdInput *inp);
+
 int md_input_click(MdInput *inp, int x, int y, int button);
 int md_input_dbl_click(MdInput *inp, int x, int y);
 int md_input_right_click(MdInput *inp, int x, int y);
