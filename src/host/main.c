@@ -37,6 +37,7 @@
 #include "host_mcp.h"
 #include "capture_sync.h"
 #include "md_time.h"
+#include "windows_ca.h"
 #include "host_access.h"
 #include "management_ipc.h"
 
@@ -3065,6 +3066,7 @@ signaling_ready:
 int main(int argc, char **argv) {
 #ifdef _WIN32
     if (argc == 2 && !strcmp(argv[1], "--managed-stop")) return md_host_lifecycle_stop();
+    if (!md_windows_ca_init()) return 1;
 #endif
     int status = host_run(argc, argv);
     /* Drain the process-wide network runtime before ExitProcess kills its
