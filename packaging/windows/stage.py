@@ -24,6 +24,20 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def stage_ca(repo, build, out):
+    ca = repo / 'packaging/macos/ca'
+    version = '2026-12-03'
+    filename = f'cacert-{version}.pem'
+    digest = 'e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12'
+    bundle = build / 'cacert.pem'
+    require(sha(ca / filename) == digest and sha(bundle) == digest, 'CA bundle SHA256 mismatch')
+    license_path = 'licenses/cacert-MPL-2.0.txt'
+    shutil.copy2(bundle, out / 'cacert.pem')
+    shutil.copy2(ca / 'MPL-2.0.txt', out / license_path)
+    return {'version': version, 'source': f'https://curl.se/ca/{filename}',
+            'sha256': digest, 'license': 'MPL-2.0', 'license_path': license_path}
+
+
 def check_ffmpeg(ff, repo):
     require((ff / 'profile.txt').read_text().strip() == 'windows', 'not Windows profile')
     require('License: LGPL version 2.1 or later' in (ff / 'configure.txt').read_text(), 'not LGPL')
@@ -63,6 +77,7 @@ def main():
     policy = json.loads((a.repo / 'packaging/windows/runtime-licenses.json').read_text())
     legal = out / 'licenses'
     legal.mkdir()
+    ca_bundle = stage_ca(a.repo, a.build, out)
     while queue:
         src = queue.pop(0)
         key = src.name.lower()
@@ -142,7 +157,7 @@ def main():
     (out / 'sources').mkdir()
     shutil.copy2(a.inputs / 'libidn2.tar.gz', out / 'sources/libidn2.tar.gz')
     (out / 'runtime-manifest.json').write_text(json.dumps({
-        'files': inventory, 'os_imports_not_bundled': sorted(systems), 'packages': packages,
+        'files': inventory, 'ca_bundle': ca_bundle, 'os_imports_not_bundled': sorted(systems), 'packages': packages,
         'ffmpeg_source_sha256': sha(out / 'ffmpeg-corresponding-source.tar.gz')}, indent=2) + '\n')
     print(f'Staged {len(inventory)} ARM64 PE files; {len(packages)} MSYS2 runtime packages')
 

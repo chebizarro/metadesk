@@ -553,3 +553,35 @@ mingw-w64-clang-aarch64-xvidcore 1.3.7-5
 mingw-w64-clang-aarch64-zimg 3.0.6-3
 mingw-w64-clang-aarch64-zvbi 0.2.46-1
 ```
+
+## App-local TLS trust qualification
+
+Windows Meson configuration copies the release CA bundle to the build root
+beside the host and client executables. When collecting an app-local DLL closure
+from a reference build, **do not copy its `libmetadesk-*.dll` over the new one**.
+For MSI staging see [Windows packaging](../../packaging/windows/README.md#tls-trust).
+
+From the lane directory in CLANGARM64, build the probe and check the app-local
+DLL layout. Pass a current PEM chain (leaf first, then intermediates), captured
+from a public HTTPS service and verified offline by the probe. For example,
+capture it on the build machine using OpenSSL, not WinHTTP, Schannel or .NET:
+
+```sh
+openssl s_client -connect letsencrypt.org:443 -servername letsencrypt.org \
+  -showcerts </dev/null 2>/dev/null |
+  awk '/BEGIN CERTIFICATE/{p=1} p; /END CERTIFICATE/{p=0}' > public-chain.pem
+meson compile -C build -j2 test_win_tls_trust metadesk-host metadesk-client
+python metadesk/packaging/windows/check-tls.py build build/test_win_tls_trust.exe \
+  /clangarm64/bin/openssl.exe public-chain.pem letsencrypt.org
+```
+
+The script runs the probe from a different current directory than its
+relocated executable and DLLs, with only Windows system directories on
+`PATH` and no inherited `SSL_CERT_FILE` or `SSL_CERT_DIR`. It verifies the
+public chain using only the bundled CA file (not the Windows root store),
+then checks a hostname mismatch and missing/unrelated bundles. It also
+requires an actual WebSocket upgrade through the app-local libwebsockets
+and an HTTPS response through Metadesk's discovery client on a private
+loopback TLS fixture. Both clients must reject that fixture before HTTP
+when its cert is not trusted. This is not a live public relay, authenticated
+signer session, or installer acceptance test.

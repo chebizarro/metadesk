@@ -23,6 +23,7 @@
 
 #include <cjson/cJSON.h>
 #include <curl/curl.h>
+#include "windows_ca.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -295,6 +296,13 @@ static char *http_get(MdSecrets *s, const char *path, size_t *body_len,
         return NULL;
     }
 
+#ifdef _WIN32
+    if (!md_windows_ca_curl(c)) {
+        md_secure_zero(auth, sizeof(auth));
+        curl_easy_cleanup(c);
+        return NULL;
+    }
+#endif
     struct curl_slist *hdrs = NULL;
     hdrs = curl_slist_append(hdrs, auth);
     hdrs = curl_slist_append(hdrs, "Accept: application/json");

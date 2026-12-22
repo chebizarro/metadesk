@@ -29,6 +29,8 @@ endif
 
 if host_os == 'windows'
   add_project_arguments('-DSDL_MAIN_HANDLED', language : ['c', 'cpp'])
+  configure_file(input : 'packaging/macos/ca/cacert-2026-12-03.pem',
+    output : 'cacert.pem', copy : true, install_dir : get_option('bindir'))
 endif
 
 # ── Options ──────────────────────────────────────────────────────────────────
@@ -911,6 +913,9 @@ endif
 if host_os == 'windows'
   test_win_security = executable('test_win_security', 'tests/test_win_security.c', dependencies : dep_metadesk)
   test('Windows native private storage + DPAPI', test_win_security, timeout : 30)
+  executable('test_win_tls_trust', 'tests/test_win_tls_trust.c',
+    dependencies : [dep_metadesk, dep_ssl, dep_crypto, dep_curl, dependency('libwebsockets')],
+    build_by_default : false)
 endif
 
 # ── metadesk-host ───────────────────────────────────────────────────────────

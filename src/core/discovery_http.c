@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #endif
 #include <curl/curl.h>
+#include "windows_ca.h"
 #include <select.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -207,6 +208,9 @@ char *md_discovery_http_get_cancellable(const char *url, const char *accept, boo
     bool blocked = false, ok = false;
     long status = 0;
     if (!curl) return NULL;
+#ifdef _WIN32
+    if (!md_windows_ca_curl(curl)) goto done;
+#endif
     if (accept && !(headers = curl_slist_append(NULL, accept))) goto done;
 #define SET(option, value) do { if (curl_easy_setopt(curl, option, value) != CURLE_OK) goto done; } while (0)
     SET(CURLOPT_URL, url);

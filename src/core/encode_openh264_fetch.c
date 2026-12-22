@@ -4,6 +4,7 @@
 #include "encode_openh264_license.h"
 #include <bzlib.h>
 #include <curl/curl.h>
+#include "windows_ca.h"
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <stdio.h>
@@ -334,6 +335,9 @@ int md_openh264_fetch(void) {
     CURL *curl = curl_easy_init();
     Download d = {0};
     bool ok = curl != NULL;
+#ifdef _WIN32
+    ok = ok && md_windows_ca_curl(curl);
+#endif
 #define SET(option, value) do { if (ok && curl_easy_setopt(curl, option, value) != CURLE_OK) ok = false; } while (0)
     SET(CURLOPT_URL, "https://ciscobinary.openh264.org/" ARTIFACT ".bz2");
 #if LIBCURL_VERSION_NUM >= 0x075500

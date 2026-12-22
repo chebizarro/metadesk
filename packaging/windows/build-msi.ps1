@@ -18,11 +18,15 @@ if (Test-Path $Output) { throw 'Output directory must be new' }
 $Stage = (Resolve-Path $Stage).Path
 $Output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
 if ($Output.StartsWith($Stage.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Output must be outside stage' }
-foreach ($required in 'metadesk-host.exe','metadesk-client.exe','LICENSE','THIRD_PARTY_NOTICES.md','LGPL-SOURCE-OFFER.md','ffmpeg-corresponding-source.tar.gz','runtime-manifest.json') {
+foreach ($required in 'metadesk-host.exe','metadesk-client.exe','LICENSE','THIRD_PARTY_NOTICES.md','LGPL-SOURCE-OFFER.md','ffmpeg-corresponding-source.tar.gz','runtime-manifest.json','cacert.pem','licenses/cacert-MPL-2.0.txt') {
     if (!(Test-Path (Join-Path $Stage $required) -PathType Leaf)) { throw "Incomplete stage: $required" }
 }
 $manifestPath = Join-Path $Stage 'runtime-manifest.json'
 $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
+if (!$manifest.ca_bundle.sha256 -or
+    (Get-FileHash (Join-Path $Stage 'cacert.pem') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $manifest.ca_bundle.sha256) {
+    throw 'Uninventoried or modified CA bundle'
+}
 $peFiles = @(Get-ChildItem $Stage -File -Recurse | Where-Object { $_.Extension -in '.exe','.dll' })
 if ($peFiles.Count -ne @($manifest.files.PSObject.Properties).Count) { throw 'PE inventory count mismatch' }
 foreach ($pe in $peFiles) {

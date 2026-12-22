@@ -174,3 +174,29 @@ Install `ADDLOCAL=Main,HostLogon` to add the explicit Enable Host at logon actio
 Provision a host account before enabling it. The task is InteractiveToken/Limited,
 never a session-0 service; stop/uninstall in the same interactive session.
 See [host lifecycle](../../docs/host-lifecycle.md) for stop, logs and limitations.
+
+## TLS trust
+
+The Windows build and MSI use the same pinned
+[2026-12-03 curl Mozilla CA extract](https://curl.se/ca/cacert-2026-12-03.pem)
+as the macOS apps. The MSI stages `cacert.pem` next to its executables and
+`licenses/cacert-MPL-2.0.txt`. Staging verifies the pin; the runtime manifest
+records the source, version, SHA-256 and MPL-2.0 notice path. MSI authoring
+checks the staged PEM against the manifest before harvesting. When updating
+the bundle, verify the dated upstream PEM and checksum and update both
+platform pins and the Meson copy input.
+
+Host and client configure the bundle from their executable directory
+before initializing any network clients. No user environment setup is
+needed. For nostrc/libwebsockets (including the NIP-46 pool and embedded
+FIPS relay rendezvous when enabled), they supply OpenSSL's default CA file
+in the process environment; existing LWS Windows-store imports are unchanged.
+The libcurl clients pass the same file explicitly. A nonempty operator
+`SSL_CERT_FILE` overrides the shipped file. Peer and hostname verification
+remain enabled; pinned desktop-stream TLS is unchanged. A missing bundle
+without an override is a startup error.
+
+Shipping a bundle avoids reliance on whether Windows has fetched a root
+on demand. Switching to the Windows chain engine would require integrating
+it consistently across the existing OpenSSL and libcurl clients.
+See [the native relocated TLS check](../../docs/testing/windows-build.md#app-local-tls-trust-qualification).
