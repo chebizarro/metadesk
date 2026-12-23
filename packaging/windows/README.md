@@ -4,13 +4,26 @@ This lane builds a **per-user**, native Windows ARM64 MSI using **WiX 5.0.2**
 (v4 XML namespace). It installs under `%LOCALAPPDATA%\Programs\Metadesk`, adds
 host/client Start-menu shortcuts and a **user** PATH entry. No elevation,
 session-0 service, firewall rule, scheduled task, host process or relay session
-is created. Capture/input must run in the logged-in user's interactive session.
-Automatic logon startup is deliberately deferred until a credential/configuration
-and opt-in lifecycle is available; a shortcut alone does not configure a host.
-FIPS daemon is not bundled: mesh transport requires a separately installed and
-configured nostrc `fipsd` for Windows, and metadesk's control-socket client is
-not yet implemented on Windows (md-m1we). No authenticated/capture acceptance is
-implied by `--help` smoke tests.
+is created by the default feature. Capture/input must run in the logged-in
+user's interactive session. The optional HostLogon feature only adds controls
+for explicitly enabling an interactive logon task; neither it nor a shortcut
+provisions an account.
+
+The host and client ship the NIP-46 remote signer backend (nostrc NIP-46 and
+NIP-04 plus Jansson). NIP-55L (D-Bus) and NIP-5F (Unix socket) are not enabled.
+Configure an explicit bunker or provision a saved NIP-46 account as appropriate;
+the host shortcut uses the current user's saved state. An ephemeral direct key
+is not a restorable saved account.
+
+Outbound relay access is enough for NIP-46 sign-in and Nostr bridge readiness,
+not for inbound video. For an inbound LAN session, if Windows Firewall blocks
+the installed host executable, have the owner or administrator allow that
+specific path and TCP port on the trusted network profile. Do not depend on a
+firewall prompt or reuse an exception for a different executable path. The MSI
+does not supply a firewall exception, an embedded FIPS node, or a FIPS daemon.
+Mesh transport needs a separately configured Windows FIPS environment; the
+control-socket client is not implemented on Windows (md-m1we). Neither
+`--help` nor bridge readiness proves capture/input or transport acceptance.
 
 ## Inputs and build
 
