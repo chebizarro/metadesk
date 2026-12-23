@@ -183,6 +183,15 @@ and desktop configuration on restart. If accessibility was already on, the
 host does not turn it off. If a screen reader takes over during the session,
 the host leaves accessibility on.
 
+For unattended MCP HTTP hosts, the same Linux policy applies to bearer
+tokens, static Nostr allowlists, and live Nostr authorizations. An authorized
+POST owns a lease only during MCP dispatch; keep an authorized SSE stream
+open to retain accessibility between POSTs. The final stream disconnect or
+dispatch completion releases it; listener shutdown closes streams and
+drains in-flight requests. A live grant temporarily unavailable holds its SSE
+connection without an accessibility lease. Health checks and rejected
+requests do not acquire a lease. There is no SSE idle expiry.
+
 Specify `--no-enable-accessibility` for detect-only operation, including
 skipping crash recovery. The host does not set the screen-reader flag. The
 Linux AT-SPI launcher can persist `IsEnabled` to GNOME's

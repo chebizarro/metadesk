@@ -125,15 +125,20 @@ struct MdAgentTreeJob {
     pthread_mutex_t mu;
     bool done;
     char *data;
+    MdA11yNode *baseline; /* published only by take, never by a discarded job */
 };
 
 static void *agent_tree_worker(void *data) {
     MdAgentTreeJob *job = data;
     MdA11yNode *root = md_a11y_walk(job->a11y);
     char *tree = serialize_tree(root, job->format);
-    md_a11y_node_free(root);
+    if (!tree || job->format != MD_TREE_FORMAT_JSON) {
+        md_a11y_node_free(root);
+        root = NULL;
+    }
     pthread_mutex_lock(&job->mu);
     job->data = tree;
+    job->baseline = root;
     job->done = true;
     pthread_mutex_unlock(&job->mu);
     return NULL;
@@ -145,6 +150,9 @@ MdAgentTreeJob *md_agent_tree_start(MdAgent *agent) {
     if (!job) return NULL;
     job->a11y = agent->a11y;
     job->format = agent->tree_format;
+    /* No delta may refer to a previous connection's tree, even if this job
+     * is cancelled before it can publish a new baseline. */
+    if (job->format == MD_TREE_FORMAT_JSON) md_a11y_set_snapshot(job->a11y, NULL);
     if (pthread_mutex_init(&job->mu, NULL) != 0) {
         free(job);
         return NULL;
@@ -166,6 +174,10 @@ int md_agent_tree_take(MdAgentTreeJob *job, char **out) {
     if (done) {
         *out = job->data;
         job->data = NULL;
+        if (*out && job->baseline) {
+            md_a11y_set_snapshot(job->a11y, job->baseline);
+            job->baseline = NULL;
+        }
     }
     pthread_mutex_unlock(&job->mu);
     return done ? 1 : 0;
@@ -175,6 +187,7 @@ char *md_agent_tree_finish(MdAgentTreeJob *job) {
     if (!job) return NULL;
     pthread_join(job->thread, NULL);
     char *data = job->data;
+    md_a11y_node_free(job->baseline);
     pthread_mutex_destroy(&job->mu);
     free(job);
     return data;
@@ -299,8 +312,9 @@ static int agent_execute_locked(MdAgent *agent,
     md_action_cleanup(&action);
     agent->action_count++;
 
-    /* Wait for UI to settle */
-    sleep_ms(agent->settle_ms);
+    /* The Wayland action already observed target-app changes, or reached
+     * its bounded no-change deadline. Do not sleep again before sampling. */
+    if (!wayland_click) sleep_ms(agent->settle_ms);
 
     /* Invalidate cached tree (UI changed) */
     if (agent->cached_tree) {
@@ -315,11 +329,11 @@ static int agent_execute_locked(MdAgent *agent,
  * Sets *out_is_delta when the result is a delta JSON (else full tree).
  * Deltas larger than MD_AGENT_MAX_DELTA_SIZE fall back to a full tree.
  * Caller holds agent->mu; caller frees the result. */
-static char *agent_render_update_locked(MdAgent *agent, bool *out_is_delta) {
+static char *agent_render_update_locked(MdAgent *agent, bool *out_is_delta, bool full) {
     if (!agent->a11y) return NULL;
 
     int delta_count = 0;
-    MdA11yDelta *deltas = agent->tree_format == MD_TREE_FORMAT_JSON
+    MdA11yDelta *deltas = !full && agent->tree_format == MD_TREE_FORMAT_JSON
         ? md_a11y_diff(agent->a11y, &delta_count) : NULL;
 
     if (deltas && delta_count > 0) {
@@ -337,7 +351,10 @@ static char *agent_render_update_locked(MdAgent *agent, bool *out_is_delta) {
     MdA11yNode *root = md_a11y_walk(agent->a11y);
     if (!root) return NULL;
     char *tree_json = serialize_tree(root, agent->tree_format);
-    md_a11y_node_free(root);
+    if (agent->tree_format == MD_TREE_FORMAT_JSON)
+        md_a11y_set_snapshot(agent->a11y, tree_json ? root : NULL);
+    if (!tree_json || agent->tree_format != MD_TREE_FORMAT_JSON)
+        md_a11y_node_free(root);
     *out_is_delta = false;
     return tree_json;
 }
@@ -350,21 +367,19 @@ static int agent_action_update_locked(MdAgent *agent, const uint8_t *payload, ui
     if (!payload || !payload_len ||
         agent_execute_locked(agent, payload, payload_len, &occlusion_unverified) < 0)
         return -1;
-    if (agent->a11y) *update = agent_render_update_locked(agent, is_delta);
+    if (agent->a11y) *update = agent_render_update_locked(agent, is_delta, occlusion_unverified);
 #ifdef __linux__
-    /* Preserve the full-tree and delta shapes for old clients. Compact
-     * headers are not extensible and stay byte-compatible. */
+    /* Compact headers are not extensible. A Wayland JSON reply always
+     * carries the guarantee on the same full observation, not a partial
+     * patch that could be applied to an unrelated client's baseline. */
     if (occlusion_unverified && *update && agent->tree_format == MD_TREE_FORMAT_JSON) {
         cJSON *doc = cJSON_Parse(*update);
-        cJSON *node = *is_delta ? cJSON_GetArrayItem(doc, 0) : doc;
-        if (cJSON_AddStringToObject(node, "action_guarantee", MD_AGENT_OCCLUSION_UNVERIFIED)) {
-            char *tagged = cJSON_PrintUnformatted(doc);
-            if (tagged) {
-                free(*update);
-                *update = tagged;
-            }
-        }
+        char *tagged = cJSON_AddStringToObject(doc, "action_guarantee", MD_AGENT_OCCLUSION_UNVERIFIED)
+            ? cJSON_PrintUnformatted(doc) : NULL;
         cJSON_Delete(doc);
+        free(*update);
+        *update = tagged;
+        if (!tagged) md_a11y_set_snapshot(agent->a11y, NULL);
     }
 #endif
     return 0;
@@ -413,7 +428,7 @@ char *md_agent_handle_action_mcp_with_guarantee(MdAgent *agent,
 
     if (occlusion_unverified && guarantee) *guarantee = MD_AGENT_OCCLUSION_UNVERIFIED;
     bool is_delta = false;
-    char *out = agent_render_update_locked(agent, &is_delta);
+    char *out = agent_render_update_locked(agent, &is_delta, occlusion_unverified);
 
     pthread_mutex_unlock(&agent->mu);
     return out;  /* caller frees */
@@ -442,16 +457,19 @@ static int md_agent_send_tree_locked(MdAgent *agent, MdStream *stream,
 
     /* Serialize in negotiated format */
     char *data = serialize_tree(root, agent->tree_format);
-    md_a11y_node_free(root);
-
-    if (!data)
+    if (!data) {
+        md_a11y_node_free(root);
         return -1;
+    }
 
     /* Send as MD_PKT_UI_TREE */
     size_t len = strlen(data);
     int ret = md_stream_send(stream, MD_PKT_UI_TREE, (*seq)++,
                              (const uint8_t *)data, (uint32_t)len);
     free(data);
+    if (!ret && agent->tree_format == MD_TREE_FORMAT_JSON)
+        md_a11y_set_snapshot(agent->a11y, root);
+    else md_a11y_node_free(root);
     return ret;
 }
 

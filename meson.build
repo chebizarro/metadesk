@@ -1146,6 +1146,12 @@ if host_machine.system() == 'linux'
     dependencies : [dep_metadesk])
   test('a11y desktop access lease', find_program('python3'),
     args : [files('tests/test_desktop_access.py'), test_desktop_access], timeout : 45)
+  atspi_action_reply_fixture = executable('atspi_action_reply_fixture',
+    files('tests/atspi_action_reply_fixture.c'), dependencies : [dep_metadesk])
+  test('a11y GTK3 and GTK4 Wayland action replies (opt-in)', find_program('python3'),
+    args : [files('tests/test_atspi_action_reply.py'), atspi_action_reply_fixture], timeout : 75)
+  test('MCP HTTP authorised desktop accessibility lease', find_program('python3'),
+    args : [files('tests/test_mcp_http_access.py'), metadesk_host], timeout : 40)
   test('a11y late GTK application registration', find_program('python3'),
     args : [files('tests/test_atspi_late.py'), metadesk_host], timeout : 30)
   test_atspi_hit = executable('test_atspi_hit', files('tests/test_atspi_hit.c'),

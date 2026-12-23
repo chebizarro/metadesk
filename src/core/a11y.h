@@ -138,6 +138,8 @@ bool md_a11y_target_at_point(MdA11yCtx *ctx, const char *id, int x, int y);
  * Returns delta array (caller frees with md_a11y_delta_free()).
  * *delta_count is set to the number of entries. Returns NULL if
  * no changes or no previous snapshot exists. */
+/* Take ownership of the exact snapshot published to the client (NULL resets). */
+void md_a11y_set_snapshot(MdA11yCtx *ctx, MdA11yNode *root);
 MdA11yDelta *md_a11y_diff(MdA11yCtx *ctx, int *delta_count);
 
 /* Subscribe to live accessibility tree changes.

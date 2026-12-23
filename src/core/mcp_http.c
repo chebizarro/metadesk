@@ -60,6 +60,7 @@ typedef struct {
 
 typedef struct {
     MdSocket fd;
+    bool active; /* holds desktop lease; UNKNOWN live grants do not */
     bool ready; /* false while the handler owns the header write */
     size_t sent;
     bool failed;
@@ -94,6 +95,8 @@ struct MdMcpHttp {
     int             sse_write_timeout_ms;
     int             sse_sndbuf;
     pthread_mutex_t sse_mu;
+    size_t desktop_posts; /* in-flight authorised dispatches, under sse_mu */
+    MdDesktopAccess *desktop;
 
     char           *token;
     char          **public_urls;
@@ -110,6 +113,33 @@ struct MdMcpHttp {
     /* Tracks in-flight handler goroutines for graceful shutdown */
     GoWaitGroup     handler_wg;
 };
+
+/* The handler owns the socket through EOF. Removing a stream wakes that
+ * handler without closing (and potentially recycling) a descriptor under it. */
+static void desktop_sync_locked(MdMcpHttp *h)
+{
+    if (!h->desktop) return;
+    bool active = h->desktop_posts != 0;
+    for (int i = 0; !active && i < h->sse_count; ++i)
+        active = h->sse_clients[i].active;
+    md_desktop_access_update(h->desktop, active ? MD_CAP_AGENT : 0);
+}
+
+static void sse_remove_locked(MdMcpHttp *h, int i)
+{
+    SseClient *client = &h->sse_clients[i];
+    md_socket_shutdown(client->fd, SHUT_RDWR);
+    *client = h->sse_clients[--h->sse_count];
+}
+
+MdDesktopAccessStatus md_mcp_http_desktop_status(MdMcpHttp *h)
+{
+    if (!h) return (MdDesktopAccessStatus){0};
+    pthread_mutex_lock(&h->sse_mu);
+    MdDesktopAccessStatus status = h->desktop ? h->desktop->status : (MdDesktopAccessStatus){0};
+    pthread_mutex_unlock(&h->sse_mu);
+    return status;
+}
 
 /* ── Per-request response capture ─────────────────────────────
  * A POST's response is captured through a per-request sink passed to
@@ -851,10 +881,27 @@ static void handle_client(MdMcpHttp *h, MdSocket client_fd)
             /* Dispatch to MCP server with a per-request capture sink —
              * this request's response(s) come back through it. */
             HttpResponseCapture capture = {0};
+            pthread_mutex_lock(&h->sse_mu);
+            bool admitted = !atomic_load(&h->shutdown) && (who.caps & MD_CAP_AGENT);
+            if (admitted) {
+                h->desktop_posts++;
+                desktop_sync_locked(h);
+            }
+            pthread_mutex_unlock(&h->sse_mu);
+            if (!admitted) {
+                send_http_text(h, client_fd, 503, "Service Unavailable", "MCP stopping\n");
+                free(req.body);
+                md_socket_close(client_fd);
+                return;
+            }
             md_mcp_server_handle_message_as(h->mcp_server,
                                             req.body, req.body_len,
                                             http_capture_write, &capture,
                                             who.caps);
+            pthread_mutex_lock(&h->sse_mu);
+            h->desktop_posts--;
+            desktop_sync_locked(h);
+            pthread_mutex_unlock(&h->sse_mu);
 
             char *resp = capture_take_body(&capture);
             bool capture_failed = capture.failed;
@@ -890,9 +937,10 @@ static void handle_client(MdMcpHttp *h, MdSocket client_fd)
         /* Reserve capacity, but broadcasts skip this fd until headers finish.
          * The handler owns it while unready; shutdown must not close/reuse it. */
         SseClient reserved = { .fd = client_fd, .live_auth = who.live_auth,
-                               .caps = who.caps };
+                               .caps = who.caps, .active = true };
         memcpy(reserved.pubkey, who.pubkey, sizeof(reserved.pubkey));
         h->sse_clients[h->sse_count++] = reserved;
+        desktop_sync_locked(h);
         pthread_mutex_unlock(&h->sse_mu);
 
         bool ready = md_socket_nonblocking(client_fd, true) == 0 &&
@@ -908,16 +956,30 @@ static void handle_client(MdMcpHttp *h, MdSocket client_fd)
                 h->sse_clients[i].ready = true;
                 /* The change feed skips unready streams: catch a grant change
                  * between authentication and now (may close this stream). */
-                if (h->sse_clients[i].live_auth && h->grant_watch)
+                if (h->sse_clients[i].live_auth)
                     sse_regrant_locked(h, client_fd);
             } else {
-                md_socket_close(client_fd);
-                h->sse_clients[i] = h->sse_clients[--h->sse_count];
+                sse_remove_locked(h, i);
+                ready = false;
             }
             break;
         }
+        desktop_sync_locked(h);
         pthread_mutex_unlock(&h->sse_mu);
         free(req.body);
+        if (ready) {
+            /* GET /mcp is server-to-client only. EOF, errors, or extra input
+             * end this stream even when the server never broadcasts again. */
+            MdPollFd eof = { .fd = client_fd, .events = POLLIN };
+            int rc;
+            do { rc = md_socket_poll(&eof, 1, -1); } while (rc < 0 && errno == EINTR);
+            pthread_mutex_lock(&h->sse_mu);
+            for (int i = 0; i < h->sse_count; i++)
+                if (h->sse_clients[i].fd == client_fd) { sse_remove_locked(h, i); break; }
+            desktop_sync_locked(h);
+            pthread_mutex_unlock(&h->sse_mu);
+        }
+        md_socket_close(client_fd);
 
     } else {
         send_http_text(h, client_fd, 404, "Not Found", "Not found\n");
@@ -1024,14 +1086,14 @@ static int sse_deliver_locked(MdMcpHttp *h, const char *frame, size_t frame_len)
         SseClient *c = &h->sse_clients[i];
         if (c->ready && (c->failed || (c->target && c->sent != frame_len))) {
             if (!c->revoked) MD_LOG_W("dropping SSE client after failed or timed-out write");
-            md_socket_close(c->fd);
-            *c = h->sse_clients[--h->sse_count];
+            sse_remove_locked(h, i);
         } else {
             c->target = c->revoked = false;
             i++;
         }
     }
     free(fds);
+    desktop_sync_locked(h);
     return unserved ? -1 : 0;
 }
 
@@ -1053,6 +1115,7 @@ int md_mcp_http_send_sse(MdMcpHttp *http, const char *event,
                                                  : MD_MCP_CALLER_ALL_CAPS;
         c->target = c->ready && caps != MD_MCP_GRANT_UNKNOWN;
         c->revoked = caps == 0;
+        if (c->ready) c->active = caps != MD_MCP_GRANT_UNKNOWN && caps != 0;
     }
     int rc = sse_deliver_locked(http, frame, frame_len);
     pthread_mutex_unlock(&http->sse_mu);
@@ -1076,6 +1139,7 @@ static void sse_regrant_locked(MdMcpHttp *h, MdSocket only_fd)
         c->target = c->revoked = false;
         if (!c->ready || !c->live_auth || (only_fd >= 0 && c->fd != only_fd)) continue;
         uint32_t caps = live_grant(h, c->pubkey);
+        c->active = caps != MD_MCP_GRANT_UNKNOWN && caps != 0;
         if (caps == MD_MCP_GRANT_UNKNOWN) continue;
         if (!caps) {
             c->revoked = true;
@@ -1086,7 +1150,10 @@ static void sse_regrant_locked(MdMcpHttp *h, MdSocket only_fd)
         c->caps = caps;
         if (c->target) changed++;
     }
-    if (!changed && !revoked) return;
+    if (!changed && !revoked) {
+        desktop_sync_locked(h);
+        return;
+    }
     /* NULL once the server is quiesced (teardown) or not yet initialized:
      * nothing to say, but revocations still close. A frame that cannot be
      * built closes its targets instead (their record already moved on). */
@@ -1096,6 +1163,7 @@ static void sse_regrant_locked(MdMcpHttp *h, MdSocket only_fd)
     size_t frame_len = 0;
     char *frame = note ? make_sse_frame("message", note, strlen(note), &frame_len) : NULL;
     if (note || revoked) sse_deliver_locked(h, frame, frame_len);
+    else desktop_sync_locked(h);
     free(frame);
 }
 
@@ -1110,8 +1178,7 @@ static void sse_evict_held_locked(MdMcpHttp *h)
         if (!c->ready || !c->live_auth || live_grant(h, c->pubkey) != MD_MCP_GRANT_UNKNOWN)
             continue;
         MD_LOG_W("SSE capacity: closing a stream held while the live allowlist is unknown");
-        md_socket_close(c->fd);
-        *c = h->sse_clients[--h->sse_count];
+        sse_remove_locked(h, i);
         return;
     }
 }
@@ -1160,12 +1227,12 @@ static void close_sse_clients(MdMcpHttp *http)
     pthread_mutex_lock(&http->sse_mu);
     for (int i = 0; i < http->sse_count; ) {
         if (http->sse_clients[i].ready) {
-            md_socket_close(http->sse_clients[i].fd);
-            http->sse_clients[i] = http->sse_clients[--http->sse_count];
+            sse_remove_locked(http, i);
         } else {
             i++; /* header writer owns this fd and observes shutdown */
         }
     }
+    desktop_sync_locked(http);
     pthread_mutex_unlock(&http->sse_mu);
 }
 
@@ -1191,6 +1258,7 @@ MdMcpHttp *md_mcp_http_create(const MdMcpHttpConfig *config)
     MdMcpHttp *h = calloc(1, sizeof(*h));
     if (!h) return NULL;
 
+    h->desktop = config->desktop;
     h->mcp_server = config->server;
     h->port = config->ephemeral_port ? 0
         : (config->port > 0 ? config->port : MD_MCP_HTTP_DEFAULT_PORT);
@@ -1349,10 +1417,8 @@ void md_mcp_http_destroy(MdMcpHttp *http)
         md_mcp_server_set_tools_list_changed(http->mcp_server, false);
     }
 
-    /* Wait for in-flight handler goroutines to finish */
+    /* Wake SSE readers before draining handlers, including after a run error. */
+    md_mcp_http_shutdown(http);
     go_wait_group_wait(&http->handler_wg);
-
-    /* Close SSE clients */
-    close_sse_clients(http);
     http_free(http);
 }

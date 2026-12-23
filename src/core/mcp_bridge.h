@@ -46,6 +46,7 @@ typedef enum {
 
 /* Configuration for creating an MCP bridge */
 typedef struct {
+    MdDesktopAccess *http_desktop; /* borrowed through bridge destruction */
     MdDesktopAccessStatus desktop_access; /* optional startup accessibility status */
     MdA11yCtx    *a11y;           /* shared a11y context (required)     */
     MdInput      *input;          /* shared input context (optional)    */

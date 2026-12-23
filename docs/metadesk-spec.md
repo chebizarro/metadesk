@@ -986,11 +986,17 @@ In addition to the binary packet protocol (§3.1), metadesk provides an MCP serv
 The authoritative tool table lives in [AGENT_API.md](AGENT_API.md#available-tools).
 `find` and `subtree` default to compact; the other reads return JSON.
 `limit` is bounded to 1–500 and `depth` to 0–64.
-MCP tool results report startup accessibility status in
+MCP tool results report accessibility status in
 `_meta["metadesk/desktop_accessibility"]` without changing `content` or
-`isError`. Stdio is a local agent scope while the process serves it. An HTTP
-listener with request-scoped grants detects but does not enable desktop
-accessibility for the entire listener lifetime.
+`isError`. Stdio is a local agent scope while the process serves it. HTTP
+leases accessibility during authorized `POST /mcp` dispatch and while an
+authorized `GET /mcp` SSE stream is open. These scopes overlap: the last
+dispatch or stream to end releases the lease. There is no durable session
+ID or idle timer; a POST-only client releases between requests, and an idle
+but connected SSE client keeps its lease. Revoked live grants close SSE;
+temporarily unknown grants hold the stream open without an accessibility
+lease. The listener alone, health probes and rejected requests never enable
+accessibility.
 The UI tree resource defaults to compact (`text/plain`); the host switch
 `--mcp-tree-format=json|compact` selects its format (`application/json` for JSON).
 This switch only controls the resource, not read-tool defaults or action results.

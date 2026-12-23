@@ -40,6 +40,14 @@ MD_A11Y_ROLE_ALIASES(MD_ATSPI_ROLE_ASSERT)
 /* ── Backend-private state ───────────────────────────────────── */
 
 typedef struct {
+    GMutex mu;
+    GCond changed;
+    char *app_bus;
+    bool seen;
+} ActionObservation;
+
+typedef struct {
+    ActionObservation   *observing;     /* borrowed, dispatcher thread only */
     atomic_bool          connected;     /* event-driven, never takes tree lock   */
     DBusConnection      *bus;           /* borrowed from libatspi until exit     */
     uint64_t             next_id;        /* monotonic ID counter for node IDs     */
@@ -234,6 +242,8 @@ static MdA11yNode *walk_accessible(AtspiState *st, AtspiAccessible *acc,
 static const char *const atspi_change_events[] = {
     "object:state-changed",
     "object:children-changed",
+    "object:property-change:accessible-name",
+    "object:text-changed",
     "window:activate",
 };
 
@@ -258,6 +268,25 @@ static void atspi_change_event_cb(AtspiEvent *event, void *user_data) {
     MdA11yCtx *ctx = user_data;
     AtspiState *st = ctx ? ctx->backend_data : NULL;
 
+    if (st && st->observing && event && event->source) {
+        ActionObservation *obs = st->observing;
+        AtspiApplication *app = ATSPI_OBJECT(event->source)->app;
+        const char *kind = event->type;
+        if (app && g_strcmp0(app->bus_name, obs->app_bus) == 0 &&
+            (g_str_has_prefix(kind, "object:text-changed") ||
+             g_str_has_prefix(kind, "object:children-changed") ||
+             !strcmp(kind, "object:property-change:accessible-name") ||
+             !strcmp(kind, "object:state-changed:checked") ||
+             !strcmp(kind, "object:state-changed:expanded"))) {
+            g_mutex_lock(&obs->mu);
+            if (!obs->seen) {
+                MD_LOG_D("action observation: %s", kind);
+                obs->seen = true;
+                g_cond_signal(&obs->changed);
+            }
+            g_mutex_unlock(&obs->mu);
+        }
+    }
     if (st) md_a11y_change_dispatch(ctx);
 
     if (event)
@@ -801,11 +830,26 @@ bool md_atspi_wayland_session(void) {
     return g_strcmp0(g_getenv("XDG_SESSION_TYPE"), "wayland") == 0;
 }
 
+/* DoAction acknowledges dispatch, not completion. Watch semantic changes
+ * from the target application (not focus/hover/press animation) before
+ * invoking it; a no-op must still return a bounded observational snapshot. */
+#define MD_ATSPI_OBSERVE_US (750 * G_TIME_SPAN_MILLISECOND)
+
+static gboolean stop_action_observation(gpointer data) {
+    AtspiState *st = data;
+    st->observing = NULL;
+    return G_SOURCE_REMOVE;
+}
+
+static int atspi_subscribe_changes(MdA11yCtx *ctx, MdA11yChangeCb cb, void *userdata);
+
 typedef struct {
     const char *id;
     bool activate;
     const char *refusal;
     AtspiAccessible *target, *window;
+    ActionObservation *observation;
+    AtspiState *state;
     unsigned budget;
 } LocalClick;
 
@@ -945,8 +989,14 @@ static gboolean wayland_click_on_context(gpointer data) {
         int index = atspi_primary_action(action, &error);
         if (index >= 0) {
             op->refusal = NULL;
-            if (op->activate && (!atspi_action_do_action(action, index, &error) || error))
-                op->refusal = "AT-SPI DoAction failed; no pointer fallback";
+            if (op->activate) {
+                if (op->observation && !op->state->observing) {
+                    op->observation->app_bus = g_strdup(ATSPI_OBJECT(app)->app->bus_name);
+                    op->state->observing = op->observation;
+                }
+                if (!atspi_action_do_action(action, index, &error) || error)
+                    op->refusal = "AT-SPI DoAction failed; no pointer fallback";
+            }
         }
         g_object_unref(action);
     }
@@ -1099,8 +1149,25 @@ int md_atspi_wayland_click(MdA11yCtx *ctx, const char *id, bool activate) {
         MD_LOG_E("Wayland target click refused: session, AT-SPI or target unavailable");
         return -1;
     }
-    LocalClick op = { .id = id, .activate = activate, .budget = 4096 };
+    ActionObservation obs = {0};
+    g_mutex_init(&obs.mu);
+    g_cond_init(&obs.changed);
+    /* Reuse MCP's listener if present. A second listener with overlapping
+     * registry registrations can deregister the first one's events. */
+    bool observing = activate && atspi_subscribe_changes(ctx, NULL, NULL) == 0;
+    LocalClick op = { .id = id, .activate = activate, .budget = 4096,
+                      .observation = observing ? &obs : NULL, .state = st };
     atspi_invoke_sync(wayland_click_on_context, &op);
+    if (!op.refusal && obs.app_bus) {
+        gint64 end = g_get_monotonic_time() + MD_ATSPI_OBSERVE_US;
+        g_mutex_lock(&obs.mu);
+        while (!obs.seen && g_cond_wait_until(&obs.changed, &obs.mu, end)) {}
+        g_mutex_unlock(&obs.mu);
+    }
+    if (obs.app_bus) atspi_invoke_sync(stop_action_observation, st);
+    g_free(obs.app_bus);
+    g_cond_clear(&obs.changed);
+    g_mutex_clear(&obs.mu);
     if (op.refusal) {
         MD_LOG_E("Wayland target click refused: %s", op.refusal);
         return -1;
@@ -1113,7 +1180,10 @@ int md_atspi_wayland_click(MdA11yCtx *ctx, const char *id, bool activate) {
 static int atspi_subscribe_changes(MdA11yCtx *ctx, MdA11yChangeCb cb,
                                    void *userdata) {
     AtspiState *st = ctx ? ctx->backend_data : NULL;
-    if (!st || !atomic_load(&st->connected) || !cb) return -1;
+    /* Event registration requires an initialized bus, not just a resolved
+     * action provider. Without one the caller can only sample a snapshot. */
+    if (!st || !st->bus || !atomic_load(&st->connected)) return -1;
+    (void)cb;
     (void)userdata; /* callback + userdata are stored on ctx by a11y.c */
 
     g_mutex_lock(&st->lock);
