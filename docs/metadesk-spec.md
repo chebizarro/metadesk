@@ -387,6 +387,25 @@ Valid action values: `click`, `dbl_click`, `right_click`, `type`, `key_combo`, `
 
 `target_id` is omitted for `key_combo`. `payload` fields are action-specific.
 
+On Linux X11, a primary `click` with a `target_id` is an AT-SPI activation,
+not a pointer event. The host requires the existing input grant and ready input
+capability. It resolves the ID in a fresh tree and verifies that the centre is
+on an active output and in the topmost X11 client. The client (local PID,
+unambiguous title and frame bounds) must match an AT-SPI toplevel, and a toolkit
+hit inside that window must return the exact live element at its current
+centre. Only an unambiguous AT-SPI `click` or `activate` action is sent to that
+element. Missing, stale, covered, unsupported or ambiguous targets are refused;
+there is no pointer fallback. The check is a snapshot, not atomic with
+activation, but a window moving after the check cannot redirect a pointer
+event to another window. The host logs the activation path or refusal reason.
+
+On Wayland (including Xwayland), or if the host cannot establish that it is in
+a native X11 session, click-by-ID is refused: AT-SPI does not supply a desktop
+stacking hit and the host does not bypass obstruction verification by invoking
+the element directly. Linux `dbl_click`, `right_click` and `focus` by ID also
+require a verified global hit and are refused without one. Explicit
+coordinate actions are unchanged.
+
 ### 3.3 UI Tree Formats
 
 Two formats are defined. The host sends whichever the client negotiated during session setup. Both formats are platform-agnostic — the HAL normalises all platform accessibility APIs into a common node model before serialisation.

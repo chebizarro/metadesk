@@ -366,6 +366,8 @@ if host_os == 'linux'
   dep_udev      = dependency('libudev',         version : '>=252')
   dep_xcb_input = dependency('xcb-xinput', version : '>=1.15')
   dep_xcb = dependency('xcb', version : '>=1.15')
+  dep_x11_proto = [dependency('resourceproto', version : '>=1.2'),
+                   dependency('randrproto', version : '>=1.5')]
   dep_xau = dependency('xau')
   dep_ei = dependency('libei-1.0', version : '>=1.2', required : get_option('portal_input'))
   if dep_ei.found()
@@ -384,11 +386,12 @@ if host_os == 'linux'
     'src/core/capture_pipewire.c',
     'src/core/portal_lock.c',
     'src/core/a11y_atspi.c',
+    'src/core/a11y_x11.c',
     'src/core/input_uinput.c',
     'src/core/ipc_unix.c',
   )
   platform_hal_deps += [dep_pipewire, dep_atspi, dep_udev, dep_dbus,
-                        dep_gobject, dep_uuid, dep_xcb_input, dep_xcb, dep_xau]
+                        dep_gobject, dep_uuid, dep_xcb_input, dep_xcb, dep_xau] + dep_x11_proto
 
 elif host_os == 'darwin'
   add_languages('objc', required : true)
