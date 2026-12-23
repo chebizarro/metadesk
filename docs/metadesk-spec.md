@@ -387,24 +387,34 @@ Valid action values: `click`, `dbl_click`, `right_click`, `type`, `key_combo`, `
 
 `target_id` is omitted for `key_combo`. `payload` fields are action-specific.
 
-On Linux X11, a primary `click` with a `target_id` is an AT-SPI activation,
-not a pointer event. The host requires the existing input grant and ready input
-capability. It resolves the ID in a fresh tree and verifies that the centre is
-on an active output and in the topmost X11 client. The client (local PID,
-unambiguous title and frame bounds) must match an AT-SPI toplevel, and a toolkit
-hit inside that window must return the exact live element at its current
-centre. Only an unambiguous AT-SPI `click` or `activate` action is sent to that
-element. Missing, stale, covered, unsupported or ambiguous targets are refused;
-there is no pointer fallback. The check is a snapshot, not atomic with
-activation, but a window moving after the check cannot redirect a pointer
-event to another window. The host logs the activation path or refusal reason.
+Primary `click` by ID requires the input grant and a ready input capability.
+The guarantee depends on the host session:
 
-On Wayland (including Xwayland), or if the host cannot establish that it is in
-a native X11 session, click-by-ID is refused: AT-SPI does not supply a desktop
-stacking hit and the host does not bypass obstruction verification by invoking
-the element directly. Linux `dbl_click`, `right_click` and `focus` by ID also
-require a verified global hit and are refused without one. Explicit
-coordinate actions are unchanged.
+| Host | Check and action |
+|---|---|
+| Windows | Fresh element centre and exact UI Automation `ElementFromPoint` runtime ID, then coordinate pointer input. The hit is a snapshot; the desktop can change before input. |
+| macOS | System-wide AX point hit at the fresh centre, rechecked against the ID before `AXPress` on that exact element. No pointer fallback. |
+| GNOME X11 | Active output, topmost X11 client correlated to the AT-SPI toplevel, and exact toolkit hit at the current centre. The X11 hit is rechecked before exact-element AT-SPI activation. No pointer fallback. |
+| GNOME Wayland | Exact live AT-SPI application and element ID, positive showing/visible/enabled/sensitive states, no reported minimisation, and the centre inside the toplevel and available ancestor bounds. Direct AT-SPI activation; **desktop placement and occlusion are unverified**. No pointer fallback. |
+
+On Wayland, the ID binds the target to the same unique AT-SPI bus name and
+object path in the live application tree. An inactive window can be eligible: focus does not establish
+visibility, and requiring focus would prevent background activation.
+The host refuses locally clipped/off-screen centres, but cannot tell whether
+a compositor places the entire window off a visible output or covers it.
+State checks rely on what the toolkit exposes; absent required positive
+states or missing/ambiguous identity, bounds or action cause refusal. A
+covered but otherwise eligible control may activate. The host logs
+`path=atspi-action-occlusion-unverified` on success. MCP appends a
+guarantee text item without changing the tree/delta text; JSON wire updates
+add `"action_guarantee":"occlusion-unverified"` to the full-tree envelope or
+first delta entry. Compact wire updates have no metadata slot and stay
+unchanged. This metadata applies to the action that produced the update,
+not to the tree or later actions.
+
+Linux `dbl_click`, `right_click` and `focus` by ID still require a
+verified global hit and are refused without one. Explicit coordinate
+actions are unchanged.
 
 ### 3.3 UI Tree Formats
 

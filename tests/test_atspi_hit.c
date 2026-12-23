@@ -10,6 +10,9 @@ static const char *native_refusal;
 static uint32_t pid = 42;
 static bool point_error, showing = true, available = true, moved, zero_size;
 static bool native_changed;
+static bool wayland, enabled = true, sensitive = true, visible = true, minimised;
+static bool defunct, duplicate, bad_parent, missing_window_bounds, bad_role, action_failed;
+static bool offscreen, duplicate_action, bad_ancestor_bounds;
 static unsigned stack_checks, activations;
 static const char *action_name = "click";
 
@@ -26,13 +29,21 @@ static AtspiAccessible *fake_desktop(int index) {
 }
 static int fake_count(AtspiAccessible *a, GError **error) {
     (void)error;
-    MD_CHECK(a == desktop || a == app);
-    return 1;
+    if (!wayland) { MD_CHECK(a == desktop || a == app); return 1; }
+    if (a == container) return duplicate ? 2 : 1;
+    return a == target ? 0 : 1;
 }
 static AtspiAccessible *fake_child(AtspiAccessible *a, int i, GError **error) {
     (void)error;
-    MD_CHECK(i == 0);
-    return g_object_ref(a == desktop ? app : window);
+    MD_CHECK(i == 0 || (duplicate && a == container && i == 1));
+    AtspiAccessible *child = a == desktop ? app : a == app ? window :
+                             a == window ? container : target;
+    return g_object_ref(child);
+}
+static AtspiAccessible *fake_parent(AtspiAccessible *a, GError **error) {
+    (void)error;
+    return g_object_ref(a == target ? (bad_parent ? desktop : container) :
+                        a == container ? window : app);
 }
 static guint fake_pid(AtspiAccessible *a, GError **error) {
     (void)error;
@@ -43,7 +54,7 @@ static void fake_clear(AtspiAccessible *a) { (void)a; }
 static AtspiRole fake_role(AtspiAccessible *a, GError **error) {
     (void)error;
     MD_CHECK(a == window);
-    return ATSPI_ROLE_FRAME;
+    return bad_role ? ATSPI_ROLE_FILLER : ATSPI_ROLE_FRAME;
 }
 static gchar *fake_name(AtspiAccessible *a, GError **error) {
     (void)error;
@@ -53,20 +64,25 @@ static gchar *fake_name(AtspiAccessible *a, GError **error) {
 static AtspiStateSet *fake_states(AtspiAccessible *a) {
     AtspiStateSet *s = atspi_state_set_new(NULL);
     if (a != target || showing) {
-        atspi_state_set_add(s, ATSPI_STATE_VISIBLE);
+        if (visible || a != target) atspi_state_set_add(s, ATSPI_STATE_VISIBLE);
         atspi_state_set_add(s, ATSPI_STATE_SHOWING);
     }
+    if (a == target && enabled) atspi_state_set_add(s, ATSPI_STATE_ENABLED);
+    if (a == target && sensitive) atspi_state_set_add(s, ATSPI_STATE_SENSITIVE);
+    if (a == target && defunct) atspi_state_set_add(s, ATSPI_STATE_DEFUNCT);
+    if (a == window && minimised) atspi_state_set_add(s, ATSPI_STATE_ICONIFIED);
     return s;
 }
 static AtspiComponent *fake_component(AtspiAccessible *a) {
-    return (AtspiComponent *)g_object_ref(a);
+    return a == window && missing_window_bounds ? NULL : (AtspiComponent *)g_object_ref(a);
 }
 static AtspiRect *fake_extent(AtspiComponent *c, AtspiCoordType coords, GError **error) {
     (void)error;
-    MD_CHECK(coords == ATSPI_COORD_TYPE_SCREEN);
+    MD_CHECK(coords == (wayland ? ATSPI_COORD_TYPE_WINDOW : ATSPI_COORD_TYPE_SCREEN));
+    if (bad_ancestor_bounds && (AtspiAccessible *)c == container) return NULL;
     AtspiRect *r = g_new(AtspiRect, 1);
-    *r = (AtspiAccessible *)c == window ? (AtspiRect){5, 10, 800, 600} :
-         (AtspiRect){moved ? 121 : 120, 200, zero_size ? 0 : 40, 40};
+    *r = (AtspiAccessible *)c != target ? (AtspiRect){5, 10, 800, 600} :
+         (AtspiRect){offscreen ? -100 : moved ? 121 : 120, 200, zero_size ? 0 : 40, 40};
     return r;
 }
 static AtspiAccessible *fake_point(AtspiComponent *c, int x, int y,
@@ -83,14 +99,15 @@ static AtspiAction *fake_action(AtspiAccessible *a) {
 }
 static gint fake_action_count(AtspiAction *a, GError **e) {
     MD_CHECK((AtspiAccessible *)a == target && e);
-    return 1;
+    return duplicate_action ? 2 : 1;
 }
 static gchar *fake_action_name(AtspiAction *a, gint i, GError **e) {
-    MD_CHECK((AtspiAccessible *)a == target && i == 0 && e);
+    MD_CHECK((AtspiAccessible *)a == target && (i == 0 || duplicate_action) && e);
     return g_strdup(action_name);
 }
 static gboolean fake_do_action(AtspiAction *a, gint i, GError **e) {
     MD_CHECK((AtspiAccessible *)a == target && i == 0 && e);
+    if (action_failed) return false;
     ++activations;
     return true;
 }
@@ -108,6 +125,8 @@ static int fake_exit(void) {
 #define atspi_accessible_get_child_count fake_count
 #define atspi_accessible_get_child_at_index fake_child
 #define atspi_accessible_get_process_id fake_pid
+#define atspi_accessible_get_parent fake_parent
+#define atspi_accessible_clear_cache_single fake_clear
 #define atspi_accessible_clear_cache fake_clear
 #define atspi_accessible_get_role fake_role
 #define atspi_accessible_get_name fake_name
@@ -128,6 +147,7 @@ static AtspiAccessible *owned(AtspiApplication *owner, const char *path) {
     return acc;
 }
 int main(void) {
+    g_setenv("XDG_SESSION_TYPE", "wayland", TRUE);
     AtspiApplication *owner = g_object_new(ATSPI_TYPE_APPLICATION, NULL);
     owner->bus_name = g_strdup(":1.42");
     owner->hash = g_hash_table_new(g_str_hash, g_str_equal);
@@ -179,6 +199,42 @@ int main(void) {
     action_name = "click"; native_changed = true; stack_checks = 0;
     MD_CHECK(md_atspi_resolve_click(&ctx, id, 140, 220, true) < 0);
     MD_CHECK(activations == 1);
+
+    wayland = true;
+    unsigned before = stack_checks;
+    /* No ACTIVE state is provided. Nothing on this path queries X11. */
+    MD_CHECK(md_atspi_wayland_click(&ctx, id, false) == 0);
+    MD_CHECK(activations == 1);
+    MD_CHECK(md_atspi_wayland_click(&ctx, id, true) == 0);
+    MD_CHECK(activations == 2);
+    MD_CHECK(md_atspi_wayland_click(&ctx, "atspi::1.666:/target", true) < 0);
+    MD_CHECK(md_atspi_wayland_click(&ctx, "atspi::1.42:/stale", true) < 0);
+    MD_CHECK(md_atspi_wayland_click(&ctx, "atspi::1.42:/app", true) < 0);
+#define WAYLAND_REFUSE(flag, value) do { \
+        flag = value; \
+        MD_CHECK(md_atspi_wayland_click(&ctx, id, true) < 0); \
+        flag = !(value); \
+    } while (0)
+    WAYLAND_REFUSE(defunct, true);
+    WAYLAND_REFUSE(showing, false);
+    WAYLAND_REFUSE(visible, false);
+    WAYLAND_REFUSE(enabled, false);
+    WAYLAND_REFUSE(sensitive, false);
+    WAYLAND_REFUSE(minimised, true);
+    WAYLAND_REFUSE(zero_size, true);
+    WAYLAND_REFUSE(offscreen, true);
+    WAYLAND_REFUSE(missing_window_bounds, true);
+    WAYLAND_REFUSE(bad_ancestor_bounds, true);
+    WAYLAND_REFUSE(duplicate, true);
+    WAYLAND_REFUSE(bad_parent, true);
+    WAYLAND_REFUSE(bad_role, true);
+    WAYLAND_REFUSE(available, false);
+    WAYLAND_REFUSE(duplicate_action, true);
+    WAYLAND_REFUSE(action_failed, true);
+#undef WAYLAND_REFUSE
+    action_name = "delete";
+    MD_CHECK(md_atspi_wayland_click(&ctx, id, true) < 0);
+    MD_CHECK(activations == 2 && stack_checks == before);
 
     atspi_stop_event_thread(&state);
     g_main_loop_unref(state.event_loop); g_mutex_clear(&state.lock);

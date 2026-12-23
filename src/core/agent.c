@@ -19,6 +19,7 @@
 #include "agent.h"
 #include "a11y_query.h"
 #ifdef __linux__
+#include <cjson/cJSON.h>
 #include "atspi.h"
 #endif
 
@@ -209,7 +210,7 @@ static int md_agent_send_tree_locked(MdAgent *agent, MdStream *stream,
  * Returns 0 on success, -1 on failure. */
 static int agent_execute_locked(MdAgent *agent,
                                 const uint8_t *payload, uint32_t payload_len,
-                                const char *log_tag) {
+                                bool *occlusion_unverified) {
     MdAction action;
     memset(&action, 0, sizeof(action));
 
@@ -221,14 +222,16 @@ static int agent_execute_locked(MdAgent *agent,
 
     MD_LOG_I("action=%s target=%s", md_action_type_str(action.type), action.target_id[0] ? action.target_id : "(none)");
 
-    bool atspi_click = false;
+    *occlusion_unverified = false;
+    bool atspi_click = false, wayland_click = false;
 #ifdef __linux__
     atspi_click = action.type == MD_ACTION_CLICK && action.target_id[0] &&
                   md_atspi_is_backend(agent->a11y);
+    wayland_click = atspi_click && md_atspi_wayland_session();
 #endif
     /* AT-SPI verifies the hit as part of exact-element activation below.
      * No other action can use these coordinates without a native hit. */
-    if (action.target_id[0] != '\0') {
+    if (action.target_id[0] != '\0' && !wayland_click) {
         int tx, ty;
         if (resolve_target(agent, action.target_id, &tx, &ty, !atspi_click) == 0) {
             switch (action.type) {
@@ -273,7 +276,9 @@ static int agent_execute_locked(MdAgent *agent,
     }
 
 #ifdef __linux__
-    if (atspi_click)
+    if (wayland_click)
+        ret = md_atspi_wayland_click(agent->a11y, action.target_id, true);
+    else if (atspi_click)
         ret = md_atspi_resolve_click(agent->a11y, action.target_id,
                                      action.region[0], action.region[1], true);
     else
@@ -290,6 +295,7 @@ static int agent_execute_locked(MdAgent *agent,
         return -1;
     }
 
+    *occlusion_unverified = wayland_click;
     md_action_cleanup(&action);
     agent->action_count++;
 
@@ -340,9 +346,27 @@ static int agent_action_update_locked(MdAgent *agent, const uint8_t *payload, ui
                                       char **update, bool *is_delta) {
     *update = NULL;
     *is_delta = false;
-    if (!payload || !payload_len || agent_execute_locked(agent, payload, payload_len, "agent") < 0)
+    bool occlusion_unverified;
+    if (!payload || !payload_len ||
+        agent_execute_locked(agent, payload, payload_len, &occlusion_unverified) < 0)
         return -1;
     if (agent->a11y) *update = agent_render_update_locked(agent, is_delta);
+#ifdef __linux__
+    /* Preserve the full-tree and delta shapes for old clients. Compact
+     * headers are not extensible and stay byte-compatible. */
+    if (occlusion_unverified && *update && agent->tree_format == MD_TREE_FORMAT_JSON) {
+        cJSON *doc = cJSON_Parse(*update);
+        cJSON *node = *is_delta ? cJSON_GetArrayItem(doc, 0) : doc;
+        if (cJSON_AddStringToObject(node, "action_guarantee", MD_AGENT_OCCLUSION_UNVERIFIED)) {
+            char *tagged = cJSON_PrintUnformatted(doc);
+            if (tagged) {
+                free(*update);
+                *update = tagged;
+            }
+        }
+        cJSON_Delete(doc);
+    }
+#endif
     return 0;
 }
 
@@ -374,23 +398,30 @@ int md_agent_handle_action(MdAgent *agent, MdStream *stream, uint32_t *seq,
 
 /* ── MCP variant: returns delta as string instead of writing to stream ── */
 
-char *md_agent_handle_action_mcp(MdAgent *agent,
-                                 const uint8_t *payload, uint32_t payload_len) {
+char *md_agent_handle_action_mcp_with_guarantee(MdAgent *agent,
+        const uint8_t *payload, uint32_t payload_len, const char **guarantee) {
+    if (guarantee) *guarantee = NULL;
     if (!agent || !payload || payload_len == 0)
         return NULL;
 
     pthread_mutex_lock(&agent->mu);
-
-    if (agent_execute_locked(agent, payload, payload_len, "agent[mcp]") < 0) {
+    bool occlusion_unverified;
+    if (agent_execute_locked(agent, payload, payload_len, &occlusion_unverified) < 0) {
         pthread_mutex_unlock(&agent->mu);
         return NULL;
     }
 
+    if (occlusion_unverified && guarantee) *guarantee = MD_AGENT_OCCLUSION_UNVERIFIED;
     bool is_delta = false;
     char *out = agent_render_update_locked(agent, &is_delta);
 
     pthread_mutex_unlock(&agent->mu);
     return out;  /* caller frees */
+}
+
+char *md_agent_handle_action_mcp(MdAgent *agent,
+                                 const uint8_t *payload, uint32_t payload_len) {
+    return md_agent_handle_action_mcp_with_guarantee(agent, payload, payload_len, NULL);
 }
 
 static int md_agent_send_tree_locked(MdAgent *agent, MdStream *stream,
