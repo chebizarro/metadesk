@@ -1645,11 +1645,8 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
                         const char *const *acl_relays, int acl_relay_count) {
     int rc = 1;
     MdDesktopAccess desktop;
-    /* Stdio is one local agent session. HTTP grants are request-scoped and
-     * leaving a listener running must not hold the desktop switch on. */
     md_desktop_access_init(&desktop, auto_accessibility);
-    if (!stdio_mode) desktop.automatic = false;
-    md_desktop_access_update(&desktop, MD_CAP_AGENT);
+    if (stdio_mode) md_desktop_access_update(&desktop, MD_CAP_AGENT);
     MdA11yCtx *a11y = md_a11y_create();
     MdInput *input = NULL;
     MdMcpBridge *bridge = NULL;
@@ -1675,6 +1672,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         .input = input,
         .tree_format = tree_format,
         .desktop_access = desktop.status,
+        .http_desktop = http_mode ? &desktop : NULL,
         .settle_ms = 100,
         .stdio_in_fd = stdio_mode ? STDIN_FILENO : -1,
         .stdio_out_fd = stdio_mode ? STDOUT_FILENO : -1,
@@ -1705,8 +1703,8 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     rc = md_mcp_bridge_run_supervised(bridge) < 0 ? 1 : 0;
 
 cleanup:
-    md_desktop_access_update(&desktop, 0);
     md_mcp_bridge_destroy(bridge);
+    md_desktop_access_update(&desktop, 0);
     host_mcp_acl_stop(acl);
     if (input) md_input_destroy(input);
     if (a11y) md_a11y_destroy(a11y);

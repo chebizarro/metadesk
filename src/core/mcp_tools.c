@@ -571,7 +571,9 @@ static const ToolDef tool_defs[] = {
 
 static void desktop_metadata(cJSON *result, void *userdata) {
     ToolHandlerCtx *ctx = userdata;
-    cJSON *status = md_desktop_access_json(ctx->ctx->desktop_access);
+    MdMcpToolCtx *tools = ctx->ctx;
+    cJSON *status = md_desktop_access_json(tools->desktop_status ?
+        tools->desktop_status(tools->desktop_data) : tools->desktop_access);
     if (status)
         cJSON_AddItemToObject(cJSON_AddObjectToObject(result, "_meta"),
                              "metadesk/desktop_accessibility", status);

@@ -53,6 +53,11 @@ static void bridge_a11y_change_cb(const MdA11yDelta *deltas, int count, void *us
     pthread_mutex_unlock(&b->notify_mu);
 }
 
+static MdDesktopAccessStatus bridge_http_desktop_status(void *opaque) {
+    MdMcpBridge *bridge = opaque;
+    return md_mcp_http_desktop_status(bridge->http_ctx);
+}
+
 /* ── Lifecycle ───────────────────────────────────────────────── */
 
 MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *config)
@@ -170,6 +175,7 @@ MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *config)
     /* 8. Create HTTP+SSE transport if requested */
     if (config->http_port > 0) {
         MdMcpHttpConfig http_cfg = {
+            .desktop = config->http_desktop,
             .server = b->server,
             .bind_addr = config->http_bind_addr,
             .port = config->http_port,
@@ -186,6 +192,10 @@ MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *config)
         b->http_ctx = md_mcp_http_create(&http_cfg);
         if (!b->http_ctx)
             goto fail;
+        if (config->http_desktop) {
+            b->tool_ctx.desktop_status = bridge_http_desktop_status;
+            b->tool_ctx.desktop_data = b;
+        }
         /* HTTP responses use per-request sinks; the server write_fn is
          * the notification (SSE) channel. */
         md_mcp_server_set_write_fn(b->server, md_mcp_http_write, b->http_ctx);

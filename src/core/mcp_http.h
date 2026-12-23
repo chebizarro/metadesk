@@ -13,6 +13,7 @@
 #define MD_MCP_HTTP_H
 
 #include "mcp_server.h"
+#include "desktop_access.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -34,6 +35,7 @@ extern "C" {
 typedef struct MdMcpHttp MdMcpHttp;
 
 typedef struct {
+    MdDesktopAccess *desktop; /* borrowed; transport serializes all use */
     MdMcpServer  *server;        /* MCP server to dispatch to         */
     const char   *bind_addr;     /* NULL for localhost only            */
     uint16_t      port;          /* 0 for default (7710)              */
@@ -91,6 +93,8 @@ typedef struct {
 /* Create an HTTP+SSE transport and bind/listen on its socket.
  * Call md_mcp_http_run() to accept and dispatch connections. */
 MdMcpHttp *md_mcp_http_create(const MdMcpHttpConfig *config);
+
+MdDesktopAccessStatus md_mcp_http_desktop_status(MdMcpHttp *http);
 
 /* Bound port, including the kernel-selected ephemeral port; 0 for NULL. */
 uint16_t md_mcp_http_port(const MdMcpHttp *http);
