@@ -11,6 +11,18 @@ project('metadesk', ['c', 'cpp'],
 )
 
 # ── Platform detection ───────────────────────────────────────────────────────
+release_tag = get_option('release_tag')
+product_version = meson.project_version() + '-dev'
+if release_tag != ''
+  version_python = find_program('python3', 'python')
+  product_version = run_command(version_python,
+    files('packaging/release/tag_version.py'), release_tag, check : true).stdout().strip()
+endif
+
+version_config = configuration_data()
+version_config.set_quoted('MD_HOST_VERSION', product_version)
+configure_file(output : 'md_host_version.h', configuration : version_config)
+
 host_os = host_machine.system()  # 'linux', 'darwin', 'windows'
 
 if host_os == 'linux'
@@ -1655,6 +1667,9 @@ test('private session log relay publishing', find_program('python3'),
   args : [files('tests/nostr_acl_fixture.py'), test_session_log],
   env : nostr_test_env, timeout : 20,
 )
+
+test('Windows MSI packaging authoring', find_program('python3', 'python'),
+  args : ['-B', files('packaging/windows/test-packaging.py')])
 
 if host_os == 'darwin'
   test('macOS packaging minimum-version parser', import('python').find_installation('python3'),

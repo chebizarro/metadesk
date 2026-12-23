@@ -82,6 +82,7 @@ export CFLAGS CXXFLAGS LDFLAGS
 ./packaging/linux/build-fipsnode.sh "$work/nostrc-fips" "$work/fipsnode-build" "$work/fipsnode-prefix"
 )
 export MD_FIPSNODE_PREFIX="$work/fipsnode-prefix"
+export MD_RELEASE_TAG="v%{base_version}%{?prerelease:-%{prerelease}}"
 ./packaging/linux/build.sh native "$PWD" "$work/nostrc" "$work/nostrc-static" "$work/native-build"
 ./packaging/linux/produce.py native "$PWD" "$work/native-build" "$work/nostrc" "$work/native-output" --keep-debug \
   --fipsnode-revision "%{nostrc_fips_revision}"

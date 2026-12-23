@@ -3,7 +3,15 @@
            UpgradeCode="0D682EE1-44D8-49AA-865E-EB91C50890FB" Scope="perUser"
            Language="1033" InstallerVersion="500">
     <MajorUpgrade DowngradeErrorMessage="A newer version of Metadesk is already installed."
-                  Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes" />
+                  Schedule="afterInstallInitialize" AllowSameVersionUpgrades="no" />
+    <Property Id="METADESK_RELEASE_VERSION" Value="$(var.ReleaseVersion)" />
+    <Upgrade Id="0D682EE1-44D8-49AA-865E-EB91C50890FB">
+      <UpgradeVersion Minimum="$(var.Version)" Maximum="$(var.Version)"
+                      IncludeMinimum="yes" IncludeMaximum="yes" OnlyDetect="yes"
+                      Property="METADESK_EQUAL_VERSION" />
+    </Upgrade>
+    <Launch Condition="Installed OR NOT METADESK_EQUAL_VERSION"
+            Message="This version of Metadesk is already installed. Uninstall it before installing a different build of the same version." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
     <Property Id="INSTALLDIR">
       <RegistrySearch Id="InstalledDirectory" Root="HKCU" Key="Software\Metadesk.Installer"

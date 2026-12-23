@@ -30,7 +30,7 @@ has no QR support or bundled libqrencode/ZBar pending `md-rvu4`.
 `Pre-release packages` (`.github/workflows/release.yml`) runs after a `v*`
 Git tag push, or manually once the workflow is on the default branch. Manual
 runs always create a draft, never a Git tag. The default draft name is
-`v0.1.0-alpha.1`; choose an unused version tag name. The workflow replaces
+`v0.1.0-alpha.6`; choose an unused version tag name. The workflow replaces
 only its own previous draft with the same name, never a published release.
 A tag push builds again from the tag commit; it cannot publish the assets
 from a draft built at a different commit. Check the corresponding-source
@@ -56,6 +56,14 @@ other inputs are `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGN_IDENTITY`,
 Windows (`md-fjgl`, `md-sfxh`, `md-jsrk`) and Intel macOS (`md-c17b`) are
 outside the required matrix. The Windows producer's existing opt-in
 Authenticode path remains available for its separately qualified MSI.
+Before tagging, qualify the separately built Windows MSI using the **same tag**
+as the workflow's `TAG` (`MD_RELEASE_TAG` for the native Windows build).
+Verify the installed host version, MSI ProductVersion, in-place upgrade and
+downgrade refusal, and regenerate winget manifests from that exact MSI.
+See the [Windows version mapping](windows/README.md#release-versions).
+Meson's numeric project version is a base/library version, not the release
+label. The release workflow uses the tag for distribution labels (including the
+Homebrew cask), with format-specific conversions for native package managers.
 
 ### LGPL library replacement
 

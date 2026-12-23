@@ -12,6 +12,7 @@
  *   5. Handle ping/pong keepalive
  *   6. Clean shutdown on SIGINT/SIGTERM
  */
+#include "md_host_version.h"
 #include "capture.h"
 #ifdef MD_HAVE_PORTAL_INPUT
 #include "portal_session.h"
@@ -1526,6 +1527,7 @@ static void usage(const char *argv0) {
     fprintf(stderr, "  --input-backend auto|portal|uinput|wayland  Input backend (default: auto)\n");
     fprintf(stderr, "  --input-wayland-display PATH  Absolute private Wayland socket; no ambient display\n");
     fprintf(stderr, "  --mcp-tree-format=json|compact  UI tree resource only (default: compact); action results always JSON\n");
+    fprintf(stderr, "  --version        Show the build version\n");
     fprintf(stderr, "  -h, --help       Show this help\n");
 }
 
@@ -3157,6 +3159,10 @@ signaling_ready:
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--version")) {
+        puts("metadesk-host " MD_HOST_VERSION);
+        return 0;
+    }
 #ifdef _WIN32
     if (argc == 2 && !strcmp(argv[1], "--managed-stop")) return md_host_lifecycle_stop();
     if (!md_windows_ca_init()) return 1;

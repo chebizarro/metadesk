@@ -49,7 +49,7 @@ build_deb() {
     local image=${deb_images[$distro]:?unknown .deb target}
     export_nostrc
     fetch_fipsnode_source "$work/nostrc-fips"
-    docker run --rm -e SOURCE_DATE_EPOCH -v "$src:/src:ro" -v "$work:/work" "$image" \
+    docker run --rm -e SOURCE_DATE_EPOCH -e MD_RELEASE_TAG -v "$src:/src:ro" -v "$work:/work" "$image" \
         /src/packaging/linux/debian/build-in-container.sh /src /work/nostrc /work/nostrc-fips \
         "$NOSTRC_FIPS_REVISION" "$package_version-1~$distro" /work/deb-build
     local deb=("$work/deb-build/deb/"metadesk_*.deb) manager=("$work/deb-build/deb/"metadesk-manager_*.deb) name

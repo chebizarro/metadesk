@@ -85,6 +85,39 @@ versions and configure receipts remain in the build output. This gate does not
 prove all possible runtime dlopens; installed help tests remove MSYS2/build paths
 from DLL search and therefore catch missing startup libraries.
 
+## Release versions
+
+Pass the exact release tag (or proposed tag during qualification) as
+`MD_RELEASE_TAG=v0.1.0-alpha.6` in the CLANGARM64 shell **before**
+running `build-arm64.sh`. This is the same tag used by the release workflow
+for its artifacts and Homebrew cask. The build passes it to Meson; the host
+reports `metadesk-host 0.1.0-alpha.6` with `--version`. The MSI producer
+reads that version from the staged host: there is no independent numeric
+version to set. The MSI filename uses the public version without the leading
+`v`. Meson's base version remains separate from the release label.
+
+MSI compares only the first three numeric fields (limits 255, 255, 65535).
+For public version `M.m.p`, ProductVersion is `M.m.(256*p + slot)`.
+All three public components must be 0–255; prerelease numbers must be 1–63,
+without leading zeros. The slots are `n` for `alpha.n`, `64+n` for
+`beta.n`, `128+n` for `rc.n`, and 255 for final. Other suffixes, build
+metadata, and out-of-range releases are rejected. For example:
+
+| Release tag | MSI ProductVersion |
+|---|---|
+| v0.1.0-alpha.5 | 0.1.5 |
+| v0.1.0-alpha.6 | 0.1.6 |
+| v0.1.0-beta.1 | 0.1.65 |
+| v0.1.0 | 0.1.255 |
+| v0.1.1 | 0.1.511 |
+
+Leave `MD_RELEASE_TAG` unset for an untagged development build. The host
+and filename use the Meson base with `-dev`; the MSI uses reserved
+ProductVersion `0.0.0`. Install it on a clean test account or uninstall an
+existing Metadesk MSI first. It cannot replace a release. A release can
+replace it, and it cannot co-install into the same directory; uninstall
+before switching between different development builds.
+
 ## MSI and signing
 
 Obtain WiX 5.0.2 from its [official release](https://github.com/wixtoolset/wix/releases/tag/v5.0.2).
@@ -128,8 +161,9 @@ The [Environment authoring](https://docs.firegiant.com/wix/schema/wxs/environmen
 uses `Permanent=no`, `System=no`; uninstall removes just our PATH entry.
 The [MajorUpgrade authoring](https://docs.firegiant.com/wix/schema/wxs/majorupgrade/)
 blocks downgrades and removes the previous product inside the install transaction.
-Same three-part-version rebuilds replace rather than co-install; four-part
-versions are rejected. HKCU stores/restores the installed directory for normal
+Running the same MSI again enters normal Windows Installer maintenance
+(repair with `msiexec /f`). A different MSI at the same version is refused;
+publish distinct release tags rather than rebuilding an existing release. HKCU stores/restores the installed directory for normal
 maintenance/uninstall; only the dedicated `Software\Metadesk.Installer` marker
 tree is deleted, not application settings.
 Never change UpgradeCode `0D682EE1-44D8-49AA-865E-EB91C50890FB` between releases.
@@ -141,11 +175,17 @@ harness locks/disconnects the console or stops another lane's processes.
 ## Installed validation and winget (no submission)
 
 ```powershell
-.\metadesk\packaging\windows\test-install.ps1 -Msi .\unsigned\metadesk-0.1.0-arm64.msi -EvidenceDirectory .\smoke
-# Optional -UpgradeMsi points to a separately built higher three-part MSI version.
-.\metadesk\packaging\windows\write-winget.ps1 -Msi .\unsigned\metadesk-0.1.0-arm64.msi -InstallerUrl https://example.invalid/metadesk/metadesk-0.1.0-arm64.msi -Output .\winget
+.\metadesk\packaging\windows\test-install.ps1 -Msi .\unsigned\metadesk-0.1.0-alpha.6-arm64.msi -EvidenceDirectory .\smoke
+# Optional -UpgradeMsi points to an MSI built with a later release tag.
+.\metadesk\packaging\windows\write-winget.ps1 -Msi .\unsigned\metadesk-0.1.0-alpha.6-arm64.msi -InstallerUrl https://example.invalid/metadesk/metadesk-0.1.0-alpha.6-arm64.msi -Output .\winget
 winget validate .\winget
 ```
+
+The winget generator reads ProductVersion and ProductCode from the finished
+MSI. Winget uses the sortable numeric ProductVersion as PackageVersion,
+matching Windows Apps & Features; the original release version is in the
+file/URL and manifest release notes. Development MSIs cannot generate winget
+manifests. The templates under `winget/` are examples, not release inputs.
 
 The test uses `%LOCALAPPDATA%\Programs\Metadesk-W10-Test`, refusing any existing
 product/menu/installer key. It launches new `cmd /d` processes using persisted
