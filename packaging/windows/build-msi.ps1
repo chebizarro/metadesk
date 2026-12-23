@@ -14,7 +14,7 @@ if (Test-Path $Output) { throw 'Output directory must be new' }
 $Stage = (Resolve-Path $Stage).Path
 $Output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
 if ($Output.StartsWith($Stage.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Output must be outside stage' }
-foreach ($required in 'metadesk-host.exe','metadesk-client.exe','LICENSE','THIRD_PARTY_NOTICES.md','LGPL-SOURCE-OFFER.md','ffmpeg-corresponding-source.tar.gz','runtime-manifest.json','cacert.pem','licenses/cacert-MPL-2.0.txt') {
+foreach ($required in 'metadesk-host.exe','metadesk-client.exe','LICENSE','THIRD_PARTY_NOTICES.md','LGPL-SOURCE-OFFER.md','ffmpeg-corresponding-source.tar.gz','runtime-manifest.json','cacert.pem','licenses/cacert-MPL-2.0.txt','source-inputs.json','licenses/nostrc-LICENSE','licenses/lwip-COPYING','licenses/fips-upstream-LICENSE') {
     if (!(Test-Path (Join-Path $Stage $required) -PathType Leaf)) { throw "Incomplete stage: $required" }
 }
 $manifestPath = Join-Path $Stage 'runtime-manifest.json'
@@ -22,6 +22,33 @@ $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
 if (!$manifest.ca_bundle.sha256 -or
     (Get-FileHash (Join-Path $Stage 'cacert.pem') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $manifest.ca_bundle.sha256) {
     throw 'Uninventoried or modified CA bundle'
+}
+$lockPath = Join-Path $PSScriptRoot 'sources.lock.json'
+if ((Get-FileHash (Join-Path $Stage 'source-inputs.json')).Hash -ne (Get-FileHash $lockPath).Hash) {
+    throw 'Staged sources do not match the producer source lock'
+}
+$lock = Get-Content $lockPath -Raw | ConvertFrom-Json
+$node = $manifest.embedded_fips_node
+if ($node.linkage -cne 'static' -or $node.library -cne 'libmetadesk-0.dll' -or
+    !$manifest.files.'libmetadesk-0.dll' -or $node.source.url -cne $lock.nostrc.url -or
+    $node.source.commit -cne $lock.nostrc.commit -or $node.source.tree -cne $lock.nostrc.tree) {
+    throw 'Missing embedded FIPS node or mismatch with the locked nostrc source'
+}
+$nodePatch = '0001-nip11-use-windows-ca.patch'
+$nodePatchPath = "sources/nostrc/$nodePatch"
+$nodePatchHash = (Get-FileHash (Join-Path $PSScriptRoot "patches/$nodePatch")).Hash
+if ($node.source_patch.path -cne $nodePatchPath -or $node.source_patch.sha256 -ne $nodePatchHash -or
+    (Get-FileHash (Join-Path $Stage $nodePatchPath)).Hash -ne $nodePatchHash) {
+    throw 'Missing or modified nostrc NIP-11 CA source patch'
+}
+$glibSource = @($lock.'glib2-recipe'.git_blob_sha1.PSObject.Properties.Name) +
+    @('glib-2.90.1.tar.xz','7e69f88480a4bf8d9653efd0310c4c25390a0c8b.patch')
+foreach ($name in $glibSource) {
+    $relative = "sources/glib2/$name"
+    $entry = $manifest.glib_source_files.PSObject.Properties[$relative]
+    if (!$entry -or (Get-FileHash (Join-Path $Stage $relative)).Hash -ne $entry.Value) {
+        throw "Uninventoried or modified GLib source: $relative"
+    }
 }
 $peFiles = @(Get-ChildItem $Stage -File -Recurse | Where-Object { $_.Extension -in '.exe','.dll' })
 if ($peFiles.Count -ne @($manifest.files.PSObject.Properties).Count) { throw 'PE inventory count mismatch' }

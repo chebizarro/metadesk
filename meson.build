@@ -1671,6 +1671,12 @@ test('private session log relay publishing', find_program('python3'),
 test('Windows MSI packaging authoring', find_program('python3', 'python'),
   args : ['-B', files('packaging/windows/test-packaging.py')])
 
+if host_os != 'windows'
+  test('Release embedded mesh packaging', find_program('python3'),
+    args : ['-B', '-m', 'unittest', 'discover', '-s', meson.project_source_root() / 'packaging/release',
+            '-p', 'test_mesh.py'])
+endif
+
 if host_os == 'darwin'
   test('macOS packaging minimum-version parser', import('python').find_installation('python3'),
     args : [files('packaging/macos/test-packaging.py')])

@@ -23,6 +23,23 @@
     "version": "2.15.1-1",
     "license": "MIT and Lucent dtoa notice"
   },
+  "glib2": {
+    "version": "2.90.1-1",
+    "license": "LGPL-2.1-or-later"
+  },
+  "libsodium": {
+    "version": "1.0.22-3",
+    "license": "ISC"
+  },
+  "libyaml": {
+    "version": "0.2.5-2",
+    "license": "MIT",
+    "source_license_fallback": "libyaml-notices"
+  },
+  "pcre2": {
+    "version": "10.49-2",
+    "license": "BSD-3-Clause"
+  },
   "libc++": {
     "version": "23.1.5-1",
     "license": "Apache-2.0 WITH LLVM-exception"

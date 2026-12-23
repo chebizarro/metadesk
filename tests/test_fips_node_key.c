@@ -96,14 +96,6 @@ static void test_default_config(void) {
     yaml = md_fips_embed_default_yaml(relays, 1, many, MD_FIPS_EMBED_STUN_MAX, NULL, 0);
     MD_CHECK(yaml != NULL);
     free(yaml);
-#ifdef _WIN32
-    /* No relay rendezvous on Windows yet: the built-in configuration is
-     * refused before any node state is created. */
-    MdFipsEmbedOpen open = { .role = "host", .state_dir = "Z:\\nowhere\\md-yqcl", .relays = relays,
-                             .relay_count = 1, .stun_servers = stun, .stun_count = 1 };
-    errno = 0;
-    MD_CHECK(md_fips_embed_open(&open, err, sizeof(err)) == NULL && errno == ENOTSUP);
-#endif
     /* Releasing a node that was never started is nothing to do. */
     MD_CHECK(md_fips_embed_admit(NULL, NULL) == 0);
     MD_CHECK(md_fips_embed_admit(NULL, "npub1x") != 0);
