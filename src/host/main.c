@@ -1897,6 +1897,7 @@ static int host_run(int argc, char **argv) {
     sigemptyset(&term_signals);
     sigaddset(&term_signals, SIGINT);
     sigaddset(&term_signals, SIGTERM);
+    sigaddset(&term_signals, SIGHUP);
     if (pthread_sigmask(SIG_BLOCK, &term_signals, NULL) != 0) {
         fprintf(stderr, "ERROR: cannot block termination signals\n");
         return 1;
@@ -2530,12 +2531,15 @@ static int host_run(int argc, char **argv) {
                 management = md_management_start_host(&access, nostr, host_key, management_socket,
                     ctx.supported_caps, host_management_wake, &ctx, managed, account.binding,
                     announcement_relays_configured && !ctx.route.embedded_unavailable);
+#ifndef _WIN32
+            else
+                fprintf(stderr, "host: management endpoint unavailable: cannot read host public key\n");
+#endif
             free(host_key);
             if (!management) {
 #ifdef _WIN32
                 fprintf(stderr, "host: management endpoint unavailable/unsafe; use --management-socket with a local named-pipe path\n");
-#else
-                fprintf(stderr, "host: management endpoint unavailable/unsafe; use --management-socket with a private canonical parent\n");
+
 #endif
                 if (managed || attended || management_socket) goto signaling_failed;
             }

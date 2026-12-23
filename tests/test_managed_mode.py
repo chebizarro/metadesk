@@ -46,7 +46,7 @@ def main():
             run([host,'account','add','nip5f',HOST_PK,'Managed fixture'])
             run([host,'account','bind-role','host','nip5f',HOST_PK])
             path=root/'host.sock'; generations=[]
-            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGKILL, signal.SIGTERM):
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGKILL, signal.SIGHUP):
                 p=Process([host,'--managed','--no-input','--no-capture','--relay',
                            f'ws://127.0.0.1:{relay.server_address[1]}','--management-socket',str(path)],env)
                 try:

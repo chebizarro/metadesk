@@ -237,6 +237,7 @@ static void *bridge_signal_wait(void *userdata)
     sigemptyset(&signals);
     sigaddset(&signals, SIGINT);
     sigaddset(&signals, SIGTERM);
+    sigaddset(&signals, SIGHUP);
     int sig;
     if (sigwait(&signals, &sig) == 0)
         md_mcp_bridge_shutdown(life->bridge);
