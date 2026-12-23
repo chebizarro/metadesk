@@ -150,9 +150,12 @@ fatal. No attended inbox is exposed without a working authenticated endpoint.
   its canonical parent must be user-owned/owner-only, without symlink aliases.
   Socket mode is 0600. Client verifies directory/socket ownership, type and
   permissions **and** server kernel credentials before sending a command.
-- Existing endpoints of **any** type are never stolen or automatically unlinked.
-  For crash recovery, independently establish that the old host is gone before
-  removing its stale socket. Normal shutdown removes only the bound inode.
+- Both attended and managed Unix hosts can reclaim a stale same-user mode-0600
+  socket while holding the endpoint's private `.lock`. The host requires a
+  refused connection and an unchanged inode; it never replaces a live listener,
+  a non-socket, or an endpoint with the wrong owner or mode. The empty lock file
+  remains across restarts so competing hosts use the same inode. SIGINT, SIGTERM
+  and SIGHUP use the normal shutdown path, which removes only the bound socket.
 - No TCP listener, remote management command, key import, signer operation,
   arbitrary event publishing, or generic RPC forwarding exists here. Same-user
   native processes are inside this trust boundary, not sandboxed from each other.
@@ -167,6 +170,33 @@ fatal. No attended inbox is exposed without a working authenticated endpoint.
   permissive pipe or TCP fallback. The [native second-user test](testing/windows-build.md#management-pipe-second-local-user)
   verified that a different authenticated local user was denied at pipe open,
   before either SID check ran.
+
+## Desktop accessibility
+
+Linux enables AT-SPI when a bound connection has the **Agent** grant; a
+video-only grant does not change the desktop. The host restores what it enabled
+when the grant is lost (including **Kick**), the connection ends, or the host
+stops. After an unclean exit it reconciles its marker in
+`$XDG_STATE_HOME/metadesk/desktop-access.restore` (default:
+`~/.local/state/metadesk`) on its next start. Use the same host state directory
+and desktop configuration on restart. If accessibility was already on, the
+host does not turn it off. If a screen reader takes over during the session,
+the host leaves accessibility on.
+
+Specify `--no-enable-accessibility` for detect-only operation, including
+skipping crash recovery. The host does not set the screen-reader flag. The
+Linux AT-SPI launcher can persist `IsEnabled` to GNOME's
+`org.gnome.desktop.interface toolkit-accessibility` key; on Linux without
+that schema the journal is scoped to the current session bus. Existing
+applications may need to be restarted to show up. Enabling this setting does
+not give a client the Agent or Input grant.
+
+Check `metadesk-host session --socket "$SOCKET" list` →
+`host.desktop_accessibility`, or read the host log. The status includes
+`state`, `reason`, and `restart_may_be_needed`. On macOS the host checks
+Accessibility permission without prompting; grant it in System Settings if
+needed. Windows UI Automation has no equivalent enable switch; application
+and privilege boundaries still apply.
 
 ## Private availability
 

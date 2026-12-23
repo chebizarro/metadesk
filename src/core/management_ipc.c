@@ -207,6 +207,8 @@ static cJSON *snapshot(MdManagementIpc *s, const char *error) {
 #endif
     cJSON_AddStringToObject(host,"state",v.lifecycle[0] ? v.lifecycle : "starting");
     cJSON_AddStringToObject(host,"mode","user-session");
+    cJSON *desktop = md_desktop_access_json(v.desktop_access);
+    if (desktop) cJSON_AddItemToObject(host,"desktop_accessibility",desktop);
     cJSON_AddBoolToObject(host,"public_announcement_enabled",discovery.enabled);
     cJSON_AddStringToObject(host,"public_announcement_status",discovery.status);
     cJSON_AddNumberToObject(host,"discovery_revision",(double)discovery.revision);

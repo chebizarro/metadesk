@@ -122,6 +122,12 @@ void md_host_access_lifecycle(MdHostAccess *a, bool managed, const char *state) 
     }
     pthread_mutex_unlock(&a->mu);
 }
+void md_host_access_desktop(MdHostAccess *a, MdDesktopAccessStatus status) {
+    pthread_mutex_lock(&a->mu);
+    a->view.desktop_access = status;
+    changed(a);
+    pthread_mutex_unlock(&a->mu);
+}
 void md_host_access_destroy(MdHostAccess *a) {
     for (size_t i = 0; i < MD_HOST_REMEMBERED_PRINCIPALS && a->remembered[i]; ++i)
         free(a->remembered[i]);

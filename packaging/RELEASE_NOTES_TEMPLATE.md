@@ -6,6 +6,13 @@
 
 ## Changes
 
+- Linux enables desktop accessibility for agent sessions and restores the
+  previous setting afterward, including on restart after a crash. Video-only
+  sessions leave it alone. Pass `--no-enable-accessibility` for detect-only
+  operation. If an app is missing from the tree, it may need a restart.
+- Unix hosts reclaim verified stale management sockets without replacing
+  live listeners. SIGHUP now follows the normal shutdown path.
+
 - <USER_VISIBLE_CHANGES>
 - GNOME Wayland click-by-ID can activate eligible accessibility controls directly. It sends no pointer input and cannot verify whether another window covers the control.
 - <KNOWN_LIMITATIONS>

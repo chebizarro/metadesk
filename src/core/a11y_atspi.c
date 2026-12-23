@@ -525,11 +525,21 @@ fail:
     return -1;
 }
 
+/* The 2.52 libatspi desktop cache is initially populated by GetChildren;
+ * an embed after that snapshot can be absent until the signal is dispatched.
+ * Read registry membership live when resolving a tree or an action, without
+ * disabling the caches of every toolkit application. */
+static AtspiAccessible *registry_desktop(void) {
+    AtspiAccessible *desktop = atspi_get_desktop(0);
+    if (desktop) atspi_accessible_clear_cache_single(desktop);
+    return desktop;
+}
+
 static int atspi_get_tree_unlocked(MdA11yCtx *ctx, MdA11yNode **out_root) {
     AtspiState *st = ctx->backend_data;
     if (!st || !atomic_load(&st->connected) || !out_root) return -1;
 
-    AtspiAccessible *desktop = atspi_get_desktop(0);
+    AtspiAccessible *desktop = registry_desktop();
     if (!desktop) {
         MD_LOG_E("failed to get desktop");
         return -1;
@@ -640,7 +650,7 @@ static bool atspi_showing(AtspiAccessible *obj) {
  * toplevel using its local PID, a unique title, and its screen frame.
  * Do not use AT-SPI desktop children as a stacking order. */
 static AtspiAccessible *atspi_window(const MdA11yX11Window *native) {
-    AtspiAccessible *desktop = atspi_get_desktop(0), *match = NULL;
+    AtspiAccessible *desktop = registry_desktop(), *match = NULL;
     if (!desktop) return NULL;
     GError *error = NULL;
     int apps = atspi_accessible_get_child_count(desktop, &error);
@@ -893,7 +903,7 @@ static const char *check_local_geometry(LocalClick *op, AtspiAccessible *app,
 }
 
 static AtspiAccessible *find_click_application(const char *id, const char **refusal) {
-    g_autoptr(AtspiAccessible) desktop = atspi_get_desktop(0), app = NULL;
+    g_autoptr(AtspiAccessible) desktop = registry_desktop(), app = NULL;
     g_autoptr(GError) error = NULL;
     *refusal = "AT-SPI application registry unavailable or ambiguous";
     if (!desktop) return NULL;
