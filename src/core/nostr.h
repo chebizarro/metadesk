@@ -378,6 +378,8 @@ int md_nostr_send_session_accept(MdNostr *n, const char *client_pubkey_hex,
  * request. Caller owns admission; never call on receipt of an unvetted DM.
  * One positive relay OK is success; other routes continue independently
  * within the request's Unix-second correlation window. */
+enum { MD_SESSION_REPLY_UNAVAILABLE = -1, MD_SESSION_REPLY_SIGNING = -2,
+       MD_SESSION_REPLY_RELAY = -3, MD_SESSION_REPLY_EXPIRED = -4 };
 int md_nostr_send_session_reply(MdNostr *n, const char *peer, const char *json,
                                 int64_t expires_at);
 

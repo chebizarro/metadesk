@@ -1763,6 +1763,9 @@ if enable_nip5f and enable_client and (host_os == 'linux' or host_os == 'darwin'
     args : [files('tests/test_host_approval.py'), metadesk_host, metadesk_client, access_signer_fixture],
     timeout : 180)
   if host_os == 'linux'
+    test('attended consent startup beyond signed request expiry', accounts_python,
+      args : [files('tests/test_host_approval.py'), metadesk_host, metadesk_client,
+              access_signer_fixture, '--consent', test_host_binding], timeout : 130)
     test('attended agent accessibility lifecycle', accounts_python,
       args : [files('tests/test_host_approval.py'), metadesk_host, metadesk_client,
               access_signer_fixture, '--desktop-access'], timeout : 120)

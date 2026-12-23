@@ -299,6 +299,8 @@ typedef struct {
     MdViewerInput viewer_input;
     uint64_t grant_revision;
     MdTreeFormat  accepted_tree_format; /* confirmed tree format          */
+    uint64_t      request_started_ms; /* under g_negotiation_mu */
+    int64_t       startup_until;
     atomic_int    session_accepted;   /* 1 accepted, -1 refused; under mutex */
     uint64_t       answer_deadline_ms, route_deadline_ms; /* g_negotiation_mu */
     bool           publish_rejected, pending_reconnect; /* g_negotiation_mu */
@@ -399,11 +401,33 @@ static void on_session_dm(const char *sender_pubkey_hex, const char *content,
         return;
     }
 
+    MdSessionPending pending;
+    if (md_session_pending_from_json(content, &pending) == 0) {
+        pthread_mutex_lock(&g_negotiation_mu);
+        bool matched = info->live && ctx->expected_host_pk[0] && ctx->request_pending &&
+            !ctx->session_accepted && !ctx->startup_until && received < ctx->answer_deadline_ms &&
+            md_session_pending_matches(&pending, &ctx->pending_req, info->rumor_created_at);
+        if (matched) {
+            ctx->startup_until = pending.startup_until;
+            ctx->answer_deadline_ms = ctx->request_started_ms +
+                (uint64_t)(pending.startup_until - ctx->pending_req.issued_at) * 1000;
+            ctx->connection_status = "Waiting for approval on the host (or for capture to become ready)";
+        }
+        pthread_mutex_unlock(&g_negotiation_mu);
+        if (matched) {
+            fprintf(stderr, "client: waiting for approval on the host or capture startup\n");
+            if (ctx->session_ch) go_channel_try_send(ctx->session_ch, (void *)(uintptr_t)1);
+        }
+        return;
+    }
+
     MdSessionReject reject;
     if (md_session_reject_from_json(content, &reject) == 0) {
         pthread_mutex_lock(&g_negotiation_mu);
         bool matched = ctx->request_pending && !ctx->session_accepted &&
-            received < ctx->answer_deadline_ms && md_session_reject_matches_request(&reject, &ctx->pending_req,
+            received < ctx->answer_deadline_ms &&
+            md_session_reply_in_window(&ctx->pending_req, ctx->startup_until, reject.startup_until, info->rumor_created_at) &&
+            md_session_reject_matches_request(&reject, &ctx->pending_req,
                                                info->rumor_created_at);
         if (matched) {
             if (!strcmp(reject.reason, "busy")) ctx->session_accepted = CLIENT_NEGOTIATION_BUSY;
@@ -431,6 +455,7 @@ static void on_session_dm(const char *sender_pubkey_hex, const char *content,
     pthread_mutex_lock(&g_negotiation_mu);
     uint64_t route_deadline = md_client_route_deadline(ctx->answer_deadline_ms, received);
     bool matched = ctx->request_pending && !ctx->session_accepted && route_deadline &&
+        md_session_reply_in_window(&ctx->pending_req, ctx->startup_until, acc.startup_until, info->rumor_created_at) &&
         md_session_accept_matches_request(&acc, &ctx->pending_req,
                                           info->rumor_created_at);
     if (matched && !acc.tls_cert_sha256[0]) {
@@ -463,6 +488,7 @@ static void on_session_dm(const char *sender_pubkey_hex, const char *content,
         ctx->granted_caps = acc.granted;
         ctx->accepted_tree_format = acc.tree_format;
         ctx->route_deadline_ms = route_deadline;
+        ctx->connection_status = NULL;
         ctx->session_accepted = 1;
         ctx->request_pending = 0;
     }
@@ -656,7 +682,8 @@ static void reset_session_accept_state(ClientCtx *ctx) {
     ctx->grant_revision = 0;
     ctx->accepted_tree_format = MD_TREE_FORMAT_COMPACT;
     ctx->session_accepted = 0;
-    ctx->answer_deadline_ms = ctx->route_deadline_ms = 0;
+    ctx->answer_deadline_ms = ctx->route_deadline_ms = ctx->request_started_ms = 0;
+    ctx->startup_until = 0;
     ctx->publish_rejected = ctx->pending_reconnect = false;
 }
 
@@ -675,6 +702,7 @@ static int negotiate_session(MdNostr *nostr, ClientCtx *ctx,
         .clipboard_directions=ctx->clipboard_requested,
         .live_grants = true,
         .input_edges = true,
+        .startup_wait = true,
         .quality = ctx->requested_quality, .quality_present = true,
     };
     strcpy(req.output,ctx->requested_output);
@@ -710,7 +738,8 @@ static int negotiate_session(MdNostr *nostr, ClientCtx *ctx,
     ctx->pending_req = req;
     ctx->pending_reconnect = ctx->has_bound;
     ctx->request_pending = 1;
-    uint64_t deadline = ctx->answer_deadline_ms = MD_CLIENT_CLOCK_MS() + wait_ms;
+    ctx->request_started_ms = MD_CLIENT_CLOCK_MS();
+    uint64_t deadline = ctx->answer_deadline_ms = ctx->request_started_ms + wait_ms;
     pthread_mutex_unlock(&g_negotiation_mu);
 
     printf("client: sending session request DM (request_id=%.8s...)...\n", req.request_id);
@@ -734,15 +763,21 @@ static int negotiate_session(MdNostr *nostr, ClientCtx *ctx,
         pthread_mutex_unlock(&g_negotiation_mu);
         bool routes_failed = md_nostr_client_routes_failed(nostr, publish_rejected);
         pthread_mutex_lock(&g_negotiation_mu);
-        uint32_t left = md_client_budget_left(deadline, MD_CLIENT_CLOCK_MS(), UINT32_MAX);
-        if (routes_failed && !ctx->session_accepted) {
+        uint32_t left = md_client_budget_left(ctx->answer_deadline_ms, MD_CLIENT_CLOCK_MS(), UINT32_MAX);
+        if (routes_failed && !ctx->session_accepted && !ctx->startup_until) {
             ctx->session_accepted = CLIENT_NEGOTIATION_RELAY_FAILED;
             ctx->connection_status = publish_rejected ? "Session request publication failed on all routes" :
                 "All session inbox routes refused";
         }
         accepted = ctx->session_accepted;
         bool done = accepted || !left || !client_owner_current(ctx);
-        if (done) ctx->request_pending = 0;
+        if (done) {
+            ctx->request_pending = 0;
+            if (!accepted && !left)
+                ctx->connection_status = ctx->startup_until ?
+                    "Host startup expired while waiting for local approval or capture" :
+                    "Host did not answer before the request expired (unreachable or not yet approved)";
+        }
         pthread_mutex_unlock(&g_negotiation_mu);
         if (done) break;
         go_select_timeout(cases, 3, left);
@@ -760,7 +795,7 @@ static int negotiate_session(MdNostr *nostr, ClientCtx *ctx,
         return accepted;
     }
     if (!accepted) {
-        fprintf(stderr, "ERROR: timed out waiting for session accept\n");
+        fprintf(stderr, "ERROR: timed out waiting for session accept: %s\n", ctx->connection_status);
         if (ctx->monitor_control || ctx->clipboard_requested)
             fprintf(stderr,"  Requested monitor/clipboard capabilities require an updated host and explicit grants.\n");
         return -1;

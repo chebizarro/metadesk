@@ -1111,7 +1111,10 @@ static void test_portal_responses(void) {
         MdCaptureCtx *ctx = md_capture_create(&cfg);
         MD_CHECK(ctx != NULL);
         double start = test_now();
-        MD_CHECK(md_capture_start(ctx) == (mode == 6 || mode == 7 ? MD_CAPTURE_DESKTOP_LOCKED : MD_CAPTURE_ERROR));
+        int expected_status = MD_CAPTURE_ERROR;
+        if (mode == 6 || mode == 7) expected_status = MD_CAPTURE_DESKTOP_LOCKED;
+        if (mode == 2 || mode == 5 || mode == 8) expected_status = MD_CAPTURE_CONSENT_TIMEOUT;
+        MD_CHECK(md_capture_start(ctx) == expected_status);
         double elapsed = test_now() - start;
         MD_CHECK(elapsed < 1.5);
         if (mode == 2 || mode == 5 || mode == 8 || mode == 9) MD_CHECK(elapsed >= .4);

@@ -237,6 +237,7 @@ static void reserve(MdHostAccess *a, const MdHostRequest *q) {
 
 static void clear_active(MdHostAccess *a) {
     a->active_taken = false;
+    a->startup_until = 0;
     a->view.occupied = a->view.revoked = a->view.legacy_reduced = false;
     a->view.ceiling = 0;
     a->view.applied_acl_version = a->grant_revision = 0;
@@ -401,9 +402,20 @@ bool md_host_access_valid(MdHostAccess *a, const char *id) {
     return md_host_access_permit(a, id, 0);
 }
 
+bool md_host_access_extend_startup(MdHostAccess *a, const char *id, int64_t now, int64_t until) {
+    pthread_mutex_lock(&a->mu);
+    const MdSessionRequest *req = &a->view.active.request;
+    bool ok = slot_valid(a, id) && a->active_taken && !a->view.session_id[0] &&
+        !a->startup_until && req->startup_wait && now < req->expires_at &&
+        until > req->expires_at && until - req->issued_at <= MD_SESSION_STARTUP_MAX_S;
+    if (ok) a->startup_until = until;
+    pthread_mutex_unlock(&a->mu);
+    return ok;
+}
+
 static bool negotiating(MdHostAccess *a, const char *id, bool loaded, int64_t now) {
     return slot_valid(a, id) && !a->view.session_id[0] &&
-        now < a->view.active.request.expires_at &&
+        now < (a->startup_until ? a->startup_until : a->view.active.request.expires_at) &&
         (a->view.active.source == MD_HOST_GRANT_ONCE || loaded);
 }
 

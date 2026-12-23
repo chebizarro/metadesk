@@ -319,7 +319,7 @@ static void token_update(const char *previous, const char *replacement) {
 static void lifecycle(MdPortalSession *p, DBusMessage *msg);
 
 static DBusMessage *request(MdPortalSession *p, const char *method, const char *restore,
-                            const MdCaptureConfig *capture) {
+                            const MdCaptureConfig *capture, int *status) {
     char token[40], path[512];
     snprintf(token, sizeof(token), "md_input_%u", ++p->serial);
     snprintf(path, sizeof(path), OBJECT "/request/%s/%s", p->sender, token);
@@ -392,6 +392,7 @@ static DBusMessage *request(MdPortalSession *p, const char *method, const char *
                     MD_LOG_W("RemoteDesktop %s response=%u (%s) after %" PRId64 " ms",
                              method, response, response == 1 ? "cancelled" : "portal did not complete",
                              elapsed);
+                    if (start && response == 1 && status) *status = MD_CAPTURE_CONSENT_REFUSED;
                     dbus_message_unref(event);
                     return NULL;
                 }
@@ -678,19 +679,19 @@ MdPortalSession *md_portal_session_create(const MdCaptureConfig *capture, uint32
         !add_match(p, "type='signal',sender='" PORTAL "',interface='" SESSION "'") ||
         !add_match(p, "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='" PORTAL "'")) goto fail;
     stage = "CreateSession";
-    DBusMessage *resp = request(p, "CreateSession", NULL, NULL);
+    DBusMessage *resp = request(p, "CreateSession", NULL, NULL, NULL);
     const char *session = NULL;
     bool ok = resp && lookup(resp, "session_handle", DBUS_TYPE_STRING, &session) && !strcmp(session, p->session);
     if (resp) dbus_message_unref(resp);
     if (!ok) goto fail;
     pthread_mutex_lock(&token_mutex); token_load(token); pthread_mutex_unlock(&token_mutex);
     stage = "SelectDevices";
-    resp = request(p, "SelectDevices", token, NULL);
+    resp = request(p, "SelectDevices", token, NULL, NULL);
     if (!resp) goto fail;
     dbus_message_unref(resp);
     if (capture) {
         stage = "SelectSources";
-        resp = request(p, "SelectSources", NULL, capture);
+        resp = request(p, "SelectSources", NULL, capture, NULL);
         if (!resp) goto fail;
         dbus_message_unref(resp);
     }
@@ -703,7 +704,7 @@ MdPortalSession *md_portal_session_create(const MdCaptureConfig *capture, uint32
     MD_LOG_I("Awaiting RemoteDesktop consent (%s, restore token supplied=%s, budget remaining=%d ms)",
              capture ? "capture and input" : "input only", *token ? "yes" : "no", remaining(p));
     stage = "Start";
-    resp = request(p, "Start", NULL, NULL);
+    resp = request(p, "Start", NULL, NULL, status);
     if (!resp) goto fail;
     start_accepted = true;
     uint32_t devices = 0;
@@ -764,6 +765,8 @@ MdPortalSession *md_portal_session_create(const MdCaptureConfig *capture, uint32
     pthread_mutex_unlock(&token_mutex);
     return p;
 fail:
+    if (status && *status == MD_CAPTURE_ERROR && !strcmp(stage, "Start") && remaining(p) <= 0)
+        *status = MD_CAPTURE_CONSENT_TIMEOUT;
     if (start_accepted) {
         pthread_mutex_lock(&token_mutex);
         token_update(token, NULL);

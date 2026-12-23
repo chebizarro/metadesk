@@ -55,13 +55,27 @@ int md_encoder_set_quality(MdEncoder *e,uint32_t w,uint32_t h,uint32_t fps,uint3
 int test_set_quality(MdEncoder *e,uint32_t w,uint32_t h,uint32_t fps,uint32_t br) {
     return fail_quality ? -1 : md_encoder_set_quality(e,w,h,fps,br);
 }
-static bool fake_output_capture, fail_output_capture;
+static bool fake_output_capture, fail_output_capture, consent_fixture;
 MdCaptureCtx *md_capture_create(const MdCaptureConfig *cfg);
-static int output_start(MdCaptureCtx *c) { c->active=true; return 0; }
+static int output_start(MdCaptureCtx *c) {
+#ifndef _WIN32
+    if (consent_fixture) {
+        puts("fixture: awaiting synthetic consent");
+        struct pollfd fd = {.fd = STDIN_FILENO, .events = POLLIN};
+        int rc = poll(&fd, 1, (int)md_capture_consent_timeout_ms(&c->config));
+        char byte = 0;
+        if (rc == 0) return MD_CAPTURE_CONSENT_TIMEOUT;
+        if (rc < 0 || read(STDIN_FILENO, &byte, 1) != 1 || byte != 'y')
+            return MD_CAPTURE_CONSENT_REFUSED;
+    }
+#endif
+    c->active = true;
+    return 0;
+}
 static int output_frame(MdCaptureCtx *c,MdFrame *f,uint32_t timeout) {
     (void)timeout; static uint8_t pixels[64*64*4]; memset(pixels,123,sizeof(pixels));
     c->width=c->height=64;
-    c->output_rect=(MdCaptureRect){!strcmp(c->config.output,"id:2") ? 640 : 0,0,640,360};
+    c->output_rect=(MdCaptureRect){c->config.output && !strcmp(c->config.output,"id:2") ? 640 : 0,0,640,360};
     *f=(MdFrame){.width=64,.height=64,.stride=256,.data=pixels,.data_size=sizeof(pixels),
         .buf_type=MD_BUF_CPU,.format=MD_PIX_CAPTURE_BGRA}; return 0;
 }
@@ -83,6 +97,9 @@ static MdSessionReject rejected;
 static atomic_uint reject_calls;
 /* Records the acceptance; with a real bridge (relay fixture) also publishes. */
 int test_publish(MdNostr *n, const char *peer, const char *json, int64_t expires_at) {
+    MdSessionPending pending;
+    if (md_session_pending_from_json(json, &pending) == 0)
+        return n ? md_nostr_send_session_reply(n, peer, json, expires_at) : 0;
     if (md_session_reject_from_json(json, &rejected) == 0) {
         reject_calls++;
     } else {
@@ -2417,6 +2434,12 @@ static void test_slow_peer(uint16_t port, const char *pin, const char *token) {
 }
 
 int main(int argc, char **argv) {
+#ifndef _WIN32
+    if (argc > 2 && !strcmp(argv[1], "--consent-host-fixture")) {
+        fake_output_capture = consent_fixture = true;
+        return md_host_main_not_run(argc - 1, argv + 1);
+    }
+#endif
 #ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
 #endif

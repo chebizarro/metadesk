@@ -3205,7 +3205,7 @@ static int md_nostr_send_dm(MdNostr *n, const char *recipient_pubkey_hex,
                                       rumor_json, &encrypted_rumor, cancel);
     free(rumor_json);
     if (ret != MD_SIGNER_OK || !encrypted_rumor)
-        return -1;
+        return MD_SESSION_REPLY_SIGNING;
     if (is_stopped(n) || md_signer_cancelled(cancel) || (deadline && !publish_ms_left(deadline))) {
         free(encrypted_rumor);
         return -1;
@@ -3225,7 +3225,7 @@ static int md_nostr_send_dm(MdNostr *n, const char *recipient_pubkey_hex,
 
     NostrEvent *signed_seal = sign_event_cancellable(n->signer, seal, cancel);
     nostr_event_free(seal);
-    if (!signed_seal) return -1;
+    if (!signed_seal) return MD_SESSION_REPLY_SIGNING;
     if (is_stopped(n)) { nostr_event_free(signed_seal); return -1; }
 
     /* Step 4: Gift-wrap (kind:1059) via nostrc — adds the recipient p tag
@@ -3241,7 +3241,7 @@ static int md_nostr_send_dm(MdNostr *n, const char *recipient_pubkey_hex,
         deadline && !request_id ? recipient_pubkey_hex : NULL, deadline, request_id, cancel);
     nostr_event_free(gift_wrap);
 
-    return ret < 0 ? -1 : 0;
+    return ret < 0 ? MD_SESSION_REPLY_RELAY : 0;
 }
 
 static bool valid_request_id(const char *id) {
@@ -3380,9 +3380,10 @@ int md_nostr_send_session_reply(MdNostr *n, const char *peer, const char *json,
     struct timespec wall;
     if (!owns_host(n) || !peer || strlen(peer) != 64 ||
         strspn(peer, "0123456789abcdef") != 64 || timespec_get(&wall, TIME_UTC) != TIME_UTC ||
-        expires_at <= wall.tv_sec ||
-        expires_at - wall.tv_sec > MD_SESSION_REQUEST_MAX_LIFETIME_S + MD_SESSION_CLOCK_SKEW_S ||
-        !operation_begin(n)) return -1;
+        expires_at - wall.tv_sec > MD_SESSION_STARTUP_MAX_S + MD_SESSION_CLOCK_SKEW_S)
+        return MD_SESSION_REPLY_UNAVAILABLE;
+    if (expires_at <= wall.tv_sec) return MD_SESSION_REPLY_EXPIRED;
+    if (!operation_begin(n)) return MD_SESSION_REPLY_UNAVAILABLE;
     uint64_t remaining = (uint64_t)(expires_at - wall.tv_sec) * 1000000000ULL - wall.tv_nsec;
     if (remaining > 30000000000ULL) remaining = 30000000000ULL;
     int ret = md_nostr_send_dm(n, peer, json, md_monotonic_ns() + remaining, NULL, NULL);

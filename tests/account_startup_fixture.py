@@ -153,8 +153,10 @@ class Peer(socketserver.StreamRequestHandler):
                 if len(self.server.events) >= 256:
                     raise ValueError("fixture history exceeded")
                 self.server.events[event["id"]] = event
-                self.send(["OK", event["id"], True, "duplicate:" if duplicate else ""])
-                self.server.oks += 1
+                acknowledge = getattr(self.server, "acknowledge", None)
+                if acknowledge is None or acknowledge(event):
+                    self.send(["OK", event["id"], True, "duplicate:" if duplicate else ""])
+                    self.server.oks += 1
                 if not duplicate:
                     for peer in list(self.server.peers):
                         for sid, filters in peer.subs.items():

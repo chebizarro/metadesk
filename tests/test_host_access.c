@@ -414,7 +414,32 @@ static void successors(void) {
     }
 }
 
+static void startup_and_replay(void) {
+    MdHostAccess host;
+    MD_CHECK(!md_host_access_init(&host));
+    char pk[65]; peer(17, pk);
+    int64_t now = time(NULL), issued = now - 30;
+    MdSessionRequest r = {.startup_wait = true, .capabilities = MD_CAP_VIDEO};
+    MD_CHECK(!md_session_request_prepare(&r, issued, 10));
+    MD_CHECK(md_host_access_auto(&host, pk, &r, MD_CAP_VIDEO, issued) == MD_HOST_ADMISSION_RESERVED);
+    MD_CHECK(!md_host_access_extend_startup(&host, r.request_id, issued, issued + 150)); /* not claimed */
+    MdHostRequest q;
+    MD_CHECK(md_host_access_take(&host, issued, NULL, &q));
+    MD_CHECK(!md_host_access_extend_startup(&host, r.request_id, now, issued + 150)); /* past ingress expiry */
+    MD_CHECK(md_host_access_extend_startup(&host, r.request_id, issued + 1, issued + 150));
+    MD_CHECK(!md_host_access_extend_startup(&host, r.request_id, issued + 1, issued + 160));
+    MD_CHECK(md_host_access_auto(&host, pk, &r, MD_CAP_VIDEO, now) == MD_HOST_ADMISSION_DROP);
+    MdSession state;
+    MdSessionAccept accept = prepare(&host, &state, r.request_id, MD_CAP_VIDEO, true);
+    MD_CHECK(bind(&host, &state, r.request_id, &accept, true, state.stream_deadline_ms));
+    md_host_access_destroy(&host);
+    MD_CHECK(!md_host_access_init(&host)); /* replay still fails on host restart */
+    MD_CHECK(md_host_access_auto(&host, pk, &r, MD_CAP_VIDEO, now) == MD_HOST_ADMISSION_DROP);
+    md_host_access_destroy(&host);
+}
+
 int main(void) {
+    startup_and_replay();
     successors();
     live_grant_projections();
     projections();

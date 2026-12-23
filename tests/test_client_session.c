@@ -496,6 +496,48 @@ static void test_tls_acceptance_gate(void) {
     fake_ms = 0;
 }
 
+static void test_startup_continuation(void) {
+    ClientCtx ctx = {0};
+    strcpy(ctx.expected_host_pk, host_pk);
+    fake_ms = ctx.request_started_ms = 100000;
+    ctx.answer_deadline_ms = fake_ms + 10000;
+    ctx.request_pending = true;
+    ctx.pending_req.startup_wait = true;
+    ctx.pending_req.capabilities = MD_CAP_VIDEO;
+    MD_CHECK(!md_session_request_prepare(&ctx.pending_req, 1000, 10));
+    MdSessionPending pending = {.startup_until = 1150};
+    strcpy(pending.request_id, ctx.pending_req.request_id);
+    char *interim = md_session_pending_to_json(&pending);
+    MdNostrDmInfo info = {.live = false, .rumor_created_at = 1002};
+    on_session_dm(host_pk, interim, &info, &ctx);
+    MD_CHECK(!ctx.startup_until); /* history cannot arm a wait */
+    info.live = true;
+    on_session_dm("wrong-host", interim, &info, &ctx);
+    MD_CHECK(!ctx.startup_until);
+    on_session_dm(host_pk, interim, &info, &ctx);
+    MD_CHECK(ctx.startup_until == 1150 && ctx.answer_deadline_ms == 250000);
+    fake_ms += 30000;
+    on_session_dm(host_pk, interim, &info, &ctx);
+    MD_CHECK(ctx.answer_deadline_ms == 250000); /* duplicate cannot extend */
+    MdSessionAccept acc = {.session_id = "session", .granted = MD_CAP_VIDEO};
+    strcpy(acc.request_id, pending.request_id);
+    memset(acc.stream_token, 'a', 64);
+    memset(acc.tls_cert_sha256, 'b', 64);
+    char *json = md_session_accept_to_json(&acc);
+    info.rumor_created_at = 1030;
+    on_session_dm(host_pk, json, &info, &ctx);
+    MD_CHECK(!ctx.session_accepted); /* late legacy reply lacks exact continuation */
+    free(json);
+    acc.startup_until = pending.startup_until;
+    json = md_session_accept_to_json(&acc);
+    on_session_dm(host_pk, json, &info, &ctx);
+    MD_CHECK(ctx.session_accepted == 1);
+    free(json);
+    free(interim);
+    reset_session_accept_state(&ctx);
+    fake_ms = 0;
+}
+
 static uint32_t lowest(uint32_t range) { MD_CHECK(range > 1); return 0; }
 static uint32_t highest(uint32_t range) { MD_CHECK(range > 1); return range - 1; }
 
@@ -594,6 +636,7 @@ int main(int argc, char **argv) {
     (void)argc; (void)argv;
 #endif
     test_quick_connect_cancel();
+    test_startup_continuation();
     test_tls_acceptance_gate();
     test_attempt_policy();
     test_input_grants();
