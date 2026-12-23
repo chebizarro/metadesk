@@ -116,7 +116,7 @@ MdFipsEmbed *md_fips_embed_open(const MdFipsEmbedOpen *open, char *err, size_t e
  * anyone: either the previous node is still the one named (its release
  * failed, and the next call tries that again first) or nobody is.
  * A node without the Nostr rendezvous (a --fips-config that does not enable
- * it, or Windows, where libfipsnode has none yet) reaches only the peers its
+ * it) reaches only the peers its
  * configuration lists: there this returns 0 and changes nothing. */
 int md_fips_embed_admit(MdFipsEmbed *node, const char *npub);
 

@@ -128,17 +128,6 @@ MdFipsEmbed *md_fips_embed_open(const MdFipsEmbedOpen *open, char *err, size_t e
         return NULL;
     }
     const char *role = open->role, *config_path = open->config_path;
-#ifdef _WIN32
-    /* libfipsnode has no relay rendezvous on Windows yet: the built-in
-     * configuration would start a node that can meet nobody. */
-    if (!config_path) {
-        if (err && err_len)
-            snprintf(err, err_len, "the embedded FIPS node cannot find peers through relays on Windows "
-                     "yet; give it --fips-config FILE with the peers listed");
-        errno = ENOTSUP;
-        return NULL;
-    }
-#endif
     char *default_dir = open->state_dir ? NULL : md_fips_node_default_dir(role);
     const char *dir = open->state_dir ? open->state_dir : default_dir;
     char *yaml = NULL;

@@ -49,13 +49,15 @@ esac
 # The embedded FIPS node (md-yqcl.5): the static archive from
 # build-fipsnode.sh, linked into libmetadesk, so the package runs FIPS
 # sessions with no fipsd. Native packages always carry it.
-fips=disabled
+fips=enabled
 if [ -n "${MD_FIPSNODE_PREFIX:-}" ]; then
     # shellcheck source=packaging/linux/fipsnode-prefix.sh
     . "$src/packaging/linux/fipsnode-prefix.sh"
     use_fipsnode_prefix "$MD_FIPSNODE_PREFIX" || exit 2
-    fips=enabled
-elif [ "$mode" = native ]; then
+elif [ "$mode" = oci ]; then
+    # Host-only agent image: mesh is provided by the separate fipsd sidecar.
+    fips=disabled
+else
     echo 'native packages need MD_FIPSNODE_PREFIX (packaging/linux/build-fipsnode.sh)' >&2; exit 2
 fi
 meson setup "$build" "$src" --prefix="$prefix" --libdir="$libdir" \

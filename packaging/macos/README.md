@@ -64,8 +64,7 @@ The embedded FIPS node comes from a second nostrc pin, `nostrc-fips` (the same
 revision as `NOSTRC_FIPS_REVISION` in the release workflow), so the supplied
 repository must contain both commits. `build-deps.py` builds it as one static
 archive (`libfipsnode-static.pc`), without nostrdb and therefore without
-nostrc's submodules, and `build-app.sh` links it into `libmetadesk` when the
-prefix has it. It is the only user of libyaml, libsodium and GLib here; GLib
+nostrc's submodules, and `build-app.sh` requires it and links it into `libmetadesk`. It is the only user of libyaml, libsodium and GLib here; GLib
 is built with PCRE2 and the proxy-libintl stub from their own pins, and no
 wrap downloads (`--wrap-mode=nodownload`). `check-install.sh` checks that the
 staged host really carries the node.

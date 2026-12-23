@@ -39,6 +39,15 @@ DLLs, then replace them. MSI repair/upgrade restores the packaged versions.
 No restriction on reverse engineering for debugging modifications is imposed.
 FFmpeg is not statically linked; application relink objects are not required.
 
+The embedded node links the same locked MIT nostrc tree as the SDK;
+`source-inputs.json` and `runtime-manifest.json` identify its URL, commit and tree.
+The exact Windows NIP-11 CA patch applied to that tree is in `sources/nostrc/`.
+The lwIP and upstream FIPS notices are in `licenses/`. GLib is dynamically
+linked and replaceable. The matching upstream tarball, patches and MSYS2
+CLANGARM64 PKGBUILD are installed under `sources/glib2/`. Keep those files
+together and use the PKGBUILD in a matching MSYS2 development environment to
+rebuild the DLL. No Metadesk relink is needed.
+
 Other private LGPL components (libiconv, libintl, libidn2 and libunistring)
 are identified in `runtime-manifest.json`. The library license, not a GNU tool's
 license, applies to these DLLs; LGPL is selected for dual-licensed libraries.

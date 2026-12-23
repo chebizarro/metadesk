@@ -45,6 +45,12 @@ libffi and zlib are Apple's. The release attaches the source of both, with the
 build recipe, as the DMG's `closure-source.tar`. The notices are in `Contents/Resources/licenses/`
 and the revisions in `Contents/Resources/deps.lock.json`.
 
+The Windows MSI builds the node from its locked nostrc SDK tree and statically
+links it into `libmetadesk-0.dll`. Its private DLL closure includes libyaml
+(MIT), libsodium (ISC), GLib (LGPL-2.1-or-later) and PCRE2 (BSD-3-Clause).
+The matching GLib archive and recipe inputs are in `sources/glib2/`; see
+[Windows source and replacement](packaging/windows/LGPL-SOURCE-OFFER.md).
+
 The [macOS prototype](packaging/macos/bundle_app.py) writes
 `Contents/Resources/metadesk-bundle.json`: `private_libraries` records origins,
 `dlopen_bundled` records extra runtime libraries, and `image_minos` records all
@@ -69,13 +75,13 @@ client/manager (future manager dependencies apply only when it is included).
 | cJSON, jansson, libb2 | B/P | B/P | S or P | B/P | B/P |
 | libwebsockets, OpenSSL, libcurl and enabled closure | B/P | B/P | S | B/P or base | B/P or R |
 | uuid | OS | OS | S | S | R |
-| GLib/GObject/GIO and their closure | B (libglib, PCRE2, for the embedded FIPS node) | — unless linked | S | B or base | R |
+| GLib/GObject/GIO and their closure | B (libglib, PCRE2, for the embedded FIPS node) | B (GLib, PCRE2, for the embedded node) | S | B or base | R |
 | PipeWire/SPA, AT-SPI2, D-Bus, udev/systemd | — | — | S | base/host integration | R/host services |
 | GTK4/libadwaita; GdkPixbuf (Linux Manager) | — | — | S | — | R |
 | libqrencode; ZBar (Linux Manager) | — | — | S if built | — | — |
 | OpenH264 binary | **—** | **—** | **—** | **—** | **—** |
-| Embedded FIPS node (nostrc `libfipsnode`, static; with lwIP) | P | not yet | P | not yet | P |
-| libyaml (the embedded node's configuration) | B | — | S | — | R |
+| Embedded FIPS node (nostrc `libfipsnode`, static; with lwIP) | P | P | P | — (sidecar profile) | P |
+| libyaml (the embedded node's configuration) | B | B | S | — | R |
 | FIPS daemon (nostrc `fipsd`), GPU driver runtimes | **—** | **—** | separate packages (optional: only for `--fips-mode daemon`) | host integration | host integration |
 
 For each actual release, expand all B/P/base rows into an **exact version/hash,

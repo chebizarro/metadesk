@@ -15,31 +15,55 @@ Configure an explicit bunker or provision a saved NIP-46 account as appropriate;
 the host shortcut uses the current user's saved state. An ephemeral direct key
 is not a restorable saved account.
 
-Outbound relay access is enough for NIP-46 sign-in and Nostr bridge readiness,
-not for inbound video. For an inbound LAN session, if Windows Firewall blocks
-the installed host executable, have the owner or administrator allow that
-specific path and TCP port on the trusted network profile. Do not depend on a
-firewall prompt or reuse an exception for a different executable path. The MSI
-does not supply a firewall exception, an embedded FIPS node, or a FIPS daemon.
-Mesh transport needs a separately configured Windows FIPS environment; the
-control-socket client is not implemented on Windows (md-m1we). Neither
-`--help` nor bridge readiness proves capture/input or transport acceptance.
+Both executables carry the embedded mesh node, statically linked into
+`libmetadesk-0.dll`. There is no daemon, TUN adapter, MSYS2 runtime requirement,
+or installer firewall rule. Launch both sides with `--fips-mode embedded` and
+either `--fips-stun stun:HOST:PORT` and a shared `--relay`, or
+`--fips-config FILE` for explicit peers/settings. The generated configuration
+uses only the supplied relay and STUN settings. The MSI supplies no secret key,
+site configuration or default STUN service. See the
+[embedded node guide](../../README.md#embedded-node-no-daemon).
+
+The host and viewer Start-menu shortcuts pass no arguments. The host still uses
+the ordinary TCP listener (direct IP, or daemon/TUN if configured); the viewer
+requires a target and defaults to daemon mode for identity-based connections.
+Neither shortcut selects embedded mesh. Changing them should be a separate
+first-run setup choice, with explicit identity, relay and STUN configuration.
+
+Embedded sessions carry the stream over peer UDP rather than an inbound
+Windows TCP listener. Allow outbound relay and UDP traffic and its replies.
+Managed firewall policies and NATs can still prevent peer reachability.
+For direct-IP LAN sessions only, if Windows Firewall blocks the host, allow the
+specific executable and TCP port on a trusted profile. Neither a successful
+`--help` nor relay bridge readiness checks mesh connectivity or capture.
+
+The node creates one key per role on first use:
+`%LOCALAPPDATA%\metadesk\credentials\fips-node-{host,client}.dpapi`
+(current-user DPAPI and owner-only DACLs). When the store is locked or
+unavailable, Metadesk logs an owner-only fallback at
+`%LOCALAPPDATA%\metadesk\fips-{host,client}\node.key`. That fallback is not
+DPAPI-encrypted.
 
 ## Inputs and build
 
 Use a CLANGARM64 shell in a private tree, **never** a sibling's build/install
 paths. Prerequisites: MSYS2 clang, Python >=3.12, CMake, Meson, Ninja, pkgconf;
 MSYS git/make/patch/diffutils; installed CLANGARM64 development/runtime packages
-listed in `docs/testing/windows-build.md` plus libvpl. The VM qualification
+listed in `docs/testing/windows-build.md` plus libvpl, libsodium, libyaml and GLib. The VM qualification
 extracts the three missing MSYS tools privately, without altering its package
 database. All compile commands are bounded to `-j2`. In `sources.lock.json`,
 `type: git` (FFmpeg, nv-codec-headers, nostrc and secp256k1) shallow-fetches
 the full `commit`, verifies it and its `tree`, and exports only the locked
 source. `type: git-blobs` verifies individual files by Git blob ID (AMF and
 libyuv notices). `type: archive` verifies a published asset by `sha256`
-(libidn2); `--cache` only applies to that type.
+(libidn2); `--cache` only applies to that type. `type: file` verifies
+SHA-256 without extraction (GLib source tarball and upstream patch).
 The current nostrc pin is `e61df5198abef58f079a22ff1e1b5b9971879eee`; Windows
-uses the selected CMake archives and the build-tree nostr-json import library.
+builds both the SDK and the static node from that tree. The SDK also uses the
+build-tree nostr-json import library. The producer applies a
+[Windows NIP-11 trust patch](patches/0001-nip11-use-windows-ca.patch) to its
+private copy so libcurl's separate HTTPS relay probe uses the same app-local
+PEM as the WSS connection. The installer records and carries this patch.
 AMF fetches only its pinned header subtree and license (58 Git-blob-hash-verified
 files), not its multi-gigabyte repository containing unrelated SDK binaries.
 Runtime DLL package versions are also pinned by the reviewed license policy.
@@ -72,7 +96,11 @@ DLL names, unexpected FFmpeg codecs/configuration or MF patch drift fail.
 The runtime inventory executable checks **the staged** avcodec/avutil DLLs.
 
 `runtime-manifest.json` records hashes, imports, OS imports, package versions,
-reviewed library license families and original package metadata. The VM's
+reviewed library license families and original package metadata. It records the
+node's locked source, linkage and notices, hashes the PE that contains it, and
+hashes the exact GLib source and MSYS2 build inputs in `sources/glib2/`.
+Windows is not an input to the current GitHub release assembler; Windows
+staging and MSI authoring enforce its lock and manifest. The VM's
 libidn2 package omits license texts: the producer therefore requires hash-pinned
 upstream 2.3.8 source and copies its licenses/library copyright header, also
 shipping that upstream archive offline. This is not a substitute for publishing

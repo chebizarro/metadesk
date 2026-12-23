@@ -171,6 +171,12 @@ live capture, AT-SPI, or uinput.
 
 ## OCI producer and runtime consumer
 
+The host-only OCI producer is exempt from the embedded-node desktop release
+requirement. It uses direct IP or a separate
+[`fipsd` sidecar](../../deploy/containers/compose.mesh.yaml); the default recipe
+does not supply a node prefix. An explicit private build using
+`MD_FIPSNODE_PREFIX` can still link the static node.
+
 `Containerfile.producer` uses the pinned Ubuntu 24.04 multiarch digest from the
 contract validation. Supply a complete private context containing `src/`,
 `nostrc/`, `ffmpeg-prefix/` from the architecture-specific container-profile build and a
