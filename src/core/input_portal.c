@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <sys/stat.h>
 #include <limits.h>
+#include <inttypes.h>
 #include "portal_session.h"
 #include "portal_lock.h"
 #include <stdatomic.h>
@@ -130,26 +131,31 @@ static bool lookup(DBusMessage *msg, const char *key, int type, void *value) {
 
 /* This capture backend publishes one stream. Never silently choose among
  * multiple grants, or accept an unbound stream as paired authority. */
-static bool read_stream(MdPortalSession *p, DBusMessage *response) {
+static const char *read_stream(MdPortalSession *p, DBusMessage *response) {
     DBusMessageIter args, variant, streams, fields, mapping;
     dbus_message_iter_init(response, &args);
     dbus_message_iter_next(&args);
-    if (!lookup_variant(&args, "streams", &variant)) return false;
+    if (!lookup_variant(&args, "streams", &variant)) return "missing streams field";
     char *sig = dbus_message_iter_get_signature(&variant);
     bool valid = sig && !strcmp(sig, "a(ua{sv})");
     dbus_free(sig);
-    if (!valid) return false;
+    if (!valid) return "invalid streams type (expected a(ua{sv}))";
     dbus_message_iter_recurse(&variant, &streams);
-    if (dbus_message_iter_get_arg_type(&streams) != DBUS_TYPE_STRUCT) return false;
+    if (dbus_message_iter_get_arg_type(&streams) != DBUS_TYPE_STRUCT)
+        return "no monitor stream returned";
     dbus_message_iter_recurse(&streams, &fields);
-    if (dbus_message_iter_next(&streams)) return false;
+    if (dbus_message_iter_next(&streams)) return "more than one stream returned";
     dbus_message_iter_get_basic(&fields, &p->node);
     dbus_message_iter_next(&fields);
-    if (!p->node || p->node == UINT32_MAX || !lookup_variant(&fields, "mapping_id", &mapping) ||
-        dbus_message_iter_get_arg_type(&mapping) != DBUS_TYPE_STRING) return false;
+    if (!p->node || p->node == UINT32_MAX) return "invalid PipeWire node ID";
+    if (!lookup_variant(&fields, "mapping_id", &mapping)) return "missing stream mapping_id";
+    if (dbus_message_iter_get_arg_type(&mapping) != DBUS_TYPE_STRING)
+        return "invalid stream mapping_id type";
     const char *id;
     dbus_message_iter_get_basic(&mapping, &id);
-    return *id && (p->mapping_id = strdup(id));
+    if (!*id) return "empty stream mapping_id";
+    p->mapping_id = strdup(id);
+    return p->mapping_id ? NULL : "could not allocate stream mapping";
 }
 
 static void close_object(MdPortalSession *p, const char *path, const char *interface) {
@@ -273,10 +279,10 @@ static void token_load(char token[1024]) {
     if (!dbus_validate_utf8(token, NULL)) token[0] = 0;
 }
 
-static void token_save(const char *token) {
-    if (!token || !token[0] || strlen(token) >= 1024) return;
+static bool token_save(const char *token) {
     int dir = token_dir();
-    if (dir < 0) return;
+    if (dir < 0) return false;
+    bool saved = false;
     char tmp[80];
     static unsigned serial; /* protected by token mutex below */
     snprintf(tmp, sizeof(tmp), ".remote-desktop.%ld.%u", (long)getpid(), serial++);
@@ -285,10 +291,11 @@ static void token_save(const char *token) {
         size_t len = strlen(token);
         bool ok = !fchmod(fd, 0600) && write(fd, token, len) == (ssize_t)len && !fsync(fd);
         if (close(fd)) ok = false;
-        if (ok && !renameat(dir, tmp, dir, "remote-desktop.token")) fsync(dir);
+        if (ok && !renameat(dir, tmp, dir, "remote-desktop.token")) saved = fsync(dir) == 0;
         unlinkat(dir, tmp, 0);
     }
     close(dir);
+    return saved;
 }
 static pthread_mutex_t token_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -299,7 +306,8 @@ static void token_update(const char *previous, const char *replacement) {
     token_load(current);
     if (strcmp(current, previous)) return;
     if (replacement && *replacement && strlen(replacement) < sizeof(current)) {
-        token_save(replacement);
+        if (token_save(replacement)) MD_LOG_I("RemoteDesktop replacement restore token saved");
+        else MD_LOG_W("RemoteDesktop could not save replacement restore token");
     } else if (*previous) {
         int dir = token_dir();
         if (dir >= 0) { if (!unlinkat(dir, "remote-desktop.token", 0)) fsync(dir); close(dir); }
@@ -344,35 +352,59 @@ static DBusMessage *request(MdPortalSession *p, const char *method, const char *
         if (restore && restore[0]) option(&dict, "restore_token", DBUS_TYPE_STRING, &restore);
     }
     dbus_message_iter_close_container(&args, &dict);
+    int64_t started = md_now_ms();
     DBusMessage *reply = call(p, msg);
     const char *actual, *owner = reply ? dbus_message_get_sender(reply) : NULL;
     bool accepted = reply && owner && owner[0] == ':' &&
         (!p->owner[0] || !strcmp(owner, p->owner)) &&
         dbus_message_get_args(reply, NULL, DBUS_TYPE_OBJECT_PATH, &actual, DBUS_TYPE_INVALID) &&
         !strcmp(path, actual);
+    const char *failure = !reply ? "no D-Bus method reply" : "unexpected reply sender or request handle";
     if (accepted) snprintf(p->owner, sizeof(p->owner), "%s", owner);
     if (reply) dbus_message_unref(reply);
-    if (accepted) while (remaining(p)) {
-        DBusMessage *event;
-        while (remaining(p) && (event = dbus_connection_pop_message(p->bus))) {
-            lifecycle(p, event);
-            if (p->dead) { dbus_message_unref(event); goto cancelled; }
-            if (dbus_message_is_signal(event, REQUEST, "Response") &&
-                dbus_message_has_sender(event, p->owner) && dbus_message_has_path(event, path) &&
-                dbus_message_has_signature(event, "ua{sv}")) {
-                uint32_t response;
-                DBusMessageIter it;
-                dbus_message_iter_init(event, &it);
-                dbus_message_iter_get_basic(&it, &response);
-                if (!response) return event;
+    if (accepted) {
+        failure = "timed out waiting for Request.Response";
+        while (remaining(p)) {
+            DBusMessage *event;
+            while (remaining(p) && (event = dbus_connection_pop_message(p->bus))) {
+                lifecycle(p, event);
+                if (p->dead) {
+                    dbus_message_unref(event);
+                    failure = "portal session closed, owner changed, or bus disconnected";
+                    goto cancelled;
+                }
+                if (dbus_message_is_signal(event, REQUEST, "Response") &&
+                    dbus_message_has_sender(event, p->owner) && dbus_message_has_path(event, path)) {
+                    if (!dbus_message_has_signature(event, "ua{sv}")) {
+                        dbus_message_unref(event);
+                        failure = "malformed Request.Response (expected ua{sv})";
+                        goto cancelled;
+                    }
+                    uint32_t response;
+                    DBusMessageIter it;
+                    dbus_message_iter_init(event, &it);
+                    dbus_message_iter_get_basic(&it, &response);
+                    int64_t elapsed = md_now_ms() - started;
+                    if (!response) {
+                        if (start) MD_LOG_I("RemoteDesktop Start response=0 after %" PRId64 " ms", elapsed);
+                        return event;
+                    }
+                    MD_LOG_W("RemoteDesktop %s response=%u (%s) after %" PRId64 " ms",
+                             method, response, response == 1 ? "cancelled" : "portal did not complete",
+                             elapsed);
+                    dbus_message_unref(event);
+                    return NULL;
+                }
                 dbus_message_unref(event);
-                return NULL;
             }
-            dbus_message_unref(event);
+            if (!dbus_connection_read_write(p->bus, remaining(p))) {
+                failure = "D-Bus disconnected waiting for Request.Response";
+                break;
+            }
         }
-        if (!dbus_connection_read_write(p->bus, remaining(p))) break;
     }
 cancelled:
+    MD_LOG_W("RemoteDesktop %s: %s after %" PRId64 " ms", method, failure, md_now_ms() - started);
     close_object(p, path, REQUEST);
     return NULL;
 }
@@ -668,19 +700,34 @@ MdPortalSession *md_portal_session_create(const MdCaptureConfig *capture, uint32
         if (status) *status = lock;
         goto fail;
     }
-    MD_LOG_I("Awaiting RemoteDesktop consent (%s)", capture ? "capture and input" : "input only");
-    stage = "Start consent";
+    MD_LOG_I("Awaiting RemoteDesktop consent (%s, restore token supplied=%s, budget remaining=%d ms)",
+             capture ? "capture and input" : "input only", *token ? "yes" : "no", remaining(p));
+    stage = "Start";
     resp = request(p, "Start", NULL, NULL);
+    if (!resp) goto fail;
+    start_accepted = true;
     uint32_t devices = 0;
-    ok = resp && lookup(resp, "devices", DBUS_TYPE_UINT32, &devices) && (devices & 3) == 3;
-    if (ok && capture) ok = read_stream(p, resp);
-    start_accepted = resp != NULL;
+    const char *missing = NULL;
+    if (!lookup(resp, "devices", DBUS_TYPE_UINT32, &devices))
+        missing = "missing or invalid devices bitmask";
+    else if (!(devices & 1))
+        missing = (devices & 2) ? "keyboard not granted" : "keyboard and pointer not granted";
+    else if (!(devices & 2))
+        missing = "pointer not granted";
+    else if (capture)
+        missing = read_stream(p, resp);
+    if (missing)
+        MD_LOG_W("RemoteDesktop Start grant unusable (devices=0x%x): %s. "
+                 "Select one monitor and enable Allow remote interaction for paired sharing.",
+                 devices, missing);
     const char *replacement = NULL;
-    if (ok && lookup(resp, "restore_token", DBUS_TYPE_STRING, &replacement) &&
+    if (!missing && lookup(resp, "restore_token", DBUS_TYPE_STRING, &replacement) &&
         strlen(replacement) < sizeof(replacement_token))
         strcpy(replacement_token, replacement);
-    if (resp) dbus_message_unref(resp);
-    if (!ok) goto fail;
+    dbus_message_unref(resp);
+    if (missing) goto fail;
+    MD_LOG_I("RemoteDesktop Start grant validated (devices=0x%x, mapped monitor=%s, replacement token=%s)",
+             devices, capture ? "yes" : "not requested", *replacement_token ? "yes" : "no");
     if (capture) {
         stage = "OpenPipeWireRemote";
         p->capture_fd = call_fd(p, SCREENCAST, "OpenPipeWireRemote");
@@ -706,7 +753,9 @@ MdPortalSession *md_portal_session_create(const MdCaptureConfig *capture, uint32
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0 || ((fds[0].revents | fds[1].revents) & (POLLERR | POLLHUP | POLLNVAL))) goto fail;
     }
-    if (!ready(p) || pipe2(p->wake, O_CLOEXEC | O_NONBLOCK)) goto fail;
+    if (!ready(p)) goto fail;
+    stage = "EIS worker setup";
+    if (pipe2(p->wake, O_CLOEXEC | O_NONBLOCK)) goto fail;
     if (pthread_create(&p->thread, NULL, worker, p)) goto fail;
     p->started = true;
     if (status) *status = 0;
@@ -722,8 +771,13 @@ fail:
     }
     if (status && *status == MD_CAPTURE_DESKTOP_LOCKED)
         MD_LOG_W("desktop locked; RemoteDesktop Start not sent");
-    else
-        MD_LOG_W("RemoteDesktop %s unavailable or consent not granted (no fallback)", stage);
+    else {
+        if (!strcmp(stage, "EIS device negotiation"))
+            MD_LOG_W("RemoteDesktop EIS: session closed=%d keyboard=%d absolute pointer=%d button=%d scroll=%d",
+                     atomic_load(&p->dead), p->keyboard != NULL, p->mapping_id ? p->region != NULL : p->pointer != NULL,
+                     p->button != NULL, p->scroll != NULL);
+        MD_LOG_W("RemoteDesktop startup failed at %s (no fallback)", stage);
+    }
     md_portal_session_unref(p);
     return NULL;
 }
@@ -836,6 +890,9 @@ static int portal_move(MdInputCtx *ctx, int x, int y) {
             uint32_t py = y < 0 ? 0 : (uint32_t)y >= h ? h - 1 : (uint32_t)y;
             gx = ei_region_get_x(p->region) + (double)px * ei_region_get_width(p->region) / w;
             gy = ei_region_get_y(p->region) + (double)py * ei_region_get_height(p->region) / h;
+            MD_LOG_D("pointer EIS: frame=%ux%u point=(%d,%d) region=%ux%u at (%u,%u) absolute=(%.2f,%.2f)",
+                     w, h, x, y, ei_region_get_width(p->region), ei_region_get_height(p->region),
+                     ei_region_get_x(p->region), ei_region_get_y(p->region), gx, gy);
             ei_device_pointer_motion_absolute(p->mapped_pointer, gx, gy);
             ei_device_frame(p->mapped_pointer, ei_now(p->ei));
             rc = 0;

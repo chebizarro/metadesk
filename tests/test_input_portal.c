@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include "md_time.h"
 #include "md_test.h"
+#include "log.h"
 #include <dbus/dbus.h>
 #include <libeis.h>
 #include <xkbcommon/xkbcommon.h>
@@ -77,6 +78,11 @@ static void send_message(DBusConnection *bus, DBusMessage *msg) {
 
 /* As Mutter 46: the mapped pointer is offered twice (md-3kdt). */
 #define TWIN_MODE 19
+#define FRESH_MODE 20
+#define NO_MAPPING_MODE 21
+#define MULTIPLE_STREAM_MODE 22
+
+static bool lock_fixture(int mode) { return mode >= 15 && mode < TWIN_MODE; }
 
 static struct eis_device *add_keyboard(struct eis_seat *seat, int mode) {
     struct eis_device *dev = eis_seat_new_device(seat);
@@ -151,8 +157,8 @@ static void server(int commands, int notices, int mode) {
     DBusError err = DBUS_ERROR_INIT;
     DBusConnection *bus = dbus_bus_get_private(DBUS_BUS_SESSION, &err);
     if (!bus || dbus_bus_request_name(bus, PORTAL, DBUS_NAME_FLAG_DO_NOT_QUEUE, &err) != DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER) _exit(2);
-    dbus_bool_t locked = mode >= 15 && mode != 17 && mode != TWIN_MODE;
-    if (mode >= 15 && dbus_bus_request_name(bus, "org.gnome.ScreenSaver", 0, &err) != DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER) _exit(2);
+    dbus_bool_t locked = lock_fixture(mode) && mode != 17;
+    if (lock_fixture(mode) && dbus_bus_request_name(bus, "org.gnome.ScreenSaver", 0, &err) != DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER) _exit(2);
     DBusConnection *replacement_owner = NULL;
     struct eis *eis = eis_new(NULL);
     eis_setup_backend_fd(eis);
@@ -239,7 +245,7 @@ static void server(int commands, int notices, int mode) {
                     if (!strcmp(method, "SelectDevices") && mode >= 8) {
                         const char *restore = get_option(msg, "restore_token");
                         const char *expected = mode == 8 ? "fixture-restore" : mode == 9 ? "paired-first" :
-                            mode == 10 || mode == 11 ? "paired-next" : mode >= 15 ? "locked-restore" : NULL;
+                            mode == 10 || mode == 11 ? "paired-next" : (lock_fixture(mode) || mode == TWIN_MODE) ? "locked-restore" : NULL;
                         if (expected ? (restore && !strcmp(expected, restore)) : !restore)
                             atomic_fetch_add(&stats->restore_matches, 1);
                     }
@@ -269,7 +275,8 @@ static void server(int commands, int notices, int mode) {
                             uint32_t devices = mode == 3 || mode == 11 ? 1 : 3;
                             const char *t = mode == 8 ? "paired-first" : mode >= 9 ? "paired-next" : "fixture-restore";
                             dict_value(&dict, "devices", DBUS_TYPE_UINT32, &devices);
-                            dict_value(&dict, "restore_token", DBUS_TYPE_STRING, &t);
+                            if (mode < FRESH_MODE)
+                                dict_value(&dict, "restore_token", DBUS_TYPE_STRING, &t);
                             if (mode >= 8 && mode != 12) {
                                 DBusMessageIter entry, variant, array, stream, props;
                                 const char *key = "streams", *mapping = "fixture-monitor";
@@ -278,12 +285,16 @@ static void server(int commands, int notices, int mode) {
                                 dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
                                 dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "a(ua{sv})", &variant);
                                 dbus_message_iter_open_container(&variant, DBUS_TYPE_ARRAY, "(ua{sv})", &array);
-                                dbus_message_iter_open_container(&array, DBUS_TYPE_STRUCT, NULL, &stream);
-                                dbus_message_iter_append_basic(&stream, DBUS_TYPE_UINT32, &node);
-                                dbus_message_iter_open_container(&stream, DBUS_TYPE_ARRAY, "{sv}", &props);
-                                dict_value(&props, "mapping_id", DBUS_TYPE_STRING, &mapping);
-                                dbus_message_iter_close_container(&stream, &props);
-                                dbus_message_iter_close_container(&array, &stream);
+                                for (int i = 0; i < (mode == MULTIPLE_STREAM_MODE ? 2 : 1); i++) {
+                                    dbus_message_iter_open_container(&array, DBUS_TYPE_STRUCT, NULL, &stream);
+                                    dbus_message_iter_append_basic(&stream, DBUS_TYPE_UINT32, &node);
+                                    dbus_message_iter_open_container(&stream, DBUS_TYPE_ARRAY, "{sv}", &props);
+                                    if (mode != NO_MAPPING_MODE)
+                                        dict_value(&props, "mapping_id", DBUS_TYPE_STRING, &mapping);
+                                    dbus_message_iter_close_container(&stream, &props);
+                                    dbus_message_iter_close_container(&array, &stream);
+                                    node++;
+                                }
                                 dbus_message_iter_close_container(&variant, &array);
                                 dbus_message_iter_close_container(&entry, &variant);
                                 dbus_message_iter_close_container(&dict, &entry);
@@ -346,8 +357,8 @@ static void server(int commands, int notices, int mode) {
                 if (eis_event_keyboard_get_key(event) == 2) atomic_fetch_add(&stats->ones, 1);
                 ack = 'E'; if (write(notices, &ack, 1) != 1) _exit(2); break;
             case EIS_EVENT_POINTER_MOTION_ABSOLUTE:
-                if (eis_event_pointer_get_absolute_x(event) == (mode >= 8 ? 1250 : 100) &&
-                    eis_event_pointer_get_absolute_y(event) == (mode >= 8 ? 500 : 200) &&
+                if (eis_event_pointer_get_absolute_x(event) == (mode == FRESH_MODE ? 1680 : mode >= 8 ? 1250 : 100) &&
+                    eis_event_pointer_get_absolute_y(event) == (mode == FRESH_MODE ? 670 : mode >= 8 ? 500 : 200) &&
                     (eis_event_get_device(event) == pointer ||
                      (mode == TWIN_MODE && eis_event_get_device(event) == decoy)))
                     atomic_fetch_add(&stats->moves, 1);
@@ -393,15 +404,16 @@ static void server(int commands, int notices, int mode) {
 
 static bool notice(int fd, char expected) {
     int64_t deadline = md_now_ms() + 2000;
-    while (md_now_ms() < deadline) {
+    for (;;) {
+        int remaining = (int)(deadline - md_now_ms());
+        if (remaining <= 0) return false;
         struct pollfd p = {fd,POLLIN,0};
-        int n = poll(&p,1,(int)(deadline-md_now_ms()));
+        int n = poll(&p,1,remaining);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
         char c; if (read(fd,&c,1) != 1) return false;
         if (c == expected) return true;
     }
-    return false;
 }
 
 typedef struct {
@@ -417,6 +429,19 @@ static void *wait_for_frame(void *data) {
     return NULL;
 }
 
+typedef struct {
+    const char *expected;
+    bool *found;
+} PortalLog;
+
+static void check_portal_log(MdLogLevel level, const char *tag, const char *message, void *userdata) {
+    (void)level;
+    PortalLog *log = userdata;
+    if (strcmp(tag, "input_portal")) return;
+    if (strstr(message, log->expected)) *log->found = true;
+    MD_CHECK(!strstr(message, "fixture-restore") && !strstr(message, "paired-next"));
+}
+
 static void check_paired(int mode, int commands, int notices) {
     MdCaptureConfig cfg = {.portal_input = true, .consent_timeout_ms = 1000, .no_interaction = true};
     MdCaptureCtx *cap = md_capture_create(&cfg);
@@ -430,25 +455,37 @@ static void check_paired(int mode, int commands, int notices) {
     cap = md_capture_create(&cfg);
     MD_CHECK(cap != NULL);
     if (!cap) return;
+    const char *expected_log = mode == 11 ? "pointer not granted" :
+        mode == 12 ? "missing streams field" : NULL;
+    bool found_log = false;
+    PortalLog log = {.expected = expected_log, .found = &found_log};
+    if (expected_log) md_log_set_sink(check_portal_log, &log);
     int started = md_capture_start(cap);
-    const bool accepted = mode < 11 || mode == TWIN_MODE;
+    if (expected_log) {
+        md_log_set_sink(NULL, NULL);
+        MD_CHECK(found_log);
+    }
+    const bool accepted = mode < 11 || mode == TWIN_MODE || mode == FRESH_MODE;
+    const bool rejected_before_open = mode == 11 || mode == 12;
     MD_CHECK(started == (accepted ? 0 : -1));
     MD_CHECK(atomic_load(&stats->requests) == 4);
     MD_CHECK(atomic_load(&stats->starts) == 1);
     MD_CHECK(atomic_load(&stats->restore_matches) == 1);
-    MD_CHECK(atomic_load(&stats->opens) == (mode == 11 || mode == 12 ? 0 : 1));
-    MD_CHECK(atomic_load(&stats->eis_connections) == (mode == 11 || mode == 12 ? 0 : 1));
+    MD_CHECK(atomic_load(&stats->opens) == (rejected_before_open ? 0 : 1));
+    MD_CHECK(atomic_load(&stats->eis_connections) == (rejected_before_open ? 0 : 1));
     if (started == 0 && accepted) {
         MD_CHECK(write(commands, "S", 1) == 1);
         MD_CHECK(notice(notices, 'S'));
-        MdInputConfig input_cfg = {.screen_width = 1920, .screen_height = 1080,
+        MdInputConfig input_cfg = {.screen_width = mode == FRESH_MODE ? 848 : 1920,
+                                   .screen_height = mode == FRESH_MODE ? 720 : 1080,
                                    .portal_session = md_capture_portal_session(cap)};
         MD_CHECK(input_cfg.portal_session != NULL);
         MdInput *input = input_cfg.portal_session ? md_input_create(&input_cfg) : NULL;
         MD_CHECK(input != NULL);
         if (input) {
             MD_CHECK(md_input_is_ready(input));
-            MD_CHECK(md_input_mouse_move(input, 100, 200) == 0);
+            MD_CHECK(md_input_mouse_move(input, mode == FRESH_MODE ? 424 : 100,
+                                         mode == FRESH_MODE ? 360 : 200) == 0);
             MD_CHECK(notice(notices, 'E'));
             MD_CHECK(atomic_load(&stats->moves) == 1);
             if (mode == 8) {
@@ -511,6 +548,29 @@ static void check_paired(int mode, int commands, int notices) {
     md_capture_destroy(cap);
     MD_CHECK(atomic_load(&stats->bad_calls) == 0);
     MD_CHECK(atomic_load(&stats->starts) == 1);
+    MD_CHECK(atomic_load(&stats->session_closes) == 1);
+}
+
+/* These grants are invalid before opening either media or EIS. Exercise the
+ * real portal handshake without introducing a PipeWire thread to the case. */
+static void check_unmapped_grant(int mode) {
+    MdCaptureConfig cfg = {.portal_input = true};
+    bool found_log = false;
+    PortalLog log = {
+        .expected = mode == NO_MAPPING_MODE ? "missing stream mapping_id" : "more than one stream returned",
+        .found = &found_log,
+    };
+    md_log_set_sink(check_portal_log, &log);
+    int status = 0;
+    MdPortalSession *session = md_portal_session_create(&cfg, 1000, &status);
+    md_log_set_sink(NULL, NULL);
+    MD_CHECK(!session && status == MD_CAPTURE_ERROR);
+    md_portal_session_unref(session);
+    MD_CHECK(found_log);
+    MD_CHECK(atomic_load(&stats->requests) == 4);
+    MD_CHECK(atomic_load(&stats->starts) == 1);
+    MD_CHECK(!atomic_load(&stats->opens) && !atomic_load(&stats->eis_connections));
+    MD_CHECK(atomic_load(&stats->bad_calls) == 0);
     MD_CHECK(atomic_load(&stats->session_closes) == 1);
 }
 
@@ -583,7 +643,12 @@ int main(void) {
     MD_CHECK(stats != MAP_FAILED);
     if (stats == MAP_FAILED) return md_test_report();
     MD_CHECK(md_capture_restore_token_save("independent-screencast") == 0);
-    for (int mode=0; mode<=TWIN_MODE; mode++) {
+    for (int mode=0; mode<=MULTIPLE_STREAM_MODE; mode++) {
+        if (mode == FRESH_MODE) {
+            char token_file[512];
+            snprintf(token_file, sizeof(token_file), "%s/metadesk/remote-desktop.token", getenv("XDG_STATE_HOME"));
+            MD_CHECK(unlink(token_file) == 0);
+        }
         memset(stats,0,sizeof(*stats));
         int commands[2], notices[2];
         if (pipe(commands) || pipe(notices)) return 1;
@@ -592,8 +657,12 @@ int main(void) {
         close(commands[0]); close(notices[1]);
         MD_CHECK(child > 0); MD_CHECK(notice(notices[0],'R'));
         MD_CHECK(md_input_portal_available());
-        if (mode >= 15 && mode != TWIN_MODE) {
+        if (lock_fixture(mode)) {
             check_locked(mode, commands[1], notices[0]);
+            goto finish;
+        }
+        if (mode > FRESH_MODE) {
+            check_unmapped_grant(mode);
             goto finish;
         }
         if (mode >= 8) {
