@@ -92,6 +92,12 @@ int md_agent_send_delta(MdAgent *agent, MdStream *stream, uint32_t *seq);
 char *md_agent_handle_action_mcp(MdAgent *agent,
                                  const uint8_t *payload, uint32_t payload_len);
 
+/* Optional per-call guarantee; borrowed constant, NULL for legacy paths.
+ * A guarantee with no tree update still means the action succeeded. */
+#define MD_AGENT_OCCLUSION_UNVERIFIED "occlusion-unverified"
+char *md_agent_handle_action_mcp_with_guarantee(MdAgent *agent,
+        const uint8_t *payload, uint32_t payload_len, const char **guarantee);
+
 /* Get the number of actions handled. */
 uint32_t md_agent_get_action_count(const MdAgent *agent);
 

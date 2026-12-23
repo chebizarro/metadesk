@@ -12,4 +12,7 @@ typedef struct {
 /* NULL on a verified hit; otherwise a fixed, log-safe refusal reason. */
 const char *md_a11y_x11_window_at(int x, int y, MdA11yX11Window *window);
 
+const char *md_a11y_x11_gtk_window_at(uint32_t pid, const char *title, int w, int h,
+                                     int x, int y, MdA11yX11Window *out);
+
 #endif

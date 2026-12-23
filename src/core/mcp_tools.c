@@ -241,13 +241,18 @@ typedef struct {
     const cJSON   *read_schema; /* borrowed from the registered tool */
 } ToolHandlerCtx;
 
-static cJSON *make_text_content(const char *text)
+static void append_text_content(cJSON *arr, const char *text)
 {
-    cJSON *arr = cJSON_CreateArray();
     cJSON *item = cJSON_CreateObject();
     cJSON_AddStringToObject(item, "type", "text");
     cJSON_AddStringToObject(item, "text", text);
     cJSON_AddItemToArray(arr, item);
+}
+
+static cJSON *make_text_content(const char *text)
+{
+    cJSON *arr = cJSON_CreateArray();
+    append_text_content(arr, text);
     return arr;
 }
 
@@ -295,19 +300,25 @@ static cJSON *tool_handler(const cJSON *arguments,
     }
 
     /* Full path: dispatch through agent pipeline and return delta */
-    char *result_str = md_agent_handle_action_mcp(
-        ctx->agent,
-        (const uint8_t *)action_json, (uint32_t)strlen(action_json));
+    const char *guarantee;
+    char *result_str = md_agent_handle_action_mcp_with_guarantee(
+        ctx->agent, (const uint8_t *)action_json, (uint32_t)strlen(action_json), &guarantee);
     md_a11y_snapshot_invalidate(ctx->snapshot);
     free(action_json);
 
-    if (!result_str) {
+    if (!result_str && !guarantee) {
         *is_error = true;
         *error_msg = strdup("Input capability unavailable or action execution failed");
         return make_text_content("Error: input capability unavailable or action execution failed");
     }
 
-    cJSON *result = make_text_content(result_str);
+    cJSON *result = result_str ? make_text_content(result_str) : cJSON_CreateArray();
+    if (guarantee) {
+        char text[160];
+        snprintf(text, sizeof(text), "action_guarantee=%s (activated the named element; "
+                 "the host cannot verify whether it is covered)", guarantee);
+        append_text_content(result, text);
+    }
     free(result_str);
     return result;
 }

@@ -7,6 +7,7 @@
 ## Changes
 
 - <USER_VISIBLE_CHANGES>
+- GNOME Wayland click-by-ID can activate eligible accessibility controls directly. It sends no pointer input and cannot verify whether another window covers the control.
 - <KNOWN_LIMITATIONS>
 
 ## Install
