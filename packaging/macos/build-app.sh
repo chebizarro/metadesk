@@ -63,6 +63,7 @@ else
 fi
 
 meson setup "$out/build" "$src" --buildtype=release --prefix=/opt/metadesk \
+    "-Drelease_tag=${MD_RELEASE_TAG:-}" \
     -Dclient=true -Dsigner_nip5f=true -Dsigner_nip46=true -Dstorage_profile=native \
     -Dnostrc_discovery=build-tree -Dnostrc_root="$nostrc" -Dnostrc_build_dir="$nostrc_build" "$@"
 meson compile -C "$out/build"

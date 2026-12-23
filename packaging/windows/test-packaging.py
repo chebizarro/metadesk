@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from msi_version import product_version
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).parent
@@ -61,12 +62,41 @@ class PackagingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'CA bundle SHA256 mismatch'):
                 stage_module.stage_ca(ROOT.parent.parent, build, stage)
 
+    def test_msi_version_order(self):
+        versions = ['0.1.0-dev', '0.1.0-alpha.5', '0.1.0-alpha.6', '0.1.0-alpha.63',
+                    '0.1.0-beta.1', '0.1.0-beta.63', '0.1.0-rc.1', '0.1.0-rc.63',
+                    '0.1.0', '0.1.1-alpha.1', '0.1.1', '0.2.0-alpha.1', '255.255.255']
+        mapped = [product_version(version) for version in versions]
+        self.assertEqual(mapped, ['0.0.0', '0.1.5', '0.1.6', '0.1.63', '0.1.65',
+                                  '0.1.127', '0.1.129', '0.1.191', '0.1.255', '0.1.257',
+                                  '0.1.511', '0.2.1', '255.255.65535'])
+        ordered = [tuple(map(int, item.split('.'))) for item in mapped]
+        self.assertTrue(all(a < b for a, b in zip(ordered, ordered[1:])))
+
+    def test_msi_version_rejects_out_of_range_or_ambiguous_versions(self):
+        for version in ('256.1.0', '0.256.0', '0.1.256', '0.1.0-alpha.64',
+                        '0.1.0-rc.0', '0.01.0', '0.1.0-alpha.06', '0.1.0-preview.1',
+                        '0.1.0+local', '0.1.0.6'):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                product_version(version)
+
     def test_scope_upgrade_and_path(self):
         root = ET.parse(ROOT / 'Metadesk.wxs')
         package = root.find('w:Package', N)
         self.assertEqual(package.get('Scope'), 'perUser')
         self.assertEqual(package.get('UpgradeCode'), '0D682EE1-44D8-49AA-865E-EB91C50890FB')
-        self.assertIsNotNone(package.find('w:MajorUpgrade', N))
+        upgrade = package.find('w:MajorUpgrade', N)
+        self.assertEqual(upgrade.get('AllowSameVersionUpgrades'), 'no')
+        self.assertNotEqual(upgrade.get('AllowDowngrades'), 'yes')
+        self.assertEqual(upgrade.get('DowngradeErrorMessage'),
+                         'A newer version of Metadesk is already installed.')
+        equal = package.find('w:Upgrade/w:UpgradeVersion', N)
+        for key, value in dict(Minimum='$(var.Version)', Maximum='$(var.Version)',
+                               IncludeMinimum='yes', IncludeMaximum='yes', OnlyDetect='yes',
+                               Property='METADESK_EQUAL_VERSION').items():
+            self.assertEqual(equal.get(key), value)
+        self.assertEqual(package.find('w:Launch', N).get('Condition'),
+                         'Installed OR NOT METADESK_EQUAL_VERSION')
         search = package.find("w:Property[@Id='INSTALLDIR']/w:RegistrySearch", N)
         self.assertEqual(search.get('Name'), 'InstallDir')
         saved = package.find(".//w:RegistryValue[@Name='InstallDir']", N)

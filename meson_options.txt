@@ -1,3 +1,5 @@
+option('release_tag', type : 'string', value : '',
+       description : 'Release tag (vMAJOR.MINOR.PATCH[-PRERELEASE]); empty for a development build')
 option('portal_input', type : 'feature', value : 'auto',
        description : 'Build Linux RemoteDesktop v2 / libei input (preferred automatically on Wayland)')
 option('wayland_input', type : 'boolean', value : false,

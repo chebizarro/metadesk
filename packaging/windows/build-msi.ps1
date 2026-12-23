@@ -2,7 +2,6 @@
 param(
     [Parameter(Mandatory)][string]$Stage,
     [Parameter(Mandatory)][string]$Output,
-    [string]$Version = '0.1.0',
     [string]$Wix = 'wix',
     [string]$Python = 'python',
     [switch]$Sign,
@@ -11,9 +10,6 @@ param(
     [string]$SignTool = 'signtool'
 )
 $ErrorActionPreference = 'Stop'
-if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Use a three-part MSI version' }
-$parsedVersion = [version]$Version
-if ($parsedVersion.Major -gt 255 -or $parsedVersion.Minor -gt 255 -or $parsedVersion.Build -gt 65535) { throw 'Version exceeds MSI field limits' }
 if (Test-Path $Output) { throw 'Output directory must be new' }
 $Stage = (Resolve-Path $Stage).Path
 $Output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
@@ -34,6 +30,12 @@ foreach ($pe in $peFiles) {
     $entry = $manifest.files.PSObject.Properties[$relative.ToLowerInvariant()]
     if (!$entry -or (Get-FileHash $pe.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ne $entry.Value.sha256) { throw "Uninventoried or modified PE: $relative" }
 }
+# Read the version from the verified payload; there is no MSI version override.
+$hostVersion = & "$Stage\metadesk-host.exe" --version
+if ($LASTEXITCODE -or $hostVersion -cnotmatch '^metadesk-host ([0-9A-Za-z.-]+)$') { throw 'Cannot read staged host version' }
+$Version = $Matches[1]
+$MsiVersion = & $Python "$PSScriptRoot\msi_version.py" $Version
+if ($LASTEXITCODE) { throw 'Unsupported Windows release version' }
 New-Item -ItemType Directory $Output | Out-Null
 if ($Sign) {
     if (!$CertificateThumbprint -or !$TimestampUrl) { throw 'Signing requires certificate thumbprint and RFC3161 timestamp URL' }
@@ -51,7 +53,7 @@ if ($Sign) {
 }
 & $Python "$PSScriptRoot\harvest.py" $Stage "$Output\Payload.wxs"
 if ($LASTEXITCODE) { throw 'Harvest failed' }
-& $Wix build -arch arm64 -d "Version=$Version" "$PSScriptRoot\Metadesk.wxs" "$Output\Payload.wxs" -o "$Output\metadesk-$Version-arm64.msi"
+& $Wix build -arch arm64 -d "Version=$MsiVersion" -d "ReleaseVersion=$Version" "$PSScriptRoot\Metadesk.wxs" "$Output\Payload.wxs" -o "$Output\metadesk-$Version-arm64.msi"
 if ($LASTEXITCODE) { throw 'WiX build failed' }
 $msi = "$Output\metadesk-$Version-arm64.msi"
 & $Wix msi validate $msi *> "$Output\msi-validation.log"

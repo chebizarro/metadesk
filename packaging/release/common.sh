@@ -18,6 +18,7 @@ bad_tag() { echo "release tag $TAG does not fit version $version" >&2; exit 1; }
 prerelease=${TAG#"v$version"}
 prerelease=${prerelease#-}
 package_version=$version${prerelease:+~$prerelease}
+export MD_RELEASE_TAG=$TAG
 
 fetch_nostrc() {
     local repo=$1 revision=${2:-$NOSTRC_REVISION}
