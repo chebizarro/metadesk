@@ -134,6 +134,7 @@ bool md_session_is_timed_out(const MdSession *s, uint64_t now_ms);
  * 32 lowercase hex characters, bounded by authenticated wall-clock times. */
 #define MD_SESSION_REQUEST_ID_LEN 32
 #define MD_SESSION_REQUEST_MAX_LIFETIME_S 180
+#define MD_SESSION_STARTUP_MAX_S 240 /* continuation only; never ingress freshness */
 #define MD_SESSION_CLOCK_SKEW_S 30
 #define MD_SESSION_FIPS_NODE_MAX 64 /* bech32 npub plus NUL */
 
@@ -149,6 +150,7 @@ typedef struct {
     uint32_t    capabilities;      /* bitwise OR of MdCapability */
     MdTreeFormat tree_format;
     bool         input_edges;     /* optional raw input down/up */
+    bool         startup_wait;     /* understands session_pending */
     bool         live_grants;      /* optional v1 stream grant updates */
     bool         stream_tls;       /* supports pinned TLS 1.3 */
     char         fips_addr[128];   /* client's npub / FIPS addr  */
@@ -162,6 +164,7 @@ typedef struct {
 typedef struct {
     MdCaptureOutputs outputs;
     bool outputs_present;
+    int64_t startup_until;        /* echo the signed interim deadline, or zero */
     bool input_edges;             /* echoed only with an INPUT grant */
     bool live_grants;              /* echoed only when requested */
     uint8_t clipboard_directions;
@@ -180,8 +183,19 @@ typedef struct {
  * Unknown reasons fail closed; display only the local, actionable text below. */
 typedef struct {
     char request_id[MD_SESSION_REQUEST_ID_LEN + 1];
+    int64_t startup_until;
     char reason[32]; /* capture_unavailable, request_refused or tls_required */
 } MdSessionReject;
+typedef struct {
+    char request_id[MD_SESSION_REQUEST_ID_LEN + 1];
+    int64_t startup_until;
+} MdSessionPending;
+char *md_session_pending_to_json(const MdSessionPending *pending);
+int md_session_pending_from_json(const char *json, MdSessionPending *out);
+bool md_session_pending_matches(const MdSessionPending *pending, const MdSessionRequest *request,
+                                int64_t rumor_created_at);
+bool md_session_reply_in_window(const MdSessionRequest *request, int64_t announced_until,
+                                 int64_t reply_until, int64_t rumor_created_at);
 char *md_session_reject_to_json(const MdSessionReject *reject);
 int md_session_reject_from_json(const char *json, MdSessionReject *out);
 bool md_session_reject_matches_request(const MdSessionReject *reject,

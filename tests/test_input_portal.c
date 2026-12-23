@@ -669,6 +669,15 @@ int main(void) {
             check_paired(mode, commands[1], notices[0]);
             goto finish;
         }
+        if (mode == 1 || mode == 2) {
+            int start_status;
+            MdPortalSession *session = md_portal_session_create(NULL, 800, &start_status);
+            MD_CHECK(!session);
+            MD_CHECK(start_status == (mode == 1 ? MD_CAPTURE_CONSENT_REFUSED : MD_CAPTURE_CONSENT_TIMEOUT));
+            MD_CHECK(notice(notices[0], 'C'));
+            MD_CHECK(atomic_load(&stats->closes) >= 1);
+            goto finish;
+        }
         MdInputConfig cfg = { .screen_width=1920,.screen_height=1080,.backend="portal",.portal_timeout_ms=2000 };
         /* Later modes already have a saved token from mode 0. Even with a
          * token, managed mode must not gamble on Start being prompt-free. */

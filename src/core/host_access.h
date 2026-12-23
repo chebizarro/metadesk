@@ -51,6 +51,7 @@ typedef struct {
     MdHostAccessSnapshot view;
     bool stopped;
     bool active_taken;
+    int64_t startup_until; /* armed only on a taken, still-fresh reservation */
     MdHostRequest successor;
     bool live_grants, policy_removed;
     uint64_t grant_revision;
@@ -98,6 +99,7 @@ bool md_host_access_allow_busy_reply(MdHostAccess *a, const char *peer, uint64_t
 bool md_host_access_take(MdHostAccess *a, int64_t now, const MdNostrAclView *policy,
                          MdHostRequest *out);
 bool md_host_access_expire_successor(MdHostAccess *a, int64_t now, MdHostRequest *out);
+bool md_host_access_extend_startup(MdHostAccess *a, const char *id, int64_t now, int64_t until);
 bool md_host_access_valid(MdHostAccess *a, const char *request_id);
 /* Production remembered admission/commit callers hold allowlist_mu. */
 void md_host_access_project(const MdNostrAclView *policy, void *access);

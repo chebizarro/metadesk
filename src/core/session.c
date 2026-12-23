@@ -396,6 +396,7 @@ char *md_session_request_to_json(const MdSessionRequest *req) {
 
     cJSON *caps_arr = NULL;
     char *json = NULL;
+    if (req->startup_wait && !cJSON_AddBoolToObject(root, "startup_wait", true)) goto fail;
     if (req->input_edges && !cJSON_AddBoolToObject(root, "input_edges", true)) goto fail;
     if (req->live_grants && !cJSON_AddBoolToObject(root, "live_grants", true)) goto fail;
     if (req->stream_tls && !cJSON_AddStringToObject(root, "stream_tls", "tls13-sha256"))
@@ -471,7 +472,8 @@ int md_session_request_from_json(const char *json, MdSessionRequest *out) {
         return -1;
     }
 
-    if (read_optional_flag(root, "live_grants", &out->live_grants) ||
+    if (read_optional_flag(root, "startup_wait", &out->startup_wait) ||
+        read_optional_flag(root, "live_grants", &out->live_grants) ||
         read_optional_flag(root, "input_edges", &out->input_edges) || clipboard_read(root,&out->clipboard_directions)) { cJSON_Delete(root); return -1; }
     if (md_quality_read(root, &out->quality, &out->quality_present)) {
         cJSON_Delete(root); return -1;
@@ -549,6 +551,7 @@ char *md_session_accept_to_json(const MdSessionAccept *acc) {
         !cJSON_AddStringToObject(root, "session_id", acc->session_id))
         goto fail;
 
+    if (acc->startup_until && !cJSON_AddNumberToObject(root, "startup_until", (double)acc->startup_until)) goto fail;
     if (acc->input_edges && !cJSON_AddBoolToObject(root, "input_edges", true)) goto fail;
     if (acc->live_grants && !cJSON_AddBoolToObject(root, "live_grants", true)) goto fail;
 
@@ -640,7 +643,8 @@ int md_session_accept_from_json(const char *json, MdSessionAccept *out) {
         out->session_id[sizeof(out->session_id) - 1] = '\0';
     }
 
-    if (parse_request_id(root, out->request_id) < 0) {
+    if (parse_request_id(root, out->request_id) < 0 ||
+        parse_unix_time(root, "startup_until", &out->startup_until) < 0) {
         cJSON_Delete(root);
         memset(out, 0, sizeof(*out));
         return -1;
@@ -762,8 +766,65 @@ MdSessionGrantResult md_session_grants_receive(const cJSON *root, bool negotiate
 
 /* ── Correlated admission refusal ────────────────────────────── */
 
+char *md_session_pending_to_json(const MdSessionPending *pending) {
+    if (!pending || !is_request_id(pending->request_id) || pending->startup_until <= 0) return NULL;
+    cJSON *root = cJSON_CreateObject();
+    char *json = NULL;
+    if (cJSON_AddStringToObject(root, "type", "session_pending") &&
+        cJSON_AddNumberToObject(root, "v", 1) &&
+        cJSON_AddStringToObject(root, "request_id", pending->request_id) &&
+        cJSON_AddNumberToObject(root, "startup_until", (double)pending->startup_until))
+        json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    return json;
+}
+
+int md_session_pending_from_json(const char *json, MdSessionPending *out) {
+    if (!out || !md_session_json_strings_safe(json)) return -1;
+    memset(out, 0, sizeof(*out));
+    cJSON *root = cJSON_ParseWithOpts(json, NULL, true);
+    const char *type = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "type"));
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(root, "v");
+    bool ok = type && !strcmp(type, "session_pending") && cJSON_GetArraySize(root) == 4 &&
+        cJSON_IsNumber(v) && v->valuedouble == 1 && parse_request_id(root, out->request_id) == 1 &&
+        parse_unix_time(root, "startup_until", &out->startup_until) == 1 && out->startup_until > 0;
+    cJSON_Delete(root);
+    return ok ? 0 : -1;
+}
+
+bool md_session_pending_matches(const MdSessionPending *pending, const MdSessionRequest *req,
+                                int64_t rumor_created_at) {
+    return pending && req && req->startup_wait && is_request_id(req->request_id) &&
+        !strcmp(req->request_id, pending->request_id) && req->issued_at > 0 &&
+        pending->startup_until > req->expires_at &&
+        pending->startup_until - req->issued_at <= MD_SESSION_STARTUP_MAX_S &&
+        rumor_created_at >= req->issued_at - MD_SESSION_CLOCK_SKEW_S &&
+        rumor_created_at < req->expires_at;
+}
+
+bool md_session_reply_in_window(const MdSessionRequest *req, int64_t announced_until,
+                                 int64_t reply_until, int64_t rumor_created_at) {
+    if (!req || !req->expires_at) return false;
+    if (!announced_until && !reply_until) return true; /* legacy receipt deadline is monotonic */
+    if (announced_until && reply_until != announced_until) return false;
+    return req->startup_wait && reply_until > req->expires_at &&
+        reply_until - req->issued_at <= MD_SESSION_STARTUP_MAX_S &&
+        rumor_created_at < reply_until &&
+        /* Relays can reorder a fast final and its interim. Without the
+         * interim only an on-time final can count, never a late one. */
+        (announced_until || rumor_created_at < req->expires_at);
+}
+
 const char *md_session_reject_message(const MdSessionReject *reject) {
     if (!reject) return NULL;
+    if (!strcmp(reject->reason, "startup_expired"))
+        return "host startup expired before screen sharing was ready";
+    if (!strcmp(reject->reason, "startup_unavailable"))
+        return "host could not confirm startup signaling";
+    if (!strcmp(reject->reason, "consent_timeout"))
+        return "local screen sharing approval timed out on the host";
+    if (!strcmp(reject->reason, "consent_refused"))
+        return "local screen sharing was cancelled or refused on the host";
     if (!strcmp(reject->reason, "busy"))
         return "host is busy; retry shortly";
     if (!strcmp(reject->reason,"quality_unsupported"))
@@ -792,7 +853,8 @@ char *md_session_reject_to_json(const MdSessionReject *reject) {
     if (cJSON_AddStringToObject(root, "type", "session_reject") &&
         cJSON_AddNumberToObject(root, "v", 1) &&
         cJSON_AddStringToObject(root, "request_id", reject->request_id) &&
-        cJSON_AddStringToObject(root, "reason", reject->reason))
+        cJSON_AddStringToObject(root, "reason", reject->reason) &&
+        (!reject->startup_until || cJSON_AddNumberToObject(root, "startup_until", (double)reject->startup_until)))
         json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     return json;
@@ -806,7 +868,8 @@ int md_session_reject_from_json(const char *json, MdSessionReject *out) {
     cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
     cJSON *v = cJSON_GetObjectItemCaseSensitive(root, "v");
     cJSON *reason = cJSON_GetObjectItemCaseSensitive(root, "reason");
-    bool valid = cJSON_IsObject(root) && cJSON_GetArraySize(root) == 4 &&
+    int extended = parse_unix_time(root, "startup_until", &out->startup_until);
+    bool valid = extended >= 0 && cJSON_IsObject(root) && cJSON_GetArraySize(root) == 4 + extended &&
         cJSON_IsString(type) && !strcmp(type->valuestring, "session_reject") &&
         cJSON_IsNumber(v) && v->valuedouble == 1 &&
         parse_request_id(root, out->request_id) == 1 &&

@@ -170,6 +170,9 @@ typedef struct {
     char          expected_client_pk[128]; /* optional required client pubkey hex */
     char          pending_client_pk[128]; /* pubkey of requesting client */
     MdSessionRequest pending_req;         /* parsed session request      */
+    int64_t       startup_until;          /* only set by a signed, acknowledged interim */
+    uint32_t      startup_budget_ms;
+    const char   *accept_refusal;
     int           session_requested;      /* host thread only */
     /* Admission reply mail slot, including in-flight work; guarded by
      * g_host_request_mu. Never wait for it from ingress. */
@@ -480,6 +483,8 @@ static void host_rearm_request(HostCtx *ctx) {
     ctx->pending_client_pk[0] = '\0';
     md_session_reset(ctx->session);
     ctx->session_requested = 0;
+    ctx->startup_until = 0;
+    ctx->accept_refusal = NULL;
 }
 
 static void *host_busy_worker(void *data) {
@@ -701,6 +706,8 @@ static int host_start_capture(MdCaptureCtx *capture,
 
 static const char *host_capture_start_rejection(int status) {
     switch (status) {
+    case MD_CAPTURE_CONSENT_TIMEOUT: return "consent_timeout";
+    case MD_CAPTURE_CONSENT_REFUSED: return "consent_refused";
     case MD_CAPTURE_IDLE: return "capture_no_frame";
     case MD_CAPTURE_DESKTOP_LOCKED: return "desktop_locked";
     default: return "capture_unavailable";
@@ -957,18 +964,37 @@ static void *capture_thread_func(void *arg) {
     return NULL;
 }
 
+static int64_t host_answer_until(const HostCtx *ctx) {
+    return ctx->startup_until ? ctx->startup_until : ctx->pending_req.expires_at;
+}
+
+static const char *host_reply_failure(int rc) {
+    switch (rc) {
+    case MD_SESSION_REPLY_EXPIRED: return "request expired during consent/startup";
+    case MD_SESSION_REPLY_SIGNING: return "reply encryption/signing failed";
+    case MD_SESSION_REPLY_RELAY: return "relay did not acknowledge the reply";
+    default: return "host role or reply publisher unavailable";
+    }
+}
+
 /* A refusal is a correlated NIP-17 session response, through the same
  * host-role and relay-OK-checked publisher as acceptance. Never mint a token. */
 static int host_reject_request(HostCtx *ctx, const char *reason) {
-    MdSessionReject reject = {0};
+    MdSessionReject reject = {.startup_until = ctx->startup_until};
+    /* New reasons must not break a v1 peer's strict refusal parser. */
+    if (!ctx->pending_req.startup_wait && !strncmp(reason, "consent_", 8))
+        reason = "capture_unavailable";
+    if (!ctx->pending_req.startup_wait && !strcmp(reason, "startup_expired"))
+        reason = "request_refused";
     memcpy(reject.request_id, ctx->pending_req.request_id, sizeof(reject.request_id));
     snprintf(reject.reason, sizeof(reject.reason), "%s", reason);
     char *json = md_session_reject_to_json(&reject);
     if (!json) return -1;
     int rc = md_nostr_send_session_reply(ctx->nostr, ctx->pending_client_pk, json,
-                                         ctx->pending_req.expires_at);
+                                         host_answer_until(ctx));
     free(json);
-    if (rc != 0) fprintf(stderr, "host: failed to publish session refusal\n");
+    if (rc != 0) fprintf(stderr, "host: session refusal (%s) not published: %s\n",
+                         reason, host_reply_failure(rc));
     md_session_reset(ctx->session);
     return rc;
 }
@@ -1004,23 +1030,75 @@ static bool host_binding_commit(HostBindingCommit *work) {
     return work->ok;
 }
 
+static int host_accept_failed(HostCtx *ctx, const char *reason, const char *detail) {
+    ctx->accept_refusal = reason;
+    fprintf(stderr, "host: session acceptance failed: %s\n", detail);
+    return -1;
+}
+
+static bool host_begin_startup_wait(HostCtx *ctx) {
+    const MdSessionRequest *req = &ctx->pending_req;
+    if (!ctx->access || !req->startup_wait ||
+        (!ctx->route.peer && (!ctx->capture_required || ctx->capture_ready))) return true;
+    int64_t now = time(NULL);
+    if (now >= req->expires_at || !md_host_access_valid(ctx->access, req->request_id))
+        return false;
+    /* Reserve capture/consent time plus first-frame, setup and relay time.
+     * The original request window remains the only admission/replay window. */
+    uint64_t budget_ms = (uint64_t)ctx->startup_budget_ms +
+        (ctx->route.peer ? ctx->route.timeout_ms : 0) + 30000;
+    int64_t until = now + (int64_t)((budget_ms + 999) / 1000);
+    int64_t cap = req->issued_at + MD_SESSION_STARTUP_MAX_S;
+    if (until > cap) until = cap;
+    if (until <= req->expires_at) return true;
+    MdSessionPending pending = {.startup_until = until};
+    memcpy(pending.request_id, req->request_id, sizeof(pending.request_id));
+    char *json = md_session_pending_to_json(&pending);
+    if (!json) {
+        ctx->accept_refusal = "startup_unavailable";
+        return false;
+    }
+    /* Delivery can precede or survive the relay's OK. Commit before sending so
+     * that even on publish failure the terminal refusal echoes this deadline. */
+    if (!md_host_access_extend_startup(ctx->access, req->request_id, time(NULL), until)) {
+        free(json);
+        return false;
+    }
+    ctx->startup_until = until;
+    int rc = md_nostr_send_session_reply(ctx->nostr, ctx->pending_client_pk, json, req->expires_at);
+    free(json);
+    if (rc) {
+        fprintf(stderr, "host: startup notice not acknowledged: %s\n", host_reply_failure(rc));
+        ctx->accept_refusal = "startup_unavailable";
+        return false;
+    }
+    fprintf(stderr, "host: waiting for local consent or capture startup (deadline in %lld s)\n",
+        (long long)(until - now));
+    return true;
+}
+
 /* Publish only after listener/backend startup, so no valid proof is stranded
  * in the listen backlog while the client's bounded ACK wait expires. */
 static int host_publish_session_accept(HostCtx *ctx, MdAccountBinding *owner) {
-    if ((ctx->access && (!md_host_access_valid(ctx->access, ctx->pending_req.request_id) ||
-        (int64_t)time(NULL) >= ctx->pending_req.expires_at)) ||
-        !host_running() || (owner && !md_account_binding_is_current(owner)) ||
-        (ctx->capture_required && (!ctx->capture_ready ||
-                                   atomic_load(&ctx->capture_failed)))) return -1;
-    if (md_session_request_freshness(&ctx->pending_req, (int64_t)time(NULL),
-                                     ctx->pending_req.issued_at) != MD_SESSION_REQUEST_FRESH)
-        return -1;
-    if (!ctx->pending_req.stream_tls || !ctx->tls_cert_sha256[0]) return -1;
+    ctx->accept_refusal = NULL;
+    if ((int64_t)time(NULL) >= host_answer_until(ctx))
+        return host_accept_failed(ctx, "startup_expired", "request expired during consent/startup");
+    if (!host_running() || (owner && !md_account_binding_is_current(owner)) ||
+        (ctx->access && !md_host_access_valid(ctx->access, ctx->pending_req.request_id)))
+        return host_accept_failed(ctx, "request_refused", "local grant or host role is no longer valid");
+    if (ctx->capture_required && (!ctx->capture_ready || atomic_load(&ctx->capture_failed)))
+        return host_accept_failed(ctx, "capture_unavailable", "capture backend not ready");
+    if (!ctx->startup_until &&
+        md_session_request_freshness(&ctx->pending_req, time(NULL), ctx->pending_req.issued_at) != MD_SESSION_REQUEST_FRESH)
+        return host_accept_failed(ctx, "startup_expired", "request is not fresh");
+    if (!ctx->pending_req.stream_tls || !ctx->tls_cert_sha256[0])
+        return host_accept_failed(ctx, "tls_required", "pinned TLS listener or pin not ready");
     MdSessionAccept acc;
     /* Same clock as md_stream_accept_binding()'s deadline checks. */
     HostBindingCommit work = { .ctx = ctx, .accept = &acc };
     if (!ctx->pending_req.request_id[0] || (ctx->access ? !host_binding_commit(&work) :
-        md_session_prepare_binding(ctx->session, &acc, (uint64_t)md_now_ms()) != 0)) return -1;
+        md_session_prepare_binding(ctx->session, &acc, (uint64_t)md_now_ms()) != 0))
+        return host_accept_failed(ctx, "request_refused", "could not reserve a one-use stream binding");
     /* Correlate the answer with exactly the request it grants (md-6ns). */
     MdCaptureOutputs inventory;
     bool have_inventory=ctx->capture_required && !md_capture_outputs(&inventory);
@@ -1043,13 +1121,27 @@ static int host_publish_session_accept(HostCtx *ctx, MdAccountBinding *owner) {
     acc.outputs=ctx->outputs;
     acc.outputs.switch_supported &= (ctx->session->capabilities & MD_CAP_MONITOR)!=0;
     acc.outputs_present=ctx->capture_required;
-    bool selected_ok=(!ctx->pending_req.output[0] || !strcmp(ctx->pending_req.output,ctx->outputs.selected)) &&
-        !ctx->quality_error && !atomic_load(&ctx->capture_failed) && (int64_t)time(NULL)<ctx->pending_req.expires_at;
+    bool selected_ok = !ctx->pending_req.output[0] || !strcmp(ctx->pending_req.output, ctx->outputs.selected);
+    bool quality_error = ctx->quality_error;
     pthread_mutex_unlock(&ctx->client_mu);
-    if (!selected_ok || !host_running() || (owner && !md_account_binding_is_current(owner)) ||
-        (ctx->access && !md_host_access_valid(ctx->access,ctx->pending_req.request_id))) {
-        OPENSSL_cleanse(acc.stream_token,sizeof(acc.stream_token)); return -1;
+    const char *reason = NULL, *detail = NULL;
+    if ((int64_t)time(NULL) >= host_answer_until(ctx)) {
+        reason = "startup_expired"; detail = "request expired during consent/startup";
+    } else if (!host_running() || (owner && !md_account_binding_is_current(owner)) ||
+               (ctx->access && !md_host_access_valid(ctx->access, ctx->pending_req.request_id))) {
+        reason = "request_refused"; detail = "local grant or host role is no longer valid";
+    } else if (atomic_load(&ctx->capture_failed)) {
+        reason = "capture_unavailable"; detail = "capture failed during startup";
+    } else if (!selected_ok) {
+        reason = "output_unavailable"; detail = "requested capture output is not ready";
+    } else if (quality_error) {
+        reason = "quality_unsupported"; detail = "requested capture or encoder quality is not ready";
     }
+    if (reason) {
+        OPENSSL_cleanse(acc.stream_token, sizeof(acc.stream_token));
+        return host_accept_failed(ctx, reason, detail);
+    }
+    acc.startup_until = ctx->startup_until;
     acc.input_edges = ctx->input_edges = ctx->pending_req.input_edges &&
         (acc.granted & MD_CAP_INPUT);
     acc.clipboard_directions=ctx->session->clipboard_directions;
@@ -1087,15 +1179,17 @@ static int host_publish_session_accept(HostCtx *ctx, MdAccountBinding *owner) {
     }
     char *json = md_session_accept_to_json(&acc);
     OPENSSL_cleanse(acc.stream_token, sizeof(acc.stream_token));
-    if (!json) return -1;
+    if (!json) return host_accept_failed(ctx, "request_refused", "could not serialize acceptance");
     int ret = md_nostr_send_session_reply(ctx->nostr, ctx->pending_client_pk, json,
-                                          ctx->pending_req.expires_at);
+                                          host_answer_until(ctx));
     OPENSSL_cleanse(json, strlen(json));
     free(json);
-    if (ret || !host_running() ||
+    if (ret) return host_accept_failed(ctx, ret == MD_SESSION_REPLY_EXPIRED ? "startup_expired" : "request_refused",
+                                       host_reply_failure(ret));
+    if (!host_running() ||
         (ctx->access && !md_host_access_valid(ctx->access, ctx->pending_req.request_id)) ||
         (owner && !md_account_binding_is_current(owner)))
-        return -1;
+        return host_accept_failed(ctx, "request_refused", "grant or host role changed during publication");
     if (ctx->session_log)
         md_session_log_event(ctx->session_log, MD_SESSION_LOG_ACCEPT,
                              ctx->session->session_id, ctx->pending_client_pk,
@@ -1724,7 +1818,7 @@ static int host_accept_request(HostCtx *ctx, MdNostr *nostr,
     uint32_t granted = ctx->access ? ctx->approved_caps : md_nostr_granted_capabilities(nostr,
         ctx->pending_client_pk, ctx->pending_req.capabilities);
     if (ctx->access && (!md_host_access_valid(ctx->access, ctx->pending_req.request_id) ||
-        (int64_t)time(NULL) >= ctx->pending_req.expires_at)) return -1;
+        (int64_t)time(NULL) >= host_answer_until(ctx))) return -1;
     if (ctx->pending_req.output[0]) {
         if (!(granted & MD_CAP_MONITOR)) return -1;
         MdCaptureOutputs outputs;
@@ -1771,8 +1865,8 @@ static int host_accept_fresh_request(HostCtx *ctx, MdNostr *nostr, bool no_input
              random[0], random[1], random[2], random[3], random[4], random[5],
              random[6], random[7], random[8], random[9], random[10], random[11],
              random[12], random[13], random[14], random[15]);
-    if (md_session_request_freshness(&ctx->pending_req, (int64_t)time(NULL),
-                                     ctx->pending_req.issued_at) != MD_SESSION_REQUEST_FRESH ||
+    if ((!ctx->startup_until && md_session_request_freshness(&ctx->pending_req, (int64_t)time(NULL),
+                                     ctx->pending_req.issued_at) != MD_SESSION_REQUEST_FRESH) ||
         host_accept_request(ctx, nostr, session_id, no_input) != 0) {
         fprintf(stderr, "ERROR: stale request or current client policy grants no requested capabilities\n");
         return -1;
@@ -1782,6 +1876,14 @@ static int host_accept_fresh_request(HostCtx *ctx, MdNostr *nostr, bool no_input
 
 /* First and later attempts release a failed reservation the same way. */
 static bool host_prepare_request(HostCtx *ctx, MdNostr *nostr, bool no_input) {
+    if (!host_begin_startup_wait(ctx)) {
+        const char *reason = ctx->accept_refusal ? ctx->accept_refusal :
+            time(NULL) >= host_answer_until(ctx) ? "startup_expired" : "request_refused";
+        fprintf(stderr, "host: could not begin authorised startup (%s)\n", reason);
+        host_reject_request(ctx, reason);
+        host_rearm_request(ctx);
+        return false;
+    }
     const HostRoute *route = &ctx->route;
     bool route_ready = !route->embedded_unavailable;
     if (route->peer) {
@@ -1802,7 +1904,8 @@ static bool host_prepare_request(HostCtx *ctx, MdNostr *nostr, bool no_input) {
     if (route_ready && host_running() && host_accept_fresh_request(ctx, nostr, no_input) == 0)
         return true;
     if (host_running())
-        host_reject_request(ctx, !route_ready ? "request_refused" :
+        host_reject_request(ctx, time(NULL) >= host_answer_until(ctx) ? "startup_expired" :
+            !route_ready ? "request_refused" :
             ctx->pending_req.output[0] ? "output_unavailable" :
             ctx->pending_req.stream_tls ? "request_refused" : "tls_required");
     host_rearm_request(ctx);
@@ -1841,7 +1944,7 @@ static int host_next_session(HostCtx *ctx, MdNostr *nostr, bool no_input,
             return -1;
         }
         if (host_publish_session_accept(ctx, owner) != 0) {
-            host_reject_request(ctx, ctx->quality_error ? "quality_unsupported" : "request_refused");
+            host_reject_request(ctx, ctx->accept_refusal ? ctx->accept_refusal : "request_refused");
             if (!ctx->access || !host_running() || atomic_load(&ctx->capture_failed) ||
                 (owner && !md_account_binding_is_current(owner))) return -1;
             host_rearm_request(ctx);
@@ -1854,6 +1957,7 @@ static int host_next_session(HostCtx *ctx, MdNostr *nostr, bool no_input,
 
 static bool host_binding_pending(HostCtx *ctx, uint64_t now_ms) {
     return (!ctx->access || md_host_access_valid(ctx->access, ctx->pending_req.request_id)) &&
+        (!ctx->startup_until || time(NULL) < ctx->startup_until) &&
         ctx->session->state == MD_SESSION_NEGOTIATING &&
         ctx->session->stream_token[0] && now_ms < ctx->session->stream_deadline_ms;
 }
@@ -2456,6 +2560,8 @@ static int host_run(int argc, char **argv) {
         .session     = &session,
         .session_log = session_log,
         .capture_required = do_capture,
+        .startup_budget_ms = md_capture_consent_timeout_ms(&(MdCaptureConfig){
+            .consent_timeout_ms = capture_consent_timeout_ms, .unattended = capture_unattended}),
         .quality_policy = {capture_max_w, capture_max_h, bitrate, fps},
         .access = &access,
         .attended = attended,
@@ -2691,6 +2797,10 @@ signaling_ready:
             } else if (capture_status == MD_CAPTURE_IDLE) {
                 fprintf(stderr, "ERROR: screen capture started but delivered no first frame; "
                         "check that the host display is awake and retry\n");
+            } else if (capture_status == MD_CAPTURE_CONSENT_TIMEOUT) {
+                fprintf(stderr, "ERROR: local screen sharing approval timed out\n");
+            } else if (capture_status == MD_CAPTURE_CONSENT_REFUSED) {
+                fprintf(stderr, "ERROR: local screen sharing was cancelled or refused\n");
             } else if (capture_status == MD_CAPTURE_INTERACTION_REQUIRED) {
                 fprintf(stderr, "ERROR: capture requires local screen sharing authorization\n");
             } else {
@@ -2870,10 +2980,7 @@ signaling_ready:
     int exit_status = 0;
     ctx.capture_ready = cap_thread_started;
     if (host_publish_session_accept(&ctx, account.binding) != 0) {
-        fprintf(stderr, "ERROR: session acceptance failed or host role revoked\n");
-        host_reject_request(&ctx, ctx.quality_error ? "quality_unsupported" : ctx.capture_required &&
-            (!ctx.capture_ready || atomic_load(&ctx.capture_failed))
-            ? "capture_unavailable" : "request_refused");
+        host_reject_request(&ctx, ctx.accept_refusal ? ctx.accept_refusal : "request_refused");
         if (host_running() && !atomic_load(&ctx.capture_failed) &&
             (!ctx.capture_required || ctx.capture_ready) &&
             (!account.binding || md_account_binding_is_current(account.binding))) {

@@ -494,6 +494,42 @@ It returns to Connected only after a fresh bind ACK, or displays the terminal
 reason if recovery ends. The Manager and its video client must use the same
 launch version.
 
+#### Slow host startup and consent
+
+`session_request` may advertise `startup_wait: true`. The signed request's
+`issued_at`/`expires_at` still fence **ingress** and the attended approval
+inbox (10 seconds with the viewer's default timeout). The host must claim a
+fresh, authorised reservation and record its startup deadline before sending
+a correlated NIP-17 `session_pending` (v1, `request_id`, `startup_until`). It
+requires relay acknowledgement before starting slow capture or route setup.
+If acknowledgement fails, it attempts a correlated refusal bearing the same
+deadline: the viewer may already have received the interim.
+The deadline covers the configured consent budget plus bounded startup and
+reply time, at most 240 seconds from request issuance. It does not extend
+the signed request itself or permit replay after a restart.
+
+A viewer only arms the extension from a live notice from its expected host,
+matching its outstanding request and received before its original monotonic
+deadline. Repeats cannot renew it. A late `session_accept` or
+`session_reject` must echo the same `startup_until`. A final reply received
+within the original deadline can arrive before the interim on another
+relay. Final acceptance still rechecks the grant, role, capture/output and
+TLS; the pinned TLS bind still consumes a separate short-lived one-use
+proof. An approved reservation can be cancelled/revoked during startup.
+
+| Viewer | Host | Behaviour |
+|---|---|---|
+| New | New | Displays waiting for host approval/startup, then accepts or reports a correlated refusal or deadline expiry. |
+| New | Old | The old host ignores the opt-in; the original request deadline and replies still apply. |
+| Old | New | No interim or extension; original deadline and v1 reply shape still apply. |
+
+A portal deadline or local cancellation is reported as a refusal, not as
+no response. No authenticated answer before the initial client deadline is
+reported as no answer (unreachable or not yet approved). Session/agent
+implementations use the same pending and reject JSON. Standalone MCP HTTP
+and stdio do not negotiate a Nostr desktop stream or run capture consent;
+their HTTP authentication/transport errors remain separate.
+
 ### 4.2 Access Control
 
 - The host's private NIP-51 allowlist (kind 30000) grants capabilities per
