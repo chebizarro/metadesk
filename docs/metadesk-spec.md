@@ -394,8 +394,14 @@ The guarantee depends on the host session:
 |---|---|
 | Windows | Fresh element centre and exact UI Automation `ElementFromPoint` runtime ID, then coordinate pointer input. The hit is a snapshot; the desktop can change before input. |
 | macOS | System-wide AX point hit at the fresh centre, rechecked against the ID before `AXPress` on that exact element. No pointer fallback. |
-| GNOME X11 | Active output, topmost X11 client correlated to the AT-SPI toplevel, and exact toolkit hit at the current centre. The X11 hit is rechecked before exact-element AT-SPI activation. No pointer fallback. |
-| GNOME Wayland | Exact live AT-SPI application and element ID, positive showing/visible/enabled/sensitive states, no reported minimisation, and the centre inside the toplevel and available ancestor bounds. Direct AT-SPI activation; **desktop placement and occlusion are unverified**. No pointer fallback. |
+| GNOME X11 | Active output, topmost X11 client correlated to the AT-SPI toplevel, and a toolkit hit at the current centre of a sensitive target. GTK4 uses window-relative geometry correlated to the native 1:1 client area; an inert label directly inside the named button counts as part of that button. The X11 hit is rechecked before exact-element AT-SPI activation. No pointer fallback. |
+| GNOME Wayland | Exact live AT-SPI application and element ID, positive showing/visible/sensitive states, no reported minimisation, and the centre inside the toplevel and available ancestor bounds. Direct AT-SPI activation; **desktop placement and occlusion are unverified**. No pointer fallback. |
+
+Both GNOME paths require the toolkit to report `SENSITIVE`; `ENABLED`
+alone does not establish that the user can operate the control, and is not
+required in addition to `SENSITIVE` (GTK4 does not publish it).
+Providers that publish neither state are refused. An exact-element Action
+must still be available.
 
 On Wayland, the ID binds the target to the same unique AT-SPI bus name and
 object path in the live application tree. An inactive window can be eligible: focus does not establish

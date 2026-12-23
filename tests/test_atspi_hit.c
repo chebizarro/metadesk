@@ -5,14 +5,14 @@
 #include "a11y_x11.h"
 #include <string.h>
 
-static AtspiAccessible *desktop, *app, *window, *container, *target, *front;
+static AtspiAccessible *desktop, *app, *window, *container, *target, *front, *extra_window;
 static const char *native_refusal;
 static uint32_t pid = 42;
 static bool point_error, showing = true, available = true, moved, zero_size;
 static bool native_changed;
-static bool wayland, enabled = true, sensitive = true, visible = true, minimised;
+static bool wayland, gtk4, inert_label, focusable_label, enabled = true, sensitive = true, visible = true, minimised;
 static bool defunct, duplicate, bad_parent, missing_window_bounds, bad_role, action_failed;
-static bool offscreen, duplicate_action, bad_ancestor_bounds;
+static bool offscreen, duplicate_action, bad_ancestor_bounds, duplicate_window;
 static unsigned stack_checks, activations;
 static const char *action_name = "click";
 
@@ -23,6 +23,11 @@ static const char *fake_native(int x, int y, MdA11yX11Window *native) {
     if (++stack_checks == 2 && native_changed) ++native->xid;
     return native_refusal;
 }
+static const char *fake_gtk_native(uint32_t owner, const char *title, int w, int h,
+                                    int x, int y, MdA11yX11Window *native) {
+    MD_CHECK(owner == 42 && strcmp(title, "Owned") == 0 && w == 800 && h == 600);
+    return fake_native(x, y, native);
+}
 static AtspiAccessible *fake_desktop(int index) {
     MD_CHECK(index == 0);
     return g_object_ref(desktop);
@@ -30,18 +35,21 @@ static AtspiAccessible *fake_desktop(int index) {
 static int fake_count(AtspiAccessible *a, GError **error) {
     (void)error;
     if (!wayland) { MD_CHECK(a == desktop || a == app); return 1; }
+    if (a == app && duplicate_window) return 2;
     if (a == container) return duplicate ? 2 : 1;
-    return a == target ? 0 : 1;
+    return a == target || a == extra_window ? 0 : 1;
 }
 static AtspiAccessible *fake_child(AtspiAccessible *a, int i, GError **error) {
     (void)error;
-    MD_CHECK(i == 0 || (duplicate && a == container && i == 1));
-    AtspiAccessible *child = a == desktop ? app : a == app ? window :
+    MD_CHECK(i == 0 || (i == 1 && ((duplicate && a == container) ||
+                                  (duplicate_window && a == app))));
+    AtspiAccessible *child = a == desktop ? app : a == app ? (i == 0 ? window : extra_window) :
                              a == window ? container : target;
     return g_object_ref(child);
 }
 static AtspiAccessible *fake_parent(AtspiAccessible *a, GError **error) {
     (void)error;
+    if (gtk4 && a == front && inert_label) return g_object_ref(target);
     return g_object_ref(a == target ? (bad_parent ? desktop : container) :
                         a == container ? window : app);
 }
@@ -53,12 +61,14 @@ static guint fake_pid(AtspiAccessible *a, GError **error) {
 static void fake_clear(AtspiAccessible *a) { (void)a; }
 static AtspiRole fake_role(AtspiAccessible *a, GError **error) {
     (void)error;
+    if (gtk4 && a == target) return ATSPI_ROLE_PUSH_BUTTON;
+    if (gtk4 && a == front && a != target) return inert_label ? ATSPI_ROLE_LABEL : ATSPI_ROLE_PUSH_BUTTON;
     MD_CHECK(a == window);
     return bad_role ? ATSPI_ROLE_FILLER : ATSPI_ROLE_FRAME;
 }
 static gchar *fake_name(AtspiAccessible *a, GError **error) {
     (void)error;
-    MD_CHECK(a == window);
+    MD_CHECK(a == window || (duplicate_window && a == extra_window));
     return g_strdup("Owned");
 }
 static AtspiStateSet *fake_states(AtspiAccessible *a) {
@@ -70,6 +80,7 @@ static AtspiStateSet *fake_states(AtspiAccessible *a) {
     if (a == target && enabled) atspi_state_set_add(s, ATSPI_STATE_ENABLED);
     if (a == target && sensitive) atspi_state_set_add(s, ATSPI_STATE_SENSITIVE);
     if (a == target && defunct) atspi_state_set_add(s, ATSPI_STATE_DEFUNCT);
+    if (gtk4 && a == front && focusable_label) atspi_state_set_add(s, ATSPI_STATE_FOCUSABLE);
     if (a == window && minimised) atspi_state_set_add(s, ATSPI_STATE_ICONIFIED);
     return s;
 }
@@ -81,19 +92,22 @@ static AtspiRect *fake_extent(AtspiComponent *c, AtspiCoordType coords, GError *
     MD_CHECK(coords == (wayland ? ATSPI_COORD_TYPE_WINDOW : ATSPI_COORD_TYPE_SCREEN));
     if (bad_ancestor_bounds && (AtspiAccessible *)c == container) return NULL;
     AtspiRect *r = g_new(AtspiRect, 1);
-    *r = (AtspiAccessible *)c != target ? (AtspiRect){5, 10, 800, 600} :
+    *r = (AtspiAccessible *)c != target ? (AtspiRect){gtk4 ? 0 : 5, gtk4 ? 0 : 10, 800, 600} :
          (AtspiRect){offscreen ? -100 : moved ? 121 : 120, 200, zero_size ? 0 : 40, 40};
     return r;
 }
 static AtspiAccessible *fake_point(AtspiComponent *c, int x, int y,
                                     AtspiCoordType coords, GError **error) {
-    MD_CHECK(x == 140 && y == 220 && coords == ATSPI_COORD_TYPE_SCREEN);
+    MD_CHECK(x == 140 && y == 220 &&
+             coords == (gtk4 ? ATSPI_COORD_TYPE_WINDOW : ATSPI_COORD_TYPE_SCREEN));
     AtspiAccessible *a = (AtspiAccessible *)c;
+    if (gtk4) { MD_CHECK(a == window); return front ? g_object_ref(front) : NULL; }
     if (point_error) g_set_error_literal(error, g_quark_from_static_string("fixture"), 1, "error");
     return a == window ? g_object_ref(container) :
            (a == container && front ? g_object_ref(front) : NULL);
 }
 static AtspiAction *fake_action(AtspiAccessible *a) {
+    if (gtk4 && a == front && inert_label) return NULL;
     MD_CHECK(a == target);
     return available ? (AtspiAction *)g_object_ref(a) : NULL;
 }
@@ -120,6 +134,7 @@ static int fake_exit(void) {
     return 0;
 }
 #define md_a11y_x11_window_at fake_native
+#define md_a11y_x11_gtk_window_at fake_gtk_native
 #define atspi_exit fake_exit
 #define atspi_get_desktop fake_desktop
 #define atspi_accessible_get_child_count fake_count
@@ -154,6 +169,7 @@ int main(void) {
     desktop = owned(owner, "/desktop");
     app = owned(owner, "/app");
     window = owned(owner, "/window");
+    extra_window = owned(owner, "/extra-window");
     container = owned(owner, "/container");
     target = owned(owner, "/target");
     AtspiAccessible *occluder = owned(owner, "/occluder");
@@ -201,6 +217,7 @@ int main(void) {
     MD_CHECK(activations == 1);
 
     wayland = true;
+    enabled = false; /* GTK4 reports SENSITIVE but not ENABLED. */
     unsigned before = stack_checks;
     /* No ACTIVE state is provided. Nothing on this path queries X11. */
     MD_CHECK(md_atspi_wayland_click(&ctx, id, false) == 0);
@@ -218,8 +235,9 @@ int main(void) {
     WAYLAND_REFUSE(defunct, true);
     WAYLAND_REFUSE(showing, false);
     WAYLAND_REFUSE(visible, false);
-    WAYLAND_REFUSE(enabled, false);
     WAYLAND_REFUSE(sensitive, false);
+    enabled = true;
+    WAYLAND_REFUSE(sensitive, false); /* ENABLED by itself is not positive evidence. */
     WAYLAND_REFUSE(minimised, true);
     WAYLAND_REFUSE(zero_size, true);
     WAYLAND_REFUSE(offscreen, true);
@@ -236,6 +254,31 @@ int main(void) {
     MD_CHECK(md_atspi_wayland_click(&ctx, id, true) < 0);
     MD_CHECK(activations == 2 && stack_checks == before);
 
+    /* GTK4 X11 uses a window-relative hit and native stacking twice.
+     * The actual leaf may be the button's own inert label. */
+    gtk4 = true; action_name = "click"; enabled = false; native_changed = false;
+    front = occluder; inert_label = true;
+    LocalClick local = { .id = id, .activate = true, .budget = 4096 };
+    MD_CHECK(gtk4_x11_verify_click(&local, app) == NULL);
+    g_clear_object(&local.target); g_clear_object(&local.window);
+    MD_CHECK(activations == 3 && stack_checks == before + 2);
+    sensitive = false; local.budget = 4096;
+    MD_CHECK(gtk4_x11_verify_click(&local, app) != NULL);
+    g_clear_object(&local.target); g_clear_object(&local.window);
+    sensitive = true; inert_label = false; local.budget = 4096;
+    MD_CHECK(gtk4_x11_verify_click(&local, app) != NULL);
+    g_clear_object(&local.target); g_clear_object(&local.window);
+    inert_label = true; focusable_label = true; local.budget = 4096;
+    MD_CHECK(gtk4_x11_verify_click(&local, app) != NULL);
+    g_clear_object(&local.target); g_clear_object(&local.window);
+    focusable_label = false; native_refusal = "covered"; local.budget = 4096;
+    MD_CHECK(gtk4_x11_verify_click(&local, app) != NULL);
+    g_clear_object(&local.target); g_clear_object(&local.window);
+    native_refusal = NULL; duplicate_window = true; local.budget = 4096;
+    MD_CHECK(gtk4_x11_verify_click(&local, app) != NULL);
+    g_clear_object(&local.target); g_clear_object(&local.window);
+    MD_CHECK(activations == 3);
+
     atspi_stop_event_thread(&state);
     g_main_loop_unref(state.event_loop); g_mutex_clear(&state.lock);
     GSource *deferred = g_idle_source_new();
@@ -247,6 +290,6 @@ int main(void) {
     MD_CHECK(!atspi_runtime_initialized);
     free(id);
     g_object_unref(occluder); g_object_unref(target); g_object_unref(container);
-    g_object_unref(window); g_object_unref(app); g_object_unref(desktop); g_object_unref(owner);
+    g_object_unref(extra_window); g_object_unref(window); g_object_unref(app); g_object_unref(desktop); g_object_unref(owner);
     return md_test_report();
 }

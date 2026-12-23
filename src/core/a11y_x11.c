@@ -130,8 +130,7 @@ static bool no_visual_cover(xcb_connection_t *c, xcb_window_t parent,
     return found || (!hit && i < 0);
 }
 
-static const char *window_at(xcb_connection_t *c, xcb_screen_t *screen,
-                              int x, int y, MdA11yX11Window *out) {
+static const char *point_on_screen(xcb_connection_t *c, xcb_screen_t *screen, int x, int y) {
     if (x < 0 || y < 0 || x >= screen->width_in_pixels || y >= screen->height_in_pixels ||
         x > INT16_MAX || y > INT16_MAX) return "centre outside X11 screen";
     xcb_window_t root = screen->root;
@@ -139,9 +138,16 @@ static const char *window_at(xcb_connection_t *c, xcb_screen_t *screen,
     if (monitor <= 0) return monitor ? "X11 monitor geometry unavailable" :
                                       "centre outside active X11 monitors";
 
-    xcb_get_property_reply_t *list = property(c, root, atom(c, "_NET_CLIENT_LIST"),
-                                              XCB_ATOM_WINDOW, MAX_WINDOWS, 32);
-    if (!list) return "X11 managed window list unavailable";
+    return NULL;
+}
+
+static xcb_get_property_reply_t *client_list(xcb_connection_t *c, xcb_window_t root) {
+    return property(c, root, atom(c, "_NET_CLIENT_LIST"), XCB_ATOM_WINDOW, MAX_WINDOWS, 32);
+}
+
+static const char *topmost_client(xcb_connection_t *c, xcb_window_t root,
+                                  xcb_get_property_reply_t *list, int x, int y,
+                                  xcb_window_t *out) {
     xcb_window_t *clients = xcb_get_property_value(list);
     unsigned count = list->value_len, budget = MAX_WINDOWS;
     xcb_window_t parent = root, client = XCB_WINDOW_NONE;
@@ -149,20 +155,35 @@ static const char *window_at(xcb_connection_t *c, xcb_screen_t *screen,
     const char *reason = "X11 topmost surface is not a verified managed window";
     for (int depth = 0; depth < MAX_DEPTH; ++depth) {
         xcb_translate_coordinates_reply_t *p = translate(c, root, parent, x, y);
-        if (!p) goto done;
+        if (!p) return reason;
         xcb_window_t child = p->child;
         bool clear = no_visual_cover(c, parent, child, p->dst_x, p->dst_y, &budget);
         free(p);
-        if (!clear) { reason = "X11 point covered or stacking unavailable"; goto done; }
+        if (!clear) return "X11 point covered or stacking unavailable";
         if (!child) { leaf = true; break; }
         /* A native subwindow at the point is not verified by the toplevel's
          * accessible tree (it may be an embedded foreign surface). */
-        if (client) goto done;
+        if (client) return reason;
         for (unsigned i = 0; i < count; ++i)
             if (clients[i] == child) { client = child; break; }
         parent = child;
     }
-    if (!client || !leaf) goto done;
+    if (!client || !leaf) return reason;
+    *out = client;
+    return NULL;
+}
+
+static const char *window_at(xcb_connection_t *c, xcb_screen_t *screen,
+                              int x, int y, MdA11yX11Window *out) {
+    const char *reason = point_on_screen(c, screen, x, y);
+    if (reason) return reason;
+    xcb_window_t root = screen->root, client = XCB_WINDOW_NONE;
+    xcb_get_property_reply_t *list = client_list(c, root);
+    if (!list) return "X11 managed window list unavailable";
+    reason = topmost_client(c, root, list, x, y, &client);
+    if (reason) goto done;
+    xcb_window_t *clients = xcb_get_property_value(list);
+    unsigned count = list->value_len;
 
     out->pid = owner_pid(c, client);
     if (!out->pid) { reason = "X11 client owner PID unavailable"; goto done; }
@@ -230,6 +251,85 @@ const char *md_a11y_x11_window_at(int x, int y, MdA11yX11Window *window) {
         xcb_screen_iterator_t it = xcb_setup_roots_iterator(xcb_get_setup(c));
         for (; index > 0 && it.rem; --index) xcb_screen_next(&it);
         if (it.rem) reason = window_at(c, it.data, x, y, window);
+    }
+    xcb_disconnect(c);
+    return reason;
+}
+
+/* GTK4 exports logical window-relative extents. Bind the named toplevel to
+ * one XRes-owned managed client, then require exact 1:1 interior dimensions.
+ * _GTK_FRAME_EXTENTS is GDK's client shadow inset, not the WM frame. */
+static const char *gtk_window_at(xcb_connection_t *c, xcb_screen_t *screen,
+                                 uint32_t pid, const char *title, int w, int h,
+                                 int x, int y, MdA11yX11Window *out) {
+    if (!pid || !title || !*title || strlen(title) >= sizeof out->title ||
+        x < 0 || y < 0 || x >= w || y >= h)
+        return "GTK4 window identity or local point unavailable";
+    xcb_window_t root = screen->root, client = XCB_WINDOW_NONE;
+    xcb_get_property_reply_t *list = client_list(c, root);
+    if (!list) return "X11 managed window list unavailable";
+    const char *reason = "GTK4 toplevel has no unique matching native client";
+    xcb_atom_t name = atom(c, "_NET_WM_NAME"), utf8 = atom(c, "UTF8_STRING");
+    const xcb_window_t *clients = xcb_get_property_value(list);
+    size_t len = strlen(title);
+    for (unsigned i = 0; i < list->value_len; ++i) {
+        xcb_get_property_reply_t *p = property(c, clients[i], name, utf8, sizeof out->title / 4, 8);
+        bool matches = p && p->value_len == len && !memcmp(xcb_get_property_value(p), title, len);
+        free(p);
+        if (!matches) continue;
+        uint32_t owner = owner_pid(c, clients[i]);
+        if (!owner || (owner == pid && client)) { client = XCB_WINDOW_NONE; break; }
+        if (owner == pid) client = clients[i];
+    }
+    if (!client) goto done;
+
+    xcb_get_geometry_reply_t *g = xcb_get_geometry_reply(c, xcb_get_geometry(c, client), NULL);
+    xcb_translate_coordinates_reply_t *origin = translate(c, client, root, 0, 0);
+    xcb_atom_t frame_atom = atom(c, "_GTK_FRAME_EXTENTS");
+    xcb_get_property_reply_t *frame = frame_atom ? xcb_get_property_reply(c,
+        xcb_get_property(c, 0, client, frame_atom, XCB_GET_PROPERTY_TYPE_ANY, 0, 4), NULL) : NULL;
+    uint32_t insets[4] = {0};
+    bool frame_ok = !frame_atom || (frame && (frame->type == XCB_ATOM_NONE ||
+        (frame->type == XCB_ATOM_CARDINAL && frame->format == 32 &&
+         frame->value_len == 4 && !frame->bytes_after)));
+    if (frame_ok && frame && frame->type == XCB_ATOM_CARDINAL)
+        memcpy(insets, xcb_get_property_value(frame), sizeof insets);
+    reason = "GTK4 X11 client geometry or scale does not match toolkit bounds";
+    if (g && origin && frame_ok && !g->border_width &&
+        (uint64_t)w + insets[0] + insets[1] == g->width &&
+        (uint64_t)h + insets[2] + insets[3] == g->height) {
+        int root_x = origin->dst_x + (int)insets[0] + x;
+        int root_y = origin->dst_y + (int)insets[2] + y;
+        xcb_window_t hit = XCB_WINDOW_NONE;
+        reason = point_on_screen(c, screen, root_x, root_y);
+        if (!reason) reason = topmost_client(c, root, list, root_x, root_y, &hit);
+        if (!reason && hit != client) reason = "GTK4 target covered by another X11 client";
+        if (!reason) {
+            *out = (MdA11yX11Window){ .pid = pid, .xid = client, .x = root_x, .y = root_y,
+                                    .width = w, .height = h };
+        }
+    }
+    free(frame);
+    free(origin);
+    free(g);
+done:
+    free(list);
+    return reason;
+}
+
+const char *md_a11y_x11_gtk_window_at(uint32_t pid, const char *title, int w, int h,
+                                     int x, int y, MdA11yX11Window *out) {
+    const char *session = getenv("XDG_SESSION_TYPE"), *display = getenv("DISPLAY");
+    if (!session || strcmp(session, "x11") || getenv("WAYLAND_DISPLAY") || getenv("WAYLAND_SOCKET"))
+        return "native X11 session not established; no compositor hit verification";
+    if (!display || display[0] != ':') return "local X11 display unavailable";
+    int index = 0;
+    xcb_connection_t *c = xcb_connect(display, &index);
+    const char *reason = "local X11 connection unavailable";
+    if (!xcb_connection_has_error(c)) {
+        xcb_screen_iterator_t it = xcb_setup_roots_iterator(xcb_get_setup(c));
+        for (; index > 0 && it.rem; --index) xcb_screen_next(&it);
+        if (it.rem) reason = gtk_window_at(c, it.data, pid, title, w, h, x, y, out);
     }
     xcb_disconnect(c);
     return reason;
