@@ -1,4 +1,5 @@
 #include "video_geometry.h"
+#include "input_event.h"
 #include "md_test.h"
 #include <limits.h>
 
@@ -37,5 +38,22 @@ int main(void) {
     MD_CHECK(!md_video_map(1200, 720, 800, 450, 1600, 900, 800, 1, &x, &y));
     MD_CHECK(!md_video_map(1200, 720, 0, 450, 1600, 900, 0, 1, &x, &y));
     MD_CHECK(!md_video_map(1200, 720, 800, 450, 1600, 900, 25, 0, NULL, &y));
+    /* Capped portal frame in a 4:3 Windows client area. Pillarbox starts
+     * outside the fitted image; the centre is not the remote origin. */
+    rect(848, 720, 1024, 768, 60, 0, 904, 768);
+    MD_CHECK(!md_video_map(848, 720, 1024, 768, 1024, 768, 59, 384, &x, &y));
+    MD_CHECK(md_video_map(848, 720, 1024, 768, 1024, 768, 512, 384, &x, &y));
+    MD_CHECK(x == 424 && y == 360);
+    uint8_t payload[MD_INPUT_EVENT_MAX_LEN], kind, button;
+    int16_t wire_x, wire_y;
+    uint16_t wire_w, wire_h, len;
+    uint32_t seq;
+    const char *name;
+    size_t n = md_input_event_pack(payload, sizeof(payload), MD_INPUT_EV_MOVE, 0,
+                                   (int16_t)x, (int16_t)y, NULL, 0, 848, 720, 12);
+    MD_CHECK(md_input_event_unpack(payload, n, &kind, &button, &wire_x, &wire_y,
+                                   &name, &len, &wire_w, &wire_h, &seq) == 0);
+    MD_CHECK(kind == MD_INPUT_EV_MOVE && wire_x == 424 && wire_y == 360 &&
+             wire_w == 848 && wire_h == 720 && seq == 12);
     return md_test_report();
 }

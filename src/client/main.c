@@ -25,6 +25,7 @@
 #include "decode.h"
 #include "render.h"
 #include "video_geometry.h"
+#include "log.h"
 #include "rates.h"
 #include "signer.h"
 #include "nostr.h"
@@ -62,6 +63,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
+
+#define MD_LOG_TAG "client"
 
 static atomic_int g_running = 1;
 static GoChannel *g_shutdown_ch;
@@ -1224,10 +1227,17 @@ static bool map_to_remote(ClientCtx *ctx, int wx, int wy,
     int ow = 0, oh = 0;
     if (!renderer || SDL_GetRendererOutputSize(renderer, &ow, &oh) != 0)
         return false;
-    uint32_t mx, my;
-    if (!md_video_map(fw, fh, ww, wh, ow, oh, wx, wy, &mx, &my) ||
-        mx > INT16_MAX || my > INT16_MAX)
-        return false;
+    uint32_t mx = 0, my = 0;
+    bool mapped = md_video_map(fw, fh, ww, wh, ow, oh, wx, wy, &mx, &my) &&
+                  mx <= INT16_MAX && my <= INT16_MAX;
+    if (md_log_level() == MD_LOG_DEBUG) {
+        MdVideoRect fit = md_video_fit(fw, fh, ow, oh);
+        MD_LOG_D("pointer viewer: event=(%d,%d) window=%dx%d drawable=%dx%d video=%dx%d at (%d,%d) "
+                 "packet=%u frame=%ux%u mapped=%d point=(%u,%u)",
+                 wx, wy, ww, wh, ow, oh, fit.w, fit.h, fit.x, fit.y,
+                 ctx->shown.pkt_seq, fw, fh, mapped, mx, my);
+    }
+    if (!mapped) return false;
     *rx = (int16_t)mx;
     *ry = (int16_t)my;
     return true;

@@ -1379,6 +1379,11 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
             point = host_capture_sync_map_point(&ctx->sync, frame_w, frame_h,
                         frame_pkt_seq, x, y, &px, &py) != HOST_POINT_DROPPED;
             if (ctx->sync.geometry_mu) pthread_mutex_unlock(ctx->sync.geometry_mu);
+#ifdef MD_HAVE_PORTAL_INPUT
+            if (ctx->portal_session)
+                MD_LOG_D("pointer host: packet=%u frame=%ux%u wire=(%d,%d) mapped=%d point=(%d,%d)",
+                         frame_pkt_seq, frame_w, frame_h, x, y, point, px, py);
+#endif
             if (!point && kind != MD_INPUT_EV_BUTTON_UP) goto input_done;
         }
         if (!host_policy_permit(ctx, MD_CAP_INPUT)) goto input_done;

@@ -1140,7 +1140,12 @@ static int pw_start(MdCaptureCtx *ctx) {
         }
         if (pw->paired) {
             int fd = md_portal_session_open_capture(pw->paired, &stream_node_id);
-            if (fd >= 0) pw->core = pw_context_connect_fd(pw->pw_ctx, fd, NULL, 0);
+            if (fd < 0)
+                MD_LOG_W("paired capture: no authorized PipeWire remote descriptor");
+            else if (!(pw->core = pw_context_connect_fd(pw->pw_ctx, fd, NULL, 0)))
+                MD_LOG_W("paired capture: could not connect to authorized PipeWire remote");
+            else
+                MD_LOG_I("paired capture: connected to authorized PipeWire remote (node=%u)", stream_node_id);
         }
 #endif
     } else if ((status = portal_screencast_open(&pw->portal, &ctx->config)) == 0) {
