@@ -18,6 +18,9 @@
  */
 #include "agent.h"
 #include "a11y_query.h"
+#ifdef __linux__
+#include "atspi.h"
+#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -48,7 +51,7 @@ struct MdAgent {
 /* Resolve a target_id to the center of the node's bounding box.
  * Returns 0 on success, -1 if node not found. */
 static int resolve_target(MdAgent *agent, const char *target_id,
-                          int *x_out, int *y_out) {
+                          int *x_out, int *y_out, bool verify_hit) {
     if (!target_id || target_id[0] == '\0')
         return -1;
 
@@ -60,21 +63,34 @@ static int resolve_target(MdAgent *agent, const char *target_id,
         agent->cached_tree = md_a11y_walk(agent->a11y);
     }
 
-    if (!agent->cached_tree)
+    if (!agent->cached_tree) {
+        MD_LOG_E("target resolution refused: accessibility tree unavailable");
         return -1;
+    }
 
     const MdA11yNode *node = md_a11y_find_node_by_id(agent->cached_tree, target_id);
-    if (!node || node->w <= 0 || node->h <= 0)
+    if (!node) {
+        MD_LOG_E("target resolution refused: ID not in current tree");
         return -1;
+    }
+    if (node->w <= 0 || node->h <= 0) {
+        MD_LOG_E("target resolution refused: empty bounds");
+        return -1;
+    }
 
     /* Return center of bounding box */
     int64_t x = (int64_t)node->x + node->w / 2;
     int64_t y = (int64_t)node->y + node->h / 2;
-    if (x < INT_MIN || x > INT_MAX || y < INT_MIN || y > INT_MAX) return -1;
+    if (x < INT_MIN || x > INT_MAX || y < INT_MIN || y > INT_MAX) {
+        MD_LOG_E("target resolution refused: centre out of range");
+        return -1;
+    }
     *x_out = (int)x;
     *y_out = (int)y;
-    return md_a11y_target_at_point(agent->a11y, target_id, *x_out, *y_out)
-        ? 0 : -1;
+    if (!verify_hit || md_a11y_target_at_point(agent->a11y, target_id, *x_out, *y_out))
+        return 0;
+    MD_LOG_E("target resolution refused: no matching global native hit");
+    return -1;
 }
 
 /* ── Sleep helper ────────────────────────────────────────────── */
@@ -205,10 +221,16 @@ static int agent_execute_locked(MdAgent *agent,
 
     MD_LOG_I("action=%s target=%s", md_action_type_str(action.type), action.target_id[0] ? action.target_id : "(none)");
 
-    /* Resolve target_id to screen coordinates if needed */
+    bool atspi_click = false;
+#ifdef __linux__
+    atspi_click = action.type == MD_ACTION_CLICK && action.target_id[0] &&
+                  md_atspi_is_backend(agent->a11y);
+#endif
+    /* AT-SPI verifies the hit as part of exact-element activation below.
+     * No other action can use these coordinates without a native hit. */
     if (action.target_id[0] != '\0') {
         int tx, ty;
-        if (resolve_target(agent, action.target_id, &tx, &ty) == 0) {
+        if (resolve_target(agent, action.target_id, &tx, &ty, !atspi_click) == 0) {
             switch (action.type) {
             case MD_ACTION_CLICK:
             case MD_ACTION_DBL_CLICK:
@@ -250,6 +272,12 @@ static int agent_execute_locked(MdAgent *agent,
         return -1;
     }
 
+#ifdef __linux__
+    if (atspi_click)
+        ret = md_atspi_resolve_click(agent->a11y, action.target_id,
+                                     action.region[0], action.region[1], true);
+    else
+#endif
     if (action.type == MD_ACTION_CLICK && action.target_id[0] &&
         agent->a11y && agent->a11y->vtable->click_target)
         ret = agent->a11y->vtable->click_target(agent->a11y, action.target_id,

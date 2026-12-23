@@ -44,6 +44,10 @@ typedef MdA11yDelta  MdAtspiDelta;
  * The forward typedef matches libatspi's own declaration. */
 typedef struct _AtspiStateSet AtspiStateSet;
 void md_atspi_extract_states(AtspiStateSet *state_set, MdA11yNode *node);
+bool md_atspi_is_backend(const MdA11yCtx *ctx);
+/* Verify a primary click at the fresh tree centre. activate=false is a
+ * read-only diagnostic; true invokes the exact element's AT-SPI Action. */
+int md_atspi_resolve_click(MdA11yCtx *ctx, const char *id, int x, int y, bool activate);
 #endif
 
 #endif /* MD_ATSPI_H */
