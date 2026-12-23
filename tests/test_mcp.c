@@ -1071,9 +1071,24 @@ static void test_a11y_read_tools(void)
     MdMcpServer *server = make_server();
     MdA11ySnapshot *snapshot = md_a11y_snapshot_create(&a11y);
     MD_CHECK(snapshot != NULL);
-    MdMcpToolCtx ctx = { .snapshot = snapshot };
+    MdMcpToolCtx ctx = { .snapshot = snapshot,
+        .desktop_access = {"enabled_by_host", "fixture accessibility enabled", true} };
     MD_CHECK(md_mcp_register_tools(server, &ctx) == 0);
     do_init(server);
+    static const char status_query[] =
+        "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"metadesk_windows\",\"arguments\":{}}}";
+    clear_responses();
+    md_mcp_server_handle_message(server, status_query, strlen(status_query));
+    cJSON *response = last_response();
+    cJSON *result = cJSON_GetObjectItemCaseSensitive(response, "result");
+    cJSON *meta = cJSON_GetObjectItemCaseSensitive(result, "_meta");
+    cJSON *status = cJSON_GetObjectItemCaseSensitive(meta, "metadesk/desktop_accessibility");
+    const char *state = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(status, "state"));
+    MD_CHECK(state && !strcmp(state, "enabled_by_host"));
+    MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(status, "restart_may_be_needed")));
+    MD_CHECK(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(result, "content")) == 1);
+    cJSON_Delete(response);
 
     cJSON *value = query_json(server, "metadesk_find", "{\"role\":\"BUTTON\",\"format\":\"json\"}");
     MD_CHECK(cJSON_GetArraySize(value) == 2);

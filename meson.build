@@ -390,6 +390,7 @@ if host_os == 'linux'
   dep_dbus      = dependency('dbus-1',          version : '>=1.14')
   # a11y_atspi.c calls g_object_unref/g_boxed_free directly; atspi-2.pc only
   # exposes gobject-2.0 privately, so link it explicitly.
+  dep_desktop_gio = dependency('gio-2.0', version : '>=2.72')
   dep_gobject   = dependency('gobject-2.0')
   # uuid_generate/uuid_unparse_lower: libSystem on macOS, libuuid on Linux.
   dep_uuid      = dependency('uuid')
@@ -403,7 +404,7 @@ if host_os == 'linux'
     'src/core/ipc_unix.c',
   )
   platform_hal_deps += [dep_pipewire, dep_atspi, dep_udev, dep_dbus,
-                        dep_gobject, dep_uuid, dep_xcb_input, dep_xcb, dep_xau] + dep_x11_proto
+                        dep_gobject, dep_desktop_gio, dep_uuid, dep_xcb_input, dep_xcb, dep_xau] + dep_x11_proto
 
 elif host_os == 'darwin'
   add_languages('objc', required : true)
@@ -747,6 +748,7 @@ endif
 # ── libmetadesk (shared core library) ───────────────────────────────────────
 # Platform-agnostic sources (compiled on all platforms)
 core_sources = files(
+  'src/core/desktop_access.c',
   'src/core/log.c',
   'src/core/io_util.c',
   'src/core/md_socket.c',
@@ -1140,6 +1142,12 @@ test_atspi = executable('test_atspi',
 )
 test('a11y tree serialisation', test_atspi)
 if host_machine.system() == 'linux'
+  test_desktop_access = executable('test_desktop_access', files('tests/test_desktop_access.c'),
+    dependencies : [dep_metadesk])
+  test('a11y desktop access lease', find_program('python3'),
+    args : [files('tests/test_desktop_access.py'), test_desktop_access], timeout : 45)
+  test('a11y late GTK application registration', find_program('python3'),
+    args : [files('tests/test_atspi_late.py'), metadesk_host], timeout : 30)
   test_atspi_hit = executable('test_atspi_hit', files('tests/test_atspi_hit.c'),
     dependencies : [dep_metadesk])
   test('AT-SPI native hit adapter', test_atspi_hit)
@@ -1748,6 +1756,11 @@ if enable_nip5f and enable_client and (host_os == 'linux' or host_os == 'darwin'
   test('attended real host client private relay', accounts_python,
     args : [files('tests/test_host_approval.py'), metadesk_host, metadesk_client, access_signer_fixture],
     timeout : 180)
+  if host_os == 'linux'
+    test('attended agent accessibility lifecycle', accounts_python,
+      args : [files('tests/test_host_approval.py'), metadesk_host, metadesk_client,
+              access_signer_fixture, '--desktop-access'], timeout : 120)
+  endif
 endif
 
 # Native process-level lifecycle fixture; no capture, input or a11y startup.

@@ -207,6 +207,8 @@ static cJSON *snapshot(MdManagementIpc *s, const char *error) {
 #endif
     cJSON_AddStringToObject(host,"state",v.lifecycle[0] ? v.lifecycle : "starting");
     cJSON_AddStringToObject(host,"mode","user-session");
+    cJSON *desktop = md_desktop_access_json(v.desktop_access);
+    if (desktop) cJSON_AddItemToObject(host,"desktop_accessibility",desktop);
     cJSON_AddBoolToObject(host,"public_announcement_enabled",discovery.enabled);
     cJSON_AddStringToObject(host,"public_announcement_status",discovery.status);
     cJSON_AddNumberToObject(host,"discovery_revision",(double)discovery.revision);
@@ -574,59 +576,73 @@ static void *accept_peers(void *data) {
     }
     return NULL;
 }
-static bool claim_managed_endpoint(MdManagementIpc *s) {
+static const char *claim_endpoint(MdManagementIpc *s) {
     char path[PATH_MAX];
     snprintf(path,sizeof(path),"%s.lock",s->path);
     s->lock_fd=open(path,O_CREAT|O_RDWR|O_CLOEXEC|O_NOFOLLOW,0600);
     struct stat lock, named;
     if (s->lock_fd<0 || fstat(s->lock_fd,&lock) || !S_ISREG(lock.st_mode) ||
-        lock.st_uid!=geteuid() || (lock.st_mode&0777)!=0600 || lock.st_nlink!=1 ||
-        flock(s->lock_fd,LOCK_EX|LOCK_NB) || lstat(path,&named) ||
-        named.st_dev!=lock.st_dev || named.st_ino!=lock.st_ino) return false;
+        lock.st_uid!=geteuid() || (lock.st_mode&0777)!=0600 || lock.st_nlink!=1)
+        return "management lock unavailable (expected a regular, same-user mode 0600 file)";
+    if (flock(s->lock_fd,LOCK_EX|LOCK_NB))
+        return errno == EWOULDBLOCK ? "management lock held by another host (live or starting)" : strerror(errno);
+    if (lstat(path,&named) || named.st_dev!=lock.st_dev || named.st_ino!=lock.st_ino)
+        return "management lock changed while claiming endpoint";
     struct stat stale, current;
-    if (lstat(s->path,&stale)) return errno==ENOENT;
-    if (!S_ISSOCK(stale.st_mode) || stale.st_uid!=geteuid() || (stale.st_mode&0777)!=0600) return false;
-    int fd=unix_socket(); if (fd<0) return false;
+    if (lstat(s->path,&stale)) return errno==ENOENT ? NULL : strerror(errno);
+    if (!S_ISSOCK(stale.st_mode)) return "existing endpoint is not a socket";
+    if (stale.st_uid!=geteuid()) return "existing socket has the wrong owner";
+    if ((stale.st_mode&0777)!=0600) return "existing socket has the wrong mode (expected 0600)";
+    int fd=unix_socket(); if (fd<0) return strerror(errno);
     struct sockaddr_un addr={.sun_family=AF_UNIX};strcpy(addr.sun_path,s->path);
     int rc=connect(fd,(struct sockaddr *)&addr,sizeof(addr)), error=errno;
     close(fd);
-    if (!rc || error!=ECONNREFUSED || lstat(s->path,&current) ||
-        current.st_dev!=stale.st_dev || current.st_ino!=stale.st_ino) return false;
-    return unlink(s->path)==0;
+    if (!rc) return "existing socket has a live listener";
+    if (error!=ECONNREFUSED) return "existing socket could not be confirmed stale";
+    if (lstat(s->path,&current) || current.st_dev!=stale.st_dev || current.st_ino!=stale.st_ino ||
+        current.st_mode!=stale.st_mode || current.st_uid!=stale.st_uid)
+        return "stale socket changed while claiming endpoint";
+    if (unlink(s->path)) return "stale socket could not be removed";
+    fprintf(stderr,"host: reclaimed stale management socket: %s\n",s->path);
+    return NULL;
 }
 static MdManagementIpc *management_start(MdHostAccess *a, MdNostr *n, const char *key,
-    const char *path, uint32_t supported, void (*wake)(void *), void *data, bool managed,
+    const char *path, uint32_t supported, void (*wake)(void *), void *data,
     MdAccountBinding *owner, bool configured_relays) {
-    MdManagementIpc *s = calloc(1,sizeof(*s)); if (!s) return NULL;
+    MdManagementIpc *s = calloc(1,sizeof(*s)); if (!s) { perror("host: management endpoint allocation"); return NULL; }
     s->lock_fd = -1;
     s->listener = -1; s->stop_pipe[0] = s->stop_pipe[1] = -1; s->access=a; s->nostr=n; s->supported=supported; s->wake=wake; s->data=data;
+    const char *reason = "invalid management socket path";
     if (path) { if (strlen(path) >= sizeof(s->path)) goto fail; strcpy(s->path,path); }
     else if (md_management_path(key,s->path,sizeof(s->path))) goto fail;
+    reason = "non-private or non-canonical parent (expected a same-user mode 0700 directory)";
     if (!private_parent(s->path)) goto fail;
     struct stat st;
-    if (managed && !claim_managed_endpoint(s)) goto fail;
-    if (!lstat(s->path,&st) || errno != ENOENT) goto fail;
-    s->listener = unix_socket(); if (s->listener < 0) goto fail;
+    reason = claim_endpoint(s);
+    if (reason) goto fail;
+    s->listener = unix_socket(); if (s->listener < 0) { reason = strerror(errno); goto fail; }
     struct sockaddr_un addr = { .sun_family=AF_UNIX }; strcpy(addr.sun_path,s->path);
-    if (bind(s->listener,(struct sockaddr *)&addr,sizeof(addr))) goto fail;
-    if (lstat(s->path,&st)) goto bound_fail;
+    if (bind(s->listener,(struct sockaddr *)&addr,sizeof(addr))) { reason = strerror(errno); goto fail; }
+    if (lstat(s->path,&st)) { reason = strerror(errno); goto bound_fail; }
     s->dev=st.st_dev; s->ino=st.st_ino;
-    if (chmod(s->path,0600) || listen(s->listener,PEERS)) goto bound_fail;
-    if (pipe(s->stop_pipe)) goto bound_fail;
+    if (chmod(s->path,0600) || listen(s->listener,PEERS)) { reason = strerror(errno); goto bound_fail; }
+    if (pipe(s->stop_pipe)) { reason = strerror(errno); goto bound_fail; }
     for (int i=0; i<2; ++i) {
         if (fcntl(s->stop_pipe[i],F_SETFD,FD_CLOEXEC) ||
-            fcntl(s->stop_pipe[i],F_SETFL,O_NONBLOCK)) goto bound_fail;
+            fcntl(s->stop_pipe[i],F_SETFL,O_NONBLOCK)) { reason = strerror(errno); goto bound_fail; }
     }
-    if (pthread_mutex_init(&s->mu,NULL)) goto bound_fail;
+    int err = pthread_mutex_init(&s->mu,NULL);
+    if (err) { reason = strerror(err); goto bound_fail; }
     s->announcement = md_host_announcement_start(n, owner, configured_relays, discovery_changed, s);
-    if (pthread_create(&s->thread,NULL,accept_peers,s)) {
+    if ((err = pthread_create(&s->thread,NULL,accept_peers,s))) {
         md_host_announcement_stop(s->announcement);
-        pthread_mutex_destroy(&s->mu); goto bound_fail;
+        pthread_mutex_destroy(&s->mu); reason = strerror(err); goto bound_fail;
     }
     return s;
 bound_fail:
-    unlink(s->path);
+    if (!lstat(s->path,&st) && st.st_dev==s->dev && st.st_ino==s->ino) unlink(s->path);
 fail:
+    fprintf(stderr,"host: management endpoint %s: %s\n", s->path[0] ? s->path : "(unset)", reason);
     for (int i=0; i<2; ++i) if (s->stop_pipe[i] >= 0) close(s->stop_pipe[i]);
     if (s->listener >= 0) close(s->listener);
     if (s->lock_fd >= 0) close(s->lock_fd);
@@ -634,16 +650,17 @@ fail:
 }
 MdManagementIpc *md_management_start(MdHostAccess *a, MdNostr *n, const char *key,
     const char *path, uint32_t caps, void (*wake)(void *), void *data) {
-    return management_start(a,n,key,path,caps,wake,data,false,NULL,false);
+    return management_start(a,n,key,path,caps,wake,data,NULL,false);
 }
 MdManagementIpc *md_management_start_managed(MdHostAccess *a, MdNostr *n, const char *key,
     const char *path, uint32_t caps, void (*wake)(void *), void *data) {
-    return management_start(a,n,key,path,caps,wake,data,true,NULL,false);
+    return management_start(a,n,key,path,caps,wake,data,NULL,false);
 }
 MdManagementIpc *md_management_start_host(MdHostAccess *a, MdNostr *n, const char *key,
     const char *path, uint32_t caps, void (*wake)(void *), void *data, bool managed,
     MdAccountBinding *owner, bool configured_relays) {
-    return management_start(a,n,key,path,caps,wake,data,managed,owner,configured_relays);
+    (void)managed;
+    return management_start(a,n,key,path,caps,wake,data,owner,configured_relays);
 }
 void md_management_stop(MdManagementIpc *s) {
     if (!s) return;

@@ -908,7 +908,7 @@ access requires `agent`; actions additionally require `input`.
 1. Verify the host key; in daemon mode, check local daemon health
 2. Request capabilities=["agent","input"], tree_format="compact"; bind as in §4
    (for read-only tree access, request only "agent")
-3. Receive MD_PKT_UI_TREE (full tree on connect)
+3. Receive optional MD_PKT_SESSION_INFO (desktop_accessibility) and MD_PKT_UI_TREE (full tree on connect)
 4. Agent reasons about tree, emits MD_PKT_ACTION
 5. Host injects action via input HAL, waits for a11y change event
 6. Host emits MD_PKT_UI_TREE_DELTA
@@ -921,7 +921,46 @@ Host responds: MD_PKT_SCREENSHOT (annotated JPEG, node IDs overlaid)
 
 ### 10.3 Accessibility Coverage Tiers
 
-The a11y HAL normalises all platform accessibility APIs into the same tree format. Coverage quality varies by application type, not by platform.
+The a11y HAL normalises platform accessibility APIs into the same tree
+format. Coverage depends on the application, toolkit, platform and desktop
+configuration. On Linux, a bound Agent grant (not video-only) enables
+`org.a11y.Status.IsEnabled` on `org.a11y.Bus` **on the session bus**. Apps
+publish trees on the separate AT-SPI bus discovered through `GetAddress`.
+The [AT-SPI 2.52 launcher](https://github.com/GNOME/at-spi2-core/blob/AT_SPI2_CORE_2_52_0/bus/at-spi-bus-launcher.c)
+also updates the GNOME toolkit accessibility key if the schema is installed,
+so the host treats that path as persistent and journals the prior setting
+before changing it. See [host management](host-management.md#desktop-accessibility)
+for cleanup and opt-out.
+
+Typical toolkit behavior (not a guarantee that any individual application
+publishes a usable tree):
+
+- [GTK3](https://github.com/GNOME/gtk/blob/3.24.41/gtk/a11y/gtkaccessibility.c)
+  uses the ATK bridge, which can be disabled with `NO_AT_BRIDGE=1`.
+  [GTK4](https://github.com/GNOME/gtk/blob/4.14.5/gtk/a11y/gtkatspicontext.c)
+  has a built-in AT-SPI backend and discovers the bus via `GetAddress`.
+  In an isolated Ubuntu GNOME VM X11 fixture with the bus reachable, GTK 3.24
+  and GTK 4.14 already exposed their owned controls with `IsEnabled=false`
+  and continued to expose them afterward. This does not show that GTK works
+  when the bus itself is absent.
+- [Qt](https://github.com/qt/qtbase/blob/dev/src/gui/accessible/linux/dbusconnection.cpp)
+  with its Linux accessibility bridge checks both status flags and current Qt
+  listens for property changes. This suggests existing apps with that bridge
+  can respond without restarting; exact versions and app builds may differ.
+- [Chromium](https://chromium.googlesource.com/chromium/src/+/refs/tags/135.0.7031.0/ui/accessibility/platform/atk_util_auralinux.cc)
+  checks `IsEnabled` or a startup/force option before initializing its ATK
+  bridge; restart if an already-open browser or Electron app is missing.
+  Embedded Chromium behavior depends on the application's Electron version
+  and overrides.
+- [Firefox](https://searchfox.org/firefox-main/source/accessible/atk/Platform.cpp)
+  has platform/pref checks and a property-change path gated on window
+  activation. Firefox 159 appeared when started after enablement in the
+  private X11 fixture; the already-running instance did not appear during
+  the observed interval. The fixture did not exercise foreground activation.
+
+The optional session-info packet carries a `desktop_accessibility` object
+with `state`, `reason`, and `restart_may_be_needed`. It does not change the
+grant handshake or tree shapes; older clients may ignore it.
 
 | Tier | Applications | Agent Strategy |
 |---|---|---|
@@ -947,6 +986,11 @@ In addition to the binary packet protocol (§3.1), metadesk provides an MCP serv
 The authoritative tool table lives in [AGENT_API.md](AGENT_API.md#available-tools).
 `find` and `subtree` default to compact; the other reads return JSON.
 `limit` is bounded to 1–500 and `depth` to 0–64.
+MCP tool results report startup accessibility status in
+`_meta["metadesk/desktop_accessibility"]` without changing `content` or
+`isError`. Stdio is a local agent scope while the process serves it. An HTTP
+listener with request-scoped grants detects but does not enable desktop
+accessibility for the entire listener lifetime.
 The UI tree resource defaults to compact (`text/plain`); the host switch
 `--mcp-tree-format=json|compact` selects its format (`application/json` for JSON).
 This switch only controls the resource, not read-tool defaults or action results.

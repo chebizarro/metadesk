@@ -2546,9 +2546,19 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             }
             cJSON_Delete(root); break;
         }
-        case MD_PKT_SESSION_INFO:
-            fprintf(stderr, "client: received session info\n");
+        case MD_PKT_SESSION_INFO: {
+            if (!(ctx.granted_caps & MD_CAP_AGENT) || hdr.payload_len > MD_SESSION_JSON_MAX) break;
+            cJSON *info = cJSON_ParseWithLength((const char *)payload, hdr.payload_len);
+            cJSON *status = cJSON_GetObjectItemCaseSensitive(info, "desktop_accessibility");
+            const char *state = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(status, "state"));
+            const char *reason = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(status, "reason"));
+            if (state && reason)
+                fprintf(stderr, "client: desktop accessibility: %s: %s%s\n", state, reason,
+                    cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(status, "restart_may_be_needed")) ?
+                        "; apps started earlier may need a restart" : "");
+            cJSON_Delete(info);
             break;
+        }
 
         default:
             fprintf(stderr, "client: unknown packet type 0x%02x\n", hdr.type);

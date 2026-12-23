@@ -569,6 +569,14 @@ static const ToolDef tool_defs[] = {
 
 #define TOOL_DEF_COUNT (sizeof(tool_defs) / sizeof(tool_defs[0]))
 
+static void desktop_metadata(cJSON *result, void *userdata) {
+    ToolHandlerCtx *ctx = userdata;
+    cJSON *status = md_desktop_access_json(ctx->ctx->desktop_access);
+    if (status)
+        cJSON_AddItemToObject(cJSON_AddObjectToObject(result, "_meta"),
+                             "metadesk/desktop_accessibility", status);
+}
+
 /* ── Registration ────────────────────────────────────────────── */
 
 int md_mcp_register_tools(MdMcpServer *server, MdMcpToolCtx *tool_ctx)
@@ -599,6 +607,7 @@ int md_mcp_register_tools(MdMcpServer *server, MdMcpToolCtx *tool_ctx)
                 : build_schema(tool_defs[i].fields, tool_defs[i].field_count),
             .handler = tool_defs[i].read_kind ? read_tool_handler : tool_handler,
             .userdata = &hctxs[i],
+            .result_metadata = desktop_metadata,
             /* As for session packets: trees need agent, actions agent+input. */
             .required_caps = tool_defs[i].read_kind
                 ? MD_CAP_AGENT : MD_CAP_AGENT | MD_CAP_INPUT,

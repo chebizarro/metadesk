@@ -19,6 +19,7 @@
 #endif
 #include "encode.h"
 #include "a11y.h"
+#include "desktop_access.h"
 #include "input.h"
 #include "input_event.h"
 #include "session.h"
@@ -109,6 +110,8 @@ typedef struct {
     MdFipsEmbed  *fips_embed;  /* that node, or NULL; outlives every use here */
     MdStream     *client;
     pthread_mutex_t client_mu;  /* publication, queues and capture/control state */
+    MdDesktopAccess desktop_access;
+    pthread_mutex_t desktop_access_mu; /* never acquired under client_mu or access->mu */
     pthread_mutex_t input_mu;   /* serialize native actions with input retargeting */
     HostWriter    writer;       /* owned/joined by the serve loop */
     MdAgent      *agent;
@@ -1151,6 +1154,22 @@ static void host_release_input(HostCtx *ctx) {
     if (ctx->sync.input_mu) pthread_mutex_unlock(ctx->sync.input_mu);
 }
 
+/* Grant loss can arrive while the stream thread is in a native call.
+ * Serialize the setting lease independently of tree, input and writer locks. */
+static MdDesktopAccessStatus host_desktop_access(HostCtx *ctx, bool bound) {
+    pthread_mutex_lock(&ctx->desktop_access_mu);
+    bool agent = bound && host_policy_permit(ctx, MD_CAP_AGENT);
+    if (agent != ctx->desktop_access.active) {
+        md_desktop_access_update(&ctx->desktop_access, agent ? MD_CAP_AGENT : 0);
+        if (agent && !host_policy_permit(ctx, MD_CAP_AGENT))
+            md_desktop_access_update(&ctx->desktop_access, 0);
+        if (ctx->access) md_host_access_desktop(ctx->access, ctx->desktop_access.status);
+    }
+    MdDesktopAccessStatus status = ctx->desktop_access.status;
+    pthread_mutex_unlock(&ctx->desktop_access_mu);
+    return status;
+}
+
 /* Projection broadcasts the access condition without touching the socket.
  * The watcher interrupts legacy/invalid candidates, including during proof
  * or ACK I/O. A bound opt-in removal instead lets the writer send after ACK. */
@@ -1170,6 +1189,7 @@ static void *host_watch_connection_policy(void *data) {
         }
         if (ctx->writer.started) pthread_cond_signal(&ctx->writer.ready);
         pthread_mutex_unlock(&ctx->client_mu);
+        if (!(update.grants.granted & MD_CAP_AGENT)) host_desktop_access(ctx, false);
         if (!update.grants.granted) break;
         revision = update.grants.revision;
     }
@@ -1516,6 +1536,7 @@ static void usage(const char *argv0) {
     fprintf(stderr, "  --mcp-allow-file PATH  MCP HTTP npub allowlist (one per line)\n");
     fprintf(stderr, "  --attended           Enable bounded local approval of unlisted clients\n");
     fprintf(stderr, "  --managed            Session-supervised, no consent UI; provision account first\n");
+    fprintf(stderr, "  --no-enable-accessibility  Detect only; never change desktop accessibility\n");
     fprintf(stderr, "  --management-socket PATH  Private same-user management endpoint\n");
     fprintf(stderr, "  --mcp-allow-host-list  Also authorize NIP-98 signers granted 'agent' by the saved\n"
                     "                   host role's live metadesk-allowlist (uses --relay);\n"
@@ -1616,12 +1637,19 @@ static int host_check_fips_daemon(const char *socket_path, uint32_t timeout_ms) 
 /* ── MCP lifecycle ───────────────────────────────────────────── */
 
 static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
+                        bool auto_accessibility,
                         const char *bind_addr, bool no_input,
                         const MdInputConfig *input_options,
                         MdMcpTreeFormat tree_format,
                         const MdMcpBridgeConfig *http_auth,
                         const char *const *acl_relays, int acl_relay_count) {
     int rc = 1;
+    MdDesktopAccess desktop;
+    /* Stdio is one local agent session. HTTP grants are request-scoped and
+     * leaving a listener running must not hold the desktop switch on. */
+    md_desktop_access_init(&desktop, auto_accessibility);
+    if (!stdio_mode) desktop.automatic = false;
+    md_desktop_access_update(&desktop, MD_CAP_AGENT);
     MdA11yCtx *a11y = md_a11y_create();
     MdInput *input = NULL;
     MdMcpBridge *bridge = NULL;
@@ -1646,6 +1674,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         .a11y = a11y,
         .input = input,
         .tree_format = tree_format,
+        .desktop_access = desktop.status,
         .settle_ms = 100,
         .stdio_in_fd = stdio_mode ? STDIN_FILENO : -1,
         .stdio_out_fd = stdio_mode ? STDOUT_FILENO : -1,
@@ -1676,6 +1705,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     rc = md_mcp_bridge_run_supervised(bridge) < 0 ? 1 : 0;
 
 cleanup:
+    md_desktop_access_update(&desktop, 0);
     md_mcp_bridge_destroy(bridge);
     host_mcp_acl_stop(acl);
     if (input) md_input_destroy(input);
@@ -1835,6 +1865,7 @@ static bool host_binding_pending(HostCtx *ctx, uint64_t now_ms) {
 static void host_finish_client(HostCtx *ctx, MdStream *client) {
     host_stop_writer(ctx, client);
     host_stop_policy_watch(ctx);
+    host_desktop_access(ctx, false);
     md_clipboard_destroy(ctx->clipboard); ctx->clipboard=NULL;
     md_stream_destroy(client);
     host_rearm_request(ctx);
@@ -1897,6 +1928,7 @@ static int host_run(int argc, char **argv) {
     sigemptyset(&term_signals);
     sigaddset(&term_signals, SIGINT);
     sigaddset(&term_signals, SIGTERM);
+    sigaddset(&term_signals, SIGHUP);
     if (pthread_sigmask(SIG_BLOCK, &term_signals, NULL) != 0) {
         fprintf(stderr, "ERROR: cannot block termination signals\n");
         return 1;
@@ -1922,7 +1954,7 @@ static int host_run(int argc, char **argv) {
     uint32_t bitrate = MD_ENCODER_DEFAULT_BITRATE;
     bool use_nvenc = true;
     const char *openh264_path = NULL, *encoder_name = NULL;
-    bool managed = false;
+    bool managed = false, auto_accessibility = true;
     bool publish_session_log = false;
     bool do_capture = true;
     /* Capture policy options: keep this block independent of input selection. */
@@ -1979,6 +2011,8 @@ static int host_run(int argc, char **argv) {
             if (path_option) openh264_path = argv[i];
             else encoder_name = argv[i];
         }
+        else if (strcmp(argv[i], "--no-enable-accessibility") == 0)
+            auto_accessibility = false;
         else if (strcmp(argv[i], "--managed") == 0)
             managed = true;
         else if (strcmp(argv[i], "--publish-session-log") == 0)
@@ -2198,7 +2232,7 @@ static int host_run(int argc, char **argv) {
         };
         if (mcp_allow_host_list && relay_count == 0)
             relay_urls[relay_count++] = MD_DEFAULT_RELAY;
-        return host_run_mcp(mcp_stdio, mcp_http, mcp_http_port,
+        return host_run_mcp(mcp_stdio, mcp_http, mcp_http_port, auto_accessibility,
                             mcp_http_bind, no_input, &input_options, mcp_tree_format,
                             &http_auth, mcp_allow_host_list ? relay_urls : NULL,
                             relay_count);
@@ -2436,6 +2470,9 @@ static int host_run(int argc, char **argv) {
     if (!md_clipboard_backend() || !clipboard_policy) ctx.supported_caps &= ~MD_CAP_CLIPBOARD;
     pthread_mutex_init(&ctx.client_mu, NULL);
     pthread_mutex_init(&ctx.input_mu, NULL);
+    pthread_mutex_init(&ctx.desktop_access_mu, NULL);
+    md_desktop_access_init(&ctx.desktop_access, auto_accessibility);
+    md_host_access_desktop(&access, ctx.desktop_access.status);
     md_cond_init_monotonic(&ctx.capture_control_cv);
     if (expected_client_pk[0])
         strncpy(ctx.expected_client_pk, expected_client_pk, sizeof(ctx.expected_client_pk) - 1);
@@ -2530,12 +2567,15 @@ static int host_run(int argc, char **argv) {
                 management = md_management_start_host(&access, nostr, host_key, management_socket,
                     ctx.supported_caps, host_management_wake, &ctx, managed, account.binding,
                     announcement_relays_configured && !ctx.route.embedded_unavailable);
+#ifndef _WIN32
+            else
+                fprintf(stderr, "host: management endpoint unavailable: cannot read host public key\n");
+#endif
             free(host_key);
             if (!management) {
 #ifdef _WIN32
                 fprintf(stderr, "host: management endpoint unavailable/unsafe; use --management-socket with a local named-pipe path\n");
-#else
-                fprintf(stderr, "host: management endpoint unavailable/unsafe; use --management-socket with a private canonical parent\n");
+
 #endif
                 if (managed || attended || management_socket) goto signaling_failed;
             }
@@ -2598,6 +2638,7 @@ signaling_failed:
     md_account_startup_clear(&account);
     md_host_access_destroy(&access);
     pthread_cond_destroy(&ctx.capture_control_cv);
+    pthread_mutex_destroy(&ctx.desktop_access_mu);
     pthread_mutex_destroy(&ctx.input_mu);
     pthread_mutex_destroy(&ctx.client_mu);
     return startup_status;
@@ -2784,7 +2825,7 @@ signaling_ready:
     /* Initialize accessibility tree walker (persistent) */
     MdA11yCtx *a11y = md_a11y_create();
     if (!md_a11y_is_connected(a11y)) {
-        fprintf(stderr, "WARNING: accessibility tree unavailable — agent mode disabled\n");
+        fprintf(stderr, "WARNING: accessibility tree unavailable at startup\n");
         md_a11y_destroy(a11y);
         a11y = NULL;
     } else {
@@ -2913,10 +2954,40 @@ signaling_ready:
             host_finish_client(&ctx, client);
             continue;
         }
+        MdDesktopAccessStatus desktop = {0};
+        if (current_caps & MD_CAP_AGENT) {
+            desktop = host_desktop_access(&ctx, true);
+            if (!md_a11y_is_connected(a11y) && host_policy_permit(&ctx, MD_CAP_AGENT)) {
+                /* The bus may not have been ready at host startup. */
+                md_agent_destroy(agent);
+                md_a11y_destroy(a11y);
+                a11y = md_a11y_create();
+                agent_cfg.a11y = a11y;
+                agent_cfg.tree_format = session.tree_format;
+                agent = ctx.agent = md_agent_create(&agent_cfg);
+                if (!md_a11y_is_connected(a11y))
+                    fprintf(stderr, "host: accessibility tree backend still unavailable\n");
+            }
+        }
         if (host_start_writer(&ctx, client)) {
             fprintf(stderr, "host: could not start connection writer\n");
             host_finish_client(&ctx, client);
             continue;
+        }
+
+        if (desktop.state && host_policy_permit(&ctx, MD_CAP_AGENT)) {
+            /* Legacy clients already ignore the optional SESSION_INFO packet.
+             * Their grant and compact/JSON tree payloads remain unchanged. */
+            cJSON *info = cJSON_CreateObject();
+            cJSON_AddItemToObject(info, "desktop_accessibility", md_desktop_access_json(desktop));
+            char *json = cJSON_PrintUnformatted(info);
+            cJSON_Delete(info);
+            if (json) {
+                pthread_mutex_lock(&ctx.client_mu);
+                host_enqueue_control(&ctx, MD_PKT_SESSION_INFO, MD_CAP_AGENT, json, strlen(json));
+                pthread_mutex_unlock(&ctx.client_mu);
+                free(json);
+            }
         }
 
         /* No stream/client lock is held during the potentially slow OS walk.
@@ -3052,6 +3123,7 @@ signaling_ready:
 
         if (md_stream_silence_expired(client))
             fprintf(stderr, "host: client silent for %u ms; dropping connection\n", MD_SESSION_SILENCE_MS);
+        host_desktop_access(&ctx, false);
         host_stop_writer(&ctx, client);
         char *discarded_tree = NULL;
         if (initial_tree && md_agent_tree_take(initial_tree, &discarded_tree) == 0)
@@ -3151,6 +3223,7 @@ signaling_ready:
 
     md_host_access_destroy(&access);
     pthread_cond_destroy(&ctx.capture_control_cv);
+    pthread_mutex_destroy(&ctx.desktop_access_mu);
     pthread_mutex_destroy(&ctx.input_mu);
     pthread_mutex_destroy(&ctx.client_mu);
 

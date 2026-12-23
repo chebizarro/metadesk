@@ -124,6 +124,7 @@ MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *config)
     b->tool_ctx.agent = b->agent;
     b->tool_ctx.input = config->input;
     b->tool_ctx.snapshot = b->snapshot;
+    b->tool_ctx.desktop_access = config->desktop_access;
     if (md_mcp_register_tools(b->server, &b->tool_ctx) != 0)
         goto fail;
 
@@ -237,6 +238,7 @@ static void *bridge_signal_wait(void *userdata)
     sigemptyset(&signals);
     sigaddset(&signals, SIGINT);
     sigaddset(&signals, SIGTERM);
+    sigaddset(&signals, SIGHUP);
     int sig;
     if (sigwait(&signals, &sig) == 0)
         md_mcp_bridge_shutdown(life->bridge);

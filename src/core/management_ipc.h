@@ -9,10 +9,10 @@
 typedef struct MdManagementIpc MdManagementIpc;
 /* NULL path selects the identity-scoped runtime endpoint. Explicit paths must
  * have a canonical private owner-only parent on Unix, or use a local pipe
- * name (\\.\pipe\NAME) on Windows. Existing endpoints are never taken over. */
+ * name (\\.\pipe\NAME) on Windows. Live endpoints are never replaced. */
 MdManagementIpc *md_management_start(MdHostAccess *access, MdNostr *nostr,
     const char *host_key, const char *path, uint32_t supported, void (*wake)(void *), void *data);
-/* Managed supervisors may recover a refused, owner-only stale socket while
+/* On Unix both start variants may recover a refused, owner-only stale socket while
  * holding a checked owner-only lifetime flock. Live endpoints are never replaced.
  * The empty .lock file persists so concurrent starters share one lock inode. */
 MdManagementIpc *md_management_start_managed(MdHostAccess *access, MdNostr *nostr,
