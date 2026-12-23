@@ -9,7 +9,46 @@ static void rect(uint32_t fw, uint32_t fh, int ow, int oh,
     MD_CHECK(r.x == x && r.y == y && r.w == w && r.h == h);
 }
 
+static void window_placement(void) {
+    const MdVideoRect display = {-1024, 120, 1024, 768};
+    const MdVideoRect usable = {-1024, 140, 1024, 728};
+    const MdWindowBorders borders = {32, 8, 8, 8};
+    MdVideoRect work = md_window_work_area(display, usable);
+    MD_CHECK(md_window_same_rect(work, usable));
+    MD_CHECK(md_window_same_rect(md_window_work_area(display, (MdVideoRect){0, 20, 1024, 728}), usable));
+    MD_CHECK(md_window_same_rect(md_window_work_area(display, (MdVideoRect){0}), display));
+    MD_CHECK(md_window_same_rect(md_window_work_area((MdVideoRect){0}, usable), usable));
+    MD_CHECK(md_window_same_rect(md_window_fit(1920, 1080,
+                                    md_window_work_area((MdVideoRect){0}, (MdVideoRect){0}), borders),
+                                 (MdVideoRect){0}));
+
+    /* Startup request is bigger than the entire desktop. The outer window
+     * must fit, not just the drawable; keep the monitor's negative origin. */
+    MdVideoRect startup = md_window_fit(1920, 1080, work, borders);
+    MD_CHECK(md_window_same_rect(startup, (MdVideoRect){-1016, 232, 1008, 567}));
+    MD_CHECK(md_rect_contains(work, (MdVideoRect){startup.x - 8, startup.y - 32,
+                                                 startup.w + 16, startup.h + 40}));
+    MdVideoRect first = md_window_fit(849, 720, work, borders);
+    MD_CHECK(md_window_same_rect(first, (MdVideoRect){-918, 172, 811, 688}));
+    /* A resize can arrive before the move; after both have arrived,
+     * a user move or resize must not be mistaken for an acknowledgement. */
+    MdVideoRect observed = startup;
+    MD_CHECK(md_window_acknowledge(&observed, first,
+                                   (MdVideoRect){startup.x, startup.y, first.w, first.h}));
+    MD_CHECK(md_window_acknowledge(&observed, first, first));
+    MD_CHECK(!md_window_acknowledge(&observed, first, startup));
+    MD_CHECK(!md_window_acknowledge(&observed, first,
+                                    (MdVideoRect){first.x + 32, first.y, first.w, first.h}));
+    MD_CHECK(!md_window_acknowledge(&observed, first,
+                                    (MdVideoRect){first.x, first.y, first.w - 40, first.h}));
+    MD_CHECK(md_window_same_rect(md_window_fit(849, 719, (MdVideoRect){100, 50, 1100, 820}, borders),
+                                 (MdVideoRect){225, 112, 849, 719}));
+    MD_CHECK(md_window_same_rect(md_window_fit(848, 720, (MdVideoRect){0, 0, 1024, 768}, borders),
+                                 (MdVideoRect){88, 36, 848, 720}));
+}
+
 int main(void) {
+    window_placement();
     rect(1200, 720, 1200, 720, 0, 0, 1200, 720);
     rect(1200, 720, 1600, 900, 50, 0, 1500, 900);
     rect(1200, 720, 900, 1600, 0, 530, 900, 540);
