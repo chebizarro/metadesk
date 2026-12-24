@@ -12,6 +12,8 @@ Tesseract read the test crop visibly worse than Vision even at 2× upscale. That
 
 Follow-up tracked as **md-9in9** (depends on md-kdk8).
 
+> **Re-scoped 2026-12-24 — see [Addendum](#addendum-is-host-side-ocr-worth-building-2026-12-24).** Host-side OCR is now **optional, and only after the image tool ships**. Most agent-driving models read text from images themselves, so fixing `metadesk_screenshot` to return a real region crop covers the common case. The phased plan under Recommendations is kept as reference for if OCR is later needed; it is not the current plan.
+
 ## Question Under Test
 > How feasible would it be to embed an OCR tool that could read the text from screenshots of regions of text that aren't accessible through the platform's a11y tools?
 
@@ -280,6 +282,41 @@ Whether an MCP-only agent on Linux can select a useful region at all, given it h
 **Experiment B — Linux region selection.** On one Wayland desktop, stage an app with an accessible label beside custom-rendered text. Locally select the narrowest source the portal offers and grab a frame with the existing `capture-frame` diagnostic. Give an evaluator only the a11y tree and the source dimensions, and compare "guess a rectangle" against "one whole-source OCR result with boxes". Include a wide source with an unrelated overlay as the negative case.
 
 **Dispatch lock.** Acceptable for a low-volume stdio v1 if OCR work under `dispatch_mu` has a hard deadline (suggested 200 ms), one job in flight, and a `busy`/timeout error rather than a queue. Shared HTTP needs admission control ahead of the lock or an asynchronous result contract.
+
+## Addendum: is host-side OCR worth building? (2026-12-24)
+
+Two follow-up questions from the owner changed the recommendation. This section is reasoning over the evidence above; no new code reading or measurement was done for it.
+
+### 1. How much value is left if the model can read images itself?
+Little, for the common case. The models typically used to drive desktop agents are multimodal and read text from screenshots natively. (No count of models was gathered; this is a general observation, not a survey.) For those agents, a working `metadesk_screenshot` that returns a native-resolution region crop is sufficient.
+
+An image tool also removes the two hardest problems identified in this report:
+- **Linux region selection.** An agent that can see the frame can choose its own regions, so the missing PipeWire output rectangle stops being a blocker.
+- **Engine packaging.** No Tesseract on Linux, and no package-identity or bundling question on Windows.
+
+What host-side OCR would still add:
+- Support for text-only models, and for MCP clients that drop or downscale image results.
+- Lower token cost for agents that poll.
+- Pixel-accurate bounding boxes, where a model reading an image only estimates positions.
+- Protection against small text being lost to client-side downscaling — mostly addressed by native-resolution region crops anyway.
+
+These are real but niche.
+
+Cost comparison: the image tool needs the same host pixel path, crop helper, opt-in and consent handling (Phase 1 above), plus a still-image encoder the host does not have today. That is less than an OCR engine on three platforms. Use PNG rather than JPEG, since JPEG degrades small text.
+
+### 2. Could OCR run on the client side, with the host only sending an image?
+Yes, and it is a better design than host-side OCR. "Client" here means the agent's side of MCP, not the video viewer (H6 still stands for the viewer).
+- **In the agent's own stack.** Once the tool returns an image, any agent can run whatever OCR it likes. Nothing is required from metadesk.
+- **In `mcp-proxy`.** That subcommand runs on the agent's machine and relays tool results, so it could OCR an image result and attach the text. The engine then follows the agent's machine: an agent on a Mac gets Apple Vision even when the host is Linux or Windows. **Unverified:** how the proxy handles image results was not checked beyond its 8 MiB buffered-response limit (`src/host/mcp_proxy.c:56,213,394-407`).
+
+Trade-offs: the host still needs the pixel path, the encoder and the same authorisation work; pixels leave the host rather than only text, so more is disclosed; an agent machine running Linux still needs a bundled engine.
+
+### Revised recommendation
+1. Fix **md-kdk8** properly: region crop, PNG, real MCP image result, gated on `video` with the default-off host opt-in. This is Phase 1 above plus an encoder.
+2. Stop there and see whether anyone needs text instead of pixels.
+3. If they do, add OCR on the agent side — in `mcp-proxy` — or as a macOS-only host convenience, since Apple Vision is the one cheap host case.
+
+Experiments A and B above are deferred with the OCR work; neither is needed for the image tool. **md-9in9** has been re-scoped to match (optional, P4, after md-kdk8).
 
 ## Preventive Measures
 - **Test delivered observations, not registration.** Existing `tests/test_mcp.c` cases cover list membership and grant refusal only. New tests should prove denied calls never reach capture, `agent|video` works without input, stale geometry and revocation suppress results, and failures never report success — the md-kdk8 failure mode.
