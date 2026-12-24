@@ -4,18 +4,120 @@
 > with missing source links or an unclassified dependency. Produce one codec
 > statement per artifact; do not describe a distro's system FFmpeg as our build.
 
-## Changes
+## What changed in v0.1.0-alpha.6
 
-- Linux enables desktop accessibility for agent sessions and restores the
-  previous setting afterward, including on restart after a crash. Video-only
-  sessions leave it alone. Pass `--no-enable-accessibility` for detect-only
-  operation. If an app is missing from the tree, it may need a restart.
-- Unix hosts reclaim verified stale management sockets without replacing
-  live listeners. SIGHUP now follows the normal shutdown path.
+- **Viewer:** Mouse buttons and keys now support press, hold and release
+  (`input_edges`), so you can drag, drag-select and hold a key to repeat it.
+  The full US key map includes the hyphen. The viewer opens fitted to the
+  display's usable work area. Update both ends for press/hold/release.
+- **First connection to an attended host:** An updated host sends a signed
+  `session_pending` notice while approval or capture setup is in progress.
+  An updated viewer shows “Waiting for approval on the host (or for capture
+  to become ready)” instead of giving up at the initial deadline. Consent
+  timeout or cancellation, an unusable portal grant and capture failing to
+  deliver its first frame are reported separately.
+- **Windows:** Relay TLS uses the packaged CA bundle, not the Windows
+  certificate store. The corrected FFmpeg runtime supports low-latency
+  Media Foundation H.264. If the host cannot deliver its first frame, it
+  reports the failure and stays available for another connection. The native
+  ARM64 MSI includes the NIP-46 remote signer and embedded FIPS node. MSI
+  versions sort by release tag, and older versions cannot replace newer ones.
+- **GNOME:** Portal logs explain why a screen-share or remote-control grant
+  could not be used. Agent click-by-ID can activate eligible GTK3 and GTK4
+  controls: on X11 the host verifies the hit; on Wayland it activates the
+  accessibility control directly without sending pointer input. Wayland
+  replies report `occlusion-unverified`, and the post-action reply includes
+  the updated state when a change is observed.
+- **Agent sessions:** On GNOME the host enables desktop accessibility as
+  needed and restores the previous setting afterward, including recovery on
+  restart after a crash. Video-only sessions leave it alone.
+  `--no-enable-accessibility` leaves the setting under your control.
+  For MCP HTTP, authorized requests and open event streams hold a lease;
+  health checks and rejected requests do not. Unmanaged Unix hosts can
+  reclaim verified stale management sockets without replacing live listeners.
+- **Accounts and Manager:** Saved NIP-46 pairings can be restored with
+  more specific diagnostics, including reconnecting after a bunker restart.
+  Pair a remote signer in either Manager or with `metadesk-host account pair`.
+  GTK and macOS Managers can check relay reachability and show advertised
+  relay information. Update the Manager and viewer together for managed
+  launch protocol v5.
+- **Reliability:** A large frame still making progress no longer trips the
+  silence watchdog. Busy relay inboxes make room for session traffic and
+  embedded FIPS shutdown is bounded. The viewer can receive the host reply
+  even when its inbox relays differ from the host's relay. Embedded FIPS holds early traversal
+  offers until peer admission and tries private addresses for peers sharing
+  a public address. The release pins nostrc at
+  `e61df5198abef58f079a22ff1e1b5b9971879eee`.
+- **Linux packages:** Ubuntu and Debian can install the native Manager with
+  `install.sh --manager`. Native .deb/.rpm builds support local D-Bus signers
+  (NIP-55L). The AppImage and Flatpaks do not contain the host; the Flatpak
+  Manager does not display or scan pairing QR codes. Fedora uses the Flatpak
+  for the Manager. The release assembly also generates an Apple silicon
+  Homebrew cask; the owner still needs to create and publish the tap.
 
-- <USER_VISIBLE_CHANGES>
-- GNOME Wayland click-by-ID can activate eligible accessibility controls directly. It sends no pointer input and cannot verify whether another window covers the control.
-- <KNOWN_LIMITATIONS>
+## Verified by hand, December 21–23
+
+The release owner tested these paths on the release candidates:
+
+- Windows ARM64 host with GNOME viewer, and GNOME hosts on X11 and Wayland
+  with Windows ARM64 viewer: video, clicks, drag, drag-select, typing and
+  key repeat. The owner also confirmed GNOME saved-permission reuse.
+- The installed Windows ARM64 MSI ran as both host and viewer over the mesh
+  with a GNOME peer. On Windows ARM64, the installer checks separately
+  covered install, uninstall, upgrade and rejection of an older version.
+- Agent click-by-ID on Windows and on GNOME X11 and Wayland, with GTK3 and
+  GTK4 on GNOME and desktop accessibility initially off.
+- With the default viewer timeout, the owner answered the GNOME Wayland
+  share prompt after about 42 seconds; the viewer showed it was waiting
+  and then streamed.
+
+## Covered by automated checks
+
+Release fixtures check the download matrix, checksums, source offers,
+generated notes and cask, MSI version and package authoring, and signer and
+embedded mesh producer settings. Product tests cover input events, delayed
+consent, accessibility lease and action reply behavior. Earlier in the round,
+hosted Linux and macOS CI and Windows ARM64 compile passed at `73302cc`;
+the release dry run at `68233d0` built and assembled the Linux and macOS matrix
+with package smokes, without publishing. These checks are not a desktop
+acceptance run or a rebuild of those artifacts at the final candidate.
+At `0038113`, hosted Linux and Windows ARM64 compile passed; the hosted
+macOS run failed its private-relay routed bridge test. Local split runs
+passed 121 tests with two skipped.
+
+## Known issues and what was not verified
+
+- **GNOME consent:** Sometimes the portal does not return an answer the host
+  can use for the share prompt and the viewer reports that screen sharing was not
+  authorised. Reconnect and approve the prompt again (md-h8in).
+- **GNOME agent clicks:** Wayland cannot verify that the target is uncovered.
+  GNOME persists the desktop accessibility setting while the host's lease
+  is active, until the host restores it. Already-running Chromium or Electron
+  apps may need a restart to appear in the tree. Qt, Chromium and Electron
+  were not runtime-tested.
+- **Windows MSI:** Unsigned and built natively, not by the hosted release
+  workflow. Only ARM64 was built and tested; there is no qualified x64 package.
+  The installer adds no firewall rule. Mesh sessions do not need an inbound
+  Windows TCP rule; direct-IP hosting may require a manual inbound allowance.
+  Start-menu shortcuts pass no transport options and do not select mesh.
+  A non-elevated install with UAC enabled and a live winget install have
+  not been verified.
+- **Accounts:** Directly entered keys are not restored after restart; saved
+  NIP-46 pairings are. Remote signers requiring web-page approval
+  (`auth_url`) cannot yet be paired.
+- **Linux encoding:** If neither a suitable hardware encoder nor the optional
+  OpenH264 runtime is available, the host can try libx264 only if its FFmpeg
+  provides it. Bundled minimal LGPL FFmpeg does not include libx264; native
+  .deb/.rpm packages use the distribution's FFmpeg and its licensing.
+- **macOS:** Not tested by hand this round. Local automated tests passed;
+  hosted macOS runners were mostly unavailable for later verification.
+  Apple silicon apps are ad-hoc signed, not Developer ID signed or notarized
+  (md-wdi3). There is no Intel Mac package.
+- **Networks and artifacts:** No public-internet or cross-NAT session was
+  verified. **NAT-to-NAT LAN test: NOT RUN — result pending.**
+  Flatpak, AppImage, RPM and DEB were not rebuilt at the final candidate and
+  hand-tested this round.
+- **Not included:** Agent application launch (md-uf86).
 
 ## Install
 
@@ -27,6 +129,12 @@ On Linux, or a Mac with Apple silicon:
 
 It picks the right package below and checks it against `SHA256SUMS`. Add
 `-s -- --help` after `sh` for the options, such as installing without root.
+
+On Windows 11 ARM64, use the separately built MSI if provided by the release
+owner. To use the included mesh node, run the installed host and viewer with
+`--fips-mode embedded` and either a STUN server plus a shared rendezvous relay
+or an explicit FIPS configuration file. A host account is still required;
+the installer does not provision one.
 
 ## Downloads and provenance
 
