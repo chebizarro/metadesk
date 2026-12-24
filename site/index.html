@@ -169,6 +169,7 @@ code.i { font-size: .88em; padding: .14em .42em; border-radius: 6px; background:
 .agent .tag { color: var(--purple-2); background: rgba(139, 69, 245, .16); }
 .human .tag { color: var(--teal-2); background: rgba(31, 227, 207, .13); }
 .mode pre { margin: 18px 0 0; padding: 14px 16px; border-radius: 12px; background: rgba(5, 4, 10, .7); border: 1px solid var(--line); font-size: 12.8px; line-height: 1.6; overflow-x: auto; color: #d6d0ee; }
+.mode .transcript pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .mode pre .c { color: var(--dim); } .mode pre .s { color: var(--teal-2); } .mode pre .k { color: var(--purple-2); }
 .stack { margin: 18px 0 0; padding: 0; list-style: none; display: grid; gap: 9px; }
 .stack li { display: flex; gap: 12px; align-items: baseline; padding: 11px 14px; border-radius: 12px; background: rgba(5, 4, 10, .5); border: 1px solid var(--line); font-size: 14.5px; color: var(--muted); }
@@ -239,6 +240,7 @@ td { color: var(--muted); } td:first-child { color: var(--text); }
 .doclink:hover { text-decoration: none; border-color: rgba(31, 227, 207, .5); transform: translateY(-1px); }
 
 /* screenshots */
+.session-shots { margin-top: 36px; }
 .shots { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; }
 @media (max-width: 800px) { .shots { grid-template-columns: 1fr; } }
 figure { margin: 0; }
@@ -342,6 +344,18 @@ footer a { color: var(--muted); }
 {<span class="k">"method"</span>:<span class="s">"tools/call"</span>,
  <span class="k">"params"</span>:{<span class="k">"name"</span>:<span class="s">"metadesk_click"</span>,
            <span class="k">"arguments"</span>:{<span class="k">"target_id"</span>:<span class="s">"btn_save"</span>}}}</pre>
+        <figure class="transcript">
+<pre>stream: TLS connected (TLSv1.3)
+Host desktop_accessibility state=enabled_by_host
+tree update 1 (full)
+  nodes=2725 windows-listed=7 ...
+Owned accessibility tree: title=md-drag-live fixture df4f... button=md-l7 Increment Counter id=atspi::1.68:/org/gtk/application/unknown/a11y/… counter=0
+Action reply packet=full guarantee=occlusion-unverified
+Agent result guarantee=occlusion-unverified; owned tree counter 0 -&gt; 1
+
+a11y_atspi: Wayland target click refused: AT-SPI target is not sensitive</pre>
+          <figcaption><b>From the alpha.6 test client on GNOME Wayland (GTK4, Dec 23, 2026).</b> The host turned on accessibility and sent the full tree (2,725 nodes); the agent clicked a button by its element ID and the counter went from 0 to 1. Wayland reports <code class="i">occlusion-unverified</code>, and the host refused a click on a disabled control in the same run.</figcaption>
+        </figure>
       </div>
       <div class="card mode human">
         <span class="tag">HUMAN · H.264 video</span>
@@ -618,6 +632,15 @@ footer a { color: var(--muted); }
         <button class="shot" type="button"><img src="assets/shots/relays-narrow.png" width="350" height="590" loading="lazy" alt="Relays page at phone width with one saved bootstrap relay and a form to add another"></button>
         <figcaption><b>Relays.</b> Chosen explicitly, never picked for you.</figcaption>
       </figure>
+    </div>
+
+    <div class="session-shots">
+      <h3>Live desktop sessions.</h3>
+      <p class="sub">A viewer on one system, a desktop on another. Click a shot to enlarge it.</p>
+      <div class="shots">
+        <figure><button class="shot" type="button"><img src="assets/shots/session-macos-viewer.png" width="1072" height="940" loading="lazy" alt="macOS viewer showing an Ubuntu GNOME desktop; the overlay reads Connected and Streaming, with video and input granted and 31 FPS"></button>
+          <figcaption><b>macOS viewer, Ubuntu GNOME host.</b> The status overlay shows the session streaming at 31 FPS with video and input granted.</figcaption></figure>
+      </div>
     </div>
   </div>
 </section>
