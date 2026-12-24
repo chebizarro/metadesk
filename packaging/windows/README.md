@@ -2,10 +2,12 @@
 
 This lane builds a **per-user**, native Windows ARM64 MSI using **WiX 5.0.2**
 (v4 XML namespace). It installs under `%LOCALAPPDATA%\Programs\Metadesk`, adds
-host/client Start-menu shortcuts and a **user** PATH entry. No elevation,
-session-0 service, firewall rule, scheduled task, host process or relay session
-is created by the default feature. Capture/input must run in the logged-in
-user's interactive session. The optional HostLogon feature only adds controls
+host/client Start-menu shortcuts and a **user** PATH entry. The package is
+authored for per-user installation without elevation, but a non-elevated
+install with UAC enabled was not verified. The default feature
+creates no session-0 service, firewall rule, scheduled task, host process or
+relay session. Capture/input must run in the logged-in user's interactive
+session. The optional HostLogon feature only adds controls
 for explicitly enabling an interactive logon task; neither it nor a shortcut
 provisions an account.
 
@@ -247,7 +249,11 @@ blanket H.264 patent clearance. No OpenH264 runtime download/UI is claimed by
 this packaging work. x64 and older Windows support require separate native
 build/install qualification; the available VM is Windows 11 ARM64 only.
 
-Native x64 product/installer qualification is tracked by **md-sfxh**.
+For alpha.6, the unsigned MSI was built natively outside the hosted release
+workflow. The owner used the installed ARM64 host and viewer over the mesh
+with GNOME peers. Install, uninstall, upgrade and downgrade rejection were
+checked separately. Live winget installation was not tested. Native x64
+product/installer qualification is tracked by **md-sfxh**.
 
 ## Optional host logon controls (W17)
 

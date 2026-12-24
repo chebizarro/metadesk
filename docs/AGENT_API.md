@@ -214,6 +214,20 @@ Tool-level errors return `"isError": true` in the result:
 └─────────────────────────────────────────────────────────┘
 ```
 
+## GNOME host prerequisites
+
+The host enables GNOME desktop accessibility when an agent session needs it
+and restores the previous setting after the last lease ends. To manage the
+setting yourself, start the host with `--no-enable-accessibility`; if the
+setting is off, enable it before trying agent actions. Already-running
+Chromium or Electron apps may need a restart after enabling it. See
+[desktop accessibility and HTTP leases](host-management.md#desktop-accessibility).
+
+Click-by-ID verifies the hit on X11. On Wayland it activates eligible
+accessibility controls directly and reports `occlusion-unverified`: it cannot
+tell whether another window covers the control. GTK3 and GTK4 were exercised;
+Qt, Chromium and Electron were not runtime-tested in this release round.
+
 ## Accessibility Coverage Tiers
 
 | Tier | Applications | Strategy |
