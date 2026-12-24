@@ -181,7 +181,7 @@ code.i { font-size: .88em; padding: .14em .42em; border-radius: 6px; background:
 
 /* install */
 .split { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; align-items: start; }
-@media (max-width: 900px) { .split { grid-template-columns: 1fr; } }
+@media (max-width: 900px) { .split { grid-template-columns: minmax(0, 1fr); } }
 table { width: 100%; border-collapse: collapse; font-size: 14.5px; }
 th, td { text-align: left; padding: 11px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { color: var(--dim); font: 600 12px var(--mono); letter-spacing: .08em; text-transform: uppercase; }
@@ -217,10 +217,11 @@ td { color: var(--muted); } td:first-child { color: var(--text); }
 .dl-extra { margin-top: 22px; display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; color: var(--dim); font-size: 14px; }
 .note { margin-top: 22px; padding: 14px 18px; border-radius: 12px; border: 1px solid rgba(255, 112, 67, .3); background: rgba(255, 112, 67, .06); color: var(--muted); font-size: 14.5px; }
 .note b { color: var(--text); }
+.note code.i, .step code.i { white-space: normal; overflow-wrap: anywhere; }
 
 /* steps */
 .steps { display: grid; gap: 18px; counter-reset: step; }
-.step { display: grid; grid-template-columns: 52px 1fr; gap: 20px; }
+.step { display: grid; grid-template-columns: 52px minmax(0, 1fr); gap: 20px; }
 .step::before {
   counter-increment: step; content: counter(step); width: 44px; height: 44px; border-radius: 13px; display: grid; place-items: center;
   font: 700 17px var(--mono); color: var(--text); background: linear-gradient(135deg, rgba(139, 69, 245, .45), rgba(31, 227, 207, .3)); border: 1px solid var(--line-2);
@@ -230,7 +231,7 @@ td { color: var(--muted); } td:first-child { color: var(--text); }
 .step .term + p, .step .term + .term { margin-top: 14px; }
 .step ul { color: var(--muted); margin: 0 0 14px; padding-left: 20px; max-width: 74ch; }
 .step li { margin-bottom: 6px; }
-@media (max-width: 600px) { .step { grid-template-columns: 1fr; gap: 10px; } }
+@media (max-width: 600px) { .step { grid-template-columns: minmax(0, 1fr); gap: 10px; } }
 .doclinks { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-top: 34px; }
 @media (max-width: 900px) { .doclinks { grid-template-columns: 1fr 1fr; } }
 .doclink { display: block; padding: 16px 18px; border-radius: 14px; border: 1px solid var(--line); background: var(--panel); color: var(--text); font-weight: 600; font-size: 15px; }
@@ -296,7 +297,7 @@ footer a { color: var(--muted); }
 <div class="hero">
   <div class="wrap">
     <div>
-      <a class="pill" href="#downloads"><span class="dot"></span>Latest build <b data-rel="tag">v0.1.0-alpha.5</b> <span data-rel="kind">pre-release</span></a>
+      <a class="pill" href="#downloads"><span class="dot"></span>Featured build <b>v0.1.0-alpha.6</b> <span>pre-release</span></a>
       <h1>Remote desktop for <span class="grad">humans and AI agents.</span></h1>
       <p class="lede">Agents get the <strong>native accessibility tree</strong> and act on elements by ID. Humans get <strong>H.264 video</strong>. Both reach the same host over the FIPS encrypted mesh, with <strong>Nostr keypairs as identity</strong> and zero central authority.</p>
 
@@ -332,7 +333,7 @@ footer a { color: var(--muted); }
       <div class="card mode agent">
         <span class="tag">AGENT · MCP (JSON-RPC 2.0)</span>
         <h3>Accessibility tree and named actions</h3>
-        <p>A Model Context Protocol server with 9 tools and 2 resources, over stdio or HTTP+SSE. Every action returns a delta of what changed in the UI.</p>
+        <p>A Model Context Protocol server over stdio or HTTP+SSE. On GNOME the host turns accessibility on for agent sessions and restores the previous setting afterward. Click by ID on eligible GTK controls is verified on X11; on Wayland it reports <code class="i">occlusion-unverified</code> because the host cannot verify the target is uncovered.</p>
 <pre><span class="c">// read the UI tree</span>
 {<span class="k">"method"</span>:<span class="s">"resources/read"</span>,
  <span class="k">"params"</span>:{<span class="k">"uri"</span>:<span class="s">"metadesk://ui-tree"</span>}}
@@ -345,7 +346,7 @@ footer a { color: var(--muted); }
       <div class="card mode human">
         <span class="tag">HUMAN · H.264 video</span>
         <h3>A fast, native video client</h3>
-        <p>An SDL2 window with a Dear ImGui overlay. Quick connect to saved hosts, clipboard sync and monitor switching when the host grants them.</p>
+        <p>An SDL2 window with a Dear ImGui overlay. Quick connect to saved hosts, clipboard sync and monitor switching when the host grants them. Update both ends for press, hold and release: drag, drag-select and hold a key to repeat it.</p>
         <ul class="stack">
           <li><b>Capture</b><span>PipeWire on Linux, ScreenCaptureKit on macOS</span></li>
           <li><b>A11y</b><span>AT-SPI2 on Linux, AXUIElement on macOS</span></li>
@@ -364,12 +365,12 @@ footer a { color: var(--muted); }
       <div class="card feature">
         <div class="ico"><svg viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.500-7-10V6z"/><path d="M9 12l2 2 4-4"/></svg></div>
         <h3>Access you approve</h3>
-        <p>Sessions are requested over NIP-44 encrypted messages. Known clients on your allowlist connect; unknown ones wait for you to grant exact permissions.</p>
+        <p>Sessions are requested over NIP-44 encrypted messages. An attended host can grant exact permissions to new clients. If screen sharing needs local approval, the host waits for the person at that desktop and the viewer shows that it is waiting.</p>
       </div>
       <div class="card feature">
         <div class="ico"><svg viewBox="0 0 24 24"><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="18" r="2"/><path d="M7 6h10M6 8l5 8M18 8l-5 8"/></svg></div>
         <h3>Mesh, not a relay service</h3>
-        <p>Traffic rides the FIPS encrypted mesh. Run it with the <code class="i">fipsd</code> daemon, or let Metadesk carry an embedded node: no TUN adapter, no root.</p>
+        <p>Traffic rides the FIPS encrypted mesh. Run it with the <code class="i">fipsd</code> daemon, or let Metadesk carry an embedded node: no TUN adapter, no root. An internet session worked with a shared rendezvous relay and a STUN server configured on both ends; none is built in. Traversal can fail, and video and input aren't tuned for internet links.</p>
       </div>
       <div class="card feature">
         <div class="ico"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg></div>
@@ -395,7 +396,7 @@ footer a { color: var(--muted); }
   <div class="wrap">
     <p class="eyebrow">Install</p>
     <h2>One line. It picks what fits.</h2>
-    <p class="sub">The install script takes the newest release, chooses the right package for your system, and checks every download against the release's <code class="i">SHA256SUMS</code> before installing anything. Run it again to update.</p>
+    <p class="sub">On Linux and Apple silicon Macs, the install script takes the newest published release, chooses the right package for your system, and checks every download against the release's <code class="i">SHA256SUMS</code> before installing anything. Run it again to update.</p>
 
     <div class="split">
       <div class="stackv">
@@ -421,6 +422,10 @@ footer a { color: var(--muted); }
           </div>
         </div>
         <p class="fine">Prefer to read it first? <a href="https://github.com/chebizarro/metadesk/blob/master/install.sh">install.sh</a> is about 370 lines of POSIX shell. Options go after <code class="i">sh -s --</code>.</p>
+        <!-- ALPHA.6 CASK: remove the pending sentence once the cask is live in the tap. -->
+        <div class="note" id="homebrew-install"><b>macOS via Homebrew.</b> The cask is not available yet. Once it is live in the <a href="https://github.com/chebizarro/homebrew-metadesk">tap</a>, run <code class="i">brew install --cask chebizarro/metadesk/metadesk</code>. The apps are ad-hoc signed, not notarized, and the cask leaves quarantine intact. Gatekeeper may block first launch; managed Macs may not allow an exception.</div>
+        <!-- END ALPHA.6 CASK -->
+        <div class="note"><b>Windows 11 ARM64.</b> The script does not install on Windows. Use the separately built per-user MSI when it is attached to the release. It contains the host, viewer and agent client, but no Manager. For embedded mesh, configure static peer addresses on both ends with <code class="i">--fips-config FILE</code>; Windows does not support relay rendezvous here.</div>
       </div>
 
       <div class="stackv">
@@ -459,20 +464,19 @@ footer a { color: var(--muted); }
     <p class="eyebrow">Downloads</p>
     <h2>Grab a package directly.</h2>
     <div class="relbar">
-      <span class="badge" data-rel="tag">v0.1.0-alpha.5</span>
-      <span class="badge pre" data-rel="kind">pre-release</span>
-      <span data-rel="date">Published 2026-12-16</span>
-      <a data-rel="notes" href="https://github.com/chebizarro/metadesk/releases/tag/v0.1.0-alpha.5">Release notes</a>
+      <span class="badge">v0.1.0-alpha.6</span>
+      <span class="badge pre">pre-release</span>
+      <span data-rel="date"></span>
+      <a data-rel="notes" hidden>Release notes</a>
       <a href="https://github.com/chebizarro/metadesk/releases">All releases</a>
     </div>
 
-    <div class="dl-grid" id="dl-grid">
-      <noscript><p class="sub">Download links are built with JavaScript. Without it, get every package from the <a href="https://github.com/chebizarro/metadesk/releases">releases page</a>.</p></noscript>
-    </div>
+    <p class="sub" id="dl-pending">No confirmed download links for this build here yet. Check <a href="https://github.com/chebizarro/metadesk/releases">GitHub Releases</a> for availability.</p>
+    <div class="dl-grid" id="dl-grid"></div>
 
     <div class="dl-extra" id="dl-extra"></div>
 
-    <div class="note"><b>These are pre-releases and are not signed.</b> The checksums prove a download is intact, not who made it. The macOS build is ad-hoc signed and not notarized, so the install script is the recommended route there. There is no Windows or Intel Mac package yet.</div>
+    <div class="note"><b>These are pre-releases and are not signed.</b> The checksums prove a download is intact, not who made it. The macOS build is ad-hoc signed and not notarized, so the install script is the recommended route there. There is no Intel Mac package. The unsigned Windows 11 ARM64 MSI (<code class="i">metadesk-0.1.0-alpha.6-arm64.msi</code>) is attached by hand, so it may appear separately. There is no x64 Windows package.</div>
 
     <div class="term" style="margin-top:22px">
       <div class="term-bar"><i></i><i></i><i></i><span>verify a download (in the folder holding it and SHA256SUMS)</span></div>
@@ -494,8 +498,8 @@ footer a { color: var(--muted); }
     <div class="steps">
       <div class="step"><div>
         <h3>Install on both machines</h3>
-        <p>Run the install script on each. The <code class="i">.deb</code>, <code class="i">.rpm</code> and macOS packages contain the host and the client; the portable Linux install is the client only.</p>
-        <p>On macOS the command line tools live inside the app, for example <code class="i">/Applications/Metadesk.app/Contents/MacOS/metadesk-client</code>. The first time the host runs, macOS asks for screen recording and accessibility access.</p>
+        <p>Use the install script on Linux or macOS; on Windows 11 ARM64, use the MSI. The relay-rendezvous commands below are for Linux and macOS; for Windows mesh setup, use the <a href="https://github.com/chebizarro/metadesk/blob/master/packaging/windows/README.md">Windows guide</a>. The <code class="i">.deb</code>, <code class="i">.rpm</code> and macOS packages contain the host and the client; the portable Linux install is the client only.</p>
+        <p>On macOS the command line tools live inside the app, for example <code class="i">/Applications/Metadesk.app/Contents/MacOS/metadesk-client</code>. On macOS, grant Screen Recording and Accessibility to the process shown in System Settings; for a CLI launch this may be your terminal.</p>
       </div></div>
 
       <div class="step"><div>
@@ -506,12 +510,12 @@ footer a { color: var(--muted); }
           <li><code class="i">--socket-signer</code> or <code class="i">--dbus-signer</code> names the kind explicitly</li>
           <li><code class="i">--bunker URI</code> uses a remote NIP-46 Nostr Connect bunker</li>
         </ul>
-        <p>In the Manager this is the <strong>Identity</strong> page: add a signer account, then assign it the client role, the host role, or both.</p>
+        <p>The Windows build supports NIP-46, not the local signer options above. In the Manager this is the <strong>Identity</strong> page: add a signer account, then assign it the client role, the host role, or both.</p>
       </div></div>
 
       <div class="step"><div>
         <h3>Start the host</h3>
-        <p>The quickest way onto the mesh is the embedded FIPS node, where the build includes it: no daemon, no TUN adapter, no root. Name a STUN server you trust to see your IP address (none is built in) and the relay both sides will use.</p>
+        <p>The quickest way onto the mesh is the embedded FIPS node, where the build includes it: no daemon, no TUN adapter, no root. On both ends, set <code class="i">--fips-stun stun:HOST:PORT</code> to a STUN server you trust to see your IP address (none is built in). Replace the example addresses with your STUN server and shared relay.</p>
         <div class="term">
           <div class="term-bar"><i></i><i></i><i></i><span>on the machine to be controlled</span></div>
           <div class="term-body">
@@ -520,7 +524,7 @@ footer a { color: var(--muted); }
             <button class="copy" type="button" data-copy="cmd-host">Copy</button>
           </div>
         </div>
-        <p>At start-up the host says whether its node can be found, for example <code class="i">FIPS node rendezvous: on 1 of 1 relay, address advert accepted</code>. The relay must support NIP-40 and must not require payment or proof of work.</p>
+        <p>At start-up the host says whether its node can be found, for example <code class="i">FIPS node rendezvous: on 1 of 1 relay, address advert accepted</code>. The relay must advertise NIP-01 and NIP-40 and must not require payment or proof of work.</p>
         <p>Already running nostrc's <code class="i">fipsd</code>? Leave out the two <code class="i">--fips-</code> options: the default mode uses the daemon and its TUN route. See <a href="https://github.com/chebizarro/metadesk#fips-runtime-setup">FIPS runtime setup</a>.</p>
       </div></div>
 
@@ -540,21 +544,21 @@ footer a { color: var(--muted); }
 
       <div class="step"><div>
         <h3>Approve the request on the host</h3>
-        <p>Clients on the host's allowlist connect straight away. With <code class="i">--attended</code>, a request from anyone else waits for you: open <strong>Access</strong> in the Manager, review the full public key, and grant exactly what you want out of video, accessibility tree and input. Tick <em>Remember this exact grant</em> to save it to the host's private allowlist. <strong>Activity</strong> shows the live session and can end it.</p>
-        <p>To let a client in ahead of time instead, add it to the allowlist from the command line:</p>
+        <p>Clients on the host's allowlist skip the access request, but screen sharing may still need local approval. While you answer the host's prompt, the viewer shows a waiting state. On GNOME the answer to the prompt sometimes fails to reach the host; restart the host and try again. With <code class="i">--attended</code>, a request from anyone else waits for you: open <strong>Access</strong> in the Manager, review the full public key, and grant exactly what you want out of video, accessibility tree and input. Tick <em>Remember this exact grant</em> to save it to the host's private allowlist. <strong>Activity</strong> shows the live session and can end it.</p>
+        <p>To let a client in ahead of time, use the saved host role and pass the same relay to the access command:</p>
         <div class="term">
           <div class="term-bar"><i></i><i></i><i></i><span>grant video and input to one client</span></div>
           <div class="term-body">
-<pre><span class="p">$ </span><span id="cmd-access">metadesk-host access add npub1…client video,input</span></pre>
+<pre><span class="p">$ </span><span id="cmd-access">metadesk-host access --relay wss://relay.example add npub1…client video,input</span></pre>
             <button class="copy" type="button" data-copy="cmd-access">Copy</button>
           </div>
         </div>
-        <p>Capabilities are any of <code class="i">video</code>, <code class="i">agent</code>, <code class="i">input</code>, <code class="i">monitor</code> and <code class="i">clipboard</code>, in that order. <code class="i">metadesk-host access list</code> shows who is on it.</p>
+        <p>Capabilities are any of <code class="i">video</code>, <code class="i">agent</code>, <code class="i">input</code>, <code class="i">monitor</code> and <code class="i">clipboard</code>, in that order. <code class="i">metadesk-host access --relay wss://relay.example list</code> shows who is on it.</p>
       </div></div>
 
       <div class="step"><div>
         <h3>Plug in an agent</h3>
-        <p>Start the host with its MCP server and hand it to your agent. Stdio is the simplest; HTTP+SSE listens on port 7710 and is bound to <code class="i">::1</code> by default.</p>
+        <p>Start the host with its MCP server and hand it to your agent. Stdio is the simplest; HTTP+SSE listens on port 7710 and is bound to <code class="i">::1</code> by default. Configure <a href="https://github.com/chebizarro/metadesk/blob/master/docs/mcp-auth.md">HTTP authentication</a> for agent requests.</p>
         <div class="term">
           <div class="term-bar"><i></i><i></i><i></i><span>MCP</span></div>
           <div class="term-body">
@@ -562,7 +566,7 @@ footer a { color: var(--muted); }
 <span class="p">$ </span>metadesk-host --mcp-http     <span class="c"># HTTP+SSE on port 7710</span></pre>
           </div>
         </div>
-        <p>The agent reads <code class="i">metadesk://ui-tree</code>, calls tools such as <code class="i">metadesk_click</code> with a node ID, and gets back the delta. <code class="i">--no-input</code> makes it read-only. The <a href="https://github.com/chebizarro/metadesk/blob/master/docs/AGENT_API.md">Agent API guide</a> documents every tool.</p>
+        <p>The agent reads <code class="i">metadesk://ui-tree</code>, calls tools such as <code class="i">metadesk_click</code> with a node ID, and gets back a delta or a replacement tree. <code class="i">--no-input</code> omits the action tools; <code class="i">--no-enable-accessibility</code> leaves GNOME's accessibility setting under your control. The <a href="https://github.com/chebizarro/metadesk/blob/master/docs/AGENT_API.md">Agent API guide</a> documents every tool.</p>
       </div></div>
     </div>
 
@@ -640,29 +644,39 @@ footer a { color: var(--muted); }
   'use strict';
   var REPO = 'chebizarro/metadesk';
 
-  // Shown until, or instead of, the live lookup. Sizes in bytes.
+  // ALPHA.6 FALLBACK: After publication, verify public asset names and sizes
+  // in bytes, replace nulls for confirmed assets, and set published_at.
+  // Leave unconfirmed assets null; the fallback will not link them.
   var FALLBACK = {
-    tag_name: 'v0.1.0-alpha.5', prerelease: true, published_at: '2026-12-16T14:53:19Z',
+    tag_name: 'v0.1.0-alpha.6', published_at: null,
     assets: [
-      ['Metadesk-v0.1.0-alpha.5-macos-arm64-adhoc.dmg', 20358395],
-      ['metadesk-v0.1.0-alpha.5-ubuntu24.04-amd64.deb', 1640170],
-      ['metadesk-v0.1.0-alpha.5-ubuntu24.04-arm64.deb', 1631690],
-      ['metadesk-v0.1.0-alpha.5-ubuntu26.04-amd64.deb', 1654164],
-      ['metadesk-v0.1.0-alpha.5-ubuntu26.04-arm64.deb', 1698170],
-      ['metadesk-v0.1.0-alpha.5-debian13-amd64.deb', 1526188],
-      ['metadesk-v0.1.0-alpha.5-debian13-arm64.deb', 1425468],
-      ['metadesk-v0.1.0-alpha.5-fedora44-x86_64.rpm', 1633709],
-      ['metadesk-v0.1.0-alpha.5-fedora44-aarch64.rpm', 1600123],
-      ['Metadesk-v0.1.0-alpha.5-x86_64.AppImage', 22366712],
-      ['Metadesk-v0.1.0-alpha.5-aarch64.AppImage', 21625352],
-      ['org.metadesk.Client-v0.1.0-alpha.5-x86_64.flatpak', 10776280],
-      ['org.metadesk.Client-v0.1.0-alpha.5-aarch64.flatpak', 4666176],
-      ['org.metadesk.Manager-v0.1.0-alpha.5-x86_64.flatpak', 10823304],
-      ['org.metadesk.Manager-v0.1.0-alpha.5-aarch64.flatpak', 4711096],
-      ['SHA256SUMS', 3352], ['install.sh', 14764], ['metadesk.cdx.json', 103442],
-      ['metadesk-0.1.0-alpha.5-source.tar.gz', 4366335]
+      ['Metadesk-v0.1.0-alpha.6-macos-arm64-adhoc.dmg', null],
+      ['metadesk-0.1.0-alpha.6-arm64.msi', null],
+      ['metadesk-v0.1.0-alpha.6-ubuntu24.04-amd64.deb', null],
+      ['metadesk-v0.1.0-alpha.6-ubuntu24.04-arm64.deb', null],
+      ['metadesk-v0.1.0-alpha.6-ubuntu26.04-amd64.deb', null],
+      ['metadesk-v0.1.0-alpha.6-ubuntu26.04-arm64.deb', null],
+      ['metadesk-v0.1.0-alpha.6-debian13-amd64.deb', null],
+      ['metadesk-v0.1.0-alpha.6-debian13-arm64.deb', null],
+      ['metadesk-manager-v0.1.0-alpha.6-ubuntu24.04-amd64.deb', null],
+      ['metadesk-manager-v0.1.0-alpha.6-ubuntu24.04-arm64.deb', null],
+      ['metadesk-manager-v0.1.0-alpha.6-ubuntu26.04-amd64.deb', null],
+      ['metadesk-manager-v0.1.0-alpha.6-ubuntu26.04-arm64.deb', null],
+      ['metadesk-manager-v0.1.0-alpha.6-debian13-amd64.deb', null],
+      ['metadesk-manager-v0.1.0-alpha.6-debian13-arm64.deb', null],
+      ['metadesk-v0.1.0-alpha.6-fedora44-x86_64.rpm', null],
+      ['metadesk-v0.1.0-alpha.6-fedora44-aarch64.rpm', null],
+      ['Metadesk-v0.1.0-alpha.6-x86_64.AppImage', null],
+      ['Metadesk-v0.1.0-alpha.6-aarch64.AppImage', null],
+      ['org.metadesk.Client-v0.1.0-alpha.6-x86_64.flatpak', null],
+      ['org.metadesk.Client-v0.1.0-alpha.6-aarch64.flatpak', null],
+      ['org.metadesk.Manager-v0.1.0-alpha.6-x86_64.flatpak', null],
+      ['org.metadesk.Manager-v0.1.0-alpha.6-aarch64.flatpak', null],
+      ['SHA256SUMS', null], ['install.sh', null], ['metadesk.cdx.json', null],
+      ['metadesk-0.1.0-alpha.6-source.tar.gz', null]
     ].map(function (a) { return { name: a[0], size: a[1] }; })
   };
+  // END ALPHA.6 FALLBACK
 
   // Same shapes install.sh accepts: nothing from the API reaches a URL unchecked.
   var TAG_RE = /^v[0-9]+(\.[0-9]+)+([.-][0-9A-Za-z]+)*$/;
@@ -693,6 +707,7 @@ footer a { color: var(--muted); }
   function platform() {
     var ua = navigator.userAgent || '';
     if (/Android|iPhone|iPad/.test(ua)) return 'other';
+    if (/Windows/.test(ua)) return 'windows';
     if (/Mac/.test(ua)) return 'mac';
     if (/Ubuntu/.test(ua)) return 'ubuntu';
     if (/Fedora/.test(ua)) return 'fedora';
@@ -703,12 +718,17 @@ footer a { color: var(--muted); }
 
   function render(rel) {
     var tag = rel.tag_name;
-    if (!TAG_RE.test(tag)) return false;
-    var assets = (rel.assets || []).filter(function (a) { return a && NAME_RE.test(a.name) && a.size >= 0; });
+    var date = /^\d{4}-\d{2}-\d{2}/.exec(rel.published_at || '');
+    if (tag !== FALLBACK.tag_name || !TAG_RE.test(tag) || rel.draft || !date) return false;
+    var assets = (rel.assets || []).filter(function (a) {
+      return a && typeof a.name === 'string' && NAME_RE.test(a.name) &&
+        Number.isSafeInteger(a.size) && a.size > 0;
+    });
     if (!assets.length) return false;
 
     // rows[card][label] -> [chip, ...]
     var cards = [
+      { id: 'windows', title: 'Windows', what: 'Windows 11 ARM64 only. Unsigned per-user MSI: host, viewer and agent client; no Manager.', rows: {} },
       { id: 'mac', title: 'macOS', what: 'Apple silicon, macOS 13 or newer. Host, client and Manager.', rows: {} },
       { id: 'ubuntu', title: 'Ubuntu', what: 'Host and client. Also fits systems based on these releases.', rows: {} },
       { id: 'debian', title: 'Debian', what: 'Host and client.', rows: {} },
@@ -723,6 +743,7 @@ footer a { color: var(--muted); }
     assets.forEach(function (a) {
       var m, n = a.name;
       if ((m = /^Metadesk-.*-macos-arm64(-adhoc)?\.dmg$/.exec(n))) add('mac', 'Disk image', a, 'arm64 .dmg');
+      else if (n === 'metadesk-' + tag.slice(1) + '-arm64.msi') add('windows', 'Installer', a, 'arm64 .msi');
       else if ((m = /^metadesk-v.*-(ubuntu24\.04|ubuntu26\.04|debian13)-(amd64|arm64)\.deb$/.exec(n)))
         add(m[1] === 'debian13' ? 'debian' : 'ubuntu', DISTRO[m[1]], a, ARCH[m[2]]);
       else if ((m = /^metadesk-manager-v.*-(ubuntu24\.04|ubuntu26\.04|debian13)-(amd64|arm64)\.deb$/.exec(n)))
@@ -736,6 +757,7 @@ footer a { color: var(--muted); }
       else if (n === 'metadesk.cdx.json') extra.push([3, chip(tag, a, 'SBOM (CycloneDX)')]);
     });
 
+    if (!extra.length && !cards.some(function (c) { return Object.keys(c.rows).length; })) return false;
     var grid = document.getElementById('dl-grid');
     var me = platform();
     var frag = document.createDocumentFragment();
@@ -764,27 +786,23 @@ footer a { color: var(--muted); }
     grid.replaceChildren(frag);
 
     var ex = document.getElementById('dl-extra');
-    ex.replaceChildren(el('span', null, 'Also in this release:'));
+    ex.replaceChildren();
+    if (extra.length) ex.appendChild(el('span', null, 'Also in this release:'));
     extra.sort(function (a, b) { return a[0] - b[0]; }).forEach(function (e) { ex.appendChild(e[1]); });
 
-    var kind = rel.prerelease ? 'pre-release' : 'release';
-    document.querySelectorAll('[data-rel="tag"]').forEach(function (n) { n.textContent = tag; });
-    document.querySelectorAll('[data-rel="kind"]').forEach(function (n) {
-      n.textContent = kind;
-      if (n.classList.contains('badge')) n.classList.toggle('pre', !!rel.prerelease);
-    });
-    var date = /^\d{4}-\d{2}-\d{2}/.exec(rel.published_at || '');
-    document.querySelectorAll('[data-rel="date"]').forEach(function (n) { n.textContent = date ? 'Published ' + date[0] : ''; });
+    document.getElementById('dl-pending').hidden = true;
+    document.querySelector('[data-rel="date"]').textContent = 'Published ' + date[0];
     document.querySelectorAll('[data-rel="notes"]').forEach(function (n) {
       n.href = 'https://github.com/' + REPO + '/releases/tag/' + encodeURIComponent(tag);
+      n.hidden = false;
     });
     return true;
   }
 
   render(FALLBACK);
 
-  // The newest full release, or the newest pre-release while there is none
-  // (the order install.sh uses). On any failure the list above stays.
+  // Look up only the release described on this page. A missing release or
+  // unavailable API leaves the verified fallback (or the pending notice).
   function getJSON(u) {
     return fetch(u, { headers: { Accept: 'application/vnd.github+json' } }).then(function (r) {
       if (!r.ok) throw new Error(String(r.status));
@@ -793,9 +811,8 @@ footer a { color: var(--muted); }
   }
   if (window.fetch) {
     var api = 'https://api.github.com/repos/' + REPO + '/releases';
-    getJSON(api + '/latest')
-      .catch(function () { return getJSON(api + '?per_page=1').then(function (l) { if (!l.length) throw new Error('none'); return l[0]; }); })
-      .then(function (rel) { if (rel && !rel.draft) render(rel); })
+    getJSON(api + '/tags/' + encodeURIComponent(FALLBACK.tag_name))
+      .then(function (rel) { if (rel) render(rel); })
       .catch(function () {});
   }
 
