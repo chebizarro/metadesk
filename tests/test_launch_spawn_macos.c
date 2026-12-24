@@ -131,7 +131,7 @@ int main(int argc, char **argv) {
     REQUIRE(md_management_peer_is_user(pair[0], geteuid()));
     REQUIRE(!md_management_peer_is_user(pair[0], (uint64_t)geteuid() + 1));
     REQUIRE(md_managed_launch_message_read(pair[0], &message, true) == -1 && errno == EAGAIN);
-    unsigned char invalid = 0xff;
+    unsigned char invalid = (MD_MANAGED_LAUNCH_VERSION << 5) | 31; /* undefined phase */
     REQUIRE(write(pair[1], &invalid, 1) == 1);
     REQUIRE(md_managed_launch_message_read(pair[0], &message, true) == -1 && errno == EPROTO);
     close(pair[1]);

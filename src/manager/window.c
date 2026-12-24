@@ -8,7 +8,7 @@
 #include "host-qr.h"
 #endif
 #include "management_ipc.h"
-#include "relay_plan.h"
+#include "relay_check.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -36,6 +36,8 @@ struct _MdManagerWindow {
     char *directory;
     GPtrArray *accounts, *choices;
     char **relays;
+    GHashTable *relay_results; /* URL -> last check line */
+    MdRelayCheck *check;       /* borrowed from the running CHECK_RELAY job */
     gboolean busy, closed;
 };
 G_DEFINE_TYPE(MdManagerWindow, md_manager_window, ADW_TYPE_APPLICATION_WINDOW)
@@ -140,7 +142,7 @@ static void populate_accounts(MdManagerWindow *self) {
     gtk_widget_set_sensitive(GTK_WIDGET(self->save_host), self->accounts != NULL);
 }
 
-typedef enum { LOAD, PAIRED, ADD_ACCOUNT, SAVE_ROLE, SAVE_RELAYS, PROBE_RELAY } JobKind;
+typedef enum { LOAD, PAIRED, ADD_ACCOUNT, SAVE_ROLE, SAVE_RELAYS, CHECK_RELAY } JobKind;
 typedef struct {
     JobKind kind;
     MdSignerType backend;
@@ -148,11 +150,13 @@ typedef struct {
     char *key, *label;
     char **relays;
     guint relay_index;
+    MdRelayCheck *check;
 } Job;
 typedef struct { GPtrArray *accounts; char **relays; GError *account_error, *relay_error; } Snapshot;
 static void job_free(gpointer data) {
     Job *job = data;
-    g_free(job->key); g_free(job->label); g_strfreev(job->relays); g_free(job);
+    g_free(job->key); g_free(job->label); g_strfreev(job->relays);
+    md_relay_check_free(job->check); g_free(job);
 }
 static void snapshot_free(gpointer data) {
     Snapshot *snapshot = data;
@@ -164,9 +168,10 @@ static void work(GTask *task, gpointer source, gpointer task_data, GCancellable 
     MdManagerWindow *self = source;
     Job *job = task_data;
     g_autoptr(GError) error = NULL;
-    if (job->kind == PROBE_RELAY) {
-        MdRelayTarget target = {job->key, MD_RELAY_CONFIGURED};
-        g_task_return_int(task, md_relay_probe_auth(&target));
+    if (job->kind == CHECK_RELAY) {
+        MdRelayCheckResult *result = g_new0(MdRelayCheckResult, 1);
+        md_relay_check_run(job->check, job->key, MD_RELAY_CHECK_TIMEOUT_MS, result);
+        g_task_return_pointer(task, result, g_free);
         return;
     }
     if (job->kind == ADD_ACCOUNT)
@@ -193,19 +198,17 @@ static void work_done(GObject *source, GAsyncResult *result, gpointer data) {
     GTask *task = G_TASK(result);
     Job *job = g_task_get_task_data(task);
     g_autoptr(GError) error = NULL;
-    if (job->kind == PROBE_RELAY) {
-        MdRelayAuth auth = g_task_propagate_int(task, &error);
+    if (job->kind == CHECK_RELAY) {
+        g_autofree MdRelayCheckResult *result = g_task_propagate_pointer(task, &error);
+        self->check = NULL;
         if (!self->closed) {
-            const char *status = error ? "Could not check relay authentication" :
-                auth == MD_RELAY_AUTH_REQUIRED ? "This relay requires Nostr authentication" :
-                auth == MD_RELAY_AUTH_NOT_ADVERTISED ? "This relay does not advertise required authentication" :
-                "Could not read the relay information document";
+            char text[256];
+            if (result && result->reach != MD_RELAY_CHECK_CANCELLED)
+                md_relay_check_describe(result, text, sizeof(text));
+            else md_relay_check_pending(job->key, FALSE, text, sizeof(text));
+            g_hash_table_insert(self->relay_results, g_strdup(job->key), g_strdup(text));
             GtkListBoxRow *row = gtk_list_box_get_row_at_index(self->relay_list, job->relay_index);
-            if (row) {
-                g_autofree char *text = g_str_has_prefix(job->key, "ws://") ?
-                    g_strdup_printf("Unencrypted connection — %s", status) : g_strdup(status);
-                adw_action_row_set_subtitle(ADW_ACTION_ROW(row), text);
-            }
+            if (row) adw_action_row_set_subtitle(ADW_ACTION_ROW(row), text);
             set_busy(self, FALSE);
         }
         g_application_release(G_APPLICATION(data));
@@ -323,30 +326,36 @@ static void remove_relay_clicked(GtkButton *button, gpointer data) {
         if (i != index) job->relays[j++] = g_strdup(self->relays[i]);
     start_job(self, job);
 }
-static void probe_relay_clicked(GtkButton *button, gpointer data) {
+static void check_relay_clicked(GtkButton *button, gpointer data) {
     MdManagerWindow *self = data;
     guint index = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button), "relay-index"));
-    if (self->busy || !self->relays || index >= g_strv_length(self->relays)) return;
+    if (self->busy || self->closed || !self->relays || index >= g_strv_length(self->relays)) return;
     Job *job = g_new0(Job, 1);
-    job->kind = PROBE_RELAY;
+    job->kind = CHECK_RELAY;
     job->relay_index = index;
     job->key = g_strdup(self->relays[index]);
+    if (!(job->check = md_relay_check_new())) { job_free(job); return; }
+    self->check = job->check;
+    char text[64];
+    GtkListBoxRow *row = gtk_list_box_get_row_at_index(self->relay_list, index);
+    if (row) adw_action_row_set_subtitle(ADW_ACTION_ROW(row), md_relay_check_pending(job->key, TRUE, text, sizeof(text)));
     start_job(self, job);
 }
 
 static void populate_relays(MdManagerWindow *self) {
     clear_list(self->relay_list);
     for (guint i = 0; self->relays && self->relays[i]; ++i) {
-        GtkWidget *row = action_row(self->relays[i], g_str_has_prefix(self->relays[i], "ws://") ?
-                                    "Unencrypted connection — saved locally" : "Saved locally — not connected");
-        GtkWidget *probe = gtk_button_new_from_icon_name("view-refresh-symbolic");
-        gtk_widget_set_tooltip_text(probe, "Check Relay Authentication");
-        gtk_accessible_update_property(GTK_ACCESSIBLE(probe), GTK_ACCESSIBLE_PROPERTY_LABEL,
-                                       "Check Relay Authentication", -1);
-        gtk_widget_set_valign(probe, GTK_ALIGN_CENTER);
-        g_object_set_data(G_OBJECT(probe), "relay-index", GUINT_TO_POINTER(i));
-        g_signal_connect_object(probe, "clicked", G_CALLBACK(probe_relay_clicked), self, 0);
-        adw_action_row_add_suffix(ADW_ACTION_ROW(row), probe);
+        char pending[64];
+        const char *checked = g_hash_table_lookup(self->relay_results, self->relays[i]);
+        GtkWidget *row = action_row(self->relays[i], checked ? checked :
+            md_relay_check_pending(self->relays[i], FALSE, pending, sizeof(pending)));
+        GtkWidget *check = gtk_button_new_from_icon_name("view-refresh-symbolic");
+        gtk_widget_set_tooltip_text(check, "Check Relay");
+        gtk_accessible_update_property(GTK_ACCESSIBLE(check), GTK_ACCESSIBLE_PROPERTY_LABEL, "Check Relay", -1);
+        gtk_widget_set_valign(check, GTK_ALIGN_CENTER);
+        g_object_set_data(G_OBJECT(check), "relay-index", GUINT_TO_POINTER(i));
+        g_signal_connect_object(check, "clicked", G_CALLBACK(check_relay_clicked), self, 0);
+        adw_action_row_add_suffix(ADW_ACTION_ROW(row), check);
         GtkWidget *button = gtk_button_new_from_icon_name("user-trash-symbolic");
         gtk_widget_set_tooltip_text(button, "Remove Relay");
         gtk_widget_set_valign(button, GTK_ALIGN_CENTER);
@@ -397,6 +406,7 @@ static void stop_pairing(MdManagerWindow *self) {
 static gboolean close_requested(GtkWindow *window, gpointer data) {
     (void)data;
     MD_MANAGER_WINDOW(window)->closed = TRUE;
+    md_relay_check_cancel(MD_MANAGER_WINDOW(window)->check);
     stop_pairing(MD_MANAGER_WINDOW(window));
     md_manager_access_stop(MD_MANAGER_WINDOW(window)->access);
     md_manager_hosts_stop(MD_MANAGER_WINDOW(window)->hosts);
@@ -409,6 +419,7 @@ static void get_property(GObject *object, guint id, GValue *value, GParamSpec *p
 static void dispose(GObject *object) {
     MdManagerWindow *self = MD_MANAGER_WINDOW(object);
     self->closed = TRUE;
+    md_relay_check_cancel(self->check);
     stop_pairing(self);
     g_clear_object(&self->access);
     g_clear_object(&self->status);
@@ -420,6 +431,7 @@ static void finalize(GObject *object) {
     MdManagerWindow *self = MD_MANAGER_WINDOW(object);
     g_free(self->directory); g_clear_pointer(&self->choices, g_ptr_array_unref);
     g_clear_pointer(&self->accounts, g_ptr_array_unref); g_strfreev(self->relays);
+    g_clear_pointer(&self->relay_results, g_hash_table_unref);
     G_OBJECT_CLASS(md_manager_window_parent_class)->finalize(object);
 }
 static void md_manager_window_class_init(MdManagerWindowClass *klass) {
@@ -440,6 +452,7 @@ static void md_manager_window_class_init(MdManagerWindowClass *klass) {
 }
 static void md_manager_window_init(MdManagerWindow *self) {
     gtk_widget_init_template(GTK_WIDGET(self));
+    self->relay_results = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     for (guint i = 0; i < G_N_ELEMENTS(sections); ++i) {
         GtkWidget *row = adw_action_row_new();
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), sections[i]);
@@ -481,6 +494,12 @@ void md_manager_window_review(MdManagerWindow *self,const char *generation,const
     gtk_list_box_select_row(self->navigation,row); navigate(self->navigation,row,self);
     md_manager_access_review(self->access,generation,id);
 }
+void md_manager_window_open_link(MdManagerWindow *self, const char *uri) {
+    if (adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(self))) return;
+    gtk_stack_set_visible_child_name(self->pages, "Hosts");
+    md_manager_hosts_open_link(self->hosts, uri);
+}
+
 void md_manager_window_connect_host(MdManagerWindow *self,const char *path) {
     GtkListBoxRow *row=gtk_list_box_get_row_at_index(self->navigation,2);
     gtk_list_box_select_row(self->navigation,row); navigate(self->navigation,row,self);

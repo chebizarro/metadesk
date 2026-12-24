@@ -67,6 +67,8 @@ macos_hosts_test = executable('test_macos_hosts_model', 'test_hosts_model.m',
   dependencies : [dep_metadesk, foundation, dep_macos_relay_store] + core_private_deps,
   include_directories : include_directories('../../tests'))
 test('macOS Hosts model', macos_hosts_test, suite : 'macos_manager')
+test('macOS Hosts FIPS preferences round trip', macos_hosts_python,
+  args : [files('test_hosts_live.py'), '--fips', macos_hosts_test], suite : 'macos_manager', timeout : 20)
 macos_qr_test = executable('test_macos_host_qr', 'test_host_qr.m',
   objc_args : '-fobjc-arc', link_with : macos_hosts_model,
   dependencies : [dep_metadesk, foundation, dep_macos_relay_store, dep_macos_host_qr],
@@ -108,19 +110,19 @@ test('macOS AppKit controller actions and quit', macos_hosts_python,
 macos_snapshot_tool = executable('macos_manager_snapshots', ['snapshot_pages.m', 'main.m'],
   objc_args : ['-fobjc-arc', '-DMD_MACOS_MANAGER_APP_TEST'],
   link_with : [macos_manager_model, macos_hosts_page, macos_hosts_model],
-  dependencies : [dep_metadesk, appkit, dependency('jansson'), dep_macos_relay_store],
-  build_by_default : false)
+  dependencies : [dep_metadesk, appkit, dependency('jansson'), dep_macos_relay_store])
 # It renders into a fresh BUILD/snapshots/run-XXXXXX that it creates and
 # confines HOME, CFFIXED_USER_HOME and XDG_* to; it refuses any other root.
 # A design-review tool, not a gate: meson compile -C BUILD macos-manager-snapshots
 run_target('macos-manager-snapshots', command : [macos_snapshot_tool, meson.project_build_root()])
+# Build both executables with the default targets so the guard also runs
+# after a separate compile followed by meson test --no-rebuild.
 # The guard's confinement render uses a test-only build of the same renderer
 # that draws every scene once (light, default size) instead of four times.
 macos_snapshot_check = executable('macos_manager_snapshot_check', ['snapshot_pages.m', 'main.m'],
   objc_args : ['-fobjc-arc', '-DMD_MACOS_MANAGER_APP_TEST', '-DMD_SNAPSHOT_CHECK'],
   link_with : [macos_manager_model, macos_hosts_page, macos_hosts_model],
-  dependencies : [dep_metadesk, appkit, dependency('jansson'), dep_macos_relay_store],
-  build_by_default : false)
+  dependencies : [dep_metadesk, appkit, dependency('jansson'), dep_macos_relay_store])
 test('macOS snapshot renderer refuses roots it did not create', macos_hosts_python,
   args : [files('test_snapshot_guard.py'), macos_snapshot_tool, macos_snapshot_check, meson.project_build_root()],
   suite : 'macos_manager', timeout : 480, is_parallel : false)

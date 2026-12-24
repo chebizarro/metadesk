@@ -46,14 +46,20 @@ def main():
             run([host,'account','add','nip5f',HOST_PK,'Managed fixture'])
             run([host,'account','bind-role','host','nip5f',HOST_PK])
             path=root/'host.sock'; generations=[]
-            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGKILL, signal.SIGTERM):
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGKILL, signal.SIGHUP):
                 p=Process([host,'--managed','--no-input','--no-capture','--relay',
                            f'ws://127.0.0.1:{relay.server_address[1]}','--management-socket',str(path)],env)
                 try:
                     p.wait('nostr bridge ready, waiting for session requests')
                     view=json.loads(run([host,'requests','--socket',str(path),'list']).stdout)
-                    assert view['host'].pop('pid')==p.p.pid,view
-                    assert view['host']=={'managed':True,'state':'waiting','mode':'user-session'},view
+                    assert view['v'] == 1, view
+                    status = view['host']
+                    assert status['pid'] == p.p.pid, view
+                    # v1 responses can add optional fields. Check the lifecycle
+                    # contract without requiring the whole host object to match.
+                    assert status['managed'] is True, view
+                    assert status['state'] == 'waiting', view
+                    assert status['mode'] == 'user-session', view
                     assert not view['requests'] and view['session'] is None,view
                     generations.append(view['generation'])
                     p.p.send_signal(sig)

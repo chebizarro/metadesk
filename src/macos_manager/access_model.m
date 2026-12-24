@@ -27,7 +27,7 @@ static BOOL Request(id v) {
         [@[@"pending", @"remembering", @"approved"] containsObject:q[@"state"] ?: NSNull.null];
 }
 NSDictionary *MDParseHostFrame(NSData *data) {
-    if (!data.length || data.length > 8192 || memchr(data.bytes, 0, data.length)) return nil;
+    if (!data.length || data.length > MD_MANAGEMENT_REPLY_MAX || memchr(data.bytes, 0, data.length)) return nil;
     json_t *strict = json_loadb(data.bytes, data.length, JSON_REJECT_DUPLICATES, NULL);
     BOOL valid = json_is_object(strict); json_decref(strict);
     if (!valid) return nil;
@@ -54,9 +54,23 @@ NSDictionary *MDParseHostFrame(NSData *data) {
             [ids addObject:client[@"peer"]];
         }
     }
+    if (j[@"locally_denied"] || j[@"local_deny_unreadable"]) {
+        NSArray *denies = j[@"locally_denied"];
+        if (![denies isKindOfClass:NSArray.class] || denies.count > 256 || !Bool(j[@"local_deny_unreadable"])) return nil;
+        [ids removeAllObjects];
+        for (NSDictionary *d in denies) {
+            if (!Dict(d) || !Hex(d[@"peer"], 64) || !Bool(d[@"removal_unconfirmed"]) || [ids containsObject:d[@"peer"]]) return nil;
+            [ids addObject:d[@"peer"]];
+        }
+    }
     if (j[@"host"]) {
         NSDictionary *h = j[@"host"];
         if (!Dict(h) || !Bool(h[@"managed"]) || !Uint(h[@"pid"], INT_MAX) || !Str(h[@"mode"], 32) || !Str(h[@"state"], 32)) return nil;
+        if (h[@"private_presence_revision"] && (!Uint(h[@"private_presence_revision"], 9007199254740991.0) ||
+            !Bool(h[@"private_presence_enabled"]))) return nil;
+        if (h[@"discovery_revision"] && (!Uint(h[@"discovery_revision"], 9007199254740991.0) ||
+            !Bool(h[@"public_announcement_enabled"]) ||
+            ![@[@"off", @"off_unsaved", @"unavailable", @"published"] containsObject:h[@"public_announcement_status"] ?: NSNull.null])) return nil;
     }
     return j;
 }
@@ -122,14 +136,36 @@ NSDictionary *MDApprovalCommand(NSDictionary *s, NSDictionary *r, NSString *d, u
 }
 NSDictionary *MDPolicyCommand(NSDictionary *s, NSDictionary *p, NSDictionary *c, uint32_t caps, BOOL remove, NSString *sessionID) {
     if (!c || ![p[@"policy_available"] boolValue] || ![p[@"generation"] isEqual:s[@"generation"]] ||
-        ![p[@"clients"] containsObject:c] || (caps & ~MD_HOST_ACCESS_CAPS)) return nil;
+        [s[@"local_deny_unreadable"] boolValue] || (caps & ~MD_HOST_ACCESS_CAPS)) return nil;
+    BOOL denied = [s[@"locally_denied"] containsObject:c];
     uint32_t old;
-    if (!remove && ([c[@"review_required"] boolValue] || !MDPolicyCaps(c[@"caps"], &old))) return nil;
+    if (denied ? (remove || !caps) : (![p[@"clients"] containsObject:c] ||
+        (!remove && ([c[@"review_required"] boolValue] || !MDPolicyCaps(c[@"caps"], &old))))) return nil;
     NSDictionary *session = Dict(s[@"session"]) ? s[@"session"] : nil;
     if (sessionID && (!remove || ![session[@"session_id"] isEqual:sessionID] || ![session[@"peer"] isEqual:c[@"peer"]])) return nil;
     NSMutableDictionary *j = Mutation(s, remove ? @"access.remove" : @"access.set");
     j[@"peer"] = c[@"peer"]; j[@"policy_version"] = p[@"policy_version"];
     if (!remove) j[@"caps"] = @(caps);
+    return j;
+}
+NSDictionary *MDPublicAnnouncementCommand(NSDictionary *s, BOOL enabled) {
+    NSDictionary *h = s[@"host"];
+    if (!Dict(h) || !Uint(h[@"discovery_revision"], 9007199254740991.0) ||
+        ![h[@"discovery_revision"] unsignedLongLongValue]) return nil;
+    NSMutableDictionary *j = Mutation(s, @"host.set_discovery");
+    [j removeObjectForKey:@"revision"];
+    j[@"discovery_revision"] = h[@"discovery_revision"];
+    j[@"public_announcement_enabled"] = @(enabled);
+    return j;
+}
+NSDictionary *MDPrivatePresenceCommand(NSDictionary *s, BOOL enabled) {
+    NSDictionary *h = s[@"host"];
+    if (!Dict(h) || !Uint(h[@"private_presence_revision"], 9007199254740991.0) ||
+        ![h[@"private_presence_revision"] unsignedLongLongValue]) return nil;
+    NSMutableDictionary *j = Mutation(s, @"host.set_discovery");
+    [j removeObjectForKey:@"revision"];
+    j[@"discovery_revision"] = h[@"private_presence_revision"];
+    j[@"private_presence_enabled"] = @(enabled);
     return j;
 }
 NSDictionary *MDKickCommand(NSDictionary *s, NSDictionary *session) {
@@ -153,6 +189,11 @@ static uint64_t Rev(NSDictionary *j) { return [j[@"revision"] unsignedLongLongVa
 static NSString *Failure(NSString *error) {
     if ([error isEqual:@"conflict"]) return @"Host or policy changed. Review current state before trying again.";
     if ([error isEqual:@"cancelled_or_expired_after_publish"]) return @"Request cancelled or expired after publication. Refresh private policy; the remembered grant may already be durable.";
+    if ([error isEqual:@"removed_here_unconfirmed"]) return @"Removed here; removal not confirmed on relays.";
+    if ([error isEqual:@"removed_here_not_durable"]) return @"Removed here for now; the host couldn’t confirm it will stay removed after restart.";
+    if ([error isEqual:@"local_reallow_write_failed"]) return @"The client is still blocked here. The host couldn’t save the change.";
+    if ([error isEqual:@"local_deny_limit"]) return @"The local removal list is full. No new removal was made.";
+    if ([error isEqual:@"local_deny_unreadable"]) return @"Remembered clients are blocked until the host’s local access settings are repaired.";
     if ([error isEqual:@"publish_failed"]) return @"Publication was not confirmed. Refresh policy before retrying; a relay may already have the edit.";
     if ([error isEqual:@"policy_unavailable"]) return @"Private policy is unavailable.";
     if ([error isEqual:@"deny_delivery_failed"]) return @"Request was closed, but delivery of the refusal was not confirmed.";
@@ -199,11 +240,31 @@ static NSString *Failure(NSString *error) {
     if (!j || (_snapshot && ![j[@"generation"] isEqual:_snapshot[@"generation"]])) {
         [self fail:@"Host reply invalid or host restarted. Reconnect before making decisions."]; return NO;
     }
-    if (!_snapshot || Rev(j) >= Rev(_snapshot)) {
-        NSMutableDictionary *s = [j mutableCopy];
-        /* Command success is not the availability of the snapshot it carries. */
-        s[@"ok"] = @YES; _snapshot = s;
+    BOOL newAccess = !_snapshot || Rev(j) >= Rev(_snapshot);
+    NSDictionary *incoming = j[@"host"], *current = _snapshot[@"host"];
+    unsigned long long revision = [incoming[@"discovery_revision"] unsignedLongLongValue];
+    unsigned long long previous = [current[@"discovery_revision"] unsignedLongLongValue];
+    NSMutableDictionary *s = [(newAccess ? j : _snapshot) mutableCopy];
+    if ((newAccess && previous > revision) || (!newAccess && revision > previous)) {
+        NSMutableDictionary *host = [s[@"host"] mutableCopy];
+        NSDictionary *newest = newAccess ? current : incoming;
+        for (NSString *key in @[@"discovery_revision", @"public_announcement_enabled", @"public_announcement_status"])
+            host[key] = newest[key];
+        if (host) s[@"host"] = host;
     }
+    unsigned long long presence = [incoming[@"private_presence_revision"] unsignedLongLongValue];
+    unsigned long long oldPresence = [current[@"private_presence_revision"] unsignedLongLongValue];
+    if ((newAccess && oldPresence > presence) || (!newAccess && presence > oldPresence)) {
+        NSMutableDictionary *host = [s[@"host"] mutableCopy];
+        NSDictionary *newest = newAccess ? current : incoming;
+        host[@"private_presence_revision"] = newest[@"private_presence_revision"];
+        host[@"private_presence_enabled"] = newest[@"private_presence_enabled"];
+        host[@"private_presence_off_unsaved"] = newest[@"private_presence_off_unsaved"];
+        if (host) s[@"host"] = host;
+    }
+    /* Command success is not the availability of the snapshot it carries. */
+    s[@"ok"] = @YES;
+    _snapshot = s;
     return YES;
 }
 - (void)fetchPolicy {
@@ -232,7 +293,10 @@ static NSString *Failure(NSString *error) {
     if (_initial) { dispatch_source_cancel(_initial); _initial = nil; }
     if (first || _busy) [self fetchPolicy];
     if (_fd < 0) return NO;
-    _busy = NO; _status = @"Connected to the local host"; return YES;
+    _busy = NO;
+    if (![_status hasPrefix:@"Removed here"] && ![_status hasPrefix:@"The client is still blocked here"])
+        _status = @"Connected to the local host";
+    return YES;
 }
 - (void)readReady {
     BOOL changed = NO;
@@ -243,7 +307,7 @@ static NSString *Failure(NSString *error) {
         if (n <= 0) { [self fail:@"Host disconnected — no approval authority is available."]; return; }
         for (ssize_t i = 0; i < n; ++i) {
             char c = buffer[i];
-            if (!c || (c != '\n' && _line.length >= 8192)) { [self fail:@"Invalid or oversized host management frame."]; return; }
+            if (!c || (c != '\n' && _line.length >= MD_MANAGEMENT_REPLY_MAX)) { [self fail:@"Invalid or oversized host management frame."]; return; }
             if (c != '\n') { [_line appendBytes:&c length:1]; continue; }
             NSDictionary *j = MDParseHostFrame(_line); _line.length = 0;
             if (![self accept:j]) return;
@@ -297,7 +361,9 @@ static NSString *Failure(NSString *error) {
         if (self->_closed || !self->_snapshot || self->_busy || self->_activeEpoch != atomic_load(&self->_requestedEpoch)) return;
         NSString *method = command[@"method"];
         BOOL list = [method isEqual:@"access.list"], permissions = [method isEqual:@"host.permissions"];
-        BOOL valid = list || permissions || ([command[@"generation"] isEqual:self->_snapshot[@"generation"]] && Rev(command) == Rev(self->_snapshot));
+        BOOL discovery = [method isEqual:@"host.set_discovery"];
+        BOOL valid = list || permissions || ([command[@"generation"] isEqual:self->_snapshot[@"generation"]] &&
+            (discovery || Rev(command) == Rev(self->_snapshot)));
         if (valid && [method isEqual:@"requests.decide"]) {
             NSString *token = [NSString stringWithFormat:@"%@/%@", command[@"generation"], command[@"request_id"]];
             NSTimeInterval now = NSDate.date.timeIntervalSince1970;
@@ -308,12 +374,20 @@ static NSString *Failure(NSString *error) {
         }
         if (valid && [method hasPrefix:@"access."] && !list) {
             NSDictionary *client = nil;
-            for (NSDictionary *c in self->_policy[@"clients"]) if ([c[@"peer"] isEqual:command[@"peer"]]) { client=c; break; }
+            for (NSDictionary *c in self->_snapshot[@"locally_denied"]) if ([c[@"peer"] isEqual:command[@"peer"]]) { client=c; break; }
+            if (!client) for (NSDictionary *c in self->_policy[@"clients"]) if ([c[@"peer"] isEqual:command[@"peer"]]) { client=c; break; }
             valid = [command isEqual:MDPolicyCommand(self->_snapshot,self->_policy,client,[command[@"caps"] unsignedIntValue],
                 [method isEqual:@"access.remove"],nil)];
         }
         if (valid && [method isEqual:@"session.kick"]) valid = [command isEqual:MDKickCommand(self->_snapshot,self->_snapshot[@"session"])];
-        if (![@[@"access.list",@"access.set",@"access.remove",@"host.permissions",@"requests.decide",@"session.kick"] containsObject:method ?: NSNull.null]) valid=NO;
+        if (valid && discovery) {
+            if (command[@"private_presence_enabled"])
+                valid = Bool(command[@"private_presence_enabled"]) &&
+                    [command isEqual:MDPrivatePresenceCommand(self->_snapshot,[command[@"private_presence_enabled"] boolValue])];
+            else valid = Bool(command[@"public_announcement_enabled"]) &&
+                [command isEqual:MDPublicAnnouncementCommand(self->_snapshot,[command[@"public_announcement_enabled"] boolValue])];
+        }
+        if (![@[@"access.list",@"access.set",@"access.remove",@"host.permissions",@"requests.decide",@"session.kick",@"host.set_discovery"] containsObject:method ?: NSNull.null]) valid=NO;
         if (!valid) { self->_status = Failure(@"conflict"); [self emit]; return; }
         self->_busy = YES; [self emit];
         if (list) {

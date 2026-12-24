@@ -17,6 +17,8 @@ request and acceptance have named them to each other.
 import json
 import os
 from pathlib import Path
+import re
+import signal
 import socket
 import socketserver
 import stat
@@ -61,6 +63,16 @@ class RendezvousPeer(Peer):
     """The fixture relay plus what the node's rendezvous asks of a relay:
     NIP-40 expiry, and NIP-01 ephemeral kinds delivered but never stored."""
 
+    def send(self, value, opcode=1):
+        # Hold the application's gift wrap for the client account, not the
+        # ephemeral traversal wrap for its separate FIPS node.
+        if opcode == 1 and value[0] == "EVENT":
+            with self.server.lock:
+                if self.server.hold_client_accept and matches(value[2], {"kinds": [1059], "#p": [CLIENT_PK]}):
+                    self.server.held_accepts.append((self, value))
+                    return
+        super().send(value, opcode)
+
     def dispatch(self, msg):
         with self.server.lock:
             for event_id in [i for i, e in self.server.events.items() if expired(e)]:
@@ -103,6 +115,16 @@ class RendezvousRelay(Relay):
         super().__init__()
         self.RequestHandlerClass = RendezvousPeer
         self.ephemeral = 0
+        self.hold_client_accept = False
+        self.held_accepts = []
+
+    def release_client_accept(self):
+        with self.lock:
+            self.hold_client_accept = False
+            for peer, value in self.held_accepts:
+                if peer in self.peers and value[1] in peer.subs:
+                    peer.send(value)
+            self.held_accepts.clear()
 
 
 class FakeDaemon(socketserver.StreamRequestHandler):
@@ -110,7 +132,10 @@ class FakeDaemon(socketserver.StreamRequestHandler):
     running daemon that has no peers."""
 
     def handle(self):
-        if self.rfile.readline(4096):
+        line = self.rfile.readline(4096)
+        if line:
+            if hasattr(self.server, 'observe_command'):
+                self.server.observe_command(json.loads(line)['command'])
             # server.peers: the npubs this daemon reports a usable link to.
             peers = [{"npub": npub, "connectivity": "connected", "link_id": 1}
                      for npub in getattr(self.server, "peers", ())]
@@ -222,7 +247,6 @@ def mixed_daemon(host, client, fipsd, root, env, url, sealed, children):
     assert any(f"({CLIENT_NPUB})" in line for line in daemon.lines), daemon.lines
     dc = Process([*client_base, "--timeout", "3000", "--fips-control", control], env)
     children.append(dc)
-    dc.wait("asking the host for its own node")
     dc.wait(f"client: connecting via FIPS to {host_node[:12]}... (the host's embedded node)")
     dc.wait("client: receiving stream")
     eh.wait("host: streaming to client #1")
@@ -247,6 +271,8 @@ def mixed(host, client, standin, root, state, env, url, seen, seen_lock, servers
 
     control = str(root / "fipsd-control.sock")
     daemon = PrivateUnixServer(control, FakeDaemon)
+    commands = []
+    daemon.observe_command = lambda method: commands.append((method, len(sealed()[1])))
     servers.append(daemon)
     threads.append(threading.Thread(target=daemon.serve_forever))
     threads[-1].start()
@@ -273,9 +299,13 @@ def mixed(host, client, standin, root, state, env, url, seen, seen_lock, servers
     cp = Process([*client_base, "--timeout", "5000", "--port", str(port),
                   "--fips-mode", "embedded", "--fips-config", str(client_yaml)], env)
     children.append(cp)
+    # Distinguish a host that never published its acceptance from a client
+    # that couldn't receive it, or a route that failed after signaling.
+    hp.wait("host: waiting for client...")
+    cp.wait("client: connecting via embedded FIPS node")
+    node.wait("standin: carrying a connection")
     cp.wait("client: receiving stream")
     hp.wait("host: streaming to client #1")
-    node.wait("standin: carrying a connection")
     client_node = node_of(cp, "client")
     requests, accepts = sealed()
     assert len(requests) == 1 and len(accepts) == 1, (requests, accepts)
@@ -286,6 +316,7 @@ def mixed(host, client, standin, root, state, env, url, seen, seen_lock, servers
     assert any("TLS" in line for line in cp.lines), cp.lines
     assert cp.p.poll() is None and hp.p.poll() is None
     cp.stop()
+    node.wait("standin: connection ended")
     hp.wait("ready for next authorized session request")
     print("PASS: an embedded client reaches a daemon-mode host at the host account's own node, over pinned TLS")
 
@@ -293,10 +324,10 @@ def mixed(host, client, standin, root, state, env, url, seen, seen_lock, servers
     # that names none: the setup guidance, once the host has answered.
     lost = Process([*client_base, "--timeout", "1500", "--port", str(port), "--fips-control", control], env)
     children.append(lost)
-    lost.wait("asking the host for its own node")
     lost.wait("FIPS peer not configured or not discovered by local daemon")
     assert lost.p.wait(timeout=20) != 0
-    assert not any("connecting via FIPS" in line for line in lost.lines), lost.lines
+    assert commands[0] == ('show_status', 1), commands
+    assert commands[1:] and all(cmd == ('show_peers', 2) for cmd in commands[1:]), commands
     requests, accepts = sealed()
     assert len(requests) == 2 and not requests[1].get("fips_node"), requests
     lost.stop()
@@ -316,7 +347,6 @@ def mixed(host, client, standin, root, state, env, url, seen, seen_lock, servers
     host_node = node_of(eh, "host")
     dc = Process([*client_base, "--timeout", "1500", "--fips-control", control], env)
     children.append(dc)
-    dc.wait("asking the host for its own node")
     dc.wait(f"client: connecting via FIPS to {host_node[:12]}... (the host's embedded node)")
     requests, accepts = sealed()
     assert not requests[-1].get("fips_node"), requests[-1]
@@ -336,9 +366,7 @@ def mixed(host, client, standin, root, state, env, url, seen, seen_lock, servers
     daemon.peers = [HOST_NPUB]
     both = Process([*client_base, "--timeout", "1500", "--fips-control", control], env)
     children.append(both)
-    both.wait("client: FIPS peer ready")
     both.wait(f"client: connecting via FIPS to {host_node[:12]}... (the host's embedded node)")
-    assert not any("asking the host for its own node" in line for line in both.lines), both.lines
     assert not any(f"connecting via FIPS to {HOST_NPUB[:12]}" in line for line in both.lines), both.lines
     both.stop()
     eh.stop()
@@ -425,8 +453,8 @@ def rendezvous(host, client, helper, root, state, env, relay, url, seen, seen_lo
                    "--socket-signer", str(root / "client.sock"), *stun_args]
     if abi >= 5:
         # A relay that cannot carry the rendezvous (no NIP-40 in its NIP-11
-        # document): both sides say so at once, and name what a relay needs,
-        # instead of a connect timing out later (md-yqcl.14).
+        # document): the host stays degraded and the client exits, both with
+        # an actionable diagnostic instead of a connect timeout.
         plain = Relay()
         servers.append(plain)
         threads.append(threading.Thread(target=plain.serve_forever))
@@ -436,13 +464,22 @@ def rendezvous(host, client, helper, root, state, env, relay, url, seen, seen_lo
         # (Node state of their own: these two starts are not the installs the
         # sessions below belong to.)
         apart = dict(env, XDG_STATE_HOME=str(root / "state-plain-relay"))
-        for command, text in ((swap([host, *base, *stun_args]), "cannot be found by clients"),
-                              (swap(client_args), "cannot meet the host's node")):
-            lost = subprocess.run(command, env=apart, capture_output=True, text=True, timeout=30)
-            out = lost.stdout + lost.stderr
-            assert lost.returncode != 0 and text in out, (command, out)
-            assert "none of the 1 configured relay can carry the node rendezvous" in out and "NIP-40" in out, out
-            assert "sending session request" not in out and "waiting for session requests" not in out, out
+        degraded = Process(swap([host, *base, *stun_args]), apart)
+        children.append(degraded)
+        degraded.wait("embedded FIPS rendezvous degraded; correct relay configuration and restart")
+        degraded.wait("none of the 1 configured relay can carry the node rendezvous")
+        assert any("NIP-40" in line for line in degraded.lines), degraded.lines
+        assert degraded.p.poll() is None
+        assert not any("host: listening on" in line for line in degraded.lines), degraded.lines
+        degraded.stop()
+        lost = subprocess.run(swap(client_args), env=apart, capture_output=True, text=True, timeout=30)
+        out = lost.stdout + lost.stderr
+        assert lost.returncode != 0 and "cannot meet the host's node" in out, out
+        assert "none of the 1 configured relay can carry the node rendezvous" in out and "NIP-40" in out, out
+        # Rendezvous eligibility can resolve while signaling is in flight. A
+        # failed local node must never produce a usable stream or direct fallback.
+        assert "client: receiving stream" not in out, out
+        assert not re.search(r"^client: connecting to \S+:[0-9]+\.\.\.$", out, re.MULTILINE), out
         assert not (state / "metadesk").exists()
         # A configuration file may list peers too, so there a relay that
         # cannot carry the rendezvous is a warning, not the end.
@@ -458,7 +495,7 @@ def rendezvous(host, client, helper, root, state, env, relay, url, seen, seen_lo
         assert any("WARNING: embedded FIPS node has no relay rendezvous (only the peers --fips-config lists)" in line
                    for line in custom.lines), custom.lines
         custom.stop()
-        print("PASS: with a relay that cannot carry the rendezvous, host and client stop at once and say what a relay needs")
+        print("PASS: an unsuitable rendezvous relay gives host and client an actionable diagnostic, without fallback")
     else:
         print(f"SKIP: rendezvous health needs libfipsnode ABI 5 (this build: {abi})")
 
@@ -470,12 +507,23 @@ def rendezvous(host, client, helper, root, state, env, relay, url, seen, seen_lo
         assert any("host: FIPS node rendezvous: on 1 of 1 relay, address advert accepted" in line for line in hp.lines), hp.lines
     assert any("host: FIPS mode auto: embedded node (no FIPS daemon answers on " in line for line in hp.lines), hp.lines
     assert any("meets each session's client node over the relays" in line for line in hp.lines)
-    cp = Process(client_args, env)
+    with relay.lock:
+        relay.hold_client_accept = True
+    cp = Process(client_args, dict(env, MD_LOG_LEVEL="debug"))
     children.append(cp)
+    # Release the acceptance only after the client FIPS runtime saw the
+    # host's offer. Old libraries refuse it; that still opens the barrier so
+    # the regression checks recovery rather than a withheld acceptance.
+    with cp.changed:
+        assert cp.changed.wait_for(
+            lambda: any("offer held pending runtime admission" in line or
+                        "offers from non-traversal peers refused" in line for line in cp.lines) or
+                    cp.p.poll() is not None, timeout=25), cp.lines
+        assert not any("admitted node" in line for line in cp.lines), cp.lines
+    relay.release_client_accept()
+    cp.wait("replaying deferred traversal offer after runtime admission")
     cp.wait("client: receiving stream")
     hp.wait("host: streaming to client #1")
-    if abi >= 5:
-        assert any("client: FIPS node rendezvous: on 1 of 1 relay, address advert accepted" in line for line in cp.lines), cp.lines
     assert any("client: FIPS mode auto: embedded node (no FIPS daemon answers on " in line for line in cp.lines), cp.lines
     client_node = node_of(cp, "client")
     assert len({host_node, client_node, HOST_NPUB}) == 3
@@ -487,8 +535,8 @@ def rendezvous(host, client, helper, root, state, env, relay, url, seen, seen_lo
                  for line in hp.lines if "accepted connection from " in line]
     assert connected == [client_node], connected
     assert len(stun.clients) >= 2, stun.clients
-    print("PASS: two nodes with no peer configuration meet over the relay once the sealed "
-          "request and acceptance name them, and stream over pinned TLS")
+    print("PASS: the early host offer is taken only after the sealed acceptance names its node; "
+          "two embedded nodes with no preconfigured peers stream over pinned TLS")
 
     # The session ends: the host stops answering that node, and the next
     # negotiation names another.
@@ -766,6 +814,13 @@ def run(host, client, crypto, intruder, mode="static", standin=None):
             assert sum("TLS handshake complete" in line for line in hp.lines) == 2, hp.lines
             print("PASS: a node the request did not name is hung up on before any TLS handshake, "
                   "and the named client is served")
+            # Stop the embedded host with a bound client still connected, as
+            # in the shutdown incident. The finally block can reap failed
+            # fixtures, but a SIGKILL there must not count as a clean stop.
+            hp.p.send_signal(signal.SIGINT)
+            assert hp.p.wait(timeout=10) == 0, hp.lines
+            hp.wait("host: done. served 2 client(s)")
+            print("PASS: embedded host exits cleanly on SIGINT with a bound session")
             assert relay.reqs == relay.eoses
             print(f"Private relay: {relay.reqs} REQ/EOSE, {relay.oks} OK; loopback UDP between nodes; no public relays")
         finally:

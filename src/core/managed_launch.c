@@ -110,6 +110,64 @@ bool md_managed_launch_fips_valid(const MdManagedLaunch *c) {
     return (!*c->fips_mode || !strcmp(c->fips_mode, "daemon")) && !config && !stun;
 }
 
+const char *md_managed_launch_apply_fips(MdManagedLaunch *c, const char *mode,
+                                        const char *const *stun, const char *config) {
+    memset(c->fips_mode, 0, sizeof(c->fips_mode));
+    memset(c->fips_stun, 0, sizeof(c->fips_stun));
+    memset(c->fips_config, 0, sizeof(c->fips_config));
+    c->fips_stun_count = 0;
+    if (*c->route) return NULL;
+
+    if (!mode || (strcmp(mode, "daemon") && strcmp(mode, "embedded") && strcmp(mode, "auto")))
+        return "the mode is not daemon, embedded or auto";
+    if (!strcmp(mode, "daemon")) {
+        strcpy(c->fips_mode, mode);
+        return NULL;
+    }
+
+    size_t count = 0;
+    for (; stun && stun[count]; ++count)
+        if (count == MD_MANAGED_FIPS_STUN_MAX) return "there are too many STUN servers";
+    if (!config) config = "";
+    if (strlen(config) > MD_MANAGED_FIPS_PATH_MAX) return "the configuration file path is too long";
+    if (*config && count) return "a configuration file and STUN servers cannot both be set";
+    if (*config && config[0] != '/') return "the configuration file must be an absolute path";
+    if (!*config && !count && !strcmp(mode, "embedded"))
+        return "the embedded node needs a STUN server or a configuration file";
+    for (size_t i = 0; i < count; ++i) {
+        if (strlen(stun[i]) > MD_MANAGED_FIPS_URL_MAX) return "a STUN server address is too long";
+        if (!md_managed_fips_stun_valid(stun[i])) return "a STUN server is not written as stun:HOST:PORT";
+    }
+    strcpy(c->fips_mode, mode);
+    strcpy(c->fips_config, config);
+    for (size_t i = 0; i < count; ++i) strcpy(c->fips_stun[i], stun[i]);
+    c->fips_stun_count = count;
+    return NULL;
+}
+
+bool md_managed_launch_signer_failed(MdLaunchMessage msg) {
+    return msg >= MD_LAUNCH_SIGNER_RELAY_START && msg <= MD_LAUNCH_SIGNER_RELAY_REJECTED;
+}
+
+const char *md_managed_launch_status_text(MdLaunchMessage msg) {
+    switch (msg) {
+        case MD_LAUNCH_RETRYING: return "Retrying";
+        case MD_LAUNCH_ENDED: return "Video session ended";
+        case MD_LAUNCH_REVOKED: return "The host removed access";
+        case MD_LAUNCH_REFUSED: return "The host declined the connection";
+        case MD_LAUNCH_FIPS_UNAVAILABLE: return "The FIPS route is unavailable";
+        case MD_LAUNCH_SIGNER_RELAY_START: return "Could not reach the signer relays. Check the network and TLS trust.";
+        case MD_LAUNCH_SIGNER_UNVERIFIED: return "Could not verify the signer. Bring it online on the saved relays, reauthorize this client, or pair again.";
+        case MD_LAUNCH_SIGNER_KEY_CHANGED: return "The signer identity differs from the pinned account. Check the selected account.";
+        case MD_LAUNCH_SIGNER_UNANSWERED: return "A relay accepted the request, but the signer did not answer. It may be offline or listening on other relays.";
+        case MD_LAUNCH_SIGNER_REFUSED: return "The signer refused the request. Check its permissions or pair again.";
+        case MD_LAUNCH_SIGNER_NO_OK: return "No relay confirmed the signer request, and the signer did not answer.";
+        case MD_LAUNCH_SIGNER_RELAY_REJECTED: return "The signer relay rejected the request. Check relay policy or authentication.";
+        case MD_LAUNCH_VERSION_MISMATCH: return "The Manager and video client versions do not match. Install them together.";
+        default: return NULL;
+    }
+}
+
 static bool launch_valid(const MdManagedLaunch *c) {
     unsigned char ip[16];
     const uint8_t allowed = MD_CAP_VIDEO | MD_CAP_INPUT | MD_CAP_AGENT;
@@ -166,13 +224,19 @@ static bool copy_string(json_t *j, char *out, size_t cap) {
 }
 
 bool md_managed_launch_read(int fd, MdManagedLaunch *out) {
-    if (!out) return false;
+    if (!out) { errno = EINVAL; return false; }
     memset(out, 0, sizeof(*out));
     char *wire = malloc(WIRE_MAX);
     if (!wire) return false;
     ssize_t n = receive_packet(fd, wire, WIRE_MAX, 0);
     json_t *j = n > 0 ? json_loadb(wire, (size_t)n, JSON_REJECT_DUPLICATES, NULL) : NULL;
     free(wire);
+    json_t *version = json_object_get(j, "v");
+    if (json_is_integer(version) && json_integer_value(version) != MD_MANAGED_LAUNCH_VERSION) {
+        json_decref(j);
+        errno = EPROTONOSUPPORT;
+        return false;
+    }
     json_t *relays = json_object_get(j, "relays");
     json_int_t port = json_integer_value(json_object_get(j, "port"));
     out->relay_count = json_array_size(relays);
@@ -184,7 +248,7 @@ bool md_managed_launch_read(int fd, MdManagedLaunch *out) {
         out->fips_stun_count <= MD_MANAGED_FIPS_STUN_MAX &&
         copy_string(json_object_get(fips, "mode"), out->fips_mode, sizeof(out->fips_mode)) &&
         copy_string(json_object_get(fips, "config"), out->fips_config, sizeof(out->fips_config)) &&
-        json_integer_value(json_object_get(j, "v")) == MD_MANAGED_LAUNCH_VERSION &&
+        json_is_integer(version) &&
         port > 0 && port <= UINT16_MAX && out->relay_count <= MD_RELAY_TARGET_MAX &&
         copy_string(json_object_get(j, "address"), out->address, sizeof(out->address)) &&
         copy_string(json_object_get(j, "pin"), out->pin, sizeof(out->pin)) &&
@@ -198,16 +262,17 @@ bool md_managed_launch_read(int fd, MdManagedLaunch *out) {
     json_decref(j);
     if (ok && launch_valid(out)) return true;
     memset(out, 0, sizeof(*out));
+    errno = EPROTO;
     return false;
 }
 
 bool md_managed_launch_message_write(int fd, MdLaunchMessage msg) {
-    if (msg < MD_LAUNCH_RESOLVE || msg > MD_LAUNCH_RELAY_REJECTED) return false;
+    if (msg < MD_LAUNCH_RESOLVE || msg > MD_LAUNCH_SIGNER_RELAY_REJECTED) return false;
 #ifdef __linux__
     unsigned char wire[] = {MD_MANAGED_LAUNCH_VERSION, (unsigned char)msg};
     return send_packet(fd, wire, sizeof(wire));
 #else
-    _Static_assert(MD_MANAGED_LAUNCH_VERSION <= 7 && MD_LAUNCH_RELAY_REJECTED <= 31,
+    _Static_assert(MD_MANAGED_LAUNCH_VERSION <= 7 && MD_LAUNCH_SIGNER_RELAY_REJECTED <= 31,
                    "managed launch message no longer fits in one byte");
     unsigned char wire = (MD_MANAGED_LAUNCH_VERSION << 5) | (unsigned char)msg;
     ssize_t n;
@@ -230,8 +295,11 @@ int md_managed_launch_message_read(int fd, MdLaunchMessage *out, bool nonblockin
     if (n <= 0) return (int)n;
     unsigned version = wire >> 5, message = wire & 31;
 #endif
-    if (version != MD_MANAGED_LAUNCH_VERSION ||
-        message < MD_LAUNCH_RESOLVE || message > MD_LAUNCH_RELAY_REJECTED) {
+    if (version != MD_MANAGED_LAUNCH_VERSION) {
+        errno = EPROTONOSUPPORT;
+        return -1;
+    }
+    if (message < MD_LAUNCH_RESOLVE || message > MD_LAUNCH_SIGNER_RELAY_REJECTED) {
         errno = EPROTO;
         return -1;
     }

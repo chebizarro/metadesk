@@ -20,6 +20,16 @@ typedef enum {
     MD_RESOLVE_UNSAFE, MD_RESOLVE_NOT_FOUND, MD_RESOLVE_PIN_MISMATCH, MD_RESOLVE_CANCELLED
 } MdResolveResult;
 
+#define MD_IDENTITY_INPUT_MAX 8192
+#define MD_HOST_LINK_PREFIX "metadesk://connect/"
+
+/* Local only. A recognized NIP-05 name has MD_HINT_NIP05 and no key yet.
+ * Clear out after success. No input grants authority to save or connect. */
+MdResolveResult md_identity_parse(const char *input, MdIdentity *out);
+/* Accept a public nprofile (bare, nostr: or connection link), optionally
+ * requiring the connection-link form. Returns a borrowed nprofile substring. */
+const char *md_identity_profile_input(const char *input, bool link_only);
+
 /* pin, if provided, is an npub or 64-hex key. Clear out after success. */
 MdResolveResult md_identity_resolve(const char *input, const char *pin, MdIdentity *out);
 MdResolveResult md_identity_resolve_cancellable(const char *input, const char *pin, MdIdentity *out,

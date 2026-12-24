@@ -52,6 +52,7 @@ typedef struct {
      * lacking any of them does not see the tool in tools/list, and
      * tools/call returns isError naming the missing grant. */
     uint32_t            required_caps;
+    void (*result_metadata)(cJSON *result, void *userdata);
 } MdMcpTool;
 
 /* ── Caller capabilities ─────────────────────────────────────── */

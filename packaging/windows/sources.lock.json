@@ -2,8 +2,8 @@
   "nostrc": {
     "type": "git",
     "url": "https://github.com/chebizarro/nostrc.git",
-    "commit": "6f7a8d025768d497bef700fe55eea1c687dac328",
-    "tree": "a1d397b194616cf10689f60e0ae8261ca83a717e"
+    "commit": "e61df5198abef58f079a22ff1e1b5b9971879eee",
+    "tree": "a9d48f7b14e572b30d0ef4e277cdfdbe7e168b90"
   },
   "ffmpeg": {
     "type": "git",
@@ -91,6 +91,35 @@
     "type": "archive",
     "url": "https://ftp.gnu.org/gnu/libidn/libidn2-2.3.8.tar.gz",
     "sha256": "f557911bf6171621e1f72ff35f5b1825bb35b52ed45325dcdee931e5d3c0787a"
+  },
+  "libyaml-notices": {
+    "type": "git-blobs",
+    "base_url": "https://raw.githubusercontent.com/yaml/libyaml/2c891fc7a770e8ba2fec34fc6b545c672beb37e6/",
+    "git_blob_sha1": {
+      "License": "3d82c281ee8ceb45368153139f5935bd8d39c816"
+    }
+  },
+  "glib2-recipe": {
+    "type": "git-blobs",
+    "base_url": "https://raw.githubusercontent.com/msys2/MINGW-packages/8718c5b0ed6a01bf4b6fdd7b275a620586adf90b/mingw-w64-glib2/",
+    "git_blob_sha1": {
+      "PKGBUILD": "89b15d39474be6e227bc2b53be4835bfb53ecfc1",
+      "0002-disable_glib_compile_schemas_warning.patch": "63c3caf4d090e32f43f06a94599756413d0712ee",
+      "0004-disable-explicit-ms-bitfields.patch": "902c23ee8c333b33847bf3a1e3abf00038b76f4a",
+      "glib-compile-schemas.hook.in": "68b2469eea0e41ea3aad1a2c74b3c6deac292216",
+      "gio-querymodules.hook.in": "4251a41d284d652a9b2542fd0b961271b9d927c2",
+      "pyscript2exe.py": "a519fe25b3b5c2986ef95398d2a6b23480425e40"
+    }
+  },
+  "glib-2.90.1.tar.xz": {
+    "type": "file",
+    "url": "https://download.gnome.org/sources/glib/2.90/glib-2.90.1.tar.xz",
+    "sha256": "93c941aa17d5eb1d53fe838365f29a8b4e539c222a256d974ec8f30fc413e396"
+  },
+  "7e69f88480a4bf8d9653efd0310c4c25390a0c8b.patch": {
+    "type": "file",
+    "url": "https://gitlab.gnome.org/GNOME/glib/-/commit/7e69f88480a4bf8d9653efd0310c4c25390a0c8b.patch",
+    "sha256": "4902e5748c6954ed38f690f27954db96709e705ff83bbdb4ebf7392a21f65824"
   },
   "libyuv-notices": {
     "type": "git-blobs",

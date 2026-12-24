@@ -31,6 +31,14 @@
     "sha256": "603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a"
   },
   {
+    "name": "curl",
+    "version": "8.24.0",
+    "type": "archive",
+    "url": "https://curl.se/download/curl-8.24.0.tar.xz",
+    "archive": "curl.tar.xz",
+    "sha256": "fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174"
+  },
+  {
     "name": "libsodium",
     "version": "1.0.22",
     "type": "archive",
@@ -122,14 +130,14 @@
     "name": "nostrc",
     "type": "git",
     "url": "https://github.com/chebizarro/nostrc.git",
-    "commit": "6f7a8d025768d497bef700fe55eea1c687dac328",
-    "tree": "a1d397b194616cf10689f60e0ae8261ca83a717e"
+    "commit": "e61df5198abef58f079a22ff1e1b5b9971879eee",
+    "tree": "a9d48f7b14e572b30d0ef4e277cdfdbe7e168b90"
   },
   {
     "name": "nostrc-fips",
     "type": "git",
     "url": "https://github.com/chebizarro/nostrc.git",
-    "commit": "0d990723e4448b36de175f4e317ad2b772ca161d",
-    "tree": "8ec438d9e90b66ab8561e87b59f68b2a61107352"
+    "commit": "e61df5198abef58f079a22ff1e1b5b9971879eee",
+    "tree": "a9d48f7b14e572b30d0ef4e277cdfdbe7e168b90"
   }
 ]

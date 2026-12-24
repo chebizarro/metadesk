@@ -2,6 +2,18 @@
 
 ## Status
 
+CI defines a native Windows ARM64 MSYS2 compile-only job for pushes and pull
+requests. A compile result does not run the native session fixture below or
+qualify capture, FIPS routing, or the installer. The authenticated local
+[management pipe](../host-management.md#endpoint-and-peer-trust) is separate
+from FIPS control. The opt-in second-local-user gate below passed in native
+Windows testing; the hosted compile job does not run it.
+
+The pinned nostrc library includes a Windows mDNS backend. This producer
+builds nostrc with `BUILD_FIPS=OFF`, and Metadesk also excludes Windows from
+its LAN browser and exact-node LAN dial. The compile job does not exercise
+Windows mDNS.
+
 Round 2 ports metadesk master `0b5d93861e29b4926c0dbe82c7a42b812764ce50`
 on lane `md/l9-windows-build`. Native Windows host and client now build and
 print usage; the host captures a real local frame in the interactive console.
@@ -75,7 +87,7 @@ until its thread has exited, including cancellation-before-syscall races.
   mode 0600 is not Windows ACL validation. NIP-98 authorization remains available
   and its applicable private tests pass. A native test checks bearer configuration
   fails closed. No token-file validation is silently bypassed.
-- Windows FIPS control remains unsupported (`md-m1we`), unchanged by this port.
+- The original L9 port did not qualify Windows FIPS control. The later loopback transport and its limits are described below.
 - Unix fork/signal process fixtures are not Windows tests. Native framing,
   EOF, blocked/partial input shutdown, broken/stalled output, descriptor reuse
   and handle ownership are covered by dedicated Windows tests instead.
@@ -226,14 +238,14 @@ openssl        4.1.0
 
 ## Build nostrc from source
 
-Use the current packaging pin, `6f7a8d025768d497bef700fe55eea1c687dac328`,
+Use the current packaging pin, `e61df5198abef58f079a22ff1e1b5b9971879eee`,
 in a private directory. The L9 results above are historical and used a
 different revision. With nostrdb disabled, the selected targets do not need
 source submodules.
 
 ```sh
 cd /c/Users/bizarro/md-6u0a
-rev=6f7a8d025768d497bef700fe55eea1c687dac328
+rev=e61df5198abef58f079a22ff1e1b5b9971879eee
 curl -fL "https://github.com/chebizarro/nostrc/archive/$rev.tar.gz" -o nostrc.tar.gz
 mkdir nostrc
 tar -xzf nostrc.tar.gz --strip-components=1 -C nostrc
@@ -281,6 +293,25 @@ Use the corrected task-local FFmpeg runtime described in
 [Windows FFmpeg integration requirement](../../src/core/encoder-runtime.md#windows-ffmpeg-integration-requirement)
 before qualifying those tests. Do not force another encoder, submit extra
 frames, relax assertions or extend timeouts to hide this dependency bug.
+
+The ARM64 MSI build uses the private minimal LGPL FFmpeg profile, **not** the
+MSYS2 DLLs. Its staging gate checks the carried MF patch and patched source
+hash and takes `avcodec` and `avutil` from the private profile output. The
+compiled encoders are NVENC, AMF and MF (no x264 or FFmpeg OpenH264). Native
+build/test lanes should use the same corrected runtime to qualify idle capture.
+If `make` and `patch` are missing, the documented producer run extracted them
+into its own lane without installing system packages.
+
+For a Windows session START check, run the host in the interactive console
+with a private relay, a single throwaway video grant and no helper window.
+On an awake, idle desktop one DXGI frame is sufficient: confirm the client
+decodes it without another submission or flush. Compare host `frames` and
+`sent` before disconnect, both at idle and while the desktop is updating.
+An initialized DXGI capture that delivers no first frame is refused as
+`capture_no_frame`. That is not proof the display is asleep and does not
+trigger a power change or a consent prompt. The host drops the reservation
+and waits for a **new** authorized request, which can succeed after the
+display wakes. Use clients updated with the new refusal codes for this check.
 
 Export the assigned metadesk tree, including `imgui_vendor`, this port's `src`
 and `tests`, and Meson files, to `md-6u0a/metadesk`; omit `.git`, `.beads` and
@@ -332,6 +363,61 @@ and the corresponding `-Dnostrc_build_dir=.../_build`, then compiled and ran
 `-Dnostrc_root=/home/bizarro/nostrc-master`, corresponding `_build`, and `-j2`.
 Those dependency trees were read-only; L9 used no containers or live PipeWire
 resources and did not modify L10's work.
+
+## Management pipe: second local user
+
+In an isolated Windows build lane, use a disposable standard local account
+with permission to log on locally. Give it read/execute access to the standalone
+`management_win32_pipe_probe.exe` (and traversal to reach it). The probe uses
+only system DLLs so it can run under the second account in SSH session 0.
+Run Meson as the
+endpoint owner with the native runtime directories on `PATH`, as above. Set
+`MD_MANAGEMENT_TEST_LOCAL_USER` to the unqualified local account name and
+`MD_MANAGEMENT_TEST_LOCAL_PASSWORD` to its password, in the test runner's
+process environment on Windows only. Do not put the password in a script,
+command line, or logs. Clear both variables after the test and remove the
+account and any profile created for the run.
+
+```sh
+meson test -C metadesk/build-product --print-errorlogs \
+  'Windows management pipe rejects second local user'
+```
+
+Missing credentials produce an explicit Meson skip (exit 77). With credentials,
+the test starts the production management listener in a fixture, runs the same
+local pipe-open probe in owner and second-user processes, and verifies their
+process user SIDs match and differ from the listener owner's SID, respectively.
+The owner must also receive an authenticated management snapshot. The second
+user must receive Win32 error 5 (`ERROR_ACCESS_DENIED`) at `CreateFileA`, before
+any management SID handshake or request dispatch. A logon or loader failure
+is not denial evidence. No interactive desktop, profile load, or SMB access
+is requested by the test.
+
+## Windows loopback session and FIPS control
+
+For the native session gate, build `nostr_nip46_core` and `nip04` in the
+same pinned nostrc build as the other libraries, and add `-Dsigner_nip46=true`
+to the Metadesk setup. This is a test profile; the compile-only packaging
+profile does not run it. With the nostrc runtime DLL directory on `PATH`, run:
+
+```sh
+meson test -C metadesk/build-product --print-errorlogs \
+  'Windows host/client loopback recovery' 'TCP stream transport' \
+  'FIPS control socket client seam'
+```
+
+The session gate uses two disposable NIP-46 signers and a private relay, then
+observes bidirectional post-bind traffic, TCP loss and silent loss without
+closing the proxy sockets. Both binaries stay up and bind fresh sessions.
+It does not use desktop capture, input, FIPS, or the Windows management pipe.
+
+For Windows daemon control, the default endpoint is `127.0.0.1:21210`.
+`--fips-control PORT` takes the numeric `node.control.socket_path` configured
+in fipsd, not an address or hostname. The endpoint has no ACL or daemon
+authentication; the answers are routing and diagnostic hints. The normal
+account check, pinned TLS and one-use session bind remain required. The
+control test uses a fixture; a live two-daemon control readiness check without
+TUN is separate and does not establish mesh TCP delivery or native streaming.
 
 ## Interactive host capture
 
@@ -486,3 +572,35 @@ mingw-w64-clang-aarch64-xvidcore 1.3.7-5
 mingw-w64-clang-aarch64-zimg 3.0.6-3
 mingw-w64-clang-aarch64-zvbi 0.2.46-1
 ```
+
+## App-local TLS trust qualification
+
+Windows Meson configuration copies the release CA bundle to the build root
+beside the host and client executables. When collecting an app-local DLL closure
+from a reference build, **do not copy its `libmetadesk-*.dll` over the new one**.
+For MSI staging see [Windows packaging](../../packaging/windows/README.md#tls-trust).
+
+From the lane directory in CLANGARM64, build the probe and check the app-local
+DLL layout. Pass a current PEM chain (leaf first, then intermediates), captured
+from a public HTTPS service and verified offline by the probe. For example,
+capture it on the build machine using OpenSSL, not WinHTTP, Schannel or .NET:
+
+```sh
+openssl s_client -connect letsencrypt.org:443 -servername letsencrypt.org \
+  -showcerts </dev/null 2>/dev/null |
+  awk '/BEGIN CERTIFICATE/{p=1} p; /END CERTIFICATE/{p=0}' > public-chain.pem
+meson compile -C build -j2 test_win_tls_trust metadesk-host metadesk-client
+python metadesk/packaging/windows/check-tls.py build build/test_win_tls_trust.exe \
+  /clangarm64/bin/openssl.exe public-chain.pem letsencrypt.org
+```
+
+The script runs the probe from a different current directory than its
+relocated executable and DLLs, with only Windows system directories on
+`PATH` and no inherited `SSL_CERT_FILE` or `SSL_CERT_DIR`. It verifies the
+public chain using only the bundled CA file (not the Windows root store),
+then checks a hostname mismatch and missing/unrelated bundles. It also
+requires an actual WebSocket upgrade through the app-local libwebsockets
+and an HTTPS response through Metadesk's discovery client on a private
+loopback TLS fixture. Both clients must reject that fixture before HTTP
+when its cert is not trusted. This is not a live public relay, authenticated
+signer session, or installer acceptance test.

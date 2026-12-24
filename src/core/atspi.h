@@ -44,6 +44,13 @@ typedef MdA11yDelta  MdAtspiDelta;
  * The forward typedef matches libatspi's own declaration. */
 typedef struct _AtspiStateSet AtspiStateSet;
 void md_atspi_extract_states(AtspiStateSet *state_set, MdA11yNode *node);
+bool md_atspi_is_backend(const MdA11yCtx *ctx);
+bool md_atspi_wayland_session(void);
+/* Resolve the exact live ID on Wayland without desktop hit verification.
+ * Both activation APIs take activate=false for read-only diagnostics. */
+int md_atspi_wayland_click(MdA11yCtx *ctx, const char *id, bool activate);
+/* Verify a primary click at the fresh tree centre on native X11. */
+int md_atspi_resolve_click(MdA11yCtx *ctx, const char *id, int x, int y, bool activate);
 #endif
 
 #endif /* MD_ATSPI_H */

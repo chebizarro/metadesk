@@ -14,6 +14,8 @@ NSDictionary *MDApprovalCommand(NSDictionary *snapshot, NSDictionary *request, N
                                 uint32_t caps, BOOL remember, NSTimeInterval now);
 NSDictionary *MDPolicyCommand(NSDictionary *snapshot, NSDictionary *policy, NSDictionary *client,
                               uint32_t caps, BOOL remove, NSString *sessionID);
+NSDictionary *MDPublicAnnouncementCommand(NSDictionary *snapshot, BOOL enabled);
+NSDictionary *MDPrivatePresenceCommand(NSDictionary *snapshot, BOOL enabled);
 NSDictionary *MDKickCommand(NSDictionary *snapshot, NSDictionary *session);
 
 typedef void (^MDHostUpdate)(NSString *status, NSDictionary *snapshot, NSDictionary *policy,

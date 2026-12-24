@@ -73,9 +73,18 @@ the window. Standard window decorations are retained.
   are accepted; credentials,
   query parameters, fragments, whitespace, and malformed URLs are rejected.
   `ws` is visibly described as unencrypted. No relay is preselected. Use
-  **Check Relay Authentication** on a saved relay to read its NIP-11 information
-  document; “does not advertise” does not rule out a later NIP-42 challenge.
-  Checking does not establish a WebSocket session. The managed client requires
+  **Check Relay** on a saved relay to see whether it can be reached: the check
+  opens the relay's WebSocket once (with the configured-relay dial policy, no
+  reconnect) and reads its NIP-11 document from the same host, port and TLS,
+  within 10 seconds or until the window closes. A reachable relay shows neutral
+  facts: whether it asks clients to sign in (NIP-42), payment or restricted
+  posting, and whether it lists NIP-40, which a host needs to publish its
+  public announcement there. An unreachable relay shows why: name not found,
+  connection refused, network unreachable, secure connection failed, no
+  answer in time, or a server that refused the relay connection. The check
+  never subscribes, publishes, answers AUTH or uses a signer. The macOS Manager
+  offers the same check (**Check Relays**) with the same wording, from
+  `src/core/relay_check.c`. The managed client requires
   explicit `--relay` values and never falls back to the CLI default. The
   address book uses the client role's discovery, fetch and storage plans; a
   signaling route is selected separately by the video client.
@@ -131,10 +140,15 @@ the window. Standard window decorations are retained.
 - **This Computer:** when QR is enabled, the selected host role can display its
   public `nprofile` QR. Local host lifecycle controls remain separate.
 - **Video launch:** the only launch arguments are `--managed-session-fd 3`.
-  The private inherited channel carries a versioned launch configuration,
-  progress, cancellation, and outcome. The child independently restores its
-  signer from the OS credential store and verifies the selected key. Closing
-  the Manager cancels an unfinished launch; a connected video window survives.
+  The [private launch channel](stream-binding.md#local-manager-launch-protocol)
+  carries version-3 configuration, progress, controls, and outcome. The child
+  independently restores its signer from the OS credential store and verifies
+  the selected key. Closing the Manager cancels an unfinished launch; a video
+  client that has already connected survives. After a lost connection, the
+  Manager shows **Retrying** and keeps **Disconnect** available to stop retries.
+  It shows **Connected in video window** again only after a fresh bind ACK.
+  If the session ends, the Manager shows the reason when known. If the Manager
+  reports a version mismatch, install the Manager and client together.
 
 All account and file operations run on a serialized worker task, with no GTK
 objects accessed from that worker. The account controller is opened per

@@ -497,6 +497,9 @@ static int portal_screencast_open(PortalScreencast *portal, const MdCaptureConfi
         DBusMessage *resp = NULL;
         uint32_t rc = portal_wait_response(portal, req_path, md_capture_consent_timeout_ms(cfg), &resp);
         if (rc != 0 || !resp) {
+            if (rc == 1) status = MD_CAPTURE_CONSENT_REFUSED;
+            else if (rc == UINT32_MAX && portal_remaining_ms(portal, 180000) <= 0)
+                status = MD_CAPTURE_CONSENT_TIMEOUT;
             MD_LOG_I("Start failed or user cancelled (rc=%u)", rc);
             if (resp) dbus_message_unref(resp);
             goto fail;
@@ -1140,7 +1143,12 @@ static int pw_start(MdCaptureCtx *ctx) {
         }
         if (pw->paired) {
             int fd = md_portal_session_open_capture(pw->paired, &stream_node_id);
-            if (fd >= 0) pw->core = pw_context_connect_fd(pw->pw_ctx, fd, NULL, 0);
+            if (fd < 0)
+                MD_LOG_W("paired capture: no authorized PipeWire remote descriptor");
+            else if (!(pw->core = pw_context_connect_fd(pw->pw_ctx, fd, NULL, 0)))
+                MD_LOG_W("paired capture: could not connect to authorized PipeWire remote");
+            else
+                MD_LOG_I("paired capture: connected to authorized PipeWire remote (node=%u)", stream_node_id);
         }
 #endif
     } else if ((status = portal_screencast_open(&pw->portal, &ctx->config)) == 0) {
@@ -1154,7 +1162,7 @@ static int pw_start(MdCaptureCtx *ctx) {
     }
     if (!pw->core) {
         pw_cleanup_start_resources(pw);
-        return status == MD_CAPTURE_DESKTOP_LOCKED ? status : MD_CAPTURE_ERROR;
+        return status < 0 ? status : MD_CAPTURE_ERROR;
     }
 
     pw_core_add_listener(pw->core, &pw->core_listener, &core_events, pw);

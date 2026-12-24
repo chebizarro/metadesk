@@ -15,6 +15,8 @@
  */
 #include "render.h"
 #include "video_geometry.h"
+#define MD_LOG_TAG "render"
+#include "log.h"
 
 #include <SDL2/SDL.h>
 
@@ -35,12 +37,104 @@ struct MdRenderer {
     float         hidpi_scale_x; /* pixels / points (1.0 on non-HiDPI) */
     float         hidpi_scale_y;
     bool          open;          /* false after window close event  */
+    bool          manual_window;
+    MdVideoRect   auto_window;   /* last geometry observed after a fit */
+    MdVideoRect   requested_window; /* geometry may arrive in separate events */
 
     MdSdlEventCallback event_cb; /* receives every SDL event first    */
     void              *event_userdata;
 };
 
 /* ── Internal helpers ────────────────────────────────────────── */
+
+/* Some window managers cannot report decorations before the window is shown. */
+static const MdWindowBorders fallback_borders = {40, 8, 8, 8};
+
+static bool compositor_places_window(void) {
+    return SDL_strcmp(SDL_GetCurrentVideoDriver(), "wayland") == 0;
+}
+
+static int launch_display(void) {
+    /* Wayland has no global pointer position; the compositor places windows. */
+    if (compositor_places_window())
+        return 0;
+    SDL_Point p;
+    SDL_GetGlobalMouseState(&p.x, &p.y);
+    int display = SDL_GetPointDisplayIndex(&p);
+    return display >= 0 ? display : 0;
+}
+
+static MdVideoRect work_area(int display) {
+    SDL_Rect full = {0}, usable = {0};
+    if (SDL_GetDisplayBounds(display, &full) < 0) full = (SDL_Rect){0};
+    if (SDL_GetDisplayUsableBounds(display, &usable) < 0) usable = (SDL_Rect){0};
+    return md_window_work_area((MdVideoRect){full.x, full.y, full.w, full.h},
+                               (MdVideoRect){usable.x, usable.y, usable.w, usable.h});
+}
+
+static MdVideoRect window_rect(SDL_Window *window) {
+    MdVideoRect r = {0};
+    SDL_GetWindowPosition(window, &r.x, &r.y);
+    SDL_GetWindowSize(window, &r.w, &r.h);
+    return r;
+}
+
+static void fit_window(MdRenderer *r, uint32_t width, uint32_t height, int display) {
+    MdVideoRect work = work_area(display);
+    MdWindowBorders b;
+    if (SDL_GetWindowBordersSize(r->window, &b.top, &b.left, &b.bottom, &b.right) < 0)
+        b = fallback_borders;
+    MdVideoRect fit = md_window_fit(width, height, work, b);
+    MdVideoRect before = window_rect(r->window);
+    if (fit.w > 0 && fit.h > 0) {
+        if (fit.w != before.w || fit.h != before.h) {
+            SDL_SetWindowSize(r->window, fit.w, fit.h);
+            before = window_rect(r->window);
+        }
+        if (!compositor_places_window() && (fit.x != before.x || fit.y != before.y))
+            SDL_SetWindowPosition(r->window, fit.x, fit.y);
+    }
+    r->auto_window = window_rect(r->window);
+    r->requested_window = fit.w > 0 ? fit : r->auto_window;
+    if (compositor_places_window()) {
+        r->requested_window.x = r->auto_window.x;
+        r->requested_window.y = r->auto_window.y;
+    }
+    MD_LOG_I("window rect=(%d,%d %dx%d) requested=(%d,%d %dx%d) display=%d work=(%d,%d %dx%d)%s",
+             r->auto_window.x, r->auto_window.y, r->auto_window.w, r->auto_window.h,
+             fit.x, fit.y, fit.w, fit.h, display, work.x, work.y, work.w, work.h,
+             fit.w > 0 ? "" : " (no fit; window manager placement)");
+}
+
+static void update_window_size(MdRenderer *r) {
+    MdVideoRect actual = window_rect(r->window);
+    if (actual.w > 0) r->win_width = (uint32_t)actual.w;
+    if (actual.h > 0) r->win_height = (uint32_t)actual.h;
+    md_renderer_update_hidpi_scale(r);
+}
+
+static void note_window_geometry(MdRenderer *r) {
+    /* A requested move and resize can be acknowledged independently by SDL.
+     * Geometry other than those requests belongs to the user/window manager. */
+    MdVideoRect actual = window_rect(r->window);
+    if (compositor_places_window()) {
+        r->auto_window.x = actual.x;
+        r->auto_window.y = actual.y;
+        r->requested_window.x = actual.x;
+        r->requested_window.y = actual.y;
+    }
+    if (!md_window_acknowledge(&r->auto_window, r->requested_window, actual))
+        r->manual_window = true;
+}
+
+static void fit_stream_window(MdRenderer *r, uint32_t width, uint32_t height) {
+    note_window_geometry(r);
+    if (r->manual_window || (SDL_GetWindowFlags(r->window) &
+        (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED | SDL_WINDOW_FULLSCREEN))) return;
+    int display = SDL_GetWindowDisplayIndex(r->window);
+    fit_window(r, width, height, display >= 0 ? display : launch_display());
+    update_window_size(r);
+}
 
 /* (Re)create the streaming texture to match frame dimensions. */
 static int ensure_texture(MdRenderer *r, uint32_t width, uint32_t height) {
@@ -68,10 +162,7 @@ static int ensure_texture(MdRenderer *r, uint32_t width, uint32_t height) {
     r->tex_width  = width;
     r->tex_height = height;
 
-    /* Resize window to match stream resolution (first frame or resolution change) */
-    SDL_SetWindowSize(r->window, (int)width, (int)height);
-    r->win_width  = width;
-    r->win_height = height;
+    fit_stream_window(r, width, height);
 
     return 0;
 }
@@ -247,12 +338,16 @@ MdRenderer *md_renderer_create(uint32_t width, uint32_t height, const char *titl
     MdRenderer *r = calloc(1, sizeof(MdRenderer));
     if (!r) return NULL;
 
-    /* Create window — resizable, initially at the given dimensions */
+    /* Never center an oversized startup window. Fit before showing it, then
+     * refine the placement using the actual native decoration sizes. */
+    int display = launch_display();
+    MdVideoRect initial = md_window_fit(width, height, work_area(display), fallback_borders);
     r->window = SDL_CreateWindow(
         title ? title : "metadesk",
-        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-        (int)width, (int)height,
-        SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+        initial.w > 0 ? initial.x : (int)SDL_WINDOWPOS_UNDEFINED_DISPLAY(display),
+        initial.h > 0 ? initial.y : (int)SDL_WINDOWPOS_UNDEFINED_DISPLAY(display),
+        initial.w > 0 ? initial.w : 640, initial.h > 0 ? initial.h : 360,
+        SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
 
     if (!r->window) {
         fprintf(stderr, "render: SDL_CreateWindow failed: %s\n", SDL_GetError());
@@ -277,17 +372,15 @@ MdRenderer *md_renderer_create(uint32_t width, uint32_t height, const char *titl
     /* Set scaling quality to linear for smooth resize */
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
 
-    /* Query the size actually granted: the window manager may clamp the
-     * requested size to the display (macOS does), and the HiDPI scale is
-     * meaningless if computed against the size we asked for. */
-    int actual_w = 0, actual_h = 0;
-    SDL_GetWindowSize(r->window, &actual_w, &actual_h);
-    r->win_width  = actual_w > 0 ? (uint32_t)actual_w : width;
-    r->win_height = actual_h > 0 ? (uint32_t)actual_h : height;
+    SDL_ShowWindow(r->window);
+    SDL_PumpEvents();
+    /* X11 decoration extents may only be available after mapping, and
+     * Wayland may have placed the window on an output other than display 0. */
+    int mapped_display = SDL_GetWindowDisplayIndex(r->window);
+    fit_window(r, width, height,
+               compositor_places_window() && mapped_display >= 0 ? mapped_display : display);
     r->open = true;
-
-    /* Compute HiDPI scale factor: renderer pixels vs window points */
-    md_renderer_update_hidpi_scale(r);
+    update_window_size(r);
 
     return r;
 }
@@ -391,15 +484,19 @@ int md_renderer_poll_events(MdRenderer *r) {
             break;
 
         case SDL_WINDOWEVENT:
+            if (event.window.windowID != SDL_GetWindowID(r->window)) break;
             if (event.window.event == SDL_WINDOWEVENT_CLOSE) {
                 r->open = false;
                 return -1;
             }
-            if (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
-                r->win_width  = (uint32_t)event.window.data1;
-                r->win_height = (uint32_t)event.window.data2;
-                /* Recompute HiDPI scale on resize */
-                md_renderer_update_hidpi_scale(r);
+            if (event.window.event == SDL_WINDOWEVENT_MAXIMIZED ||
+                event.window.event == SDL_WINDOWEVENT_MINIMIZED)
+                r->manual_window = true;
+            if (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+                event.window.event == SDL_WINDOWEVENT_MOVED ||
+                event.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED) {
+                note_window_geometry(r);
+                update_window_size(r);
             }
             break;
 

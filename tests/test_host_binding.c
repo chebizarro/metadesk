@@ -1,26 +1,48 @@
 #include "md_socket.h"
+#include "log.h"
 /* Private loopback tests of real host admission/capture/dispatch. No desktop. */
 #define main md_host_main_not_run
 #define md_agent_tree_start test_tree_start
-#define md_agent_handle_action test_action
+#define md_agent_action_update test_action
 #define md_input_mouse_move test_move
-#define md_nostr_send_session_accept test_publish
+#define md_nostr_send_session_reply test_publish
 #define md_agent_create test_create_agent
 #define md_capture_create test_capture_create
 #define md_encoder_set_quality test_set_quality
 #define md_cond_timedwait_until test_control_wait
+#define md_stream_send_progress test_send_progress
 #include "../src/host/main.c"
 #undef main
-#undef md_nostr_send_session_accept
+#undef md_nostr_send_session_reply
 #undef md_agent_create
 #undef md_capture_create
 #undef md_encoder_set_quality
 #undef md_cond_timedwait_until
+#undef md_stream_send_progress
 #include "md_test.h"
 #include "decode.h"
 /* nostr.h's prototype was renamed by the macro above; restore the real one. */
-int md_nostr_send_session_accept(MdNostr *n, const char *client_pubkey_hex,
-                                 const char *json_payload);
+int md_nostr_send_session_reply(MdNostr *n, const char *peer, const char *json, int64_t expires_at);
+#ifdef MD_TEST_INBOX_LOOPBACK
+bool md_test_inbox_loopback;
+#endif
+
+int md_stream_send_progress(MdStream *, uint8_t, uint32_t, const uint8_t *, uint32_t);
+static bool track_slow_write;
+static int64_t longest_video_write_ms;
+int test_send_progress(MdStream *stream, uint8_t type, uint32_t seq, const uint8_t *data, uint32_t len) {
+    int64_t start = md_now_ms();
+    int rc = md_stream_send_progress(stream, type, seq, data, len);
+    if (track_slow_write && type == MD_PKT_VIDEO_FRAME) {
+        int saved = errno;
+        int64_t duration = md_now_ms() - start;
+        fprintf(stderr, "slow-link writer: frame %u rc=%d errno=%d elapsed=%lld ms\n",
+                seq, rc, rc ? saved : 0, (long long)duration);
+        if (!rc && duration > longest_video_write_ms) longest_video_write_ms = duration;
+        errno = saved;
+    }
+    return rc;
+}
 
 MdAgent *md_agent_create(const MdAgentConfig *cfg);
 static bool fail_quality, stop_control_wait;
@@ -33,13 +55,27 @@ int md_encoder_set_quality(MdEncoder *e,uint32_t w,uint32_t h,uint32_t fps,uint3
 int test_set_quality(MdEncoder *e,uint32_t w,uint32_t h,uint32_t fps,uint32_t br) {
     return fail_quality ? -1 : md_encoder_set_quality(e,w,h,fps,br);
 }
-static bool fake_output_capture, fail_output_capture;
+static bool fake_output_capture, fail_output_capture, consent_fixture;
 MdCaptureCtx *md_capture_create(const MdCaptureConfig *cfg);
-static int output_start(MdCaptureCtx *c) { c->active=true; return 0; }
+static int output_start(MdCaptureCtx *c) {
+#ifndef _WIN32
+    if (consent_fixture) {
+        puts("fixture: awaiting synthetic consent");
+        struct pollfd fd = {.fd = STDIN_FILENO, .events = POLLIN};
+        int rc = poll(&fd, 1, (int)md_capture_consent_timeout_ms(&c->config));
+        char byte = 0;
+        if (rc == 0) return MD_CAPTURE_CONSENT_TIMEOUT;
+        if (rc < 0 || read(STDIN_FILENO, &byte, 1) != 1 || byte != 'y')
+            return MD_CAPTURE_CONSENT_REFUSED;
+    }
+#endif
+    c->active = true;
+    return 0;
+}
 static int output_frame(MdCaptureCtx *c,MdFrame *f,uint32_t timeout) {
     (void)timeout; static uint8_t pixels[64*64*4]; memset(pixels,123,sizeof(pixels));
     c->width=c->height=64;
-    c->output_rect=(MdCaptureRect){!strcmp(c->config.output,"id:2") ? 640 : 0,0,640,360};
+    c->output_rect=(MdCaptureRect){c->config.output && !strcmp(c->config.output,"id:2") ? 640 : 0,0,640,360};
     *f=(MdFrame){.width=64,.height=64,.stride=256,.data=pixels,.data_size=sizeof(pixels),
         .buf_type=MD_BUF_CPU,.format=MD_PIX_CAPTURE_BGRA}; return 0;
 }
@@ -58,32 +94,69 @@ MdAgent *test_create_agent(const MdAgentConfig *cfg) {
 static unsigned tree_calls, action_calls, input_calls, publish_calls;
 static MdSessionAccept published;
 static MdSessionReject rejected;
-static unsigned reject_calls;
+static atomic_uint reject_calls;
 /* Records the acceptance; with a real bridge (relay fixture) also publishes. */
-int test_publish(MdNostr *n, const char *peer, const char *json) {
+int test_publish(MdNostr *n, const char *peer, const char *json, int64_t expires_at) {
+    MdSessionPending pending;
+    if (md_session_pending_from_json(json, &pending) == 0)
+        return n ? md_nostr_send_session_reply(n, peer, json, expires_at) : 0;
     if (md_session_reject_from_json(json, &rejected) == 0) {
         reject_calls++;
     } else {
         publish_calls++;
         MD_CHECK(md_session_accept_from_json(json, &published) == 0);
     }
-    return n ? md_nostr_send_session_accept(n, peer, json) : 0;
+    return n ? md_nostr_send_session_reply(n, peer, json, expires_at) : 0;
 }
 int md_host_account_cli(int argc, char **argv) { (void)argc; (void)argv; return -1; }
 int md_host_access_cli(int argc, char **argv) { (void)argc; (void)argv; return -1; }
 MdAgentTreeJob *test_tree_start(MdAgent *a) {
     (void)a; tree_calls++; return NULL;
 }
-int test_action(MdAgent *a, MdStream *s, uint32_t *seq,
-                const uint8_t *p, uint32_t n) {
-    (void)a; (void)s; (void)seq; (void)p; (void)n; action_calls++; return 0;
+int test_action(MdAgent *a, const uint8_t *p, uint32_t n, char **update, bool *is_delta) {
+    (void)a; (void)p; (void)n; action_calls++; *update = NULL; *is_delta = false; return 0;
 }
 static int move_x, move_y;
 int test_move(MdInput *i, int x, int y) {
-    (void)i; move_x = x; move_y = y; input_calls++; return 0;
+    move_x = x; move_y = y; input_calls++;
+    return i && i->vtable && i->vtable->mouse_move ? i->vtable->mouse_move(i, x, y) : 0;
 }
 
 typedef struct { MdStream *peer, *host; } Pair;
+typedef struct {
+    int events[128];
+    unsigned len;
+    bool fail_repeat;
+} InputRecording;
+enum { REC_MOVE = 1000, REC_DOWN, REC_UP, REC_KEY_DOWN = 2000, REC_KEY_UP = 3000,
+       REC_REPEAT = 4000 };
+static int record_input(MdInput *input, int value) {
+    InputRecording *r = input->backend_data;
+    if (r && r->len < sizeof(r->events) / sizeof(r->events[0]))
+        r->events[r->len++] = value;
+    return 0;
+}
+static int record_move(MdInput *input, int x, int y) {
+    (void)x; (void)y;
+    return record_input(input, REC_MOVE);
+}
+static int record_button(MdInput *input, int button, int down) {
+    MD_CHECK(button == MD_MOUSE_LEFT);
+    return record_input(input, down ? REC_DOWN : REC_UP);
+}
+static int record_key(MdInput *input, uint32_t sym, int down) {
+    return record_input(input, (down ? REC_KEY_DOWN : REC_KEY_UP) + sym);
+}
+static int record_repeat(MdInput *input, uint32_t sym) {
+    InputRecording *r = input->backend_data;
+    return r->fail_repeat ? -1 : record_input(input, REC_REPEAT + sym);
+}
+static const MdInputBackend record_backend = {
+    .mouse_move = record_move, .mouse_button = record_button, .key_event = record_key,
+    .key_repeat = record_repeat,
+};
+static MdInput empty_input; /* layout-only tests intercept MOVE above */
+
 static Pair pair(void) {
     MdStreamServer *srv = md_stream_server_create("::1", 0);
     MD_CHECK(srv);
@@ -129,10 +202,10 @@ static void ack(Pair p, uint32_t caps) {
     free(payload);
 }
 static void closed(Pair p) {
-    MD_CHECK(!md_stream_is_connected(p.host));
     MdPacketHeader hdr;
     uint8_t *payload = NULL;
     MD_CHECK(md_stream_recv(p.peer, &hdr, &payload, 1000) < 0);
+    MD_CHECK(!md_stream_is_connected(p.host));
     free(payload);
 }
 /* The frame the client tags its input with (md-383x): TEST_FRAME_W x
@@ -142,7 +215,7 @@ static void closed(Pair p) {
 static const uint32_t test_pkt_seq = 1;
 static HostCtx context(MdSession *s) {
     HostCtx ctx = { .pending_req = {.stream_tls = true}, .tls_cert_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .session = s, .agent = (MdAgent *)(uintptr_t)1,
-                    .input = (MdInput *)(uintptr_t)1 };
+                    .input = &empty_input };
     host_capture_sync_init(&ctx.sync, NULL, NULL, NULL, &test_pkt_seq,
                            TEST_FRAME_W, TEST_FRAME_H, NULL);
     host_capture_sync_packet_sent(&ctx.sync,
@@ -240,17 +313,222 @@ static void test_candidate_and_second_client(void) {
     MD_CHECK(host_bind_candidate(&ctx, second.host) < 0);
     closed(second);
     MD_CHECK(ctx.client == first.host && md_stream_has_capability(first.host, MD_CAP_VIDEO));
+    MD_CHECK(host_start_writer(&ctx, first.host) == 0);
     MdPacketHeader ping = { .type = MD_PKT_PING };
     handle_client_packet(&ctx, &ping, NULL);
     MdPacketHeader pong; uint8_t *data = NULL;
     MD_CHECK(md_stream_recv(first.peer, &pong, &data, 1000) == 0 && pong.type == MD_PKT_PONG);
     free(data); destroy_pair(second);
-    ctx.client = NULL; destroy_pair(first);
+    host_stop_writer(&ctx, first.host); destroy_pair(first);
     Pair replay = pair(); send_proof(replay, &acc);
     MD_CHECK(host_bind_candidate(&ctx, replay.host) < 0);
     closed(replay); destroy_pair(replay);
     pthread_mutex_destroy(&ctx.client_mu);
 }
+static void dispatch_input(HostCtx *ctx, uint8_t kind, uint8_t button,
+                           int16_t x, const char *key, bool stale) {
+    uint8_t buf[MD_INPUT_EVENT_MAX_LEN];
+    MdPacketHeader hdr = {.type = MD_PKT_INPUT};
+    hdr.payload_len = md_input_event_pack(buf, sizeof(buf), kind, button, x, 10,
+        key, key ? (uint16_t)strlen(key) : 0, TEST_FRAME_W, TEST_FRAME_H, stale ? 3 : 0);
+    MD_CHECK(hdr.payload_len > 0);
+    handle_client_packet(ctx, &hdr, buf);
+}
+static void hold_input(HostCtx *ctx) {
+    dispatch_input(ctx, MD_INPUT_EV_KEY_DOWN, 0, 0, "lshift", false);
+    dispatch_input(ctx, MD_INPUT_EV_BUTTON_DOWN, 1, 10, NULL, false);
+}
+static void repeat_input(HostCtx *ctx) {
+    dispatch_input(ctx, MD_INPUT_EV_KEY_REPEAT, 0, 0, "-", false);
+}
+static void hold_repeating_input(HostCtx *ctx) {
+    hold_input(ctx);
+    dispatch_input(ctx, MD_INPUT_EV_KEY_DOWN, 0, 0, "-", false);
+    repeat_input(ctx);
+}
+static void check_released(InputRecording *r) {
+    const int expected[] = {REC_KEY_DOWN+42, REC_MOVE, REC_DOWN, REC_KEY_DOWN+12,
+                            REC_REPEAT+12, REC_UP, REC_KEY_UP+12, REC_KEY_UP+42};
+    MD_CHECK(r->len == sizeof(expected) / sizeof(*expected) &&
+             !memcmp(r->events, expected, sizeof(expected)));
+}
+
+static void test_input_edges(void) {
+    for (unsigned cause = 0; cause < 4; cause++) {
+        MdSession s;
+        MdSessionAccept acc = reserve(&s, MD_CAP_INPUT);
+        Pair p = pair();
+        HostCtx ctx = context(&s);
+        InputRecording r = {0};
+        MdInput input = {.vtable = &record_backend, .backend_data = &r};
+        ctx.input = &input;
+        pthread_mutex_init(&ctx.client_mu, NULL);
+        pthread_mutex_init(&ctx.input_mu, NULL);
+        ctx.sync.input_mu = &ctx.input_mu;
+        send_proof(p, &acc);
+        MD_CHECK(host_bind_candidate(&ctx, p.host) == 0);
+        ack(p, MD_CAP_INPUT);
+        ctx.client = p.host;
+        /* The old viewer gets exactly one click and stray edges are ignored. */
+        hold_repeating_input(&ctx);
+        MD_CHECK(r.len == 0);
+        dispatch_input(&ctx, MD_INPUT_EV_BUTTON, 1, 10, NULL, false);
+        dispatch_input(&ctx, MD_INPUT_EV_KEY, 0, 0, "-", false);
+        const int legacy[] = {REC_MOVE, REC_DOWN, REC_UP, REC_KEY_DOWN+12, REC_KEY_UP+12};
+        MD_CHECK(r.len == 5 && !memcmp(r.events, legacy, sizeof(legacy)));
+
+        ctx.input_edges = true;
+        r.len = 0;
+        hold_input(&ctx);
+        hold_input(&ctx); /* duplicate down must not re-inject or move */
+        dispatch_input(&ctx, MD_INPUT_EV_MOVE, 0, 20, NULL, false);
+        dispatch_input(&ctx, MD_INPUT_EV_MOVE, 0, 30, NULL, false);
+        dispatch_input(&ctx, MD_INPUT_EV_BUTTON_UP, 1, 40, NULL, true);
+        dispatch_input(&ctx, MD_INPUT_EV_BUTTON_UP, 1, 40, NULL, false);
+        dispatch_input(&ctx, MD_INPUT_EV_KEY_UP, 0, 0, "lshift", true);
+        const int drag[] = {REC_KEY_DOWN+42, REC_MOVE, REC_DOWN, REC_MOVE,
+                            REC_MOVE, REC_UP, REC_KEY_UP+42};
+        MD_CHECK(r.len == 7 && !memcmp(r.events, drag, sizeof(drag)));
+
+        r.len = 0;
+        repeat_input(&ctx); /* orphan */
+        dispatch_input(&ctx, MD_INPUT_EV_KEY_DOWN, 0, 0, "-", false);
+        repeat_input(&ctx);
+        dispatch_input(&ctx, MD_INPUT_EV_KEY_UP, 0, 0, "-", false);
+        repeat_input(&ctx); /* late repeat cannot resurrect a released key */
+        const int repeated[] = {REC_KEY_DOWN+12, REC_REPEAT+12, REC_KEY_UP+12};
+        MD_CHECK(r.len == 3 && !memcmp(r.events, repeated, sizeof(repeated)));
+
+        r.len = 0;
+        hold_repeating_input(&ctx);
+        dispatch_input(&ctx, MD_INPUT_EV_KEY_REPEAT, 0, 0, "shift", false);
+        dispatch_input(&ctx, MD_INPUT_EV_KEY_REPEAT, 1, 0, "-", false);
+        MdPacketHeader hdr; uint8_t *payload = NULL;
+        if (cause == 0) {
+            md_stream_close(p.peer);
+            MD_CHECK(md_stream_recv(p.host, &hdr, &payload, 1000) < 0);
+        } else if (cause == 1) {
+            g_running = 0; /* shutdown exits the serve loop with the socket still live */
+        } else if (cause == 2) {
+            MD_CHECK(md_stream_start_liveness(p.host) == 0);
+            MD_CHECK(md_stream_recv(p.host, &hdr, &payload, MD_SESSION_SILENCE_MS + 2000) < 0);
+            MD_CHECK(md_stream_silence_expired(p.host));
+        } else {
+            r.fail_repeat = true;
+            repeat_input(&ctx);
+            MD_CHECK(!md_stream_is_connected(p.host));
+            check_released(&r); /* release before the serve loop finishes */
+        }
+        free(payload);
+        host_finish_client(&ctx, p.host);
+        check_released(&r);
+        MD_CHECK(!input.held_buttons[0] && !input.held_key_count);
+        g_running = 1;
+        md_stream_destroy(p.peer);
+        pthread_mutex_destroy(&ctx.input_mu);
+        pthread_mutex_destroy(&ctx.client_mu);
+    }
+}
+
+static uint32_t input_fixture_grant(const void *mask, const char *peer) {
+    (void)peer;
+    return *(const uint32_t *)mask;
+}
+
+static void test_input_grant_teardown(void) {
+    for (unsigned scenario = 0; scenario < 3; scenario++) {
+        const bool end = scenario == 1, defer_watch = scenario == 2;
+        uint32_t mask = MD_CAP_VIDEO | MD_CAP_INPUT;
+        MdNostrAclView policy = {.version = 1, .loaded = true, .policy = &mask,
+                                .grant = input_fixture_grant};
+        MdHostAccess access;
+        MD_CHECK(!md_host_access_init(&access));
+        md_host_access_project(&policy, &access);
+        MdSession s;
+        md_session_init(&s);
+        HostCtx ctx = context(&s);
+        ctx.access = &access;
+        ctx.input_edges = true;
+        InputRecording r = {0};
+        MdInput input = {.vtable = &record_backend, .backend_data = &r};
+        ctx.input = &input;
+        pthread_mutex_init(&ctx.client_mu, NULL);
+        pthread_mutex_init(&ctx.input_mu, NULL);
+        ctx.sync.input_mu = &ctx.input_mu;
+        const char *peer = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        MdSessionRequest *req = &ctx.pending_req;
+        req->capabilities = mask;
+        req->live_grants = true;
+        MD_CHECK(!md_session_request_prepare(req, time(NULL), 30));
+        MD_CHECK(md_host_access_auto(&access, peer, req, mask, time(NULL)) == MD_HOST_ADMISSION_RESERVED);
+        MD_CHECK(!md_session_request(&s, peer, mask, MD_TREE_FORMAT_COMPACT));
+        MD_CHECK(!md_session_accept(&s, "negotiated-id", mask));
+        MdSessionAccept acc;
+        MD_CHECK(md_host_access_prepare(&access, req->request_id, &s, &acc, true));
+        char *proof = md_session_bind_to_json(&acc);
+        MD_CHECK(proof && md_host_access_bound(&access, req->request_id, &s,
+                    (uint8_t *)proof, strlen(proof), true, UINT64_MAX));
+        free(proof);
+        /* Fixture transport has already exchanged a bind/ACK for the same
+         * ceiling; access above is a remembered, bound live-grants slot. */
+        MdSession fixture_session;
+        MdSessionAccept fixture_acc = reserve(&fixture_session, mask);
+        Pair p = pair();
+        send_proof(p, &fixture_acc);
+        MD_CHECK(!md_stream_accept_binding(p.host, &fixture_session));
+        ack(p, mask);
+        ctx.policy_stream = p.host;
+        MdPacketHeader hdr; uint8_t *payload = NULL;
+        if (!defer_watch) {
+            ctx.sync.packet_seq = &ctx.video_seq_end;
+            MD_CHECK(!pthread_create(&ctx.policy_thread, NULL, host_watch_connection_policy, &ctx));
+            MD_CHECK(!host_start_writer(&ctx, p.host));
+            uint8_t video[] = {0, 0, 0, 1, 0x65};
+            MdEncodedPacket frame = {.data = video, .size = sizeof(video), .is_key = true,
+                  .tag = host_frame_tag(ctx.control_epoch, host_capture_sync_frame_tag(&ctx.sync))};
+            on_encoded(&frame, &ctx);
+            MD_CHECK(!md_stream_recv(p.peer, &hdr, &payload, 1000) && hdr.type == MD_PKT_VIDEO_FRAME);
+            free(payload); payload = NULL;
+        } else {
+            ctx.client = p.host;
+        }
+        hold_repeating_input(&ctx);
+        mask = end ? 0 : MD_CAP_VIDEO;
+        policy.version++;
+        md_host_access_project(&policy, &access);
+        if (defer_watch) {
+            /* Isolate the authorization gate: the repeatable key is still held. */
+            MD_CHECK(input.held_key_count == 2 && r.len == 5);
+            repeat_input(&ctx);
+            MD_CHECK(input.held_key_count == 2 && r.len == 5);
+            ctx.sync.packet_seq = &ctx.video_seq_end;
+            MD_CHECK(!pthread_create(&ctx.policy_thread, NULL, host_watch_connection_policy, &ctx));
+            MD_CHECK(!host_start_writer(&ctx, p.host));
+        }
+        MD_CHECK(!md_stream_recv(p.peer, &hdr, &payload, 1000) && hdr.type == MD_PKT_SESSION_STATE);
+        cJSON *state = cJSON_ParseWithLength((const char *)payload, hdr.payload_len);
+        MdSessionGrants grants = {0, MD_CAP_VIDEO | MD_CAP_INPUT};
+        MD_CHECK(md_session_grants_receive(state, true, s.session_id, &grants) ==
+                 (end ? MD_GRANTS_REVOKED : MD_GRANTS_REDUCED));
+        cJSON_Delete(state);
+        free(payload);
+        pthread_mutex_lock(&ctx.input_mu);
+        check_released(&r);
+        MD_CHECK(!input.held_buttons[0] && !input.held_key_count);
+        pthread_mutex_unlock(&ctx.input_mu);
+        if (!end) {
+            hold_repeating_input(&ctx); /* in-flight after narrowing, not injected */
+            MD_CHECK(md_stream_is_connected(p.host));
+        }
+        host_finish_client(&ctx, p.host);
+        check_released(&r);
+        md_stream_destroy(p.peer);
+        pthread_mutex_destroy(&ctx.input_mu);
+        pthread_mutex_destroy(&ctx.client_mu);
+        md_host_access_destroy(&access);
+    }
+}
+
 static void test_unbound_dispatch(void) {
     for (unsigned action = 0; action < 2; action++) {
         MdSession s; reserve(&s, MD_CAP_VIDEO | MD_CAP_AGENT | MD_CAP_INPUT);
@@ -301,7 +579,7 @@ static void test_bad_proofs(void) {
     closed(wrong); destroy_pair(wrong);
 }
 static void test_denied_capabilities(void) {
-    for (unsigned action = 0; action < 2; action++) {
+    for (unsigned action = 0; action < 3; action++) {
         MdSession s;
         MdSessionAccept acc = reserve(&s, MD_CAP_AGENT); /* No video/input. */
         HostCtx ctx = context(&s);
@@ -316,9 +594,10 @@ static void test_denied_capabilities(void) {
         unsigned trees = tree_calls; host_send_initial_tree(&ctx);
         MD_CHECK(tree_calls == trees + 1);
         uint8_t input[MD_INPUT_EVENT_HDR_LEN + MD_INPUT_EVENT_TAG_LEN];
-        MD_CHECK(md_input_event_pack(input, sizeof(input), MD_INPUT_EV_MOVE, 0, 12, 34,
+        MD_CHECK(md_input_event_pack(input, sizeof(input),
+                                     action == 2 ? MD_INPUT_EV_BUTTON_DOWN : MD_INPUT_EV_MOVE, 1, 12, 34,
                                      NULL, 0, TEST_FRAME_W, TEST_FRAME_H, 0));
-        MdPacketHeader hdr = { .type = action ? MD_PKT_ACTION : MD_PKT_INPUT,
+        MdPacketHeader hdr = { .type = action == 1 ? MD_PKT_ACTION : MD_PKT_INPUT,
                                .payload_len = sizeof(input) };
         unsigned moves = input_calls, actions = action_calls;
         handle_client_packet(&ctx, &hdr, input);
@@ -333,15 +612,17 @@ static void test_denied_capabilities(void) {
     ctx.client = p.host;
     unsigned trees = tree_calls; host_send_initial_tree(&ctx); MD_CHECK(tree_calls == trees);
     MD_CHECK(pthread_mutex_init(&ctx.client_mu, NULL) == 0);
-    uint8_t byte = 42; MdEncodedPacket frame = { .data = &byte, .size = 1 };
+    MD_CHECK(host_start_writer(&ctx, p.host) == 0);
+    uint8_t byte = 42; MdEncodedPacket frame = { .data = &byte, .size = 1, .is_key = true };
     on_encoded(&frame, &ctx);
     MdPacketHeader video; uint8_t *payload = NULL;
     MD_CHECK(md_stream_recv(p.peer, &video, &payload, 1000) == 0);
     MD_CHECK(video.type == MD_PKT_VIDEO_FRAME && video.payload_len == 1 && payload[0] == byte);
     free(payload);
-    pthread_mutex_destroy(&ctx.client_mu);
     MdPacketHeader hdr = { .type = MD_PKT_SESSION_INFO }; /* Duplicate bind. */
-    handle_client_packet(&ctx, &hdr, NULL); closed(p); destroy_pair(p);
+    handle_client_packet(&ctx, &hdr, NULL); closed(p);
+    host_stop_writer(&ctx, p.host); destroy_pair(p);
+    pthread_mutex_destroy(&ctx.client_mu);
     acc = reserve(&s, MD_CAP_INPUT); p = pair(); send_proof(p, &acc);
     ctx = context(&s);
     MD_CHECK(host_bind_candidate(&ctx, p.host) == 0); ack(p, MD_CAP_INPUT);
@@ -358,6 +639,129 @@ static void *attended_tls_accept(void *data) {
     return NULL;
 }
 
+static Pair pinned_pair(void) {
+    MdStreamTlsConfig tls = {.enabled = true};
+    MdStreamServer *server = md_stream_server_create_tls("::1", 0, &tls);
+    char pin[65];
+    if (!server || md_stream_server_tls_fingerprint(server, pin)) abort();
+    AttendedTlsAccept accept = {.server = server};
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, attended_tls_accept, &accept)) abort();
+    tls.cert_sha256 = pin;
+    MdStream *peer = md_stream_connect_tls("::1", md_stream_server_port(server), 5000, &tls);
+    pthread_join(thread, NULL);
+    md_stream_server_destroy(server);
+    if (!peer || !accept.stream || !md_stream_is_tls(peer)) abort();
+    return (Pair){peer, accept.stream};
+}
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool want_write;
+} WriteBarrier;
+
+static void write_barrier_log(MdLogLevel level, const char *tag, const char *msg, void *arg) {
+    (void)level;
+    WriteBarrier *b = arg;
+    if (strcmp(tag, "stream") || strcmp(msg, "TLS write waiting (WANT_WRITE)")) return;
+    pthread_mutex_lock(&b->mu);
+    b->want_write = true;
+    pthread_cond_signal(&b->cv);
+    pthread_mutex_unlock(&b->mu);
+}
+
+static void *saturate_video(void *arg) {
+    HostCtx *ctx = arg;
+    uint8_t *video = calloc(1, MD_STREAM_MAX_PAYLOAD);
+    if (!video) abort();
+    MdEncodedPacket pkt = {.data = video, .size = MD_STREAM_MAX_PAYLOAD, .is_key = true};
+    on_encoded(&pkt, ctx);
+    free(video);
+    return NULL;
+}
+
+static void test_saturated_send(void) {
+    MdSession s;
+    MdSessionAccept acc = reserve(&s, MD_CAP_VIDEO);
+    Pair p = pinned_pair();
+    HostCtx ctx = context(&s);
+    if (pthread_mutex_init(&ctx.client_mu, NULL)) abort();
+    send_proof(p, &acc);
+    if (md_test_failures || host_bind_candidate(&ctx, p.host)) abort();
+    ack(p, MD_CAP_VIDEO);
+    if (md_test_failures) abort();
+    if (host_start_writer(&ctx, p.host)) abort();
+    int small = 32768;
+    if (md_socket_setopt(md_stream_get_fd(p.host), SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) ||
+        md_socket_setopt(md_stream_get_fd(p.peer), SOL_SOCKET, SO_RCVBUF, &small, sizeof(small))) abort();
+
+    WriteBarrier b = {.mu = PTHREAD_MUTEX_INITIALIZER};
+    if (md_cond_init_monotonic(&b.cv)) abort();
+    md_log_set_level(MD_LOG_DEBUG);
+    md_log_set_sink(write_barrier_log, &b);
+    pthread_t producer;
+    if (pthread_create(&producer, NULL, saturate_video, &ctx)) abort();
+    pthread_join(producer, NULL); /* enqueue must return even without a reader */
+    pthread_mutex_lock(&b.mu);
+    uint64_t deadline = md_monotonic_ns() + 5000000000ULL;
+    while (!b.want_write) {
+        if (md_cond_timedwait_until(&b.cv, &b.mu, deadline)) {
+            fprintf(stderr, "fixture did not observe WANT_WRITE\n");
+            abort();
+        }
+    }
+    pthread_mutex_unlock(&b.mu);
+    /* No FIN/RST and no reader since the ACK. Inbound I/O must wake on
+     * write failure alone, before either peer is torn down by the fixture. */
+    int locked = pthread_mutex_trylock(&ctx.client_mu);
+    if (!locked) pthread_mutex_unlock(&ctx.client_mu);
+    fprintf(stderr, "WANT_WRITE proven; client_mu %s\n", locked == EBUSY ? "held" : "available");
+    MD_CHECK(locked == 0);
+    /* While one frame is in flight, fill the video FIFO with deltas, then
+     * overflow it. Do not count any of these as sent; require a new IDR. */
+    atomic_store(&ctx.sync.keyframe_req, false);
+    uint8_t byte = 1;
+    MdEncodedPacket delta = {.data = &byte, .size = 1};
+    for (unsigned i = 0; i < HOST_VIDEO_PACKETS + 2; i++) on_encoded(&delta, &ctx);
+    pthread_mutex_lock(&ctx.client_mu);
+    MD_CHECK(!ctx.writer.video.count && ctx.writer.awaiting_idr);
+    MD_CHECK(atomic_load(&ctx.sync.keyframe_req) && !ctx.frames_sent && ctx.pkt_seq == 1);
+    pthread_mutex_unlock(&ctx.client_mu);
+    MdPacketHeader hdr;
+    uint8_t *body = NULL;
+    MD_CHECK(md_stream_recv(p.host, &hdr, &body, 5000) < 0);
+    MD_CHECK(!body && !md_stream_is_connected(p.host) && md_stream_is_connected(p.peer));
+    host_finish_client(&ctx, p.host);
+    MD_CHECK(!ctx.client && !ctx.frames_sent && s.state == MD_SESSION_IDLE && !s.stream_token[0]);
+    md_stream_destroy(p.peer);
+    md_log_set_sink(NULL, NULL);
+    md_log_set_level(MD_LOG_INFO);
+    pthread_cond_destroy(&b.cv);
+    pthread_mutex_destroy(&b.mu);
+
+    MdSessionAccept fresh = reserve(&s, MD_CAP_VIDEO);
+    MD_CHECK(strcmp(fresh.stream_token, acc.stream_token));
+    Pair stale = pinned_pair(); send_proof(stale, &acc);
+    MD_CHECK(host_bind_candidate(&ctx, stale.host) < 0);
+    closed(stale); destroy_pair(stale);
+    p = pinned_pair(); send_proof(p, &fresh);
+    MD_CHECK(host_bind_candidate(&ctx, p.host) == 0);
+    ack(p, MD_CAP_VIDEO);
+    MD_CHECK(host_start_writer(&ctx, p.host) == 0);
+    uint8_t video[] = {0, 0, 0, 1, 0x65};
+    MdEncodedPacket idr = {.data = video, .size = sizeof(video), .is_key = true,
+        .tag = host_frame_tag(ctx.control_epoch, host_capture_sync_frame_tag(&ctx.sync))};
+    on_encoded(&idr, &ctx);
+    body = NULL;
+    MD_CHECK(md_stream_recv(p.peer, &hdr, &body, 1000) == 0 && hdr.type == MD_PKT_VIDEO_FRAME &&
+             hdr.sequence == 0 && hdr.payload_len == sizeof(video) && body && !memcmp(body, video, sizeof(video)));
+    free(body);
+    host_finish_client(&ctx, p.host);
+    md_stream_destroy(p.peer);
+    pthread_mutex_destroy(&ctx.client_mu);
+}
+
 /* Exercise the real human-grant branch with the listener's actual certificate,
  * then bind and tear down pinned TLS through both revocation paths. No desktop,
  * relay, fabricated fingerprint or token-before-pin shortcut in this case. */
@@ -366,20 +770,26 @@ static void test_attended_tls_revocation(void) {
         MdHostAccess access;
         MD_CHECK(md_host_access_init(&access) == 0);
         MdSession session; md_session_init(&session);
-        HostCtx ctx = {.session = &session, .access = &access};
+        HostCtx ctx = context(&session);
+        ctx.access = &access;
+        InputRecording r = {0};
+        MdInput input = {.vtable = &record_backend, .backend_data = &r};
+        ctx.input = &input;
+        pthread_mutex_init(&ctx.input_mu, NULL);
+        ctx.sync.input_mu = &ctx.input_mu;
         pthread_mutex_init(&ctx.client_mu, NULL);
         ctx.session_req_ch = go_channel_create(1);
         const char *peer = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
         MdSessionRequest request = {.capabilities = MD_CAP_VIDEO | MD_CAP_INPUT,
-                                    .tree_format = MD_TREE_FORMAT_COMPACT};
+                                    .tree_format = MD_TREE_FORMAT_COMPACT, .input_edges = true};
         MD_CHECK(md_session_request_prepare(&request, time(NULL), 60) == 0);
         MD_CHECK(md_host_access_enqueue(&access, peer, &request, time(NULL)) == 0);
         MdHostAccessSnapshot v;
         md_host_access_snapshot(&access, time(NULL), &v);
         MD_CHECK(md_host_access_decide(&access, v.generation, v.revision,
-            request.request_id, true, false, MD_CAP_VIDEO, MD_HOST_ACCESS_CAPS,
+            request.request_id, true, false, MD_CAP_VIDEO | MD_CAP_INPUT, MD_HOST_ACCESS_CAPS,
             time(NULL), NULL) == 0);
-        MD_CHECK(host_has_request(&ctx) && ctx.human_approved);
+        MD_CHECK(host_has_request(&ctx) && ctx.grant_source == MD_HOST_GRANT_ONCE);
         ctx.pending_req.stream_tls = false;
         MD_CHECK(host_accept_request(&ctx, NULL, "legacy-attended", true) < 0);
         MD_CHECK(session.state == MD_SESSION_IDLE && !session.stream_token[0]);
@@ -388,11 +798,11 @@ static void test_attended_tls_revocation(void) {
         MdStreamServer *server = md_stream_server_create_tls("::1", 0, &tls);
         MD_CHECK(server);
         MD_CHECK(md_stream_server_tls_fingerprint(server, ctx.tls_cert_sha256) == 0);
-        MD_CHECK(host_accept_request(&ctx, NULL, "negotiated-id", true) == 0);
+        MD_CHECK(host_accept_request(&ctx, NULL, "negotiated-id", false) == 0);
         MD_CHECK(host_publish_session_accept(&ctx, NULL) == 0);
         MD_CHECK(!strcmp(published.tls_cert_sha256, ctx.tls_cert_sha256));
         MD_CHECK(!strcmp(published.request_id, request.request_id));
-        MD_CHECK(published.granted == MD_CAP_VIDEO && published.stream_token[0]);
+        MD_CHECK(published.input_edges && published.granted == (MD_CAP_VIDEO | MD_CAP_INPUT) && published.stream_token[0]);
         AttendedTlsAccept accept = {.server = server};
         pthread_t thread;
         MD_CHECK(pthread_create(&thread, NULL, attended_tls_accept, &accept) == 0);
@@ -402,25 +812,28 @@ static void test_attended_tls_revocation(void) {
         MD_CHECK(p.peer && p.host && md_stream_is_tls(p.peer) && md_stream_is_tls(p.host));
         send_proof(p, &published); /* only after the pinned handshake above */
         MD_CHECK(host_bind_candidate(&ctx, p.host) == 0);
-        ack(p, MD_CAP_VIDEO);
+        ack(p, MD_CAP_VIDEO | MD_CAP_INPUT);
         MD_CHECK(!session.stream_token[0]);
         ctx.client = p.host;
+        hold_repeating_input(&ctx);
         if (cancel) {
             char json[128];
             snprintf(json, sizeof(json),
                 "{\"type\":\"session_cancel\",\"v\":1,\"request_id\":\"%s\"}", request.request_id);
             MdNostrDmInfo info = {.live = true};
-            host_on_dm(peer, json, &info, &ctx);
+            host_handle_dm(peer, json, &info, &ctx);
         } else {
             md_host_access_snapshot(&access, time(NULL), &v);
             MD_CHECK(md_host_access_kick(&access, v.generation, v.revision, session.session_id) == 0);
         }
         MD_CHECK(!md_host_access_valid(&access, request.request_id));
-        /* Revocation blocks even a harmless queued packet and closes TLS. */
+        /* The policy watcher closes even before the serve loop next dispatches. */
+        closed(p);
         MdPacketHeader hdr = {.type = MD_PKT_PING};
         handle_client_packet(&ctx, &hdr, NULL);
         closed(p);
         host_finish_client(&ctx, p.host);
+        check_released(&r);
         MD_CHECK(!ctx.client && session.state == MD_SESSION_IDLE && !session.stream_token[0]);
         md_host_access_snapshot(&access, time(NULL), &v);
         MD_CHECK(!v.occupied && !ctx.session_requested);
@@ -428,6 +841,7 @@ static void test_attended_tls_revocation(void) {
         md_stream_server_destroy(server);
         go_channel_close(ctx.session_req_ch); go_channel_unref(ctx.session_req_ch);
         pthread_mutex_destroy(&ctx.client_mu);
+        pthread_mutex_destroy(&ctx.input_mu);
         md_host_access_destroy(&access);
     }
 }
@@ -549,7 +963,7 @@ static void test_relay_grant(const char *url, uint32_t expected) {
     md_nostr_destroy(n);
 }
 /* ── md-6ns: request correlation over a history-retaining private relay ──
- * Real host_on_dm/host_accept_request/host_publish_session_accept and real
+ * Real host_handle_dm/host_accept_request/host_publish_session_accept and real
  * NIP-17 bridges. The client probe applies the managed client's acceptance
  * rule (md_session_accept_matches_request). Waits are on DM callbacks; the
  * timed waits are deadlock bounds only. Throwaway keys 2 (host), 3 (client). */
@@ -565,6 +979,7 @@ typedef struct {
     bool armed;
     MdSessionAccept accepted;
     unsigned matched, rejections, ignored_history, ignored_live, host_history, host_live;
+    char rejection_reason[sizeof(((MdSessionReject *)0)->reason)];
 } HistProbe;
 
 static void hist_init(HistProbe *p, HostCtx *host) {
@@ -581,7 +996,7 @@ static void hist_free(HistProbe *p) {
 static void hist_host_dm(const char *pk, const char *content,
                          const MdNostrDmInfo *info, void *ud) {
     HistProbe *p = ud;
-    host_on_dm(pk, content, info, p->host);
+    host_handle_dm(pk, content, info, p->host);
     pthread_mutex_lock(&p->mu);
     if (info->live) p->host_live++; else p->host_history++;
     pthread_cond_broadcast(&p->cv);
@@ -598,6 +1013,7 @@ static void hist_client_dm(const char *pk, const char *content,
         if (p->armed && md_session_reject_matches_request(&reject, &p->req,
                                                          info->rumor_created_at)) {
             p->rejections++;
+            strcpy(p->rejection_reason, reject.reason);
             p->armed = false;
         }
         pthread_cond_broadcast(&p->cv);
@@ -639,14 +1055,25 @@ static MdNostr *hist_bridge_n(const char **urls, int count, const char *sk,
         MD_CHECK(signer);
     }
     MdNostrConfig cfg = { .sk_hex = signer ? NULL : sk, .signer = signer,
-                          .relay_urls = urls, .relay_count = count,
-                          .allowlist_open = true };
-    MdNostrCallbacks cbs = { .on_dm = cb, .dm_userdata = p };
+                          .relay_urls = urls, .relay_count = count };
+    MdNostrCallbacks cbs = { .on_dm = cb, .dm_userdata = p,
+        .on_acl_winner = p && p->host && p->host->access ? md_host_access_project : NULL,
+        .acl_userdata = p && p->host ? p->host->access : NULL };
     MdNostr *n = md_nostr_create(&cfg, &cbs);
     md_signer_destroy(signer);
     MD_CHECK(n);
     /* The catch-up -> live boundary, as the host waits before announcing. */
     MD_CHECK(n && md_nostr_wait_history(n, 10000) == 0);
+    if (p && p->host) {
+        /* The production gate now requires a loaded policy. Grant only the
+         * disposable client instead of exercising a synthetic open ACL. */
+        MdSigner *client = md_signer_create_direct(HIST_CLIENT_SK);
+        char *peer = NULL;
+        MD_CHECK(client && !md_signer_get_pubkey(client,&peer));
+        MD_CHECK(peer && !md_nostr_allowlist_add(n,peer,"video,input"));
+        free(peer);
+        md_signer_destroy(client);
+    }
     return n;
 }
 static MdNostr *hist_bridge(const char *url, const char *sk, MdNostrDmCallback cb,
@@ -669,12 +1096,339 @@ static void hist_decoy(MdNostr *host, const char *client_pk, bool correlated) {
     free(json);
 }
 
+static void projection_stage(const char *name) {
+    printf("P21 %s\n", name); fflush(stdout);
+    char line[4];
+    if (!fgets(line, sizeof(line), stdin)) abort();
+}
+
+static void projection_wait(MdNostr *n, uint64_t baseline, uint64_t winners) {
+    MdNostrAclState state = (MdNostrAclState)-1;
+    uint64_t version = 0;
+    do {
+        if (md_nostr_allowlist_wait_change(n, &state, &version)) abort();
+    } while (version < baseline + winners);
+    MD_CHECK(version == baseline + winners);
+}
+
+static MdHostAccessSnapshot projection_slot(HostCtx *ctx) {
+    MdHostAccessSnapshot view;
+    md_host_access_snapshot(ctx->access, time(NULL), &view);
+    return view;
+}
+
+static void projection_request(HostCtx *ctx, const char *peer, bool once) {
+    MdSessionRequest req = {.capabilities = MD_CAP_VIDEO | MD_CAP_INPUT, .tree_format = MD_TREE_FORMAT_COMPACT};
+    MD_CHECK(!md_session_request_prepare(&req, time(NULL), 90));
+    if (once) {
+        MD_CHECK(!md_host_access_enqueue(ctx->access,peer,&req,time(NULL)));
+        MdHostAccessSnapshot v = projection_slot(ctx);
+        MD_CHECK(!md_host_access_decide(ctx->access,v.generation,v.revision,req.request_id,
+            true,false,req.capabilities,MD_HOST_ACCESS_CAPS,time(NULL),NULL));
+    } else {
+        char *json = md_session_request_to_json(&req);
+        MdNostrDmInfo info = {.live=true,.rumor_created_at=req.issued_at};
+        host_handle_dm(peer,json,&info,ctx);
+        free(json);
+    }
+    MD_CHECK(host_has_request(ctx));
+    MD_CHECK(ctx->grant_source == (once ? MD_HOST_GRANT_ONCE : MD_HOST_GRANT_REMEMBERED));
+    MD_CHECK(!host_accept_request(ctx,ctx->nostr,"negotiated-id",false));
+}
+
+static Pair projection_bind(HostCtx *ctx) {
+    unsigned count = publish_calls;
+    MD_CHECK(!host_publish_session_accept(ctx,NULL));
+    MD_CHECK(publish_calls == count + 1);
+    Pair p = pair(); send_proof(p,&published);
+    MD_CHECK(!host_bind_candidate(ctx,p.host));
+    ack(p,MD_CAP_VIDEO|MD_CAP_INPUT);
+    MD_CHECK(!host_start_writer(ctx,p.host));
+    return p;
+}
+
+static int projection_at_proof(MdSession *s, const uint8_t *proof, size_t len,
+                               uint64_t deadline_ms, void *data) {
+    HostCtx *ctx = data;
+    uint64_t version = projection_slot(ctx).applied_acl_version;
+    projection_stage("before-proof-commit");
+    projection_wait(ctx->nostr,version,1);
+    return host_commit_proof(s,proof,len,deadline_ms,ctx);
+}
+
+static void projection_test_point(MdNostrTestPoint point, void *data) {
+    atomic_bool *reflect = data;
+    if (point == MD_NOSTR_TEST_ALLOWLIST_RECEIVED && atomic_exchange(reflect,false)) {
+        puts("P21 reflected"); fflush(stdout);
+    }
+}
+
+typedef struct { MdHostAccess *access; MdHostRequest claim; int result; } ProjectionRemember;
+static void projection_remember(const MdNostrAclView *policy, void *data) {
+    ProjectionRemember *remember = data;
+    MdHostRequest *q = &remember->claim;
+    remember->result = md_host_access_remembered(remember->access,q,
+        policy->loaded && policy->grant(policy->policy,q->peer)==q->granted,time(NULL));
+}
+
+static void test_relay_projection(const char *url) {
+    const char *urls[] = {url};
+    const char *peer = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+    MdNostrConfig cfg = {
+        .sk_hex="0000000000000000000000000000000000000000000000000000000000000001",
+        .relay_urls=urls,.relay_count=1,
+    };
+    MdHostAccess access; MD_CHECK(!md_host_access_init(&access));
+    MdSession s; md_session_init(&s);
+    HostCtx ctx = context(&s);
+    MD_CHECK(!pthread_mutex_init(&ctx.client_mu,NULL));
+    ctx.access = &access;
+    ctx.supported_caps = MD_HOST_ACCESS_CAPS;
+    ctx.session_req_ch = go_channel_create(1);
+    MdNostrCallbacks callbacks = {.on_acl_winner=md_host_access_project,.acl_userdata=&access};
+    MdNostr *n = md_nostr_create(&cfg,&callbacks); ctx.nostr=n;
+    MdAllowlistEntry *entries=NULL; size_t count=0;
+    MD_CHECK(!md_nostr_allowlist_snapshot(n,&entries,&count)); free(entries);
+
+    /* Remembering an already-winning grant doesn't publish a new event, but
+     * must complete the claim in the same ACL transaction. */
+    MdSessionRequest req = {.capabilities=MD_CAP_VIDEO|MD_CAP_INPUT};
+    MD_CHECK(!md_session_request_prepare(&req,time(NULL),30));
+    MD_CHECK(!md_host_access_enqueue(&access,peer,&req,time(NULL)));
+    MdHostAccessSnapshot pending=projection_slot(&ctx);
+    ProjectionRemember remember={.access=&access,.result=-1};
+    MD_CHECK(!md_host_access_decide(&access,pending.generation,pending.revision,req.request_id,
+        true,true,req.capabilities,MD_HOST_ACCESS_CAPS,time(NULL),&remember.claim));
+    MD_CHECK(!md_nostr_allowlist_add_committed(n,peer,"video,input",projection_remember,&remember));
+    MD_CHECK(!remember.result && host_has_request(&ctx) && ctx.grant_source==MD_HOST_GRANT_REMEMBERED);
+    host_rearm_request(&ctx);
+
+    projection_request(&ctx,peer,false);
+    uint64_t version = projection_slot(&ctx).applied_acl_version;
+    projection_stage("remove-readd-before-token");
+    projection_wait(n,version,2);
+    MD_CHECK(projection_slot(&ctx).revoked);
+    MD_CHECK(host_publish_session_accept(&ctx,NULL)<0 && !s.stream_token[0]);
+    host_rearm_request(&ctx);
+
+    projection_request(&ctx,peer,false);
+    MD_CHECK(!host_publish_session_accept(&ctx,NULL));
+    Pair p=pair(); send_proof(p,&published);
+    MD_CHECK(md_stream_accept_binding_commit(p.host,&s,projection_at_proof,&ctx)<0);
+    closed(p); destroy_pair(p); host_rearm_request(&ctx);
+
+    projection_stage("restore");
+    projection_wait(n,version+3,1);
+    projection_request(&ctx,peer,false);
+    p=projection_bind(&ctx);
+    MdHostAccessSnapshot v=projection_slot(&ctx);
+    projection_stage("stale-duplicate-increase");
+    projection_wait(n,v.applied_acl_version,1);
+    MD_CHECK(projection_slot(&ctx).revision==v.revision);
+    MD_CHECK(projection_slot(&ctx).active.granted==(MD_CAP_VIDEO|MD_CAP_INPUT));
+    projection_stage("reduce-bound");
+    projection_wait(n,v.applied_acl_version+1,1);
+    v=projection_slot(&ctx);
+    MD_CHECK(v.active.granted==MD_CAP_VIDEO && v.legacy_reduced && v.ceiling==(MD_CAP_VIDEO|MD_CAP_INPUT));
+    closed(p); /* No keepalive, dispatch or user action drives the close. */
+    MD_CHECK(!dispatch_move(&ctx,1,2,TEST_FRAME_W,TEST_FRAME_H,0,false));
+    host_finish_client(&ctx,p.host); md_stream_destroy(p.peer);
+
+    version=v.applied_acl_version;
+    for (unsigned i=0;i<3;i++) {
+        projection_stage("restore"); projection_wait(n,version++,1);
+        projection_request(&ctx,peer,false); p=projection_bind(&ctx);
+        projection_stage((const char *[]){"unreadable","review","zero"}[i]);
+        projection_wait(n,version++,1);
+        MD_CHECK(projection_slot(&ctx).revoked && projection_slot(&ctx).active.granted==0);
+        closed(p); host_finish_client(&ctx,p.host); md_stream_destroy(p.peer);
+    }
+
+    projection_request(&ctx,peer,true); p=projection_bind(&ctx);
+    projection_stage("restore"); projection_wait(n,version++,1);
+    projection_stage("unreadable"); projection_wait(n,version++,1);
+    MD_CHECK(md_stream_is_connected(p.host) && host_policy_permit(&ctx,MD_CAP_INPUT));
+    host_finish_client(&ctx,p.host); md_stream_destroy(p.peer);
+
+    projection_stage("restore"); projection_wait(n,version++,1);
+    projection_request(&ctx,peer,false); p=projection_bind(&ctx);
+    projection_stage("auth-required");
+    MdNostrAclState state = MD_NOSTR_ACL_LOADED;
+    MD_CHECK(!md_nostr_allowlist_wait_change(n,&state,&version));
+    MD_CHECK(state!=MD_NOSTR_ACL_LOADED && host_policy_permit(&ctx,MD_CAP_INPUT));
+    projection_stage("auth-ok");
+    while (state!=MD_NOSTR_ACL_LOADED) MD_CHECK(!md_nostr_allowlist_wait_change(n,&state,&version));
+    MD_CHECK(md_stream_is_connected(p.host) && host_policy_permit(&ctx,MD_CAP_INPUT));
+    projection_stage("closed");
+    MD_CHECK(!md_nostr_allowlist_wait_change(n,&state,&version));
+    MD_CHECK(state!=MD_NOSTR_ACL_LOADED && md_stream_is_connected(p.host));
+    HostAuto denied = {.ctx=&ctx,.peer=peer,.request=&ctx.pending_req,.admission=MD_HOST_ADMISSION_DROP};
+    MD_CHECK(!md_nostr_with_host_acl(n,host_auto_under_acl,&denied));
+    MD_CHECK(denied.grant==0 && denied.admission==MD_HOST_ADMISSION_DROP);
+    projection_stage("reconnect");
+    while (state!=MD_NOSTR_ACL_LOADED) MD_CHECK(!md_nostr_allowlist_wait_change(n,&state,&version));
+    MD_CHECK(md_stream_is_connected(p.host) && host_policy_permit(&ctx,MD_CAP_INPUT));
+
+    atomic_bool reflecting = true;
+    md_nostr_set_test_hook(n,projection_test_point,&reflecting);
+    projection_stage("negative-edit");
+    MD_CHECK(md_nostr_allowlist_remove(n,peer)!=0);
+    MD_CHECK(projection_slot(&ctx).applied_acl_version==version && md_stream_is_connected(p.host));
+    atomic_store(&reflecting,true);
+    projection_stage("positive-edit");
+    MD_CHECK(!md_nostr_allowlist_remove(n,peer));
+    MD_CHECK(projection_slot(&ctx).applied_acl_version==version+2 && projection_slot(&ctx).revoked);
+    md_nostr_set_test_hook(n,NULL,NULL);
+    closed(p); host_finish_client(&ctx,p.host); md_stream_destroy(p.peer);
+
+    projection_request(&ctx,peer,true); p=projection_bind(&ctx);
+    host_owner_revoked(&ctx);
+    closed(p); host_finish_client(&ctx,p.host); md_stream_destroy(p.peer);
+    md_nostr_destroy(n);
+    go_channel_unref(ctx.session_req_ch);
+    pthread_mutex_destroy(&ctx.client_mu);
+    md_host_access_destroy(&access);
+}
+
+static cJSON *deny_call(const char *socket, const char *method, const char *peer,
+                        int caps, const char *expected_error) {
+    cJSON *cmd = cJSON_CreateObject();
+    cJSON_AddNumberToObject(cmd,"v",1);
+    cJSON_AddStringToObject(cmd,"method",method);
+    if (peer) {
+        cJSON *policy = deny_call(socket,"access.list",NULL,-1,NULL);
+        cJSON_AddItemToObject(cmd,"generation",cJSON_Duplicate(cJSON_GetObjectItemCaseSensitive(policy,"generation"),true));
+        cJSON_AddItemToObject(cmd,"revision",cJSON_Duplicate(cJSON_GetObjectItemCaseSensitive(policy,"revision"),true));
+        if (strcmp(method,"access.revoke_local"))
+            cJSON_AddItemToObject(cmd,"policy_version",cJSON_Duplicate(cJSON_GetObjectItemCaseSensitive(policy,"policy_version"),true));
+        cJSON_AddStringToObject(cmd,"peer",peer);
+        if (caps >= 0) cJSON_AddNumberToObject(cmd,"caps",caps);
+        cJSON_Delete(policy);
+    }
+    cJSON *reply = md_management_call(socket,cmd);
+    cJSON_Delete(cmd);
+    if (!reply) abort();
+    MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(reply,"ok")) == !expected_error);
+    if (expected_error) {
+        const char *err = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(reply,"error"));
+        if (!err || strcmp(err,expected_error)) fprintf(stderr,"Expected %s, got %s\n",expected_error,err ? err : "<missing>");
+        MD_CHECK(err && !strcmp(err,expected_error));
+    }
+    return reply;
+}
+
+static void check_deny(const cJSON *reply, const char *peer, bool unreadable) {
+    const cJSON *rows = cJSON_GetObjectItemCaseSensitive(reply,"locally_denied");
+    MD_CHECK(cJSON_IsArray(rows) && cJSON_GetArraySize(rows)==(peer ? 1 : 0));
+    MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(reply,"local_deny_unreadable"))==unreadable);
+    if (peer) {
+        const cJSON *row = cJSON_GetArrayItem(rows,0);
+        const char *key = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(row,"peer"));
+        MD_CHECK(key && !strcmp(key,peer));
+        MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(row,"removal_unconfirmed")));
+    }
+}
+
+static void deny_check_auto(HostCtx *ctx, const char *peer) {
+    MdSessionRequest req = {.capabilities=MD_CAP_VIDEO};
+    MD_CHECK(!md_session_request_prepare(&req,time(NULL),30));
+    HostAuto probe = {.ctx=ctx,.peer=peer,.request=&req,.admission=MD_HOST_ADMISSION_DROP};
+    MD_CHECK(!md_nostr_with_host_acl(ctx->nostr,host_auto_under_acl,&probe));
+    MD_CHECK(probe.grant==0 && probe.admission==MD_HOST_ADMISSION_DROP);
+}
+
+static void test_local_deny(const char *url, const char *socket, const char *stage) {
+    const char *peer = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+    const char *other = "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
+    const char *urls[] = {url};
+    MdNostrConfig cfg = {.sk_hex="0000000000000000000000000000000000000000000000000000000000000001",
+                        .relay_urls=urls,.relay_count=1};
+    MdHostAccess access; MD_CHECK(!md_host_access_init(&access));
+    MdSession s; md_session_init(&s);
+    HostCtx ctx = context(&s);
+    MD_CHECK(!pthread_mutex_init(&ctx.client_mu,NULL));
+    ctx.access = &access; ctx.supported_caps = MD_HOST_ACCESS_CAPS;
+    ctx.session_req_ch = go_channel_create(1);
+    MdNostrCallbacks cb = {.on_acl_winner=md_host_access_project,.acl_userdata=&access};
+    MdNostr *n = md_nostr_create(&cfg,&cb); ctx.nostr=n;
+    MdAllowlistEntry *entries=NULL; size_t count=0;
+    if (!n || md_nostr_allowlist_snapshot(n,&entries,&count)) abort();
+    MD_CHECK(count==2); free(entries);
+    MdManagementIpc *ipc=md_management_start(&access,n,NULL,socket,MD_HOST_ACCESS_CAPS,NULL,NULL);
+    if (!ipc) abort();
+    cJSON *j;
+    Pair p;
+    if (!strcmp(stage,"initial")) {
+        j=deny_call(socket,"management.snapshot",NULL,-1,NULL); check_deny(j,NULL,false); cJSON_Delete(j);
+        projection_request(&ctx,peer,false); p=projection_bind(&ctx);
+        projection_stage("deny-write-fail");
+        j=deny_call(socket,"access.remove",peer,-1,"removed_here_not_durable"); check_deny(j,peer,false); cJSON_Delete(j);
+        closed(p); host_finish_client(&ctx,p.host); md_stream_destroy(p.peer);
+        deny_check_auto(&ctx,peer);
+        projection_request(&ctx,other,false); p=projection_bind(&ctx);
+        projection_stage("deny-publish-fail");
+        j=deny_call(socket,"access.set",peer,0,"removed_here_unconfirmed"); check_deny(j,peer,false); cJSON_Delete(j);
+        MD_CHECK(md_stream_is_connected(p.host) && host_policy_permit(&ctx,MD_CAP_INPUT));
+        host_finish_client(&ctx,p.host); md_stream_destroy(p.peer);
+    } else if (!strcmp(stage,"restart")) {
+        j=deny_call(socket,"management.snapshot",NULL,-1,NULL); check_deny(j,peer,false); cJSON_Delete(j);
+        deny_check_auto(&ctx,peer);
+        projection_request(&ctx,other,false); p=projection_bind(&ctx);
+        uint64_t version=projection_slot(&ctx).applied_acl_version;
+        projection_stage("deny-external-readd"); projection_wait(n,version,1);
+        deny_check_auto(&ctx,peer);
+        j=deny_call(socket,"access.set",peer,MD_CAP_VIDEO|MD_CAP_INPUT,NULL); check_deny(j,NULL,false); cJSON_Delete(j);
+        MD_CHECK(md_stream_is_connected(p.host) && host_policy_permit(&ctx,MD_CAP_INPUT));
+        host_finish_client(&ctx,p.host); md_stream_destroy(p.peer);
+        projection_request(&ctx,peer,false); p=projection_bind(&ctx);
+        j=deny_call(socket,"access.revoke_local",peer,-1,NULL); check_deny(j,peer,false);
+        uint64_t rev=(uint64_t)cJSON_GetObjectItemCaseSensitive(j,"revision")->valuedouble;
+        cJSON_Delete(j);
+        closed(p);
+        projection_stage("deny-confirm-removal");
+        /* There is no new change to the already revoked slot; this wake is
+         * the successful durable clearance, not just ACL receipt. */
+        MD_CHECK(md_host_access_wait(&access,rev));
+        j=deny_call(socket,"access.list",NULL,-1,NULL); check_deny(j,NULL,false);
+        version=(uint64_t)cJSON_GetObjectItemCaseSensitive(j,"policy_version")->valuedouble;
+        cJSON_Delete(j);
+        host_finish_client(&ctx,p.host); md_stream_destroy(p.peer);
+        projection_stage("deny-go-offline");
+        MdNostrAclState state=MD_NOSTR_ACL_LOADED;
+        MD_CHECK(!md_nostr_allowlist_wait_change(n,&state,&version));
+        MD_CHECK(state!=MD_NOSTR_ACL_LOADED);
+        j=deny_call(socket,"access.revoke_local",other,-1,NULL); check_deny(j,other,false); cJSON_Delete(j);
+    } else if (!strcmp(stage,"full")) {
+        j=deny_call(socket,"access.revoke_local",peer,-1,"local_deny_limit");
+        MD_CHECK(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(j,"locally_denied"))==256);
+        cJSON_Delete(j);
+        projection_request(&ctx,peer,false); p=projection_bind(&ctx);
+        MD_CHECK(md_stream_is_connected(p.host));
+        host_finish_client(&ctx,p.host); md_stream_destroy(p.peer);
+    } else {
+        j=deny_call(socket,"management.snapshot",NULL,-1,NULL); check_deny(j,NULL,true); cJSON_Delete(j);
+        deny_check_auto(&ctx,peer); deny_check_auto(&ctx,other);
+        projection_request(&ctx,peer,true); p=projection_bind(&ctx);
+        MD_CHECK(md_stream_is_connected(p.host));
+        host_finish_client(&ctx,p.host); md_stream_destroy(p.peer);
+    }
+    md_management_stop(ipc);
+    md_nostr_destroy(n);
+    go_channel_unref(ctx.session_req_ch);
+    pthread_mutex_destroy(&ctx.client_mu);
+    md_host_access_destroy(&access);
+}
+
 /* One negotiation by a new host and new client process pair on the same
  * relay. `host_history`/`client_history` are the stale DMs each must ignore. */
 static void hist_session(const char *url, const char *session_id,
                          unsigned host_history, unsigned client_history, bool decoys) {
     MdSession s; md_session_init(&s);
     HostCtx ctx = context(&s);
+    MdHostAccess access;
+    MD_CHECK(!md_host_access_init(&access));
+    ctx.access = &access;
+    ctx.supported_caps = MD_CAP_VIDEO;
     ctx.session_req_ch = go_channel_create(1);
     HistProbe hp, cp;
     hist_init(&hp, &ctx);
@@ -713,6 +1467,13 @@ static void hist_session(const char *url, const char *session_id,
     }
 
     char *json = md_session_request_to_json(&req);
+    /* A ready bridge and granted sender are the positive control: the same
+     * request can reserve a slot after the history and bad rumor attempts. */
+    const MdNostrDmInfo history = { .rumor_created_at = req.issued_at };
+    const MdNostrDmInfo wrong_time = { .rumor_created_at = req.issued_at - 3600, .live = true };
+    host_handle_dm(client_pk, json, &history, &ctx);
+    host_handle_dm(client_pk, json, &wrong_time, &ctx);
+    MD_CHECK(!host_has_request(&ctx));
     MD_CHECK(json && md_nostr_send_session_request(client, host_pk, json) == 0);
     free(json);
     void *dummy = NULL;
@@ -720,7 +1481,7 @@ static void hist_session(const char *url, const char *session_id,
         { .op = GO_SELECT_RECEIVE, .chan = ctx.session_req_ch, .recv_buf = &dummy },
     };
     go_select_timeout(cases, 1, 20000); /* deadlock bound */
-    MD_CHECK(ctx.session_requested);
+    MD_CHECK(host_has_request(&ctx));
     MD_CHECK(strcmp(ctx.pending_req.request_id, req.request_id) == 0);
     MD_CHECK(strcmp(ctx.pending_client_pk, client_pk) == 0);
     MD_CHECK(host_accept_request(&ctx, host, session_id, false) == 0);
@@ -735,13 +1496,13 @@ static void hist_session(const char *url, const char *session_id,
     host_rearm_request(&ctx);
     json = md_session_request_to_json(&req);
     const MdNostrDmInfo live = { .rumor_created_at = req.issued_at, .live = true };
-    host_on_dm(client_pk, json, &live, &ctx);
+    host_handle_dm(client_pk, json, &live, &ctx);
     free(json);
     MD_CHECK(!host_has_request(&ctx));
     MD_CHECK(md_session_request_prepare(&req, (int64_t)time(NULL), 30) == 0);
     json = md_session_request_to_json(&req);
     const MdNostrDmInfo next = { .rumor_created_at = req.issued_at, .live = true };
-    host_on_dm(client_pk, json, &next, &ctx);
+    host_handle_dm(client_pk, json, &next, &ctx);
     free(json);
     MD_CHECK(host_has_request(&ctx));
     MD_CHECK(!strcmp(ctx.pending_req.request_id, req.request_id));
@@ -752,6 +1513,85 @@ static void hist_session(const char *url, const char *session_id,
     go_channel_unref(ctx.session_req_ch);
     hist_free(&hp);
     hist_free(&cp);
+    md_host_access_destroy(&access);
+    md_session_reset(&s);
+}
+
+static void inbox_list(MdNostr *sender, const char *url) {
+    const char *urls[] = {url, NULL};
+    NostrEvent *event = nostr_nip17_build_dm_relay_list_unsigned(
+        urls, md_nostr_get_npub(sender), (int64_t)time(NULL));
+    char *signed_json = NULL;
+    MD_CHECK(event && !md_nostr_sign_event_json(md_nostr_get_signer(sender), event, &signed_json));
+    MD_CHECK(!md_nostr_publish_signed_json(sender, signed_json));
+    free(signed_json);
+    nostr_event_free(event);
+}
+
+static void test_inbox_reply(const char *ingress, const char *inbox, const char *canary) {
+    MdSession s; md_session_init(&s);
+    HostCtx ctx = context(&s);
+    MD_CHECK(!pthread_mutex_init(&ctx.client_mu, NULL));
+    MdHostAccess access;
+    MD_CHECK(!md_host_access_init(&access));
+    ctx.access = &access;
+    ctx.supported_caps = MD_CAP_VIDEO;
+    ctx.session_req_ch = go_channel_create(1);
+    HistProbe hp, cp;
+    hist_init(&hp, &ctx);
+    hist_init(&cp, NULL);
+    MdNostrConfig cfg = {.sk_hex = HIST_HOST_SK, .relay_urls = &ingress, .relay_count = 1};
+    MdNostrCallbacks cbs = {.on_dm = hist_host_dm, .dm_userdata = &hp,
+        .on_acl_winner = md_host_access_project, .acl_userdata = &access};
+    MdNostr *host = md_nostr_create(&cfg, &cbs);
+    MD_CHECK(host && !md_nostr_wait_history(host, 10000));
+    ctx.nostr = host;
+    MdNostr *client = hist_bridge(inbox, HIST_CLIENT_SK, hist_client_dm, &cp);
+    MdNostr *sender = hist_bridge(ingress, HIST_CLIENT_SK, NULL, NULL);
+    MdNostr *stranger = hist_bridge(ingress,
+        "0000000000000000000000000000000000000000000000000000000000000004", NULL, NULL);
+    MD_CHECK(!md_nostr_allowlist_add(host, md_nostr_get_npub(client), "video"));
+    inbox_list(stranger, canary);
+    inbox_list(sender, inbox);
+
+    for (unsigned i = 0; i < 3; ++i) {
+        MdSessionRequest req = {.capabilities = MD_CAP_VIDEO, .tree_format = MD_TREE_FORMAT_COMPACT,
+                                .stream_tls = true};
+        MD_CHECK(!md_session_request_prepare(&req, (int64_t)time(NULL), 30));
+        if (i) {
+            pthread_mutex_lock(&cp.mu);
+            cp.req = req;
+            cp.armed = true;
+            pthread_mutex_unlock(&cp.mu);
+        }
+        char *json = md_session_request_to_json(&req);
+        MD_CHECK(json && !md_nostr_send_session_request(i ? sender : stranger,
+                                                       md_nostr_get_npub(host), json));
+        free(json);
+        MD_CHECK(hist_wait(&hp, &hp.host_live, i + 1));
+        if (!i) {
+            MD_CHECK(!host_has_request(&ctx));
+            puts("inbox fixture: authenticated stranger reached admission and was denied");
+            fflush(stdout);
+            continue;
+        }
+        MD_CHECK(host_has_request(&ctx));
+        MD_CHECK(!host_accept_request(&ctx, host, "disjoint", false));
+        MD_CHECK(!host_publish_session_accept(&ctx, NULL));
+        MD_CHECK(hist_wait(&cp, &cp.matched, i));
+        MD_CHECK(!strcmp(cp.accepted.request_id, req.request_id));
+        host_rearm_request(&ctx);
+    }
+    md_nostr_destroy(stranger);
+    md_nostr_destroy(sender);
+    md_nostr_destroy(client);
+    md_nostr_destroy(host);
+    pthread_mutex_destroy(&ctx.client_mu);
+    go_channel_close(ctx.session_req_ch);
+    go_channel_unref(ctx.session_req_ch);
+    hist_free(&hp);
+    hist_free(&cp);
+    md_host_access_destroy(&access);
     md_session_reset(&s);
 }
 
@@ -770,6 +1610,10 @@ static void test_relay_history(const char *url) {
 static void test_two_relay_upgrade(const char *url1, const char *url2) {
     MdSession s; md_session_init(&s);
     HostCtx ctx = context(&s);
+    MdHostAccess access;
+    MD_CHECK(!md_host_access_init(&access));
+    ctx.access = &access;
+    ctx.supported_caps = MD_CAP_VIDEO;
     ctx.session_req_ch = go_channel_create(1);
     HistProbe hp, cp;
     hist_init(&hp, &ctx);
@@ -807,7 +1651,7 @@ static void test_two_relay_upgrade(const char *url1, const char *url2) {
     };
     go_select_timeout(cases, 1, 20000); /* deadlock bound */
     MD_CHECK(hist_wait(&hp, &hp.host_live, 1)); /* probe counts after the gate */
-    MD_CHECK(ctx.session_requested && hp.host_live == 1 && hp.host_history == 1);
+    MD_CHECK(host_has_request(&ctx) && hp.host_live == 1 && hp.host_history == 1);
     MD_CHECK(strcmp(ctx.pending_req.request_id, req.request_id) == 0);
     MD_CHECK(host_accept_request(&ctx, host, "two-relay", false) == 0);
     MD_CHECK(host_publish_session_accept(&ctx, NULL) == 0);
@@ -822,6 +1666,7 @@ static void test_two_relay_upgrade(const char *url1, const char *url2) {
     go_channel_unref(ctx.session_req_ch);
     hist_free(&hp);
     hist_free(&cp);
+    md_host_access_destroy(&access);
     md_session_reset(&s);
 }
 
@@ -830,6 +1675,9 @@ static void test_two_relay_upgrade(const char *url1, const char *url2) {
 static void test_request_gate(void) {
     MdSession s; md_session_init(&s);
     HostCtx ctx = context(&s);
+    MdHostAccess access;
+    MD_CHECK(!md_host_access_init(&access));
+    ctx.access = &access;
     const char *pk = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
     int64_t now = (int64_t)time(NULL);
     MdSessionRequest req = { .capabilities = MD_CAP_VIDEO };
@@ -837,19 +1685,20 @@ static void test_request_gate(void) {
     char *json = md_session_request_to_json(&req);
     MD_CHECK(json);
     MdNostrDmInfo history = { .rumor_created_at = now, .live = false };
-    host_on_dm(pk, json, &history, &ctx);
+    host_handle_dm(pk, json, &history, &ctx);
     MdNostrDmInfo skewed = { .rumor_created_at = now - 3600, .live = true };
-    host_on_dm(pk, json, &skewed, &ctx);
+    host_handle_dm(pk, json, &skewed, &ctx);
     free(json);
     MdSessionRequest stale = req;
     stale.issued_at = now - 120; stale.expires_at = now - 90;
     json = md_session_request_to_json(&stale);
     MdNostrDmInfo live_old = { .rumor_created_at = stale.issued_at, .live = true };
-    host_on_dm(pk, json, &live_old, &ctx);
+    host_handle_dm(pk, json, &live_old, &ctx);
     free(json);
-    host_on_dm(pk, "{\"type\":\"session_request\",\"v\":1,\"capabilities\":[\"video\"]}",
+    host_handle_dm(pk, "{\"type\":\"session_request\",\"v\":1,\"capabilities\":[\"video\"]}",
                &(MdNostrDmInfo){ .rumor_created_at = now, .live = true }, &ctx);
-    MD_CHECK(!ctx.session_requested && !ctx.pending_req.request_id[0]);
+    MD_CHECK(!host_has_request(&ctx) && !ctx.pending_req.request_id[0]);
+    md_host_access_destroy(&access);
 }
 
 /* Rearming discards a consumed grant, not the last request's replay fence. */
@@ -857,17 +1706,21 @@ static void test_rearm_request(void) {
     MdSession s;
     MdSessionAccept acc = reserve(&s, MD_CAP_VIDEO);
     HostCtx ctx = context(&s);
-    ctx.session_requested = 1;
-    MD_CHECK(md_session_request_prepare(&ctx.pending_req, (int64_t)time(NULL), 30) == 0);
-    MD_CHECK(host_remember_request(&ctx, &ctx.pending_req, (int64_t)time(NULL)));
-    char previous[MD_SESSION_REQUEST_ID_LEN + 1];
-    memcpy(previous, ctx.pending_req.request_id, sizeof(previous));
-    strcpy(ctx.pending_client_pk, "old-peer");
+    MdHostAccess access;
+    MD_CHECK(!md_host_access_init(&access));
+    ctx.access = &access;
+    char peer[65]; snprintf(peer, sizeof(peer), "%064d", 1);
+    int64_t now = time(NULL);
+    MdSessionRequest request = {.capabilities = MD_CAP_VIDEO};
+    MD_CHECK(!md_session_request_prepare(&request, now, 30));
+    MD_CHECK(md_host_access_auto(&access, peer, &request, MD_CAP_VIDEO, now) == MD_HOST_ADMISSION_RESERVED);
     MD_CHECK(host_has_request(&ctx));
     host_rearm_request(&ctx);
     MD_CHECK(!host_has_request(&ctx));
     MD_CHECK(!ctx.pending_req.request_id[0] && !ctx.pending_client_pk[0]);
-    MD_CHECK(!strcmp(ctx.seen_requests[0].id, previous));
+    MD_CHECK(md_host_access_auto(&access, peer, &request, MD_CAP_VIDEO, now) == MD_HOST_ADMISSION_DROP);
+    md_host_access_destroy(&access);
+    ctx.access = NULL;
     MD_CHECK(s.state == MD_SESSION_IDLE && !s.stream_token[0]);
     Pair replay = pair();
     send_proof(replay, &acc);
@@ -921,8 +1774,11 @@ static void test_capture_admission(void) {
         MdCaptureCtx cap = {.vtable = &backend, .backend_data = &cases[i]};
         uint32_t w = 0, h = 0;
         HostCtx snapshot = {0};
-        bool ready = host_start_capture(&cap, &w, &h, &snapshot) == 0;
-        MD_CHECK(ready == (i == 4));
+        const int expected[] = { MD_CAPTURE_ERROR, MD_CAPTURE_ERROR,
+                                 MD_CAPTURE_IDLE, MD_CAPTURE_ERROR, 0 };
+        int status = host_start_capture(&cap, &w, &h, &snapshot);
+        MD_CHECK(status == expected[i]);
+        bool ready = status == 0;
         MD_CHECK(cases[i].pulls == (i == 0 ? 0 : 1));
         MD_CHECK(cases[i].releases == (i >= 3 ? 1 : 0));
         if (i) MD_CHECK(cases[i].timeout == HOST_CAPTURE_FIRST_FRAME_WAIT_MS);
@@ -939,7 +1795,8 @@ static void test_capture_admission(void) {
         } else {
             MD_CHECK(host_publish_session_accept(&ctx, NULL) < 0);
             MD_CHECK(publish_calls == accepts && !session.stream_token[0]);
-            MD_CHECK(host_reject_request(&ctx, "capture_unavailable") == 0);
+            MD_CHECK(host_reject_request(&ctx, host_capture_start_rejection(status)) == 0);
+            MD_CHECK(!strcmp(rejected.reason, i == 2 ? "capture_no_frame" : "capture_unavailable"));
             MD_CHECK(reject_calls == rejects + 1 && session.state == MD_SESSION_IDLE);
             MD_CHECK(!strcmp(rejected.request_id, ctx.pending_req.request_id));
             MD_CHECK(md_session_reject_matches_request(&rejected, &ctx.pending_req,
@@ -1019,12 +1876,7 @@ static void test_idle_capture_rebind(void) {
         Pair p = pair(); send_proof(p, &acceptance);
         MD_CHECK(host_bind_candidate(&ctx, p.host) == 0);
         ack(p, MD_CAP_VIDEO);
-        pthread_mutex_lock(&ctx.client_mu);
-        ctx.client = p.host;
-        ctx.pkt_seq = 0;
-        host_capture_sync_reset_sequence(&ctx.sync);
-        host_request_initial_frame(&ctx);
-        pthread_mutex_unlock(&ctx.client_mu);
+        MD_CHECK(host_start_writer(&ctx, p.host) == 0);
         pthread_mutex_lock(&idle_mu);
         pthread_cond_signal(&idle_cv);
         pthread_mutex_unlock(&idle_mu);
@@ -1057,22 +1909,6 @@ static void test_idle_capture_rebind(void) {
     pthread_mutex_destroy(&ctx.client_mu);
 }
 
-static void test_request_cache(void) {
-    HostCtx ctx = {0};
-    MdSessionRequest req = {0}, first = {0};
-    int64_t now = (int64_t)time(NULL);
-    for (unsigned i = 0; i < HOST_REQUEST_CACHE_SIZE; i++) {
-        MD_CHECK(md_session_request_prepare(&req, now, 30) == 0);
-        MD_CHECK(host_remember_request(&ctx, &req, now));
-        if (!i) first = req;
-    }
-    MD_CHECK(!host_remember_request(&ctx, &first, now)); /* A, B, ... A */
-    MD_CHECK(md_session_request_prepare(&req, now, 30) == 0);
-    MD_CHECK(!host_remember_request(&ctx, &req, now)); /* full fails closed */
-    MD_CHECK(!host_remember_request(&ctx, &first, first.expires_at + MD_SESSION_CLOCK_SKEW_S));
-    MD_CHECK(host_remember_request(&ctx, &req, first.expires_at + MD_SESSION_CLOCK_SKEW_S + 1));
-}
-
 typedef struct {
     HostCtx *ctx;
     MdNostr *nostr;
@@ -1091,84 +1927,193 @@ static void *next_session_thread(void *data) {
  * Replay the first request/token after two disconnects, not only the last. */
 static void test_relay_rebind(const char *url) {
     MdSession session; md_session_init(&session);
-    HostCtx ctx = {.tls_cert_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .session = &session};
+    MdHostAccess access;
+    MD_CHECK(!md_host_access_init(&access));
+    HostCtx ctx = {.tls_cert_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                   .session = &session, .access = &access, .supported_caps = MD_CAP_VIDEO};
+    ctx.busy_started = !pthread_create(&ctx.busy_thread, NULL, host_busy_worker, &ctx);
+    MD_CHECK(ctx.busy_started);
     pthread_mutex_init(&ctx.client_mu, NULL);
     ctx.session_req_ch = go_channel_create(1);
     HistProbe hp, cp; hist_init(&hp, &ctx); hist_init(&cp, NULL);
     MdNostr *host = hist_bridge(url, HIST_HOST_SK, hist_host_dm, &hp);
     ctx.nostr = host;
     MdNostr *client = hist_bridge(url, HIST_CLIENT_SK, hist_client_dm, &cp);
-    const char *host_pk = md_nostr_get_npub(host), *client_pk = md_nostr_get_npub(client);
+    const char *host_pk = md_nostr_get_npub(host);
     MdAgentConfig cfg = {.tree_format = MD_TREE_FORMAT_COMPACT};
     MdAgent *agent = NULL;
-    MdSessionRequest first = {0}; MdSessionAccept old_accept = {0};
+    MdSessionRequest first = {0}, successor = {0}; MdSessionAccept old_accept = {0};
     for (unsigned round = 0; round < 3; round++) {
         NextSession next = {.ctx = &ctx, .nostr = host, .agent = &agent, .cfg = &cfg};
         pthread_t thread;
         MD_CHECK(pthread_create(&thread, NULL, next_session_thread, &next) == 0);
-        if (round == 1) {
+        if (round == 2) {
             /* Membership permits delivery, but current --no-input policy
-             * grants none of this request. Refuse it, then keep listening. */
+             * grants none of this request. Drop it, then keep listening. */
             MdSessionRequest denied = {.capabilities = MD_CAP_INPUT};
             MD_CHECK(md_session_request_prepare(&denied, (int64_t)time(NULL), 30) == 0);
-            pthread_mutex_lock(&cp.mu);
-            cp.req = denied; cp.armed = true;
-            pthread_mutex_unlock(&cp.mu);
+            unsigned live_before, replies_before = atomic_load(&reject_calls);
+            pthread_mutex_lock(&hp.mu);
+            live_before = hp.host_live;
+            pthread_mutex_unlock(&hp.mu);
             char *bad = md_session_request_to_json(&denied);
             MD_CHECK(bad && md_nostr_send_session_request(client, host_pk, bad) == 0);
             free(bad);
-            MD_CHECK(hist_wait(&cp, &cp.rejections, 1));
+            MD_CHECK(hist_wait(&hp, &hp.host_live, live_before + 1));
+            MdHostAccessSnapshot idle;
+            md_host_access_snapshot(&access, time(NULL), &idle);
+            MD_CHECK(!idle.occupied);
+            MD_CHECK(atomic_load(&reject_calls) == replies_before);
         }
         MdSessionRequest req = {.capabilities = MD_CAP_VIDEO,
                                 .tree_format = round == 1 ? MD_TREE_FORMAT_JSON : MD_TREE_FORMAT_COMPACT};
-        MD_CHECK(md_session_request_prepare(&req, (int64_t)time(NULL), 30) == 0);
-        if (!round) first = req;
-        pthread_mutex_lock(&cp.mu);
-        cp.req = req; cp.armed = true;
-        pthread_mutex_unlock(&cp.mu);
-        char *json = md_session_request_to_json(&req);
-        MD_CHECK(json && md_nostr_send_session_request(client, host_pk, json) == 0);
-        free(json);
+        char *json;
+        if (round == 1) req = successor; /* the only request was sent before host loss */
+        else {
+            MD_CHECK(md_session_request_prepare(&req, (int64_t)time(NULL), 30) == 0);
+            if (!round) first = req;
+            pthread_mutex_lock(&cp.mu);
+            cp.req = req; cp.armed = true;
+            pthread_mutex_unlock(&cp.mu);
+            json = md_session_request_to_json(&req);
+            MD_CHECK(json && md_nostr_send_session_request(client, host_pk, json) == 0);
+            free(json);
+        }
         MD_CHECK(pthread_join(thread, NULL) == 0 && next.result == 0);
         MD_CHECK(hist_wait(&cp, &cp.matched, round + 1));
         MD_CHECK(session.tree_format == req.tree_format && cfg.tree_format == req.tree_format);
         if (!round) old_accept = cp.accepted;
         if (round) {
+            MD_CHECK(strcmp(req.request_id, first.request_id));
+            MD_CHECK(strcmp(cp.accepted.session_id, old_accept.session_id));
             MD_CHECK(strcmp(cp.accepted.stream_token, old_accept.stream_token));
             Pair old = pair(); send_proof(old, &old_accept);
             MD_CHECK(host_bind_candidate(&ctx, old.host) < 0);
             closed(old); destroy_pair(old);
             MD_CHECK(session.state == MD_SESSION_NEGOTIATING);
         }
-        Pair p = pair(); send_proof(p, &cp.accepted);
-        MD_CHECK(host_bind_candidate(&ctx, p.host) == 0);
+        Pair p = pair(), downstream = {0};
         MdPacketHeader hdr; uint8_t *payload = NULL;
-        MD_CHECK(md_stream_recv(p.peer, &hdr, &payload, 1000) == 0);
-        MD_CHECK(hdr.type == MD_PKT_SESSION_INFO);
+        if (!round) {
+            /* Split the framed link at a controllable proxy. The victim's
+             * bind and ACK really cross both legs before the cut below. */
+            downstream = pair();
+            send_proof(downstream, &cp.accepted);
+            MD_CHECK(!md_stream_recv(downstream.host, &hdr, &payload, 1000));
+            MD_CHECK(!md_stream_send(p.peer, hdr.type, hdr.sequence, payload, hdr.payload_len));
+            free(payload);
+            payload = NULL;
+        } else send_proof(p, &cp.accepted);
+        MD_CHECK(host_bind_candidate(&ctx, p.host) == 0);
+        MD_CHECK(!md_stream_recv(p.peer, &hdr, &payload, 1000));
+        if (!round) {
+            MD_CHECK(!md_stream_send(downstream.host, hdr.type, hdr.sequence, payload, hdr.payload_len));
+            free(payload);
+            payload = NULL;
+            MD_CHECK(!md_stream_recv(downstream.peer, &hdr, &payload, 1000));
+        }
+        MD_CHECK(hdr.type == MD_PKT_SESSION_INFO && hdr.payload_len < MD_SESSION_JSON_MAX);
+        char ack_json[MD_SESSION_JSON_MAX + 1];
+        memcpy(ack_json, payload, hdr.payload_len); ack_json[hdr.payload_len] = '\0';
+        MdSessionAccept acked;
+        MD_CHECK(!md_session_accept_from_json(ack_json, &acked) && !acked.stream_token[0]);
+        MD_CHECK(!strcmp(acked.session_id, cp.accepted.session_id) && acked.granted == cp.accepted.granted);
         free(payload);
-        ctx.client = p.host;
+        MD_CHECK(host_start_writer(&ctx, p.host) == 0);
         /* Exercise the production capture-to-stream gate on each grant. */
         uint8_t bytes[] = {0, 0, 0, 1, 0x65};
-        MdEncodedPacket packet = {.data = bytes, .size = sizeof(bytes),
+        MdEncodedPacket packet = {.data = bytes, .size = sizeof(bytes), .is_key = true,
             .tag=host_frame_tag(ctx.control_epoch,host_capture_sync_frame_tag(&ctx.sync))};
         on_encoded(&packet, &ctx);
         payload = NULL;
         MD_CHECK(md_stream_recv(p.peer, &hdr, &payload, 1000) == 0);
         MD_CHECK(hdr.type == MD_PKT_VIDEO_FRAME && hdr.payload_len == sizeof(bytes));
         MD_CHECK(!memcmp(bytes, payload, sizeof(bytes))); free(payload);
-        md_stream_close(p.peer);
         payload = NULL;
-        MD_CHECK(md_stream_recv(p.host, &hdr, &payload, 1000) < 0); free(payload);
+        if (!round) {
+            /* Split-link fault: only the downstream leg sees EOF. The old
+             * host leg remains open. Stage ingress at the delivery barrier
+             * before arming its silence watchdog; no timing race between
+             * network publication and expiry is needed to exercise HELD. */
+            md_stream_close(downstream.host);
+            MD_CHECK(md_stream_recv(downstream.peer, &hdr, &payload, 1000) < 0);
+            destroy_pair(downstream);
+            MD_CHECK(md_stream_is_connected(p.host));
+            pthread_mutex_lock(&hp.mu);
+            unsigned received = hp.host_live + 1;
+            pthread_mutex_unlock(&hp.mu);
+            successor = (MdSessionRequest){.capabilities = MD_CAP_VIDEO, .tree_format = MD_TREE_FORMAT_JSON};
+            MD_CHECK(!md_session_request_prepare(&successor, time(NULL), 60));
+            json = md_session_request_to_json(&successor);
+            MD_CHECK(json && !md_nostr_send_session_request(client, host_pk, json));
+            free(json);
+            MD_CHECK(hist_wait(&hp, &hp.host_live, received));
+            MD_CHECK(md_host_access_valid(&access, req.request_id));
+            pthread_mutex_lock(&cp.mu);
+            MD_CHECK(cp.matched == 1);
+            pthread_mutex_unlock(&cp.mu);
+
+            MdSessionRequest busy = {.capabilities = MD_CAP_VIDEO};
+            MD_CHECK(!md_session_request_prepare(&busy, time(NULL), 30));
+            pthread_mutex_lock(&cp.mu);
+            cp.req = busy; cp.armed = true;
+            pthread_mutex_unlock(&cp.mu);
+            char *request = md_session_request_to_json(&busy);
+            MD_CHECK(request && !md_nostr_send_session_request(client, host_pk, request));
+            free(request);
+            MD_CHECK(hist_wait(&cp, &cp.rejections, 1));
+            pthread_mutex_lock(&cp.mu);
+            MD_CHECK(!strcmp(cp.rejection_reason, "busy"));
+            pthread_mutex_unlock(&cp.mu);
+            MD_CHECK(md_host_access_valid(&access, req.request_id));
+            /* Restore correlation to the held request before owner teardown. */
+            pthread_mutex_lock(&cp.mu);
+            cp.req = successor; cp.armed = true;
+            pthread_mutex_unlock(&cp.mu);
+            MD_CHECK(!md_stream_start_liveness(p.host));
+            /* Only a partial frame arrives; it cannot renew the deadline. */
+            uint8_t partial = MD_PROTOCOL_VERSION;
+            MD_CHECK(md_socket_send(md_stream_get_fd(p.peer), &partial, 1, 0) == 1);
+            MD_CHECK(md_stream_recv(p.host, &hdr, &payload, 15000) < 0);
+            MD_CHECK(md_stream_silence_expired(p.host));
+        } else {
+            if (round == 2) {
+                /* Abortive close on this plaintext fixture leg sends RST. */
+                struct linger abortive = {.l_onoff = 1, .l_linger = 0};
+                MD_CHECK(!md_socket_setopt(md_stream_get_fd(p.peer), SOL_SOCKET, SO_LINGER,
+                                           &abortive, sizeof(abortive)));
+                md_stream_destroy(p.peer);
+                p.peer = NULL;
+            } else md_stream_close(p.peer);
+            MD_CHECK(md_stream_recv(p.host, &hdr, &payload, 1000) < 0);
+        }
+        free(payload);
         host_finish_client(&ctx, p.host);
         md_stream_destroy(p.peer);
-        MD_CHECK(!ctx.client && !host_has_request(&ctx) && !session.stream_token[0]);
-        json = md_session_request_to_json(&first);
-        const MdNostrDmInfo live = {.rumor_created_at = first.issued_at, .live = true};
-        host_on_dm(client_pk, json, &live, &ctx); free(json);
+        MD_CHECK(!ctx.client && !session.stream_token[0]);
+        if (!round) continue; /* next iteration must bind the held successor */
         MD_CHECK(!host_has_request(&ctx));
+        /* A new authenticated rumor can carry the same request ID. Vary
+         * insignificant JSON whitespace so this exercises the admission
+         * ledger, not the bridge's rumor-ID deduplication. */
+        pthread_mutex_lock(&hp.mu);
+        unsigned replay_target = hp.host_live + 1;
+        pthread_mutex_unlock(&hp.mu);
+        json = md_session_request_to_json(&first);
+        char replay[2048];
+        MD_CHECK(json && round + 1 + strlen(json) < sizeof(replay));
+        snprintf(replay, sizeof(replay), "%*s%s", (int)round + 1, "", json);
+        MD_CHECK(!md_nostr_send_session_request(client, host_pk, replay));
+        free(json);
+        MD_CHECK(hist_wait(&hp, &hp.host_live, replay_target));
+        MD_CHECK(time(NULL) < first.expires_at && !host_has_request(&ctx));
     }
     md_agent_destroy(agent);
-    md_nostr_destroy(client); md_nostr_destroy(host);
+    md_nostr_destroy(client);
+    md_nostr_stop(host);
+    host_join_busy_replies(&ctx);
+    md_nostr_destroy(host);
+    md_host_access_destroy(&access);
     go_channel_close(ctx.session_req_ch); go_channel_unref(ctx.session_req_ch);
     hist_free(&hp); hist_free(&cp);
     pthread_mutex_destroy(&ctx.client_mu);
@@ -1229,14 +2174,15 @@ static void test_quality_rollback(void) {
     uint8_t pixels[64*64*4]={0};
     MdFrame f={.data=pixels,.width=64,.height=64,.stride=256,.data_size=sizeof(pixels),.format=MD_PIX_CAPTURE_BGRA,.buf_type=MD_BUF_CPU};
     MdCaptureCtx cap={.output_rect={0,0,64,64}};
+    MD_CHECK(host_start_writer(&ctx, p.host) == 0);
     fail_quality=true; host_encode_frame(&ctx,&cap,&f,true,true); fail_quality=false;
     MD_CHECK(!atomic_load(&ctx.capture_failed) && ctx.quality.max_width==64 && md_encoder_get_bitrate(e)==1000000);
     MdPacketHeader h; uint8_t *body=NULL;
     MD_CHECK(!md_stream_recv(p.peer,&h,&body,1000) && h.type==MD_PKT_SESSION_STATE); free(body);
     host_encode_frame(&ctx,&cap,&f,true,true);
     MD_CHECK(!md_stream_recv(p.peer,&h,&body,1000) && h.type==MD_PKT_VIDEO_FRAME); free(body);
-    destroy_pair(p); ctx.client=NULL;
-    ctx.control_epoch++; ctx.quality=(MdQuality){32,32,1000000,15};
+    host_stop_writer(&ctx, p.host); destroy_pair(p);
+    ctx.quality=(MdQuality){32,32,1000000,15};
     ctx.quality_revision++; ctx.quality_pending=true;
     fail_quality=true; host_encode_frame(&ctx,&cap,&f,false,false); fail_quality=false;
     MD_CHECK(ctx.quality_error && !ctx.quality_pending && !atomic_load(&ctx.capture_failed));
@@ -1253,11 +2199,14 @@ static void test_encoder_epoch(void) {
     pthread_mutex_init(&ctx.client_mu,NULL);
     host_capture_sync_init(&ctx.sync,NULL,NULL,&ctx.client_mu,&ctx.pkt_seq,64,64,NULL);
     uint8_t bytes[]={0}; uint64_t gen=host_capture_sync_frame_tag(&ctx.sync);
-    MdEncodedPacket pkt={.data=bytes,.size=sizeof(bytes),.tag=(1ULL<<32)|gen};
+    MD_CHECK(host_start_writer(&ctx, p.host) == 0);
+    MdEncodedPacket pkt={.data=bytes,.size=sizeof(bytes),.tag=(1ULL<<32)|gen,.is_key=true};
     on_encoded(&pkt,&ctx); MD_CHECK(!ctx.frames_sent && !ctx.pkt_seq && md_stream_is_connected(p.host));
-    pkt.tag=(2ULL<<32)|gen; on_encoded(&pkt,&ctx); MD_CHECK(ctx.frames_sent==1 && ctx.pkt_seq==1);
+    pkt.tag=(2ULL<<32)|gen; on_encoded(&pkt,&ctx);
     MdPacketHeader h; uint8_t *body=NULL;
-    MD_CHECK(!md_stream_recv(p.peer,&h,&body,1000) && h.type==MD_PKT_VIDEO_FRAME); free(body);
+    MD_CHECK(!md_stream_recv(p.peer,&h,&body,1000) && h.type==MD_PKT_VIDEO_FRAME && h.sequence==0); free(body);
+    host_stop_writer(&ctx, p.host);
+    MD_CHECK(ctx.frames_sent==1 && ctx.pkt_seq==1);
     pthread_mutex_destroy(&ctx.client_mu); destroy_pair(p);
 }
 static void test_quality_rebind(void) {
@@ -1298,24 +2247,39 @@ static void test_monitor_switch(void) {
     MdEncoderConfig cfg={.width=64,.height=64,.fps=30,.bitrate=1000000};
     MdEncoder *e=md_encoder_create(&cfg); MD_CHECK(e);
     MdCaptureRect old={0,0,640,360};
-    host_capture_sync_init(&ctx.sync,e,NULL,&ctx.client_mu,&ctx.pkt_seq,64,64,&old);
+    host_capture_sync_init(&ctx.sync,e,NULL,&ctx.client_mu,&ctx.video_seq_end,64,64,&old);
+    MD_CHECK(host_start_writer(&ctx, p.host) == 0);
+    pthread_mutex_lock(&ctx.client_mu);
     host_capture_sync_packet_sent(&ctx.sync,host_capture_sync_frame_tag(&ctx.sync),ctx.pkt_seq++);
+    ctx.video_seq_end = ctx.pkt_seq;
+    pthread_mutex_unlock(&ctx.client_mu);
     MdCaptureConfig capcfg={.output="id:1"};
     CaptureThread ct={.host=&ctx,.capture=test_capture_create(&capcfg)};
     MdCaptureCtx *old_capture=ct.capture;
+    uint8_t stale_byte = 0;
+    MdEncodedPacket stale_idr = {.data = &stale_byte, .size = 1, .is_key = true,
+        .tag = host_frame_tag(ctx.control_epoch, host_capture_sync_frame_tag(&ctx.sync))};
     host_switch_output(&ct);
     MD_CHECK(ct.capture!=old_capture && !ctx.output_pending && !strcmp(ctx.outputs.selected,"id:2"));
     MdPacketHeader hdr; uint8_t *payload=NULL;
     MD_CHECK(!md_stream_recv(p.peer,&hdr,&payload,1000) && hdr.type==MD_PKT_SESSION_STATE); free(payload);
+    on_encoded(&stale_idr, &ctx);
+    pthread_mutex_lock(&ctx.client_mu);
+    MD_CHECK(!ctx.writer.video.count && ctx.writer.awaiting_idr && !ctx.frames_sent);
+    pthread_mutex_unlock(&ctx.client_mu);
     host_encode_frame(&ctx,ct.capture,&ctx.cached_frame,true,true);
     MD_CHECK(ctx.sync.rect.x==640);
-    int x,y; MD_CHECK(host_capture_sync_map_point(&ctx.sync,64,64,0,1,1,&x,&y)==HOST_POINT_DROPPED);
+    int x,y;
+    pthread_mutex_lock(&ctx.client_mu);
+    MD_CHECK(host_capture_sync_map_point(&ctx.sync,64,64,0,1,1,&x,&y)==HOST_POINT_DROPPED);
+    pthread_mutex_unlock(&ctx.client_mu);
     MD_CHECK(!md_stream_recv(p.peer,&hdr,&payload,1000) && hdr.type==MD_PKT_VIDEO_FRAME); free(payload);
     fail_output_capture=true; ctx.output_pending=true; strcpy(ctx.desired_output,"id:1"); ctx.output_revision++;
     old_capture=ct.capture; host_switch_output(&ct);
     MD_CHECK(ct.capture==old_capture && !strcmp(ctx.outputs.selected,"id:2") && !ctx.output_pending);
     MD_CHECK(!md_stream_recv(p.peer,&hdr,&payload,1000) && hdr.type==MD_PKT_SESSION_STATE); free(payload);
     md_capture_destroy(ct.capture); free(ct.owned_output); free(ctx.cached_frame.data); free(ctx.quality_pixels);
+    host_stop_writer(&ctx, p.host);
     md_encoder_destroy(e); destroy_pair(p); pthread_cond_destroy(&ctx.capture_control_cv); pthread_mutex_destroy(&ctx.client_mu);
     fail_output_capture=fake_output_capture=false;
 }
@@ -1323,7 +2287,9 @@ static void test_quality_control(void) {
     Pair p=pair(); MdSession s; MdSessionAccept a=reserve(&s,MD_CAP_VIDEO);
     s.quality_present=true;
     send_proof(p,&a); MD_CHECK(!md_stream_accept_binding(p.host,&s)); ack(p,MD_CAP_VIDEO);
-    HostCtx ctx=context(&s); ctx.client=p.host;
+    HostCtx ctx=context(&s);
+    pthread_mutex_init(&ctx.client_mu,NULL);
+    MD_CHECK(host_start_writer(&ctx, p.host) == 0);
     ctx.quality_policy=(MdQuality){1280,720,2000000,30};
     char *json=md_quality_control(&(MdQuality){1920,1080,8000000,60});
     MdPacketHeader h={.type=MD_PKT_SESSION_CONTROL,.payload_len=(uint32_t)strlen(json)};
@@ -1337,16 +2303,158 @@ static void test_quality_control(void) {
     MD_CHECK(ctx.quality.max_width==1280);
     MdPacketHeader reply; uint8_t *body=NULL;
     MD_CHECK(!md_stream_recv(p.peer,&reply,&body,1000) && reply.type==MD_PKT_SESSION_STATE); free(body);
-    free(json); destroy_pair(p);
+    free(json); host_stop_writer(&ctx, p.host); destroy_pair(p);
+    pthread_mutex_destroy(&ctx.client_mu);
     p=pair(); a=reserve(&s,MD_CAP_AGENT); send_proof(p,&a);
     MD_CHECK(!md_stream_accept_binding(p.host,&s)); ack(p,MD_CAP_AGENT);
     ctx=context(&s); ctx.client=p.host;
     handle_client_packet(&ctx,&h,(const uint8_t*)"{}"); closed(p); destroy_pair(p);
 }
+/* Framed application fixture behind an encrypted-byte proxy. The payload
+ * stands in for two large IDRs; no codec or desktop is needed in this gate. */
+#define SLOW_FRAME_BYTES (960u * 1024u)
+
+static MdSocket slow_accept(void *arg, uint32_t timeout_ms, char *peer, size_t peer_len) {
+    (void)timeout_ms; (void)peer; (void)peer_len;
+    MdSocket *fd = arg;
+    MdSocket accepted = *fd;
+    *fd = -1;
+    return accepted;
+}
+
+static void test_slow_host(MdSocket fd) {
+    MdSession s;
+    MdSessionAccept a = reserve(&s, MD_CAP_VIDEO);
+    MdStreamTlsConfig tls = {.enabled = true};
+    MdStreamAcceptor acceptor = {.ctx = &fd, .accept = slow_accept};
+    MdStreamServer *server = md_stream_server_create_acceptor(&acceptor, 0, &tls);
+    char pin[65];
+    if (!server || md_stream_server_tls_fingerprint(server, pin)) abort();
+    printf("%s %s\n", pin, a.stream_token);
+    fflush(stdout);
+    MdStream *stream = md_stream_server_accept(server, 5000);
+    md_stream_server_destroy(server);
+    HostCtx ctx = context(&s);
+    track_slow_write = true;
+    if (!stream || pthread_mutex_init(&ctx.client_mu, NULL) ||
+        host_bind_candidate(&ctx, stream) || md_stream_start_liveness(stream) ||
+        host_start_writer(&ctx, stream)) abort();
+    uint8_t *frame = malloc(SLOW_FRAME_BYTES);
+    if (!frame) abort();
+    for (int i = 1; i <= 2; i++) {
+        memset(frame, i, SLOW_FRAME_BYTES);
+        MdEncodedPacket pkt = {.data = frame, .size = SLOW_FRAME_BYTES, .is_key = true};
+        on_encoded(&pkt, &ctx);
+    }
+    free(frame);
+    uint64_t last_ping = md_now_ms(), end = last_ping + 22000;
+    unsigned pongs = 0, requests = 0;
+    bool eof = false;
+    while (md_now_ms() < (int64_t)end && md_stream_is_connected(stream)) {
+        MdPacketHeader hdr;
+        uint8_t *body = NULL;
+        int rc = md_stream_recv(stream, &hdr, &body, 25);
+        free(body);
+        uint64_t now = md_now_ms();
+        if (rc < 0) { eof = true; break; }
+        if (!rc) {
+            if (hdr.type == MD_PKT_PING) requests++;
+            else MD_CHECK(hdr.type == MD_PKT_PONG && !hdr.payload_len);
+            if (hdr.type == MD_PKT_PONG) pongs++;
+            handle_client_packet(&ctx, &hdr, NULL);
+        }
+        if (now - last_ping >= 1000) {
+            pthread_mutex_lock(&ctx.client_mu);
+            host_enqueue_control(&ctx, MD_PKT_PING, 0, NULL, 0);
+            pthread_mutex_unlock(&ctx.client_mu);
+            last_ping = now;
+        }
+    }
+    bool silent = md_stream_silence_expired(stream);
+    if (silent) fprintf(stderr, "slow-link host: receive-silence deadline expired\n");
+    MD_CHECK(!silent);
+    host_finish_client(&ctx, stream);
+    MD_CHECK(eof && requests == 1 && pongs > 0 && ctx.frames_sent == 2);
+    MD_CHECK(longest_video_write_ms > MD_STREAM_WRITE_STALL_MS);
+    printf("longest successful video write: %lld ms\n", (long long)longest_video_write_ms);
+    pthread_mutex_destroy(&ctx.client_mu);
+}
+
+static void test_slow_peer(uint16_t port, const char *pin, const char *token) {
+    MdStreamTlsConfig tls = {.enabled = true, .cert_sha256 = pin};
+    Pair p = {.peer = md_stream_connect_tls("127.0.0.1", port, 5000, &tls)};
+    if (!p.peer) abort();
+    MdSessionAccept a = {.session_id = "negotiated-id", .granted = MD_CAP_VIDEO,
+                         .tree_format = MD_TREE_FORMAT_COMPACT};
+    snprintf(a.stream_token, sizeof(a.stream_token), "%s", token);
+    send_proof(p, &a);
+    ack(p, MD_CAP_VIDEO);
+    MD_CHECK(!md_stream_start_liveness(p.peer));
+    unsigned frames = 0, pings = 0;
+    uint32_t next_seq = 0, tx_seq = 1;
+    bool pong = false;
+    int64_t last_keepalive = md_now_ms();
+    while (!pong && next_seq < 32) {
+        MdPacketHeader hdr;
+        uint8_t *body = NULL;
+        int rc = md_stream_recv(p.peer, &hdr, &body, 250);
+        if (rc == 1) {
+            int64_t now = md_now_ms();
+            if (now - last_keepalive >= 1000) {
+                MD_CHECK(!md_stream_send_progress(p.peer, MD_PKT_PONG, tx_seq++, NULL, 0));
+                last_keepalive = now;
+            }
+            continue;
+        }
+        if (rc) fprintf(stderr, "slow-link peer: recv rc=%d after %u complete frames (receive silence=%s)\n",
+                        rc, frames, md_stream_silence_expired(p.peer) ? "expired" : "not expired");
+        MD_CHECK(rc == 0);
+        if (rc) break;
+        MD_CHECK(hdr.sequence == next_seq++);
+        if (hdr.type == MD_PKT_VIDEO_FRAME) {
+            if (frames == 1) MD_CHECK(pings > 0); /* control queued during frame 1 wins over frame 2 */
+            frames++;
+            MD_CHECK(frames <= 2 && hdr.payload_len == SLOW_FRAME_BYTES);
+            size_t i = 0;
+            while (i < hdr.payload_len && body[i] == frames) i++;
+            MD_CHECK(i == SLOW_FRAME_BYTES);
+            if (frames == 2) MD_CHECK(!md_stream_send_progress(p.peer, MD_PKT_PING, tx_seq++, NULL, 0));
+        } else if (hdr.type == MD_PKT_PING) {
+            pings++;
+            MD_CHECK(!hdr.payload_len && !md_stream_send_progress(p.peer, MD_PKT_PONG, tx_seq++, NULL, 0));
+        } else {
+            MD_CHECK(hdr.type == MD_PKT_PONG && !hdr.payload_len && frames == 2);
+            pong = true;
+        }
+        free(body);
+    }
+    MD_CHECK(!md_stream_silence_expired(p.peer));
+    MD_CHECK(frames == 2 && pings > 0 && pong && md_stream_is_connected(p.peer));
+    md_stream_destroy(p.peer);
+}
+
 int main(int argc, char **argv) {
+#ifndef _WIN32
+    if (argc > 2 && !strcmp(argv[1], "--consent-host-fixture")) {
+        fake_output_capture = consent_fixture = true;
+        return md_host_main_not_run(argc - 1, argv + 1);
+    }
+#endif
 #ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
 #endif
+    if (argc == 3 && !strcmp(argv[1], "--slow-host")) {
+        test_slow_host((MdSocket)atoi(argv[2]));
+        return md_test_report();
+    }
+    if (argc == 5 && !strcmp(argv[1], "--slow-peer")) {
+        test_slow_peer((uint16_t)atoi(argv[2]), argv[3], argv[4]);
+        return md_test_report();
+    }
+    if (argc == 2 && !strcmp(argv[1], "--saturated-send")) {
+        test_saturated_send();
+        return md_test_report();
+    }
     if (argc == 3 && !strcmp(argv[1], "--rebind-fixture")) {
         test_relay_rebind(argv[2]);
         return md_test_report();
@@ -1356,8 +2464,23 @@ int main(int argc, char **argv) {
         hist_session(argv[2], "nip5f-quoted-seal", 0, 0, false);
         return md_test_report();
     }
+    if (argc == 5 && !strcmp(argv[1], "--local-deny-fixture")) {
+        test_local_deny(argv[2],argv[3],argv[4]);
+        return md_test_report();
+    }
+    if (argc == 3 && !strcmp(argv[1], "--projection-fixture")) {
+        test_relay_projection(argv[2]);
+        return md_test_report();
+    }
     if (argc == 4 && !strcmp(argv[1], "--grant-fixture")) {
         test_relay_grant(argv[2], (uint32_t)strtoul(argv[3], NULL, 10));
+        return md_test_report();
+    }
+    if (argc == 5 && !strcmp(argv[1], "--inbox-reply-fixture")) {
+#ifdef MD_TEST_INBOX_LOOPBACK
+        md_test_inbox_loopback = true;
+#endif
+        test_inbox_reply(argv[2], argv[3], argv[4]);
         return md_test_report();
     }
     if (argc == 4 && !strcmp(argv[1], "--two-relay-fixture")) {
@@ -1377,12 +2500,13 @@ int main(int argc, char **argv) {
     test_quality_control();
     test_capture_admission();
     test_idle_capture_rebind();
-    test_request_cache();
     test_request_gate();
     test_rearm_request();
     test_agent_replacement_failure();
     test_candidate_and_second_client(); test_unbound_dispatch(); test_bad_proofs();
     test_attended_tls_revocation();
+    test_input_edges();
+    test_input_grant_teardown();
     test_legacy_tls_refusal();
     test_denied_capabilities(); test_late_publication(); test_expiry_and_strict_json();
     return md_test_report();

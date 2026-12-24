@@ -35,7 +35,7 @@ the operator; `$SRC`, `$WORK` and `$NOSTRC` must not overlap output directories.
 
 Pin metadesk and nostrc by full Git SHA. An exported source tree must contain
 `.metadesk-commit` / `.nostrc-commit`, respectively (40 hex characters). Native
-spec pins nostrc `6f7a8d025768d497bef700fe55eea1c687dac328` and includes the
+spec pins nostrc `e61df5198abef58f079a22ff1e1b5b9971879eee` and includes the
 complete upstream source export **with its pinned submodules**, not a GitHub
 archive with empty submodule directories. Record the archive hashes in release
 provenance. Manifests include per-packaging-file hashes, source/nostrc revisions,
@@ -58,7 +58,7 @@ from **its own nostrc revision** (`NOSTRC_FIPS_REVISION` in the release
 workflow, `nostrc_fips_revision` in the spec; the export carries
 `.nostrc-commit` like the other). The archive holds private copies of the
 nostrc runtime it needs, so that revision is independent of the nostrc pin
-above; it provides libfipsnode ABI 5 (metadesk needs 3 or newer). `build.sh native` takes the
+above; it provides libfipsnode ABI 6 (metadesk needs 3 or newer). `build.sh native` takes the
 prefix in `MD_FIPSNODE_PREFIX` and refuses to build without it.
 `build-fipsnode.sh` stamps the prefix (`share/fipsnode`: revision, archive
 hash, licence texts); `build.sh` checks the archive against the stamp, checks
@@ -170,6 +170,12 @@ Wayland input remains a source-build opt-in. No service smoke here exercises
 live capture, AT-SPI, or uinput.
 
 ## OCI producer and runtime consumer
+
+The host-only OCI producer is exempt from the embedded-node desktop release
+requirement. It uses direct IP or a separate
+[`fipsd` sidecar](../../deploy/containers/compose.mesh.yaml); the default recipe
+does not supply a node prefix. An explicit private build using
+`MD_FIPSNODE_PREFIX` can still link the static node.
 
 `Containerfile.producer` uses the pinned Ubuntu 24.04 multiarch digest from the
 contract validation. Supply a complete private context containing `src/`,

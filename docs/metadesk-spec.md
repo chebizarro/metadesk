@@ -91,12 +91,17 @@ The normal runtime uses an external FIPS daemon plus metadesk host/client proces
 
 ### 2.2.1 External FIPS Runtime Contract
 
-The first supported migration scope is Linux and macOS. Both platforms use a Unix-domain FIPS control socket; Windows and OpenWrt are outside this first-pass metadesk integration scope, even though nostrc's `fipsd` ships a Windows ARM64 build.
-
-metadesk requires nostrc's `fipsd` (0.1.0 or later), the only FIPS implementation it targets, with these capabilities enabled or available:
+Daemon mode targets nostrc's `fipsd` (0.1.0 or later). Linux and macOS use a
+Unix-domain control socket. Windows uses bounded TCP on `127.0.0.1:21210` by
+default, or the numeric port configured with `--fips-control`. The Windows
+control transport does not authenticate the daemon; readiness replies are
+routing hints and cannot replace account authentication, pinned TLS, or the
+stream proof. See [Windows qualification](testing/windows-build.md) for which
+checks have run. Embedded FIPS and explicit direct TCP do not require the
+external daemon. Daemon-mode requirements are:
 
 - TUN adapter routing for `fd00::/8` and `.fips` DNS/address derivation.
-- Control socket enabled, with `show_status`, `show_peers`, and `show_sessions` available for readiness checks.
+- Control endpoint enabled, with `show_status`, `show_peers`, and `show_sessions` available for readiness checks.
 - Peer reachability configured in FIPS, either by static peers or by Nostr overlay discovery (`node.rendezvous.nostr.enabled`, operator-selected `node.rendezvous.nostr.advert_relays` and `node.rendezvous.nostr.dm_relays`, `peers[].via_nostr`, and appropriate UDP/TCP/Tor advert settings).
 - FIPS-owned overlay adverts, traversal signaling, STUN, UDP hole punching, retry/cooldown, ACLs, and mesh route maintenance.
 
@@ -292,25 +297,72 @@ The `sequence` of every host → client packet comes from one per-stream counter
 The human video client forwards mouse and keyboard input as a little-endian binary payload (`src/core/input_event.h`):
 
 ```
-offset 0   u8   kind        1 MOVE, 2 BUTTON (press + release), 3 WHEEL, 4 KEY, 5 TEXT
-offset 1   u8   button      BUTTON: 1 left, 2 middle, 3 right; KEY: modifier mask
-offset 2   i16  x           MOVE/BUTTON: frame x; WHEEL: dx
-offset 4   i16  y           MOVE/BUTTON: frame y; WHEEL: dy
-offset 6   u16  text_len    KEY name or TEXT bytes that follow (at most 256)
+offset 0   u8   kind        1 MOVE, 2 BUTTON (click), 3 WHEEL, 4 KEY (combo), 5 TEXT
+                            6 BUTTON_DOWN, 7 BUTTON_UP, 8 KEY_DOWN, 9 KEY_UP, 10 KEY_REPEAT
+offset 1   u8   detail      buttons: 1 left, 2 middle, 3 right; legacy KEY: modifier mask
+offset 2   i16  x           MOVE/button events: frame x; WHEEL: dx
+offset 4   i16  y           MOVE/button events: frame y; WHEEL: dy
+offset 6   u16  text_len    key name or TEXT bytes that follow (at most 256)
 offset 8   text_len bytes of UTF-8
 then       u16  frame_w     the decoded frame the point was mapped onto:
            u16  frame_h     its size (0x0 when no frame is shown) and the
            u32  frame_seq   sequence of the video packet it was decoded from
 ```
 
-MOVE/BUTTON points are pixels of the decoded frame that is on screen. The 8-byte frame tag after the text lets the host interpret a point against that frame, even when the host has changed geometry since (§9.3, md-383x). The host ignores bytes after the tag; they are reserved for later fields.
+MOVE and button-event points are pixels of the decoded frame that is on screen. The 8-byte frame tag after the text lets the host interpret a point against that frame, even when the host has changed geometry since (§9.3, md-383x). The host ignores bytes after the tag; they are reserved for later fields.
 
 Compatibility: the tag was appended without a header `version` bump. The payload length tells the two forms apart, and a version bump would also break video for a mixed pair.
 
 - A host built before the tag parses the 8-byte header and the text, then ignores the trailing tag. It maps points as it always did.
 - A current host rejects a payload without the tag (`8 + text_len` bytes) and drops it, keys included. It does not guess the geometry of an untagged point.
 
-As with the stream binding (md-mrw, md-6ns), upgrade host and client together.
+The original frame-tag upgrade still requires compatible video/geometry peers.
+Held input is a separate, additive v1 extension:
+
+- The viewer offers optional boolean `input_edges: true` in its session
+  request. The host echoes true in the authenticated acceptance only if
+  offered and INPUT is granted. Missing/false means legacy; a viewer rejects
+  an unsolicited true or an echo without INPUT. Bind and ACK are unchanged.
+- Only when echoed does a viewer send button/key edges. A new viewer with
+  an old host sends one legacy click per mouse down and key combos with the
+  legacy modifier mask. An old viewer with a new host does the same. No
+  event is sent in both formats. The host ignores unnegotiated edge kinds
+  and applies the same INPUT authorization to every kind.
+- A button down maps its point as before. An up uses its point if it still
+  maps, otherwise releases at the current pointer location (the viewer can
+  send `(-1,-1)` for a positionless up). Orphan ups and duplicate downs
+  do nothing. Key edges use the key name, zero detail and no coordinates.
+  In edge mode the viewer sends physical US positions, including punctuation
+  and distinct left/right modifiers. F1 and Escape remain local controls.
+- Each SDL repeat for a still-held key other than a modifier or lock emits
+  `KEY_REPEAT` (kind 10, key name, zero detail and no coordinates). This is a
+  one-shot event, not a new down, tap, or repeat lease. The host requires an
+  active INPUT grant and that the named key is still in its held set. Windows
+  sends another down without an intervening up; macOS posts a CGEvent down
+  marked as autorepeat. Linux uinput and GNOME portal ignore kind 10: uinput
+  exposes `EV_REP`, and the compositor/toolkit handles repeat for held portal
+  keys. This keeps repeat at a single source per backend.
+- Windows/macOS software repeat follows the viewer's configured delay and
+  rate. It incurs link latency and can show jitter; it never schedules more
+  events on the host if the input stream stalls. Linux keeps its native
+  timing and stops on release or the existing receive-silence teardown.
+  `8129a78` hosts safely ignore unknown kind 10; old edge viewers do not send
+  it, so explicit repeat on Windows/macOS needs both peers updated. Peers
+  without `input_edges` keep legacy SDL repeats and the TEXT operation is
+  unchanged.
+- The viewer releases its pointer holds on window leave or overlay pointer
+  capture, and its key holds on overlay keyboard capture. Focus loss,
+  local overlay shortcuts, and deliberate disconnect release both. A held
+  key/button is not reasserted on focus return or reconnect. The host
+  releases buttons first, then keys in reverse press order on grant loss,
+  cancellation/revocation, disconnect, receive-silence expiry (6 seconds),
+  and shutdown. The reliable ordered stream carries every transition; no
+  separate input heartbeat is needed. The host stops admitting input if
+  its backend reports a teardown release failure.
+- Agent actions and MCP remain atomic, without new persistent primitives.
+  This keeps hold ownership tied to a live human stream, not to independent
+  RPC calls. An atomic combo does not release a key the viewer already holds;
+  a click on an already held button is refused.
 
 ### 3.2 Action Format (Agent → Host)
 
@@ -334,6 +386,41 @@ Actions are JSON-encoded, sent as `MD_PKT_ACTION` payload. JSON prioritises debu
 Valid action values: `click`, `dbl_click`, `right_click`, `type`, `key_combo`, `scroll`, `focus`, `set_value`, `screenshot`.
 
 `target_id` is omitted for `key_combo`. `payload` fields are action-specific.
+
+Primary `click` by ID requires the input grant and a ready input capability.
+The guarantee depends on the host session:
+
+| Host | Check and action |
+|---|---|
+| Windows | Fresh element centre and exact UI Automation `ElementFromPoint` runtime ID, then coordinate pointer input. The hit is a snapshot; the desktop can change before input. |
+| macOS | System-wide AX point hit at the fresh centre, rechecked against the ID before `AXPress` on that exact element. No pointer fallback. |
+| GNOME X11 | Active output, topmost X11 client correlated to the AT-SPI toplevel, and a toolkit hit at the current centre of a sensitive target. GTK4 uses window-relative geometry correlated to the native 1:1 client area; an inert label directly inside the named button counts as part of that button. The X11 hit is rechecked before exact-element AT-SPI activation. No pointer fallback. |
+| GNOME Wayland | Exact live AT-SPI application and element ID, positive showing/visible/sensitive states, no reported minimisation, and the centre inside the toplevel and available ancestor bounds. Direct AT-SPI activation; **desktop placement and occlusion are unverified**. No pointer fallback. |
+
+Both GNOME paths require the toolkit to report `SENSITIVE`; `ENABLED`
+alone does not establish that the user can operate the control, and is not
+required in addition to `SENSITIVE` (GTK4 does not publish it).
+Providers that publish neither state are refused. An exact-element Action
+must still be available.
+
+On Wayland, the ID binds the target to the same unique AT-SPI bus name and
+object path in the live application tree. An inactive window can be eligible: focus does not establish
+visibility, and requiring focus would prevent background activation.
+The host refuses locally clipped/off-screen centres, but cannot tell whether
+a compositor places the entire window off a visible output or covers it.
+State checks rely on what the toolkit exposes; absent required positive
+states or missing/ambiguous identity, bounds or action cause refusal. A
+covered but otherwise eligible control may activate. The host logs
+`path=atspi-action-occlusion-unverified` on success. MCP appends a
+guarantee text item without changing the tree/delta text; JSON wire updates
+add `"action_guarantee":"occlusion-unverified"` to the full-tree envelope or
+first delta entry. Compact wire updates have no metadata slot and stay
+unchanged. This metadata applies to the action that produced the update,
+not to the tree or later actions.
+
+Linux `dbl_click`, `right_click` and `focus` by ID still require a
+verified global hit and are refused without one. Explicit coordinate
+actions are unchanged.
 
 ### 3.3 UI Tree Formats
 
@@ -384,43 +471,89 @@ JSON sessions receive JSON delta arrays in `MD_PKT_UI_TREE_DELTA`, carrying chan
 
 ### 4.1 Flow
 
-```
-Client                                    Host
-──────                                    ────
-1. Query local FIPS control socket for daemon readiness
-   show_status / show_peers / show_sessions →
-                                     ←   daemon ready and host route usable or converging
+1. Resolve and verify the host account. When using a FIPS daemon, check local
+   daemon health before signaling, not the route to the host account.
+2. Send a fresh, correlated v1 `session_request` in a sealed NIP-17 direct
+   message (DM). The host checks live delivery, freshness and authorization.
+   If accepted, it replies with `session_accept` naming the same request ID,
+   the session and grant, a certificate pin and a one-use stream token.
+3. Use an explicit TCP route or the FIPS node named by the acceptance (the
+   pinned account key if no node is named). Verify the pinned TLS 1.3
+   certificate before sending `session_bind` in `MD_PKT_SESSION_INFO`.
+   The host checks the exact grant before consuming the token and sending a
+   token-free ACK. The client verifies it before using the stream.
+4. After transport loss, a reconnect starts again with a new request and
+   proof, not a resumed grant. See [stream binding](stream-binding.md) for
+   correlation, deadlines, retry and mixed-version rules, and
+   [host resolution](host-resolution.md) for relay routing.
 
-2. Send NIP-44 DM to host npub:
-   { "type": "session_request",
-     "v": 1,
-     "capabilities": ["video","agent","input"],
-     "tree_format": "compact",
-     "fips_addr": "npub1client..." }  →
+The [local Manager launch protocol](stream-binding.md#local-manager-launch-protocol)
+is version 3; network session messages and framing remain v1. After losing a
+bound session, the Manager shows **Retrying** with **Disconnect** available.
+It returns to Connected only after a fresh bind ACK, or displays the terminal
+reason if recovery ends. The Manager and its video client must use the same
+launch version.
 
-                                     ←   Check NIP-51 allowlist
-                                     ←   If not listed: emit approval event
-                                         (human or bunker approves)
+#### Slow host startup and consent
 
-                                     ←   { "type": "session_accept",
-                                           "session_id": "<uuid>",
-                                           "fips_addr": "npub1host...",
-                                           "granted": ["video","agent"] }
+`session_request` may advertise `startup_wait: true`. The signed request's
+`issued_at`/`expires_at` still fence **ingress** and the attended approval
+inbox (10 seconds with the viewer's default timeout). The host must claim a
+fresh, authorised reservation and record its startup deadline before sending
+a correlated NIP-17 `session_pending` (v1, `request_id`, `startup_until`). It
+requires relay acknowledgement before starting slow capture or route setup.
+If acknowledgement fails, it attempts a correlated refusal bearing the same
+deadline: the viewer may already have received the interim.
+The deadline covers the configured consent budget plus bounded startup and
+reply time, at most 240 seconds from request issuance. It does not extend
+the signed request itself or permit replay after a restart.
 
-3. Open TCP connection to host
-   fd00::npub1host...:7700           →
-   Send MD_PKT_SESSION_INFO          →
-                                     ←   MD_PKT_SESSION_INFO (ack)
-   Streaming begins
-```
+A viewer only arms the extension from a live notice from its expected host,
+matching its outstanding request and received before its original monotonic
+deadline. Repeats cannot renew it. A late `session_accept` or
+`session_reject` must echo the same `startup_until`. A final reply received
+within the original deadline can arrive before the interim on another
+relay. Final acceptance still rechecks the grant, role, capture/output and
+TLS; the pinned TLS bind still consumes a separate short-lived one-use
+proof. An approved reservation can be cancelled/revoked during startup.
+
+| Viewer | Host | Behaviour |
+|---|---|---|
+| New | New | Displays waiting for host approval/startup, then accepts or reports a correlated refusal or deadline expiry. |
+| New | Old | The old host ignores the opt-in; the original request deadline and replies still apply. |
+| Old | New | No interim or extension; original deadline and v1 reply shape still apply. |
+
+A portal deadline or local cancellation is reported as a refusal, not as
+no response. No authenticated answer before the initial client deadline is
+reported as no answer (unreachable or not yet approved). Session/agent
+implementations use the same pending and reject JSON. Standalone MCP HTTP
+and stdio do not negotiate a Nostr desktop stream or run capture consent;
+their HTTP authentication/transport errors remain separate.
 
 ### 4.2 Access Control
 
-- Host maintains a NIP-51 list (kind:30000) of authorised client npubs
-- List entries carry a `caps` tag limiting granted capabilities per npub
-- Unlisted npubs trigger a metadesk approval notification that the UI or bunker listens for; this is separate from FIPS overlay discovery
-- Session tokens are NIP-44 encrypted; relay cannot read session content
-- Revocation is immediate: remove from NIP-51 list, active sessions receive a disconnect packet within one keepalive interval
+- The host's private NIP-51 allowlist (kind 30000) grants capabilities per
+  client key. Remembered admission requires loaded policy and a positive
+  intersection of the requested, listed and locally supported capabilities.
+  Unattended requests without a grant get no signed reply. Explicit attended
+  mode permits local operator approval, including **Allow Once**.
+- Each winning policy replacement is enforced as it is applied. Removal,
+  zero grants, or an unreadable or review-only winner invalidate remembered
+  authority. A reduction before bind aborts the negotiation; after bind it
+  narrows a `live_grants` stream or disconnects a legacy client. Increases
+  never widen a bound stream. A relay outage alone does not revoke a bound
+  grant; new remembered admissions require loaded policy. Allow Once is
+  independent of remembered policy.
+- A local management removal denies that client here before relay publication.
+  A remote re-add does not override a still-present local block. An opted-in
+  client stops automatic retry if it receives the authenticated `session_end`
+  revocation notice; the notice is best-effort, not a condition of enforcement.
+  See [headless session access](access.md) for grant syntax, local durability
+  and **Allow Again**. Discovery never confers authority.
+- Metadesk uses kind **37474** for opt-in public host announcements. A NIP to
+  register the kind is being drafted (`md-84ok.24`); the kind is not registered.
+  See [host management](host-management.md#public-announcement) for the format
+  and expiry rules.
 
 ### 4.3 Ports
 
@@ -801,14 +934,17 @@ The captured size can change during a session. Causes include a display mode cha
 
 ### 10.1 Connection
 
-An agent connects by initiating a standard metadesk session with capability `agent` declared. The host responds with the negotiated tree format. Video capability is optional for agent clients — a pure agent session carries only the UI tree and action channels, no video stream.
+An agent connects through standard session negotiation with `agent` requested.
+The host responds with the negotiated tree format. Video is optional. Tree
+access requires `agent`; actions additionally require `input`.
 
 ### 10.2 Interaction Loop
 
 ```
-1. Verify host npub readiness through the local FIPS daemon control socket
-2. Negotiate: capabilities=["agent"], tree_format="compact"
-3. Receive MD_PKT_UI_TREE (full tree on connect)
+1. Verify the host key; in daemon mode, check local daemon health
+2. Request capabilities=["agent","input"], tree_format="compact"; bind as in §4
+   (for read-only tree access, request only "agent")
+3. Receive optional MD_PKT_SESSION_INFO (desktop_accessibility) and MD_PKT_UI_TREE (full tree on connect)
 4. Agent reasons about tree, emits MD_PKT_ACTION
 5. Host injects action via input HAL, waits for a11y change event
 6. Host emits MD_PKT_UI_TREE_DELTA
@@ -821,7 +957,46 @@ Host responds: MD_PKT_SCREENSHOT (annotated JPEG, node IDs overlaid)
 
 ### 10.3 Accessibility Coverage Tiers
 
-The a11y HAL normalises all platform accessibility APIs into the same tree format. Coverage quality varies by application type, not by platform.
+The a11y HAL normalises platform accessibility APIs into the same tree
+format. Coverage depends on the application, toolkit, platform and desktop
+configuration. On Linux, a bound Agent grant (not video-only) enables
+`org.a11y.Status.IsEnabled` on `org.a11y.Bus` **on the session bus**. Apps
+publish trees on the separate AT-SPI bus discovered through `GetAddress`.
+The [AT-SPI 2.52 launcher](https://github.com/GNOME/at-spi2-core/blob/AT_SPI2_CORE_2_52_0/bus/at-spi-bus-launcher.c)
+also updates the GNOME toolkit accessibility key if the schema is installed,
+so the host treats that path as persistent and journals the prior setting
+before changing it. See [host management](host-management.md#desktop-accessibility)
+for cleanup and opt-out.
+
+Typical toolkit behavior (not a guarantee that any individual application
+publishes a usable tree):
+
+- [GTK3](https://github.com/GNOME/gtk/blob/3.24.41/gtk/a11y/gtkaccessibility.c)
+  uses the ATK bridge, which can be disabled with `NO_AT_BRIDGE=1`.
+  [GTK4](https://github.com/GNOME/gtk/blob/4.14.5/gtk/a11y/gtkatspicontext.c)
+  has a built-in AT-SPI backend and discovers the bus via `GetAddress`.
+  In an isolated Ubuntu GNOME VM X11 fixture with the bus reachable, GTK 3.24
+  and GTK 4.14 already exposed their owned controls with `IsEnabled=false`
+  and continued to expose them afterward. This does not show that GTK works
+  when the bus itself is absent.
+- [Qt](https://github.com/qt/qtbase/blob/dev/src/gui/accessible/linux/dbusconnection.cpp)
+  with its Linux accessibility bridge checks both status flags and current Qt
+  listens for property changes. This suggests existing apps with that bridge
+  can respond without restarting; exact versions and app builds may differ.
+- [Chromium](https://chromium.googlesource.com/chromium/src/+/refs/tags/135.0.7031.0/ui/accessibility/platform/atk_util_auralinux.cc)
+  checks `IsEnabled` or a startup/force option before initializing its ATK
+  bridge; restart if an already-open browser or Electron app is missing.
+  Embedded Chromium behavior depends on the application's Electron version
+  and overrides.
+- [Firefox](https://searchfox.org/firefox-main/source/accessible/atk/Platform.cpp)
+  has platform/pref checks and a property-change path gated on window
+  activation. Firefox 159 appeared when started after enablement in the
+  private X11 fixture; the already-running instance did not appear during
+  the observed interval. The fixture did not exercise foreground activation.
+
+The optional session-info packet carries a `desktop_accessibility` object
+with `state`, `reason`, and `restart_may_be_needed`. It does not change the
+grant handshake or tree shapes; older clients may ignore it.
 
 | Tier | Applications | Agent Strategy |
 |---|---|---|
@@ -847,6 +1022,17 @@ In addition to the binary packet protocol (§3.1), metadesk provides an MCP serv
 The authoritative tool table lives in [AGENT_API.md](AGENT_API.md#available-tools).
 `find` and `subtree` default to compact; the other reads return JSON.
 `limit` is bounded to 1–500 and `depth` to 0–64.
+MCP tool results report accessibility status in
+`_meta["metadesk/desktop_accessibility"]` without changing `content` or
+`isError`. Stdio is a local agent scope while the process serves it. HTTP
+leases accessibility during authorized `POST /mcp` dispatch and while an
+authorized `GET /mcp` SSE stream is open. These scopes overlap: the last
+dispatch or stream to end releases the lease. There is no durable session
+ID or idle timer; a POST-only client releases between requests, and an idle
+but connected SSE client keeps its lease. Revoked live grants close SSE;
+temporarily unknown grants hold the stream open without an accessibility
+lease. The listener alone, health probes and rejected requests never enable
+accessibility.
 The UI tree resource defaults to compact (`text/plain`); the host switch
 `--mcp-tree-format=json|compact` selects its format (`application/json` for JSON).
 This switch only controls the resource, not read-tool defaults or action results.

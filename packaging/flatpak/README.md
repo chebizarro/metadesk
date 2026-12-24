@@ -13,7 +13,7 @@ and QR-enabled source builds. The Manager Flatpak uses `-Dmanager_qr=disabled`
 and does not bundle libqrencode or ZBar pending `md-rvu4`.
 
 Dependencies are pinned in `modules.json`. nostrc
-`6f7a8d025768d497bef700fe55eea1c687dac328` is installed to a private SDK
+`e61df5198abef58f079a22ff1e1b5b9971879eee` is installed to a private SDK
 prefix during the build. The runtime SDK supplies GNOME/GLib, PipeWire,
 AT-SPI headers, OpenSSL and system integration libraries. Own modules supply
 SDL2, libyuv, cJSON, libb2, Jansson, secp256k1, nsync, libwebsockets, libsodium,

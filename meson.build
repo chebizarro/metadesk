@@ -11,6 +11,18 @@ project('metadesk', ['c', 'cpp'],
 )
 
 # ── Platform detection ───────────────────────────────────────────────────────
+release_tag = get_option('release_tag')
+product_version = meson.project_version() + '-dev'
+if release_tag != ''
+  version_python = find_program('python3', 'python')
+  product_version = run_command(version_python,
+    files('packaging/release/tag_version.py'), release_tag, check : true).stdout().strip()
+endif
+
+version_config = configuration_data()
+version_config.set_quoted('MD_HOST_VERSION', product_version)
+configure_file(output : 'md_host_version.h', configuration : version_config)
+
 host_os = host_machine.system()  # 'linux', 'darwin', 'windows'
 
 if host_os == 'linux'
@@ -29,6 +41,8 @@ endif
 
 if host_os == 'windows'
   add_project_arguments('-DSDL_MAIN_HANDLED', language : ['c', 'cpp'])
+  configure_file(input : 'packaging/macos/ca/cacert-2026-12-03.pem',
+    output : 'cacert.pem', copy : true, install_dir : get_option('bindir'))
 endif
 
 # ── Options ──────────────────────────────────────────────────────────────────
@@ -102,7 +116,7 @@ if _nostrc_mode == 'installed'
   # Request ordinary pkg-config flags. The static NIP archives are the only
   # libraries installed for those NIPs; core_deps supplies the shared system
   # closure below, without asking Meson to prefer static system libraries.
-  dep_nostr = dependency('nostr', version : '>=2.5.2', method : 'pkg-config')
+  dep_nostr = dependency('nostr', version : '>=2.6.0', method : 'pkg-config')
   dep_nostr_json = dependency('libnostr-json', version : '>=2.0.2', method : 'pkg-config')
   _nostrc_libdir = dep_nostr.get_variable(pkgconfig : 'libdir')
   _nostrc_incdir = dep_nostr.get_variable(pkgconfig : 'includedir')
@@ -121,7 +135,9 @@ if _nostrc_mode == 'installed'
   endforeach
   foreach _dep : _nostrc_pc_deps
     _libdir = _dep.get_variable(pkgconfig : 'libdir')
-    if _libdir != _nostrc_libdir
+    # Relocatable .pc files can spell this directory via ${pcfiledir}/../...
+    # while other components use the absolute install path.
+    if not fs.is_samepath(_libdir, _nostrc_libdir)
       error('Installed nostrc components must share one libdir. Check PKG_CONFIG_PATH.')
     endif
   endforeach
@@ -362,6 +378,8 @@ if host_os == 'linux'
   dep_udev      = dependency('libudev',         version : '>=252')
   dep_xcb_input = dependency('xcb-xinput', version : '>=1.15')
   dep_xcb = dependency('xcb', version : '>=1.15')
+  dep_x11_proto = [dependency('resourceproto', version : '>=1.2'),
+                   dependency('randrproto', version : '>=1.5')]
   dep_xau = dependency('xau')
   dep_ei = dependency('libei-1.0', version : '>=1.2', required : get_option('portal_input'))
   if dep_ei.found()
@@ -372,6 +390,7 @@ if host_os == 'linux'
   dep_dbus      = dependency('dbus-1',          version : '>=1.14')
   # a11y_atspi.c calls g_object_unref/g_boxed_free directly; atspi-2.pc only
   # exposes gobject-2.0 privately, so link it explicitly.
+  dep_desktop_gio = dependency('gio-2.0', version : '>=2.72')
   dep_gobject   = dependency('gobject-2.0')
   # uuid_generate/uuid_unparse_lower: libSystem on macOS, libuuid on Linux.
   dep_uuid      = dependency('uuid')
@@ -380,11 +399,12 @@ if host_os == 'linux'
     'src/core/capture_pipewire.c',
     'src/core/portal_lock.c',
     'src/core/a11y_atspi.c',
+    'src/core/a11y_x11.c',
     'src/core/input_uinput.c',
     'src/core/ipc_unix.c',
   )
   platform_hal_deps += [dep_pipewire, dep_atspi, dep_udev, dep_dbus,
-                        dep_gobject, dep_uuid, dep_xcb_input, dep_xcb, dep_xau]
+                        dep_gobject, dep_desktop_gio, dep_uuid, dep_xcb_input, dep_xcb, dep_xau] + dep_x11_proto
 
 elif host_os == 'darwin'
   add_languages('objc', required : true)
@@ -597,7 +617,7 @@ foreach _component, _libraries : _signer_components
       _signer_lib = cc.find_library(_library, dirs : [_nostrc_build / 'nips' / _component])
     elif _component == 'nip04' or _component == 'nip46'
       _signer_lib = dependency(_component, method : 'pkg-config')
-      if _signer_lib.get_variable(pkgconfig : 'libdir') != _nostrc_libdir
+      if not fs.is_samepath(_signer_lib.get_variable(pkgconfig : 'libdir'), _nostrc_libdir)
         error(_component + ' must come from the selected nostrc installation.')
       endif
     else
@@ -663,6 +683,11 @@ endif
 # Also consumed by the backend-specific integration tests below.
 if enable_nip46
   dep_nip46 = _signer_libraries['nostr_nip46_core']
+  # Keep the published pin buildable until the diagnostic SDK is integrated.
+  if cc.has_function('nostr_nip46_client_get_public_key_rpc_diagnostic',
+      args : _signer_check_args, dependencies : core_deps)
+    signer_c_args += '-DMD_NIP46_IDENTITY_DIAGNOSTIC'
+  endif
 endif
 if enable_nip5f
   dep_nip5f = _signer_libraries['nostr_nip5f_core']
@@ -723,6 +748,7 @@ endif
 # ── libmetadesk (shared core library) ───────────────────────────────────────
 # Platform-agnostic sources (compiled on all platforms)
 core_sources = files(
+  'src/core/desktop_access.c',
   'src/core/log.c',
   'src/core/io_util.c',
   'src/core/md_socket.c',
@@ -759,9 +785,11 @@ core_sources = files(
   'src/core/mcp_bridge.c',
   'src/core/mcp_http.c',
   'src/core/nostr.c',
+  'src/core/host_presence.c',
   'src/core/discovery_http.c',
   'src/core/identity_resolver.c',
   'src/core/relay_plan.c',
+  'src/core/relay_check.c',
   'src/core/session_log.c',
   'src/core/packet.c',
   'src/core/stream.c',
@@ -908,6 +936,9 @@ endif
 if host_os == 'windows'
   test_win_security = executable('test_win_security', 'tests/test_win_security.c', dependencies : dep_metadesk)
   test('Windows native private storage + DPAPI', test_win_security, timeout : 30)
+  executable('test_win_tls_trust', 'tests/test_win_tls_trust.c',
+    dependencies : [dep_metadesk, dep_ssl, dep_crypto, dep_curl, dependency('libwebsockets')],
+    build_by_default : false)
 endif
 
 # ── metadesk-host ───────────────────────────────────────────────────────────
@@ -983,8 +1014,8 @@ if host_os == 'linux' or host_os == 'darwin'
   endif
 endif
 
-# Opt-in Linux full-process session fixture; never installed (md-pss).
-if enable_nip46 and host_os == 'linux'
+# Full-process session fixture; never installed (md-pss, md-oht6).
+if enable_nip46 and (host_os == 'linux' or host_os == 'windows')
   access_bunker_fixture = executable('access_bunker_fixture',
     'tests/access_bunker_fixture.c', dependencies : [dep_metadesk])
 endif
@@ -993,6 +1024,7 @@ endif
 if enable_client
   client_sources = files(
     'src/client/main.c',
+    'src/client/viewer_input.c',
     'src/client/rates.c',
     'src/client/render.c',
     'src/client/ui.cpp',
@@ -1036,7 +1068,7 @@ if enable_client
       dependencies : [dep_metadesk, dep_sdl2])
   endif
   test_client_session = executable('test_client_session',
-    files('tests/test_client_session.c', 'src/client/rates.c',
+    files('tests/test_client_session.c', 'src/client/viewer_input.c', 'src/client/rates.c',
           'src/client/render.c', 'src/client/ui.cpp'),
     include_directories : [core_inc, include_directories('src/client')],
     dependencies : [dep_metadesk, dep_sdl2, dep_imgui])
@@ -1110,6 +1142,18 @@ test_atspi = executable('test_atspi',
 )
 test('a11y tree serialisation', test_atspi)
 if host_machine.system() == 'linux'
+  test_desktop_access = executable('test_desktop_access', files('tests/test_desktop_access.c'),
+    dependencies : [dep_metadesk])
+  test('a11y desktop access lease', find_program('python3'),
+    args : [files('tests/test_desktop_access.py'), test_desktop_access], timeout : 45)
+  atspi_action_reply_fixture = executable('atspi_action_reply_fixture',
+    files('tests/atspi_action_reply_fixture.c'), dependencies : [dep_metadesk])
+  test('a11y GTK3 and GTK4 Wayland action replies (opt-in)', find_program('python3'),
+    args : [files('tests/test_atspi_action_reply.py'), atspi_action_reply_fixture], timeout : 75)
+  test('MCP HTTP authorised desktop accessibility lease', find_program('python3'),
+    args : [files('tests/test_mcp_http_access.py'), metadesk_host], timeout : 40)
+  test('a11y late GTK application registration', find_program('python3'),
+    args : [files('tests/test_atspi_late.py'), metadesk_host], timeout : 30)
   test_atspi_hit = executable('test_atspi_hit', files('tests/test_atspi_hit.c'),
     dependencies : [dep_metadesk])
   test('AT-SPI native hit adapter', test_atspi_hit)
@@ -1163,6 +1207,17 @@ foreach name : ['identity_resolver', 'relay_plan']
   test(name, executable('test_' + name, 'tests/test_' + name + '.c',
     dependencies : dep_metadesk))
 endforeach
+if host_os != 'windows'
+  test_relay_check = executable('test_relay_check', 'tests/test_relay_check.c',
+    dependencies : dep_metadesk)
+  test('manager relay check', test_relay_check, timeout : 30)
+  test('manager relay check against loopback relays', find_program('python3'),
+    args : [files('tests/relay_check_fixture.py'), test_relay_check], timeout : 120)
+  test_relay_dial = executable('test_relay_dial',
+    files('tests/test_relay_dial.c', 'src/core/discovery_http.c', 'src/core/relay_plan.c'),
+    c_args : ['-Dgetaddrinfo=md_test_getaddrinfo'], dependencies : dep_metadesk)
+  test('nostr discovered relay dial policy and backoff', test_relay_dial, timeout : 20)
+endif
 test('nostr ACL and AUTH private relays', find_program('python3'),
   args : [files('tests/nostr_acl_fixture.py'), test_nostr],
   env : nostr_test_env, timeout : 120,
@@ -1331,6 +1386,10 @@ test_fips_embed = executable('test_fips_embed',
   dependencies : [dep_metadesk, dep_threads],
 )
 test('FIPS embedded node stream', test_fips_embed, timeout : 60, is_parallel : false)
+# Native multicast needs a usable LAN interface and may need OS permission.
+# Opt in with MD_TEST_NATIVE_LAN=1; this gate never substitutes a fixture.
+test('FIPS native LAN snapshot and exact-peer dial', test_fips_embed,
+  args : ['lan-opt-in'], timeout : 60, is_parallel : false)
 test_fips_node_key = executable('test_fips_node_key', files('tests/test_fips_node_key.c'),
   dependencies : [dep_metadesk, dep_threads])
 test('FIPS embedded node key storage', test_fips_node_key)
@@ -1357,21 +1416,83 @@ test_signer = executable('test_signer',
   dependencies : [dep_metadesk],
 )
 test('signer abstraction', test_signer)
+test_private_presence = executable('test_private_presence', 'tests/test_private_presence.c',
+  dependencies : [dep_metadesk])
+test('private presence envelope and validity', test_private_presence)
+test_presence_lan = executable('test_presence_lan', files('tests/test_presence_lan.c'),
+  dependencies : [dep_metadesk])
+test('private presence LAN projection and sealed node hint', test_presence_lan)
+if host_os != 'windows'
+  test('private presence LAN binding stays off disk', find_program('python3'),
+    args : [files('tests/presence_lan_fixture.py'), test_presence_lan], timeout : 60)
+  test('private presence recovery and quiet replies', find_program('python3'),
+    args : [files('tests/private_presence_refire_fixture.py'), test_private_presence], timeout : 100)
+  test_presence_overlap = executable('test_presence_overlap', 'tests/test_presence_overlap.c',
+    dependencies : [dep_metadesk])
+  test('private presence rejects FIPS traversal overlap', find_program('python3'),
+    args : [files('tests/private_presence_refire_fixture.py'), test_presence_overlap, '--overlap', 'quiet'], timeout : 60)
+  test('private presence queue retains a fresh query when full', find_program('python3'),
+    args : [files('tests/private_presence_refire_fixture.py'), test_presence_overlap, '--overlap', 'full'], timeout : 60)
+  # Match the session-inbox fixture's literal-loopback-only route policy.
+  test_private_presence_inbox = executable('test_private_presence_inbox',
+    files('tests/test_private_presence.c', 'src/core/nostr.c', 'src/core/relay_plan.c',
+          'src/core/managed_store_controller.c'),
+    c_args : ['-DMD_TEST_INBOX_LOOPBACK'], dependencies : [dep_metadesk])
+  test('private presence fallback after inbox OK', find_program('python3'),
+    args : [files('tests/private_presence_refire_fixture.py'), test_private_presence_inbox, '--disjoint'], timeout : 70)
+endif
 
-test_host_binding = executable('test_host_binding',
-  files('tests/test_host_binding.c', 'src/core/encode_openh264_fetch.c', 'src/host/mcp_nostr_acl.c', 'src/host/mcp_proxy.c',
-    'src/host/capture_sync.c', 'src/host/lifecycle.c', 'src/host/capture_cli.c'),
+
+host_binding_sources = files('tests/test_host_binding.c', 'src/core/encode_openh264_fetch.c',
+  'src/host/mcp_nostr_acl.c', 'src/host/mcp_proxy.c', 'src/host/capture_sync.c',
+  'src/host/lifecycle.c', 'src/host/capture_cli.c')
+test_host_binding = executable('test_host_binding', host_binding_sources,
   dependencies : [dep_metadesk] + dep_oh_fetch)
 test('host_binding', test_host_binding, timeout : 30)
+if host_os != 'windows'
+  test_host_announcement = executable('test_host_announcement', 'tests/test_host_announcement.c',
+    dependencies : [dep_metadesk])
+  test('public host announcement', find_program('python3'),
+    args : [files('tests/host_announcement_fixture.py'), test_host_announcement], timeout : 110)
+endif
+if host_os != 'windows'
+  # Only this fixture binary can use automated literal-loopback WS routes.
+  test_host_inbox = executable('test_host_inbox', host_binding_sources +
+    files('src/core/nostr.c', 'src/core/relay_plan.c'),
+    c_args : ['-DMD_TEST_INBOX_LOOPBACK'], dependencies : [dep_metadesk] + dep_oh_fetch)
+  test('host disjoint NIP-17 inbox reply', find_program('python3'),
+    args : [files('tests/inbox_reply_fixture.py'), test_host_inbox], timeout : 50)
+endif
+test('host saturated TLS send', test_host_binding,
+  args : ['--saturated-send'], timeout : 20)
+if host_os != 'windows'
+  test('host TLS slow link at 1 Mbit/s', find_program('python3'),
+    args : [files('tests/slow_link_session.py'), test_host_binding], timeout : 40)
+endif
 if enable_nip5f and (host_os == 'linux' or host_os == 'darwin')
   test('NIP-5F host session quoted seal', accounts_python,
     args : [files('tests/test_nip5f_session.py'), test_host_binding, access_signer_fixture],
     timeout : 90)
 endif
 if enable_nip5f and enable_client and (host_os == 'linux' or host_os == 'darwin')
+  test('live grants real host/client loopback', accounts_python,
+    args : [files('tests/direct_ip_session.py'), metadesk_host, metadesk_client,
+            access_signer_fixture, '--live-grants', 'both-new'],
+    timeout : 90)
+  test('host first FIPS route failure recovery', accounts_python,
+    args : [files('tests/direct_ip_session.py'), metadesk_host, metadesk_client,
+            access_signer_fixture, '--route-recovery'],
+    timeout : 60)
   test('private allowlist real host/client loopback', accounts_python,
     args : [files('tests/access_private_session.py'), metadesk_host, metadesk_client, access_signer_fixture],
     timeout : 90)
+endif
+if host_os == 'windows' and enable_client and enable_nip46
+  windows_session_crypto = executable('windows_session_crypto',
+    'tests/access_signer_fixture.c', dependencies : [dep_metadesk])
+  test('Windows host/client loopback recovery', find_program('python3'),
+    args : [files('tests/windows_session.py'), metadesk_host, metadesk_client,
+            access_bunker_fixture, windows_session_crypto], timeout : 140)
 endif
 # Real host and client, each with its own embedded FIPS node, over a private
 # relay and loopback UDP: no daemon, TUN or privileges.
@@ -1404,6 +1525,12 @@ if host_os == 'linux' or host_os == 'darwin'
   test('capability grants private relay', accounts_python,
     args : [files('tests/test_capability_grants.py'), test_host_binding, access_signer_fixture],
     timeout : 180, is_parallel : false)
+  test('ordered ACL projection private relay', accounts_python,
+    args : [files('tests/acl_projection_fixture.py'), test_host_binding, access_signer_fixture],
+    timeout : 75, is_parallel : false)
+  test('per-client local deny private relay', accounts_python,
+    args : [files('tests/local_deny_fixture.py'), test_host_binding, access_signer_fixture],
+    timeout : 75, is_parallel : false)
 endif
 
 test_session = executable('test_session',
@@ -1413,7 +1540,11 @@ test_session = executable('test_session',
 test('session JSON + state machine', test_session)
 test_quality = executable('test_quality', 'tests/test_quality.c', dependencies : dep_metadesk)
 test('session quality policy + scaling', test_quality)
-test_outputs = executable('test_outputs', 'tests/test_outputs.c', dependencies : dep_metadesk)
+test_outputs_deps = [dep_metadesk]
+if host_os == 'darwin'
+  test_outputs_deps += dependency('appleframeworks', modules : ['CoreGraphics'])
+endif
+test_outputs = executable('test_outputs', 'tests/test_outputs.c', dependencies : test_outputs_deps)
 test('session outputs wire contract', test_outputs)
 test('session outputs native enumeration', test_outputs, args : ['--native'])
 test_clipboard = executable('test_clipboard', 'tests/test_clipboard.c', dependencies : dep_metadesk)
@@ -1551,6 +1682,15 @@ test('private session log relay publishing', find_program('python3'),
   env : nostr_test_env, timeout : 20,
 )
 
+test('Windows MSI packaging authoring', find_program('python3', 'python'),
+  args : ['-B', files('packaging/windows/test-packaging.py')])
+
+if host_os != 'windows'
+  test('Release embedded mesh packaging', find_program('python3'),
+    args : ['-B', '-m', 'unittest', 'discover', '-s', meson.project_source_root() / 'packaging/release',
+            '-p', 'test_mesh.py'])
+endif
+
 if host_os == 'darwin'
   test('macOS packaging minimum-version parser', import('python').find_installation('python3'),
     args : [files('packaging/macos/test-packaging.py')])
@@ -1607,12 +1747,29 @@ if host_os == 'linux' or host_os == 'darwin'
   test_management_ipc = executable('test_management_ipc', files('tests/test_management_ipc.c'),
     dependencies : dep_metadesk)
   test('management IPC peer credentials', test_management_ipc, timeout : 30)
+elif host_os == 'windows'
+  test_management_win32 = executable('test_management_win32', files('tests/test_management_win32.c'),
+    dependencies : dep_metadesk)
+  test('Windows management pipe', test_management_win32, timeout : 35)
+  test('Windows management pipe rejects SMB', test_management_win32, args : ['remote'], timeout : 30)
+  management_win32_pipe_probe = executable('management_win32_pipe_probe',
+    files('tests/management_win32_pipe_probe.c'), dependencies : cc.find_library('advapi32'))
+  test('Windows management pipe rejects second local user', test_management_win32,
+    args : ['second-user', management_win32_pipe_probe], timeout : 30)
 endif
 
 if enable_nip5f and enable_client and (host_os == 'linux' or host_os == 'darwin')
   test('attended real host client private relay', accounts_python,
     args : [files('tests/test_host_approval.py'), metadesk_host, metadesk_client, access_signer_fixture],
     timeout : 180)
+  if host_os == 'linux'
+    test('attended consent startup beyond signed request expiry', accounts_python,
+      args : [files('tests/test_host_approval.py'), metadesk_host, metadesk_client,
+              access_signer_fixture, '--consent', test_host_binding], timeout : 130)
+    test('attended agent accessibility lifecycle', accounts_python,
+      args : [files('tests/test_host_approval.py'), metadesk_host, metadesk_client,
+              access_signer_fixture, '--desktop-access'], timeout : 120)
+  endif
 endif
 
 # Native process-level lifecycle fixture; no capture, input or a11y startup.

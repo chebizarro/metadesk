@@ -54,11 +54,31 @@ gboolean md_manager_host_validate(const cJSON *j, GError **error) {
           cJSON_IsString(cJSON_GetObjectItemCaseSensitive(session,"session_id")) &&
           strlen(md_manager_json_string(session,"session_id")) < 64))) goto invalid;
     if (cJSON_GetObjectItemCaseSensitive(j,"supported") && !uint_field(j,"supported",G_MAXUINT32)) goto invalid;
+    const cJSON *host = cJSON_GetObjectItemCaseSensitive(j,"host");
+    if (cJSON_GetObjectItemCaseSensitive(host,"private_presence_revision") &&
+        (!uint_field(host,"private_presence_revision",9007199254740991.0) ||
+         !cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(host,"private_presence_enabled")))) return FALSE;
+    if (cJSON_GetObjectItemCaseSensitive(host,"discovery_revision")) {
+        const char *status = md_manager_json_string(host,"public_announcement_status");
+        if (!uint_field(host,"discovery_revision",9007199254740991.0) ||
+            !cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(host,"public_announcement_enabled")) ||
+            (strcmp(status,"off") && strcmp(status,"off_unsaved") && strcmp(status,"unavailable") && strcmp(status,"published"))) goto invalid;
+    }
     const cJSON *q, *other;
     cJSON_ArrayForEach(q,qs) {
         if (!request_valid(q)) goto invalid;
         for (other=q->next; other; other=other->next)
             if (!strcmp(md_manager_json_string(q,"request_id"),md_manager_json_string(other,"request_id"))) goto invalid;
+    }
+    const cJSON *denies = cJSON_GetObjectItemCaseSensitive(j,"locally_denied");
+    const cJSON *unreadable = cJSON_GetObjectItemCaseSensitive(j,"local_deny_unreadable");
+    if (denies || unreadable) {
+        if (!cJSON_IsBool(unreadable) || !cJSON_IsArray(denies) || cJSON_GetArraySize(denies) > 256) goto invalid;
+        cJSON_ArrayForEach(q,denies) {
+            if (!hex_field(q,"peer",64) || !cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(q,"removal_unconfirmed"))) goto invalid;
+            for (other=q->next; other; other=other->next)
+                if (!strcmp(md_manager_json_string(q,"peer"),md_manager_json_string(other,"peer"))) goto invalid;
+        }
     }
     const cJSON *clients = cJSON_GetObjectItemCaseSensitive(j,"clients");
     if (clients) {
@@ -157,9 +177,39 @@ static gboolean apply(MdManagerHost *self, cJSON *j) {
     if (self->snapshot && strcmp(generation,md_manager_json_string(self->snapshot,"generation"))) {
         failed(self,"Host restarted — reconnect to review the new generation"); return FALSE;
     }
-    if (!self->snapshot || md_manager_json_uint(j,"revision") >= md_manager_json_uint(self->snapshot,"revision")) {
-        cJSON_Delete(self->snapshot); self->snapshot=cJSON_Duplicate(j,TRUE);
+    gboolean new_access = !self->snapshot || md_manager_json_uint(j,"revision") >= md_manager_json_uint(self->snapshot,"revision");
+    const cJSON *incoming = cJSON_GetObjectItemCaseSensitive(j,"host");
+    const cJSON *current = cJSON_GetObjectItemCaseSensitive(self->snapshot,"host");
+    guint64 revision = md_manager_json_uint(incoming,"discovery_revision");
+    guint64 previous = md_manager_json_uint(current,"discovery_revision");
+    cJSON *next = new_access ? cJSON_Duplicate(j,TRUE) : self->snapshot;
+    if ((new_access && previous > revision) || (!new_access && revision > previous)) {
+        cJSON *host = cJSON_GetObjectItemCaseSensitive(next,"host");
+        const cJSON *newest = new_access ? current : incoming;
+        const char *fields[] = {"discovery_revision", "public_announcement_enabled", "public_announcement_status"};
+        if (host) for (size_t i = 0; i < G_N_ELEMENTS(fields); ++i) {
+            cJSON *value = cJSON_Duplicate(cJSON_GetObjectItemCaseSensitive(newest,fields[i]),TRUE);
+            if (value) {
+                cJSON_DeleteItemFromObjectCaseSensitive(host,fields[i]);
+                cJSON_AddItemToObject(host,fields[i],value);
+            }
+        }
     }
+    guint64 p_rev = md_manager_json_uint(incoming,"private_presence_revision");
+    guint64 p_prev = md_manager_json_uint(current,"private_presence_revision");
+    if ((new_access && p_prev > p_rev) || (!new_access && p_rev > p_prev)) {
+        cJSON *host = cJSON_GetObjectItemCaseSensitive(next,"host");
+        const cJSON *newest = new_access ? current : incoming;
+        const char *fields[] = {"private_presence_revision", "private_presence_enabled", "private_presence_off_unsaved"};
+        if (host) for (size_t i = 0; i < G_N_ELEMENTS(fields); ++i) {
+            cJSON *value = cJSON_Duplicate(cJSON_GetObjectItemCaseSensitive(newest,fields[i]),TRUE);
+            if (value) {
+                cJSON_DeleteItemFromObjectCaseSensitive(host,fields[i]);
+                cJSON_AddItemToObject(host,fields[i],value);
+            }
+        }
+    }
+    if (new_access) { cJSON_Delete(self->snapshot); self->snapshot = next; }
     self->ready=TRUE;
     return TRUE;
 }
@@ -172,7 +222,7 @@ static void read_done(GObject *source, GAsyncResult *result, gpointer data) {
     if (size<=0) { failed(self,"Host disconnected — no approval authority is available"); operation_free(op); return; }
     for (gssize i=0;i<size;++i) {
         char ch=op->bytes[i];
-        if (!ch || self->line->len>=8192) { failed(self,"Invalid or oversized host management frame"); break; }
+        if (!ch || self->line->len>=MD_MANAGEMENT_REPLY_MAX) { failed(self,"Invalid or oversized host management frame"); break; }
         if (ch!='\n') { g_string_append_c(self->line,ch); continue; }
         cJSON *j=cJSON_ParseWithOpts(self->line->str,NULL,TRUE);
         g_string_truncate(self->line,0);
@@ -249,7 +299,13 @@ static void command_done(GObject *source,GAsyncResult *result,gpointer data) {
             if (strcmp(md_manager_json_string(op->command,"method"),"access.list")) status(self,"Connected to the local host");
         }
         else {
-            g_autofree char *message=g_strdup_printf("Not completed: %s. Review current state before retrying; a policy publication may already be durable.",md_manager_json_string(j,"error"));
+            const char *error=md_manager_json_string(j,"error"), *detail=NULL;
+            if (!strcmp(error,"removed_here_unconfirmed")) detail="Removed here; removal not confirmed on relays.";
+            else if (!strcmp(error,"removed_here_not_durable")) detail="Removed here for now; the host couldn’t confirm it will stay removed after restart.";
+            else if (!strcmp(error,"local_reallow_write_failed")) detail="The client is still blocked here. The host couldn’t save the change.";
+            else if (!strcmp(error,"local_deny_limit")) detail="The local removal list is full. No new removal was made.";
+            g_autofree char *message=detail?g_strdup_printf("Not completed: %s",detail):
+                g_strdup_printf("Not completed: %s. Review current state before retrying; a policy publication may already be durable.",error);
             status(self,message);
         }
         changed(self);

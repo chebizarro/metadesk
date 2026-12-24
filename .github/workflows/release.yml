@@ -6,27 +6,47 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Draft release name (this does not create a Git tag)
+        description: Prerelease name (this does not create a Git tag)
         type: string
+        required: true
         default: v0.1.0-alpha.6
+      create_draft:
+        description: Attach the assembled assets to a GitHub draft (off for a dry run)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: metadesk-release-${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v0.1.0-alpha.6' }}
+  group: metadesk-release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
-  TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v0.1.0-alpha.6' }}
+  TAG: ${{ inputs.tag || github.ref_name }}
   PUBLISH: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
-  NOSTRC_REVISION: 6f7a8d025768d497bef700fe55eea1c687dac328
+  NOSTRC_REVISION: e61df5198abef58f079a22ff1e1b5b9971879eee
   # nostrc revision of the embedded FIPS node (libfipsnode); see packaging/linux/README.md.
-  NOSTRC_FIPS_REVISION: 0d990723e4448b36de175f4e317ad2b772ca161d
+  NOSTRC_FIPS_REVISION: e61df5198abef58f079a22ff1e1b5b9971879eee
   FEDORA: registry.fedoraproject.org/fedora@sha256:e47bc35e0f02d8b490f17c9a11dee69c87a393de8d4e5bc81a3fa04b7a7c7ab9
 
 jobs:
+  packaging-preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check release tag and packaging authoring
+        run: |
+          version=$(python3 packaging/release/tag_version.py "$TAG")
+          python3 packaging/windows/msi_version.py "$version"
+          python3 -B packaging/windows/test-packaging.py -v
+          python3 -B -m unittest discover -s packaging/release -v
+
   linux:
+    needs: packaging-preflight
     name: ${{ matrix.format }} (${{ matrix.runner }})
     strategy:
       fail-fast: false
@@ -70,6 +90,7 @@ jobs:
           retention-days: 1
 
   macos:
+    needs: packaging-preflight
     name: DMG (macOS arm64)
     runs-on: macos-latest
     timeout-minutes: 55
@@ -138,11 +159,16 @@ jobs:
         with:
           pattern: release-*
           path: ${{ runner.temp }}/packages
-      - name: Test release assembly and source-offer gates
-        run: python3 -B -m unittest discover -s packaging/release -v
-      - name: Assemble exact-SHA source, CycloneDX SBOM, notes and checksums
+      - name: Assemble exact-SHA source, CycloneDX SBOM, notes, cask and checksums
         run: python3 packaging/release/assemble.py "$RUNNER_TEMP/packages" "$RUNNER_TEMP/assets"
+      - name: Upload generated Homebrew cask for review
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: homebrew-cask
+          path: ${{ runner.temp }}/assets/metadesk.rb
+          if-no-files-found: error
       - name: Attach assets to draft (publish only for an existing pushed tag)
+        if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.create_draft)
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash packaging/release/github.sh "$RUNNER_TEMP/assets"

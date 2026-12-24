@@ -41,6 +41,14 @@ def fetch(output, cache=None):
                 list(workers.map(get_file, spec['git_blob_sha1'].items()))
             print(name + ': pinned Git blob hashes verified')
             continue
+        if spec['type'] == 'file':
+            with urllib.request.urlopen(spec['url']) as src:
+                data = src.read()
+            if hashlib.sha256(data).hexdigest() != spec['sha256']:
+                raise ValueError('source hash mismatch: ' + name)
+            (output / name).write_bytes(data)
+            print(name + ': SHA256 verified')
+            continue
         if spec['type'] != 'archive':
             raise ValueError(f"{name}: unknown source type {spec['type']}")
         archive = output / (name + '.tar.gz')

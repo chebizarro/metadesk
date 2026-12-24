@@ -1,26 +1,44 @@
 /* Real client DM gate and negotiation wait; no renderer, signer or desktop. */
 #define main md_client_main_not_run
 #define md_stream_connect_fips test_fips_dial
-#define md_nostr_send_session_request test_request_publish
+#include <stdint.h>
+static uint64_t test_clock_ms(void);
+#define MD_CLIENT_CLOCK_MS test_clock_ms
+#define md_nostr_start_client_request test_request_publish
+#define md_nostr_client_routes_failed test_client_routes_failed
+#define md_nostr_finish_client_request test_finish_client_request
 #define md_nostr_get_npub test_client_pubkey
 #include "../src/client/main.c"
 #undef main
 #include "md_test.h"
+#include "input.h"
 
 static const char *host_pk = "host-pinned-by-client";
 static ClientCtx *publishing_ctx;
 static const char *refusal_reason;
 static GoChannel *request_sent;
+static uint64_t fake_ms;
+
+static uint64_t test_clock_ms(void) { return fake_ms ? fake_ms : md_now_ms(); }
+
+bool test_client_routes_failed(MdNostr *nostr, bool rejected) { (void)nostr; return rejected; }
+bool test_finish_client_request(MdNostr *nostr, const char *id) { (void)nostr; (void)id; return true; }
 
 const char *test_client_pubkey(const MdNostr *nostr) {
     (void)nostr;
     return "fixture-client";
 }
-int test_request_publish(MdNostr *nostr, const char *peer, const char *json) {
+int test_request_publish(MdNostr *nostr, const char *peer, const char *json,
+    const char *request_id, uint64_t deadline_ns) {
     (void)nostr;
     MD_CHECK(!strcmp(peer, host_pk));
     MdSessionRequest req;
     MD_CHECK(md_session_request_from_json(json, &req) == 0);
+    MD_CHECK(!strcmp(request_id, req.request_id));
+    if (fake_ms) {
+        MD_CHECK(deadline_ns == (fake_ms + 20000) * 1000000ULL);
+        MD_CHECK(req.expires_at - req.issued_at == 20);
+    }
     if (request_sent) {
         go_channel_try_send(request_sent, (void *)(uintptr_t)1);
         return 0;
@@ -43,7 +61,8 @@ int test_request_publish(MdNostr *nostr, const char *peer, const char *json) {
     MD_CHECK(!publishing_ctx->session_accepted && !publishing_ctx->connection_status);
     free(other);
     on_session_dm(host_pk, answer, &info, publishing_ctx);
-    MD_CHECK(publishing_ctx->session_accepted == -1 && !publishing_ctx->request_pending);
+    MD_CHECK(publishing_ctx->session_accepted == (publishing_ctx->has_bound ?
+        CLIENT_NEGOTIATION_LEGACY_REFUSED : CLIENT_NEGOTIATION_REFUSED) && !publishing_ctx->request_pending);
     const char *status = publishing_ctx->connection_status;
     on_session_dm(host_pk, answer, &info, publishing_ctx); /* duplicate is inert */
     MD_CHECK(publishing_ctx->connection_status == status);
@@ -131,20 +150,14 @@ static void test_fips_retry(void) {
     MD_CHECK(listen(srv.fd, 3) == 0);
     pthread_t thread;
     MD_CHECK(pthread_create(&thread, NULL, retry_control, &srv) == 0);
-    ClientCtx ctx = {.session_ch = go_channel_create(1), .request_started_us = now_us()};
+    ClientCtx ctx = {.session_ch = go_channel_create(1), .route_deadline_ms = md_now_ms() + MD_CLIENT_ROUTE_MS};
     dial_calls = 0; dial_succeeds = true;
-    MD_CHECK(dial_fips_session("npub1peer", path, 1234, 5000, &ctx) == (MdStream *)(uintptr_t)1);
+    MD_CHECK(dial_fips_session("npub1peer", path, 1234, &ctx) == (MdStream *)(uintptr_t)1);
     MD_CHECK(dial_calls == 2); /* no renegotiation or dial without a link */
     pthread_join(thread, NULL);
-    ctx.request_started_us = now_us() - (int64_t)MD_SESSION_TOKEN_LIFETIME_MS * 1000;
-    MD_CHECK(!dial_fips_session("npub1peer", path, 1234, 5000, &ctx));
-    MD_CHECK(dial_calls == 2); /* expired proof never dials */
-    srv.count = 1; dial_calls = 0; dial_succeeds = false;
-    MD_CHECK(pthread_create(&thread, NULL, retry_control, &srv) == 0);
-    ctx.request_started_us = now_us() - (int64_t)MD_SESSION_TOKEN_LIFETIME_MS * 1000 + 80000;
-    MD_CHECK(!dial_fips_session("npub1peer", path, 1234, 5000, &ctx));
-    MD_CHECK(dial_calls == 1); /* backoff clipped to token deadline */
-    pthread_join(thread, NULL);
+    ctx.route_deadline_ms = md_now_ms();
+    MD_CHECK(!dial_fips_session("npub1peer", path, 1234, &ctx));
+    MD_CHECK(dial_calls == 2); /* expired route budget never dials */
     go_channel_unref(ctx.session_ch);
     close(srv.fd); unlink(path);
 }
@@ -154,7 +167,7 @@ MdStream *test_fips_dial(const char *npub, uint16_t port, uint32_t timeout) {
 }
 #endif
 
-typedef struct { MdStream *peer; ClientCtx *ctx; } BindCancel;
+typedef struct { MdStream *peer; ClientCtx *ctx; bool defer_close; } BindCancel;
 static void *cancel_after_bind(void *data) {
     BindCancel *job = data;
     MdPacketHeader hdr;
@@ -162,11 +175,27 @@ static void *cancel_after_bind(void *data) {
     MD_CHECK(md_stream_recv(job->peer, &hdr, &payload, 2000) == 0);
     MD_CHECK(hdr.type == MD_PKT_SESSION_INFO);
     free(payload);
-    cancel_client_connect(job->ctx);
+    if (job->defer_close) {
+        /* Exactly the race: cancellation has published its flag, but the
+         * canceller has not acquired g_connect_mu to close the candidate. */
+        atomic_store(&job->ctx->cancel_connect, true);
+        MdSessionAccept ack = {.session_id = "w6-binding", .granted = MD_CAP_VIDEO};
+        char *json = md_session_accept_to_json(&ack);
+        MD_CHECK(json != NULL);
+        if (json) {
+            /* Wake a worker already reading the ACK. It may also have
+             * noticed cancellation before the read and closed first. */
+            md_stream_send(job->peer, MD_PKT_SESSION_INFO, 0,
+                           (const uint8_t *)json, (uint32_t)strlen(json));
+        }
+        free(json);
+    } else {
+        cancel_client_connect(job->ctx);
+    }
     return NULL;
 }
 static void test_bind_cancel(void) {
-    for (int after_proof = 0; after_proof < 2; after_proof++) {
+    for (int after_proof = 0; after_proof < 3; after_proof++) {
         MdStreamServer *server = md_stream_server_create("::1", 0);
         MD_CHECK(server);
         MdStream *client = md_stream_connect("::1", md_stream_server_port(server), 1000);
@@ -175,15 +204,15 @@ static void test_bind_cancel(void) {
         MD_CHECK(peer);
         md_stream_server_destroy(server);
         ClientCtx ctx = {.cancel_ch = go_channel_create(1),
-                         .request_started_us = now_us(), .granted_caps = MD_CAP_VIDEO};
+                         .route_deadline_ms = md_now_ms() + MD_CLIENT_ROUTE_MS, .granted_caps = MD_CAP_VIDEO};
         snprintf(ctx.accepted_session_id, sizeof(ctx.accepted_session_id), "w6-binding");
         memset(ctx.stream_token, 'a', 64);
-        BindCancel job = {peer, &ctx};
+        BindCancel job = {peer, &ctx, after_proof == 2};
         pthread_t thread;
         if (after_proof) MD_CHECK(pthread_create(&thread, NULL, cancel_after_bind, &job) == 0);
         else cancel_client_connect(&ctx);
         int64_t start = now_us();
-        MD_CHECK(bind_client_stream(client, &ctx) < 0);
+        MD_CHECK(bind_client_stream(client, &ctx, NULL) < 0);
         MD_CHECK(now_us() - start < 2000000); /* cancellation, not five-second ACK timeout */
         if (after_proof) pthread_join(thread, NULL);
         else {
@@ -295,27 +324,240 @@ done:
     md_stream_server_destroy(server);
 }
 
+typedef struct {
+    uint8_t kind[32], detail[32];
+    int16_t x[32];
+    char keys[32][16];
+    size_t n;
+} ViewerEvents;
+static void record_viewer(void *data, uint8_t kind, uint8_t detail,
+                          int16_t x, int16_t y, const char *name) {
+    (void)y;
+    ViewerEvents *r = data;
+    if (r->n >= sizeof(r->kind)) return;
+    size_t i = r->n++;
+    r->kind[i] = kind; r->detail[i] = detail; r->x[i] = x;
+    if (name) snprintf(r->keys[i], sizeof(r->keys[i]), "%s", name);
+}
+
+static void test_viewer_input(void) {
+    static const struct { SDL_Scancode code; const char *name; } map[] = {
+        {SDL_SCANCODE_MINUS,"-"}, {SDL_SCANCODE_EQUALS,"="},
+        {SDL_SCANCODE_LEFTBRACKET,"["}, {SDL_SCANCODE_RIGHTBRACKET,"]"},
+        {SDL_SCANCODE_BACKSLASH,"\\"}, {SDL_SCANCODE_SEMICOLON,";"},
+        {SDL_SCANCODE_APOSTROPHE,"'"}, {SDL_SCANCODE_GRAVE,"`"},
+        {SDL_SCANCODE_COMMA,","}, {SDL_SCANCODE_PERIOD,"."}, {SDL_SCANCODE_SLASH,"/"},
+        {SDL_SCANCODE_SPACE,"space"}, {SDL_SCANCODE_KP_ENTER,"kpenter"},
+        {SDL_SCANCODE_LCTRL,"lctrl"}, {SDL_SCANCODE_RCTRL,"rctrl"},
+        {SDL_SCANCODE_LSHIFT,"lshift"}, {SDL_SCANCODE_RSHIFT,"rshift"},
+        {SDL_SCANCODE_LALT,"lalt"}, {SDL_SCANCODE_RALT,"ralt"},
+        {SDL_SCANCODE_LGUI,"lsuper"}, {SDL_SCANCODE_RGUI,"rsuper"},
+    };
+    for (size_t i = 0; i < sizeof(map)/sizeof(*map); i++) {
+        const char *name = md_viewer_us_key(map[i].code);
+        MD_CHECK(name && !strcmp(name, map[i].name) && md_input_keysym_from_name(name));
+    }
+    for (int i = SDL_SCANCODE_A; i <= SDL_SCANCODE_Z; i++) {
+        const char *name = md_viewer_us_key((SDL_Scancode)i);
+        MD_CHECK(name && name[0] == 'a' + i - SDL_SCANCODE_A && !name[1]);
+    }
+    for (int i = SDL_SCANCODE_1; i <= SDL_SCANCODE_0; i++) {
+        const char *name = md_viewer_us_key((SDL_Scancode)i);
+        MD_CHECK(name && name[0] == "1234567890"[i - SDL_SCANCODE_1] && !name[1]);
+    }
+    for (int i = 0; i < SDL_NUM_SCANCODES; i++) {
+        const char *name = md_viewer_us_key((SDL_Scancode)i);
+        MD_CHECK(!name || md_input_keysym_from_name(name));
+    }
+    MD_CHECK(!md_viewer_us_key(SDL_SCANCODE_UNKNOWN));
+    MD_CHECK(!md_viewer_us_key(SDL_SCANCODE_F1) && !md_viewer_us_key(SDL_SCANCODE_ESCAPE));
+
+    MdViewerInput s = {0};
+    ViewerEvents r = {0};
+    SDL_Event key = {.key = {.type = SDL_KEYDOWN, .keysym.scancode = SDL_SCANCODE_LSHIFT}};
+    SDL_Event mouse = {.button = {.type = SDL_MOUSEBUTTONDOWN, .button = SDL_BUTTON_LEFT}};
+    SDL_Event motion = {.type = SDL_MOUSEMOTION};
+    SDL_Event leave = {.window = {.type = SDL_WINDOWEVENT, .event = SDL_WINDOWEVENT_LEAVE}};
+    SDL_Event focus = {.window = {.type = SDL_WINDOWEVENT, .event = SDL_WINDOWEVENT_FOCUS_LOST}};
+#define FEED(ev, edges, mb, kb, x, mods) \
+    md_viewer_input_event(&s, &(ev), edges, mb, kb, x, x, mods, record_viewer, &r)
+    FEED(key, true, false, false, -1, 0);
+    key.key.repeat = 1;
+    FEED(key, true, false, false, -1, 0); /* held modifiers do not repeat */
+    FEED(mouse, true, false, false, 12, 0);
+    FEED(motion, true, false, false, 22, 0);
+    FEED(leave, true, false, false, -1, 0);
+    FEED(focus, true, false, false, -1, 0);
+    key.key.repeat = 1;
+    FEED(key, true, false, false, -1, 0); /* repeat after focus loss */
+    mouse.type = SDL_MOUSEBUTTONUP;
+    FEED(mouse, true, false, false, 98, 0); /* orphan up */
+    const uint8_t drag[] = {MD_INPUT_EV_KEY_DOWN, MD_INPUT_EV_BUTTON_DOWN,
+        MD_INPUT_EV_MOVE, MD_INPUT_EV_BUTTON_UP, MD_INPUT_EV_KEY_UP};
+    MD_CHECK(r.n == sizeof(drag) && !memcmp(r.kind, drag, sizeof(drag)));
+    MD_CHECK(r.x[3] == -1 && !strcmp(r.keys[0], "lshift") && !strcmp(r.keys[4], "lshift"));
+    mouse.type = SDL_MOUSEBUTTONDOWN;
+    FEED(mouse, true, false, false, 30, 0);
+    FEED(motion, true, true, false, 44, 0); /* overlay capture cancels pointer */
+    MD_CHECK(r.n == 7 && r.kind[6] == MD_INPUT_EV_BUTTON_UP && r.x[6] == -1);
+    key.key.repeat = 0;
+    key.key.keysym.scancode = SDL_SCANCODE_MINUS;
+    key.key.keysym.sym = SDLK_MINUS;
+    FEED(key, true, false, false, -1, 0);
+    key.key.repeat = 1;
+    FEED(key, true, false, false, -1, 0);
+    FEED(key, true, false, false, -1, 0);
+    FEED(motion, true, false, true, -1, 0); /* overlay takes keyboard */
+    FEED(key, true, false, false, -1, 0);
+    const uint8_t repeats[] = {MD_INPUT_EV_KEY_DOWN, MD_INPUT_EV_KEY_REPEAT,
+                               MD_INPUT_EV_KEY_REPEAT, MD_INPUT_EV_KEY_UP};
+    MD_CHECK(r.n == 7 + sizeof(repeats) && !memcmp(r.kind + 7, repeats, sizeof(repeats)));
+    for (unsigned i = 7; i < r.n; i++) MD_CHECK(!strcmp(r.keys[i], "-"));
+
+    r.n = 0;
+    key.key.repeat = 0;
+    FEED(key, true, false, false, -1, 0);
+    key.type = SDL_KEYUP;
+    FEED(key, true, false, false, -1, 0);
+    key.type = SDL_KEYDOWN;
+    key.key.repeat = 1;
+    FEED(key, true, false, false, -1, 0);
+    MD_CHECK(r.n == 2 && r.kind[1] == MD_INPUT_EV_KEY_UP);
+
+    r.n = 0;
+    key.key.repeat = 0;
+    FEED(key, true, false, false, -1, 0);
+    FEED(focus, true, false, false, -1, 0);
+    key.key.repeat = 1;
+    FEED(key, true, false, false, -1, 0);
+    MD_CHECK(r.n == 2 && r.kind[1] == MD_INPUT_EV_KEY_UP);
+
+    r.n = 0;
+    FEED(mouse, false, false, false, 34, 0);
+    mouse.type = SDL_MOUSEBUTTONUP;
+    FEED(mouse, false, false, false, 35, 0);
+    FEED(key, false, false, false, -1, 2);
+    MD_CHECK(r.n == 2 && r.kind[0] == MD_INPUT_EV_BUTTON && r.kind[1] == MD_INPUT_EV_KEY);
+    MD_CHECK(r.detail[1] == 2 && !strcmp(r.keys[1], "-"));
+#undef FEED
+}
+
+static void test_wire_edges(void) {
+    for (uint8_t kind = MD_INPUT_EV_BUTTON_DOWN; kind <= MD_INPUT_EV_KEY_UP; kind++) {
+        const bool button = kind <= MD_INPUT_EV_BUTTON_UP;
+        uint8_t buf[MD_INPUT_EVENT_MAX_LEN];
+        size_t n = md_input_event_pack(buf, sizeof(buf), kind, button ? 3 : 0, -1, 511,
+                                       button ? NULL : "rctrl", button ? 0 : 5, 640, 480, 0x12345678);
+        uint8_t k, b; int16_t x, y; const char *text;
+        uint16_t len, w, h; uint32_t seq;
+        MD_CHECK(n == (button ? 16 : 21) && buf[0] == kind && buf[1] == (button ? 3 : 0) &&
+                 buf[2] == 255 && buf[3] == 255 && buf[n-4] == 0x78 && buf[n-1] == 0x12);
+        MD_CHECK(md_input_event_unpack(buf,n-1,&k,&b,&x,&y,&text,&len,&w,&h,&seq) < 0);
+        MD_CHECK(!md_input_event_unpack(buf,n,&k,&b,&x,&y,&text,&len,&w,&h,&seq));
+        MD_CHECK(k == kind && b == (button ? 3 : 0) && x == -1 && y == 511 &&
+                 w == 640 && h == 480 && seq == 0x12345678);
+        MD_CHECK(button ? (text == NULL && len == 0) : (len == 5 && !memcmp(text,"rctrl",5)));
+    }
+}
+
 static void test_tls_acceptance_gate(void) {
-    for (unsigned supported = 0; supported < 2; supported++) {
+    fake_ms = 100000;
+    for (unsigned supported = 0; supported < 3; supported++) {
         ClientCtx ctx = {0};
         snprintf(ctx.expected_host_pk, sizeof(ctx.expected_host_pk), "%s", host_pk);
         MD_CHECK(md_session_request_prepare(&ctx.pending_req, time(NULL), 30) == 0);
         ctx.pending_req.capabilities = MD_CAP_VIDEO;
         ctx.request_pending = 1;
+        ctx.answer_deadline_ms = fake_ms + (supported == 2 ? 0 : 1);
         MdSessionAccept acc = {.session_id = "tls-session", .granted = MD_CAP_VIDEO};
         memcpy(acc.request_id, ctx.pending_req.request_id, sizeof(acc.request_id));
         memset(acc.stream_token, 'a', 64);
         if (supported) memset(acc.tls_cert_sha256, 'b', 64);
         char *json = md_session_accept_to_json(&acc);
         MdNostrDmInfo info = {.live = true, .rumor_created_at = ctx.pending_req.issued_at};
-        on_session_dm(host_pk, json, &info, &ctx);
+        if (supported == 2) {
+            on_client_request_result(ctx.pending_req.request_id, true, &ctx); /* late OK */
+            on_session_dm(host_pk, json, &info, &ctx);
+            MD_CHECK(ctx.answer_deadline_ms == fake_ms && !ctx.session_accepted);
+            MD_CHECK(!ctx.route_deadline_ms && !ctx.stream_token[0]);
+            free(json);
+            continue;
+        }
+        on_session_dm(host_pk, json, &info, &ctx); /* no publish callback */
         MD_CHECK(ctx.session_accepted == (supported ? 1 : -1));
+        if (supported) MD_CHECK(ctx.route_deadline_ms == fake_ms + 10000);
         MD_CHECK(!ctx.request_pending);
         if (supported) MD_CHECK(!strcmp(ctx.tls_cert_sha256, acc.tls_cert_sha256));
         else MD_CHECK(!ctx.stream_token[0] && strstr(ctx.connection_status, "TLS 1.3"));
         free(json);
         reset_session_accept_state(&ctx);
         MD_CHECK(!ctx.tls_cert_sha256[0] && !ctx.stream_token[0]);
+    }
+    fake_ms = 0;
+}
+
+static void test_startup_continuation(void) {
+    ClientCtx ctx = {0};
+    strcpy(ctx.expected_host_pk, host_pk);
+    fake_ms = ctx.request_started_ms = 100000;
+    ctx.answer_deadline_ms = fake_ms + 10000;
+    ctx.request_pending = true;
+    ctx.pending_req.startup_wait = true;
+    ctx.pending_req.capabilities = MD_CAP_VIDEO;
+    MD_CHECK(!md_session_request_prepare(&ctx.pending_req, 1000, 10));
+    MdSessionPending pending = {.startup_until = 1150};
+    strcpy(pending.request_id, ctx.pending_req.request_id);
+    char *interim = md_session_pending_to_json(&pending);
+    MdNostrDmInfo info = {.live = false, .rumor_created_at = 1002};
+    on_session_dm(host_pk, interim, &info, &ctx);
+    MD_CHECK(!ctx.startup_until); /* history cannot arm a wait */
+    info.live = true;
+    on_session_dm("wrong-host", interim, &info, &ctx);
+    MD_CHECK(!ctx.startup_until);
+    on_session_dm(host_pk, interim, &info, &ctx);
+    MD_CHECK(ctx.startup_until == 1150 && ctx.answer_deadline_ms == 250000);
+    fake_ms += 30000;
+    on_session_dm(host_pk, interim, &info, &ctx);
+    MD_CHECK(ctx.answer_deadline_ms == 250000); /* duplicate cannot extend */
+    MdSessionAccept acc = {.session_id = "session", .granted = MD_CAP_VIDEO};
+    strcpy(acc.request_id, pending.request_id);
+    memset(acc.stream_token, 'a', 64);
+    memset(acc.tls_cert_sha256, 'b', 64);
+    char *json = md_session_accept_to_json(&acc);
+    info.rumor_created_at = 1030;
+    on_session_dm(host_pk, json, &info, &ctx);
+    MD_CHECK(!ctx.session_accepted); /* late legacy reply lacks exact continuation */
+    free(json);
+    acc.startup_until = pending.startup_until;
+    json = md_session_accept_to_json(&acc);
+    on_session_dm(host_pk, json, &info, &ctx);
+    MD_CHECK(ctx.session_accepted == 1);
+    free(json);
+    free(interim);
+    reset_session_accept_state(&ctx);
+    fake_ms = 0;
+}
+
+static uint32_t lowest(uint32_t range) { MD_CHECK(range > 1); return 0; }
+static uint32_t highest(uint32_t range) { MD_CHECK(range > 1); return range - 1; }
+
+static void test_attempt_policy(void) {
+    MD_CHECK(md_client_answer_budget(5000) == 10000);
+    MD_CHECK(md_client_answer_budget(90001) == 180000);
+    MD_CHECK(md_client_answer_budget(UINT32_MAX) == 180000);
+    uint64_t deadline = md_client_route_deadline(20000, 19999);
+    MD_CHECK(deadline == 29999);
+    MD_CHECK(md_client_route_deadline(20000, 20000) == 0);
+    MD_CHECK(md_client_budget_left(deadline, 19999, MD_CLIENT_DIAL_MS) == 1000);
+    MD_CHECK(md_client_budget_left(deadline, 22000, MD_CLIENT_ROUTE_MS) == 7999);
+    MD_CHECK(md_client_budget_left(deadline, 22000, MD_SESSION_BIND_TIMEOUT_MS) == 5000);
+    MD_CHECK(md_client_budget_left(deadline, 28000, MD_SESSION_BIND_TIMEOUT_MS) == 1999);
+    MD_CHECK(md_client_budget_left(deadline, 29999, MD_SESSION_BIND_TIMEOUT_MS) == 0);
+    uint32_t lo = MD_CLIENT_RETRY_FIRST_MS, hi = MD_CLIENT_RETRY_FIRST_MS;
+    const uint32_t bounds[] = {500, 1000, 2000, 4000, 8000, 10000, 10000};
+    for (size_t i = 0; i < sizeof(bounds) / sizeof(bounds[0]); i++) {
+        MD_CHECK(md_client_retry_delay(&lo, lowest) == bounds[i] / 2);
+        MD_CHECK(md_client_retry_delay(&hi, highest) == bounds[i]);
     }
 }
 
@@ -394,9 +636,14 @@ int main(int argc, char **argv) {
     (void)argc; (void)argv;
 #endif
     test_quick_connect_cancel();
+    test_startup_continuation();
     test_tls_acceptance_gate();
+    test_attempt_policy();
     test_input_grants();
-    const char *reasons[] = {"capture_unavailable", "request_refused", "tls_required"};
+    test_viewer_input();
+    test_wire_edges();
+    const char *reasons[] = {"capture_unavailable", "capture_no_frame", "desktop_locked",
+                             "request_refused", "tls_required"};
     for (unsigned i = 0; i < sizeof(reasons) / sizeof(reasons[0]); i++) {
         ClientCtx ctx = {0};
         snprintf(ctx.expected_host_pk, sizeof(ctx.expected_host_pk), "%s", host_pk);
@@ -404,14 +651,29 @@ int main(int argc, char **argv) {
         publishing_ctx = &ctx;
         refusal_reason = reasons[i];
         MdSessionRequest out = {0};
+        fake_ms = 100000;
         MD_CHECK(negotiate_session((MdNostr *)(uintptr_t)1, &ctx, host_pk, 10000, &out) < 0);
-        MD_CHECK(ctx.session_accepted == -1 && !ctx.stream_token[0] && !ctx.granted_caps);
+        fake_ms = 0;
+        MD_CHECK(ctx.session_accepted == CLIENT_NEGOTIATION_REFUSED && !ctx.stream_token[0] && !ctx.granted_caps);
         MD_CHECK(ctx.connection_status && strstr(ctx.connection_status, "host"));
-        if (!i) MD_CHECK(strstr(ctx.connection_status, "authorize screen sharing"));
+        if (!strcmp(refusal_reason, "capture_unavailable"))
+            MD_CHECK(strstr(ctx.connection_status, "authorize screen sharing"));
+        if (!strcmp(refusal_reason, "capture_no_frame"))
+            MD_CHECK(strstr(ctx.connection_status, "delivered no first frame") &&
+                     !strstr(ctx.connection_status, "authorize"));
+        if (!strcmp(refusal_reason, "desktop_locked"))
+            MD_CHECK(strstr(ctx.connection_status, "desktop is locked"));
         pthread_mutex_lock(&g_negotiation_mu);
         reset_session_accept_state(&ctx);
         pthread_mutex_unlock(&g_negotiation_mu);
-        MD_CHECK(!ctx.connection_status && !ctx.session_accepted);
+        MD_CHECK(!ctx.session_accepted && ctx.recovery.end_reason == MD_CLIENT_END_REFUSED);
+        if (!strcmp(refusal_reason, "request_refused")) {
+            ctx.has_bound = true;
+            ctx.recovery.end_reason = MD_CLIENT_END_NONE;
+            MD_CHECK(negotiate_session((MdNostr *)(uintptr_t)1, &ctx, host_pk, 10000, &out) ==
+                     CLIENT_NEGOTIATION_LEGACY_REFUSED);
+            MD_CHECK(ctx.recovery.end_reason == MD_CLIENT_END_NONE);
+        }
         go_channel_close(ctx.session_ch);
         go_channel_unref(ctx.session_ch);
     }

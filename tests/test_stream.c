@@ -14,8 +14,10 @@
 #include <string.h>
 #include <pthread.h>
 #include <unistd.h>
+#ifndef _WIN32
 #include <poll.h>
 #include <signal.h>
+#endif
 #include <errno.h>
 #include "md_test.h"
 
@@ -600,6 +602,63 @@ static MdStreamServer *connect_pair(bool tls, MdStream **client, MdStream **peer
     return srv;
 }
 
+static int test_deadline_send(void) {
+    printf("  test_deadline_send... ");
+    MdStream *client = NULL, *peer = NULL;
+    MdStreamServer *srv = connect_pair(true, &client, &peer);
+    uint8_t sample[] = {1, 2, 3};
+    REQUIRE(md_stream_send_until(peer, MD_PKT_VIDEO_FRAME, 0, NULL, sizeof(sample),
+                                  md_now_ms() + 1000) < 0);
+    REQUIRE(md_stream_is_connected(peer));
+    REQUIRE(md_stream_send_until(peer, MD_PKT_VIDEO_FRAME, 0, sample, sizeof(sample),
+                                  md_now_ms() + 1000) == 0);
+    MdPacketHeader hdr;
+    uint8_t *body = NULL;
+    REQUIRE(md_stream_recv(client, &hdr, &body, 1000) == 0);
+    REQUIRE(hdr.sequence == 0 && hdr.payload_len == sizeof(sample) && !memcmp(body, sample, sizeof(sample)));
+    free(body);
+    int small = 32768;
+    REQUIRE(!md_socket_setopt(md_stream_get_fd(peer), SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)));
+    REQUIRE(!md_socket_setopt(md_stream_get_fd(client), SOL_SOCKET, SO_RCVBUF, &small, sizeof(small)));
+    body = calloc(1, MD_STREAM_MAX_PAYLOAD);
+    REQUIRE(body);
+    int64_t started = md_now_ms();
+    REQUIRE(md_stream_send_until(peer, MD_PKT_VIDEO_FRAME, 1, body, MD_STREAM_MAX_PAYLOAD,
+                                  started + 200) < 0);
+    REQUIRE(md_now_ms() - started < MD_STREAM_WRITE_STALL_MS);
+    free(body);
+    REQUIRE(!md_stream_is_connected(peer));
+    REQUIRE(md_stream_send(peer, MD_PKT_VIDEO_FRAME, 2, sample, sizeof(sample)) < 0);
+    REQUIRE(md_stream_recv(client, &hdr, &body, 1000) < 0 && !body);
+    md_stream_destroy(peer);
+    md_stream_destroy(client);
+    md_stream_server_destroy(srv);
+    PASS();
+    return 0;
+}
+
+static int test_reject_without_handshake(void) {
+    printf("  test_reject_without_handshake... ");
+    MdStreamTlsConfig tls = {.enabled = true};
+    MdStreamServer *srv = md_stream_server_create_tls(NULL, 0, &tls);
+    REQUIRE(srv);
+    uint16_t port = md_stream_server_port(srv);
+    MdStream *first = md_stream_connect("127.0.0.1", port, 1000);
+    REQUIRE(first);
+    md_stream_server_reject_one(srv, 1);
+    MdPacketHeader hdr;
+    REQUIRE(md_stream_recv(first, &hdr, NULL, 1000) < 0);
+    MdStream *second = md_stream_connect("127.0.0.1", port, 1000);
+    REQUIRE(second && md_stream_recv(second, &hdr, NULL, 20) == 1);
+    md_stream_server_reject_one(srv, 1);
+    REQUIRE(md_stream_recv(second, &hdr, NULL, 1000) < 0);
+    md_stream_destroy(second);
+    md_stream_destroy(first);
+    md_stream_server_destroy(srv);
+    PASS();
+    return 0;
+}
+
 /* md-z6nw: on TLS both directions drive one SSL object. */
 static int test_concurrent_send_recv_peer_close(bool tls) {
     printf("  test_concurrent_send_recv_peer_close%s... ", tls ? " (TLS)" : "");
@@ -883,6 +942,17 @@ static int test_acceptor_and_adopt(void) {
     MdStream *writer = md_stream_adopt(sv[0]);
     MdStream *reader = md_stream_adopt(sv[1]);
     REQUIRE(writer && reader);
+    /* The application backlog cap must never enlarge a native socketpair's
+     * buffer. On Darwin POLLOUT also depends on room in the peer receive
+     * buffer; an enlarged sender can wait while the peer drains bytes. */
+    int small = 8192, before, after;
+    socklen_t optlen = sizeof(before);
+    REQUIRE(md_socket_setopt(sv[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) == 0);
+    REQUIRE(md_socket_getopt(sv[0], SOL_SOCKET, SO_SNDBUF, &before, &optlen) == 0);
+    REQUIRE(md_stream_limit_send_backlog(writer) == 0);
+    optlen = sizeof(after);
+    REQUIRE(md_socket_getopt(sv[0], SOL_SOCKET, SO_SNDBUF, &after, &optlen) == 0);
+    REQUIRE(before == after);
     REQUIRE(md_stream_send(writer, MD_PKT_UI_TREE, 9, out, sizeof(out)) == 0);
     md_stream_destroy(writer);
     in = NULL;
@@ -1030,6 +1100,8 @@ int main(void) {
     failures += test_concurrent_send_recv_peer_close(false);
     failures += test_concurrent_send_recv_peer_close(true);
     failures += test_tls_concurrent_duplex();
+    failures += test_deadline_send();
+    failures += test_reject_without_handshake();
 #ifndef _WIN32
     failures += test_acceptor_and_adopt();
     failures += test_tls_handshake_sees_peer_close();

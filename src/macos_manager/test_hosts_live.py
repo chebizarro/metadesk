@@ -151,6 +151,13 @@ if __name__ == '__main__':
             env = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home), XDG_CONFIG_HOME=str(config))
             subprocess.run([sys.argv[2], '--bootstrap', str(config / 'metadesk' / 'manager-relays.ini')],
                            env=env, check=True, timeout=10)
+    elif sys.argv[1] == '--fips':
+        with tempfile.TemporaryDirectory(prefix='md-macos-fips-') as root, socket.socket() as down:
+            home = str(Path(root).resolve())
+            down.bind(('127.0.0.1', 0))  # A local endpoint that refuses connections.
+            env = dict(os.environ, HOME=home, CFFIXED_USER_HOME=home, XDG_CONFIG_HOME=home)
+            subprocess.run([sys.argv[2], home, '--fips', f'ws://127.0.0.1:{down.getsockname()[1]}'],
+                           env=env, check=True, timeout=15)
     elif sys.argv[1] == '--silent-discovery':
         run(sys.argv[2], silent_discovery=True)
     else:

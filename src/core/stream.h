@@ -119,6 +119,10 @@ void md_stream_server_set_peer_filter(MdStreamServer *srv, MdStreamPeerFilter fi
  * Returns a connected MdStream, or NULL on timeout/error. */
 MdStream *md_stream_server_accept(MdStreamServer *srv, uint32_t timeout_ms);
 
+/* Drain at most one extra connection without starting a handshake.
+ * timeout_ms must be positive (zero is an unbounded accept). */
+void md_stream_server_reject_one(MdStreamServer *srv, uint32_t timeout_ms);
+
 /* Where an accepted stream came from: the remote address for a TCP server,
  * the acceptor's label otherwise (the peer node's npub for an embedded FIPS
  * listener, where the mesh session has authenticated it). "" for an
@@ -170,6 +174,21 @@ int md_stream_start_tls(MdStream *s, uint32_t timeout_ms, const MdStreamTlsConfi
 int md_stream_send(MdStream *s, uint8_t type, uint32_t seq,
                    const uint8_t *payload, uint32_t payload_len);
 
+/* One monotonic deadline for the entire packet, including partial progress.
+ * Invalid arguments do not write; any I/O failure or expiry closes the stream. */
+int md_stream_send_until(MdStream *s, uint8_t type, uint32_t seq,
+                         const uint8_t *payload, uint32_t payload_len,
+                         uint64_t deadline_ms);
+
+/* Application writer: close after 2 s without write progress, not after
+ * a fixed frame duration. Same failure/close contract as send_until. */
+#define MD_STREAM_WRITE_STALL_MS 2000u
+int md_stream_send_progress(MdStream *s, uint8_t type, uint32_t seq,
+                            const uint8_t *payload, uint32_t payload_len);
+
+/* Limit queued kernel data before starting the application writer. */
+int md_stream_limit_send_backlog(MdStream *s);
+
 /* Receive a framed packet from the stream.
  * Blocks until a complete packet is available, timeout, or error.
  * On success: fills hdr, allocates *payload_out (caller must free).
@@ -183,9 +202,21 @@ int md_stream_recv(MdStream *s, MdPacketHeader *hdr,
  * acceptance ACK, then attaches the grant to this stream. On failure closes
  * the transport (caller still destroys the object). Single host-thread use. */
 int md_stream_accept_binding(MdStream *s, MdSession *session);
+/* Commit must verify and consume the proof, returning zero only if the exact
+ * ACK mask is authorized. It runs after the bounded receive, before any ACK,
+ * and must check the absolute monotonic bind deadline at the commit point. */
+typedef int (*MdStreamBindCommit)(MdSession *, const uint8_t *, size_t, uint64_t deadline_ms, void *);
+int md_stream_accept_binding_commit(MdStream *s, MdSession *session,
+                                    MdStreamBindCommit commit, void *data);
 bool md_stream_has_capability(const MdStream *s, uint32_t capabilities);
 /* Close the connection and wake readiness waits without destroying the stream; the caller must join
  * its I/O owners before destroying it. Also rejects an unbound candidate. */
+/* Start once, after bind, before publishing the stream to I/O workers.
+ * Complete recognized packets and bound TLS payload progress renew the
+ * silence deadline, with an absolute cap per partial frame. Destroy joins
+ * the watchdog; close may still be called by any I/O owner. */
+int md_stream_start_liveness(MdStream *s);
+bool md_stream_silence_expired(const MdStream *s);
 void md_stream_close(MdStream *s);
 
 /* Send a ping packet. Records send timestamp for RTT measurement. */

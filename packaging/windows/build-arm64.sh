@@ -2,16 +2,24 @@
 # Native MSYS2 CLANGARM64. Inputs are pinned, pristine source directories from
 # fetch-sources.py; output must be NEW and outside all source trees.
 set -euo pipefail
-[ "$#" = 2 ] || { echo "usage: $0 INPUTS NEW_OUTPUT" >&2; exit 2; }
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ] || { [ "$#" = 3 ] && [ "$3" != --compile-only ]; }; then
+  echo "usage: $0 INPUTS NEW_OUTPUT [--compile-only]" >&2
+  exit 2
+fi
 repo=$(cd "$(dirname "$0")/../.." && pwd -P)
 inputs=$(cd "$1" && pwd -P)
 [ ! -e "$2" ] || { echo 'output exists' >&2; exit 2; }
 out=$(realpath -m "$2")
 case "$out/" in "$repo/"*|"$inputs/"*) echo 'output must be outside sources' >&2; exit 2;; esac
 [ "${MSYSTEM:-}" = CLANGARM64 ] || { echo 'Use CLANGARM64 shell' >&2; exit 2; }
+cmp "$inputs/sources.lock.json" "$repo/packaging/windows/sources.lock.json" || {
+  echo 'inputs do not match the reviewed Windows source lock' >&2; exit 2;
+}
 mkdir -p "$out"
 # Copy inputs so CMake never writes generated headers into the pinned trees.
 cp -R "$inputs/nostrc" "$out/nostrc"
+# Both the SDK and fipsnode's private NIP-11 copy use the app-local trust file.
+patch --batch --forward -p1 -d "$out/nostrc" < "$repo/packaging/windows/patches/0001-nip11-use-windows-ca.patch"
 cp -R "$inputs/secp256k1" "$out/secp256k1"
 cmake -S "$out/secp256k1" -B "$out/secp-build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$(cygpath -m "$out/secp-install")" \
@@ -40,18 +48,28 @@ cmake -S "$out/nostrc" -B "$out/nostrc/build" -G Ninja \
   -DBUILD_NATIVE_HOST=OFF -DBUILD_WINDOWS_INSTALLER=OFF \
   -DBUILD_LIBMARMOT=OFF -DBUILD_MARMOT_GOBJECT=OFF -DBUILD_LIBHANAMI=OFF \
   -DBUILD_GNOSTR_APP=OFF -DBUILD_GROUNDHOG=OFF -DBUILD_RELAYD=OFF \
-  -DBUILD_FIPS=OFF -DSIGNET_ENABLE=OFF \
+  -DBUILD_FIPS=ON -DFIPSD_BUILD_FIPSTOP=OFF -DSIGNET_ENABLE=OFF \
+  -DENABLE_NIP46=ON -DENABLE_NIP04=ON \
   -DENABLE_NIP55L=OFF -DENABLE_NIP5F=OFF -DENABLE_NIP57=OFF -DENABLE_NIP78=ON \
   -DWITH_NOSTRDB=OFF -DLIBNOSTR_WITH_NOSTRDB=OFF
 cmake --build "$out/nostrc/build" --target nostr nostr_json go_fiber \
-  nostr_nip44_core nip19 nostr_nip51_core nostr_nip78_core nostr_nip98 nip11 nostr_nip17_core nip05 nip65 -j2
-meson setup "$out/product" "$repo" --buildtype=release -Dstorage_profile=native \
+  fipsnode fipsnode_static_archive nostr_nip46_core nip04 nostr_nip44_core nip19 nostr_nip51_core nostr_nip78_core nostr_nip98 nip11 nostr_nip17_core nip05 nip65 -j2
+# Use the isolated static node archive from this exact nostrc build.
+cmake --install "$out/nostrc/build/fipsd" --component fipsnode --prefix "$(cygpath -m "$out/fipsnode")"
+export PKG_CONFIG_PATH="$out/fipsnode/lib/pkgconfig:$PKG_CONFIG_PATH"
+meson setup "$out/product" "$repo" --buildtype=release -Dstorage_profile=native -Dsigner_nip46=true \
+  -Dfips_embedded=enabled -Dfips_embedded_link=static \
+  "-Drelease_tag=${MD_RELEASE_TAG:-}" \
   -Dnostrc_discovery=build-tree -Dnostrc_root="$(cygpath -m "$out/nostrc")" \
   -Dnostrc_build_dir="$(cygpath -m "$out/nostrc/build")" -Dtools=true \
   "-Dc_args=['-DSECP256K1_STATIC','-I$(cygpath -m "$out/secp-install/include")']" \
   "-Dcpp_args=['-DSECP256K1_STATIC','-I$(cygpath -m "$out/secp-install/include")']" \
   "-Dc_link_args=['-L$(cygpath -m "$out/secp-install/lib")']" \
   "-Dcpp_link_args=['-L$(cygpath -m "$out/secp-install/lib")']"
+if [ "${3:-}" = --compile-only ]; then
+  meson compile -C "$out/product" -j2 metadesk-host metadesk-client
+  exit 0
+fi
 meson compile -C "$out/product" -j2
 python "$repo/packaging/windows/stage.py" --repo "$(cygpath -m "$repo")" \
   --build "$(cygpath -m "$out/product")" --nostrc "$(cygpath -m "$out/nostrc")" \
@@ -66,5 +84,4 @@ pacman -Q > "$out/msys2-packages.txt"
 clang --version > "$out/toolchain.txt"
 cmake --version >> "$out/toolchain.txt"
 meson --version >> "$out/toolchain.txt"
-cp "$inputs/sources.lock.json" "$out/stage/source-inputs.json"
 echo "PASS: ARM64 product, private runtime closure and exact LGPL FFmpeg inventory: $out/stage"

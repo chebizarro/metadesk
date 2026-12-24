@@ -46,6 +46,12 @@ void host_capture_sync_request_bitrate(HostCaptureSync *s, uint32_t bitrate) {
     if (bitrate) atomic_store(&s->bitrate_req, bitrate);
 }
 
+void host_capture_sync_reset_output(HostCaptureSync *s) {
+    host_capture_sync_reset_sequence(s);
+    memset(s->geometries, 0, sizeof(s->geometries));
+    enter_generation(s);
+}
+
 static bool rect_equal(const MdCaptureRect *a, const MdCaptureRect *b) {
     return a->x == b->x && a->y == b->y &&
            a->width == b->width && a->height == b->height;
@@ -73,11 +79,13 @@ static int sync_input(HostCaptureSync *s, uint32_t w, uint32_t h,
         }
         s->bounds_updates++;
     }
+    if (s->geometry_mu) pthread_mutex_lock(s->geometry_mu);
     s->width  = w;
     s->height = h;
     s->rect   = *rect;
     enter_generation(s);
     s->drop_logged = false;
+    if (s->geometry_mu) pthread_mutex_unlock(s->geometry_mu);
     if (s->input_mu) pthread_mutex_unlock(s->input_mu);
 
     if (rect->width)

@@ -1,0 +1,19 @@
+--- a/nips/nip11/src/nip11.c
++++ b/nips/nip11/src/nip11.c
+@@ -254,6 +254,16 @@
+     FetchCancellation cancellation = { cancelled, user_data };
+     CURL *curl = curl_easy_init();
+     if (!curl) return NULL;
++
++#ifdef _WIN32
++    /* libcurl's configured CAINFO can override OpenSSL's environment
++     * default. Use the same process-local PEM as the WSS client. */
++    const char *ca = getenv("SSL_CERT_FILE");
++    if (ca && *ca && curl_easy_setopt(curl, CURLOPT_CAINFO, ca) != CURLE_OK) {
++        curl_easy_cleanup(curl);
++        return NULL;
++    }
++#endif
+ 
+     MemoryStruct chunk = {0};
+     curl_easy_setopt(curl, CURLOPT_URL, url);

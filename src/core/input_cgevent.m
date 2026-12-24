@@ -40,6 +40,11 @@ typedef struct {
     uint32_t screen_w;
     uint32_t screen_h;
     CGPoint  last_mouse;  /* track last mouse position for button events */
+    bool buttons[3], modifiers[128];
+    CGEventFlags modifier_flags;
+    CGPoint click_point[3];
+    NSTimeInterval last_click[3];
+    int64_t click_count[3];
 } CGEventState;
 
 /* ── Linux KEY_* → macOS kVK_* translation ───────────────────── */
@@ -61,6 +66,8 @@ static const MdKeyMapEntry key_map[] = {
     { 0x0038, kVK_Option       },  /* KEY_LEFTALT   */
     { 0x0064, kVK_RightOption  },  /* KEY_RIGHTALT  */
     { 0x007D, kVK_Command      },  /* KEY_LEFTMETA  → Cmd on macOS */
+
+    { 0x007E, kVK_RightCommand },
 
     /* Special keys */
     { 0x001C, kVK_Return       },  /* KEY_ENTER     */
@@ -118,6 +125,30 @@ static const MdKeyMapEntry key_map[] = {
     { 0x0034, kVK_ANSI_Period       },  /* KEY_DOT        */
     { 0x0035, kVK_ANSI_Slash        },  /* KEY_SLASH      */
 
+
+    /* Extended US keyboard */
+    { 0x0052, kVK_ANSI_Keypad0 },
+    { 0x004F, kVK_ANSI_Keypad1 },
+    { 0x0050, kVK_ANSI_Keypad2 },
+    { 0x0051, kVK_ANSI_Keypad3 },
+    { 0x004B, kVK_ANSI_Keypad4 },
+    { 0x004C, kVK_ANSI_Keypad5 },
+    { 0x004D, kVK_ANSI_Keypad6 },
+    { 0x0047, kVK_ANSI_Keypad7 },
+    { 0x0048, kVK_ANSI_Keypad8 },
+    { 0x0049, kVK_ANSI_Keypad9 },
+    { 0x0062, kVK_ANSI_KeypadDivide },
+    { 0x0037, kVK_ANSI_KeypadMultiply },
+    { 0x004A, kVK_ANSI_KeypadMinus },
+    { 0x004E, kVK_ANSI_KeypadPlus },
+    { 0x0053, kVK_ANSI_KeypadDecimal },
+    { 0x0060, kVK_ANSI_KeypadEnter },
+    { 0x0045, kVK_ANSI_KeypadClear },
+    { 0x0063, kVK_F13 },
+    { 0x0046, kVK_F14 },
+    { 0x0077, kVK_F15 },
+    { 0x007F, kVK_ContextualMenu },
+
     { 0, 0 } /* sentinel */
 };
 
@@ -139,7 +170,7 @@ static CGEventFlags modifier_flag_for_keysym(uint32_t keysym) {
     case 0x002A: case 0x0036: return kCGEventFlagMaskShift;     /* shift */
     case 0x001D: case 0x0061: return kCGEventFlagMaskControl;   /* ctrl */
     case 0x0038: case 0x0064: return kCGEventFlagMaskAlternate; /* alt/option */
-    case 0x007D:              return kCGEventFlagMaskCommand;    /* meta/cmd */
+    case 0x007D: case 0x007E: return kCGEventFlagMaskCommand;    /* meta/cmd */
     default:                  return 0;
     }
 }
@@ -183,6 +214,30 @@ static int cg_init(MdInputCtx *ctx) {
     return 0;
 }
 
+static const CGMouseButton mouse_buttons[] = {
+    kCGMouseButtonLeft, kCGMouseButtonRight, kCGMouseButtonCenter,
+};
+static const CGEventType mouse_dragged[] = {
+    kCGEventLeftMouseDragged, kCGEventRightMouseDragged, kCGEventOtherMouseDragged,
+};
+static const CGEventType mouse_down[] = {
+    kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventOtherMouseDown,
+};
+static const CGEventType mouse_up[] = {
+    kCGEventLeftMouseUp, kCGEventRightMouseUp, kCGEventOtherMouseUp,
+};
+
+static bool close_click(CGPoint a, CGPoint b) {
+    const CGFloat dx = a.x - b.x, dy = a.y - b.y;
+    return dx * dx + dy * dy <= 16;
+}
+
+static void cg_post_with_modifiers(const CGEventState *st, CGEventRef event) {
+    CGEventSetFlags(event, CGEventGetFlags(event) | st->modifier_flags);
+    CGEventPost(kCGHIDEventTap, event);
+    CFRelease(event);
+}
+
 static int cg_mouse_move(MdInputCtx *ctx, int x, int y) {
     CGEventState *st = ctx->backend_data;
     if (!st) return -1;
@@ -192,51 +247,55 @@ static int cg_mouse_move(MdInputCtx *ctx, int x, int y) {
     double gx, gy;
     md_input_map_to_output(&ctx->config, x, y, &gx, &gy);
     CGPoint point = CGPointMake((CGFloat)gx, (CGFloat)gy);
-    st->last_mouse = point;
+    CGEventType type = kCGEventMouseMoved;
+    int button = MD_MOUSE_LEFT;
+    for (int i = 0; i < 3; i++) {
+        if (!st->buttons[i]) continue;
+        if (!close_click(st->click_point[i], point)) st->last_click[i] = 0;
+        if (type == kCGEventMouseMoved) {
+            type = mouse_dragged[i];
+            button = i;
+        }
+    }
+    if (type != kCGEventMouseMoved && CGPointEqualToPoint(point, st->last_mouse))
+        return 0;
 
-    CGEventRef event = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved,
-                                                point, kCGMouseButtonLeft);
+    CGEventRef event = CGEventCreateMouseEvent(NULL, type, point, mouse_buttons[button]);
     if (!event) return -1;
-
-    CGEventPost(kCGHIDEventTap, event);
-    CFRelease(event);
+    if (type != kCGEventMouseMoved)
+        CGEventSetIntegerValueField(event, kCGMouseEventClickState, st->click_count[button]);
+    st->last_mouse = point;
+    cg_post_with_modifiers(st, event);
     return 0;
 }
 
 static int cg_mouse_button(MdInputCtx *ctx, int button, int pressed) {
     CGEventState *st = ctx->backend_data;
-    if (!st) return -1;
+    if (!st || button < 0 || button > 2) return -1;
 
-    CGEventType type;
-    CGMouseButton cgButton;
-
-    switch (button) {
-    case 0: /* left */
-        cgButton = kCGMouseButtonLeft;
-        type = pressed ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
-        break;
-    case 1: /* right */
-        cgButton = kCGMouseButtonRight;
-        type = pressed ? kCGEventRightMouseDown : kCGEventRightMouseUp;
-        break;
-    case 2: /* middle */
-        cgButton = kCGMouseButtonCenter;
-        type = pressed ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
-        break;
-    default:
-        return -1;
-    }
-
-    CGEventRef event = CGEventCreateMouseEvent(NULL, type, st->last_mouse, cgButton);
+    CGEventRef event = CGEventCreateMouseEvent(NULL, pressed ? mouse_down[button] : mouse_up[button],
+                                               st->last_mouse, mouse_buttons[button]);
     if (!event) return -1;
-
-    CGEventPost(kCGHIDEventTap, event);
-    CFRelease(event);
+    if (pressed) {
+        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        if (st->last_click[button] > 0 &&
+            now - st->last_click[button] <= NSEvent.doubleClickInterval &&
+            close_click(st->click_point[button], st->last_mouse))
+            st->click_count[button]++;
+        else st->click_count[button] = 1;
+        st->click_point[button] = st->last_mouse;
+        st->last_click[button] = now;
+        for (int i = 0; i < 3; i++) if (i != button) st->last_click[i] = 0;
+    }
+    st->buttons[button] = !!pressed;
+    CGEventSetIntegerValueField(event, kCGMouseEventClickState, st->click_count[button]);
+    cg_post_with_modifiers(st, event);
     return 0;
 }
 
 static int cg_mouse_scroll(MdInputCtx *ctx, int dx, int dy) {
-    (void)ctx;
+    CGEventState *st = ctx->backend_data;
+    if (!st) return -1;
 
     /* CGEventCreateScrollWheelEvent2 with pixel units.
      * Note: macOS scroll is inverted from Linux convention —
@@ -246,13 +305,13 @@ static int cg_mouse_scroll(MdInputCtx *ctx, int dx, int dy) {
         kCGScrollEventUnitPixel, 2, (int32_t)dy, (int32_t)dx);
     if (!event) return -1;
 
-    CGEventPost(kCGHIDEventTap, event);
-    CFRelease(event);
+    cg_post_with_modifiers(st, event);
     return 0;
 }
 
-static int cg_key_event(MdInputCtx *ctx, uint32_t keysym, int pressed) {
-    (void)ctx;
+static int cg_post_key(MdInputCtx *ctx, uint32_t keysym, bool pressed, bool repeat) {
+    CGEventState *st = ctx->backend_data;
+    if (!st) return -1;
 
     uint16_t vk = 0;
     if (!linux_key_to_mac_vk(keysym, &vk)) {
@@ -263,22 +322,26 @@ static int cg_key_event(MdInputCtx *ctx, uint32_t keysym, int pressed) {
     CGEventRef event = CGEventCreateKeyboardEvent(NULL, vk, pressed ? true : false);
     if (!event) return -1;
 
-    /* If this is a regular key and modifiers are held, we need to set
-     * the modifier flags on the event. However, the system tracks modifier
-     * state from our prior CGEventPost calls, so just posting works.
-     * For explicit modifier keys, set the flag on the event. */
+    if (repeat) CGEventSetIntegerValueField(event, kCGKeyboardEventAutorepeat, 1);
     CGEventFlags flag = modifier_flag_for_keysym(keysym);
-    if (flag != 0) {
-        CGEventFlags current = CGEventGetFlags(event);
-        if (pressed)
-            CGEventSetFlags(event, current | flag);
-        else
-            CGEventSetFlags(event, current & ~flag);
+    if (flag) {
+        st->modifiers[keysym] = !!pressed;
+        st->modifier_flags = 0;
+        for (unsigned i = 0; i < sizeof(st->modifiers) / sizeof(st->modifiers[0]); i++)
+            if (st->modifiers[i]) st->modifier_flags |= modifier_flag_for_keysym(i);
+        CGEventSetType(event, kCGEventFlagsChanged);
+        CGEventSetFlags(event, CGEventGetFlags(event) & ~flag);
     }
-
-    CGEventPost(kCGHIDEventTap, event);
-    CFRelease(event);
+    cg_post_with_modifiers(st, event);
     return 0;
+}
+
+static int cg_key_event(MdInputCtx *ctx, uint32_t keysym, int pressed) {
+    return cg_post_key(ctx, keysym, !!pressed, false);
+}
+
+static int cg_key_repeat(MdInputCtx *ctx, uint32_t keysym) {
+    return cg_post_key(ctx, keysym, true, true);
 }
 
 static int cg_type_text(MdInputCtx *ctx, const char *utf8) {
@@ -333,6 +396,7 @@ static const MdInputBackend cgevent_backend = {
     .key_event    = cg_key_event,
     .type_text    = cg_type_text,
     .destroy      = cg_destroy,
+    .key_repeat   = cg_key_repeat,
 };
 
 const MdInputBackend *md_input_backend_create(void) {

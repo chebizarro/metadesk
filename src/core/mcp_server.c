@@ -272,6 +272,7 @@ static int handle_tools_call(MdMcpServer *s, const MdJsonRpcId *id,
     if (is_error)
         cJSON_AddBoolToObject(result, "isError", true);
 
+    if (tool->result_metadata) tool->result_metadata(result, tool->userdata);
     free(error_msg);
     return send_json(s, md_jsonrpc_make_response(id, result));
 }
@@ -683,6 +684,7 @@ int md_mcp_server_register_tool(MdMcpServer *server, const MdMcpTool *tool)
     slot->handler = tool->handler;
     slot->userdata = tool->userdata;
     slot->required_caps = tool->required_caps;
+    slot->result_metadata = tool->result_metadata;
     server->tool_count++;
 
     return 0;

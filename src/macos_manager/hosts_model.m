@@ -34,12 +34,12 @@ MDHostInput MDClassifyHostInput(NSString *s) {
     NSString *value = MDHostTrim(s);
     if ([value lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > MD_MANAGED_ADDRESS_MAX) return MDHostInvalid;
     for (NSUInteger k = 0; k < value.length; ++k) if ([value characterAtIndex:k] == 0) return MDHostInvalid;
-    if (PrefixAt(s, i, @"npub1") || PrefixAt(s, i, @"nprofile1")) return MDHostPublic;
-    const char *p = value.UTF8String;
-    if (p && strlen(p) == 64 && strspn(p, "0123456789abcdef") == 64) return MDHostPublic;
-    char *alias = p && strchr(p, '@') ? md_identity_normalize_nip05(p) : NULL;
-    if (alias) { free(alias); return MDHostName; }
-    return MDHostInvalid;
+    MdIdentity id;
+    MdResolveResult result = md_identity_parse(value.UTF8String, &id);
+    MDHostInput input = result != MD_RESOLVE_OK ? MDHostInvalid :
+        id.hint_source == MD_HINT_NIP05 ? MDHostName : MDHostPublic;
+    md_identity_clear(&id);
+    return input;
 }
 BOOL MDHostRouteValid(NSString *s) {
     if (s.length > 46) return NO;
@@ -183,6 +183,8 @@ static json_t *Ensure(json_t *obj, const char *key) {
 @end
 
 @interface MDHostsBook ()
+@property(nonatomic, readwrite, copy) NSDictionary<NSString *, NSNumber *> *presence;
+@property(nonatomic, readwrite) BOOL presenceEligible;
 @property(nonatomic, readwrite) NSString *owner, *unavailable;
 @property(nonatomic) MDHostsState blocker;
 @property(nonatomic) BOOL hasRelays;
@@ -546,7 +548,8 @@ NSString *MDHostsBootstrap(NSString *input, NSString **error) {
 
 @interface MDHostsWorker () {
     MdAccountStartup _account;
-    MdStoreController *_store;
+    MdStoreController *_store, *_presenceStore;
+    BOOL _presenceVisible;
     MdRelayPlan _relays;
     NSString *_owner, *_unavailable;
     MDHostsState _blocker;
@@ -558,6 +561,43 @@ static void ControllerChanged(void *context) {
     @autoreleasepool { [(__bridge MDHostsWorker *)context notify]; }
 }
 
+static void PresenceChanged(void *context) {
+    @autoreleasepool {
+        dispatch_block_t changed = [(__bridge MDHostsWorker *)context presenceChanged];
+        if (changed) changed();
+    }
+}
+
+/* Read raw defaults: typed accessors can coerce a bad value or make it
+ * indistinguishable from a missing one. Reject NUL before passing C strings. */
+static const char *PreferenceString(id value) {
+    if (![value isKindOfClass:NSString.class]) return NULL;
+    NSString *string = value;
+    const char *utf8 = string.UTF8String;
+    return utf8 && strlen(utf8) == [string lengthOfBytesUsingEncoding:NSUTF8StringEncoding] ? utf8 : NULL;
+}
+
+static const char *ApplyFipsDefaults(NSUserDefaults *defaults, MdManagedLaunch *launch) {
+    id modeValue = [defaults objectForKey:@"fipsMode"] ?: @"daemon";
+    const char *mode = PreferenceString(modeValue);
+    if (!mode || (strcmp(mode, "embedded") && strcmp(mode, "auto")))
+        return md_managed_launch_apply_fips(launch, mode, NULL, NULL);
+
+    id configValue = [defaults objectForKey:@"fipsConfig"] ?: @"";
+    const char *config = PreferenceString(configValue);
+    if (!config) return "fipsConfig must be a path string";
+    id stunValue = [defaults objectForKey:@"fipsStunServers"] ?: @[];
+    if (![stunValue isKindOfClass:NSArray.class]) return "fipsStunServers must be an array of STUN addresses";
+    NSArray *servers = stunValue;
+    if (servers.count > MD_MANAGED_FIPS_STUN_MAX) return "there are too many STUN servers";
+    const char *stun[MD_MANAGED_FIPS_STUN_MAX + 1] = {0};
+    for (NSUInteger i = 0; i < servers.count; ++i) {
+        stun[i] = PreferenceString(servers[i]);
+        if (!stun[i]) return "fipsStunServers must contain only STUN address strings";
+    }
+    return md_managed_launch_apply_fips(launch, mode, stun, config);
+}
+
 @implementation MDHostsWorker
 - (instancetype)initWithChange:(dispatch_block_t)changed {
     if ((self = [super init])) _changed = [changed copy];
@@ -565,7 +605,30 @@ static void ControllerChanged(void *context) {
 }
 - (void)notify { if (_changed) _changed(); }
 - (void)dealloc { NSCAssert(!_store && !_account.accounts, @"Close the Hosts worker on its owning queue first"); }
+- (void)setPresenceVisible:(BOOL)visible {
+    @synchronized (self) {
+        _presenceVisible = visible;
+        md_store_controller_presence_visible(_presenceStore, visible);
+    }
+}
+- (void)refreshPresence {
+    @synchronized (self) { md_store_controller_presence_refresh(_presenceStore); }
+}
+- (BOOL)checkPresenceForKey:(NSString *)key {
+    @synchronized (self) { return md_store_controller_presence_check(_presenceStore, PreferenceString(key)); }
+}
+- (size_t)copyPresence:(MdPresenceObservation *)out {
+    @synchronized (self) { return md_store_controller_presence_snapshot(_presenceStore, out); }
+}
+- (NSDictionary<NSString *, NSNumber *> *)presenceSnapshot {
+    MdPresenceObservation available[MD_PRESENCE_REFRESH_LIMIT];
+    size_t count = [self copyPresence:available];
+    NSMutableDictionary *presence = [NSMutableDictionary dictionaryWithCapacity:count];
+    for (size_t i = 0; i < count; ++i) presence[Text(available[i].key)] = @(available[i].issued);
+    return [presence copy];
+}
 - (void)close {
+    @synchronized (self) { _presenceStore = NULL; }
     md_store_controller_close(_store); _store = NULL;
     md_account_startup_clear(&_account);
     md_relay_plan_clear(&_relays);
@@ -576,6 +639,11 @@ static void ControllerChanged(void *context) {
     _owner = signer ? Text(signer->pubkey_hex) : nil;
     _store = _owner && directory.isAbsolutePath ? md_store_controller_open(binding, directory.fileSystemRepresentation,
         ControllerChanged, (__bridge void *)self) : NULL;
+    md_store_controller_on_presence_changed(_store, PresenceChanged);
+    @synchronized (self) {
+        _presenceStore = _store;
+        md_store_controller_presence_visible(_presenceStore, _presenceVisible);
+    }
     return _store != NULL;
 }
 - (BOOL)openBinding:(MdAccountBinding *)binding directory:(NSString *)directory {
@@ -639,6 +707,8 @@ static void ControllerChanged(void *context) {
         if (md_store_controller_watch(_store, coordinate.UTF8String)) docs[coordinate] = ReadDoc(_store, coordinate);
     }
     book.documents = docs;
+    book.presenceEligible = md_store_controller_presence_eligible(_store);
+    book.presence = book.presenceEligible ? [self presenceSnapshot] : @{};
     json_t *recents = Parse(md_store_controller_recents(_store));
     [book project:recents];
     md_managed_store_discard_plaintext(recents);
@@ -656,8 +726,10 @@ static void ControllerChanged(void *context) {
         return nil;
     }
     value = MDHostTrim(value);
+    const char *address = value.UTF8String;
+    if ([value hasPrefix:@MD_HOST_LINK_PREFIX]) address = md_identity_profile_input(address, true);
     MdIdentity id = {0};
-    MdResolveResult r = md_identity_resolve_cancellable(value.UTF8String, NULL, &id, cancelled, data);
+    MdResolveResult r = md_identity_resolve_cancellable(address, NULL, &id, cancelled, data);
     if (r == MD_RESOLVE_OK && input == MDHostPublic) {
         NSString *key = Text(id.pubkey);
         NSString *savedName = Field(HostMeta(book, key), "nip05");
@@ -704,7 +776,12 @@ static void ControllerChanged(void *context) {
     json_int_t port = json_integer_value(json_object_get(HostMeta(book, r.key), "port"));
     c->port = port > 0 && port <= UINT16_MAX ? (uint16_t)port : MD_STREAM_PORT;
     c->capabilities = r.caps;
-    return YES;
+    if (*c->route) return YES;
+
+    const char *why = ApplyFipsDefaults(NSUserDefaults.standardUserDefaults, c);
+    if (!why) return YES;
+    if (error) *error = [NSString stringWithFormat:@"The FIPS preferences cannot be used: %s.", why];
+    return NO;
 }
 - (NSString *)stage:(MDHostEdits *)edits {
     NSMutableArray<NSString *> *pending = [NSMutableArray array];

@@ -103,9 +103,9 @@ Queues: control FIFO, at most 32 packets and 16 MiB; video FIFO, at most 3 frame
 
 **Write deadline.** Close the stream when no byte has been accepted for 2 s. There is no fixed time per frame: a 300 KB keyframe at 2 Mbit/s takes about 1.2 s and must not end the session. The same rule covers the client's pong, input and clipboard writes. (The planning draft used a fixed 1 s per frame; corrected after review.) The minimum supported link rate is open (§8).
 
-**Kernel backlog.** Control priority only works for bytes still in user space. The slowest supported link is 1 Mbit/s of host upload (owner decision), twice the 500 kbit/s video floor (`src/host/main.c:2410`). Keep at most about one second of that link unsent in the kernel: `TCP_NOTSENT_LOWAT` of 128 KiB where available, and `SO_SNDBUF` of 256 KiB elsewhere. A ping then waits behind at most about 1 s of kernel data plus the frame being written, well inside the peer's 6 s bound. The slow-link gate in §7 runs at 1 Mbit/s.
+**Kernel backlog.** Control priority only works for bytes still in user space. The slowest supported link is 1 Mbit/s of host upload (owner decision), twice the 500 kbit/s video floor (`src/host/main.c:2410`). Keep at most about one second of that link unsent in the kernel: `TCP_NOTSENT_LOWAT` of 128 KiB where available, and `SO_SNDBUF` of 256 KiB elsewhere. A ping then waits behind at most about 1 s of kernel data plus the frame being written. That frame can itself take longer than 6 s; the receive rule below accounts for payload progress. The slow-link gate in §7 runs at 1 Mbit/s.
 
-**Liveness.** Host pings stay at 1 s. Either endpoint declares loss after 6 s of silence, seeded at bind and reset only by a complete valid inbound packet. Terminal I/O failure is immediate. The deadline is evaluated independently of capture or send progress. A timeout closes the stream even without a FIN.
+**Liveness.** Host pings stay at 1 s. Either endpoint declares loss after 6 s without receive progress, seeded at bind. A recognized complete inbound packet renews the deadline. After bind, authenticated TLS payload bytes for a recognized, size-checked packet also renew it. Header fragments and raw TCP bytes do not count. A partial packet has an absolute budget of 6 s plus its advertised payload size at 1 Mbit/s; progress cannot extend that budget. Terminal I/O failure is immediate. The deadline is evaluated independently of capture or send progress. A timeout closes the stream even without a FIN.
 
 **Extra connections.** Remove active-session TLS handshakes from the receive loop (`main.c:2452-2456`). Add a raw reject operation to the `MdStreamServer`/acceptor seam (`src/core/stream.h:91-102`) that drains at most one extra connection per turn without TLS. Keep the bounded candidate path for real negotiation. Check the acceptor's timeout contract first. Raw rejection applies only while no successor token is outstanding; once one is, leave new connections in the backlog until promotion so the successor's dial is not dropped during teardown.
 
@@ -346,6 +346,7 @@ Owner decisions (2026-12-17): the deny is **per client**, and existing hosts kee
 
 | Change | New host, old client | Old host, new client |
 |---|---|---|
+| `input_edges` (optional, v1) | No offer, no echo; legacy combined clicks and key combos. | No echo; send only legacy combined clicks and key combos. |
 | `live_grants` (optional, v1) | Initial grant as today. A reduction disconnects the client cleanly. | Initial grant only. The client must not claim live enforcement. |
 | `busy` refusal reason | Old clients may ignore it and time out as today. | New clients treat the old generic refusal as "refused", not "busy". |
 | `session_end` reason | Sent only when `live_grants` was echoed. An old client gets a plain disconnect and keeps retrying. | Never sent; the client retries as today. |
@@ -415,6 +416,16 @@ Resolved on 2026-12-17, and folded into the sections above: announcement refresh
 Phases ship independently. All items are filed in beads under the epic `md-84ok` and land on the `hardening` feature branch; each item is built in its own worktree and merged there once its "Done when" holds.
 
 "Q1" in Depends on refers to the open question in §8.
+
+**Status on 2026-12-18 (branch `hardening`).** Built item by item in separate worktrees and merged after each item's tests passed on the merged tree.
+
+- **Merged:** every item in the table below except P0.2. The nostrc changes (P3.3a, the upstream half of P3.4, P5.3a, P6.5 and the recovery-filter option) are on branch `metadesk-hardening` in nostrc at `79950243`, pushed but not merged into nostrc `master`; both Metadesk pins point at that revision.
+- **P0.2:** the separate fails-first run on unpatched code was not done; the lockout case is covered by the limit-filling tests merged with P1.3.
+- **Owner decisions after the first pass:** kind 37474 is adopted for the public announcement and a NIP is to be drafted (`md-84ok.24`), which closes Q1 in §8; a user-requested **Check availability** may prompt the signer; a second local Windows account was created for the management-pipe test and removed afterwards.
+- **Deviations from this plan in the merged code:** Darwin caps the send buffer at 128 KiB, not 256 KiB (§4A); the host has no retry around bridge creation at startup (§4D); the private presence reply carries an optional FIPS node key, which §4E3 requires for the LAN mark although §4E1 says the reply carries only availability; Metadesk's Windows build does not use embedded FIPS, so LAN discovery is not available there even though the library now supports mDNS on Windows (P6.5).
+- **Release item 4 follow-up:** `md-84ok.23` now exercises two 960 KiB frames over pinned TLS at 1 Mbit/s; the original watchdog closed before the first frame completed. `md-84ok.28` keeps the newest 16 pending presence wraps and paces unwraps independently of the reply limit. The loopback queue test answers the query that the old policy discarded.
+- **Release item 4 shutdown and mixed-mode follow-up:** `md-84ok.33` now checks for clean SIGINT exit from an embedded host with a bound session. Both the Linux VM reference build and the patched build exited cleanly with an unavailable bus and with a fresh, isolated session bus. Host shutdown stops the runtime before releasing its listener, removing the pinned library's synchronous live-stack unlisten from that path. B2's exit 137 still has no captured stack; stage logs distinguish desktop backend, runtime, listener and signaling teardown on a recurrence. The mixed-mode fixture (`md-84ok.26`) now checks the acceptance, dial and stand-in boundaries separately and waits for the forwarding connection to end before the next case. These checks do not establish a cause for either historical failure.
+- **Checks still open:** the native GTK Manager on a Linux desktop (hosted Linux CI builds and tests it); the opt-in Linux access e2e (P0.3); hosted macOS CI fails one test that also fails before this work (`md-yuvn`); the mixed embedded-and-daemon FIPS test fails intermittently (`md-84ok.26`); bracketed IPv6 literals in discovered relay URLs are rejected by the SDK before resolution (`md-dc2m`).
 
 | # | Work item | Bead | Goal | Done when | Key files | Depends on | Size |
 |---|---|---|---|---|---|---|---|

@@ -148,12 +148,17 @@ static void test_bridge_roles(const char *directory, const char *relay) {
 #ifdef MD_SIGNER_ENABLE_NIP46
 /* Real nostrc server transport. Only the fixture transport client is admitted;
  * the remote transport key is deliberately distinct from the user's key. */
-typedef struct { char *client_pk, *user_pk; atomic_uint requests, signatures; } Bunker;
+typedef struct {
+    char *client_pk, *user_pk;
+    atomic_uint requests, signatures, refusals;
+    atomic_bool authorized;
+} Bunker;
 static void bunker_request(NostrNip46BunkerRequest *request, void *data) {
     Bunker *b = data;
     const NostrNip46Request *rpc = nostr_nip46_bunker_request_rpc(request);
-    if (strcmp(nostr_nip46_bunker_request_client(request), b->client_pk)) {
-        nostr_nip46_bunker_request_complete(request, NULL, "wrong transport owner");
+    if (!atomic_load(&b->authorized) || strcmp(nostr_nip46_bunker_request_client(request), b->client_pk)) {
+        atomic_fetch_add(&b->refusals, 1);
+        nostr_nip46_bunker_request_complete(request, NULL, "unauthorized transport owner\nfixture");
         return;
     }
     atomic_fetch_add(&b->requests, 1);
@@ -176,17 +181,17 @@ static void bunker_request(NostrNip46BunkerRequest *request, void *data) {
         free(json); nostr_event_free(ev);
     } else nostr_nip46_bunker_request_complete(request, NULL, "unsupported fixture method");
 }
-static void test_real_restore(const char *directory, const char *relay) {
+static void test_real_restore(const char *directory, const char *relay, const char *unreachable) {
     unsigned char remote_sk[32] = {0}; remote_sk[31] = 3;
     Bunker b = {.client_pk = md_nostr_get_pubkey(client_sk), .user_pk = md_nostr_get_pubkey(user_sk)};
     atomic_init(&b.requests, 0); atomic_init(&b.signatures, 0);
+    atomic_init(&b.refusals, 0); atomic_init(&b.authorized, true);
     NostrNip46Session *bunker = nostr_nip46_bunker_new(NULL);
     MD_CHECK(bunker != NULL);
     if (!bunker) return;
     MD_CHECK(nostr_nip46_bunker_set_transport_key(bunker, remote_sk) == 0);
     MD_CHECK(nostr_nip46_bunker_set_request_handler(bunker, bunker_request, &b) == 0);
     const char *relays[] = {relay};
-    MD_CHECK(nostr_nip46_bunker_listen(bunker, relays, 1) == 0);
     char *remote_pk = NULL;
     MD_CHECK(nostr_nip46_bunker_get_transport_pubkey(bunker, &remote_pk) == 0);
     MdCredentialStore *store = md_credential_store_memory();
@@ -198,6 +203,31 @@ static void test_real_restore(const char *directory, const char *relay) {
     MD_CHECK(md_accounts_open(directory, store, &a) == 0);
     MD_CHECK(md_accounts_add(a, MD_SIGNER_NIP46, b.user_pk, "private bunker") == 0);
     MdSigner *signer = NULL;
+    /* The relay answers OK but no bunker has subscribed yet. */
+    MdAccountRestoreDetail detail;
+    int rc = md_accounts_connect_signer_detail(MD_SIGNER_NIP46, b.user_pk, store, &signer, &detail);
+#ifdef MD_NIP46_IDENTITY_DIAGNOSTIC
+    MD_CHECK(rc == MD_SIGNER_ERR_NIP46_UNANSWERED && !signer);
+    MD_CHECK(strstr(detail.text, relay) && strstr(detail.text, "(accepted)"));
+#else
+    MD_CHECK(rc == MD_SIGNER_ERR_NIP46_UNVERIFIED && !signer);
+#endif
+    char offline_url[128];
+    snprintf(offline_url, sizeof(offline_url), "%s/private?fixture=omit", unreachable);
+    const char *offline_relays[] = {offline_url};
+    creds.relays = (char **)offline_relays;
+    MD_CHECK(md_credential_store_put(store, &creds) == 0);
+    rc = md_accounts_connect_signer_detail(MD_SIGNER_NIP46, b.user_pk, store, &signer, &detail);
+#ifdef MD_NIP46_IDENTITY_DIAGNOSTIC
+    MD_CHECK(rc == MD_SIGNER_ERR_NIP46_RELAY_START && !signer);
+    MD_CHECK(strchr(detail.text, '(') && strstr(detail.text, unreachable));
+#else
+    MD_CHECK((rc == MD_SIGNER_ERR_NIP46_RELAY_START || rc == MD_SIGNER_ERR_NIP46_UNVERIFIED) && !signer);
+#endif
+    MD_CHECK(strstr(detail.text, unreachable) && !strstr(detail.text, "fixture=omit"));
+    creds.relays = (char **)relays;
+    MD_CHECK(md_credential_store_put(store, &creds) == 0);
+    MD_CHECK(nostr_nip46_bunker_listen(bunker, relays, 1) == 0);
     MD_CHECK(md_accounts_connect_signer(MD_SIGNER_NIP46, b.user_pk, store, &signer) == 0);
     if (!signer) goto done;
     MD_CHECK(md_accounts_bind_role(a, MD_ACCOUNT_CLIENT, MD_SIGNER_NIP46, b.user_pk, signer) == 0);
@@ -224,6 +254,33 @@ static void test_real_restore(const char *directory, const char *relay) {
     MD_CHECK(md_account_binding_sign_event(host, unsigned_event, &json) == MD_SIGNER_ERR_CANCELLED && !json);
     MD_CHECK(md_account_binding_sign_event(client, unsigned_event, &json) == 0 && json);
     free(json); md_account_binding_release(host); md_account_binding_release(client);
+    md_accounts_destroy(a); a = NULL;
+    /* Restart with the same signer identity but no remembered client grant. */
+    nostr_nip46_bunker_stop(bunker);
+    nostr_nip46_session_free(bunker);
+    bunker = nostr_nip46_bunker_new(NULL);
+    MD_CHECK(bunker != NULL);
+    if (!bunker) goto done;
+    atomic_store(&b.authorized, false);
+    MD_CHECK(nostr_nip46_bunker_set_transport_key(bunker, remote_sk) == 0);
+    MD_CHECK(nostr_nip46_bunker_set_request_handler(bunker, bunker_request, &b) == 0);
+    MD_CHECK(nostr_nip46_bunker_listen(bunker, relays, 1) == 0);
+    MD_CHECK(md_accounts_open_snapshot(directory, store, &a) == 0);
+    host = NULL;
+    rc = md_accounts_restore_role_detail(a, MD_ACCOUNT_HOST, &host, &detail);
+#ifdef MD_NIP46_IDENTITY_DIAGNOSTIC
+    MD_CHECK(rc == MD_SIGNER_ERR_NIP46_REFUSED && !host);
+    MD_CHECK(!strcmp(detail.text, "signer said: unauthorized transport owner?fixture"));
+#else
+    MD_CHECK(rc == MD_SIGNER_ERR_NIP46_UNVERIFIED && !host);
+#endif
+    MD_CHECK(!md_accounts_acquire_role(a, MD_ACCOUNT_HOST));
+    MD_CHECK(atomic_load(&b.refusals) > 0);
+    /* Operator reauthorizes the same client key. Neither the saved pairing
+     * nor the pinned user/account identity is changed by the recovery. */
+    atomic_store(&b.authorized, true);
+    MD_CHECK(md_accounts_restore_role(a, MD_ACCOUNT_HOST, &host) == 0 && host);
+    md_account_binding_release(host);
     md_accounts_destroy(a); a = NULL;
     /* Persist an intentionally wrong owner with valid saved transport material.
      * Restoration must ask the real bunker, not trust the credential's label. */
@@ -253,10 +310,10 @@ done:
 #endif
 
 int main(int argc, char **argv) {
-    if (argc != 4) return 2;
+    if (argc != 5) return 2;
     test_bridge_roles(argv[1], argv[3]);
 #ifdef MD_SIGNER_ENABLE_NIP46
-    test_real_restore(argv[2], argv[3]);
+    test_real_restore(argv[2], argv[3], argv[4]);
 #else
     (void)client_sk;
     puts("NIP-46 real restore unavailable: build with -Dsigner_nip46=true");

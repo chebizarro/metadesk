@@ -75,7 +75,7 @@ class Peer(socketserver.StreamRequestHandler):
         self.send_lock = threading.Lock()
         self.subs = {}
         # A deadlock safety bound, not a message-delivery/completion timer.
-        self.request.settimeout(45)
+        self.request.settimeout(getattr(self.server, "connection_watchdog", 45))
         try:
             request = self.rfile.readline(8192)
             if not request:
@@ -153,8 +153,10 @@ class Peer(socketserver.StreamRequestHandler):
                 if len(self.server.events) >= 256:
                     raise ValueError("fixture history exceeded")
                 self.server.events[event["id"]] = event
-                self.send(["OK", event["id"], True, "duplicate:" if duplicate else ""])
-                self.server.oks += 1
+                acknowledge = getattr(self.server, "acknowledge", None)
+                if acknowledge is None or acknowledge(event):
+                    self.send(["OK", event["id"], True, "duplicate:" if duplicate else ""])
+                    self.server.oks += 1
                 if not duplicate:
                     for peer in list(self.server.peers):
                         for sid, filters in peer.subs.items():
@@ -288,7 +290,11 @@ def main():
         thread = threading.Thread(target=relay.serve_forever, daemon=True)
         thread.start()
         try:
-            subprocess.run([executable, *map(str, dirs), f"ws://127.0.0.1:{relay.server_address[1]}"], env=env, check=True, timeout=90)
+            with socket.socket() as unlistened:
+                unlistened.bind(("127.0.0.1", 0))
+                unreachable = f"ws://127.0.0.1:{unlistened.getsockname()[1]}"
+                subprocess.run([executable, *map(str, dirs), f"ws://127.0.0.1:{relay.server_address[1]}", unreachable],
+                               env=env, check=True, timeout=90)
             startup_contracts(host, client[0] if client else None, home, env, nip5f)
             assert relay.reqs > 0 and relay.reqs == relay.eoses
             print(f"Private relay: {relay.reqs} REQ/EOSE, {relay.oks} acknowledged EVENT; fixture removed")

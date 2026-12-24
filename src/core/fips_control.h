@@ -2,11 +2,10 @@
  * metadesk — fips_control.h
  * Thin FIPS daemon control socket client seam.
  *
- * Linux/macOS use a one-shot Unix-domain socket protocol: one
- * line-delimited JSON request per connection, one line-delimited JSON
- * response back from the daemon. This module intentionally targets the
- * FIPS daemon control socket directly and does not use metadesk's legacy
- * fips-nat IPC path.
+ * One line-delimited JSON request and reply per connection. Linux/macOS
+ * use a Unix-domain socket; Windows uses IPv4 loopback TCP. The Windows
+ * endpoint has no ACL or server authentication, so its replies are hints,
+ * not identity, session authorization, or proof of a working data path.
  */
 #ifndef MD_FIPS_CONTROL_H
 #define MD_FIPS_CONTROL_H
@@ -53,7 +52,7 @@ typedef enum {
 typedef struct {
     MdFipsControlResult result;
 
-    /* Resolved socket path used for the request, when available. */
+    /* Resolved socket path (Windows: decimal loopback port), when available. */
     char *socket_path;
 
     /* Present on MD_FIPS_CONTROL_OK responses. Caller owns via _free(). */
@@ -82,7 +81,8 @@ const char *md_fips_control_result_string(MdFipsControlResult result);
 const char *md_fips_peer_readiness_string(MdFipsPeerReadinessState state);
 
 /*
- * Resolve the daemon control socket path for Linux/macOS.
+ * Resolve the daemon control endpoint. On Windows this is the port on
+ * 127.0.0.1: default 21210, or a numeric override in 1..65535.
  *
  * If socket_override is non-empty, it wins. Otherwise this follows the FIPS
  * documented client-side default order:

@@ -12,13 +12,12 @@ The vendored client dependency is `imgui_vendor/` (Dear ImGui 1.90.4;
 `LICENSE.txt`, MIT, Copyright 2014–2024 Omar Cornut). Its embedded stb headers
 carry their own MIT/public-domain alternatives; retain those header notices.
 nostrc is an external dependency (installed SDK or separate build tree).
-Current producers pin `6f7a8d025768d497bef700fe55eea1c687dac328`. Its root
+Current producers pin `e61df5198abef58f079a22ff1e1b5b9971879eee`. Its root
 `LICENSE` is MIT (Chris Daley); `third_party/nsync/LICENSE` is Apache-2.0.
 
 The embedded FIPS node (md-yqcl.5) is nostrc's `libfipsnode`, linked as one
 static archive into `libmetadesk`. It is built from its own pinned nostrc
-revision (`NOSTRC_FIPS_REVISION`, currently
-`0d990723e4448b36de175f4e317ad2b772ca161d`), apart from the revision above,
+revision (`NOSTRC_FIPS_REVISION`, currently the same commit as the SDK),
 and carries private copies of the nostrc runtime it needs (libnostr, libgo,
 libfips-core, the fipsd node) together with the lwIP TCP/IP stack
 (`third_party/lwip`, BSD-3-Clause, Swedish Institute of Computer Science and
@@ -46,6 +45,12 @@ libffi and zlib are Apple's. The release attaches the source of both, with the
 build recipe, as the DMG's `closure-source.tar`. The notices are in `Contents/Resources/licenses/`
 and the revisions in `Contents/Resources/deps.lock.json`.
 
+The Windows MSI builds the node from its locked nostrc SDK tree and statically
+links it into `libmetadesk-0.dll`. Its private DLL closure includes libyaml
+(MIT), libsodium (ISC), GLib (LGPL-2.1-or-later) and PCRE2 (BSD-3-Clause).
+The matching GLib archive and recipe inputs are in `sources/glib2/`; see
+[Windows source and replacement](packaging/windows/LGPL-SOURCE-OFFER.md).
+
 The [macOS prototype](packaging/macos/bundle_app.py) writes
 `Contents/Resources/metadesk-bundle.json`: `private_libraries` records origins,
 `dlopen_bundled` records extra runtime libraries, and `image_minos` records all
@@ -70,13 +75,13 @@ client/manager (future manager dependencies apply only when it is included).
 | cJSON, jansson, libb2 | B/P | B/P | S or P | B/P | B/P |
 | libwebsockets, OpenSSL, libcurl and enabled closure | B/P | B/P | S | B/P or base | B/P or R |
 | uuid | OS | OS | S | S | R |
-| GLib/GObject/GIO and their closure | B (libglib, PCRE2, for the embedded FIPS node) | — unless linked | S | B or base | R |
+| GLib/GObject/GIO and their closure | B (libglib, PCRE2, for the embedded FIPS node) | B (GLib, PCRE2, for the embedded node) | S | B or base | R |
 | PipeWire/SPA, AT-SPI2, D-Bus, udev/systemd | — | — | S | base/host integration | R/host services |
 | GTK4/libadwaita; GdkPixbuf (Linux Manager) | — | — | S | — | R |
 | libqrencode; ZBar (Linux Manager) | — | — | S if built | — | — |
 | OpenH264 binary | **—** | **—** | **—** | **—** | **—** |
-| Embedded FIPS node (nostrc `libfipsnode`, static; with lwIP) | P | not yet | P | not yet | P |
-| libyaml (the embedded node's configuration) | B | — | S | — | R |
+| Embedded FIPS node (nostrc `libfipsnode`, static; with lwIP) | P | P | P | — (sidecar profile) | P |
+| libyaml (the embedded node's configuration) | B | B | S | — | R |
 | FIPS daemon (nostrc `fipsd`), GPU driver runtimes | **—** | **—** | separate packages (optional: only for `--fips-mode daemon`) | host integration | host integration |
 
 For each actual release, expand all B/P/base rows into an **exact version/hash,
@@ -140,6 +145,7 @@ with a macOS 13.0 deployment target.
 | SDL2 | 2.32.10 | Zlib; real SDL2, no sdl2-compat/SDL3 dlopen |
 | libyuv | `0ec9f68d82634f6f3414aaaf780e03f9edf002b3` (header 1985) | BSD-3-Clause + PATENTS; JPEG disabled |
 | OpenSSL | 3.5.9 | Apache-2.0; shared libssl/libcrypto, no loadable modules |
+| libcurl | 8.24.0 | curl license; shared library using the same OpenSSL closure |
 | libsodium | 1.0.22 | ISC |
 | cJSON | 1.7.19 | MIT |
 | libwebsockets | 5.1.0 | MIT + upstream per-file notices; OpenSSL, poll, no HTTP/3/GnuTLS/event-loop plugins |
@@ -147,10 +153,10 @@ with a macOS 13.0 deployment target.
 | libb2 | 0.98.1 | CC0-1.0; native-CPU tuning/OpenMP disabled |
 | secp256k1 | 0.8.0 | MIT; recovery enabled |
 | nsync | 1.30.0 | Apache-2.0; shared |
-| nostrc | `6f7a8d025768d497bef700fe55eea1c687dac328` | MIT; static core/NIPs + shared nostr-json, GLib-free, NIP-46/NIP-5F enabled |
+| nostrc | `e61df5198abef58f079a22ff1e1b5b9971879eee` | MIT; static core/NIPs + shared nostr-json, GLib-free, NIP-46/NIP-5F enabled |
 | Dear ImGui | 1.90.4 (vendored) | MIT; embedded stb notices retained in source |
 
-Apple libcurl, uuid, zlib and platform frameworks are OS-owned. No GLib,
+Apple uuid, zlib and platform frameworks are OS-owned. No GLib,
 gettext, PCRE2, JPEG, SDL3, GPL codec or OpenH264 is part of this profile.
 libb2 is built as an explicit dependency but may be dropped from the final
 load closure when unused; consult the actual bundle manifest, not this input

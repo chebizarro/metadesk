@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import socket
+import signal
+from contextlib import ExitStack
 import subprocess
 import sys
 import tempfile
@@ -40,11 +42,21 @@ class Subscription:
         self.sock.close()
 
 def main(manager_driver=None):
-    host, client, crypto = map(os.path.abspath, sys.argv[1:])
+    desktop_test = sys.argv[-1] == '--desktop-access'
+    consent_host = os.path.abspath(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[4] == "--consent" else None
+    host, client, crypto = map(os.path.abspath, sys.argv[1:4])
     # Short canonical path fits Darwin's 104-byte sockaddr_un.
     base = '/private/tmp' if sys.platform == 'darwin' else '/tmp'
-    with tempfile.TemporaryDirectory(prefix='md-w13-e2e-', dir=base) as tmp:
-        root = Path(tmp).resolve()
+    with ExitStack() as stack:
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory(
+            prefix='md-w13-e2e-', dir=None if desktop_test else base))).resolve()
+        if desktop_test:
+            from test_desktop_access import private_bus, enabled
+            desktop_env = stack.enter_context(private_bus(root/'bus'))
+            if 'org.gnome.desktop.interface' not in subprocess.check_output(
+                    ['gsettings', 'list-schemas'], env=desktop_env, text=True).splitlines():
+                return 77
+            assert not enabled(desktop_env)
         relay = Relay()
         servers, threads, children = [relay], [], []
         sub = None
@@ -57,6 +69,10 @@ def main(manager_driver=None):
                        and k not in ('DBUS_SESSION_BUS_ADDRESS', 'DISPLAY', 'WAYLAND_DISPLAY')}
                 env.update(HOME=str(home), XDG_CONFIG_HOME=str(home/'config'), NOSTR_SIGNER_SOCK=str(root/(role+'.sock')),
                            DBUS_SESSION_BUS_ADDRESS='unix:path='+str(root/'no-bus'))
+                if desktop_test and role == 'host':
+                    for k,v in desktop_env.items():
+                        if k.startswith(('DBUS_', 'DCONF_', 'XDG_', 'GSETTINGS_')):
+                            env[k] = v
                 envs[role] = env
                 server = PrivateUnixServer(env['NOSTR_SIGNER_SOCK'], Signer)
                 server.crypto, server.role = crypto, role
@@ -75,15 +91,23 @@ def main(manager_driver=None):
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1',0)); port = str(sock.getsockname()[1])
             path = root/'control.sock'
-            def start_host(attended):
+            def start_host(attended, consent_ms=None):
                 args = [host,'--bind','127.0.0.1','--port',port,'--relay',url,'--no-capture','--no-input',
                         '--management-socket',str(path)] + (['--attended'] if attended else [])
-                hp = Process(args,envs['host']); children.append(hp)
+                if consent_ms:
+                    args.remove('--no-capture')
+                    args += ['--no-nvenc', '--fps', '4', '--capture-consent-timeout-ms', str(consent_ms)]
+                    args = [consent_host, '--consent-host-fixture', *args[1:]]
+                hp = Process(args,envs['host'], stdin=subprocess.PIPE if consent_ms else None)
+                children.append(hp)
                 hp.wait('nostr bridge ready, waiting for session requests')
                 return hp
             def start_client():
-                cp = Process([client,'--host','127.0.0.1','--npub',HOST_NPUB,'--relay',url,'--port',port,
-                              '--no-display','--timeout','15000'],envs['client'])
+                args = [client,'--host','127.0.0.1','--npub',HOST_NPUB,'--relay',url,'--port',port,
+                        '--no-display']
+                if not consent_host:
+                    args += ['--timeout','15000']
+                cp = Process(args,envs['client'])
                 children.append(cp); return cp
             def command(area,verb,v=None,id=None,extra=(),rc=0):
                 args = [host,area,'--socket',str(path),verb]
@@ -97,8 +121,101 @@ def main(manager_driver=None):
                     return next(json.loads(line) for line in p.stdout.splitlines() if line.startswith('{'))
                 p = checked(args+list(extra),rc=rc)
                 return json.loads(p.stdout)
+            if consent_host:
+                for budget, approve in ((120000, True), (12000, False), (120000, None)):
+                    hp = start_host(True, budget)
+                    sub = Subscription(path)
+                    cp = start_client()
+                    pending = sub.until(lambda v: bool(v['requests']))
+                    withheld = None
+                    if approve is None:
+                        # Deliver the interim EVENT, but withhold its OK across
+                        # all attempts. Let the final refusal through normally.
+                        def acknowledge(event):
+                            nonlocal withheld
+                            if withheld is None and event['kind'] == 1059 and any(
+                                    tag[:2] == ['p', CLIENT_PK] for tag in event['tags']):
+                                withheld = event['id']
+                            return event['id'] != withheld
+                        relay.acknowledge = acknowledge
+                    assert command('requests','approve',pending,pending['requests'][0]['request_id'],['video'])['ok']
+                    cp.wait('waiting for approval on the host')
+                    assert not any('session accepted' in line for line in cp.lines)
+                    if approve is not None:
+                        hp.wait('fixture: awaiting synthetic consent')
+                    if approve is True:
+                        # Model one human taking 30 real seconds; success is
+                        # the fixture command and correlated authenticated bind,
+                        # not elapsed time or a retry.
+                        threading.Event().wait(30)
+                        assert hp.p.poll() is None and cp.p.poll() is None, (hp.lines, cp.lines)
+                        hp.p.stdin.write('y')
+                        hp.p.stdin.flush()
+                        try:
+                            hp.wait('host: waiting for client...')
+                            cp.wait('TLS connected (TLSv1.3)')
+                            cp.wait('receiving stream...')
+                        except AssertionError as error:
+                            raise AssertionError((hp.lines, cp.lines)) from error
+                    elif approve is False:
+                        hp.wait('local screen sharing approval timed out')
+                        cp.wait('local screen sharing approval timed out on the host')
+                        assert cp.p.wait(timeout=10) == 1
+                    else:
+                        hp.wait('relay did not acknowledge the reply')
+                        cp.wait('host could not confirm startup signaling')
+                        assert withheld and cp.p.wait(timeout=10) == 1
+                        assert not any('fixture: awaiting synthetic consent' in line for line in hp.lines)
+                    cp.stop()
+                    sub.close(); sub = None
+                    hp.stop()
+                    hp.p.stdin.close()
+                print('PASS: 30 s synthetic local consent, signed consent timeout, and signed refusal on lost interim OK')
+                return 0
             hp = start_host(True)
             sub = Subscription(path)
+            if desktop_test:
+                def bind(caps):
+                    cp = start_client()
+                    pending = sub.until(lambda v: bool(v['requests']))
+                    assert command('requests','approve',pending,pending['requests'][0]['request_id'],[caps])['ok']
+                    cp.wait('receiving stream...')
+                    return cp
+                cp = bind('video')
+                assert not enabled(desktop_env)
+                listed = command('session','list')
+                assert listed['host']['desktop_accessibility']['state'] == 'idle'
+                assert command('session','kick',listed,listed['session']['session_id'])['ok']
+                cp.stop()
+                sub.until(lambda v: v['session'] is None)
+                cp = bind('agent')
+                cp.wait('desktop accessibility: enabled_by_host')
+                view = sub.until(lambda v: v['host']['desktop_accessibility']['state'] == 'enabled_by_host')
+                assert view['host']['desktop_accessibility']['restart_may_be_needed'] and enabled(desktop_env)
+                assert command('session','kick',view,view['session']['session_id'])['ok']
+                cp.wait('connection lost')  # Kick closes; policy removal may send session_end.
+                cp.stop()
+                sub.until(lambda v: not v['requests'] and v['session'] is None and
+                          v['host']['desktop_accessibility']['state'] == 'idle')
+                assert not enabled(desktop_env)
+                cp = bind('agent')
+                cp.wait('desktop accessibility: enabled_by_host')
+                hp.p.send_signal(signal.SIGTERM)
+                assert hp.p.wait(timeout=10) == 0 and not enabled(desktop_env)
+                cp.stop()
+                sub.close(); sub = None
+                hp = start_host(True)
+                sub = Subscription(path)
+                cp = bind('agent')
+                cp.wait('desktop accessibility: enabled_by_host')
+                hp.p.kill()
+                assert hp.p.wait(timeout=10) == -signal.SIGKILL and enabled(desktop_env)
+                cp.stop()
+                sub.close(); sub = None
+                hp = start_host(True)
+                assert not enabled(desktop_env) and path.exists()
+                print('PASS: real bound video/agent grants, status over wire and IPC, kick, stop, crash recovery')
+                return 0
             sub.until(lambda v: not v['requests'] and v['session'] is None)
             cp = start_client()
             v = sub.until(lambda v: bool(v['requests']))
@@ -198,4 +315,4 @@ def main(manager_driver=None):
     print('Cleanup: host/client/signers/relay reaped, private accounts and sockets removed; no desktop or routing touched')
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

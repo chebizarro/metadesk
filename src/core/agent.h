@@ -46,6 +46,11 @@ typedef struct {
 /* Create agent handler. Takes shared references (does NOT own them). */
 MdAgent *md_agent_create(const MdAgentConfig *cfg);
 
+/* Execute an action and return its owned full tree or delta without doing I/O
+ * on a stream. A successful action may have no update. */
+int md_agent_action_update(MdAgent *agent, const uint8_t *payload, uint32_t payload_len,
+                           char **update, bool *is_delta);
+
 /* Handle an incoming MD_PKT_ACTION packet.
  * Parses the JSON, resolves target, injects action, computes delta,
  * and sends the response packet(s) on the stream.
@@ -86,6 +91,12 @@ int md_agent_send_delta(MdAgent *agent, MdStream *stream, uint32_t *seq);
  * or NULL on error. Caller must free(). */
 char *md_agent_handle_action_mcp(MdAgent *agent,
                                  const uint8_t *payload, uint32_t payload_len);
+
+/* Optional per-call guarantee; borrowed constant, NULL for legacy paths.
+ * A guarantee with no tree update still means the action succeeded. */
+#define MD_AGENT_OCCLUSION_UNVERIFIED "occlusion-unverified"
+char *md_agent_handle_action_mcp_with_guarantee(MdAgent *agent,
+        const uint8_t *payload, uint32_t payload_len, const char **guarantee);
 
 /* Get the number of actions handled. */
 uint32_t md_agent_get_action_count(const MdAgent *agent);

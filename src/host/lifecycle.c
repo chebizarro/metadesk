@@ -100,7 +100,8 @@ int md_host_lifecycle_init(bool managed) {
 #else
     struct sigaction sa = {0};
     sa.sa_handler = interrupt; sigemptyset(&sa.sa_mask);
-    if (sigaction(SIGINT, &sa, NULL) || sigaction(SIGTERM, &sa, NULL)) return -1;
+    if (sigaction(SIGINT, &sa, NULL) || sigaction(SIGTERM, &sa, NULL) ||
+        sigaction(SIGHUP, &sa, NULL)) return -1;
     return signal(SIGPIPE, SIG_IGN) == SIG_ERR ? -1 : 0;
 #endif
 }

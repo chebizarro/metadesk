@@ -129,28 +129,26 @@ def main():
         run(name, ['make', '-j', jobs], build)
         run(name, ['make', 'install'], build)
 
-    # Use Apple's libcurl and headers, not a Homebrew HTTP/TLS closure.
-    curl_header = Path(sdk) / 'usr/include/curl/curlver.h'
-    curl_version = re.search(r'#define LIBCURL_VERSION\s+"([^"]+)"', curl_header.read_text())[1]
-    (prefix / 'lib/pkgconfig').mkdir(parents=True, exist_ok=True)
-    (prefix / 'lib/pkgconfig/libcurl.pc').write_text(f'''Name: libcurl
-Description: Apple SDK libcurl (OS-owned, not redistributed)
-Version: {curl_version}
-Libs: -lcurl
-Cflags: -I{sdk}/usr/include
-''')
-
     build = out / 'build' / 'openssl'
     build.mkdir()
     run('openssl', [sources['openssl'] / 'Configure', 'darwin64-arm64-cc', 'shared',
                    'no-tests', 'no-module', '--prefix=' + str(prefix), '--libdir=lib'], build)
     run('openssl', ['make', '-j', jobs], build)
     run('openssl', ['make', 'install_sw'], build)
+    # System libcurl can augment CURLOPT_CAINFO with Keychain roots. Use
+    # the pinned OpenSSL for discovery so the packaged PEM is authoritative.
+    cmake('curl', '-DBUILD_CURL_EXE=OFF', '-DBUILD_TESTING=OFF',
+          '-DBUILD_LIBCURL_DOCS=OFF', '-DBUILD_MISC_DOCS=OFF', '-DCURL_DISABLE_LDAP=ON',
+          '-DENABLE_THREADED_RESOLVER=ON', '-DCURL_USE_OPENSSL=ON',
+          '-DOPENSSL_ROOT_DIR=' + str(prefix), '-DUSE_APPLE_SECTRUST=OFF',
+          '-DCURL_CA_BUNDLE=/etc/ssl/cert.pem', '-DCURL_CA_PATH=none', '-DCURL_CA_FALLBACK=OFF',
+          '-DCURL_USE_LIBPSL=OFF', '-DCURL_USE_LIBSSH2=OFF', '-DUSE_NGHTTP2=OFF',
+          '-DCURL_BROTLI=OFF', '-DCURL_ZSTD=OFF')
     # Apple clang 21 compiles this configure probe (a deliberate wild write
     # under a SIGSEGV handler) into a program that never returns. The answer
     # on macOS is yes.
     configure('libsodium', 'ax_cv_check_cCATCHABLE_SEGV=yes')
-    # Apple's libffi and zlib, as with libcurl: GLib's build asks pkg-config.
+    # Apple's libffi and zlib: GLib's build asks pkg-config.
     for pc, description, version, flags in (
             ('libffi', 'Apple SDK libffi (OS-owned, not redistributed)', '3.4', f'Libs: -lffi\nCflags: -I{sdk}/usr/include/ffi'),
             ('zlib', 'Apple SDK zlib (OS-owned, not redistributed)', '1.2.12', f'Libs: -lz\nCflags: -I{sdk}/usr/include')):
@@ -162,6 +160,13 @@ Cflags: -I{sdk}/usr/include
           '-DSECP256K1_BUILD_EXHAUSTIVE_TESTS=OFF', '-DSECP256K1_BUILD_CTIME_TESTS=OFF',
           '-DSECP256K1_ENABLE_MODULE_RECOVERY=ON')
     cmake('nsync', '-DNSYNC_ENABLE_TESTS=OFF')
+    # The pinned nostrc SDK supplies no CA path to its shared LWS context.
+    # Apply the app trust policy at the OpenSSL client context, after source
+    # pin validation and before building any consumer of libwebsockets.
+    tls = sources['libwebsockets'] / 'lib/tls/openssl/openssl-client.c'
+    shutil.copyfile(HERE / 'macos_ca.h', tls.with_name('macos_ca.h'))
+    run('libwebsockets-app-trust', ['patch', '-p1', '-F', '0', '-i',
+                                    HERE / 'libwebsockets-app-trust.patch'], cwd=sources['libwebsockets'])
     cmake('libwebsockets', '-DLWS_WITHOUT_TESTAPPS=ON', '-DLWS_WITH_STATIC=OFF',
           '-DLWS_WITH_SHARED=ON', '-DLWS_WITH_HTTP3=OFF', '-DLWS_ROLE_QUIC=OFF',
           '-DLWS_WITH_GNUTLS=OFF', '-DLWS_WITH_LIBUV=OFF', '-DLWS_WITH_LIBEVENT=OFF',
@@ -244,7 +249,7 @@ Cflags: -I${{includedir}}
     # The node's build writes its pkg-config Libs from what its shared library
     # loads and refuses @rpath names it cannot place: give the CMake-built
     # libraries it links their installed path as install name.
-    for lib in ('libyaml.dylib', 'libjansson.dylib', 'libnsync.dylib', 'libnsync_cpp.dylib', 'libsecp256k1.dylib'):
+    for lib in ('libcurl.dylib', 'libyaml.dylib', 'libjansson.dylib', 'libnsync.dylib', 'libnsync_cpp.dylib', 'libsecp256k1.dylib'):
         real = (prefix / 'lib' / lib).resolve(strict=True)
         run('nostrc-fips', ['install_name_tool', '-id', real, real])
     node = next(p for p in pins if p['name'] == 'nostrc-fips')

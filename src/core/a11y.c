@@ -156,6 +156,13 @@ static MdA11yNode *clone_node_shallow(const MdA11yNode *src) {
     return dst;
 }
 
+void md_a11y_set_snapshot(MdA11yCtx *ctx, MdA11yNode *root) {
+    pthread_mutex_lock(&ctx->snapshot_mu);
+    md_a11y_node_free(ctx->last_snapshot);
+    ctx->last_snapshot = root;
+    pthread_mutex_unlock(&ctx->snapshot_mu);
+}
+
 MdA11yDelta *md_a11y_diff(MdA11yCtx *ctx, int *delta_count) {
     if (!ctx || !ctx->vtable || !ctx->vtable->get_tree || !delta_count)
         return NULL;

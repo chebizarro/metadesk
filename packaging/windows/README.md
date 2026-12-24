@@ -2,31 +2,69 @@
 
 This lane builds a **per-user**, native Windows ARM64 MSI using **WiX 5.0.2**
 (v4 XML namespace). It installs under `%LOCALAPPDATA%\Programs\Metadesk`, adds
-host/client Start-menu shortcuts and a **user** PATH entry. No elevation,
-session-0 service, firewall rule, scheduled task, host process or relay session
-is created. Capture/input must run in the logged-in user's interactive session.
-Automatic logon startup is deliberately deferred until a credential/configuration
-and opt-in lifecycle is available; a shortcut alone does not configure a host.
-FIPS daemon is not bundled: mesh transport requires a separately installed and
-configured nostrc `fipsd` for Windows, and metadesk's control-socket client is
-not yet implemented on Windows (md-m1we). No authenticated/capture acceptance is
-implied by `--help` smoke tests.
+host/client Start-menu shortcuts and a **user** PATH entry. The package is
+authored for per-user installation without elevation, but a non-elevated
+install with UAC enabled was not verified. The default feature
+creates no session-0 service, firewall rule, scheduled task, host process or
+relay session. Capture/input must run in the logged-in user's interactive
+session. The optional HostLogon feature only adds controls
+for explicitly enabling an interactive logon task; neither it nor a shortcut
+provisions an account.
+
+The host and client ship the NIP-46 remote signer backend (nostrc NIP-46 and
+NIP-04 plus Jansson). NIP-55L (D-Bus) and NIP-5F (Unix socket) are not enabled.
+Configure an explicit bunker or provision a saved NIP-46 account as appropriate;
+the host shortcut uses the current user's saved state. An ephemeral direct key
+is not a restorable saved account.
+
+Both executables carry the embedded mesh node, statically linked into
+`libmetadesk-0.dll`. There is no daemon, TUN adapter, MSYS2 runtime requirement,
+or installer firewall rule. Launch both sides with `--fips-mode embedded` and
+`--fips-config FILE` with static peer addresses. The Windows embedded node
+does not support relay rendezvous in this release (md-yxlk). The MSI supplies no secret key,
+site configuration or default STUN service. See the
+[embedded node guide](../../README.md#embedded-node-no-daemon).
+
+The host and viewer Start-menu shortcuts pass no arguments. The host still uses
+the ordinary TCP listener (direct IP, or daemon/TUN if configured); the viewer
+requires a target and defaults to daemon mode for identity-based connections.
+Neither shortcut selects embedded mesh. Changing them should be a separate
+first-run setup choice, with explicit identity, relay and static peer configuration.
+
+Embedded sessions carry the stream over peer UDP rather than an inbound
+Windows TCP listener. Allow outbound relay and UDP traffic and its replies.
+Managed firewall policies and NATs can still prevent peer reachability.
+For direct-IP LAN sessions only, if Windows Firewall blocks the host, allow the
+specific executable and TCP port on a trusted profile. Neither a successful
+`--help` nor relay bridge readiness checks mesh connectivity or capture.
+
+The node creates one key per role on first use:
+`%LOCALAPPDATA%\metadesk\credentials\fips-node-{host,client}.dpapi`
+(current-user DPAPI and owner-only DACLs). When the store is locked or
+unavailable, Metadesk logs an owner-only fallback at
+`%LOCALAPPDATA%\metadesk\fips-{host,client}\node.key`. That fallback is not
+DPAPI-encrypted.
 
 ## Inputs and build
 
 Use a CLANGARM64 shell in a private tree, **never** a sibling's build/install
 paths. Prerequisites: MSYS2 clang, Python >=3.12, CMake, Meson, Ninja, pkgconf;
 MSYS git/make/patch/diffutils; installed CLANGARM64 development/runtime packages
-listed in `docs/testing/windows-build.md` plus libvpl. The VM qualification
+listed in `docs/testing/windows-build.md` plus libvpl, libsodium, libyaml and GLib. The VM qualification
 extracts the three missing MSYS tools privately, without altering its package
 database. All compile commands are bounded to `-j2`. In `sources.lock.json`,
 `type: git` (FFmpeg, nv-codec-headers, nostrc and secp256k1) shallow-fetches
 the full `commit`, verifies it and its `tree`, and exports only the locked
 source. `type: git-blobs` verifies individual files by Git blob ID (AMF and
 libyuv notices). `type: archive` verifies a published asset by `sha256`
-(libidn2); `--cache` only applies to that type.
-The current nostrc pin is `6f7a8d025768d497bef700fe55eea1c687dac328`; Windows
-uses the selected CMake archives and the build-tree nostr-json import library.
+(libidn2); `--cache` only applies to that type. `type: file` verifies
+SHA-256 without extraction (GLib source tarball and upstream patch).
+The current nostrc pin is `e61df5198abef58f079a22ff1e1b5b9971879eee`; Windows
+builds both the SDK and the static node from that tree. The SDK also uses the
+build-tree nostr-json import library. The producer applies a
+[Windows NIP-11 trust patch](patches/0001-nip11-use-windows-ca.patch) to its
+private copy so libcurl's separate HTTPS relay probe uses the same app-local
+PEM as the WSS connection. The installer records and carries this patch.
 AMF fetches only its pinned header subtree and license (58 Git-blob-hash-verified
 files), not its multi-gigabyte repository containing unrelated SDK binaries.
 Runtime DLL package versions are also pinned by the reviewed license policy.
@@ -59,7 +97,11 @@ DLL names, unexpected FFmpeg codecs/configuration or MF patch drift fail.
 The runtime inventory executable checks **the staged** avcodec/avutil DLLs.
 
 `runtime-manifest.json` records hashes, imports, OS imports, package versions,
-reviewed library license families and original package metadata. The VM's
+reviewed library license families and original package metadata. It records the
+node's locked source, linkage and notices, hashes the PE that contains it, and
+hashes the exact GLib source and MSYS2 build inputs in `sources/glib2/`.
+Windows is not an input to the current GitHub release assembler; Windows
+staging and MSI authoring enforce its lock and manifest. The VM's
 libidn2 package omits license texts: the producer therefore requires hash-pinned
 upstream 2.3.8 source and copies its licenses/library copyright header, also
 shipping that upstream archive offline. This is not a substitute for publishing
@@ -71,6 +113,39 @@ licensed libraries must use the documented non-GPL option. Full package/tool
 versions and configure receipts remain in the build output. This gate does not
 prove all possible runtime dlopens; installed help tests remove MSYS2/build paths
 from DLL search and therefore catch missing startup libraries.
+
+## Release versions
+
+Pass the exact release tag (or proposed tag during qualification) as
+`MD_RELEASE_TAG=v0.1.0-alpha.6` in the CLANGARM64 shell **before**
+running `build-arm64.sh`. This is the same tag used by the release workflow
+for its artifacts and Homebrew cask. The build passes it to Meson; the host
+reports `metadesk-host 0.1.0-alpha.6` with `--version`. The MSI producer
+reads that version from the staged host: there is no independent numeric
+version to set. The MSI filename uses the public version without the leading
+`v`. Meson's base version remains separate from the release label.
+
+MSI compares only the first three numeric fields (limits 255, 255, 65535).
+For public version `M.m.p`, ProductVersion is `M.m.(256*p + slot)`.
+All three public components must be 0–255; prerelease numbers must be 1–63,
+without leading zeros. The slots are `n` for `alpha.n`, `64+n` for
+`beta.n`, `128+n` for `rc.n`, and 255 for final. Other suffixes, build
+metadata, and out-of-range releases are rejected. For example:
+
+| Release tag | MSI ProductVersion |
+|---|---|
+| v0.1.0-alpha.5 | 0.1.5 |
+| v0.1.0-alpha.6 | 0.1.6 |
+| v0.1.0-beta.1 | 0.1.65 |
+| v0.1.0 | 0.1.255 |
+| v0.1.1 | 0.1.511 |
+
+Leave `MD_RELEASE_TAG` unset for an untagged development build. The host
+and filename use the Meson base with `-dev`; the MSI uses reserved
+ProductVersion `0.0.0`. Install it on a clean test account or uninstall an
+existing Metadesk MSI first. It cannot replace a release. A release can
+replace it, and it cannot co-install into the same directory; uninstall
+before switching between different development builds.
 
 ## MSI and signing
 
@@ -115,8 +190,9 @@ The [Environment authoring](https://docs.firegiant.com/wix/schema/wxs/environmen
 uses `Permanent=no`, `System=no`; uninstall removes just our PATH entry.
 The [MajorUpgrade authoring](https://docs.firegiant.com/wix/schema/wxs/majorupgrade/)
 blocks downgrades and removes the previous product inside the install transaction.
-Same three-part-version rebuilds replace rather than co-install; four-part
-versions are rejected. HKCU stores/restores the installed directory for normal
+Running the same MSI again enters normal Windows Installer maintenance
+(repair with `msiexec /f`). A different MSI at the same version is refused;
+publish distinct release tags rather than rebuilding an existing release. HKCU stores/restores the installed directory for normal
 maintenance/uninstall; only the dedicated `Software\Metadesk.Installer` marker
 tree is deleted, not application settings.
 Never change UpgradeCode `0D682EE1-44D8-49AA-865E-EB91C50890FB` between releases.
@@ -128,11 +204,17 @@ harness locks/disconnects the console or stops another lane's processes.
 ## Installed validation and winget (no submission)
 
 ```powershell
-.\metadesk\packaging\windows\test-install.ps1 -Msi .\unsigned\metadesk-0.1.0-arm64.msi -EvidenceDirectory .\smoke
-# Optional -UpgradeMsi points to a separately built higher three-part MSI version.
-.\metadesk\packaging\windows\write-winget.ps1 -Msi .\unsigned\metadesk-0.1.0-arm64.msi -InstallerUrl https://example.invalid/metadesk/metadesk-0.1.0-arm64.msi -Output .\winget
+.\metadesk\packaging\windows\test-install.ps1 -Msi .\unsigned\metadesk-0.1.0-alpha.6-arm64.msi -EvidenceDirectory .\smoke
+# Optional -UpgradeMsi points to an MSI built with a later release tag.
+.\metadesk\packaging\windows\write-winget.ps1 -Msi .\unsigned\metadesk-0.1.0-alpha.6-arm64.msi -InstallerUrl https://example.invalid/metadesk/metadesk-0.1.0-alpha.6-arm64.msi -Output .\winget
 winget validate .\winget
 ```
+
+The winget generator reads ProductVersion and ProductCode from the finished
+MSI. Winget uses the sortable numeric ProductVersion as PackageVersion,
+matching Windows Apps & Features; the original release version is in the
+file/URL and manifest release notes. Development MSIs cannot generate winget
+manifests. The templates under `winget/` are examples, not release inputs.
 
 The test uses `%LOCALAPPDATA%\Programs\Metadesk-W10-Test`, refusing any existing
 product/menu/installer key. It launches new `cmd /d` processes using persisted
@@ -166,7 +248,11 @@ blanket H.264 patent clearance. No OpenH264 runtime download/UI is claimed by
 this packaging work. x64 and older Windows support require separate native
 build/install qualification; the available VM is Windows 11 ARM64 only.
 
-Native x64 product/installer qualification is tracked by **md-sfxh**.
+For alpha.6, the unsigned MSI was built natively outside the hosted release
+workflow. The owner used the installed ARM64 host and viewer over the mesh
+with GNOME peers. Install, uninstall, upgrade and downgrade rejection were
+checked separately. Live winget installation was not tested. Native x64
+product/installer qualification is tracked by **md-sfxh**.
 
 ## Optional host logon controls (W17)
 
@@ -174,3 +260,29 @@ Install `ADDLOCAL=Main,HostLogon` to add the explicit Enable Host at logon actio
 Provision a host account before enabling it. The task is InteractiveToken/Limited,
 never a session-0 service; stop/uninstall in the same interactive session.
 See [host lifecycle](../../docs/host-lifecycle.md) for stop, logs and limitations.
+
+## TLS trust
+
+The Windows build and MSI use the same pinned
+[2026-12-03 curl Mozilla CA extract](https://curl.se/ca/cacert-2026-12-03.pem)
+as the macOS apps. The MSI stages `cacert.pem` next to its executables and
+`licenses/cacert-MPL-2.0.txt`. Staging verifies the pin; the runtime manifest
+records the source, version, SHA-256 and MPL-2.0 notice path. MSI authoring
+checks the staged PEM against the manifest before harvesting. When updating
+the bundle, verify the dated upstream PEM and checksum and update both
+platform pins and the Meson copy input.
+
+Host and client configure the bundle from their executable directory
+before initializing any network clients. No user environment setup is
+needed. For nostrc/libwebsockets (including the NIP-46 pool and embedded
+FIPS relay rendezvous when enabled), they supply OpenSSL's default CA file
+in the process environment; existing LWS Windows-store imports are unchanged.
+The libcurl clients pass the same file explicitly. A nonempty operator
+`SSL_CERT_FILE` overrides the shipped file. Peer and hostname verification
+remain enabled; pinned desktop-stream TLS is unchanged. A missing bundle
+without an override is a startup error.
+
+Shipping a bundle avoids reliance on whether Windows has fetched a root
+on demand. Switching to the Windows chain engine would require integrating
+it consistently across the existing OpenSSL and libcurl clients.
+See [the native relocated TLS check](../../docs/testing/windows-build.md#app-local-tls-trust-qualification).

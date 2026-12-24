@@ -2,7 +2,7 @@
  * metadesk — stream.c
  * TCP stream transport with MdPacketHeader framing.
  *
- * Uses POSIX sockets with blocking I/O. Each packet is sent as:
+ * Uses nonblocking sockets with synchronous framed I/O. Each packet is sent as:
  *   [16-byte MdPacketHeader] [payload_len bytes of payload]
  *
  * Receive reads the header first, validates it, then reads the
@@ -25,7 +25,7 @@
  * SSL_get_error, nothing more: on SSL_ERROR_WANT_READ/WANT_WRITE the lock is
  * dropped before md_socket_poll(), so a receiver waiting for data never holds off a
  * sender, and a sender waiting for socket space never holds off a receiver.
- * Plain TCP stays blocking and never takes the lock.
+ * Plain streams never take ssl_mu.
  */
 #include "stream.h"
 #include "md_time.h"
@@ -37,6 +37,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
+
 
 #include <stdlib.h>
 #include <string.h>
@@ -59,7 +60,17 @@
 #define RLX_STORE(field, v) atomic_store_explicit(&(field), (v), memory_order_relaxed)
 #define RLX_ADD(field, v) atomic_fetch_add_explicit(&(field), (v), memory_order_relaxed)
 
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_t thread;
+    pthread_cond_t wake;
+    uint64_t deadline_ns;
+    bool stop;
+    atomic_bool expired;
+} MdStreamLiveness;
+
 struct MdStream {
+    MdStreamLiveness *liveness;
     MdSocket          fd;
 #ifdef _WIN32
     MdSocket wake_read, wake_write; /* terminal-close notification for WSAPoll */
@@ -76,6 +87,7 @@ struct MdStream {
     bool         recv_header_ready;
     uint8_t     *recv_payload;
     size_t       recv_payload_bytes;
+    uint64_t     recv_frame_deadline_ns;
 
     /* TLS (NULL when plaintext). ssl_mu serialises every call into ssl and
      * is never held across a wait (md-z6nw). */
@@ -86,7 +98,7 @@ struct MdStream {
     char         peer[MD_STREAM_PEER_MAX];
 
     /* Latency tracking */
-    uint32_t     ping_send_ms;   /* timestamp when last ping was sent      */
+    _Atomic uint32_t ping_send_ms; /* written by sender, read by receiver */
     uint32_t     last_rtt_ms;
     uint32_t     avg_rtt_ms;     /* exponential moving average (alpha=1/8) */
 
@@ -204,18 +216,47 @@ static int ssl_retry_wait(MdStream *s, int ssl_err, int timeout_ms) {
     }
 }
 
+/* Count bytes accepted by the transport, not just completed SSL writes.
+ * One SSL_write can emit ciphertext and still return WANT_WRITE. */
+static long note_tls_write(BIO *bio, int op, const char *arg, size_t len,
+                           int argi, long argl, int ret, size_t *processed) {
+    (void)arg; (void)len; (void)argi; (void)argl;
+    if (op == (BIO_CB_WRITE | BIO_CB_RETURN) && ret > 0 && processed && *processed) {
+        int saved = errno;
+        uint64_t *deadline_ms = (uint64_t *)BIO_get_callback_arg(bio);
+        uint64_t now = (uint64_t)md_now_ms();
+        /* Timely BIO writes can continue to extend the deadline within one
+         * SSL_write. Once expired, later progress cannot revive it. */
+        if (now < *deadline_ms) *deadline_ms = now + MD_STREAM_WRITE_STALL_MS;
+        errno = saved;
+    }
+    return ret;
+}
+
 /* One SSL_read or SSL_write on a TLS stream, holding ssl_mu only for the
- * call and its SSL_get_error. The socket is non-blocking, so neither blocks.
- * Returns the bytes moved, or <= 0 with *ssl_err set. */
-static int ssl_io(MdStream *s, bool write, void *buf, size_t len, int *ssl_err) {
+ * call and its SSL_get_error. The write BIO is the socket BIO (custom or
+ * built-in); observe it only for the application write being timed. */
+static int ssl_io(MdStream *s, bool write, void *buf, size_t len, int *ssl_err,
+                  uint64_t *progress_deadline_ms) {
     const int n = len > INT_MAX ? INT_MAX : (int)len;
     pthread_mutex_lock(&s->ssl_mu);
+    BIO *bio = progress_deadline_ms ? SSL_get_wbio(s->ssl) : NULL;
+    if (bio) {
+        BIO_set_callback_arg(bio, (char *)progress_deadline_ms);
+        BIO_set_callback_ex(bio, note_tls_write);
+    }
     ERR_clear_error(); /* SSL_get_error reads this thread's error queue */
     const int r = write ? SSL_write(s->ssl, buf, n) : SSL_read(s->ssl, buf, n);
     if (r <= 0) *ssl_err = SSL_get_error(s->ssl, r);
+    if (bio) {
+        BIO_set_callback_ex(bio, NULL);
+        BIO_set_callback_arg(bio, NULL);
+    }
     pthread_mutex_unlock(&s->ssl_mu);
     return r;
 }
+
+static int record_receive_progress(MdStream *s, uint64_t frame_deadline_ns, bool renew);
 
 /* Read exactly n bytes, handling partial reads.
  * Uses SSL_read when TLS is active (see ssl_io), md_socket_recv otherwise.
@@ -223,29 +264,32 @@ static int ssl_io(MdStream *s, bool write, void *buf, size_t len, int *ssl_err) 
  * budget — a peer dribbling bytes cannot extend it.
  * Returns 0 on success, -1 on error/EOF, 1 on timeout. */
 static int read_exact_progress(MdStream *s, uint8_t *buf, size_t n,
-                               size_t *received, uint32_t timeout_ms) {
+                               size_t *received, uint32_t timeout_ms,
+                               uint64_t frame_deadline_ns) {
     size_t total = *received;
     MdSocket fd = s->fd;
-    const uint32_t deadline = timeout_ms > 0
-        ? md_stream_now_ms() + timeout_ms : 0;
+    const uint64_t deadline = timeout_ms > 0
+        ? (uint64_t)md_now_ms() + timeout_ms : 0;
 
     while (total < n) {
         int wait_ms = -1;
         if (deadline) {
-            uint32_t now = md_stream_now_ms();
+            uint64_t now = (uint64_t)md_now_ms();
             if (now >= deadline)
-                return 1;   /* timeout */
-            wait_ms = (int)(deadline - now);
+                return 1;
+            wait_ms = deadline - now > INT_MAX ? INT_MAX : (int)(deadline - now);
         }
 
         /* TLS: try first (OpenSSL may hold buffered records), then wait for
          * whatever the record layer asked for, with ssl_mu released. */
         if (s->ssl) {
             int err = SSL_ERROR_NONE;
-            int r = ssl_io(s, false, buf + total, n - total, &err);
+            int r = ssl_io(s, false, buf + total, n - total, &err, NULL);
             if (r > 0) {
                 total += (size_t)r;
                 *received = total;
+                if (frame_deadline_ns && record_receive_progress(s, frame_deadline_ns, true))
+                    return -1;
                 continue;
             }
             if (err == SSL_ERROR_ZERO_RETURN)
@@ -255,11 +299,7 @@ static int read_exact_progress(MdStream *s, uint8_t *buf, size_t n,
             continue;
         }
 
-        bool poll_read = wait_ms >= 0;
-#ifdef _WIN32
-        poll_read = true; /* include the explicit close notification even without a deadline */
-#endif
-        if (poll_read) {
+        {
             short revents = 0;
             int pr = stream_poll(s, POLLIN, wait_ms, &revents);
             if (pr == 0) return 1;   /* timeout */
@@ -277,7 +317,7 @@ static int read_exact_progress(MdStream *s, uint8_t *buf, size_t n,
 
         ssize_t r = md_socket_recv(fd, buf + total, n - total, 0);
         if (r <= 0) {
-            if (r < 0 && errno == EINTR) continue;
+            if (r < 0 && (errno == EINTR || errno == EWOULDBLOCK || errno == EAGAIN)) continue;
             return -1;
         }
         total += (size_t)r;
@@ -289,7 +329,7 @@ static int read_exact_progress(MdStream *s, uint8_t *buf, size_t n,
 /* Binding reads have a single bounded attempt and close on failure. */
 static int read_exact(MdStream *s, uint8_t *buf, size_t n, uint32_t timeout_ms) {
     size_t received = 0;
-    return read_exact_progress(s, buf, n, &received, timeout_ms);
+    return read_exact_progress(s, buf, n, &received, timeout_ms, 0);
 }
 
 /* A TLS 1.3 write (every context here pins 1.3) never waits on a read once
@@ -298,23 +338,50 @@ static int read_exact(MdStream *s, uint8_t *buf, size_t n, uint32_t timeout_ms) 
  * than wait on POLLIN for good. */
 #define SSL_WRITE_WANT_READ_SLICE_MS 50
 
+/* A zero deadline is the explicitly unbounded low-level path. */
+static int write_wait_ms(uint64_t deadline_ms, int *wait_ms) {
+    *wait_ms = -1;
+    if (!deadline_ms) return 0;
+    uint64_t now = (uint64_t)md_now_ms();
+    if (now >= deadline_ms) { errno = ETIMEDOUT; return -1; }
+    uint64_t left = deadline_ms - now;
+    *wait_ms = left > INT_MAX ? INT_MAX : (int)left;
+    return 0;
+}
+
 /* Write exactly n bytes, handling partial writes.
  * Uses SSL_write when TLS is active (see ssl_io), md_socket_send otherwise. */
-static int write_exact(MdStream *s, const uint8_t *buf, size_t n) {
+static int write_exact(MdStream *s, const uint8_t *buf, size_t n,
+                       uint64_t *deadline_ms, bool progress_deadline) {
     size_t total = 0;
+    bool logged_stall = false;
 
     while (total < n) {
+        if (!RLX_LOAD(s->connected)) return -1;
+        int wait_ms;
+        if (write_wait_ms(*deadline_ms, &wait_ms)) {
+            MD_LOG_D("write deadline after %zu of %zu bytes", total, n);
+            return -1;
+        }
         if (s->ssl) {
             /* A retry after WANT_WRITE passes the same buf + total and length,
              * as SSL_write requires: total only moves on success. */
             int err = SSL_ERROR_NONE;
-            int w = ssl_io(s, true, (void *)(buf + total), n - total, &err);
+            int w = ssl_io(s, true, (void *)(buf + total), n - total, &err,
+                           progress_deadline ? deadline_ms : NULL);
             if (w <= 0) {
                 if (err == SSL_ERROR_ZERO_RETURN)
                     return -1;  /* clean TLS close */
-                const int slice = err == SSL_ERROR_WANT_READ
-                    ? SSL_WRITE_WANT_READ_SLICE_MS : -1;
-                if (ssl_retry_wait(s, err, slice) < 0) return -1;
+                if (err == SSL_ERROR_WANT_WRITE && !logged_stall) {
+                    logged_stall = true;
+                    MD_LOG_D("TLS write waiting (WANT_WRITE)");
+                }
+                /* Clip the wait after the SSL call (and diagnostic), not
+                 * against a budget sampled before entering OpenSSL. */
+                if (write_wait_ms(*deadline_ms, &wait_ms)) return -1;
+                if (err == SSL_ERROR_WANT_READ && (wait_ms < 0 || wait_ms > SSL_WRITE_WANT_READ_SLICE_MS))
+                    wait_ms = SSL_WRITE_WANT_READ_SLICE_MS;
+                if (ssl_retry_wait(s, err, wait_ms) < 0) return -1;
                 continue;
             }
             total += (size_t)w;
@@ -329,10 +396,20 @@ static int write_exact(MdStream *s, const uint8_t *buf, size_t n) {
 #endif
             if (w <= 0) {
                 if (w < 0 && errno == EINTR) continue;
+                if (w < 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) {
+                    if (write_wait_ms(*deadline_ms, &wait_ms) ||
+                        ssl_retry_wait(s, SSL_ERROR_WANT_WRITE, wait_ms) < 0) return -1;
+                    continue;
+                }
                 return -1;
             }
             total += (size_t)w;
+            if (progress_deadline) {
+                uint64_t now = (uint64_t)md_now_ms();
+                if (now < *deadline_ms) *deadline_ms = now + MD_STREAM_WRITE_STALL_MS;
+            }
         }
+        if (write_wait_ms(*deadline_ms, &wait_ms)) return -1;
     }
     return 0;
 }
@@ -354,10 +431,8 @@ static int set_nonblocking(MdSocket fd) {
 /* Create an MdStream from a connected fd (optionally with TLS, its handshake
  * done and fd already non-blocking). */
 static MdStream *stream_from_socket(MdSocket fd, SSL *ssl, bool tcp) {
-    /* Plaintext I/O blocks in send/recv; a TLS socket was already made
-     * non-blocking by its handshake. A handed-over socket may be in either
-     * mode, so settle it here. */
-    if (!tcp && !ssl && md_socket_nonblocking(fd, false) != 0) {
+    /* TLS sockets are already nonblocking after the handshake. */
+    if (!ssl && set_nonblocking(fd) != 0) {
         int saved = errno;
         md_socket_close(fd);
         errno = saved;
@@ -373,6 +448,7 @@ static MdStream *stream_from_socket(MdSocket fd, SSL *ssl, bool tcp) {
     s->fd = fd;
     s->ssl = ssl;
     atomic_init(&s->connected, true);
+    atomic_init(&s->ping_send_ms, 0);
 #ifdef _WIN32
     if (stream_wake_init(s) < 0) {
         if (ssl) SSL_free(ssl);
@@ -612,7 +688,12 @@ static int tls_handshake(SSL *ssl, MdSocket fd, bool server, uint32_t timeout_ms
         ERR_clear_error();
         errno = 0;
         int rc = server ? SSL_accept(ssl) : SSL_connect(ssl);
-        if (rc == 1) return 0;
+        if (rc == 1) {
+            /* Yield after each accepted record so slow but progressing writes
+             * refresh the inactivity budget and don't monopolize ssl_mu. */
+            SSL_set_mode(ssl, SSL_MODE_ENABLE_PARTIAL_WRITE);
+            return 0;
+        }
         int saved = errno;
         int err = SSL_get_error(ssl, rc);
         if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
@@ -753,32 +834,42 @@ MdStreamServer *md_stream_server_create_acceptor(const MdStreamAcceptor *accepto
     return srv;
 }
 
-MdStream *md_stream_server_accept(MdStreamServer *srv, uint32_t timeout_ms) {
-    if (!srv) return NULL;
-
+static MdSocket server_accept_socket(MdStreamServer *srv, uint32_t timeout_ms,
+                                     char addr_str[MD_STREAM_PEER_MAX]) {
     MdSocket client_fd;
-    char addr_str[MD_STREAM_PEER_MAX] = "";
-    bool tcp = !srv->acceptor.accept;
-    if (!tcp) {
-        client_fd = srv->acceptor.accept(srv->acceptor.ctx, timeout_ms,
-                                         addr_str, sizeof(addr_str));
-        if (client_fd < 0)
-            return NULL;
+    if (srv->acceptor.accept) {
+        return srv->acceptor.accept(srv->acceptor.ctx, timeout_ms,
+                                    addr_str, MD_STREAM_PEER_MAX);
     } else {
         if (timeout_ms > 0) {
             MdPollFd pfd = { .fd = srv->fd, .events = POLLIN };
-            int ret = md_socket_poll(&pfd, 1, (int)timeout_ms);
-            if (ret <= 0)
-                return NULL;
+            int ret = md_socket_poll(&pfd, 1, timeout_ms > INT_MAX ? INT_MAX : (int)timeout_ms);
+            if (ret <= 0 || !(pfd.revents & POLLIN))
+                return -1;
         }
 
         struct sockaddr_in6 client_addr;
         socklen_t addr_len = sizeof(client_addr);
         client_fd = md_socket_accept(srv->fd, (struct sockaddr *)&client_addr, &addr_len);
         if (client_fd < 0)
-            return NULL;
-        inet_ntop(AF_INET6, &client_addr.sin6_addr, addr_str, sizeof(addr_str));
+            return -1;
+        inet_ntop(AF_INET6, &client_addr.sin6_addr, addr_str, MD_STREAM_PEER_MAX);
     }
+    return client_fd;
+}
+
+void md_stream_server_reject_one(MdStreamServer *srv, uint32_t timeout_ms) {
+    if (!srv || !timeout_ms) return;
+    char peer[MD_STREAM_PEER_MAX] = "";
+    MdSocket fd = server_accept_socket(srv, timeout_ms, peer);
+    if (fd >= 0) md_socket_close(fd);
+}
+
+MdStream *md_stream_server_accept(MdStreamServer *srv, uint32_t timeout_ms) {
+    if (!srv) return NULL;
+    char addr_str[MD_STREAM_PEER_MAX] = "";
+    MdSocket client_fd = server_accept_socket(srv, timeout_ms, addr_str);
+    if (client_fd < 0) return NULL;
     MD_LOG_I("accepted connection from %s", addr_str[0] ? addr_str : "unnamed peer");
     if (srv->filter && !srv->filter(srv->filter_ctx, addr_str)) {
         MD_LOG_W("closed connection from %s before any handshake", addr_str[0] ? addr_str : "unnamed peer");
@@ -804,7 +895,7 @@ MdStream *md_stream_server_accept(MdStreamServer *srv, uint32_t timeout_ms) {
         MD_LOG_I("TLS handshake complete (%s)", SSL_get_version(ssl));
     }
 
-    MdStream *s = stream_from_socket(client_fd, ssl, tcp);
+    MdStream *s = stream_from_socket(client_fd, ssl, !srv->acceptor.accept);
     if (s) snprintf(s->peer, sizeof(s->peer), "%s", addr_str);
     return s;
 }
@@ -857,7 +948,8 @@ MdStream *md_stream_connect(const char *host, uint16_t port, uint32_t timeout_ms
         host = mapped;
     }
 #endif
-    /* Resolve hostname */
+    /* One connect budget across the resolver and every address candidate. */
+    uint64_t deadline = timeout_ms ? (uint64_t)md_now_ms() + timeout_ms : 0;
     struct addrinfo hints, *res, *rp;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;     /* IPv4 or IPv6 */
@@ -871,6 +963,7 @@ MdStream *md_stream_connect(const char *host, uint16_t port, uint32_t timeout_ms
 
     MdSocket fd = -1;
     for (rp = res; rp != NULL; rp = rp->ai_next) {
+        if (deadline && (uint64_t)md_now_ms() >= deadline) break;
         fd = md_socket_open(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (fd < 0) continue;
 
@@ -885,7 +978,9 @@ MdStream *md_stream_connect(const char *host, uint16_t port, uint32_t timeout_ms
             int ret = md_socket_connect(fd, rp->ai_addr, rp->ai_addrlen);
             if (ret < 0 && errno == EINPROGRESS) {
                 MdPollFd pfd = { .fd = fd, .events = POLLOUT };
-                ret = md_socket_poll(&pfd, 1, (int)timeout_ms);
+                uint64_t now = md_now_ms();
+                uint64_t left = now < deadline ? deadline - now : 0;
+                ret = left ? md_socket_poll(&pfd, 1, left > INT_MAX ? INT_MAX : (int)left) : 0;
                 if (ret <= 0) {
                     md_socket_close(fd);
                     fd = -1;
@@ -1019,6 +1114,7 @@ MdStream *md_stream_connect_fips(const char *npub, uint16_t port,
     if (!npub || !md_fips_is_npub(npub))
         return NULL;
 
+    uint64_t deadline = timeout_ms ? (uint64_t)md_now_ms() + timeout_ms : 0;
     /* Resolve npub → fd00::/8 IPv6 address.
      * md_fips_resolve tries DNS first (primes identity cache),
      * then falls back to direct computation. */
@@ -1030,14 +1126,20 @@ MdStream *md_stream_connect_fips(const char *npub, uint16_t port,
 
     MD_LOG_I("FIPS resolved %.*s... → %s", 12, npub, ipv6_str);
 
-    /* Connect using the resolved IPv6 address */
+    /* The DNS lookup consumes the same budget as TCP connect. */
+    if (deadline) {
+        uint64_t now = md_now_ms();
+        if (now >= deadline) return NULL;
+        timeout_ms = (uint32_t)(deadline - now);
+    }
     return md_stream_connect(ipv6_str, port, timeout_ms);
 }
 
 /* ── Stream I/O ──────────────────────────────────────────────── */
 
-int md_stream_send(MdStream *s, uint8_t type, uint32_t seq,
-                   const uint8_t *payload, uint32_t payload_len) {
+static int send_packet(MdStream *s, uint8_t type, uint32_t seq,
+                       const uint8_t *payload, uint32_t payload_len,
+                       uint64_t deadline_ms, bool progress_deadline) {
     if (!s || !RLX_LOAD(s->connected) || (payload_len && !payload) ||
         payload_len>MD_STREAM_MAX_PAYLOAD ||
         (type==MD_PKT_CLIPBOARD && payload_len>MD_CLIPBOARD_MAX_UTF8) ||
@@ -1058,23 +1160,153 @@ int md_stream_send(MdStream *s, uint8_t type, uint32_t seq,
     if (md_packet_header_write(&hdr, hdr_buf, sizeof(hdr_buf)) < 0)
         return -1;
 
-    /* Send header */
-    if (write_exact(s, hdr_buf, MD_PACKET_HEADER_SIZE) < 0) {
-        RLX_STORE(s->connected, false);
+    if (type == MD_PKT_PING) RLX_STORE(s->ping_send_ms, hdr.timestamp_ms);
+    if (write_exact(s, hdr_buf, sizeof(hdr_buf), &deadline_ms, progress_deadline) < 0 ||
+        (payload_len && write_exact(s, payload, payload_len, &deadline_ms, progress_deadline) < 0)) {
+        md_stream_close(s);
         return -1;
-    }
-
-    /* Send payload */
-    if (payload && payload_len > 0) {
-        if (write_exact(s, payload, payload_len) < 0) {
-            RLX_STORE(s->connected, false);
-            return -1;
-        }
     }
 
     RLX_ADD(s->bytes_sent, (uint64_t)MD_PACKET_HEADER_SIZE + payload_len);
     RLX_ADD(s->packets_sent, 1);
     return 0;
+}
+
+int md_stream_send(MdStream *s, uint8_t type, uint32_t seq,
+                   const uint8_t *payload, uint32_t payload_len) {
+    return send_packet(s, type, seq, payload, payload_len, 0, false);
+}
+
+int md_stream_send_until(MdStream *s, uint8_t type, uint32_t seq,
+                         const uint8_t *payload, uint32_t payload_len,
+                         uint64_t deadline_ms) {
+    if (!deadline_ms) return -1;
+    return send_packet(s, type, seq, payload, payload_len, deadline_ms, false);
+}
+
+int md_stream_send_progress(MdStream *s, uint8_t type, uint32_t seq,
+                            const uint8_t *payload, uint32_t payload_len) {
+    return send_packet(s, type, seq, payload, payload_len,
+                       (uint64_t)md_now_ms() + MD_STREAM_WRITE_STALL_MS, true);
+}
+
+int md_stream_limit_send_backlog(MdStream *s) {
+    if (!s) return -1;
+#if defined(__linux__) && defined(TCP_NOTSENT_LOWAT)
+    int lowat = 128 * 1024;
+    if (!md_socket_setopt(s->fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, sizeof(lowat))) return 0;
+#endif
+    /* Use a send-buffer cap on other stacks. Darwin's low-water option
+     * describes notification, not a hard send-buffer cap. Darwin counts
+     * SO_SNDBUF directly; 128 KiB fits about one second at 1 Mbit/s and
+     * can drain in time even when readiness is delivered in batches. */
+#if defined(__APPLE__) || defined(__linux__)
+    /* Linux doubles SO_SNDBUF requests, so its fallback is 256 KiB
+     * of kernel accounting (including socket bookkeeping). */
+    int size = 128 * 1024;
+#else
+    int size = 256 * 1024;
+#endif
+    int current;
+    socklen_t len = sizeof(current);
+    if (md_socket_getopt(s->fd, SOL_SOCKET, SO_SNDBUF, &current, &len) != 0)
+        return -1;
+#ifdef __linux__
+    int cap = size * 2;
+#else
+    int cap = size;
+#endif
+    /* This is a cap, not a minimum. In particular, Darwin socketpairs can
+     * accept more than the peer's receive high water if we enlarge SO_SNDBUF,
+     * but POLLOUT then waits for that excess to drain before reporting room.
+     * Keep the native socketpair buffers balanced. */
+    if (current <= cap) return 0;
+    return md_socket_setopt(s->fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
+}
+
+#define RECEIVE_SILENCE_NS (MD_SESSION_SILENCE_MS * UINT64_C(1000000))
+/* The minimum supported upload is 1 Mbit/s (125,000 bytes/s). */
+#define RECEIVE_NS_PER_BYTE (UINT64_C(1000000000) / 125000)
+
+/* Expiry and renewal serialize here so late progress cannot resurrect it. */
+static bool liveness_due(MdStream *s, uint64_t now) {
+    if (now < s->liveness->deadline_ns) return false;
+    if (RLX_LOAD(s->connected)) {
+        RLX_STORE(s->liveness->expired, true);
+        md_stream_close(s);
+    }
+    return true;
+}
+
+/* A nonzero frame deadline is used only for authenticated payload reads. */
+static int record_receive_progress(MdStream *s, uint64_t frame_deadline_ns, bool renew) {
+    MdStreamLiveness *live = s->liveness;
+    pthread_mutex_lock(&live->mu);
+    uint64_t now = md_monotonic_ns();
+    int ret = -1;
+    if (!liveness_due(s, now) && RLX_LOAD(s->connected)) {
+        uint64_t next = now + RECEIVE_SILENCE_NS;
+        if (frame_deadline_ns && frame_deadline_ns < next) next = frame_deadline_ns;
+        if (renew) live->deadline_ns = next;
+        ret = 0;
+    }
+    pthread_mutex_unlock(&live->mu);
+    return ret;
+}
+
+static void *watch_liveness(void *data) {
+    MdStream *s = data;
+    MdStreamLiveness *live = s->liveness;
+    pthread_mutex_lock(&live->mu);
+    while (!live->stop && RLX_LOAD(s->connected)) {
+        if (liveness_due(s, md_monotonic_ns())) break;
+        int rc = md_cond_timedwait_until(&live->wake, &live->mu, live->deadline_ns);
+        if (rc && rc != ETIMEDOUT) { md_stream_close(s); break; }
+    }
+    pthread_mutex_unlock(&live->mu);
+    return NULL;
+}
+
+int md_stream_start_liveness(MdStream *s) {
+    if (!s || !RLX_LOAD(s->connected) || s->liveness) return -1;
+    MdStreamLiveness *live = calloc(1, sizeof(*live));
+    if (!live) return -1;
+    if (pthread_mutex_init(&live->mu, NULL)) { free(live); return -1; }
+    if (!md_cond_init_monotonic(&live->wake)) {
+        atomic_init(&live->expired, false);
+        live->deadline_ns = md_monotonic_ns() + RECEIVE_SILENCE_NS;
+        s->liveness = live;
+        if (!pthread_create(&live->thread, NULL, watch_liveness, s)) return 0;
+        s->liveness = NULL;
+        pthread_cond_destroy(&live->wake);
+    }
+    pthread_mutex_destroy(&live->mu);
+    free(live);
+    return -1;
+}
+
+bool md_stream_silence_expired(const MdStream *s) {
+    return s && s->liveness && RLX_LOAD(s->liveness->expired);
+}
+
+static bool liveness_packet(const MdPacketHeader *hdr) {
+    switch (hdr->type) {
+    case MD_PKT_PING:
+    case MD_PKT_PONG:
+        return !hdr->payload_len;
+    case MD_PKT_VIDEO_FRAME:
+    case MD_PKT_ACTION:
+    case MD_PKT_UI_TREE:
+    case MD_PKT_UI_TREE_DELTA:
+    case MD_PKT_SCREENSHOT:
+    case MD_PKT_INPUT:
+    case MD_PKT_CLIPBOARD:
+    case MD_PKT_SESSION_CONTROL:
+    case MD_PKT_SESSION_STATE:
+        return hdr->payload_len != 0;
+    default:
+        return false;
+    }
 }
 
 int md_stream_recv(MdStream *s, MdPacketHeader *hdr,
@@ -1087,7 +1319,7 @@ int md_stream_recv(MdStream *s, MdPacketHeader *hdr,
     int ret = 0;
     if (!s->recv_header_ready) {
         ret = read_exact_progress(s, s->recv_header_buf, MD_PACKET_HEADER_SIZE,
-                                  &s->recv_header_bytes, timeout_ms);
+                                  &s->recv_header_bytes, timeout_ms, 0);
         if (ret != 0) goto incomplete;
         if (md_packet_header_read(&s->recv_header, s->recv_header_buf,
                                   sizeof(s->recv_header_buf)) < 0 ||
@@ -1105,6 +1337,13 @@ int md_stream_recv(MdStream *s, MdPacketHeader *hdr,
                 goto incomplete;
             }
         }
+        /* Only a recognized payload on a bound TLS stream can refresh on
+         * partial reads. Bound the whole frame too, so trickle traffic
+         * can't keep a partial frame (and its allocation) alive forever. */
+        if (s->liveness && s->ssl &&
+            s->recv_header.payload_len && liveness_packet(&s->recv_header))
+            s->recv_frame_deadline_ns = md_monotonic_ns() + RECEIVE_SILENCE_NS +
+                s->recv_header.payload_len * RECEIVE_NS_PER_BYTE;
         s->recv_header_ready = true;
     }
     if (s->recv_header.payload_len > s->recv_payload_bytes) {
@@ -1115,15 +1354,20 @@ int md_stream_recv(MdStream *s, MdPacketHeader *hdr,
             remaining -= elapsed;
         }
         ret = read_exact_progress(s, s->recv_payload, s->recv_header.payload_len,
-                                  &s->recv_payload_bytes, remaining);
+                                  &s->recv_payload_bytes, remaining, s->recv_frame_deadline_ns);
         if (ret != 0) goto incomplete;
     }
 
+    if (s->liveness) {
+        ret = record_receive_progress(s, 0, liveness_packet(&s->recv_header));
+        if (ret < 0) goto incomplete;
+    }
     *hdr = s->recv_header;
     if (payload_out) *payload_out = s->recv_payload;
     else free(s->recv_payload);
     s->recv_payload = NULL;
     s->recv_payload_bytes = s->recv_header_bytes = 0;
+    s->recv_frame_deadline_ns = 0;
     s->recv_header_ready = false;
     RLX_ADD(s->bytes_recv, (uint64_t)MD_PACKET_HEADER_SIZE + hdr->payload_len);
     RLX_ADD(s->packets_recv, 1);
@@ -1131,10 +1375,11 @@ int md_stream_recv(MdStream *s, MdPacketHeader *hdr,
 
 incomplete:
     if (ret < 0) {
-        RLX_STORE(s->connected, false);
+        md_stream_close(s);
         free(s->recv_payload);
         s->recv_payload = NULL;
         s->recv_payload_bytes = s->recv_header_bytes = 0;
+        s->recv_frame_deadline_ns = 0;
         s->recv_header_ready = false;
     }
     return ret;
@@ -1146,10 +1391,9 @@ static uint64_t stream_now_ms64(void) {
 }
 
 void md_stream_close(MdStream *s) {
-    if (!s) return;
-    s->session_bound = false;
-    s->granted_caps = 0;
-    RLX_STORE(s->connected, false);
+    /* The binding fields are immutable after handoff. Only the atomic
+     * connected flag is shared with concurrent close and I/O owners. */
+    if (!s || !atomic_exchange(&s->connected, false)) return;
 #ifdef _WIN32
     /* Never drain this byte: closure must also win a race with entering poll. */
     if (md_socket_send(s->wake_write, "", 1, 0) < 0 && errno != EWOULDBLOCK)
@@ -1163,7 +1407,8 @@ bool md_stream_has_capability(const MdStream *s, uint32_t caps) {
         (s->granted_caps & caps) == caps;
 }
 
-int md_stream_accept_binding(MdStream *s, MdSession *session) {
+int md_stream_accept_binding_commit(MdStream *s, MdSession *session,
+                                    MdStreamBindCommit commit, void *data) {
     if (!s || !RLX_LOAD(s->connected) || s->session_bound || !session ||
         session->state != MD_SESSION_NEGOTIATING || !session->stream_token[0])
         goto reject;
@@ -1182,7 +1427,8 @@ int md_stream_accept_binding(MdStream *s, MdSession *session) {
     if (read_exact(s, payload, hdr.payload_len, (uint32_t)(deadline - now)) != 0)
         goto reject;
     now = stream_now_ms64();
-    int ret = now >= deadline ? -1 :
+    int ret = now >= deadline ? -1 : commit ?
+        commit(session, payload, hdr.payload_len, deadline, data) :
         md_session_consume_binding(session, payload, hdr.payload_len, now);
     OPENSSL_cleanse(payload, hdr.payload_len);
     if (ret != 0) goto reject;
@@ -1196,8 +1442,10 @@ int md_stream_accept_binding(MdStream *s, MdSession *session) {
     memcpy(ack.session_id, session->session_id, sizeof(ack.session_id));
     char *json = md_session_accept_to_json(&ack);
     if (!json) goto reject;
-    ret = md_stream_send(s, MD_PKT_SESSION_INFO, 0,
-                         (const uint8_t *)json, (uint32_t)strlen(json));
+    uint64_t write_deadline = now + MD_STREAM_WRITE_STALL_MS;
+    if (write_deadline > deadline) write_deadline = deadline;
+    ret = md_stream_send_until(s, MD_PKT_SESSION_INFO, 0,
+                               (const uint8_t *)json, (uint32_t)strlen(json), write_deadline);
     free(json);
     if (ret != 0) goto reject;
     s->granted_caps = session->capabilities;
@@ -1208,12 +1456,15 @@ reject:
     return -1;
 }
 
+int md_stream_accept_binding(MdStream *s, MdSession *session) {
+    return md_stream_accept_binding_commit(s, session, NULL, NULL);
+}
+
 /* ── Ping/Pong ───────────────────────────────────────────────── */
 
 int md_stream_send_ping(MdStream *s) {
     if (!s) return -1;
 
-    s->ping_send_ms = md_stream_now_ms();
     return md_stream_send(s, MD_PKT_PING, s->send_seq++, NULL, 0);
 }
 
@@ -1221,7 +1472,7 @@ void md_stream_handle_pong(MdStream *s, const MdPacketHeader *hdr) {
     if (!s || !hdr) return;
 
     uint32_t now = md_stream_now_ms();
-    uint32_t rtt = now - s->ping_send_ms;
+    uint32_t rtt = now - RLX_LOAD(s->ping_send_ms);
     s->last_rtt_ms = rtt;
 
     /* Exponential moving average: avg = avg * 7/8 + rtt * 1/8 */
@@ -1257,6 +1508,17 @@ bool md_stream_is_tls(const MdStream *s) {
 
 void md_stream_destroy(MdStream *s) {
     if (!s) return;
+    MdStreamLiveness *live = s->liveness;
+    if (live) {
+        pthread_mutex_lock(&live->mu);
+        live->stop = true;
+        pthread_cond_signal(&live->wake);
+        pthread_mutex_unlock(&live->mu);
+        pthread_join(live->thread, NULL);
+        pthread_cond_destroy(&live->wake);
+        pthread_mutex_destroy(&live->mu);
+        free(live);
+    }
     if (s->ssl) {
         SSL_shutdown(s->ssl);
         SSL_free(s->ssl);

@@ -14,10 +14,12 @@
  * See spec §3.3 and §10 for tree formats and agent API.
  */
 #include "a11y.h"
-#include "atspi.h"   /* md_atspi_extract_states prototype (test seam) */
+#include "atspi.h"
+#include "a11y_x11.h"
 
 #include <atspi/atspi.h>
 
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +40,14 @@ MD_A11Y_ROLE_ALIASES(MD_ATSPI_ROLE_ASSERT)
 /* ── Backend-private state ───────────────────────────────────── */
 
 typedef struct {
+    GMutex mu;
+    GCond changed;
+    char *app_bus;
+    bool seen;
+} ActionObservation;
+
+typedef struct {
+    ActionObservation   *observing;     /* borrowed, dispatcher thread only */
     atomic_bool          connected;     /* event-driven, never takes tree lock   */
     DBusConnection      *bus;           /* borrowed from libatspi until exit     */
     uint64_t             next_id;        /* monotonic ID counter for node IDs     */
@@ -232,6 +242,8 @@ static MdA11yNode *walk_accessible(AtspiState *st, AtspiAccessible *acc,
 static const char *const atspi_change_events[] = {
     "object:state-changed",
     "object:children-changed",
+    "object:property-change:accessible-name",
+    "object:text-changed",
     "window:activate",
 };
 
@@ -256,6 +268,25 @@ static void atspi_change_event_cb(AtspiEvent *event, void *user_data) {
     MdA11yCtx *ctx = user_data;
     AtspiState *st = ctx ? ctx->backend_data : NULL;
 
+    if (st && st->observing && event && event->source) {
+        ActionObservation *obs = st->observing;
+        AtspiApplication *app = ATSPI_OBJECT(event->source)->app;
+        const char *kind = event->type;
+        if (app && g_strcmp0(app->bus_name, obs->app_bus) == 0 &&
+            (g_str_has_prefix(kind, "object:text-changed") ||
+             g_str_has_prefix(kind, "object:children-changed") ||
+             !strcmp(kind, "object:property-change:accessible-name") ||
+             !strcmp(kind, "object:state-changed:checked") ||
+             !strcmp(kind, "object:state-changed:expanded"))) {
+            g_mutex_lock(&obs->mu);
+            if (!obs->seen) {
+                MD_LOG_D("action observation: %s", kind);
+                obs->seen = true;
+                g_cond_signal(&obs->changed);
+            }
+            g_mutex_unlock(&obs->mu);
+        }
+    }
     if (st) md_a11y_change_dispatch(ctx);
 
     if (event)
@@ -523,11 +554,21 @@ fail:
     return -1;
 }
 
+/* The 2.52 libatspi desktop cache is initially populated by GetChildren;
+ * an embed after that snapshot can be absent until the signal is dispatched.
+ * Read registry membership live when resolving a tree or an action, without
+ * disabling the caches of every toolkit application. */
+static AtspiAccessible *registry_desktop(void) {
+    AtspiAccessible *desktop = atspi_get_desktop(0);
+    if (desktop) atspi_accessible_clear_cache_single(desktop);
+    return desktop;
+}
+
 static int atspi_get_tree_unlocked(MdA11yCtx *ctx, MdA11yNode **out_root) {
     AtspiState *st = ctx->backend_data;
     if (!st || !atomic_load(&st->connected) || !out_root) return -1;
 
-    AtspiAccessible *desktop = atspi_get_desktop(0);
+    AtspiAccessible *desktop = registry_desktop();
     if (!desktop) {
         MD_LOG_E("failed to get desktop");
         return -1;
@@ -604,40 +645,545 @@ static int atspi_get_tree(MdA11yCtx *ctx, MdA11yNode **out_root) {
     return op.result;
 }
 
-typedef struct { int x, y; char *id; } AtspiHitOp;
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(AtspiAccessible, g_object_unref)
 
-static gboolean atspi_hit_on_context(gpointer data) {
-    AtspiHitOp *op = data;
-    AtspiAccessible *desktop = atspi_get_desktop(0);
-    if (!desktop) return G_SOURCE_REMOVE;
-    AtspiComponent *component = atspi_accessible_get_component_iface(desktop);
-    if (component) {
-        GError *error = NULL;
-        AtspiAccessible *hit = atspi_component_get_accessible_at_point(
-            component, op->x, op->y, ATSPI_COORD_TYPE_SCREEN, &error);
-        if (hit && !error) op->id = atspi_element_id(hit);
-        if (hit) g_object_unref(hit);
-        if (error) g_error_free(error);
-        g_object_unref(component);
+typedef struct {
+    const char *id;
+    int x, y;
+    bool activate;
+    const char *refusal;
+} AtspiClickOp;
+
+static AtspiRect *screen_extent(AtspiAccessible *obj) {
+    AtspiComponent *c = atspi_accessible_get_component_iface(obj);
+    if (!c) return NULL;
+    GError *error = NULL;
+    AtspiRect *r = atspi_component_get_extents(c, ATSPI_COORD_TYPE_SCREEN, &error);
+    g_object_unref(c);
+    if (error) { g_error_free(error); g_free(r); return NULL; }
+    return r;
+}
+
+static bool atspi_showing(AtspiAccessible *obj) {
+    atspi_accessible_clear_cache(obj);
+    AtspiStateSet *states = atspi_accessible_get_state_set(obj);
+    if (!states) return false;
+    bool ok = atspi_state_set_contains(states, ATSPI_STATE_VISIBLE) &&
+              atspi_state_set_contains(states, ATSPI_STATE_SHOWING) &&
+              !atspi_state_set_contains(states, ATSPI_STATE_DEFUNCT);
+    g_object_unref(states);
+    return ok;
+}
+
+/* Bind the server's topmost managed X client to exactly one accessible
+ * toplevel using its local PID, a unique title, and its screen frame.
+ * Do not use AT-SPI desktop children as a stacking order. */
+static AtspiAccessible *atspi_window(const MdA11yX11Window *native) {
+    AtspiAccessible *desktop = registry_desktop(), *match = NULL;
+    if (!desktop) return NULL;
+    GError *error = NULL;
+    int apps = atspi_accessible_get_child_count(desktop, &error);
+    if (apps > MD_ATSPI_MAX_CHILDREN) goto fail;
+    for (int i = 0; i < apps && !error; ++i) {
+        g_autoptr(AtspiAccessible) app = atspi_accessible_get_child_at_index(desktop, i, &error);
+        if (!app || error) goto fail;
+        guint pid = atspi_accessible_get_process_id(app, NULL);
+        if (pid != native->pid) continue;
+        atspi_accessible_clear_cache(app);
+        int count = atspi_accessible_get_child_count(app, &error);
+        if (count < 0 || count > MD_ATSPI_MAX_CHILDREN) goto fail;
+        for (int j = 0; j < count && !error; ++j) {
+            g_autoptr(AtspiAccessible) win = atspi_accessible_get_child_at_index(app, j, &error);
+            if (!win || error) goto fail;
+            atspi_accessible_clear_cache(win);
+            AtspiRole role = atspi_accessible_get_role(win, &error);
+            if (error) goto fail;
+            if (role != ATSPI_ROLE_FRAME && role != ATSPI_ROLE_WINDOW &&
+                role != ATSPI_ROLE_DIALOG) continue;
+            g_autofree char *name = atspi_accessible_get_name(win, &error);
+            if (error) goto fail;
+            if (!name || strcmp(name, native->title)) continue;
+            if (match) goto fail;
+            g_autofree AtspiRect *r = screen_extent(win);
+            if (!r || r->x != native->x || r->y != native->y ||
+                r->width != native->width || r->height != native->height ||
+                !atspi_showing(win)) goto fail;
+            match = g_object_ref(win);
+        }
     }
+    if (!error) { g_object_unref(desktop); return match; }
+fail:
+    g_clear_error(&error);
+    g_clear_object(&match);
     g_object_unref(desktop);
-    /* A desktop without a global Component hit test is unsupported, not
-     * permission to search apps in arbitrary order and click an occluder. */
+    return NULL;
+}
+
+static AtspiAccessible *atspi_deepest_hit(AtspiAccessible *window, int x, int y) {
+    AtspiAccessible *hit = g_object_ref(window);
+    /* AT-SPI GetAccessibleAtPoint is a *child* query, not a global hit.
+     * Stay within this application's tree and bound misbehaving providers. */
+    for (int depth = 0; depth < MD_ATSPI_MAX_DEPTH; ++depth) {
+        AtspiComponent *c = atspi_accessible_get_component_iface(hit);
+        if (!c) break;
+        GError *error = NULL;
+        AtspiAccessible *next = atspi_component_get_accessible_at_point(
+            c, x, y, ATSPI_COORD_TYPE_SCREEN, &error);
+        g_object_unref(c);
+        if (error) { g_error_free(error); g_clear_object(&next); break; }
+        if (!next) return hit;
+        if (ATSPI_OBJECT(next)->app != ATSPI_OBJECT(window)->app || next == hit) {
+            g_object_unref(next);
+            break;
+        }
+        g_object_unref(hit);
+        hit = next;
+    }
+    g_object_unref(hit);
+    return NULL;
+}
+
+/* SENSITIVE expressly covers user interaction. GTK4 does not set ENABLED;
+ * enabled-only is not enough when the provider has not marked it sensitive. */
+static const char *atspi_click_state(AtspiAccessible *obj, bool target, bool window) {
+    atspi_accessible_clear_cache_single(obj);
+    AtspiStateSet *states = atspi_accessible_get_state_set(obj);
+    if (!states) return "AT-SPI state unavailable";
+    const char *reason = NULL;
+    if (atspi_state_set_contains(states, ATSPI_STATE_DEFUNCT) ||
+        atspi_state_set_contains(states, ATSPI_STATE_STALE))
+        reason = "stale AT-SPI element or ancestor";
+    else if (window && atspi_state_set_contains(states, ATSPI_STATE_ICONIFIED))
+        reason = "AT-SPI toplevel is minimised";
+    else if (!atspi_state_set_contains(states, ATSPI_STATE_SHOWING) ||
+             !atspi_state_set_contains(states, ATSPI_STATE_VISIBLE))
+        reason = "AT-SPI element or ancestor is not showing and visible";
+    else if (target && !atspi_state_set_contains(states, ATSPI_STATE_SENSITIVE))
+        reason = "AT-SPI target is not sensitive";
+    g_object_unref(states);
+    return reason;
+}
+
+static int atspi_primary_action(AtspiAction *action, GError **error) {
+    int index = -1, count = atspi_action_get_n_actions(action, error);
+    for (int i = 0; i < count && count <= MD_ATSPI_MAX_CHILDREN && !*error; ++i) {
+        g_autofree char *name = atspi_action_get_action_name(action, i, error);
+        if (name && (!strcmp(name, "click") || !strcmp(name, "activate"))) {
+            if (index >= 0) return -1;
+            index = i;
+        }
+    }
+    return *error ? -1 : index;
+}
+
+static gboolean atspi_x11_screen_click(gpointer data) {
+    AtspiClickOp *op = data;
+    MdA11yX11Window native = {0};
+    op->refusal = md_a11y_x11_window_at(op->x, op->y, &native);
+    if (op->refusal) return G_SOURCE_REMOVE;
+
+    g_autoptr(AtspiAccessible) win = atspi_window(&native);
+    op->refusal = "topmost X11 window does not uniquely match an AT-SPI toplevel";
+    if (!win) return G_SOURCE_REMOVE;
+
+    g_autoptr(AtspiAccessible) hit = atspi_deepest_hit(win, op->x, op->y);
+    g_autofree char *id = hit ? atspi_element_id(hit) : NULL;
+    op->refusal = "toolkit hit does not match the requested element";
+    if (!id || strcmp(id, op->id)) return G_SOURCE_REMOVE;
+    op->refusal = atspi_click_state(hit, true, false);
+    if (op->refusal) return G_SOURCE_REMOVE;
+
+    g_autofree AtspiRect *r = screen_extent(hit);
+    op->refusal = "AT-SPI target bounds invalid or centre changed";
+    if (!r || r->width <= 0 || r->height <= 0 ||
+        (int64_t)r->x + r->width / 2 != op->x ||
+        (int64_t)r->y + r->height / 2 != op->y) return G_SOURCE_REMOVE;
+
+    AtspiAction *action = atspi_accessible_get_action_iface(hit);
+    op->refusal = "AT-SPI target has no unambiguous click or activate action";
+    if (!action) return G_SOURCE_REMOVE;
+    GError *error = NULL;
+    int index = atspi_primary_action(action, &error);
+    if (index >= 0) {
+        MdA11yX11Window current = {0};
+        op->refusal = md_a11y_x11_window_at(op->x, op->y, &current);
+        if (!op->refusal &&
+            (native.xid != current.xid || native.pid != current.pid ||
+             native.x != current.x || native.y != current.y ||
+             native.width != current.width || native.height != current.height ||
+             strcmp(native.title, current.title)))
+            op->refusal = "X11 window changed during target verification";
+        if (!op->refusal) op->refusal = atspi_click_state(hit, true, false);
+        if (!op->refusal && op->activate) {
+            if (!atspi_action_do_action(action, index, &error) || error)
+                op->refusal = "AT-SPI DoAction failed; no pointer fallback";
+        }
+    }
+    g_clear_error(&error);
+    g_object_unref(action);
     return G_SOURCE_REMOVE;
 }
 
-static char *atspi_hit_test(MdA11yCtx *ctx, int x, int y) {
-    AtspiState *st = ctx ? ctx->backend_data : NULL;
-    if (!st || !atomic_load(&st->connected)) return NULL;
-    AtspiHitOp op = { .x = x, .y = y };
-    atspi_invoke_sync(atspi_hit_on_context, &op);
-    return op.id;
+/* Only the explicit session type selects the weaker contract. In particular,
+ * failure of native X11 verification must not take this path. */
+bool md_atspi_wayland_session(void) {
+    return g_strcmp0(g_getenv("XDG_SESSION_TYPE"), "wayland") == 0;
+}
+
+/* DoAction acknowledges dispatch, not completion. Watch semantic changes
+ * from the target application (not focus/hover/press animation) before
+ * invoking it; a no-op must still return a bounded observational snapshot. */
+#define MD_ATSPI_OBSERVE_US (750 * G_TIME_SPAN_MILLISECOND)
+
+static gboolean stop_action_observation(gpointer data) {
+    AtspiState *st = data;
+    st->observing = NULL;
+    return G_SOURCE_REMOVE;
+}
+
+static int atspi_subscribe_changes(MdA11yCtx *ctx, MdA11yChangeCb cb, void *userdata);
+
+typedef struct {
+    const char *id;
+    bool activate;
+    const char *refusal;
+    AtspiAccessible *target, *window;
+    ActionObservation *observation;
+    AtspiState *state;
+    unsigned budget;
+} LocalClick;
+
+static bool same_accessible(AtspiAccessible *a, AtspiAccessible *b) {
+    return a && b && ATSPI_OBJECT(a)->app == ATSPI_OBJECT(b)->app &&
+           g_strcmp0(ATSPI_OBJECT(a)->path, ATSPI_OBJECT(b)->path) == 0;
+}
+
+/* Search only the application named by the ID, but require one unique match
+ * across its toplevels. Bounded search/error is uncertainty, not a miss that
+ * may be ignored after encountering a candidate. */
+static bool find_local_target(LocalClick *op, AtspiAccessible *node,
+                         AtspiAccessible *app, AtspiAccessible *window, int depth) {
+    if (!op->budget || depth > MD_ATSPI_MAX_DEPTH) return false;
+    --op->budget;
+    if (ATSPI_OBJECT(node)->app != ATSPI_OBJECT(app)->app) return true;
+    g_autofree char *id = atspi_element_id(node);
+    if (id && !strcmp(id, op->id)) {
+        if (op->target) return false;
+        op->target = g_object_ref(node);
+        if (window) op->window = g_object_ref(window);
+    }
+    g_autoptr(GError) error = NULL;
+    atspi_accessible_clear_cache_single(node);
+    int count = atspi_accessible_get_child_count(node, &error);
+    if (error || count < 0 || count > MD_ATSPI_MAX_CHILDREN) return false;
+    for (int i = 0; i < count; ++i) {
+        g_autoptr(AtspiAccessible) child = atspi_accessible_get_child_at_index(node, i, &error);
+        if (error || !child ||
+            !find_local_target(op, child, app, depth == 0 ? child : window, depth + 1))
+            return false;
+    }
+    return true;
+}
+
+static AtspiRect *window_extent(AtspiAccessible *obj, bool *has_component) {
+    AtspiComponent *component = atspi_accessible_get_component_iface(obj);
+    if (has_component) *has_component = component != NULL;
+    if (!component) return NULL;
+    g_autoptr(GError) error = NULL;
+    AtspiRect *r = atspi_component_get_extents(component, ATSPI_COORD_TYPE_WINDOW, &error);
+    g_object_unref(component);
+    if (error) { g_free(r); return NULL; }
+    return r;
+}
+
+static const char *check_local_geometry(LocalClick *op, AtspiAccessible *app,
+                                         int *local_x, int *local_y) {
+    g_autoptr(GError) error = NULL;
+    AtspiRole role = atspi_accessible_get_role(op->window, &error);
+    if (error || (role != ATSPI_ROLE_FRAME && role != ATSPI_ROLE_WINDOW &&
+                  role != ATSPI_ROLE_DIALOG))
+        return "no unambiguous AT-SPI toplevel";
+    const char *reason = atspi_click_state(op->window, false, true);
+    if (reason) return reason;
+    reason = atspi_click_state(op->target, true, same_accessible(op->target, op->window));
+    if (reason) return reason;
+
+    g_autofree AtspiRect *r = window_extent(op->target, NULL);
+    if (!r) return "AT-SPI target window-relative bounds unavailable";
+    if (r->width <= 0 || r->height <= 0) return "AT-SPI target has empty bounds";
+    int64_t x = (int64_t)r->x + r->width / 2, y = (int64_t)r->y + r->height / 2;
+    if (x < INT_MIN || x > INT_MAX || y < INT_MIN || y > INT_MAX)
+        return "AT-SPI target centre out of range";
+    if (local_x) *local_x = (int)x;
+    if (local_y) *local_y = (int)y;
+    g_autoptr(AtspiAccessible) current = g_object_ref(op->target);
+    bool saw_window = same_accessible(op->target, op->window);
+    /* Walk the live parent chain to check the found toplevel and reject
+     * locally off-screen/clipped points. Structural nodes may have no bounds;
+     * the toplevel must. No compositor coordinates or z-order are inferred. */
+    for (int depth = 0; depth <= MD_ATSPI_MAX_DEPTH; ++depth) {
+        atspi_accessible_clear_cache_single(current);
+        AtspiAccessible *parent = atspi_accessible_get_parent(current, &error);
+        g_clear_object(&current);
+        current = parent;
+        if (error || !current) break;
+        if (same_accessible(current, app))
+            return saw_window ? NULL : "AT-SPI target ancestry changed";
+        if (saw_window || ATSPI_OBJECT(current)->app != ATSPI_OBJECT(app)->app) break;
+        saw_window = same_accessible(current, op->window);
+        reason = atspi_click_state(current, false, saw_window);
+        if (reason) return reason;
+        bool has_component;
+        g_autofree AtspiRect *bounds = window_extent(current, &has_component);
+        if ((saw_window || has_component) && !bounds)
+            return "AT-SPI toplevel or ancestor window-relative bounds unavailable";
+        if (bounds && (bounds->width <= 0 || bounds->height <= 0 ||
+                       x < bounds->x || y < bounds->y ||
+                       x >= (int64_t)bounds->x + bounds->width ||
+                       y >= (int64_t)bounds->y + bounds->height))
+            return "AT-SPI target centre outside the toplevel or an ancestor";
+    }
+    return "AT-SPI target ancestry changed or is ambiguous";
+}
+
+static AtspiAccessible *find_click_application(const char *id, const char **refusal) {
+    g_autoptr(AtspiAccessible) desktop = registry_desktop(), app = NULL;
+    g_autoptr(GError) error = NULL;
+    *refusal = "AT-SPI application registry unavailable or ambiguous";
+    if (!desktop) return NULL;
+    int count = atspi_accessible_get_child_count(desktop, &error);
+    if (error || count < 0 || count > MD_ATSPI_MAX_CHILDREN) return NULL;
+    for (int i = 0; i < count; ++i) {
+        g_autoptr(AtspiAccessible) candidate = atspi_accessible_get_child_at_index(desktop, i, &error);
+        if (error || !candidate) return NULL;
+        const AtspiApplication *owner = ATSPI_OBJECT(candidate)->app;
+        if (!owner || !owner->bus_name || owner->bus_name[0] != ':') continue;
+        g_autofree char *prefix = g_strdup_printf("atspi:%s:", owner->bus_name);
+        if (!g_str_has_prefix(id, prefix)) continue;
+        if (app) return NULL;
+        app = g_object_ref(candidate);
+    }
+    *refusal = "stale AT-SPI ID: application no longer in the tree";
+    return g_steal_pointer(&app);
+}
+
+static gboolean wayland_click_on_context(gpointer data) {
+    LocalClick *op = data;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(AtspiAccessible) app = find_click_application(op->id, &op->refusal);
+    if (!app) return G_SOURCE_REMOVE;
+    op->refusal = "stale AT-SPI ID: application or element no longer in the tree";
+    if (!app) return G_SOURCE_REMOVE;
+    if (!find_local_target(op, app, app, NULL, 0)) {
+        op->refusal = "AT-SPI target identity ambiguous or application tree incomplete";
+        goto done;
+    }
+    if (!op->target) goto done;
+    op->refusal = "no unambiguous AT-SPI toplevel";
+    if (!op->window) goto done;
+    op->refusal = check_local_geometry(op, app, NULL, NULL);
+    if (op->refusal) goto done;
+    AtspiAction *action = atspi_accessible_get_action_iface(op->target);
+    op->refusal = "AT-SPI target has no unambiguous click or activate action";
+    if (action) {
+        int index = atspi_primary_action(action, &error);
+        if (index >= 0) {
+            op->refusal = NULL;
+            if (op->activate) {
+                if (op->observation && !op->state->observing) {
+                    op->observation->app_bus = g_strdup(ATSPI_OBJECT(app)->app->bus_name);
+                    op->state->observing = op->observation;
+                }
+                if (!atspi_action_do_action(action, index, &error) || error)
+                    op->refusal = "AT-SPI DoAction failed; no pointer fallback";
+            }
+        }
+        g_object_unref(action);
+    }
+done:
+    g_clear_object(&op->target);
+    g_clear_object(&op->window);
+    return G_SOURCE_REMOVE;
+}
+
+/* GTK4 returns a deepest widget from the toplevel hit. A plain, inert
+ * label directly inside the named button is part of that button, not an
+ * alternate control. Do not promote arbitrary actionable descendants. */
+static bool gtk4_local_hit(AtspiAccessible *window, AtspiAccessible *target, int x, int y) {
+    AtspiComponent *component = atspi_accessible_get_component_iface(window);
+    if (!component) return false;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(AtspiAccessible) hit = atspi_component_get_accessible_at_point(
+        component, x, y, ATSPI_COORD_TYPE_WINDOW, &error);
+    g_object_unref(component);
+    if (error || !hit) return false;
+    if (same_accessible(hit, target)) return true;
+    if (ATSPI_OBJECT(hit)->app != ATSPI_OBJECT(target)->app ||
+        atspi_accessible_get_role(hit, &error) != ATSPI_ROLE_LABEL || error ||
+        atspi_accessible_get_role(target, &error) != ATSPI_ROLE_PUSH_BUTTON || error)
+        return false;
+    /* GtkLabel advertises its class actions even on plain text. GTK4 makes
+     * selectable/link labels focusable; do not treat those as decoration. */
+    atspi_accessible_clear_cache_single(hit);
+    AtspiStateSet *states = atspi_accessible_get_state_set(hit);
+    if (!states) return false;
+    bool plain = !atspi_state_set_contains(states, ATSPI_STATE_FOCUSABLE) &&
+                 !atspi_state_set_contains(states, ATSPI_STATE_DEFUNCT) &&
+                 !atspi_state_set_contains(states, ATSPI_STATE_STALE);
+    g_object_unref(states);
+    if (!plain) return false;
+    g_autoptr(AtspiAccessible) parent = atspi_accessible_get_parent(hit, &error);
+    return !error && same_accessible(parent, target);
+}
+
+/* Refuse accessible-side title ambiguity as well as native-side ambiguity.
+ * Geometry only validates the unique match; it never breaks a title tie. */
+static bool gtk4_unique_toplevel(AtspiAccessible *app, AtspiAccessible *window, const char *title) {
+    if (!title || !*title) return false;
+    g_autoptr(GError) error = NULL;
+    atspi_accessible_clear_cache_single(app);
+    int count = atspi_accessible_get_child_count(app, &error);
+    if (error || count < 0 || count > MD_ATSPI_MAX_CHILDREN) return false;
+    bool found = false;
+    for (int i = 0; i < count; ++i) {
+        g_autoptr(AtspiAccessible) child = atspi_accessible_get_child_at_index(app, i, &error);
+        if (error || !child) return false;
+        atspi_accessible_clear_cache_single(child);
+        g_autofree char *name = atspi_accessible_get_name(child, &error);
+        if (error) return false;
+        if (!name || strcmp(name, title)) continue;
+        if (found || !same_accessible(child, window)) return false;
+        found = true;
+    }
+    return found;
+}
+
+static const char *gtk4_x11_verify_click(LocalClick *op, AtspiAccessible *app) {
+    if (!find_local_target(op, app, app, NULL, 0))
+        return "GTK4 AT-SPI target identity ambiguous or tree incomplete";
+    if (!op->target || !op->window) return "GTK4 AT-SPI target or toplevel not found";
+    int x, y;
+    const char *reason = check_local_geometry(op, app, &x, &y);
+    if (reason) return reason;
+    g_autoptr(GError) error = NULL;
+    guint pid = atspi_accessible_get_process_id(app, &error);
+    if (error || !pid) return "GTK4 AT-SPI process identity unavailable";
+    g_autofree char *title = atspi_accessible_get_name(op->window, &error);
+    g_autofree AtspiRect *frame = window_extent(op->window, NULL);
+    if (error || !title || !frame || frame->x || frame->y)
+        return "GTK4 AT-SPI window identity or origin unavailable";
+    if (!gtk4_unique_toplevel(app, op->window, title))
+        return "GTK4 AT-SPI toplevel title missing or ambiguous";
+    MdA11yX11Window native = {0}, current = {0};
+    reason = md_a11y_x11_gtk_window_at(pid, title, frame->width, frame->height, x, y, &native);
+    if (reason) return reason;
+    if (!gtk4_local_hit(op->window, op->target, x, y))
+        return "GTK4 toolkit hit does not match the requested button";
+    AtspiAction *action = atspi_accessible_get_action_iface(op->target);
+    if (!action) return "AT-SPI target has no unambiguous click or activate action";
+    int index = atspi_primary_action(action, &error);
+    reason = "AT-SPI target has no unambiguous click or activate action";
+    if (index >= 0) {
+        reason = md_a11y_x11_gtk_window_at(pid, title, frame->width, frame->height, x, y, &current);
+        if (!reason && (native.xid != current.xid || native.x != current.x || native.y != current.y))
+            reason = "GTK4 X11 window changed during target verification";
+        if (!reason) {
+            int cx, cy;
+            reason = check_local_geometry(op, app, &cx, &cy);
+            if (!reason && (cx != x || cy != y || !gtk4_local_hit(op->window, op->target, cx, cy)))
+                reason = "GTK4 target or toolkit hit changed during verification";
+        }
+        if (!reason && op->activate && (!atspi_action_do_action(action, index, &error) || error))
+            reason = "AT-SPI DoAction failed; no pointer fallback";
+    }
+    g_object_unref(action);
+    return reason;
+}
+
+static gboolean atspi_click_on_context(gpointer data) {
+    AtspiClickOp *op = data;
+    /* GTK4 4.x does not supply useful screen coordinates even on X11.
+     * Select its window-relative verifier by provider, not as a fallback for
+     * a failed native hit. A failure never uses the unverified Wayland path. */
+    if (g_strcmp0(g_getenv("XDG_SESSION_TYPE"), "x11") == 0) {
+        const char *unused;
+        g_autoptr(AtspiAccessible) app = find_click_application(op->id, &unused);
+        if (app) {
+            g_autoptr(GError) error = NULL;
+            g_autofree char *toolkit = atspi_accessible_get_toolkit_name(app, &error);
+            if (!error && toolkit && !strcmp(toolkit, "GTK")) {
+                g_autofree char *version = atspi_accessible_get_toolkit_version(app, &error);
+                if (!error && version && g_str_has_prefix(version, "4.")) {
+                    LocalClick local = { .id = op->id, .activate = op->activate, .budget = 4096 };
+                    op->refusal = gtk4_x11_verify_click(&local, app);
+                    g_clear_object(&local.target);
+                    g_clear_object(&local.window);
+                    return G_SOURCE_REMOVE;
+                }
+            }
+        }
+    }
+    return atspi_x11_screen_click(data);
+}
+
+int md_atspi_resolve_click(MdA11yCtx *ctx, const char *id, int x, int y, bool activate) {
+    AtspiState *st = md_atspi_is_backend(ctx) ? ctx->backend_data : NULL;
+    if (!st || !atomic_load(&st->connected) || !id || !*id) {
+        MD_LOG_E("target click refused: AT-SPI unavailable or missing target");
+        return -1;
+    }
+    AtspiClickOp op = { .id = id, .x = x, .y = y, .activate = activate };
+    atspi_invoke_sync(atspi_click_on_context, &op);
+    if (op.refusal) {
+        MD_LOG_E("target click refused: %s", op.refusal);
+        return -1;
+    }
+    MD_LOG_I("target click %s: X11 stack + AT-SPI hit; path=atspi-action",
+             activate ? "activated" : "verified (read-only)");
+    return 0;
+}
+
+int md_atspi_wayland_click(MdA11yCtx *ctx, const char *id, bool activate) {
+    AtspiState *st = md_atspi_is_backend(ctx) ? ctx->backend_data : NULL;
+    if (!md_atspi_wayland_session() || !st || !atomic_load(&st->connected) || !id || !*id) {
+        MD_LOG_E("Wayland target click refused: session, AT-SPI or target unavailable");
+        return -1;
+    }
+    ActionObservation obs = {0};
+    g_mutex_init(&obs.mu);
+    g_cond_init(&obs.changed);
+    /* Reuse MCP's listener if present. A second listener with overlapping
+     * registry registrations can deregister the first one's events. */
+    bool observing = activate && atspi_subscribe_changes(ctx, NULL, NULL) == 0;
+    LocalClick op = { .id = id, .activate = activate, .budget = 4096,
+                      .observation = observing ? &obs : NULL, .state = st };
+    atspi_invoke_sync(wayland_click_on_context, &op);
+    if (!op.refusal && obs.app_bus) {
+        gint64 end = g_get_monotonic_time() + MD_ATSPI_OBSERVE_US;
+        g_mutex_lock(&obs.mu);
+        while (!obs.seen && g_cond_wait_until(&obs.changed, &obs.mu, end)) {}
+        g_mutex_unlock(&obs.mu);
+    }
+    if (obs.app_bus) atspi_invoke_sync(stop_action_observation, st);
+    g_free(obs.app_bus);
+    g_cond_clear(&obs.changed);
+    g_mutex_clear(&obs.mu);
+    if (op.refusal) {
+        MD_LOG_E("Wayland target click refused: %s", op.refusal);
+        return -1;
+    }
+    MD_LOG_I("Wayland target click %s; path=atspi-action-occlusion-unverified",
+             activate ? "activated" : "eligible (read-only)");
+    return 0;
 }
 
 static int atspi_subscribe_changes(MdA11yCtx *ctx, MdA11yChangeCb cb,
                                    void *userdata) {
     AtspiState *st = ctx ? ctx->backend_data : NULL;
-    if (!st || !atomic_load(&st->connected) || !cb) return -1;
+    /* Event registration requires an initialized bus, not just a resolved
+     * action provider. Without one the caller can only sample a snapshot. */
+    if (!st || !st->bus || !atomic_load(&st->connected)) return -1;
+    (void)cb;
     (void)userdata; /* callback + userdata are stored on ctx by a11y.c */
 
     g_mutex_lock(&st->lock);
@@ -704,13 +1250,16 @@ static bool atspi_is_connected(const MdA11yCtx *ctx) {
 
 static const MdA11yBackend atspi_backend = {
     .is_connected      = atspi_is_connected,
-    .hit_test          = atspi_hit_test,
     .init              = atspi_init_backend,
     .get_tree          = atspi_get_tree,
     .subscribe_changes   = atspi_subscribe_changes,
     .unsubscribe_changes = atspi_unsubscribe_changes,
     .destroy             = atspi_destroy_backend,
 };
+
+bool md_atspi_is_backend(const MdA11yCtx *ctx) {
+    return ctx && ctx->vtable == &atspi_backend;
+}
 
 const MdA11yBackend *md_a11y_backend_create(void) {
     return &atspi_backend;

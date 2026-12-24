@@ -24,6 +24,70 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def stage_ca(repo, build, out):
+    ca = repo / 'packaging/macos/ca'
+    version = '2026-12-03'
+    filename = f'cacert-{version}.pem'
+    digest = 'e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12'
+    bundle = build / 'cacert.pem'
+    require(sha(ca / filename) == digest and sha(bundle) == digest, 'CA bundle SHA256 mismatch')
+    license_path = 'licenses/cacert-MPL-2.0.txt'
+    shutil.copy2(bundle, out / 'cacert.pem')
+    shutil.copy2(ca / 'MPL-2.0.txt', out / license_path)
+    return {'version': version, 'source': f'https://curl.se/ca/{filename}',
+            'sha256': digest, 'license': 'MPL-2.0', 'license_path': license_path}
+
+
+# Windows builds the node and SDK from the same reviewed Git tree. The node
+# is in libmetadesk, so no separate node DLL appears in the PE closure.
+NODE_LIBRARY = 'libmetadesk-0.dll'
+NODE_NOTICES = {
+    'third_party/lwip/COPYING': 'licenses/lwip-COPYING',
+    'tools/fips-vectors/LICENSE.upstream': 'licenses/fips-upstream-LICENSE',
+}
+
+
+NIP11_PATCH = '0001-nip11-use-windows-ca.patch'
+NIP11_PATCHED_SHA256 = '297acd9fd6d90cdddb5477e7220e6358ed542b25b29cea369eb102a61060701a'
+
+
+def stage_node(repo, nostrc, build, out, nm, lock):
+    require(sha(nostrc / 'nips/nip11/src/nip11.c') == NIP11_PATCHED_SHA256,
+            'pinned nostrc NIP-11 Windows CA patch missing or modified')
+    patch_source = repo / 'packaging/windows/patches' / NIP11_PATCH
+    patch_path = f'sources/nostrc/{NIP11_PATCH}'
+    (out / patch_path).parent.mkdir(parents=True)
+    shutil.copy2(patch_source, out / patch_path)
+    symbols = run(nm, '--defined-only', build / NODE_LIBRARY)
+    require(re.search(r'^\S+ T fips_node_create$', symbols, re.M),
+            'libmetadesk does not define the statically linked embedded FIPS node')
+    for source, dest in NODE_NOTICES.items():
+        shutil.copy2(nostrc / source, out / dest)
+    return {'linkage': 'static', 'library': NODE_LIBRARY, 'source': lock['nostrc'],
+            'notices': ['licenses/nostrc-LICENSE', *NODE_NOTICES.values()],
+            'source_patch': {'path': patch_path, 'sha256': sha(out / patch_path)}}
+
+
+def stage_glib_source(inputs, out, lock):
+    # The DLL is LGPL; offer the matching upstream tarball and every input
+    # to the exact MSYS2 build recipe, not just the upstream homepage.
+    dest = out / 'sources/glib2'
+    dest.mkdir()
+    recipe = lock['glib2-recipe']['git_blob_sha1']
+    files = {}
+    for name, expected in recipe.items():
+        data = (inputs / 'glib2-recipe' / name).read_bytes()
+        blob = b'blob ' + str(len(data)).encode() + b'\0' + data
+        require(hashlib.sha1(blob).hexdigest() == expected, f'GLib recipe hash mismatch: {name}')
+        (dest / name).write_bytes(data)
+        files[name] = sha(dest / name)
+    for name in ('glib-2.90.1.tar.xz', '7e69f88480a4bf8d9653efd0310c4c25390a0c8b.patch'):
+        require(sha(inputs / name) == lock[name]['sha256'], f'GLib source hash mismatch: {name}')
+        shutil.copy2(inputs / name, dest / name)
+        files[name] = lock[name]['sha256']
+    return {f'sources/glib2/{name}': digest for name, digest in files.items()}
+
+
 def check_ffmpeg(ff, repo):
     require((ff / 'profile.txt').read_text().strip() == 'windows', 'not Windows profile')
     require('License: LGPL version 2.1 or later' in (ff / 'configure.txt').read_text(), 'not LGPL')
@@ -63,6 +127,13 @@ def main():
     policy = json.loads((a.repo / 'packaging/windows/runtime-licenses.json').read_text())
     legal = out / 'licenses'
     legal.mkdir()
+    lock = a.inputs / 'sources.lock.json'
+    require(lock.read_bytes() == (a.repo / 'packaging/windows/sources.lock.json').read_bytes(),
+            'inputs do not match the reviewed Windows source lock')
+    shutil.copy2(lock, out / 'source-inputs.json')
+    lock = json.loads(lock.read_text())
+    ca_bundle = stage_ca(a.repo, a.build, out)
+    node = stage_node(a.repo, a.nostrc, a.build, out, a.prefix / 'bin/llvm-nm.exe', lock)
     while queue:
         src = queue.pop(0)
         key = src.name.lower()
@@ -89,14 +160,16 @@ def main():
                     shutil.copytree(source, dest)
                 else:
                     fallback = policy[short].get('source_license_fallback')
-                    require(fallback == short, f'missing license texts: {package}')
+                    require(fallback, f'missing license texts: {package}')
                     source = a.inputs / fallback
-                    texts = sorted(set(source.glob('COPYING*')) | set(source.glob('LICENSE*')) | set(source.glob('AUTHORS*')))
+                    texts = sorted(set(source.glob('COPYING*')) | set(source.glob('LICENSE*')) |
+                                   set(source.glob('License')) | set(source.glob('AUTHORS*')))
                     require(texts, f'missing pinned source license texts: {package}')
                     dest.mkdir()
                     for text in texts:
                         shutil.copy2(text, dest / text.name)
-                    shutil.copy2(source / 'lib/idn2.h.in', dest / 'idn2.h.in')
+                    if short == 'libidn2':
+                        shutil.copy2(source / 'lib/idn2.h.in', dest / 'idn2.h.in')
                 packages[package] = {'version': entry['package'], 'license': policy[short]['license'],
                                      'metadata': run(pacman, '-Qi', package)}
             # sdl2-compat dlopens SDL3: it is not a PE import.
@@ -139,10 +212,14 @@ def main():
             tar.add(a.ffmpeg / f, arcname='receipt/' + f)
         for f in ('config.h', 'config_components.h', 'ffbuild/config.log'):
             tar.add(a.ffmpeg / 'build' / f, arcname='receipt/' + f)
-    (out / 'sources').mkdir()
+    (out / 'sources').mkdir(exist_ok=True)
     shutil.copy2(a.inputs / 'libidn2.tar.gz', out / 'sources/libidn2.tar.gz')
+    require('libglib-2.0-0.dll' in inventory, 'expected dynamically linked GLib')
+    glib_source = stage_glib_source(a.inputs, out, lock)
     (out / 'runtime-manifest.json').write_text(json.dumps({
-        'files': inventory, 'os_imports_not_bundled': sorted(systems), 'packages': packages,
+        'files': inventory, 'ca_bundle': ca_bundle, 'embedded_fips_node': node,
+        'os_imports_not_bundled': sorted(systems), 'packages': packages,
+        'glib_source_files': glib_source,
         'ffmpeg_source_sha256': sha(out / 'ffmpeg-corresponding-source.tar.gz')}, indent=2) + '\n')
     print(f'Staged {len(inventory)} ARM64 PE files; {len(packages)} MSYS2 runtime packages')
 

@@ -34,6 +34,8 @@ typedef NS_ENUM(NSInteger, MDHostsState) {
     MDHostsSynced,
 };
 @interface MDHostsBook : NSObject
+@property(nonatomic, readonly) NSDictionary<NSString *, NSNumber *> *presence;
+@property(nonatomic, readonly) BOOL presenceEligible;
 @property(nonatomic, readonly) NSString *owner, *status, *unavailable;
 @property(nonatomic, readonly) MDHostsState state;
 /* canReview is the stricter, name-based catch-up gate. */
@@ -60,6 +62,12 @@ typedef NS_ENUM(NSInteger, MDHostsState) {
 - (BOOL)openBinding:(MdAccountBinding *)binding directory:(NSString *)directory;
 - (BOOL)startRelays:(NSString *)urls;
 - (MDHostsBook *)snapshot;
+- (void)setPresenceVisible:(BOOL)visible;
+- (void)refreshPresence;
+@property(nonatomic, copy) dispatch_block_t presenceChanged;
+- (BOOL)checkPresenceForKey:(NSString *)key;
+- (NSDictionary<NSString *, NSNumber *> *)presenceSnapshot;
+- (size_t)copyPresence:(MdPresenceObservation *)out; /* capacity MD_PRESENCE_REFRESH_LIMIT */
 - (void)close;
 - (MDHostReview *)resolve:(NSString *)value route:(NSString *)route
               cancelled:(bool (*)(void *))cancelled data:(void *)data error:(NSString **)error;

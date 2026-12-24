@@ -51,8 +51,7 @@ def run(binary, silent, fallback=False):
     relays = [RoutesRelay(role) for role in roles]
     threads = []
     with socket.socket() as closed_port:
-        # Keep the address reserved, but do not listen: a failed dial rather
-        # than an application-level silent REQ in the second run.
+        # Reserve the address until the other fixture listeners are ready.
         closed_port.bind(("127.0.0.1", 0))
         try:
             urls = [relay.url for relay in relays]
@@ -74,6 +73,22 @@ def run(binary, silent, fallback=False):
                 thread = threading.Thread(target=relay.serve_forever)
                 thread.start()
                 threads.append(thread)
+            if not silent:
+                # Darwin can drop SYNs to a bound-only socket instead of
+                # refusing them. Release the port and check the actual TCP
+                # outcome to keep this distinct from the silent relay case.
+                refused_address = closed_port.getsockname()
+                closed_port.close()
+                with socket.socket() as probe:
+                    # Winsock can take about two seconds to report refusal
+                    # even on loopback. A pending connect is not a refusal.
+                    probe.settimeout(5 if sys.platform == "win32" else 1)
+                    try:
+                        probe.connect(refused_address)
+                    except ConnectionRefusedError:
+                        pass
+                    else:
+                        raise AssertionError(f"fixture port accepted a connection: {refused_address}")
             result = subprocess.run([binary, *urls, *(["fallback"] if fallback else [])],
                                     capture_output=True, text=True, timeout=35)
             assert result.returncode == 0, (result.stdout, result.stderr)

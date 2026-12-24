@@ -12,12 +12,14 @@
  *   5. Handle ping/pong keepalive
  *   6. Clean shutdown on SIGINT/SIGTERM
  */
+#include "md_host_version.h"
 #include "capture.h"
 #ifdef MD_HAVE_PORTAL_INPUT
 #include "portal_session.h"
 #endif
 #include "encode.h"
 #include "a11y.h"
+#include "desktop_access.h"
 #include "input.h"
 #include "input_event.h"
 #include "session.h"
@@ -34,9 +36,11 @@
 #include "mcp_http.h"
 #include "bitrate_ctrl.h"
 #include "session_log.h"
+#include "log.h"
 #include "host_mcp.h"
 #include "capture_sync.h"
 #include "md_time.h"
+#include "windows_ca.h"
 #include "host_access.h"
 #include "management_ipc.h"
 
@@ -53,6 +57,7 @@
 #include <openssl/crypto.h>
 
 #include "lifecycle.h"
+#define MD_LOG_TAG "host"
 static atomic_bool g_running = true;
 static bool host_running(void) {
     return atomic_load(&g_running) && !md_host_lifecycle_stopping();
@@ -60,21 +65,55 @@ static bool host_running(void) {
 
 /* ── State shared between capture callback and main loop ─────── */
 
-/* Full caches fail closed; no unexpired replay fence is evicted. */
-#define HOST_REQUEST_CACHE_SIZE 256
 typedef struct {
-    char id[MD_SESSION_REQUEST_ID_LEN + 1];
-    int64_t expires_at;
-} HostRequestSeen;
+    char peer[65];
+    MdSessionRequest request;
+} HostBusyReply;
+
+enum { HOST_CONTROL_PACKETS = 32, HOST_VIDEO_PACKETS = 3 };
 
 typedef struct {
+    uint8_t *data;
+    size_t len;
+    uint8_t type;
+    uint32_t required_caps, epoch, geometry;
+} HostSendPacket;
+
+typedef struct {
+    HostSendPacket *slots;
+    unsigned capacity, head, count;
+    size_t bytes;
+} HostSendQueue;
+
+typedef struct {
+    HostSendPacket control_slots[HOST_CONTROL_PACKETS], video_slots[HOST_VIDEO_PACKETS];
+    HostSendQueue control, video;
+    MdStream *stream; /* writer may own a terminal-only stream, not published to producers */
+    pthread_cond_t ready;
+    pthread_t thread;
+    bool started, awaiting_idr;
+} HostWriter;
+
+typedef struct {
+    const char *peer;
+    const char *control_socket;
+    uint32_t timeout_ms;
+    bool embedded_unavailable;
+} HostRoute;
+
+typedef struct {
+    HostRoute     route;
     char          tls_cert_sha256[65]; /* listener cert, bound into each acceptance DM */
     /* Embedded FIPS node this host listens on, named in each acceptance DM;
      * "" when streams arrive some other way (TUN daemon, direct TCP). */
     char          fips_node[MD_SESSION_FIPS_NODE_MAX];
     MdFipsEmbed  *fips_embed;  /* that node, or NULL; outlives every use here */
     MdStream     *client;
-    pthread_mutex_t client_mu;  /* protects client pointer lifetime */
+    pthread_mutex_t client_mu;  /* publication, queues and capture/control state */
+    MdDesktopAccess desktop_access;
+    pthread_mutex_t desktop_access_mu; /* never acquired under client_mu or access->mu */
+    pthread_mutex_t input_mu;   /* serialize native actions with input retargeting */
+    HostWriter    writer;       /* owned/joined by the serve loop */
     MdAgent      *agent;
     MdInput      *input;        /* raw human input injection (MD_PKT_INPUT) */
 #ifdef MD_HAVE_PORTAL_INPUT
@@ -82,13 +121,21 @@ typedef struct {
 #endif
     MdNostr      *nostr;
     MdSession    *session;
+    bool input_edges;            /* negotiated per session, host thread only */
+    atomic_bool input_release_failed;
     MdHostAccess *access;
     bool attended;
     uint32_t supported_caps;
     uint32_t approved_caps;
-    bool human_approved;
+    MdHostGrantSource grant_source;
+    /* Candidate/connection owner joins this watcher before stream destruction. */
+    pthread_t policy_thread;
+    MdStream *policy_stream;
+    bool policy_wait_done;
     uint32_t      frame_seq;
     uint32_t      pkt_seq;
+    uint32_t      video_seq_end; /* exclusive end of video committed to the wire */
+    uint32_t      output_geometry_floor; /* reject delayed encoder output from old source */
     int64_t       total_encode_us;
     uint32_t      frames_encoded;
     uint32_t      frames_sent;
@@ -123,8 +170,16 @@ typedef struct {
     char          expected_client_pk[128]; /* optional required client pubkey hex */
     char          pending_client_pk[128]; /* pubkey of requesting client */
     MdSessionRequest pending_req;         /* parsed session request      */
-    int           session_requested;      /* guarded by g_host_request_mu */
-    HostRequestSeen seen_requests[HOST_REQUEST_CACHE_SIZE];
+    int64_t       startup_until;          /* only set by a signed, acknowledged interim */
+    uint32_t      startup_budget_ms;
+    const char   *accept_refusal;
+    int           session_requested;      /* host thread only */
+    /* Admission reply mail slot, including in-flight work; guarded by
+     * g_host_request_mu. Never wait for it from ingress. */
+    HostBusyReply busy_reply;
+    pthread_t busy_thread;
+    bool busy_started, busy_stopping;
+    uint64_t admission_drops, admission_report_ns;
     bool          capture_required;
     bool          capture_ready;
     atomic_bool   capture_failed; /* capture worker -> admission/stream loop */
@@ -135,7 +190,195 @@ typedef struct {
     GoChannel      *session_req_ch;       /* signaled on session request */
 } HostCtx;
 
-/* ── Encode callback: send encoded packet to client ──────────── */
+/* ── Bound connection writer and its producers ───────────────── */
+
+static void host_request_initial_frame(HostCtx *ctx);
+static void host_release_input(HostCtx *ctx);
+
+static HostSendPacket host_queue_pop(HostSendQueue *q) {
+    HostSendPacket pkt = q->slots[q->head];
+    q->head = (q->head + 1) % q->capacity;
+    q->count--;
+    q->bytes -= pkt.len;
+    return pkt;
+}
+
+static void host_queue_clear(HostSendQueue *q) {
+    while (q->count) free(host_queue_pop(q).data);
+}
+
+static bool host_policy_permit(HostCtx *ctx, uint32_t required) {
+    return host_running() && (!ctx->access ||
+        md_host_access_permit(ctx->access, ctx->pending_req.request_id, required));
+}
+
+static bool host_send_permitted(HostCtx *ctx, uint32_t required_caps, uint32_t epoch) {
+    return ctx->control_epoch == epoch && md_stream_has_capability(ctx->client, required_caps) &&
+        host_policy_permit(ctx, required_caps);
+}
+
+/* client_mu held. Only this short enqueue/permit path borrows the stream
+ * from a producer. The writer and serve loop own the actual I/O. */
+static void host_enqueue(HostCtx *ctx, uint8_t type, uint32_t required_caps,
+                         const void *data, size_t len, uint64_t tag, bool key) {
+    HostWriter *w = &ctx->writer;
+    bool video = type == MD_PKT_VIDEO_FRAME;
+    uint32_t epoch = video ? (uint32_t)(tag >> 32) : ctx->control_epoch;
+    if (!w->started || !host_send_permitted(ctx, required_caps, epoch)) return;
+    if (video && ctx->output_geometry_floor &&
+        (int32_t)((uint32_t)tag - ctx->output_geometry_floor) < 0) return;
+    if (len > MD_STREAM_MAX_PAYLOAD || (len && !data)) goto fail;
+    HostSendQueue *q = video ? &w->video : &w->control;
+    if (q->count == q->capacity || len > MD_STREAM_MAX_PAYLOAD - q->bytes) {
+        if (!video) goto fail;
+        host_queue_clear(q);
+        if (!key && !w->awaiting_idr) host_request_initial_frame(ctx);
+        w->awaiting_idr = true;
+    }
+    if (video && w->awaiting_idr && !key) return;
+    uint8_t *owned = len ? malloc(len) : NULL;
+    if (len && !owned) goto fail;
+    if (len) memcpy(owned, data, len);
+    q->slots[(q->head + q->count) % q->capacity] = (HostSendPacket){
+        .data = owned, .len = len, .type = type, .required_caps = required_caps,
+        .epoch = epoch, .geometry = (uint32_t)tag,
+    };
+    q->count++;
+    q->bytes += len;
+    if (video) w->awaiting_idr = false;
+    pthread_cond_signal(&w->ready);
+    return;
+fail:
+    /* Shutdown is nonblocking and wakes both I/O owners; only the serve
+     * loop joins them and destroys the transport. */
+    md_stream_close(ctx->client);
+}
+
+static void host_enqueue_control(HostCtx *ctx, uint8_t type, uint32_t caps,
+                                 const void *data, size_t len) {
+    host_enqueue(ctx, type, caps, data, len, 0, false);
+}
+
+static MdHostGrantUpdate host_grant_update(HostCtx *ctx) {
+    return ctx->access ? md_host_access_grant_update(ctx->access, ctx->pending_req.request_id) :
+        (MdHostGrantUpdate){.grants.granted = ctx->session->capabilities};
+}
+
+static void *host_write_packets(void *arg) {
+    HostCtx *ctx = arg;
+    HostWriter *w = &ctx->writer;
+    pthread_mutex_lock(&ctx->client_mu);
+    MdStream *client = w->stream;
+    uint64_t sent_revision = 0;
+    while (w->started && md_stream_is_connected(client)) {
+        MdHostGrantUpdate update = host_grant_update(ctx);
+        if (!update.grants.granted || update.grants.revision != sent_revision) {
+            uint32_t seq = ctx->pkt_seq++;
+            pthread_mutex_unlock(&ctx->client_mu);
+            if (!(update.grants.granted & MD_CAP_INPUT)) host_release_input(ctx);
+            char *json = update.send_end ? md_session_end_json(ctx->session->session_id) :
+                md_session_grants_json(ctx->session->session_id, update.grants);
+            int rc = json ? md_stream_send_until(client, MD_PKT_SESSION_STATE, seq,
+                (const uint8_t *)json, (uint32_t)strlen(json),
+                (uint64_t)md_now_ms() + MD_STREAM_WRITE_STALL_MS) : -1;
+            free(json);
+            if (rc || update.send_end) {
+                md_stream_close(client);
+                return NULL;
+            }
+            sent_revision = update.grants.revision;
+            pthread_mutex_lock(&ctx->client_mu);
+            continue;
+        }
+        HostSendQueue *q = w->control.count ? &w->control : &w->video;
+        if (!q->count) {
+            pthread_cond_wait(&w->ready, &ctx->client_mu);
+            continue;
+        }
+        HostSendPacket pkt = host_queue_pop(q);
+        if (!host_send_permitted(ctx, pkt.required_caps, pkt.epoch)) {
+            free(pkt.data);
+            continue;
+        }
+        uint32_t seq = ctx->pkt_seq++;
+        if (pkt.type == MD_PKT_VIDEO_FRAME) {
+            /* Commit geometry with the wire sequence, before a fast peer can
+             * answer this frame. A later write failure ends the transport;
+             * queued/dropped frames never reach this commit point. */
+            host_capture_sync_packet_sent(&ctx->sync, pkt.geometry, seq);
+            ctx->video_seq_end = seq + 1;
+        }
+        pthread_mutex_unlock(&ctx->client_mu);
+        int rc = md_stream_send_progress(client, pkt.type, seq, pkt.data, (uint32_t)pkt.len);
+        free(pkt.data);
+        if (rc) {
+            md_stream_close(client);
+            return NULL;
+        }
+        pthread_mutex_lock(&ctx->client_mu);
+        if (pkt.type == MD_PKT_VIDEO_FRAME) ctx->frames_sent++;
+    }
+    pthread_mutex_unlock(&ctx->client_mu);
+    return NULL;
+}
+
+static int host_start_writer(HostCtx *ctx, MdStream *client) {
+    if (md_stream_limit_send_backlog(client)) return -1;
+    HostWriter *w = &ctx->writer;
+    w->control = (HostSendQueue){.slots = w->control_slots, .capacity = HOST_CONTROL_PACKETS};
+    w->video = (HostSendQueue){.slots = w->video_slots, .capacity = HOST_VIDEO_PACKETS};
+    if (pthread_cond_init(&w->ready, NULL)) return -1;
+    pthread_mutex_lock(&ctx->client_mu);
+    MdHostGrantUpdate update = host_grant_update(ctx);
+    if (!host_running() || (!update.grants.granted && !update.send_end) || !md_stream_is_connected(client)) {
+        pthread_mutex_unlock(&ctx->client_mu);
+        pthread_cond_destroy(&w->ready);
+        return -1;
+    }
+    w->stream = client;
+    ctx->client = update.grants.granted ? client : NULL;
+    ctx->pkt_seq = ctx->video_seq_end = 0;
+    host_capture_sync_reset_sequence(&ctx->sync);
+    ctx->frames_sent = ctx->frames_encoded = 0;
+    ctx->total_encode_us = 0;
+    w->awaiting_idr = true;
+    int rc = pthread_create(&w->thread, NULL, host_write_packets, ctx);
+    if (rc) ctx->client = NULL;
+    else {
+        w->started = true;
+        if (ctx->client) host_request_initial_frame(ctx);
+    }
+    pthread_mutex_unlock(&ctx->client_mu);
+    if (rc) pthread_cond_destroy(&w->ready);
+    return rc;
+}
+
+static void host_stop_writer(HostCtx *ctx, MdStream *client) {
+    host_release_input(ctx);
+    HostWriter *w = &ctx->writer;
+    pthread_mutex_lock(&ctx->client_mu);
+    if (ctx->client == client) {
+        ctx->client = NULL;
+        ctx->control_epoch++;
+        if (ctx->output_pending) {
+            ctx->output_pending = false;
+            pthread_cond_broadcast(&ctx->capture_control_cv);
+        }
+    }
+    bool join = w->started;
+    if (join) {
+        w->started = false;
+        pthread_cond_signal(&w->ready);
+    }
+    pthread_mutex_unlock(&ctx->client_mu);
+    md_stream_close(client);
+    if (join) {
+        pthread_join(w->thread, NULL);
+        host_queue_clear(&w->control);
+        host_queue_clear(&w->video);
+        pthread_cond_destroy(&w->ready);
+    }
+}
 
 static uint64_t host_frame_tag(uint32_t epoch,uint64_t geometry) {
     return ((uint64_t)epoch<<32) | (uint32_t)geometry;
@@ -157,16 +400,7 @@ static void on_encoded(const MdEncodedPacket *pkt, void *userdata) {
         return;
     }
 
-    /* The upper tag word fences a frame to the session that captured it;
-     * the lower word still attributes geometry by capture frame (md-f7uc).
-     * Attributed to the geometry its frame was captured under, which an
-     * asynchronous encoder may have left behind by now (md-f7uc). */
-    host_capture_sync_packet_sent(&ctx->sync, (uint32_t)pkt->tag, ctx->pkt_seq);
-    int ret = md_stream_send(client, MD_PKT_VIDEO_FRAME,
-                             ctx->pkt_seq++,
-                             pkt->data, (uint32_t)pkt->size);
-    if (ret == 0)
-        ctx->frames_sent++;
+    host_enqueue(ctx, MD_PKT_VIDEO_FRAME, MD_CAP_VIDEO, pkt->data, pkt->size, pkt->tag, pkt->is_key);
     pthread_mutex_unlock(&ctx->client_mu);
 }
 
@@ -175,28 +409,52 @@ static void on_encoded(const MdEncodedPacket *pkt, void *userdata) {
 static void host_owner_revoked(void *data) {
     HostCtx *ctx = data;
     g_running = 0;
+    md_host_access_stop(ctx->access);
     if (ctx->session_req_ch) go_channel_close(ctx->session_req_ch);
 }
 
 
 static pthread_mutex_t g_host_request_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_host_busy_cv = PTHREAD_COND_INITIALIZER;
 
-/* Callback and host thread transfer one immutable request at a time. */
-static bool host_has_request(HostCtx *ctx) {
+static void host_queue_busy(HostCtx *ctx, const char *peer, const MdSessionRequest *request,
+                            int64_t reply_deadline) {
     pthread_mutex_lock(&g_host_request_mu);
-    if (!ctx->session_requested && ctx->access) {
-        MdHostRequest q;
-        if (md_host_access_take(ctx->access, (int64_t)time(NULL), &q)) {
-            ctx->pending_req = q.request;
-            strcpy(ctx->pending_client_pk, q.peer);
-            ctx->approved_caps = q.granted;
-            ctx->human_approved = q.human;
-            ctx->session_requested = 1;
-        }
+    if (ctx->busy_started && !ctx->busy_stopping && !ctx->busy_reply.peer[0]) {
+        memcpy(ctx->busy_reply.peer, peer, sizeof(ctx->busy_reply.peer));
+        ctx->busy_reply.request = *request;
+        ctx->busy_reply.request.expires_at = reply_deadline;
+        pthread_cond_signal(&g_host_busy_cv);
     }
-    bool ready = ctx->session_requested != 0;
     pthread_mutex_unlock(&g_host_request_mu);
-    return ready;
+}
+
+static void host_expire_successor(HostCtx *ctx) {
+    MdHostRequest expired;
+    int64_t now = time(NULL);
+    if (md_host_access_expire_successor(ctx->access, now, &expired))
+        host_queue_busy(ctx, expired.peer, &expired.request, now + 2);
+}
+
+/* All approvals, reservations and successor promotions are consumed here. */
+static void host_take_under_acl(const MdNostrAclView *policy, void *data) {
+    HostCtx *ctx = data;
+    MdHostRequest q;
+    if (!host_running() || !md_host_access_take(ctx->access, time(NULL), policy, &q)) return;
+    ctx->pending_req = q.request;
+    strcpy(ctx->pending_client_pk, q.peer);
+    ctx->approved_caps = q.granted;
+    ctx->grant_source = q.source;
+    ctx->session_requested = 1;
+}
+
+static bool host_has_request(HostCtx *ctx) {
+    if (!ctx->session_requested && ctx->access) {
+        host_expire_successor(ctx);
+        if (ctx->nostr) md_nostr_with_host_acl(ctx->nostr, host_take_under_acl, ctx);
+        else host_take_under_acl(NULL, ctx);
+    }
+    return ctx->session_requested != 0;
 }
 
 static bool host_wait_request(HostCtx *ctx) {
@@ -213,131 +471,156 @@ static bool host_wait_request(HostCtx *ctx) {
 }
 
 static void host_rearm_request(HostCtx *ctx) {
-    pthread_mutex_lock(&g_host_request_mu);
-    if (ctx->access) md_host_access_release(ctx->access);
+    /* Keep the slot reserved until the old transport admission is withdrawn. */
+    int released = md_fips_embed_admit(ctx->fips_embed, NULL);
+    if (released) fprintf(stderr, "host: embedded FIPS node still answers the last client node: %s\n",
+                          strerror(released));
+    if (ctx->access) md_host_access_release(ctx->access, ctx->pending_req.request_id);
+    ctx->input_edges = false;
     ctx->approved_caps = 0;
-    ctx->human_approved = false;
+    ctx->grant_source = MD_HOST_GRANT_NONE;
     memset(&ctx->pending_req, 0, sizeof(ctx->pending_req));
     ctx->pending_client_pk[0] = '\0';
     md_session_reset(ctx->session);
     ctx->session_requested = 0;
-    pthread_mutex_unlock(&g_host_request_mu);
-    /* The negotiation or session is over: stop answering its node. If the
-     * node cannot take that now, the next acceptance does it first. */
-    int released = md_fips_embed_admit(ctx->fips_embed, NULL);
-    if (released) fprintf(stderr, "host: embedded FIPS node still answers the last client node: %s\n",
-                          strerror(released));
+    ctx->startup_until = 0;
+    ctx->accept_refusal = NULL;
 }
 
-/* Caller holds g_host_request_mu. Remember every admitted ID, including
- * refused/expired negotiations, for the entire authenticated freshness window. */
-static bool host_remember_request(HostCtx *ctx, const MdSessionRequest *req,
-                                   int64_t now) {
-    HostRequestSeen *slot = NULL;
-    for (size_t i = 0; i < HOST_REQUEST_CACHE_SIZE; i++) {
-        HostRequestSeen *seen = &ctx->seen_requests[i];
-        if (seen->id[0] && now <= seen->expires_at) {
-            if (!strcmp(seen->id, req->request_id)) return false;
-        } else if (!slot) {
-            slot = seen;
+static void *host_busy_worker(void *data) {
+    HostCtx *ctx = data;
+    pthread_mutex_lock(&g_host_request_mu);
+    while (!ctx->busy_stopping) {
+        if (!ctx->busy_reply.peer[0]) {
+            pthread_cond_wait(&g_host_busy_cv, &g_host_request_mu);
+            continue;
         }
+        HostBusyReply work = ctx->busy_reply;
+        MdNostr *nostr = ctx->nostr;
+        pthread_mutex_unlock(&g_host_request_mu);
+
+        if (host_running() && time(NULL) < work.request.expires_at &&
+            (md_nostr_granted_capabilities(nostr, work.peer, work.request.capabilities) &
+             ctx->supported_caps) &&
+            md_host_access_allow_busy_reply(ctx->access, work.peer, md_monotonic_ns())) {
+            MdSessionReject reject = { .reason = "busy" };
+            strcpy(reject.request_id, work.request.request_id);
+            char *json = md_session_reject_to_json(&reject);
+            if (json && md_nostr_send_session_reply(nostr, work.peer, json, work.request.expires_at))
+                fprintf(stderr, "host: failed to publish busy reply\n");
+            free(json);
+        }
+
+        pthread_mutex_lock(&g_host_request_mu);
+        ctx->busy_reply.peer[0] = '\0';
     }
-    if (!slot) return false;
-    memcpy(slot->id, req->request_id, sizeof(slot->id));
-    slot->expires_at = req->expires_at + MD_SESSION_CLOCK_SKEW_S;
-    return true;
+    pthread_mutex_unlock(&g_host_request_mu);
+    return NULL;
 }
 
-/* Caller holds g_host_request_mu. */
-static void host_handle_dm(const char *sender_pubkey_hex, const char *content,
-                       const MdNostrDmInfo *info, void *userdata) {
+/* Stop the bridge before joining so an in-flight publish is cancelled. */
+static void host_join_busy_replies(HostCtx *ctx) {
+    if (!ctx->busy_started) return;
+    pthread_mutex_lock(&g_host_request_mu);
+    ctx->busy_stopping = true;
+    pthread_cond_signal(&g_host_busy_cv);
+    pthread_mutex_unlock(&g_host_request_mu);
+    pthread_join(ctx->busy_thread, NULL);
+}
+
+static void host_admission_drop(HostCtx *ctx) {
+    uint64_t count = 0, now = md_monotonic_ns();
+    pthread_mutex_lock(&g_host_request_mu);
+    ++ctx->admission_drops;
+    if (!ctx->admission_report_ns) ctx->admission_report_ns = now;
+    if (now - ctx->admission_report_ns >= UINT64_C(60000000000)) {
+        count = ctx->admission_drops;
+        ctx->admission_drops = 0;
+        ctx->admission_report_ns = now;
+    }
+    pthread_mutex_unlock(&g_host_request_mu);
+    if (count) fprintf(stderr, "host: dropped %llu session requests since last report\n",
+                       (unsigned long long)count);
+}
+
+typedef struct {
+    HostCtx *ctx;
+    const char *peer;
+    const MdSessionRequest *request;
+    uint32_t grant;
+    MdHostAdmission admission;
+} HostAuto;
+
+static void host_auto_under_acl(const MdNostrAclView *policy, void *data) {
+    HostAuto *work = data;
+    if (!policy->loaded || !host_running()) return;
+    work->grant = policy->grant(policy->policy, work->peer) &
+        work->request->capabilities & work->ctx->supported_caps;
+    if (work->grant)
+        work->admission = md_host_access_auto(work->ctx->access, work->peer, work->request,
+            work->grant, (int64_t)time(NULL));
+}
+
+/* Private presence does not touch the session slot or admission replay ledger. */
+static uint32_t host_presence_caps(const char *peer, void *data) {
+    const HostCtx *ctx = data;
+    return host_running() && (!ctx->expected_client_pk[0] || !strcmp(peer, ctx->expected_client_pk))
+        ? ctx->supported_caps : 0;
+}
+
+static const char *host_presence_node(void *data) {
+    const HostCtx *ctx = data;
+    return ctx->fips_node[0] ? ctx->fips_node : NULL;
+}
+
+static void host_handle_dm(const char *sender, const char *content,
+                           const MdNostrDmInfo *info, void *userdata) {
     HostCtx *ctx = userdata;
-    if (!ctx || !content || !info) return;
+    if (!ctx || !ctx->access || !host_running() || !content || !info || !info->live || !sender ||
+        strlen(sender) != 64 || strspn(sender, "0123456789abcdef") != 64 ||
+        (ctx->expected_client_pk[0] && strcmp(sender, ctx->expected_client_pk))) return;
+
     char cancelled[MD_SESSION_REQUEST_ID_LEN + 1];
-    if (ctx->access && info->live && md_session_cancel_from_json(content, cancelled) == 0) {
-        md_host_access_cancel(ctx->access, sender_pubkey_hex, cancelled);
+    if (md_session_cancel_from_json(content, cancelled) == 0) {
+        md_host_access_cancel(ctx->access, sender, cancelled);
         go_channel_try_send(ctx->session_req_ch, (void *)(uintptr_t)1);
         return;
     }
-    if (ctx->session_requested && !ctx->access) return;
 
-    /* Try to parse as session_request */
     MdSessionRequest req;
-    if (md_session_request_from_json(content, &req) == 0) {
-        if (ctx->expected_client_pk[0] != '\0' &&
-            strcmp(sender_pubkey_hex, ctx->expected_client_pk) != 0) {
-            fprintf(stderr, "host: REJECTED session request from unexpected FIPS client %.*s...\n",
-                    8, sender_pubkey_hex);
-            return;
-        }
-
-        /* md-6ns: a request stored before this host subscribed was addressed
-         * to an earlier host instance (NIP-59 timestamps defeat `since`).
-         * Ignore history and stale/uncorrelated requests without latching,
-         * so the client's live request can still be answered. */
-        if (!info->live) {
-            fprintf(stderr, "host: ignoring session request from relay history "
-                    "(%.*s..., request_id=%.8s)\n", 8, sender_pubkey_hex,
-                    req.request_id[0] ? req.request_id : "none");
-            return;
-        }
-        MdSessionRequestFreshness fresh = md_session_request_freshness(
-            &req, (int64_t)time(NULL), info->rumor_created_at);
-        if (fresh != MD_SESSION_REQUEST_FRESH) {
-            fprintf(stderr, "host: ignoring %s session request from %.*s...\n",
-                    md_session_request_freshness_name(fresh), 8, sender_pubkey_hex);
-            return;
-        }
-
-        if (!host_remember_request(ctx, &req, (int64_t)time(NULL))) {
-            fprintf(stderr, "host: ignoring replayed session request or full replay cache\n");
-            return;
-        }
-        uint32_t grant = md_nostr_granted_capabilities(ctx->nostr, sender_pubkey_hex, req.capabilities);
-        if (ctx->access) {
-            grant &= ctx->supported_caps;
-            if (!grant || md_host_access_auto(ctx->access, sender_pubkey_hex, &req,
-                                               grant, (int64_t)time(NULL))) {
-                if (ctx->attended && !md_host_access_enqueue(ctx->access, sender_pubkey_hex,
-                                                            &req, (int64_t)time(NULL))) {
-                    fprintf(stderr, "host: pending attended request %.32s from %.64s\n", req.request_id, sender_pubkey_hex);
-                } else {
-                    fprintf(stderr, "host: refused session request %.32s (%s)\n", req.request_id,
-                            grant ? "busy with another session or request" : "not authorized");
-                    MdSessionReject reject = {0};
-                    strcpy(reject.request_id, req.request_id);
-                    strcpy(reject.reason, "request_refused");
-                    char *json = md_session_reject_to_json(&reject);
-                    if (json && md_nostr_send_session_accept(ctx->nostr, sender_pubkey_hex, json))
-                        fprintf(stderr, "host: failed to publish admission refusal\n");
-                    free(json);
-                }
-                return;
-            }
-            ctx->approved_caps = grant;
-        } else if (!grant) return;
-
-        strncpy(ctx->pending_client_pk, sender_pubkey_hex,
-                sizeof(ctx->pending_client_pk) - 1);
-        ctx->pending_req = req;
-        ctx->session_requested = 1;
-        go_channel_try_send(ctx->session_req_ch, (void *)(uintptr_t)1);
-        fprintf(stderr, "host: received session request from %.*s...\n",
-                8, sender_pubkey_hex);
-
-        /* Log the request event */
-        if (ctx->session_log)
-            md_session_log_event(ctx->session_log, MD_SESSION_LOG_REQUEST,
-                                 NULL, sender_pubkey_hex,
-                                 "session request via NIP-17 DM");
+    if (md_session_request_from_json(content, &req)) return;
+    int64_t now = (int64_t)time(NULL);
+    if (now >= req.expires_at || md_session_request_freshness(&req, now, info->rumor_created_at)
+                                != MD_SESSION_REQUEST_FRESH) {
+        host_admission_drop(ctx);
+        return;
     }
-}
 
-static void host_on_dm(const char *sender_pubkey_hex, const char *content,
-                       const MdNostrDmInfo *info, void *userdata) {
     pthread_mutex_lock(&g_host_request_mu);
-    host_handle_dm(sender_pubkey_hex, content, info, userdata);
+    MdNostr *nostr = ctx->nostr;
     pthread_mutex_unlock(&g_host_request_mu);
+    if (!nostr) return;
+
+    host_expire_successor(ctx);
+    HostAuto work = { .ctx = ctx, .peer = sender, .request = &req, .admission = MD_HOST_ADMISSION_DROP };
+    int acl = md_nostr_with_host_acl(nostr, host_auto_under_acl, &work);
+    MdHostAdmission admission = work.admission;
+    if (admission == MD_HOST_ADMISSION_BUSY)
+        host_queue_busy(ctx, sender, &req, req.expires_at);
+    if (admission == MD_HOST_ADMISSION_HELD)
+        fprintf(stderr, "host: held successor request %.32s from %.8s...\n", req.request_id, sender);
+    if (admission == MD_HOST_ADMISSION_DROP) {
+        if (!acl && !work.grant && host_running() && ctx->attended &&
+            !md_host_access_enqueue(ctx->access, sender, &req, (int64_t)time(NULL)))
+            fprintf(stderr, "host: pending attended request %.32s from %.64s\n", req.request_id, sender);
+        else host_admission_drop(ctx);
+    }
+    if (admission != MD_HOST_ADMISSION_RESERVED) return;
+    go_channel_try_send(ctx->session_req_ch, (void *)(uintptr_t)1);
+    fprintf(stderr, "host: received session request from %.8s...\n", sender);
+    if (ctx->session_log)
+        md_session_log_event(ctx->session_log, MD_SESSION_LOG_REQUEST, NULL, sender,
+                             "session request via NIP-17 DM");
 }
 
 /* ── Map capture pixel format to encoder pixel format ──────────── */
@@ -408,9 +691,9 @@ static int host_start_capture(MdCaptureCtx *capture,
     int start_status = md_capture_start(capture);
     if (start_status != 0) return start_status;
     MdFrame frame;
-    if (md_capture_get_frame(capture, &frame,
-                             HOST_CAPTURE_FIRST_FRAME_WAIT_MS) != 0)
-        return -1;
+    int frame_status = md_capture_get_frame(capture, &frame,
+                                            HOST_CAPTURE_FIRST_FRAME_WAIT_MS);
+    if (frame_status != 0) return frame_status;
     bool valid = host_dimensions_are_valid(frame.width, frame.height) &&
                  host_cache_frame(ctx, &frame);
     if (valid) {
@@ -418,7 +701,17 @@ static int host_start_capture(MdCaptureCtx *capture,
         *height = frame.height;
     }
     md_capture_release_frame(capture, &frame);
-    return valid ? 0 : -1;
+    return valid ? 0 : MD_CAPTURE_ERROR;
+}
+
+static const char *host_capture_start_rejection(int status) {
+    switch (status) {
+    case MD_CAPTURE_CONSENT_TIMEOUT: return "consent_timeout";
+    case MD_CAPTURE_CONSENT_REFUSED: return "consent_refused";
+    case MD_CAPTURE_IDLE: return "capture_no_frame";
+    case MD_CAPTURE_DESKTOP_LOCKED: return "desktop_locked";
+    default: return "capture_unavailable";
+    }
 }
 
 /* ── Capture thread: pull frames and encode ──────────────────── */
@@ -442,8 +735,10 @@ static void host_quality_failed(HostCtx *ctx,const MdQuality *q,uint64_t revisio
         ctx->quality_state_pending=false;
         if (ctx->client && !admission) {
             char *json=md_quality_state(&ctx->applied_quality,"quality unsupported by capture/encoder; previous settings retained");
-            if (json) { if (md_stream_send(ctx->client,MD_PKT_SESSION_STATE,ctx->pkt_seq++,
-                (uint8_t*)json,(uint32_t)strlen(json))) md_stream_close(ctx->client); free(json); }
+            if (json) {
+                host_enqueue_control(ctx, MD_PKT_SESSION_STATE, MD_CAP_VIDEO, json, strlen(json));
+                free(json);
+            }
         }
         atomic_store(&ctx->initial_frame_requested,true);
     } else if (current) {
@@ -498,8 +793,7 @@ static void host_encode_frame(HostCtx *ctx, MdCaptureCtx *cap,
     if (ctx->client && ctx->quality_state_pending && ctx->quality_revision==revision && ctx->control_epoch==epoch) {
         char *json = md_quality_control(&q);
         if (json) {
-            if (md_stream_send(ctx->client, MD_PKT_SESSION_STATE, ctx->pkt_seq++,
-                               (uint8_t *)json, (uint32_t)strlen(json))) md_stream_close(ctx->client);
+            host_enqueue_control(ctx, MD_PKT_SESSION_STATE, MD_CAP_VIDEO, json, strlen(json));
             free(json);
         }
         ctx->quality_state_pending = false;
@@ -530,22 +824,34 @@ static void host_request_initial_frame(HostCtx *ctx) {
  * transactional; late completion from a disconnected session cannot retarget it. */
 static void host_switch_output(CaptureThread *ct) {
     HostCtx *ctx=ct->host; char id[32]; uint64_t epoch, revision;
+    MdQuality quality;
     pthread_mutex_lock(&ctx->client_mu);
-    if (!ctx->output_pending) { pthread_mutex_unlock(&ctx->client_mu); return; }
+    if (!ctx->output_pending || (ctx->client && !host_policy_permit(ctx, MD_CAP_MONITOR))) {
+        pthread_mutex_unlock(&ctx->client_mu);
+        return;
+    }
     strcpy(id,ctx->desired_output); epoch=ctx->control_epoch; revision=ctx->output_revision;
+    quality = ctx->quality;
     pthread_mutex_unlock(&ctx->client_mu);
     char *owned=strdup(id); MdCaptureConfig cfg=ct->capture->config; cfg.output=owned;
     MdCaptureCtx *next=owned ? md_capture_create(&cfg) : NULL;
     HostCtx staging={0}; uint32_t w=0,h=0;
     bool ok=next && !host_start_capture(next,&w,&h,&staging);
-    pthread_mutex_lock(&ctx->client_mu);
-    bool current=ctx->control_epoch==epoch && ctx->output_revision==revision;
     MdFrame scaled;
-    if (ok && current && (md_quality_scale(&ctx->quality,&staging.cached_frame,&scaled,
-        &staging.quality_pixels,&staging.quality_capacity) ||
-        md_encoder_set_quality(ctx->sync.encoder,scaled.width&~1u,scaled.height&~1u,
-            ctx->quality.fps,md_encoder_get_bitrate(ctx->sync.encoder)<ctx->quality.bitrate ?
-                md_encoder_get_bitrate(ctx->sync.encoder) : ctx->quality.bitrate))) ok=false;
+    if (ok && md_quality_scale(&quality,&staging.cached_frame,&scaled,
+                                &staging.quality_pixels,&staging.quality_capacity)) ok=false;
+    if (ok) {
+        uint32_t bitrate = md_encoder_get_bitrate(ctx->sync.encoder);
+        ok = !md_encoder_set_quality(ctx->sync.encoder, scaled.width&~1u, scaled.height&~1u,
+                                     quality.fps, bitrate < quality.bitrate ? bitrate : quality.bitrate);
+    }
+    pthread_mutex_lock(&ctx->client_mu);
+    bool current=ctx->control_epoch==epoch && ctx->output_revision==revision &&
+        (!ctx->client || host_policy_permit(ctx, MD_CAP_MONITOR));
+    /* If disconnect or a quality revision won during the backend call,
+     * the next capture reapplies the current session's encoder policy. */
+    if (ok && (!current || memcmp(&quality, &ctx->quality, sizeof(quality))))
+        ctx->applied_quality_revision = UINT64_MAX;
     if (ok && current) {
         MdCaptureCtx *old=ct->capture; ct->capture=next; next=old;
         char *old_id=ct->owned_output; ct->owned_output=owned; owned=old_id;
@@ -553,15 +859,20 @@ static void host_switch_output(CaptureThread *ct) {
         ctx->cached_capacity=staging.cached_capacity; staging.cached_frame.data=NULL;
         strcpy(ctx->outputs.selected,id);
         /* New source identity matters even for identical rects and sizes. */
-        host_capture_sync_reset_sequence(&ctx->sync);
-        atomic_store(&ctx->initial_frame_requested,true);
+        host_capture_sync_reset_output(&ctx->sync);
+        ctx->output_geometry_floor = (uint32_t)host_capture_sync_frame_tag(&ctx->sync);
+        host_queue_clear(&ctx->writer.video);
+        if (ctx->writer.started) ctx->writer.awaiting_idr = true;
+        host_request_initial_frame(ctx);
     }
     if (current) {
         ctx->output_pending=false;
         if (ctx->client) {
             char *json=md_session_outputs_json(&ctx->outputs, ok ? NULL : "output unavailable; previous output retained");
-            if (json) { if (md_stream_send(ctx->client,MD_PKT_SESSION_STATE,ctx->pkt_seq++,
-                (uint8_t*)json,(uint32_t)strlen(json))) md_stream_close(ctx->client); free(json); }
+            if (json) {
+                host_enqueue_control(ctx, MD_PKT_SESSION_STATE, MD_CAP_MONITOR, json, strlen(json));
+                free(json);
+            }
         }
         pthread_cond_broadcast(&ctx->capture_control_cv);
     }
@@ -653,39 +964,141 @@ static void *capture_thread_func(void *arg) {
     return NULL;
 }
 
+static int64_t host_answer_until(const HostCtx *ctx) {
+    return ctx->startup_until ? ctx->startup_until : ctx->pending_req.expires_at;
+}
+
+static const char *host_reply_failure(int rc) {
+    switch (rc) {
+    case MD_SESSION_REPLY_EXPIRED: return "request expired during consent/startup";
+    case MD_SESSION_REPLY_SIGNING: return "reply encryption/signing failed";
+    case MD_SESSION_REPLY_RELAY: return "relay did not acknowledge the reply";
+    default: return "host role or reply publisher unavailable";
+    }
+}
+
 /* A refusal is a correlated NIP-17 session response, through the same
  * host-role and relay-OK-checked publisher as acceptance. Never mint a token. */
 static int host_reject_request(HostCtx *ctx, const char *reason) {
-    MdSessionReject reject = {0};
+    MdSessionReject reject = {.startup_until = ctx->startup_until};
+    /* New reasons must not break a v1 peer's strict refusal parser. */
+    if (!ctx->pending_req.startup_wait && !strncmp(reason, "consent_", 8))
+        reason = "capture_unavailable";
+    if (!ctx->pending_req.startup_wait && !strcmp(reason, "startup_expired"))
+        reason = "request_refused";
     memcpy(reject.request_id, ctx->pending_req.request_id, sizeof(reject.request_id));
     snprintf(reject.reason, sizeof(reject.reason), "%s", reason);
     char *json = md_session_reject_to_json(&reject);
     if (!json) return -1;
-    int rc = md_nostr_send_session_accept(ctx->nostr, ctx->pending_client_pk, json);
+    int rc = md_nostr_send_session_reply(ctx->nostr, ctx->pending_client_pk, json,
+                                         host_answer_until(ctx));
     free(json);
-    if (rc != 0) fprintf(stderr, "host: failed to publish session refusal\n");
+    if (rc != 0) fprintf(stderr, "host: session refusal (%s) not published: %s\n",
+                         reason, host_reply_failure(rc));
     md_session_reset(ctx->session);
     return rc;
+}
+
+typedef struct {
+    HostCtx *ctx;
+    MdSessionAccept *accept;
+    const uint8_t *proof;
+    size_t proof_len;
+    uint64_t deadline_ms;
+    bool ok;
+} HostBindingCommit;
+
+static void host_binding_under_acl(const MdNostrAclView *policy, void *data) {
+    HostBindingCommit *work = data;
+    HostCtx *ctx = work->ctx;
+    const char *id = ctx->pending_req.request_id;
+    bool loaded = policy && policy->loaded;
+    if (!host_running()) return;
+    work->ok = work->accept ?
+        md_host_access_prepare(ctx->access, id, ctx->session, work->accept, loaded) :
+        md_host_access_bound(ctx->access, id, ctx->session, work->proof, work->proof_len,
+                             loaded, work->deadline_ms);
+}
+
+static bool host_binding_commit(HostBindingCommit *work) {
+    HostCtx *ctx = work->ctx;
+    if (ctx->nostr) {
+        if (md_nostr_with_host_acl(ctx->nostr, host_binding_under_acl, work)) return false;
+    } else if (ctx->grant_source == MD_HOST_GRANT_ONCE) {
+        host_binding_under_acl(NULL, work);
+    }
+    return work->ok;
+}
+
+static int host_accept_failed(HostCtx *ctx, const char *reason, const char *detail) {
+    ctx->accept_refusal = reason;
+    fprintf(stderr, "host: session acceptance failed: %s\n", detail);
+    return -1;
+}
+
+static bool host_begin_startup_wait(HostCtx *ctx) {
+    const MdSessionRequest *req = &ctx->pending_req;
+    if (!ctx->access || !req->startup_wait ||
+        (!ctx->route.peer && (!ctx->capture_required || ctx->capture_ready))) return true;
+    int64_t now = time(NULL);
+    if (now >= req->expires_at || !md_host_access_valid(ctx->access, req->request_id))
+        return false;
+    /* Reserve capture/consent time plus first-frame, setup and relay time.
+     * The original request window remains the only admission/replay window. */
+    uint64_t budget_ms = (uint64_t)ctx->startup_budget_ms +
+        (ctx->route.peer ? ctx->route.timeout_ms : 0) + 30000;
+    int64_t until = now + (int64_t)((budget_ms + 999) / 1000);
+    int64_t cap = req->issued_at + MD_SESSION_STARTUP_MAX_S;
+    if (until > cap) until = cap;
+    if (until <= req->expires_at) return true;
+    MdSessionPending pending = {.startup_until = until};
+    memcpy(pending.request_id, req->request_id, sizeof(pending.request_id));
+    char *json = md_session_pending_to_json(&pending);
+    if (!json) {
+        ctx->accept_refusal = "startup_unavailable";
+        return false;
+    }
+    /* Delivery can precede or survive the relay's OK. Commit before sending so
+     * that even on publish failure the terminal refusal echoes this deadline. */
+    if (!md_host_access_extend_startup(ctx->access, req->request_id, time(NULL), until)) {
+        free(json);
+        return false;
+    }
+    ctx->startup_until = until;
+    int rc = md_nostr_send_session_reply(ctx->nostr, ctx->pending_client_pk, json, req->expires_at);
+    free(json);
+    if (rc) {
+        fprintf(stderr, "host: startup notice not acknowledged: %s\n", host_reply_failure(rc));
+        ctx->accept_refusal = "startup_unavailable";
+        return false;
+    }
+    fprintf(stderr, "host: waiting for local consent or capture startup (deadline in %lld s)\n",
+        (long long)(until - now));
+    return true;
 }
 
 /* Publish only after listener/backend startup, so no valid proof is stranded
  * in the listen backlog while the client's bounded ACK wait expires. */
 static int host_publish_session_accept(HostCtx *ctx, MdAccountBinding *owner) {
-    if ((ctx->access && (!md_host_access_valid(ctx->access, ctx->pending_req.request_id) ||
-        (int64_t)time(NULL) >= ctx->pending_req.expires_at)) ||
-        !host_running() || (owner && !md_account_binding_is_current(owner)) ||
-        (ctx->capture_required && (!ctx->capture_ready ||
-                                   atomic_load(&ctx->capture_failed)))) return -1;
-    if (md_session_request_freshness(&ctx->pending_req, (int64_t)time(NULL),
-                                     ctx->pending_req.issued_at) != MD_SESSION_REQUEST_FRESH)
-        return -1;
-    if (!ctx->pending_req.stream_tls || !ctx->tls_cert_sha256[0]) return -1;
+    ctx->accept_refusal = NULL;
+    if ((int64_t)time(NULL) >= host_answer_until(ctx))
+        return host_accept_failed(ctx, "startup_expired", "request expired during consent/startup");
+    if (!host_running() || (owner && !md_account_binding_is_current(owner)) ||
+        (ctx->access && !md_host_access_valid(ctx->access, ctx->pending_req.request_id)))
+        return host_accept_failed(ctx, "request_refused", "local grant or host role is no longer valid");
+    if (ctx->capture_required && (!ctx->capture_ready || atomic_load(&ctx->capture_failed)))
+        return host_accept_failed(ctx, "capture_unavailable", "capture backend not ready");
+    if (!ctx->startup_until &&
+        md_session_request_freshness(&ctx->pending_req, time(NULL), ctx->pending_req.issued_at) != MD_SESSION_REQUEST_FRESH)
+        return host_accept_failed(ctx, "startup_expired", "request is not fresh");
+    if (!ctx->pending_req.stream_tls || !ctx->tls_cert_sha256[0])
+        return host_accept_failed(ctx, "tls_required", "pinned TLS listener or pin not ready");
     MdSessionAccept acc;
     /* Same clock as md_stream_accept_binding()'s deadline checks. */
-    if (!ctx->pending_req.request_id[0] ||
-        md_session_prepare_binding(ctx->session, &acc,
-                                   (uint64_t)md_now_ms()) != 0)
-        return -1;
+    HostBindingCommit work = { .ctx = ctx, .accept = &acc };
+    if (!ctx->pending_req.request_id[0] || (ctx->access ? !host_binding_commit(&work) :
+        md_session_prepare_binding(ctx->session, &acc, (uint64_t)md_now_ms()) != 0))
+        return host_accept_failed(ctx, "request_refused", "could not reserve a one-use stream binding");
     /* Correlate the answer with exactly the request it grants (md-6ns). */
     MdCaptureOutputs inventory;
     bool have_inventory=ctx->capture_required && !md_capture_outputs(&inventory);
@@ -708,13 +1121,29 @@ static int host_publish_session_accept(HostCtx *ctx, MdAccountBinding *owner) {
     acc.outputs=ctx->outputs;
     acc.outputs.switch_supported &= (ctx->session->capabilities & MD_CAP_MONITOR)!=0;
     acc.outputs_present=ctx->capture_required;
-    bool selected_ok=(!ctx->pending_req.output[0] || !strcmp(ctx->pending_req.output,ctx->outputs.selected)) &&
-        !ctx->quality_error && !atomic_load(&ctx->capture_failed) && (int64_t)time(NULL)<ctx->pending_req.expires_at;
+    bool selected_ok = !ctx->pending_req.output[0] || !strcmp(ctx->pending_req.output, ctx->outputs.selected);
+    bool quality_error = ctx->quality_error;
     pthread_mutex_unlock(&ctx->client_mu);
-    if (!selected_ok || !host_running() || (owner && !md_account_binding_is_current(owner)) ||
-        (ctx->access && !md_host_access_valid(ctx->access,ctx->pending_req.request_id))) {
-        OPENSSL_cleanse(acc.stream_token,sizeof(acc.stream_token)); return -1;
+    const char *reason = NULL, *detail = NULL;
+    if ((int64_t)time(NULL) >= host_answer_until(ctx)) {
+        reason = "startup_expired"; detail = "request expired during consent/startup";
+    } else if (!host_running() || (owner && !md_account_binding_is_current(owner)) ||
+               (ctx->access && !md_host_access_valid(ctx->access, ctx->pending_req.request_id))) {
+        reason = "request_refused"; detail = "local grant or host role is no longer valid";
+    } else if (atomic_load(&ctx->capture_failed)) {
+        reason = "capture_unavailable"; detail = "capture failed during startup";
+    } else if (!selected_ok) {
+        reason = "output_unavailable"; detail = "requested capture output is not ready";
+    } else if (quality_error) {
+        reason = "quality_unsupported"; detail = "requested capture or encoder quality is not ready";
     }
+    if (reason) {
+        OPENSSL_cleanse(acc.stream_token, sizeof(acc.stream_token));
+        return host_accept_failed(ctx, reason, detail);
+    }
+    acc.startup_until = ctx->startup_until;
+    acc.input_edges = ctx->input_edges = ctx->pending_req.input_edges &&
+        (acc.granted & MD_CAP_INPUT);
     acc.clipboard_directions=ctx->session->clipboard_directions;
     acc.quality = ctx->session->quality;
     acc.quality_present = ctx->session->quality_present;
@@ -750,14 +1179,17 @@ static int host_publish_session_accept(HostCtx *ctx, MdAccountBinding *owner) {
     }
     char *json = md_session_accept_to_json(&acc);
     OPENSSL_cleanse(acc.stream_token, sizeof(acc.stream_token));
-    if (!json) return -1;
-    int ret = md_nostr_send_session_accept(ctx->nostr, ctx->pending_client_pk, json);
+    if (!json) return host_accept_failed(ctx, "request_refused", "could not serialize acceptance");
+    int ret = md_nostr_send_session_reply(ctx->nostr, ctx->pending_client_pk, json,
+                                          host_answer_until(ctx));
     OPENSSL_cleanse(json, strlen(json));
     free(json);
-    if (ret || !host_running() ||
+    if (ret) return host_accept_failed(ctx, ret == MD_SESSION_REPLY_EXPIRED ? "startup_expired" : "request_refused",
+                                       host_reply_failure(ret));
+    if (!host_running() ||
         (ctx->access && !md_host_access_valid(ctx->access, ctx->pending_req.request_id)) ||
         (owner && !md_account_binding_is_current(owner)))
-        return -1;
+        return host_accept_failed(ctx, "request_refused", "grant or host role changed during publication");
     if (ctx->session_log)
         md_session_log_event(ctx->session_log, MD_SESSION_LOG_ACCEPT,
                              ctx->session->session_id, ctx->pending_client_pk,
@@ -792,6 +1224,79 @@ static bool host_fips_peer_filter(void *user, const char *peer) {
     return false;
 }
 
+static int host_commit_proof(MdSession *session, const uint8_t *proof, size_t len,
+                             uint64_t deadline_ms, void *data) {
+    HostCtx *ctx = data;
+    if (!ctx->access) {
+        uint64_t now_ms = (uint64_t)md_now_ms();
+        return now_ms < deadline_ms ? md_session_consume_binding(session, proof, len, now_ms) : -1;
+    }
+    HostBindingCommit work = {.ctx=ctx,.proof=proof,.proof_len=len,.deadline_ms=deadline_ms};
+    return host_binding_commit(&work) ? 0 : -1;
+}
+
+/* Called with no client_mu: capture maps points with input_mu -> client_mu.
+ * A native release failure fences further admissions; backend shutdown makes
+ * the final release attempt. No grant is needed to undo our own injections. */
+static void host_release_input(HostCtx *ctx) {
+    if (ctx->sync.input_mu) pthread_mutex_lock(ctx->sync.input_mu);
+    if (md_input_release_held(ctx->input) < 0) {
+        fprintf(stderr, "host: native input release failed; stopping host\n");
+        atomic_store(&ctx->input_release_failed, true);
+        g_running = 0;
+    }
+    if (ctx->sync.input_mu) pthread_mutex_unlock(ctx->sync.input_mu);
+}
+
+/* Grant loss can arrive while the stream thread is in a native call.
+ * Serialize the setting lease independently of tree, input and writer locks. */
+static MdDesktopAccessStatus host_desktop_access(HostCtx *ctx, bool bound) {
+    pthread_mutex_lock(&ctx->desktop_access_mu);
+    bool agent = bound && host_policy_permit(ctx, MD_CAP_AGENT);
+    if (agent != ctx->desktop_access.active) {
+        md_desktop_access_update(&ctx->desktop_access, agent ? MD_CAP_AGENT : 0);
+        if (agent && !host_policy_permit(ctx, MD_CAP_AGENT))
+            md_desktop_access_update(&ctx->desktop_access, 0);
+        if (ctx->access) md_host_access_desktop(ctx->access, ctx->desktop_access.status);
+    }
+    MdDesktopAccessStatus status = ctx->desktop_access.status;
+    pthread_mutex_unlock(&ctx->desktop_access_mu);
+    return status;
+}
+
+/* Projection broadcasts the access condition without touching the socket.
+ * The watcher interrupts legacy/invalid candidates, including during proof
+ * or ACK I/O. A bound opt-in removal instead lets the writer send after ACK. */
+static void *host_watch_connection_policy(void *data) {
+    HostCtx *ctx = data;
+    MdHostGrantUpdate update;
+    uint64_t revision = 0;
+    while (md_host_access_wait_grants(ctx->access, ctx->pending_req.request_id, revision,
+                                      &ctx->policy_wait_done, &update)) {
+        if (!(update.grants.granted & MD_CAP_INPUT)) host_release_input(ctx);
+        if (!update.grants.granted && !update.send_end) md_stream_close(ctx->policy_stream);
+        pthread_mutex_lock(&ctx->client_mu);
+        if (!(update.grants.granted & MD_CAP_MONITOR) && ctx->output_pending) {
+            ctx->output_pending = false;
+            ctx->output_revision++;
+            pthread_cond_broadcast(&ctx->capture_control_cv);
+        }
+        if (ctx->writer.started) pthread_cond_signal(&ctx->writer.ready);
+        pthread_mutex_unlock(&ctx->client_mu);
+        if (!(update.grants.granted & MD_CAP_AGENT)) host_desktop_access(ctx, false);
+        if (!update.grants.granted) break;
+        revision = update.grants.revision;
+    }
+    return NULL;
+}
+
+static void host_stop_policy_watch(HostCtx *ctx) {
+    if (!ctx->policy_stream) return;
+    md_host_access_cancel_wait(ctx->access, &ctx->policy_wait_done);
+    pthread_join(ctx->policy_thread, NULL);
+    ctx->policy_stream = NULL;
+}
+
 static int host_bind_candidate(HostCtx *ctx, MdStream *candidate) {
     if (ctx->client || (ctx->access &&
         !md_host_access_valid(ctx->access, ctx->pending_req.request_id))) {
@@ -804,16 +1309,28 @@ static int host_bind_candidate(HostCtx *ctx, MdStream *candidate) {
         md_stream_close(candidate);
         return -1;
     }
-    int rc = md_stream_accept_binding(candidate, ctx->session);
-    if (!rc && ctx->access && !md_host_access_valid(ctx->access, ctx->pending_req.request_id)) {
+    if (ctx->access) {
+        ctx->policy_stream = candidate;
+        ctx->policy_wait_done = false;
+        if (pthread_create(&ctx->policy_thread, NULL, host_watch_connection_policy, ctx)) {
+            ctx->policy_stream = NULL;
+            md_stream_close(candidate);
+            return -1;
+        }
+    }
+    int rc = md_stream_accept_binding_commit(candidate, ctx->session, host_commit_proof, ctx);
+    MdHostGrantUpdate update = host_grant_update(ctx);
+    if (rc || !host_running() || (!update.grants.granted && !update.send_end)) {
+        host_stop_policy_watch(ctx);
         md_stream_close(candidate);
         return -1;
     }
-    return rc;
+    return 0;
 }
 
 static MdAgentTreeJob *host_send_initial_tree(HostCtx *ctx) {
-    return ctx->agent && md_stream_has_capability(ctx->client, MD_CAP_AGENT)
+    return ctx->agent && host_policy_permit(ctx, MD_CAP_AGENT) &&
+        md_stream_has_capability(ctx->client, MD_CAP_AGENT)
         ? md_agent_tree_start(ctx->agent) : NULL;
 }
 
@@ -828,14 +1345,17 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
     /* Each control operation checks its own independent capability below. */
     if (hdr->type == MD_PKT_INPUT) needed = MD_CAP_INPUT;
     if (hdr->type == MD_PKT_ACTION) needed = MD_CAP_AGENT | MD_CAP_INPUT;
-    if ((ctx->access && !md_host_access_valid(ctx->access, ctx->pending_req.request_id)) ||
-        hdr->type == MD_PKT_SESSION_INFO ||
+    if (!host_policy_permit(ctx, 0)) return; /* watcher/writer owns policy close */
+    if (hdr->type == MD_PKT_SESSION_INFO ||
         !md_stream_has_capability(ctx->client, needed)) {
         fprintf(stderr, "host: rejecting stream packet type=0x%02x: capability/proof violation\n",
                 hdr->type);
         md_stream_close(ctx->client);
         return;
     }
+    /* A packet authorized by the bind may already be in flight when a bit
+     * is removed. Drop it, rather than killing an opted-in reduced session. */
+    if (!host_policy_permit(ctx, needed)) return;
     switch (hdr->type) {
     case MD_PKT_CLIPBOARD:
         if (md_clipboard_receive(ctx->clipboard,payload,hdr->payload_len)) {
@@ -854,6 +1374,7 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
         cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
         if (cJSON_IsString(type) && !strcmp(type->valuestring,"monitor")) {
             cJSON *output=cJSON_GetObjectItemCaseSensitive(root,"output");
+            pthread_mutex_lock(&ctx->client_mu);
             bool allowed=md_stream_has_capability(ctx->client,MD_CAP_MONITOR) &&
                 cJSON_GetArraySize(root)==2 && cJSON_IsString(output) &&
                 strlen(output->valuestring)<sizeof(ctx->desired_output) &&
@@ -862,15 +1383,23 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
             for (size_t i=0;allowed && i<ctx->outputs.count;i++)
                 if (!strcmp(output->valuestring,ctx->outputs.items[i].id)) known=true;
             if (!allowed) md_stream_close(ctx->client);
-            else if (!known || !ctx->outputs.switch_supported) {
+            if (!allowed || !host_policy_permit(ctx, MD_CAP_MONITOR)) {
+                pthread_mutex_unlock(&ctx->client_mu);
+                cJSON_Delete(root);
+                break;
+            }
+            if (!known || !ctx->outputs.switch_supported) {
                 char *reply=md_session_outputs_json(&ctx->outputs,
                     "switch unavailable; Linux portal selection requires new local consent");
-                if (reply) { if (md_stream_send(ctx->client,MD_PKT_SESSION_STATE,ctx->pkt_seq++,
-                    (uint8_t*)reply,(uint32_t)strlen(reply))) md_stream_close(ctx->client); free(reply); }
+                if (reply) {
+                    host_enqueue_control(ctx, MD_PKT_SESSION_STATE, MD_CAP_MONITOR, reply, strlen(reply));
+                    free(reply);
+                }
             } else {
                 strcpy(ctx->desired_output,output->valuestring);
                 ctx->output_revision++; ctx->output_pending=true;
             }
+            pthread_mutex_unlock(&ctx->client_mu);
             cJSON_Delete(root); break;
         }
         MdQuality requested; bool present;
@@ -880,25 +1409,36 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
             md_quality_read(root, &requested, &present) || !present) {
             cJSON_Delete(root); md_stream_close(ctx->client); break;
         }
+        pthread_mutex_lock(&ctx->client_mu);
+        if (!host_policy_permit(ctx, MD_CAP_VIDEO)) {
+            pthread_mutex_unlock(&ctx->client_mu);
+            cJSON_Delete(root); break;
+        }
         MdQuality next=md_quality_clamp(&requested,&ctx->quality_policy);
         uint32_t w,h;
         if (ctx->native_width && !md_capture_fit_size(ctx->native_width,ctx->native_height,
             next.max_width,next.max_height,&w,&h) && ((w&~1u)<2 || (h&~1u)<2)) {
             char *reply=md_quality_state(&ctx->quality,"resolution cap too small for current output aspect ratio");
-            if (reply) { if (md_stream_send(ctx->client,MD_PKT_SESSION_STATE,ctx->pkt_seq++,
-                (uint8_t*)reply,(uint32_t)strlen(reply))) md_stream_close(ctx->client); free(reply); }
+            if (reply) {
+                host_enqueue_control(ctx, MD_PKT_SESSION_STATE, MD_CAP_VIDEO, reply, strlen(reply));
+                free(reply);
+            }
+            pthread_mutex_unlock(&ctx->client_mu);
             cJSON_Delete(root); break;
         }
         ctx->quality=next;
         ctx->quality_revision++;
         ctx->quality_state_pending = true;
         host_request_initial_frame(ctx);
+        pthread_mutex_unlock(&ctx->client_mu);
         cJSON_Delete(root);
         break;
     }
     case MD_PKT_PING:
         /* Reply with pong */
-        md_stream_send(ctx->client, MD_PKT_PONG, ctx->pkt_seq++, NULL, 0);
+        pthread_mutex_lock(&ctx->client_mu);
+        host_enqueue_control(ctx, MD_PKT_PONG, 0, NULL, 0);
+        pthread_mutex_unlock(&ctx->client_mu);
         break;
 
     case MD_PKT_PONG:
@@ -907,8 +1447,19 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
 
     case MD_PKT_ACTION:
         if (ctx->agent) {
-            md_agent_handle_action(ctx->agent, ctx->client, &ctx->pkt_seq,
-                                   payload, hdr->payload_len);
+            char *update = NULL;
+            bool is_delta;
+            if (ctx->sync.input_mu) pthread_mutex_lock(ctx->sync.input_mu);
+            if (host_policy_permit(ctx, MD_CAP_AGENT | MD_CAP_INPUT))
+                md_agent_action_update(ctx->agent, payload, hdr->payload_len, &update, &is_delta);
+            if (ctx->sync.input_mu) pthread_mutex_unlock(ctx->sync.input_mu);
+            if (update) {
+                pthread_mutex_lock(&ctx->client_mu);
+                host_enqueue_control(ctx, is_delta ? MD_PKT_UI_TREE_DELTA : MD_PKT_UI_TREE,
+                                     MD_CAP_AGENT | MD_CAP_INPUT, update, strlen(update));
+                pthread_mutex_unlock(&ctx->client_mu);
+                free(update);
+            }
         } else {
             fprintf(stderr, "host: received action but no agent handler\n");
         }
@@ -927,14 +1478,30 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
                                   &x, &y, &text, &tlen,
                                   &frame_w, &frame_h, &frame_pkt_seq) != 0)
             break;
-        /* Points are interpreted against the frame the client showed, which
-         * lags a resize by about one RTT (md-383x). */
+        bool edge = md_input_event_is_edge(kind);
+        if (edge && !ctx->input_edges) break;
+        if (edge && (kind == MD_INPUT_EV_BUTTON_DOWN || kind == MD_INPUT_EV_BUTTON_UP) &&
+            (button < 1 || button > 3 || tlen)) break;
+        /* Points are interpreted against the frame the client showed. A
+         * release must still run if the tag is stale or no point was shown. */
         int px = 0, py = 0;
-        if ((kind == MD_INPUT_EV_MOVE || kind == MD_INPUT_EV_BUTTON) &&
-            host_capture_sync_map_point(&ctx->sync, frame_w, frame_h,
-                                        frame_pkt_seq, x, y, &px, &py) ==
-                HOST_POINT_DROPPED)
-            break;
+        bool point = false;
+        int rc = 0;
+        if (ctx->sync.input_mu) pthread_mutex_lock(ctx->sync.input_mu);
+        if (kind == MD_INPUT_EV_MOVE || kind == MD_INPUT_EV_BUTTON ||
+            kind == MD_INPUT_EV_BUTTON_DOWN || kind == MD_INPUT_EV_BUTTON_UP) {
+            if (ctx->sync.geometry_mu) pthread_mutex_lock(ctx->sync.geometry_mu);
+            point = host_capture_sync_map_point(&ctx->sync, frame_w, frame_h,
+                        frame_pkt_seq, x, y, &px, &py) != HOST_POINT_DROPPED;
+            if (ctx->sync.geometry_mu) pthread_mutex_unlock(ctx->sync.geometry_mu);
+#ifdef MD_HAVE_PORTAL_INPUT
+            if (ctx->portal_session)
+                MD_LOG_D("pointer host: packet=%u frame=%ux%u wire=(%d,%d) mapped=%d point=(%d,%d)",
+                         frame_pkt_seq, frame_w, frame_h, x, y, point, px, py);
+#endif
+            if (!point && kind != MD_INPUT_EV_BUTTON_UP) goto input_done;
+        }
+        if (!host_policy_permit(ctx, MD_CAP_INPUT)) goto input_done;
         switch (kind) {
         case MD_INPUT_EV_MOVE:
             md_input_mouse_move(ctx->input, px, py);
@@ -944,6 +1511,26 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
              * uses 0=left, 1=right, 2=middle. */
             int mb = (button == 2) ? 2 : (button == 3) ? 1 : 0;
             md_input_click(ctx->input, px, py, mb);
+            break;
+        }
+        case MD_INPUT_EV_BUTTON_DOWN:
+        case MD_INPUT_EV_BUTTON_UP: {
+            const int mb = button == 2 ? MD_MOUSE_MIDDLE :
+                           button == 3 ? MD_MOUSE_RIGHT : MD_MOUSE_LEFT;
+            rc = kind == MD_INPUT_EV_BUTTON_DOWN ?
+                md_input_button_down(ctx->input, px, py, mb) :
+                md_input_button_up(ctx->input, mb, point, px, py);
+            break;
+        }
+        case MD_INPUT_EV_KEY_DOWN:
+        case MD_INPUT_EV_KEY_UP:
+        case MD_INPUT_EV_KEY_REPEAT: {
+            char key[32];
+            if (button || !tlen || tlen >= sizeof(key) || memchr(text, 0, tlen)) break;
+            memcpy(key, text, tlen);
+            key[tlen] = 0;
+            rc = kind == MD_INPUT_EV_KEY_REPEAT ? md_input_key_repeat(ctx->input, key) :
+                 md_input_key_edge(ctx->input, key, kind == MD_INPUT_EV_KEY_DOWN);
             break;
         }
         case MD_INPUT_EV_WHEEL:
@@ -976,6 +1563,13 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
         }
         default:
             break;
+        }
+input_done:
+        if (ctx->sync.input_mu) pthread_mutex_unlock(ctx->sync.input_mu);
+        if (rc < 0) {
+            fprintf(stderr, "host: input edge injection failed; ending session\n");
+            host_release_input(ctx);
+            md_stream_close(ctx->client);
         }
         break;
     }
@@ -1036,6 +1630,7 @@ static void usage(const char *argv0) {
     fprintf(stderr, "  --mcp-allow-file PATH  MCP HTTP npub allowlist (one per line)\n");
     fprintf(stderr, "  --attended           Enable bounded local approval of unlisted clients\n");
     fprintf(stderr, "  --managed            Session-supervised, no consent UI; provision account first\n");
+    fprintf(stderr, "  --no-enable-accessibility  Detect only; never change desktop accessibility\n");
     fprintf(stderr, "  --management-socket PATH  Private same-user management endpoint\n");
     fprintf(stderr, "  --mcp-allow-host-list  Also authorize NIP-98 signers granted 'agent' by the saved\n"
                     "                   host role's live metadesk-allowlist (uses --relay);\n"
@@ -1047,6 +1642,7 @@ static void usage(const char *argv0) {
     fprintf(stderr, "  --input-backend auto|portal|uinput|wayland  Input backend (default: auto)\n");
     fprintf(stderr, "  --input-wayland-display PATH  Absolute private Wayland socket; no ambient display\n");
     fprintf(stderr, "  --mcp-tree-format=json|compact  UI tree resource only (default: compact); action results always JSON\n");
+    fprintf(stderr, "  --version        Show the build version\n");
     fprintf(stderr, "  -h, --help       Show this help\n");
 }
 
@@ -1135,12 +1731,16 @@ static int host_check_fips_daemon(const char *socket_path, uint32_t timeout_ms) 
 /* ── MCP lifecycle ───────────────────────────────────────────── */
 
 static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
+                        bool auto_accessibility,
                         const char *bind_addr, bool no_input,
                         const MdInputConfig *input_options,
                         MdMcpTreeFormat tree_format,
                         const MdMcpBridgeConfig *http_auth,
                         const char *const *acl_relays, int acl_relay_count) {
     int rc = 1;
+    MdDesktopAccess desktop;
+    md_desktop_access_init(&desktop, auto_accessibility);
+    if (stdio_mode) md_desktop_access_update(&desktop, MD_CAP_AGENT);
     MdA11yCtx *a11y = md_a11y_create();
     MdInput *input = NULL;
     MdMcpBridge *bridge = NULL;
@@ -1165,6 +1765,8 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         .a11y = a11y,
         .input = input,
         .tree_format = tree_format,
+        .desktop_access = desktop.status,
+        .http_desktop = http_mode ? &desktop : NULL,
         .settle_ms = 100,
         .stdio_in_fd = stdio_mode ? STDIN_FILENO : -1,
         .stdio_out_fd = stdio_mode ? STDOUT_FILENO : -1,
@@ -1196,6 +1798,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
 
 cleanup:
     md_mcp_bridge_destroy(bridge);
+    md_desktop_access_update(&desktop, 0);
     host_mcp_acl_stop(acl);
     if (input) md_input_destroy(input);
     if (a11y) md_a11y_destroy(a11y);
@@ -1212,10 +1815,10 @@ static int host_accept_request(HostCtx *ctx, MdNostr *nostr,
         fprintf(stderr, "ERROR: pinned TLS 1.3 required; upgrade both host and client\n");
         return -1;
     }
-    uint32_t granted = ctx->access && ctx->human_approved ? ctx->approved_caps : md_nostr_granted_capabilities(nostr,
+    uint32_t granted = ctx->access ? ctx->approved_caps : md_nostr_granted_capabilities(nostr,
         ctx->pending_client_pk, ctx->pending_req.capabilities);
     if (ctx->access && (!md_host_access_valid(ctx->access, ctx->pending_req.request_id) ||
-        (int64_t)time(NULL) >= ctx->pending_req.expires_at)) return -1;
+        (int64_t)time(NULL) >= host_answer_until(ctx))) return -1;
     if (ctx->pending_req.output[0]) {
         if (!(granted & MD_CAP_MONITOR)) return -1;
         MdCaptureOutputs outputs;
@@ -1250,7 +1853,6 @@ static int host_accept_request(HostCtx *ctx, MdNostr *nostr,
         ctx->quality_state_pending = ctx->pending_req.quality_present;
         pthread_mutex_unlock(&ctx->client_mu);
     }
-    if (!rc && ctx->access) md_host_access_bound(ctx->access, ctx->pending_req.request_id, session_id, granted);
     return rc;
 }
 
@@ -1263,13 +1865,61 @@ static int host_accept_fresh_request(HostCtx *ctx, MdNostr *nostr, bool no_input
              random[0], random[1], random[2], random[3], random[4], random[5],
              random[6], random[7], random[8], random[9], random[10], random[11],
              random[12], random[13], random[14], random[15]);
-    if (md_session_request_freshness(&ctx->pending_req, (int64_t)time(NULL),
-                                     ctx->pending_req.issued_at) != MD_SESSION_REQUEST_FRESH ||
+    if ((!ctx->startup_until && md_session_request_freshness(&ctx->pending_req, (int64_t)time(NULL),
+                                     ctx->pending_req.issued_at) != MD_SESSION_REQUEST_FRESH) ||
         host_accept_request(ctx, nostr, session_id, no_input) != 0) {
         fprintf(stderr, "ERROR: stale request or current client policy grants no requested capabilities\n");
         return -1;
     }
     return 0;
+}
+
+/* First and later attempts release a failed reservation the same way. */
+static bool host_prepare_request(HostCtx *ctx, MdNostr *nostr, bool no_input) {
+    if (!host_begin_startup_wait(ctx)) {
+        const char *reason = ctx->accept_refusal ? ctx->accept_refusal :
+            time(NULL) >= host_answer_until(ctx) ? "startup_expired" : "request_refused";
+        fprintf(stderr, "host: could not begin authorised startup (%s)\n", reason);
+        host_reject_request(ctx, reason);
+        host_rearm_request(ctx);
+        return false;
+    }
+    const HostRoute *route = &ctx->route;
+    bool route_ready = !route->embedded_unavailable;
+    if (route->peer) {
+        printf("host: waiting for FIPS peer readiness for %.*s...\n", 12, route->peer);
+        MdFipsPeerReadiness ready;
+        MdFipsPeerReadinessState state = md_fips_control_wait_peer_ready(
+            route->control_socket, route->peer, route->timeout_ms,
+            MD_FIPS_CONTROL_DEFAULT_PEER_POLL_MS, &ready);
+        route_ready = state == MD_FIPS_PEER_READY;
+        if (route_ready)
+            printf("host: FIPS peer ready: %s\n", ready.detail);
+        else if (state == MD_FIPS_PEER_NOT_FOUND)
+            host_print_fips_setup_guidance(route->peer, &ready);
+        else
+            fprintf(stderr, "WARNING: FIPS route not ready (%s): %s\n",
+                    md_fips_peer_readiness_string(state), ready.detail);
+    }
+    if (route_ready && host_running() && host_accept_fresh_request(ctx, nostr, no_input) == 0)
+        return true;
+    if (host_running())
+        host_reject_request(ctx, time(NULL) >= host_answer_until(ctx) ? "startup_expired" :
+            !route_ready ? "request_refused" :
+            ctx->pending_req.output[0] ? "output_unavailable" :
+            ctx->pending_req.stream_tls ? "request_refused" : "tls_required");
+    host_rearm_request(ctx);
+    if (!route_ready && host_running())
+        printf("host: FIPS route failed; waiting for a fresh session request\n");
+    return false;
+}
+
+static bool host_wait_prepared_request(HostCtx *ctx, MdNostr *nostr,
+                                       bool no_input, MdAccountBinding *owner) {
+    while (host_wait_request(ctx) && (!owner || md_account_binding_is_current(owner))) {
+        if (host_prepare_request(ctx, nostr, no_input)) return true;
+    }
+    return false;
 }
 
 static int host_replace_agent(HostCtx *ctx, MdAgent **agent, MdAgentConfig *cfg) {
@@ -1288,17 +1938,13 @@ static int host_next_session(HostCtx *ctx, MdNostr *nostr, bool no_input,
                              MdAgentConfig *cfg) {
     while (host_wait_request(ctx)) {
         if (owner && !md_account_binding_is_current(owner)) return -1;
-        if (host_accept_fresh_request(ctx, nostr, no_input) != 0) {
-            host_reject_request(ctx, ctx->pending_req.output[0] ? "output_unavailable" : ctx->pending_req.stream_tls ? "request_refused" : "tls_required");
-            host_rearm_request(ctx);
-            continue;
-        }
+        if (!host_prepare_request(ctx, nostr, no_input)) continue;
         if (host_replace_agent(ctx, agent, cfg) != 0) {
             host_reject_request(ctx, "request_refused");
             return -1;
         }
         if (host_publish_session_accept(ctx, owner) != 0) {
-            host_reject_request(ctx, ctx->quality_error ? "quality_unsupported" : "request_refused");
+            host_reject_request(ctx, ctx->accept_refusal ? ctx->accept_refusal : "request_refused");
             if (!ctx->access || !host_running() || atomic_load(&ctx->capture_failed) ||
                 (owner && !md_account_binding_is_current(owner))) return -1;
             host_rearm_request(ctx);
@@ -1311,6 +1957,7 @@ static int host_next_session(HostCtx *ctx, MdNostr *nostr, bool no_input,
 
 static bool host_binding_pending(HostCtx *ctx, uint64_t now_ms) {
     return (!ctx->access || md_host_access_valid(ctx->access, ctx->pending_req.request_id)) &&
+        (!ctx->startup_until || time(NULL) < ctx->startup_until) &&
         ctx->session->state == MD_SESSION_NEGOTIATING &&
         ctx->session->stream_token[0] && now_ms < ctx->session->stream_deadline_ms;
 }
@@ -1318,11 +1965,9 @@ static bool host_binding_pending(HostCtx *ctx, uint64_t now_ms) {
 /* Called only after recv reports disconnect (or process shutdown), with no
  * dispatch in flight. Capture must relinquish the pointer before destruction. */
 static void host_finish_client(HostCtx *ctx, MdStream *client) {
-    pthread_mutex_lock(&ctx->client_mu);
-    ctx->client = NULL;
-    ctx->control_epoch++;
-    if (ctx->output_pending) { ctx->output_pending=false; pthread_cond_broadcast(&ctx->capture_control_cv); }
-    pthread_mutex_unlock(&ctx->client_mu);
+    host_stop_writer(ctx, client);
+    host_stop_policy_watch(ctx);
+    host_desktop_access(ctx, false);
     md_clipboard_destroy(ctx->clipboard); ctx->clipboard=NULL;
     md_stream_destroy(client);
     host_rearm_request(ctx);
@@ -1385,6 +2030,7 @@ static int host_run(int argc, char **argv) {
     sigemptyset(&term_signals);
     sigaddset(&term_signals, SIGINT);
     sigaddset(&term_signals, SIGTERM);
+    sigaddset(&term_signals, SIGHUP);
     if (pthread_sigmask(SIG_BLOCK, &term_signals, NULL) != 0) {
         fprintf(stderr, "ERROR: cannot block termination signals\n");
         return 1;
@@ -1410,7 +2056,7 @@ static int host_run(int argc, char **argv) {
     uint32_t bitrate = MD_ENCODER_DEFAULT_BITRATE;
     bool use_nvenc = true;
     const char *openh264_path = NULL, *encoder_name = NULL;
-    bool managed = false;
+    bool managed = false, auto_accessibility = true;
     bool publish_session_log = false;
     bool do_capture = true;
     /* Capture policy options: keep this block independent of input selection. */
@@ -1437,6 +2083,7 @@ static int host_run(int argc, char **argv) {
     uint32_t fips_ready_timeout_ms = 10000;
     const char *relay_urls[16];
     int relay_count = 0;
+    bool announcement_relays_configured = false;
 
     /* Parse args */
     for (int i = 1; i < argc; i++) {
@@ -1466,6 +2113,8 @@ static int host_run(int argc, char **argv) {
             if (path_option) openh264_path = argv[i];
             else encoder_name = argv[i];
         }
+        else if (strcmp(argv[i], "--no-enable-accessibility") == 0)
+            auto_accessibility = false;
         else if (strcmp(argv[i], "--managed") == 0)
             managed = true;
         else if (strcmp(argv[i], "--publish-session-log") == 0)
@@ -1563,6 +2212,7 @@ static int host_run(int argc, char **argv) {
         else if (strcmp(argv[i], "--relay") == 0 && i + 1 < argc) {
             if (relay_count < 16)
                 relay_urls[relay_count++] = argv[++i];
+            announcement_relays_configured = relay_count > 0;
         }
         /* Wayland input options: kept together, independent of capture flags. */
         else if (strcmp(argv[i], "--input-backend") == 0 ||
@@ -1684,7 +2334,7 @@ static int host_run(int argc, char **argv) {
         };
         if (mcp_allow_host_list && relay_count == 0)
             relay_urls[relay_count++] = MD_DEFAULT_RELAY;
-        return host_run_mcp(mcp_stdio, mcp_http, mcp_http_port,
+        return host_run_mcp(mcp_stdio, mcp_http, mcp_http_port, auto_accessibility,
                             mcp_http_bind, no_input, &input_options, mcp_tree_format,
                             &http_auth, mcp_allow_host_list ? relay_urls : NULL,
                             relay_count);
@@ -1738,8 +2388,13 @@ static int host_run(int argc, char **argv) {
     if (!explicit_signer) {
         int rc = md_account_startup_open(MD_ACCOUNT_HOST, &account);
         if (rc) {
-            fprintf(stderr, "ERROR: host account restore: %s\n", md_accounts_error_string(rc));
-            if (rc == MD_SIGNER_ERR_CONNECT || rc == MD_SIGNER_ERR_TIMEOUT ||
+            const char *detail = account.detail.text;
+            fprintf(stderr, "ERROR: host account restore: %s%s%s\n", md_accounts_error_string(rc),
+                    *detail ? "; " : "", detail);
+            if (rc == MD_SIGNER_ERR_NIP46_RELAY_START || rc == MD_SIGNER_ERR_NIP46_UNVERIFIED ||
+                rc == MD_SIGNER_ERR_NIP46_UNANSWERED || rc == MD_SIGNER_ERR_NIP46_NO_OK ||
+                rc == MD_SIGNER_ERR_NIP46_REJECTED ||
+                rc == MD_SIGNER_ERR_CONNECT || rc == MD_SIGNER_ERR_TIMEOUT ||
                 rc == MD_ACCOUNTS_BUSY || rc == MD_CREDENTIAL_UNAVAILABLE) return 1;
             return managed ? MD_HOST_EXIT_CONFIG : 1;
         }
@@ -1878,14 +2533,6 @@ static int host_run(int argc, char **argv) {
         }
     }
 
-#ifdef _WIN32
-    if (attended || management_socket) {
-        fprintf(stderr, "ERROR: attended management unsupported on Windows; owner-DACL/client-SID pipe required\n");
-        md_signer_destroy(signer);
-        md_account_startup_clear(&account);
-        return 1;
-    }
-#endif
     int startup_status = 1;
     MdHostAccess access;
     if (md_host_access_init(&access)) {
@@ -1913,14 +2560,23 @@ static int host_run(int argc, char **argv) {
         .session     = &session,
         .session_log = session_log,
         .capture_required = do_capture,
+        .startup_budget_ms = md_capture_consent_timeout_ms(&(MdCaptureConfig){
+            .consent_timeout_ms = capture_consent_timeout_ms, .unattended = capture_unattended}),
         .quality_policy = {capture_max_w, capture_max_h, bitrate, fps},
         .access = &access,
         .attended = attended,
+        .route = { .peer = fips_embedded ? NULL : fips_npub,
+                   .control_socket = fips_control_socket,
+                   .timeout_ms = fips_ready_timeout_ms },
         .clipboard_policy=clipboard_policy,
         .supported_caps = MD_HOST_ACCESS_CAPS & (no_input ? ~MD_CAP_INPUT : MD_HOST_ACCESS_CAPS),
     };
     if (!md_clipboard_backend() || !clipboard_policy) ctx.supported_caps &= ~MD_CAP_CLIPBOARD;
     pthread_mutex_init(&ctx.client_mu, NULL);
+    pthread_mutex_init(&ctx.input_mu, NULL);
+    pthread_mutex_init(&ctx.desktop_access_mu, NULL);
+    md_desktop_access_init(&ctx.desktop_access, auto_accessibility);
+    md_host_access_desktop(&access, ctx.desktop_access.status);
     md_cond_init_monotonic(&ctx.capture_control_cv);
     if (expected_client_pk[0])
         strncpy(ctx.expected_client_pk, expected_client_pk, sizeof(ctx.expected_client_pk) - 1);
@@ -1958,8 +2614,9 @@ static int host_run(int argc, char **argv) {
         md_fips_rendezvous_describe(&meeting, meeting_text, sizeof(meeting_text));
         if (met == MD_FIPS_RENDEZVOUS_FAILED && !fips_config) {
             /* The built-in configuration has no other way to meet anyone. */
-            fprintf(stderr, "ERROR: embedded FIPS node cannot be found by clients: %s\n", meeting_text);
-            goto signaling_failed;
+            fprintf(stderr, "WARNING: embedded FIPS rendezvous degraded; correct relay configuration and restart: %s\n",
+                    meeting_text);
+            ctx.route.embedded_unavailable = true;
         } else if (md_fips_rendezvous_reachable(&meeting)) {
             printf("host: FIPS node rendezvous: %s\n", meeting_text);
         } else if (met == MD_FIPS_RENDEZVOUS_FAILED) {
@@ -1977,12 +2634,19 @@ static int host_run(int argc, char **argv) {
         }
 
         MdNostrCallbacks nostr_cbs = { 0 };
-        nostr_cbs.on_dm = host_on_dm;
+        nostr_cbs.on_dm = host_handle_dm;
+        nostr_cbs.presence_host_caps = host_presence_caps;
+        nostr_cbs.presence_host_node = host_presence_node;
+        nostr_cbs.presence_userdata = &ctx;
         nostr_cbs.dm_userdata = &ctx;
         nostr_cbs.on_owner_revoked = host_owner_revoked;
         nostr_cbs.owner_userdata = &ctx;
+        nostr_cbs.on_acl_winner = md_host_access_project;
+        nostr_cbs.acl_userdata = &access;
         /* Callbacks may fire during create. */
         ctx.session_req_ch = go_channel_create(1);
+        ctx.busy_started = pthread_create(&ctx.busy_thread, NULL, host_busy_worker, &ctx) == 0;
+        if (!ctx.busy_started) fprintf(stderr, "host: admission busy replies unavailable\n");
 
         MdNostrConfig nostr_cfg = {
             .signer = signer,
@@ -2002,58 +2666,45 @@ static int host_run(int argc, char **argv) {
             if (session_log)
                 md_session_log_set_nostr(session_log, nostr);
 
-#ifndef _WIN32
             char *host_key = NULL;
             if (md_signer_get_pubkey(signer, &host_key) == 0)
-                management = (managed ? md_management_start_managed : md_management_start)(&access, nostr, host_key, management_socket,
-                    ctx.supported_caps, host_management_wake, &ctx);
+                management = md_management_start_host(&access, nostr, host_key, management_socket,
+                    ctx.supported_caps, host_management_wake, &ctx, managed, account.binding,
+                    announcement_relays_configured && !ctx.route.embedded_unavailable);
+#ifndef _WIN32
+            else
+                fprintf(stderr, "host: management endpoint unavailable: cannot read host public key\n");
+#endif
             free(host_key);
             if (!management) {
-                fprintf(stderr, "host: management endpoint unavailable/unsafe; use --management-socket with a private canonical parent\n");
+#ifdef _WIN32
+                fprintf(stderr, "host: management endpoint unavailable/unsafe; use --management-socket with a local named-pipe path\n");
+
+#endif
                 if (managed || attended || management_socket) goto signaling_failed;
             }
-#endif
             /* Subscribe to allowlist updates */
             md_nostr_refresh_allowlist(nostr);
 
             /* Only live (post-EOSE) requests are answered; announce readiness
              * at the catch-up -> live boundary, not before it. */
-            if (md_nostr_wait_history(nostr, 10000) != 0) {
+            bool history_ready = md_nostr_wait_history(nostr, 10000) == 0;
+            if (!history_ready) {
                 char *pending = md_nostr_pending_history_relays(nostr);
                 fprintf(stderr, "host: WARNING: relay history catch-up (EOSE) not "
-                        "confirmed; answering live session requests only%s%s\n",
+                        "confirmed; waiting for live delivery%s%s\n",
                         pending ? "; still pending: " : "", pending ? pending : "");
                 free(pending);
             }
 
-            md_host_access_lifecycle(&access, managed, "waiting");
-            md_host_lifecycle_event("waiting", 0);
-            printf("host: nostr bridge ready, waiting for session requests...\n");
+            const char *state = ctx.route.embedded_unavailable ? "degraded" : "waiting";
+            md_host_access_lifecycle(&access, managed, state);
+            md_host_lifecycle_event(state, 0);
+            if (history_ready && !ctx.route.embedded_unavailable)
+                printf("host: nostr bridge ready, waiting for session requests...\n");
 
-            while (host_wait_request(&ctx) &&
-                (!account.binding || md_account_binding_is_current(account.binding))) {
-                if (fips_npub && !fips_embedded) {
-                    printf("host: waiting for FIPS peer readiness for %.*s...\n",
-                           12, fips_npub);
-                    MdFipsPeerReadiness ready;
-                    MdFipsPeerReadinessState rstate = md_fips_control_wait_peer_ready(
-                        fips_control_socket, fips_npub, fips_ready_timeout_ms,
-                        MD_FIPS_CONTROL_DEFAULT_PEER_POLL_MS, &ready);
-                    if (rstate != MD_FIPS_PEER_READY) {
-                        if (rstate == MD_FIPS_PEER_NOT_FOUND)
-                            host_print_fips_setup_guidance(fips_npub, &ready);
-                        else
-                            fprintf(stderr, "ERROR: FIPS route not ready (%s): %s\n",
-                                    md_fips_peer_readiness_string(rstate), ready.detail);
-                        goto signaling_failed;
-                    }
-                    printf("host: FIPS peer ready: %s\n", ready.detail);
-                }
-
-                if (host_accept_fresh_request(&ctx, nostr, no_input) == 0) break;
-                host_reject_request(&ctx, ctx.pending_req.output[0] ? "output_unavailable" : ctx.pending_req.stream_tls ? "request_refused" : "tls_required");
-                host_rearm_request(&ctx);
-            }
+            if (!host_wait_prepared_request(&ctx, nostr, no_input, account.binding))
+                goto signaling_failed;
         } else {
             if (fips_npub || account.binding) {
                 fprintf(stderr, "ERROR: nostr bridge creation failed; authorized hosting cannot fall back to direct TCP\n");
@@ -2070,11 +2721,16 @@ static int host_run(int argc, char **argv) {
     goto signaling_ready;
 signaling_failed:
     free(ctx.quality_pixels);
+    md_host_access_stop(&access);
     md_host_access_lifecycle(&access, managed, "stopping");
     free(ctx.cached_frame.data);
+#ifdef _WIN32
+    md_management_quiesce(management);
+#endif
     md_nostr_stop(nostr);
     md_session_log_set_nostr(session_log, NULL);
     md_management_stop(management);
+    host_join_busy_replies(&ctx);
     md_nostr_destroy(nostr);
     md_fips_embed_stop(fips_node);
     if (ctx.session_req_ch) {
@@ -2086,29 +2742,12 @@ signaling_failed:
     md_account_startup_clear(&account);
     md_host_access_destroy(&access);
     pthread_cond_destroy(&ctx.capture_control_cv);
+    pthread_mutex_destroy(&ctx.desktop_access_mu);
+    pthread_mutex_destroy(&ctx.input_mu);
     pthread_mutex_destroy(&ctx.client_mu);
     return startup_status;
 signaling_ready:
     ;
-    /* Create TCP server */
-    MdStreamTlsConfig stream_tls = { .enabled = true };
-    MdStreamServer *srv = fips_node
-        ? md_fips_embed_listen(fips_node, port, &stream_tls)
-        : md_stream_server_create_tls(bind_addr, port, &stream_tls);
-    if (!srv) {
-        fprintf(stderr, "ERROR: failed to %s on port %u\n",
-                fips_node ? "listen on the embedded FIPS node" : "bind TCP server", port);
-        goto signaling_failed;
-    }
-    if (fips_node) md_stream_server_set_peer_filter(srv, host_fips_peer_filter, &ctx);
-    if (md_stream_server_tls_fingerprint(srv, ctx.tls_cert_sha256) != 0) {
-        md_stream_server_destroy(srv);
-        goto signaling_failed;
-    }
-    md_host_access_lifecycle(&access, managed, "serving");
-    printf("host: listening on %sport %u (pinned TLS 1.3 required)\n",
-           fips_node ? "embedded FIPS node, " : "", port);
-
     /* Start capture first so encoder/input dimensions match the negotiated
      * capture size instead of assuming a fixed desktop resolution. */
     MdCaptureCtx *capture = NULL;
@@ -2120,7 +2759,7 @@ signaling_ready:
 
     bool pair_portal = false;
     MdInputConfig input_cfg = input_options;
-    if (do_capture) {
+    while (do_capture) {
 #ifdef MD_HAVE_PORTAL_INPUT
         if (!no_input) {
             const char *backend = input_cfg.backend;
@@ -2155,19 +2794,33 @@ signaling_ready:
             if (capture_status == MD_CAPTURE_DESKTOP_LOCKED) {
                 fprintf(stderr, "ERROR: desktop locked: unlock locally and retry screen sharing\n");
                 md_host_lifecycle_event("desktop_locked", startup_status);
+            } else if (capture_status == MD_CAPTURE_IDLE) {
+                fprintf(stderr, "ERROR: screen capture started but delivered no first frame; "
+                        "check that the host display is awake and retry\n");
+            } else if (capture_status == MD_CAPTURE_CONSENT_TIMEOUT) {
+                fprintf(stderr, "ERROR: local screen sharing approval timed out\n");
+            } else if (capture_status == MD_CAPTURE_CONSENT_REFUSED) {
+                fprintf(stderr, "ERROR: local screen sharing was cancelled or refused\n");
+            } else if (capture_status == MD_CAPTURE_INTERACTION_REQUIRED) {
+                fprintf(stderr, "ERROR: capture requires local screen sharing authorization\n");
             } else {
-                fprintf(stderr, "ERROR: capture unavailable: authorize screen sharing and retry; "
-                        "refusing video session (use --no-capture only for fixtures)\n");
+                fprintf(stderr, "ERROR: screen capture backend could not start or deliver a usable first frame\n");
             }
             if (managed && capture_status == MD_CAPTURE_INTERACTION_REQUIRED) {
                 startup_status = MD_HOST_EXIT_CONFIG;
                 md_host_access_lifecycle(&access, managed, "needs_interaction");
                 md_host_lifecycle_event("needs_interaction", startup_status);
             }
-            host_reject_request(&ctx, capture_status == MD_CAPTURE_DESKTOP_LOCKED
-                ? "desktop_locked" : "capture_unavailable");
-            if (capture) md_capture_destroy(capture);
-            md_stream_server_destroy(srv);
+            host_reject_request(&ctx, host_capture_start_rejection(capture_status));
+            md_capture_destroy(capture);
+#ifdef _WIN32
+            /* DXGI startup is per-request, not process readiness. A fresh
+             * authorized request may arrive after the display becomes usable. */
+            host_rearm_request(&ctx);
+            printf("host: capture start failed; waiting for a fresh session request\n");
+            if (host_wait_prepared_request(&ctx, nostr, no_input, account.binding))
+                continue;
+#endif
             goto signaling_failed;
         }
         md_capture_outputs(&ctx.outputs);
@@ -2180,7 +2833,29 @@ signaling_ready:
         }
         printf("host: capture ready (%ux%u, first frame received)\n",
                display_width, display_height);
+        break;
     }
+
+    /* Create TCP server */
+    MdStreamTlsConfig stream_tls = { .enabled = true };
+    MdStreamServer *srv = fips_node
+        ? md_fips_embed_listen(fips_node, port, &stream_tls)
+        : md_stream_server_create_tls(bind_addr, port, &stream_tls);
+    if (!srv) {
+        fprintf(stderr, "ERROR: failed to %s on port %u\n",
+                fips_node ? "listen on the embedded FIPS node" : "bind TCP server", port);
+        md_capture_destroy(capture);
+        goto signaling_failed;
+    }
+    if (fips_node) md_stream_server_set_peer_filter(srv, host_fips_peer_filter, &ctx);
+    if (md_stream_server_tls_fingerprint(srv, ctx.tls_cert_sha256) != 0) {
+        md_stream_server_destroy(srv);
+        md_capture_destroy(capture);
+        goto signaling_failed;
+    }
+    md_host_access_lifecycle(&access, managed, "serving");
+    printf("host: listening on %sport %u (pinned TLS 1.3 required)\n",
+           fips_node ? "embedded FIPS node, " : "", port);
 
     if (!host_dimensions_are_valid(display_width, display_height)) {
         host_apply_fallback_dimensions(&display_width, &display_height,
@@ -2258,7 +2933,7 @@ signaling_ready:
     /* Initialize accessibility tree walker (persistent) */
     MdA11yCtx *a11y = md_a11y_create();
     if (!md_a11y_is_connected(a11y)) {
-        fprintf(stderr, "WARNING: accessibility tree unavailable — agent mode disabled\n");
+        fprintf(stderr, "WARNING: accessibility tree unavailable at startup\n");
         md_a11y_destroy(a11y);
         a11y = NULL;
     } else {
@@ -2280,11 +2955,10 @@ signaling_ready:
 #ifdef MD_HAVE_PORTAL_INPUT
     ctx.portal_session = input_cfg.portal_session;
 #endif
-    /* Packet dispatch (and the agent's actions) run under client_mu, so the
-     * capture thread retargets input under it too. */
-    host_capture_sync_init(&ctx.sync, encoder, input, &ctx.client_mu,
-                           &ctx.pkt_seq,
+    host_capture_sync_init(&ctx.sync, encoder, input, &ctx.input_mu,
+                           &ctx.video_seq_end,
                            display_width, display_height, &output_rect);
+    ctx.sync.geometry_mu = &ctx.client_mu;
 
     ctx.applied_quality=baseline;
     ctx.applied_quality_epoch=ctx.control_epoch;
@@ -2306,10 +2980,7 @@ signaling_ready:
     int exit_status = 0;
     ctx.capture_ready = cap_thread_started;
     if (host_publish_session_accept(&ctx, account.binding) != 0) {
-        fprintf(stderr, "ERROR: session acceptance failed or host role revoked\n");
-        host_reject_request(&ctx, ctx.quality_error ? "quality_unsupported" : ctx.capture_required &&
-            (!ctx.capture_ready || atomic_load(&ctx.capture_failed))
-            ? "capture_unavailable" : "request_refused");
+        host_reject_request(&ctx, ctx.accept_refusal ? ctx.accept_refusal : "request_refused");
         if (host_running() && !atomic_load(&ctx.capture_failed) &&
             (!ctx.capture_required || ctx.capture_ready) &&
             (!account.binding || md_account_binding_is_current(account.binding))) {
@@ -2332,7 +3003,7 @@ signaling_ready:
     while (host_running() && !atomic_load(&ctx.capture_failed)) {
         /* A consumed/expired grant must never be reused. Refused negotiations
          * return to the same long-lived DM subscription, not process exit. */
-        if (!host_has_request(&ctx)) {
+        if (!ctx.session_requested) {
             printf("host: ready for next authorized session request\n");
             if (host_next_session(&ctx, nostr, no_input, account.binding,
                                    &agent, &agent_cfg) != 0) {
@@ -2374,25 +3045,55 @@ signaling_ready:
             continue;
         }
 
-        /* Reset and publish only after the authoritative bind ACK. Serialize
-         * all host sends with capture so headers/payloads cannot interleave. */
-        pthread_mutex_lock(&ctx.client_mu);
-        ctx.client     = client;
-        ctx.clipboard=md_clipboard_create(session.capabilities,md_clipboard_reverse(session.clipboard_directions));
-        if ((session.capabilities&MD_CAP_CLIPBOARD) && !ctx.clipboard) {
-            fprintf(stderr,"host: %s\n",md_clipboard_unavailable_reason()); md_stream_close(client);
+        if (md_stream_start_liveness(client)) {
+            host_finish_client(&ctx, client);
+            continue;
         }
-        ctx.pkt_seq    = 0;
-        host_capture_sync_reset_sequence(&ctx.sync);
-        ctx.frames_sent = 0;
-        ctx.total_encode_us = 0;
-        ctx.frames_encoded  = 0;
 
-        /* The encoder is persistent across connections, so a new client joins
-         * mid-GOP with no decodable entry point. Force an IDR for it. */
-        host_request_initial_frame(&ctx);
+        /* Bind ACK is already on the wire; from now on only the writer sends. */
+        uint32_t current_caps = host_grant_update(&ctx).grants.granted;
+        if (host_policy_permit(&ctx, MD_CAP_CLIPBOARD))
+            ctx.clipboard=md_clipboard_create(current_caps,md_clipboard_reverse(session.clipboard_directions));
+        if (!ctx.clipboard && host_policy_permit(&ctx, MD_CAP_CLIPBOARD)) {
+            fprintf(stderr,"host: %s\n",md_clipboard_unavailable_reason());
+            host_finish_client(&ctx, client);
+            continue;
+        }
+        MdDesktopAccessStatus desktop = {0};
+        if (current_caps & MD_CAP_AGENT) {
+            desktop = host_desktop_access(&ctx, true);
+            if (!md_a11y_is_connected(a11y) && host_policy_permit(&ctx, MD_CAP_AGENT)) {
+                /* The bus may not have been ready at host startup. */
+                md_agent_destroy(agent);
+                md_a11y_destroy(a11y);
+                a11y = md_a11y_create();
+                agent_cfg.a11y = a11y;
+                agent_cfg.tree_format = session.tree_format;
+                agent = ctx.agent = md_agent_create(&agent_cfg);
+                if (!md_a11y_is_connected(a11y))
+                    fprintf(stderr, "host: accessibility tree backend still unavailable\n");
+            }
+        }
+        if (host_start_writer(&ctx, client)) {
+            fprintf(stderr, "host: could not start connection writer\n");
+            host_finish_client(&ctx, client);
+            continue;
+        }
 
-        pthread_mutex_unlock(&ctx.client_mu);
+        if (desktop.state && host_policy_permit(&ctx, MD_CAP_AGENT)) {
+            /* Legacy clients already ignore the optional SESSION_INFO packet.
+             * Their grant and compact/JSON tree payloads remain unchanged. */
+            cJSON *info = cJSON_CreateObject();
+            cJSON_AddItemToObject(info, "desktop_accessibility", md_desktop_access_json(desktop));
+            char *json = cJSON_PrintUnformatted(info);
+            cJSON_Delete(info);
+            if (json) {
+                pthread_mutex_lock(&ctx.client_mu);
+                host_enqueue_control(&ctx, MD_PKT_SESSION_INFO, MD_CAP_AGENT, json, strlen(json));
+                pthread_mutex_unlock(&ctx.client_mu);
+                free(json);
+            }
+        }
 
         /* No stream/client lock is held during the potentially slow OS walk.
          * This connection owns the job and joins it before backend replacement. */
@@ -2413,25 +3114,22 @@ signaling_ready:
         MdBitrateCtrl *br_ctrl = md_bitrate_ctrl_create(&br_cfg);
         uint32_t last_br = bitrate;
 
-        /* Liveness: the client answers the 1 s pings below. A silent
-         * partition delivers no FIN/RST, so missed traffic is the only
-         * signal that frees this session for the next authorized peer. */
-        pthread_mutex_lock(&ctx.client_mu);
-        md_session_on_pong(ctx.session, (uint64_t)md_now_ms());
-        pthread_mutex_unlock(&ctx.client_mu);
-
-        while (host_running() && !atomic_load(&ctx.capture_failed) &&
-               (!ctx.access || md_host_access_valid(ctx.access, ctx.pending_req.request_id)) &&
-               md_stream_is_connected(client)) {
+        while (host_running() && !atomic_load(&ctx.capture_failed) && md_stream_is_connected(client)) {
+            host_expire_successor(&ctx);
+            if (ctx.clipboard && !host_policy_permit(&ctx, MD_CAP_CLIPBOARD)) {
+                md_clipboard_destroy(ctx.clipboard);
+                ctx.clipboard = NULL;
+            }
+            if (initial_tree && !host_policy_permit(&ctx, MD_CAP_AGENT)) {
+                free(md_agent_tree_finish(initial_tree));
+                initial_tree = NULL;
+            }
             char *clipboard_text=NULL; size_t clipboard_size=0;
-            int clipboard_result=md_clipboard_poll(ctx.clipboard,&clipboard_text,&clipboard_size);
+            int clipboard_result = host_policy_permit(&ctx, MD_CAP_CLIPBOARD) ?
+                md_clipboard_poll(ctx.clipboard,&clipboard_text,&clipboard_size) : 0;
             if (clipboard_result==1) {
                 pthread_mutex_lock(&ctx.client_mu);
-                if ((!ctx.access || md_host_access_valid(ctx.access,ctx.pending_req.request_id)) &&
-                    md_stream_has_capability(client,MD_CAP_CLIPBOARD)) {
-                    if (md_stream_send(client,MD_PKT_CLIPBOARD,ctx.pkt_seq++,(uint8_t*)clipboard_text,(uint32_t)clipboard_size)) md_stream_close(client);
-                    else fprintf(stderr,"host: clipboard sent (%zu bytes)\n",clipboard_size);
-                }
+                host_enqueue_control(&ctx, MD_PKT_CLIPBOARD, MD_CAP_CLIPBOARD, clipboard_text, clipboard_size);
                 pthread_mutex_unlock(&ctx.client_mu); free(clipboard_text);
             } else if (clipboard_result<0) fprintf(stderr,"host: clipboard read rejected (size, UTF-8 or platform unavailable)\n");
             char *tree = NULL;
@@ -2440,20 +3138,13 @@ signaling_ready:
                 initial_tree = NULL;
                 if (tree) {
                     pthread_mutex_lock(&ctx.client_mu);
-                    if ((!ctx.access || md_host_access_valid(ctx.access, ctx.pending_req.request_id)) &&
-                        md_stream_has_capability(client, MD_CAP_AGENT))
-                        md_stream_send(client, MD_PKT_UI_TREE, ctx.pkt_seq++,
-                                       (const uint8_t *)tree, (uint32_t)strlen(tree));
+                    host_enqueue_control(&ctx, MD_PKT_UI_TREE, MD_CAP_AGENT, tree, strlen(tree));
                     pthread_mutex_unlock(&ctx.client_mu);
                     free(tree);
                 }
             }
-            /* Never leave a second connection waiting to inherit this grant. */
-            MdStream *extra = md_stream_server_accept(srv, 1);
-            if (extra) {
-                host_bind_candidate(&ctx, extra);
-                md_stream_destroy(extra);
-            }
+            /* No successor token is published while this epoch is serving. */
+            md_stream_server_reject_one(srv, 1);
             /* Check for incoming packets from client (non-blocking) */
             MdPacketHeader hdr;
             uint8_t *payload = NULL;
@@ -2466,10 +3157,7 @@ signaling_ready:
                     free(md_agent_tree_finish(initial_tree));
                     initial_tree = NULL;
                 }
-                pthread_mutex_lock(&ctx.client_mu);
-                md_session_on_pong(ctx.session, (uint64_t)md_now_ms());
                 handle_client_packet(&ctx, &hdr, payload);
-                pthread_mutex_unlock(&ctx.client_mu);
                 free(payload);
             } else if (ret < 0) {
                 /* Connection lost */
@@ -2480,9 +3168,9 @@ signaling_ready:
             uint32_t now = md_stream_now_ms();
 
             /* Send periodic ping for RTT measurement */
-            if (now - last_ping_ms >= 1000) {
+            if (now - last_ping_ms >= MD_SESSION_KEEPALIVE_DEFAULT_MS) {
                 pthread_mutex_lock(&ctx.client_mu);
-                md_stream_send_ping(client);
+                host_enqueue_control(&ctx, MD_PKT_PING, 0, NULL, 0);
                 pthread_mutex_unlock(&ctx.client_mu);
                 last_ping_ms = now;
 
@@ -2513,15 +3201,6 @@ signaling_ready:
                 }
             }
 
-            pthread_mutex_lock(&ctx.client_mu);
-            bool silent = md_session_is_timed_out(ctx.session, (uint64_t)md_now_ms());
-            pthread_mutex_unlock(&ctx.client_mu);
-            if (silent) {
-                fprintf(stderr, "host: client silent for over %u ms; dropping connection\n",
-                        ctx.session->keepalive_ms * MD_SESSION_KEEPALIVE_TIMEOUT_MULT);
-                break;
-            }
-
             /* Print stats every 5 seconds */
             if (now - last_stats_ms >= 5000) {
                 MdStreamStats stats;
@@ -2547,9 +3226,14 @@ signaling_ready:
             }
         }
 
-        pthread_mutex_lock(&ctx.client_mu);
-        md_stream_close(client);
-        pthread_mutex_unlock(&ctx.client_mu);
+        if (md_stream_silence_expired(client))
+            fprintf(stderr, "host: client silent for %u ms; dropping connection\n", MD_SESSION_SILENCE_MS);
+        host_desktop_access(&ctx, false);
+        host_stop_writer(&ctx, client);
+        char *discarded_tree = NULL;
+        if (initial_tree && md_agent_tree_take(initial_tree, &discarded_tree) == 0)
+            fprintf(stderr, "host: previous session teardown pending (accessibility tree)\n");
+        free(discarded_tree);
         free(md_agent_tree_finish(initial_tree));
 
         /* Client disconnected — clean up per-connection resources */
@@ -2588,6 +3272,8 @@ signaling_ready:
         g_running = 0;
     }
 
+    if (atomic_load(&ctx.input_release_failed)) exit_status = 1;
+    md_host_access_stop(&access);
     md_host_access_lifecycle(&access, managed, "stopping");
     md_host_lifecycle_event("stopping", 0);
 
@@ -2612,17 +3298,25 @@ signaling_ready:
         printf("host: handled %u agent actions\n", md_agent_get_action_count(agent));
         md_agent_destroy(agent);
     }
-    if (a11y)
+    if (a11y) {
+        MD_LOG_D("shutdown: accessibility backend");
         md_a11y_destroy(a11y);
-    if (input)
+    }
+    if (input) {
+        MD_LOG_D("shutdown: input backend");
         md_input_destroy(input);
+    }
 
-    md_stream_server_destroy(srv);
-    md_fips_embed_stop(fips_node);
+    md_fips_embed_stop_with_listener(fips_node, srv);
+    MD_LOG_D("shutdown: signaling and management");
 
+#ifdef _WIN32
+    md_management_quiesce(management);
+#endif
     md_nostr_stop(nostr);
     md_session_log_set_nostr(session_log, NULL);
     md_management_stop(management);
+    host_join_busy_replies(&ctx);
     md_nostr_destroy(nostr);
     if (ctx.session_req_ch) {
         go_channel_close(ctx.session_req_ch);
@@ -2634,6 +3328,8 @@ signaling_ready:
 
     md_host_access_destroy(&access);
     pthread_cond_destroy(&ctx.capture_control_cv);
+    pthread_mutex_destroy(&ctx.desktop_access_mu);
+    pthread_mutex_destroy(&ctx.input_mu);
     pthread_mutex_destroy(&ctx.client_mu);
 
     printf("host: done. served %u client(s)\n", client_num);
@@ -2641,8 +3337,13 @@ signaling_ready:
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--version")) {
+        puts("metadesk-host " MD_HOST_VERSION);
+        return 0;
+    }
 #ifdef _WIN32
     if (argc == 2 && !strcmp(argv[1], "--managed-stop")) return md_host_lifecycle_stop();
+    if (!md_windows_ca_init()) return 1;
 #endif
     int status = host_run(argc, argv);
     /* Drain the process-wide network runtime before ExitProcess kills its

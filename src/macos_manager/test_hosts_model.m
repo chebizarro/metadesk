@@ -3,6 +3,7 @@
 #include "nostr.h"
 #include "session.h"
 #include <nostr/nip19/nip19.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -15,7 +16,7 @@ static NSString *const Name = @"desk@example.com";
 static int Unit(void) {
     CHECK(MDClassifyHostInput(A) == MDHostPublic);
     CHECK(MDClassifyHostInput([@"nostr:" stringByAppendingString:MDHostNpub(A)]) == MDHostPublic);
-    CHECK(MDClassifyHostInput(@"nprofile1fixture") == MDHostPublic);
+    CHECK(MDClassifyHostInput(@"nprofile1fixture") == MDHostInvalid);
     CHECK(MDClassifyHostInput(@"desk@example.com") == MDHostName);
     CHECK(MDClassifyHostInput(@"\u00a0 NOSTR: NsEc1never-copy-me") == MDHostSecret);
     CHECK(MDClassifyHostInput(@" ncryptsec1never-copy-me") == MDHostSecret);
@@ -100,6 +101,51 @@ static NSString *ProfileWith(NSString *key, char *hint) {
     free(encoded);
     return value;
 }
+static bool FipsRoundTrip(MDHostsWorker *worker, MDHostReview *review, const char *mode,
+                          const char *stun, const char *config) {
+    MdManagedLaunch launch, received;
+    if (![worker launchConfig:&launch review:review error:NULL]) return false;
+    int fd[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd)) return false;
+    bool ok = md_managed_launch_write(fd[0], &launch) && md_managed_launch_read(fd[1], &received);
+    close(fd[0]);
+    close(fd[1]);
+    return ok && !strcmp(received.route, review.route.UTF8String) &&
+        !strcmp(received.fips_mode, mode) && !strcmp(received.fips_config, config) &&
+        received.fips_stun_count == (stun ? 1u : 0u) && (!stun || !strcmp(received.fips_stun[0], stun));
+}
+
+static int CheckFipsPreferences(MDHostsWorker *worker, NSString *unreachable) {
+    CHECK([worker startRelays:unreachable]);
+    MDHostReview *mesh = [worker resolve:A route:@"" cancelled:NULL data:NULL error:NULL];
+    MDHostReview *direct = [worker resolve:A route:@"::1" cancelled:NULL data:NULL error:NULL];
+    CHECK(mesh && direct);
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    /* A process-local argument domain, never write a preference file. */
+    void (^set)(NSDictionary *) = ^(NSDictionary *values) {
+        [defaults removeVolatileDomainForName:NSArgumentDomain];
+        [defaults setVolatileDomain:values forName:NSArgumentDomain];
+    };
+    CHECK(FipsRoundTrip(worker, mesh, "daemon", NULL, ""));
+    set(@{@"fipsMode": @"daemon", @"fipsStunServers": @42, @"fipsConfig": @"relative"});
+    CHECK(FipsRoundTrip(worker, mesh, "daemon", NULL, ""));
+    set(@{@"fipsMode": @"embedded", @"fipsStunServers": @[@"stun:[::1]:3478"]});
+    CHECK(FipsRoundTrip(worker, mesh, "embedded", "stun:[::1]:3478", ""));
+    set(@{@"fipsMode": @"auto", @"fipsConfig": @"/path/to/fips.yaml"});
+    CHECK(FipsRoundTrip(worker, mesh, "auto", NULL, "/path/to/fips.yaml"));
+    set(@{@"fipsMode": @"auto", @"fipsConfig": @"relative.yaml"});
+    MdManagedLaunch launch;
+    NSString *error = nil;
+    CHECK(![worker launchConfig:&launch review:mesh error:&error] && [error containsString:@"absolute path"]);
+    set(@{@"fipsMode": @"embedded", @"fipsConfig": @"/fips.yaml", @"fipsStunServers": @[@"stun:s:1"]});
+    CHECK(![worker launchConfig:&launch review:mesh error:&error] && [error containsString:@"cannot both be set"]);
+    set(@{@"fipsMode": @42});
+    CHECK(![worker launchConfig:&launch review:mesh error:&error] && [error containsString:@"not daemon, embedded or auto"]);
+    CHECK(FipsRoundTrip(worker, direct, "", NULL, ""));
+    [defaults removeVolatileDomainForName:NSArgumentDomain];
+    return md_test_report();
+}
+
 static int Live(MDHostsWorker *worker, MdSigner *signer, NSString *directory, NSString *relay, NSString *unreachable, dispatch_semaphore_t changed) {
     NSString *error = nil;
     MdManagedLaunch launch;
@@ -248,7 +294,11 @@ int main(int argc, char **argv) {
         MDHostsWorker *worker = [[MDHostsWorker alloc] initWithChange:^{ dispatch_semaphore_signal(changed); }];
         int status = 1;
         MD_CHECK([worker openBinding:binding directory:directory]);
-        if (!md_test_failures) status = Live(worker, signer, directory, [NSString stringWithUTF8String:argv[2]], [NSString stringWithUTF8String:argv[3]], changed);
+        if (!md_test_failures) {
+            NSString *unreachable = @(argv[3]);
+            status = !strcmp(argv[2], "--fips") ? CheckFipsPreferences(worker, unreachable) :
+                Live(worker, signer, directory, @(argv[2]), unreachable, changed);
+        }
         [worker close]; md_account_binding_release(binding); md_accounts_destroy(accounts);
         md_signer_destroy(signer); free(owner); md_nostr_shutdown();
         return status;

@@ -8,19 +8,32 @@ unreadable, legacy/public, or unavailable policy never opens the host. Explicit
 local IPC. Starting a management client, connecting a socket, or opening a GUI
 never enables attended admission implicitly. Listed clients retain existing
 private-policy auto-admission; `--attended` is not a new unattended safety latch.
-Use `session kick` to end an active session without changing policy. W16's
-local `access.set` / `access.remove` also end that principal's existing admission
-authority after the private policy write succeeds. Dynamic relay-driven active revocation and the
-plan's persistent unattended latch are not introduced here.
+Use `session kick` to end an active session without changing policy. To block
+future remembered admission from that client, remove its access instead (see
+[local denial and live policy](access.md#remove-access-on-this-host)). There is
+no all-clients unattended switch.
 
-`MdHostAccess` owns a mutex-serialized inbox of at most **16** authenticated,
-live, freshness-checked requests, one per sender and request ID. The host's
-existing non-evicting replay fence retains every considered fresh ID through
-its authenticated lifetime plus clock skew, including refused requests.
-Expected-client pin mismatches and relay history never reach the approval queue.
-Distinct requests at the bound or while a session is reserved/active are refused.
-Multiple pending senders may coexist, but only one may be approved/remembering
-or occupy the host at once. Other pending items retain their original deadlines.
+### Admission limits
+
+The replay ledger keys requests by authenticated sender and request ID; entries
+survive cancellation and disconnection until request expiry plus the clock-skew
+window. Remembered admission records only eligible requests: up to 4,096
+client accounts with 32 unexpired IDs each. Full quotas drop new IDs without
+evicting other clients' entries. For attended approval there is a separate
+256-ID ledger, filled only when a request is queued. The inbox holds at most
+16 requests, one per sender and no duplicate pending ID even across senders
+(the management command selects by ID). The host does not queue new attended
+requests while its session slot is occupied or a successor is held.
+Expected-client pin mismatches and relay history do not reach the inbox. Multiple pending senders may coexist, but only one
+request can be approved/remembering or occupy the slot at once.
+
+An unattended stranger, a replay, or an overflow gets no signed reply.
+An operator's explicit Deny can send a correlated `request_refused`. An eligible
+request blocked by occupancy may get `busy`, a retryable result, with no more
+than one reply per client every two seconds and eight per second across the
+host. If the reply worker is occupied, the host can drop the reply instead of
+blocking admission. A [held successor](stream-binding.md#transport-limits-and-recovery)
+is not an eviction or an approval.
 
 Transitions:
 
@@ -60,6 +73,22 @@ See [host lifecycle](host-lifecycle.md) for `--managed`, session boundaries,
 status fields, supervisor registration and exit/restart policy. Managed Unix
 startup can recover a checked, refused stale endpoint under a lifetime lock;
 interactive startup retains the no-unlink behavior described below.
+
+Saved signer verification happens before the host opens its management
+endpoint. A failed restore therefore appears in host/supervisor logs, not
+in a live host snapshot. Managed startup leaves retries to the existing
+supervisor policy: exit 1 for transport or unconfirmed delivery, and exit 78
+for a typed signer refusal or confirmed identity mismatch. Builds with the old
+signer SDK treat their unclassified RPC failure as restartable. An existing
+signaling bridge can survive a relay outage, but an unverified signer cannot
+start a bridge or advertise the host.
+
+Both Managers receive typed **client** launch outcomes via launch protocol 5;
+update Manager and client together. Neither Manager receives a typed host
+launch result from the platform supervisor. A same-user host startup status
+handoff before management IPC opens is tracked in `md-et80`. See
+[remote signer recovery](accounts.md#restore-a-remote-signer-after-a-restart).
+
 
 On macOS, `host.permissions` is a read-only extension to the v1 wire protocol.
 It is available in every macOS host build, including the default build without
@@ -102,10 +131,10 @@ needed to manage a running host. Syntax errors exit 2, operational/conflict erro
 exit 1, success exits 0. List output is JSON, including the coherent requests and
 session snapshot, not a plaintext token or a promise against later mutations.
 
-The Unix host attempts a management listener even in allowlist-only mode, so
+The host attempts a management listener even in allowlist-only mode, so
 sessions can be listed/kicked. If the default runtime endpoint is unsafe or
 unavailable, allowlist-only hosting warns and continues without management;
-`--attended` or explicit `--management-socket` instead makes this startup error
+`--managed`, `--attended` or explicit `--management-socket` instead makes this startup error
 fatal. No attended inbox is exposed without a working authenticated endpoint.
 
 ### Endpoint and peer trust
@@ -121,24 +150,156 @@ fatal. No attended inbox is exposed without a working authenticated endpoint.
   its canonical parent must be user-owned/owner-only, without symlink aliases.
   Socket mode is 0600. Client verifies directory/socket ownership, type and
   permissions **and** server kernel credentials before sending a command.
-- Existing endpoints of **any** type are never stolen or automatically unlinked.
-  For crash recovery, independently establish that the old host is gone before
-  removing its stale socket. Normal shutdown removes only the bound inode.
+- Both attended and managed Unix hosts can reclaim a stale same-user mode-0600
+  socket while holding the endpoint's private `.lock`. The host requires a
+  refused connection and an unchanged inode; it never replaces a live listener,
+  a non-socket, or an endpoint with the wrong owner or mode. The empty lock file
+  remains across restarts so competing hosts use the same inode. SIGINT, SIGTERM
+  and SIGHUP use the normal shutdown path, which removes only the bound socket.
 - No TCP listener, remote management command, key import, signer operation,
   arbitrary event publishing, or generic RPC forwarding exists here. Same-user
   native processes are inside this trust boundary, not sandboxed from each other.
-- Windows: `session`/`requests` CLI and `--attended`/`--management-socket` return
-  clear unsupported errors. Allowlist-only hosting is unchanged. Owner-only
-  named-pipe DACL and client-SID verification are tracked in **md-wmo6**; no
-  permissive pipe or TCP fallback is provided.
+- Windows: `\\.\pipe\metadesk-host-<user_sid>-<host_hex>` is the default. With
+  `--management-socket` or `--socket`, supply a local `\\.\pipe\NAME` (one
+  component, ASCII letters, digits, hyphens, underscores or dots). UNC network
+  pipe paths are not accepted. The server claims the first instance exclusively,
+  exposes eight byte-mode instances with a user-only DACL, and rejects network
+  clients in the kernel. Before dispatch it verifies the SID attached to the
+  first request by impersonating only to query the token, then reverting. The
+  CLI checks the server process token's user SID before writing. There is no
+  permissive pipe or TCP fallback. The [native second-user test](testing/windows-build.md#management-pipe-second-local-user)
+  verified that a different authenticated local user was denied at pipe open,
+  before either SID check ran.
+
+## Desktop accessibility
+
+Linux enables AT-SPI when a bound connection has the **Agent** grant; a
+video-only grant does not change the desktop. The host restores what it enabled
+when the grant is lost (including **Kick**), the connection ends, or the host
+stops. After an unclean exit it reconciles its marker in
+`$XDG_STATE_HOME/metadesk/desktop-access.restore` (default:
+`~/.local/state/metadesk`) on its next start. Use the same host state directory
+and desktop configuration on restart. If accessibility was already on, the
+host does not turn it off. If a screen reader takes over during the session,
+the host leaves accessibility on.
+
+For unattended MCP HTTP hosts, the same Linux policy applies to bearer
+tokens, static Nostr allowlists, and live Nostr authorizations. An authorized
+POST owns a lease only during MCP dispatch; keep an authorized SSE stream
+open to retain accessibility between POSTs. The final stream disconnect or
+dispatch completion releases it; listener shutdown closes streams and
+drains in-flight requests. A live grant temporarily unavailable holds its SSE
+connection without an accessibility lease. Health checks and rejected
+requests do not acquire a lease. There is no SSE idle expiry.
+
+Specify `--no-enable-accessibility` for detect-only operation, including
+skipping crash recovery. The host does not set the screen-reader flag. The
+Linux AT-SPI launcher can persist `IsEnabled` to GNOME's
+`org.gnome.desktop.interface toolkit-accessibility` key; on Linux without
+that schema the journal is scoped to the current session bus. Existing
+applications may need to be restarted to show up. Enabling this setting does
+not give a client the Agent or Input grant.
+
+Check `metadesk-host session --socket "$SOCKET" list` →
+`host.desktop_accessibility`, or read the host log. The status includes
+`state`, `reason`, and `restart_may_be_needed`. On macOS the host checks
+Accessibility permission without prompting; grant it in System Settings if
+needed. Windows UI Automation has no equivalent enable switch; application
+and privilege boundaries still apply.
+
+## Private availability
+
+**Private Availability** is a host-local setting, off by default, in GTK **Access** and macOS **This Computer**. When enabled, the host replies only to clients with a positive, currently loaded remembered grant and no local deny. Unlisted or locally blocked clients get no reply. The reply indicates availability to request a connection; it does not grant access or promise that a session can start.
+
+The Hosts page checks up to 64 saved hosts when shown, after relay recovery, or on **Refresh Availability**. While visible, it automatically renews expired five-minute observations; no reply means **Availability unknown**, not offline. Leaving the page cancels checks. Automatic checks run only with an in-process signer known not to prompt. With NIP-46 or another possibly interactive signer, choose **Check availability** for a saved host. This checks only that host, once, and your signer may ask for approval. The Manager does not authenticate the manual reply subscription with the signer; if a relay requires AUTH for that subscription, it may leave availability unknown.
+
+Queries and replies are sealed inside ephemeral kind-21059 wraps (live relay
+messages, not stored session DMs). Kind 21059 is the standard ephemeral gift
+wrap of [NIP-59](https://github.com/nostr-protocol/nips/blob/master/59.md)
+(section 4), not a Metadesk kind; FIPS uses the same kind for its traversal
+signals. The sealed payload's `type` identifies a presence message. A host
+that uses the external FIPS daemon has one key for its account and its FIPS
+node, so on a relay both use, its presence subscription also receives FIPS
+traversal signals addressed to it. FIPS traversal wraps carry a NIP-40
+`expiration` tag, but the presence path accepts only wraps whose single tag
+is the recipient `p` tag, so it rejects them before decryption. A v1 query
+carries a nonce and a ten-second authenticated validity window. A v1 reply
+has `type`, `v`, `nonce`, and `available_to_request: true`, and is valid for
+five minutes. An embedded FIPS
+host also includes its own canonical lowercase `npub` as the optional
+`fips_node` field. Unknown fields are rejected. This key is inside the
+recipient-scoped sealed reply, after the same remembered-access and local-deny
+checks as availability. The reply carries no grants, endpoint, occupancy or
+schedule. Queries prefer the host's kind-10050 inbox with
+configured relay fallback; the host replies on configured and client inbox
+routes. This uses separate presence work, not a session slot. Relays can still see recipient keys, connection addresses, timing, and approximate size. This can reveal roughly how many saved hosts are checked and when the Manager is in use. Presence lookup and publication do not authenticate with an account key; a relay that requires publication AUTH may leave availability unknown. The host keeps the same kind-and-recipient filter, without a timestamp bound, on the initial presence REQ and on re-issue after reconnect or AUTH. Freshness is enforced on the authenticated rumor, not the randomized outer timestamp.
+
+Before decryption the host cannot tell a genuine query from unrelated
+single-tag wraps. The separate presence queue keeps at most 16 pending wraps
+plus one in flight. When full it evicts the oldest pending wrap for a newer
+one, so a finite burst cannot leave the queue closed to a fresh query. It
+starts at most eight unwraps per second, at up to two signer decrypts per
+unwrap. This does not guarantee availability during a sustained flood or
+when the signer cannot finish before the query expires; availability can
+remain unknown without affecting session authorization.
+
+Both Managers show **Seen on LAN** only if a current private reply for a saved
+host names exactly a node in the local FIPS discovery snapshot. A visible
+Hosts page uses a browse-only mDNS node while it has a naming reply to match;
+it sends discovery queries but does not advertise or connect. A signer that
+may prompt still requires **Check availability** first. The association is
+kept only in memory, expires with the reply, and is never exported or used
+as authorization. Without ABI 6 LAN support, the page shows **LAN discovery
+unavailable**.
+
+For `host.set_discovery`, send `private_presence_enabled` (boolean), the current snapshot `generation`, and `host.private_presence_revision` as `discovery_revision`. If disabling cannot be saved, replies stop for this process, and `host.private_presence_off_unsaved` reports that the saved setting may still enable them after restart.
+
+## Public announcement
+
+Public announcement is off for every host account until its owner enables it.
+Start the host with a saved host role and explicit `--relay` URLs. On the
+GTK Manager’s **Access** page or the macOS Manager’s **This Computer** page,
+connect to that local host and turn on **Public Announcement**. This setting
+is local to the host account; it is not synced or exported with saved hosts.
+
+Metadesk uses kind **37474** for the addressable announcement, with
+`d=metadesk-host-presence`, content `{"v":1}`, and an `expiration` tag. A NIP to
+register the kind is being drafted (`md-84ok.24`); the kind is not registered. The host publishes only to configured relays that advertise NIP-40 (event
+expiration) in their NIP-11 relay information document. **Publicly announced** requires a relay’s positive publish
+acknowledgment. While serving live requests, the host refreshes the announcement
+every minute with a three-minute expiration. This reveals the host account and
+approximate uptime, but no client identities or access policy. Turning it off
+stops future sends; relays or other observers may retain earlier copies.
+
+Use **Browse Public Announcements** on the Hosts page to query the configured
+address-book relays. On a saved host, **Check Public Announcement** limits the
+query to that account. These are read-only observations: a public announcement
+neither grants access nor confirms a connection will succeed. No result means
+availability is unknown.
+
+The same-user `host.set_discovery` command accepts `public_announcement_enabled`
+(boolean), the current snapshot `generation`, and `host.discovery_revision`
+as `discovery_revision`. Discovery has its own revision so unrelated access
+changes cannot invalidate a settings edit. Revision zero means the running
+host does not provide announcement settings. If turning off fails to save,
+publication stops for this process but the previous setting may still be on disk.
+Retry turning it off before restarting the host.
 
 ## Version-1 wire protocol (for md-a9f2)
 
-AF_UNIX stream, UTF-8 JSON terminated by one LF. One command per connection;
-ordinary commands receive one response then EOF. Requests and responses are
-bounded to 8192 bytes. Invalid, duplicate/unknown fields, unsupported versions,
-nonintegral/negative/unsafe revisions, invalid exact capability masks and
-unsupported methods fail. At most eight peers run concurrently; incomplete reads
+AF_UNIX stream or Windows byte-mode pipe, UTF-8 JSON terminated by one LF.
+One command per connection. Ordinary commands receive one response, followed by
+EOF on Unix. On Windows close the client handle after reading the reply line
+rather than waiting for EOF (the server bounds this wait to five seconds and
+does not flush on stop). Requests are bounded to 8192 bytes and clients bound
+replies to 40 KiB to accommodate local deny records.
+
+Requests with invalid, duplicate, or unknown fields, unsupported versions,
+nonintegral/negative/unsafe revisions, invalid exact capability masks, or
+unsupported methods fail. Response readers must accept unknown optional members,
+including in `host`, without changing how they interpret existing fields.
+`v` identifies the wire schema, not state freshness. At most eight peers run
+concurrently; incomplete reads
 and blocked writes have five-second failure deadlines. These deadlines never
 mean successful relay history or successful publication.
 
@@ -165,17 +326,20 @@ teardown was requested; it is not an assertion that OS cleanup already finished.
 After teardown the session becomes null. No stream token is exposed.
 
 Subscribe installs its observer before taking the first snapshot, then sends a
-new full snapshot whenever revision changes or a pending request expires. It is
-server-output-only: client EOF, half-close or extra input ends it. A private
-notification pipe wakes the worker; it does not poll state or relays. Idle peer
-EOF releases the worker without needing another mutation. Revisions strictly
-increase within a generation, but can skip because intermediate states are
-coalesced. Every event is already a **complete reconciliation snapshot**, not a
+new full snapshot whenever the access `revision` or an independent state
+revision (such as `host.discovery_revision`) changes, or a pending request
+expires. It is server-output-only: client EOF, Unix half-close, or extra input
+ends it. A private notification pipe on Unix or event on Windows wakes the
+worker; it does not poll state or relays. Idle peer EOF releases the worker
+without needing another mutation. Each state revision increases within a
+generation when its own state changes, but can skip because intermediate states
+are coalesced. Consecutive snapshots may have the same access `revision` when
+only discovery changes. Every event is a **complete reconciliation snapshot**, not a
 delta; consumers need not reconstruct skipped changes. A new connection starts
 with a full snapshot, so no subscribe/snapshot race is required. If a separate
 snapshot is desired, subscribe first. Host generation changes require discarding
-old rows/decisions. W16 adds the bounded private-policy operations below; the plan's host-latch API
-is still not implemented.
+old rows/decisions. See the private-policy operations below for per-client
+local denial and re-allowing access.
 
 ### Mutate
 
@@ -204,8 +368,8 @@ input producer in this host loop.
 Nostr cancellation is an authenticated live DM payload:
 `{"type":"session_cancel","v":1,"request_id":"<32 lowercase hex>"}`. Only the
 matching sender and exact request/reservation may cancel. Old or foreign IDs
-never revoke a different session. This adds host-side cancellation handling,
-not a client UI or new client cancellation/reconnect policy.
+never revoke a different session. The client uses this message for best-effort
+cancellation of the exact abandoned attempt.
 
 ## Validation scope and protocol review
 
@@ -217,6 +381,14 @@ and deliberately mismatched expected UID (without changing process privileges),
 invalid descriptors, private paths, active-path/symlink/unsafe-parent rejection,
 idle subscription EOF reclamation and socket cleanup. It is not an actual
 cross-UID login test or Windows SID qualification.
+
+On Windows, `Windows management pipe` checks same-owner calls and subscriptions,
+rejection of an anonymous open and an anonymous-SQOS writer, duplicate-process
+startup, and overlapped I/O cancellation. Anonymous denial does not substitute
+for a second authenticated local account. `Windows management pipe rejects SMB`
+requires a same-DACL SMB positive control (and skips if SMB is unavailable).
+`Windows host/client loopback recovery` also exercises the real CLI's management
+kick and fresh authenticated reconnect without a desktop.
 
 `attended real host client private relay` launches real binaries on this Mac
 (and Linux), throwaway host/client roles, NIP-5F signers with real cryptography,
@@ -332,6 +504,7 @@ Version 1 additionally supports:
 {"v":1,"method":"access.list"}
 {"v":1,"method":"access.set","generation":"<32 hex>","revision":4,"policy_version":8,"peer":"<64 lowercase hex>","caps":1}
 {"v":1,"method":"access.remove","generation":"<32 hex>","revision":4,"policy_version":8,"peer":"<64 lowercase hex>"}
+{"v":1,"method":"access.revoke_local","generation":"<32 hex>","revision":4,"peer":"<64 lowercase hex>"}
 ```
 
 `access.list` and policy mutations return the ordinary full snapshot plus
@@ -343,16 +516,19 @@ clients; the 8192-byte framing bound is unchanged. Normal and subscription
 snapshots also expose `supported`, the host's locally restricted capability mask.
 
 Set replaces the exact known mask (zero means `none`); remove deletes the
-principal. Both use the host's existing private, self-encrypted acknowledged
-writer, never GUI relay publication. Generation/access revision are checked and
-`policy_version` is compared under the writer's ACL lock **before** staging.
-A stale policy yields `conflict`; writer/publication failures yield
-`publish_failed`. A positive result requires positive relay OK and an unchanged
-base. On any uncertain outcome, explicitly reconcile before retrying; a relay
-may already have stored the replacement. A successful set/remove cancels that
-principal's pending/remembering requests and revokes its active/pre-bind
-reservation, then wakes the host for cleanup. It does not silently change a
-running stream's grant. Subscription null-session is the cleanup receipt.
+client from the relay list. Both use the host's private list writer, never GUI
+relay publication. The host checks generation, access revision and policy
+version; a stale edit is not automatically retried. Zero and remove apply and
+save a per-client local deny before attempting relay publication.
+`access.revoke_local` checks generation and access revision but needs no policy
+version and edits no relay policy. Snapshots expose `locally_denied` rows with
+`peer` and `removal_unconfirmed`, and a `local_deny_unreadable` flag. `removed_here_unconfirmed` means the local
+deny is in force but publication was not confirmed. A nonzero set uses ordered
+policy projection, then clears that client's local deny if one exists. If
+saving that clearance fails, the client stays denied locally even though the
+relay edit may have succeeded. Reconcile explicitly after an uncertain result.
+See [access policy](access.md#how-policy-changes-affect-a-session) for effects
+on bound sessions. A null session in the subscription is the cleanup receipt.
 
 Policy listing is on connect, after decisions, and on explicit Refresh Private
 Policy. External relay policy changes are not a new policy subscription here:

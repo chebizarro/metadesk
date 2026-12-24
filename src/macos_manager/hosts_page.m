@@ -5,6 +5,10 @@
 #import "identity_model.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <stdatomic.h>
+#include "host_presence.h"
+#include "fips_embed.h"
+#include "md_time.h"
+#include "relay_check.h"
 
 static NSTextField *Field(NSString *placeholder, NSString *value) {
     NSTextField *field = MDKeyField(placeholder, placeholder);
@@ -113,6 +117,17 @@ static NSTextField *Field(NSString *placeholder, NSString *value) {
     MDHostsWorker *_worker;
     MDHostsBook *_book;
     MDHostsLaunch *_launch;
+    BOOL _presencePageSelected;
+    NSView *_presenceControls;
+    NSTextField *_lanUnavailable;
+    BOOL _presenceVisible, _lanFailed;
+    MdFipsEmbed *_lanBrowser;
+    CFFileDescriptorRef _lanFD;
+    MdFipsLanSnapshot _lan;
+    MdPresenceObservation _lanObservations[MD_PRESENCE_REFRESH_LIMIT];
+    size_t _lanObservationCount;
+    NSButton *_checkAvailability;
+    NSDictionary<NSString *, NSNumber *> *_presence;
     atomic_bool _closing, _dirty, _wakeQueued;
     BOOL _busy, _launched, _started, _roleEditing;
     NSUInteger _generation, _launchGeneration;
@@ -136,6 +151,11 @@ static NSTextField *Field(NSString *placeholder, NSString *value) {
     MDStatusView *_relayStatus, *_relayMessage;
     BOOL _relayRequest, _identityDirty; /* a save from the Relays section; accounts or roles changed */
     BOOL _relaysLoaded;                 /* the Relays page shows the persisted list */
+    NSButton *_checkRelays;
+    NSStackView *_relayChecks;          /* one status line per checked relay */
+    NSMutableArray<NSValue *> *_runningChecks; /* MdRelayCheck *, owned and freed on main */
+    dispatch_group_t _checkGroup;
+    NSUInteger _checkGeneration;
     NSUInteger _suspensions;            /* outstanding suspendForRoleEdit: calls not yet resumed */
     NSUInteger _ownerEpoch;             /* advances when the book's owner is suspended, resumed or known stale */
     NSString *_expectedClient;          /* client-role key from Identity's last reload ("" = none, nil = unknown) */
@@ -143,7 +163,13 @@ static NSTextField *Field(NSString *placeholder, NSString *value) {
     MdLaunchMessage _phase;
 }
 - (BOOL)closing;
+- (void)lanChanged;
 @end
+
+static void LanReadable(CFFileDescriptorRef fd, CFOptionFlags flags, void *context) {
+    (void)fd; (void)flags;
+    [(__bridge MDHostsPage *)context lanChanged];
+}
 
 static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context closing]; }
 
@@ -160,6 +186,8 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     star.headerToolTip = @"Favorite";
     star.sortDescriptorPrototype = [NSSortDescriptor sortDescriptorWithKey:@"favorite" ascending:NO];
     MDColumnNamed(table, @"Name", @"Name", 180, @"title").minWidth = 110;
+    MDColumnNamed(table, @"Availability", @"Availability", 168, nil).minWidth = 130;
+    MDColumnNamed(table, @"LAN", @"LAN", 100, nil).hidden = !md_fips_embed_lan_supported();
     MDColumnNamed(table, @"Alias", @"NIP-05", 120, @"alias").minWidth = 80;
     MDColumnNamed(table, @"Tags", @"Tags", 90, @"tagText").minWidth = 60;
     NSTableColumn *last = MDColumnNamed(table, @"Last", @"Last Connected", 112, nil);
@@ -174,6 +202,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     [menu addItemWithTitle:@"Edit…" action:@selector(edit:) keyEquivalent:@""].target = self;
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:@"Copy Public Key" action:@selector(copyPublicKey:) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:@"Check Public Announcement…" action:@selector(checkAnnouncement:) keyEquivalent:@""].target = self;
     menu.delegate = self;
     table.menu = menu;
     return table;
@@ -181,12 +210,15 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
 - (void)loadView {
     atomic_init(&_closing, false); atomic_init(&_dirty, false); atomic_init(&_wakeQueued, false);
     _queue = dispatch_queue_create("metadesk.macos-manager.hosts", DISPATCH_QUEUE_SERIAL);
+    _runningChecks = [NSMutableArray array];
+    _checkGroup = dispatch_group_create();
     __weak MDHostsPage *weakSelf = self;
     if (!_worker) _worker = [[MDHostsWorker alloc] initWithChange:^{ [weakSelf signalChanged]; }];
+    _worker.presenceChanged = ^{ dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf presenceChanged]; }); };
     _relayDraft = @""; _directoryDraft = @""; _query = @"";
 
     /* Connect: an aligned form with its actions in a trailing column. */
-    _address = MDKeyField(@"Host npub, nprofile, public key or NIP-05 name", @"Host");
+    _address = MDKeyField(@"Host npub, connection link or NIP-05 name", @"Host");
     _address.delegate = self; _address.target = self; _address.action = @selector(reviewEntry:);
     _route = MDKeyField(@"Optional IPv4 or IPv6 address", @"Route hint");
     _route.delegate = self;
@@ -220,6 +252,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     _actions.itemArray[0].image = [NSImage imageWithSystemSymbolName:@"ellipsis.circle" accessibilityDescription:@"More Actions"];
     for (NSArray *a in @[@[@"Import Hosts…", NSStringFromSelector(@selector(importHosts:))],
                          @[@"Export Hosts…", NSStringFromSelector(@selector(exportHosts:))], @[@"-", @""],
+                         @[@"Browse Public Announcements…", NSStringFromSelector(@selector(browseAnnouncements:))],
                          @[@"Address Book Relays…", NSStringFromSelector(@selector(editRelays:))]]) {
         if ([a[0] isEqual:@"-"]) { [_actions.menu addItem:NSMenuItem.separatorItem]; continue; }
         NSMenuItem *item = [_actions.menu addItemWithTitle:a[0] action:NSSelectorFromString(a[1]) keyEquivalent:@""];
@@ -257,12 +290,22 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     _edit = MDButton(@"Edit…", self, @selector(edit:));
     _copyKey = MDButton(@"Copy Public Key", self, @selector(copyPublicKey:));
     _saved.toolTip = @"Review the selected host, then connect";
-    NSStackView *hostActions = MDRow(@[_copyKey, _edit]); hostActions.alignment = NSLayoutAttributeCenterY;
+    _checkAvailability = MDButton(@"Check availability", self, @selector(checkAvailability:));
+    _checkAvailability.toolTip = @"Check this host’s private availability. Your signer may ask for approval.";
+    NSStackView *hostActions = MDRow(@[_copyKey, _edit, _checkAvailability]); hostActions.alignment = NSLayoutAttributeCenterY;
     [hostActions addView:_saved inGravity:NSStackViewGravityTrailing];
 
+    NSButton *refreshAvailability = MDButton(@"Refresh Availability", self, @selector(refreshAvailability:));
+    _presenceControls = MDRow(@[refreshAvailability, MDNote(
+        @"Relays can see recipient keys, timing, and approximate size. This can reveal how many hosts you saved and when the Manager is in use.")]);
     NSStackView *stack = nil;
-    _content = MDPage(@[_banner, connect, _message, _connectionRow, _rotation, MDSeparator(), header, syncRow, _issueRow,
-                        list, _details, _noSelection, hostActions], &stack);
+    NSMutableArray<NSView *> *content = [@[_banner, connect, _message, _connectionRow, _rotation,
+                                         MDSeparator(), header, syncRow, _issueRow, _presenceControls] mutableCopy];
+    _lanUnavailable = MDNote(@MD_FIPS_LAN_UNAVAILABLE);
+    _lanUnavailable.hidden = md_fips_embed_lan_supported();
+    [content addObject:_lanUnavailable];
+    [content addObjectsFromArray:@[list, _details, _noSelection, hostActions]];
+    _content = MDPage(content, &stack);
     [stack setCustomSpacing:MDGroupSpacing afterView:_banner];
     [stack setCustomSpacing:MDGroupSpacing afterView:_rotation];
     [stack setCustomSpacing:MDGroupSpacing afterView:stack.arrangedSubviews[5]];
@@ -278,6 +321,10 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     }
     self.view = root;
     [self relaySettingsView];
+    for (NSNotificationName name in @[NSWindowDidChangeOcclusionStateNotification,
+            NSWindowDidMiniaturizeNotification, NSWindowDidDeminiaturizeNotification,
+            NSApplicationDidHideNotification, NSApplicationDidUnhideNotification])
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(presenceWindowChanged:) name:name object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(secretRefused:) name:MDSecretRefusedNotification object:nil];
     [self render];
 }
@@ -289,6 +336,93 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
 - (BOOL)blocked {
     MDHostsState state = _book.state;
     return !_book || _roleEditing || state == MDHostsOpening || (state >= MDHostsNoClientRole && state <= MDHostsCacheUnavailable);
+}
+- (void)stopLAN {
+    if (_lanFD) {
+        CFFileDescriptorInvalidate(_lanFD); /* borrowed descriptor, never closed here */
+        CFRelease(_lanFD);
+        _lanFD = NULL;
+    }
+    md_fips_embed_stop(_lanBrowser);
+    _lanBrowser = NULL;
+    _lan.count = 0;
+}
+- (void)dealloc { [self stopLAN]; }
+- (void)reloadLANColumn {
+    NSInteger column = [_table columnWithIdentifier:@"LAN"];
+    if (column >= 0 && _rows.count)
+        [_table reloadDataForRowIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, _rows.count)]
+                          columnIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)column]];
+}
+- (void)syncLAN {
+    _lanObservationCount = _presenceVisible && _book ? [_worker copyPresence:_lanObservations] : 0;
+    BOOL wanted = NO;
+    for (size_t i = 0; i < _lanObservationCount; ++i)
+        if (_lanObservations[i].fips_node[0]) { wanted = YES; break; }
+    if (!wanted) { [self stopLAN]; _lanFailed = NO; }
+    else if (!_lanBrowser && !_lanFailed && md_fips_embed_lan_supported()) {
+        _lanBrowser = md_fips_embed_lan_browser();
+        int fd = md_fips_embed_lan_fd(_lanBrowser);
+        if (fd >= 0 && !md_fips_embed_lan_read(_lanBrowser, &_lan)) {
+            CFFileDescriptorContext context = {.info = (__bridge void *)self};
+            _lanFD = CFFileDescriptorCreate(NULL, fd, false, LanReadable, &context);
+            CFRunLoopSourceRef source = _lanFD ? CFFileDescriptorCreateRunLoopSource(NULL, _lanFD, 0) : NULL;
+            if (source) {
+                CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
+                CFRelease(source);
+                CFFileDescriptorEnableCallBacks(_lanFD, kCFFileDescriptorReadCallBack);
+            } else _lanFailed = YES;
+        } else _lanFailed = YES;
+        if (_lanFailed) [self stopLAN];
+    }
+    _lanUnavailable.hidden = md_fips_embed_lan_supported() && !_lanFailed;
+}
+- (void)lanChanged {
+    if (!_lanFD) return;
+    if (md_fips_embed_lan_read(_lanBrowser, &_lan)) {
+        _lanFailed = YES;
+        [self stopLAN];
+        _lanUnavailable.hidden = NO;
+    } else CFFileDescriptorEnableCallBacks(_lanFD, kCFFileDescriptorReadCallBack);
+    [self reloadLANColumn];
+}
+- (void)presenceWindowChanged:(NSNotification *)note {
+    (void)note;
+    NSWindow *window = self.sheetWindow;
+    _presenceVisible = !self.closing && !_roleEditing && _presencePageSelected &&
+        window.isVisible && !window.isMiniaturized && !NSApp.hidden;
+    [_worker setPresenceVisible:_presenceVisible];
+    [self syncLAN];
+    [self reloadLANColumn];
+}
+- (void)setPresencePageSelected:(BOOL)selected {
+    _presencePageSelected = selected;
+    [self presenceWindowChanged:nil];
+}
+- (void)retryLAN {
+    if (_lanFailed) { _lanFailed = NO; [self syncLAN]; [self reloadLANColumn]; }
+}
+- (void)refreshAvailability:(id)sender {
+    (void)sender;
+    [_worker refreshPresence];
+    [self retryLAN];
+}
+- (void)checkAvailability:(id)sender {
+    (void)sender;
+    if ([self canPerform:_cmd]) {
+        [_worker checkPresenceForKey:self.selected[@"key"]];
+        [self retryLAN];
+    }
+}
+- (void)presenceChanged {
+    if (self.closing || _roleEditing || !_book) return;
+    _presence = [_worker presenceSnapshot];
+    [self syncLAN];
+    [self reloadLANColumn];
+    NSInteger column = [_table columnWithIdentifier:@"Availability"];
+    if (column >= 0 && _rows.count)
+        [_table reloadDataForRowIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, _rows.count)]
+                          columnIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)column]];
 }
 - (void)activate {
     if (!_started) { _started = YES; [self reloadBook]; }
@@ -324,7 +458,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
  * book is closed (later suspensions queue behind the first one's close). */
 - (void)suspendForRoleEdit:(dispatch_block_t)ready {
     BOOL first = _suspensions++ == 0;
-    _roleEditing = YES; ++_ownerEpoch; ++_generation; _book = nil; [self render];
+    _roleEditing = YES; [self presenceWindowChanged:nil]; ++_ownerEpoch; ++_generation; _book = nil; [self render];
     if (_launch && _phase < MD_LAUNCH_CONNECTED) {
         [_launch close:nil]; _launch=nil; ++_launchGeneration; _launched=NO;
         [self showConnection:@"Unfinished connection cancelled before changing the client role." kind:MDStatusInfo];
@@ -336,15 +470,20 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
 }
 - (void)resumeAfterRoleEdit {
     if (!_suspensions || --_suspensions) return; /* another suspension is still outstanding */
-    _roleEditing=NO; ++_ownerEpoch;
+    _roleEditing=NO; [self presenceWindowChanged:nil]; ++_ownerEpoch;
     if (!self.closing && _started) [self reloadBook];
 }
 - (void)close:(dispatch_block_t)drained {
     atomic_store(&_closing, true);
+    [self presenceWindowChanged:nil];
+    [NSNotificationCenter.defaultCenter removeObserver:self];
     [NSNotificationCenter.defaultCenter removeObserver:self name:MDSecretRefusedNotification object:nil];
     MDHostsLaunch *launch = _launch;
     _launch = nil; _book = nil; _rows = nil; _lastOwner = nil; _lastOwnerHosts = nil;
     dispatch_group_t group = dispatch_group_create();
+    [self cancelRelayChecks];
+    dispatch_group_enter(group);
+    dispatch_group_notify(_checkGroup, dispatch_get_main_queue(), ^{ dispatch_group_leave(group); });
     if (launch) {
         dispatch_group_enter(group);
         [launch close:^{ dispatch_group_leave(group); }];
@@ -418,6 +557,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
         _lastOwnerHosts = names;
     }
     _book = book;
+    _presence = book ? [_worker presenceSnapshot] : nil;
     [self render];
 }
 /* Feedback for the last action: what happened, or what to do next. */
@@ -509,11 +649,14 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     }
 }
 - (void)render {
+    [self syncLAN];
+    _presenceControls.hidden = !_book.presenceEligible;
     NSString *status = _book.status ?: @"Opening the address book…";
     if (_roleEditing) status = @"Reloading the client role…";
     [_sync setText:status kind:[self syncKind]];
     [_relayStatus setText:status kind:[self syncKind]];
     _saveRelays.enabled = _relaysLoaded && !_roleEditing && !_busy && !self.closing;
+    _checkRelays.enabled = !self.closing;
     _review.enabled = [self can:@selector(reviewEntry:) sheet:NO];
     _scan.enabled = [self can:@selector(scanQR:) sheet:NO];
     _address.enabled = _route.enabled = !_roleEditing && !self.closing;
@@ -607,6 +750,26 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
         return cell;
     }
     if ([identifier isEqual:@"Name"]) return MDCell(table, @"NameCell", r[@"title"]);
+    if ([identifier isEqual:@"Availability"]) {
+        long long issued = [_presence[r[@"key"]] longLongValue];
+        long long elapsed = (long long)NSDate.date.timeIntervalSince1970 - issued;
+        NSString *status = @"Availability unknown";
+        if (issued && elapsed >= 0 && elapsed < MD_PRESENCE_REPLY_TTL)
+            status = elapsed < 60 ? @"Available, checked just now" :
+                [NSString stringWithFormat:@"Available, checked %lld min ago", elapsed / 60];
+        return MDCell(table, @"AvailabilityCell", status);
+    }
+    if ([identifier isEqual:@"LAN"]) {
+        const char *key = [r[@"key"] UTF8String];
+        uint64_t now = md_monotonic_ns();
+        BOOL seen = NO;
+        for (size_t i = 0; key && i < _lanObservationCount; ++i)
+            if (!strcmp(key, _lanObservations[i].key)) {
+                seen = md_presence_seen_on_lan(&_lanObservations[i], now, &_lan);
+                break;
+            }
+        return MDCell(table, @"LANCell", seen ? @MD_PRESENCE_SEEN_ON_LAN : @"");
+    }
     if ([identifier isEqual:@"Alias"]) return MDCell(table, @"AliasCell", [r[@"alias"] length] ? r[@"alias"] : @"—");
     if ([identifier isEqual:@"Tags"]) return MDCell(table, @"TagsCell", MDHostBoundText(r[@"tagText"], 512));
     NSString *when = @"Never";
@@ -642,6 +805,8 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     _saved.enabled = [self can:@selector(reviewSaved:) sheet:NO];
     _edit.enabled = [self can:@selector(edit:) sheet:NO];
     _copyKey.enabled = [self can:@selector(copyPublicKey:) sheet:NO];
+    _checkAvailability.hidden = !row || !_book || _book.presenceEligible;
+    _checkAvailability.enabled = [self can:@selector(checkAvailability:) sheet:NO];
     _details.hidden = !row;
     _noSelection.hidden = row != nil || !_rows.count;
     if (!row) return;
@@ -651,6 +816,66 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     _detailNotes.stringValue = [row[@"notes"] length] ? row[@"notes"] : @"None";
     _detailNotes.toolTip = [row[@"notes"] length] ? row[@"notes"] : nil;
     _detailNotes.textColor = [row[@"notes"] length] ? NSColor.labelColor : NSColor.secondaryLabelColor;
+}
+- (void)publicAnnouncementsForAuthor:(NSString *)author {
+    NSString *urls = _savedBootstrap ?: @"";
+    NSUInteger generation = _generation;
+    [self note:@"Checking public announcements…" kind:MDStatusWorking];
+    [self run:^id(MDHostsWorker *worker) {
+        (void)worker;
+        MdRelayPlan plan = {0};
+        BOOL valid = YES;
+        for (NSString *url in [urls componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]) {
+            if (url.length && !md_relay_plan_add(&plan, url.UTF8String, MD_RELAY_CONFIGURED)) { valid = NO; break; }
+        }
+        MdPublicHosts result = {0};
+        if (valid) md_host_announcement_browse(&plan, author.UTF8String, &result);
+        md_relay_plan_clear(&plan);
+        return [NSData dataWithBytes:&result length:sizeof(result)];
+    } done:^(NSData *data) {
+        [self note:nil kind:MDStatusNone];
+        [self render];
+        NSWindow *window = self.sheetWindow;
+        if (!window || window.attachedSheet || generation != self->_generation || data.length != sizeof(MdPublicHosts)) return;
+        MdPublicHosts result;
+        [data getBytes:&result length:sizeof(result)];
+        NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+        NSMutableString *list = [NSMutableString string];
+        for (size_t i = 0; i < result.count; ++i) {
+            const MdPublicHost *host = &result.hosts[i];
+            NSTimeInterval expires = host->created_at + MD_HOST_ANNOUNCEMENT_TTL;
+            if (expires <= now) continue;
+            NSString *stamp = [NSDateFormatter localizedStringFromDate:[NSDate dateWithTimeIntervalSince1970:expires]
+                                                           dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterMediumStyle];
+            [list appendFormat:@"%s\nExpires at %@\n\n",host->author,stamp];
+        }
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"Public Announcements";
+        alert.informativeText = !result.requested ? @"Configure address book relays to browse." :
+            result.complete < result.requested ? @"Some relays did not finish the query. Results may be incomplete." :
+            !list.length ? @"No unexpired announcement found on these relays. Host availability is unknown." :
+            @"These host accounts were publicly announced. An announcement does not confirm that a host is connectable.";
+        if (list.length) {
+            NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,460,200)];
+            scroll.hasVerticalScroller = YES;
+            NSTextView *text = [[NSTextView alloc] initWithFrame:scroll.bounds];
+            text.editable = NO; text.selectable = YES;
+            text.font = [NSFont monospacedSystemFontOfSize:NSFont.smallSystemFontSize weight:NSFontWeightRegular];
+            text.string = list;
+            scroll.documentView = text;
+            alert.accessoryView = scroll;
+        }
+        [alert addButtonWithTitle:@"Close"];
+        [alert beginSheetModalForWindow:window completionHandler:nil];
+    }];
+}
+- (void)browseAnnouncements:(id)sender {
+    (void)sender;
+    if ([self canPerform:_cmd]) [self publicAnnouncementsForAuthor:nil];
+}
+- (void)checkAnnouncement:(id)sender {
+    (void)sender;
+    if ([self canPerform:_cmd]) [self publicAnnouncementsForAuthor:self.selected[@"key"]];
 }
 /* Copy Public Key and Edit > Copy with a host selected put that host's npub
  * on the pasteboard; only ever in response to the user's command. */
@@ -711,7 +936,9 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     NSDictionary *row = self.selected;
     if (action == @selector(focusHostEntry:)) return open && !self.blocked; /* the Host field is hidden behind a first-run panel */
     if (action == @selector(focusSearch:) || action == @selector(editRelays:)) return !self.closing && !(checkSheet && self.sheetWindow.attachedSheet);
-    if (action == @selector(refresh:)) return idle;
+    if (action == @selector(refresh:) || action == @selector(browseAnnouncements:)) return idle;
+    if (action == @selector(checkAnnouncement:)) return idle && row != nil;
+    if (action == @selector(checkAvailability:)) return idle && row && _book && !_book.presenceEligible;
     if (action == @selector(reviewEntry:) || action == @selector(scanQR:)) return idle && !_launched && _book.canReviewKey;
     if (action == @selector(reviewSaved:)) return idle && !_launched && _book.canReviewKey && row &&
         [_book addressForKey:row[@"key"]] && (![row[@"alias"] length] || _book.canReview);
@@ -739,18 +966,72 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     _relayField.target = self; _relayField.action = @selector(saveRelays:);
     _directoryField = MDKeyField(@"Default", @"Private state folder");
     _saveRelays = MDButton(@"Save and Sync", self, @selector(saveRelays:));
+    _checkRelays = MDButton(@"Check Relays", self, @selector(checkRelays:));
+    _checkRelays.toolTip = @"Connect to each listed relay and read its relay information. Nothing is saved or published.";
+    _relayChecks = MDColumn(@[], MDItemSpacing);
+    _relayChecks.accessibilityLabel = @"Relay check results";
     _relayStatus = [MDStatusView new];
     _relayMessage = [MDStatusView new];
-    NSStackView *save = MDRow(@[_saveRelays]);
+    NSStackView *save = MDRow(@[_saveRelays, _checkRelays]);
     NSGridView *form = MDForm(@[@[@"Relays", _relayField],
         @[NSNull.null, MDNote(@"Separate several relays with spaces. Nothing is used unless you list it; ws:// addresses are unencrypted. Enter international hostnames in their xn-- form.")],
         @[@"State folder", _directoryField],
         @[NSNull.null, MDNote(@"Leave empty unless you keep a separate private cache.")],
-        @[NSNull.null, save], @[NSNull.null, _relayMessage], @[NSNull.null, _relayStatus]]);
+        @[NSNull.null, save], @[NSNull.null, _relayChecks], @[NSNull.null, _relayMessage], @[NSNull.null, _relayStatus]]);
     [_relayMessage setText:nil kind:MDStatusNone];
     _relayView = MDColumn(@[MDHeader(@"Address Book Relays"),
         MDNote(@"Your encrypted host list syncs through these bootstrap relays. The Linux Manager uses the same list."), form], MDRowSpacing);
     return _relayView;
+}
+/* Check Relays: each relay listed in the field (saved or not) is dialled and
+ * its NIP-11 document read by the shared core check, in parallel. Results
+ * use the same wording as the Linux Manager. Nothing is saved or published. */
+- (void)cancelRelayChecks {
+    for (NSValue *check in _runningChecks) md_relay_check_cancel(check.pointerValue);
+}
+- (void)checkRelays:(id)sender {
+    (void)sender;
+    if (self.closing) return;
+    [self cancelRelayChecks];
+    NSUInteger generation = ++_checkGeneration;
+    for (NSView *line in _relayChecks.arrangedSubviews.copy) [line removeFromSuperview];
+    NSMutableOrderedSet<NSString *> *urls = [NSMutableOrderedSet orderedSet];
+    for (NSString *token in [_relayField.stringValue componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet])
+        if (token.length && urls.count < MD_RELAY_TARGET_MAX) [urls addObject:token];
+    if (!urls.count) {
+        MDStatusView *line = [MDStatusView new];
+        [line setText:@"Add a relay to check it." kind:MDStatusInfo];
+        [_relayChecks addArrangedSubview:line];
+        return;
+    }
+    for (NSString *url in urls) {
+        MDStatusView *line = [MDStatusView new];
+        char pending[64];
+        [line setText:[NSString stringWithFormat:@"%@ — %@", url, @(md_relay_check_pending(url.UTF8String, true, pending, sizeof(pending)))]
+                 kind:MDStatusWorking];
+        [_relayChecks addArrangedSubview:line];
+        MdRelayCheck *check = md_relay_check_new();
+        if (!check) { [line setText:[url stringByAppendingString:@" — Not checked"] kind:MDStatusError]; continue; }
+        NSValue *handle = [NSValue valueWithPointer:check];
+        [_runningChecks addObject:handle];
+        dispatch_group_enter(_checkGroup);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
+            MdRelayCheckResult result;
+            md_relay_check_run(check, url.UTF8String, MD_RELAY_CHECK_TIMEOUT_MS, &result);
+            char text[256];
+            md_relay_check_describe(&result, text, sizeof(text));
+            NSString *summary = @(text);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self->_runningChecks removeObject:handle];
+                md_relay_check_free(check);
+                if (generation == self->_checkGeneration && !self.closing)
+                    [line setText:[NSString stringWithFormat:@"%@ — %@", url, summary]
+                             kind:result.reach == MD_RELAY_CHECK_REACHABLE ? MDStatusOK :
+                                  result.reach == MD_RELAY_CHECK_CANCELLED ? MDStatusNone : MDStatusError];
+                dispatch_group_leave(self->_checkGroup);
+            });
+        } });
+    }
 }
 /* The Relays page shows the persisted list every time it appears, whether
  * or not Hosts has been opened; Save stays off until it has loaded. */
@@ -844,6 +1125,16 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
         }];
     }];
 }
+- (void)openConnectionLink:(NSString *)uri {
+    if (!self.canNavigate || self.sheetWindow.attachedSheet) return;
+    const char *profile = md_identity_profile_input(uri.UTF8String, true);
+    if (!profile) { [self note:@"This is not a valid Metadesk connection link." kind:MDStatusError]; return; }
+    /* As with a paste, let the regular Review action resolve the identity. */
+    [self.sheetWindow makeFirstResponder:nil];
+    _route.stringValue = @"";
+    _address.stringValue = @(profile);
+    [self focusHostEntry:nil];
+}
 - (void)reviewEntry:(id)sender {
     (void)sender;
     if (![self canPerform:_cmd]) return;
@@ -860,11 +1151,11 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
         input = MDHostPublic;
     }
     if (input != MDHostPublic && input != MDHostName) {
-        [self note:@"Enter the host’s npub, nprofile, lowercase hex public key or NIP-05 name. An IP address goes in Route hint." kind:MDStatusError]; return;
+        [self note:@"Enter the host’s connection link, public key or NIP-05 name. An IP address goes in Route hint." kind:MDStatusError]; return;
     }
-    NSString *route = MDHostTrim(_route.stringValue);
+    NSString *route = fromImage ? @"" : MDHostTrim(_route.stringValue);
     if (!MDHostRouteValid(route)) { [self note:@"The route hint must be an IPv4 or IPv6 address, or empty." kind:MDStatusError]; return; }
-    if (fromImage) _address.stringValue = MDHostTrim(address);
+    if (fromImage) { _address.stringValue = address; _route.stringValue = @""; }
     [self resolve:address route:route];
 }
 - (void)scanQR:(id)sender {
@@ -1016,7 +1307,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
 }
 - (void)progress:(MdLaunchMessage)m key:(NSString *)key owner:(NSString *)owner generation:(NSUInteger)generation {
     if (self.closing || !_launch || generation != _launchGeneration) return;
-    if (m >= MD_LAUNCH_RELAY_AUTH) {
+    if (m >= MD_LAUNCH_RELAY_AUTH && m <= MD_LAUNCH_RELAY_REJECTED) {
         NSString *reason = MDHostLaunchDiagnostic(m);
         if (reason.length) {
             _diagnosticText = _diagnosticText.length ? [@[_diagnosticText, reason] componentsJoinedByString:@" "] : reason;
@@ -1025,18 +1316,21 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
         return;
     }
     NSString *phase = MDHostLaunchText(m, _phase);
-    if (m == MD_LAUNCH_CONNECTED || m == MD_LAUNCH_FAILED) {
+    if (m == MD_LAUNCH_CONNECTED || m == MD_LAUNCH_FAILED || md_managed_launch_signer_failed(m)) {
         MdRecentOutcome outcome = MDHostLaunchOutcome(m, _phase);
         dispatch_async(_queue, ^{ @autoreleasepool {
             if (!self.closing) { [self->_worker recordKey:key owner:owner outcome:outcome]; [self signalChanged]; }
         } });
     }
     MDStatusKind kind = MDStatusWorking;
-    if (m == MD_LAUNCH_CONNECTED) { _control.title = @"Disconnect"; _diagnosticText = nil; kind = MDStatusOK; }
-    else if (m >= MD_LAUNCH_FAILED) {
+    if (m == MD_LAUNCH_CONNECTED || m == MD_LAUNCH_RETRYING) {
+        _control.title = @"Disconnect"; _diagnosticText = nil;
+        kind = m == MD_LAUNCH_CONNECTED ? MDStatusOK : MDStatusWorking;
+    } else if (m >= MD_LAUNCH_FAILED) {
         _launched = NO; [_launch close:nil]; _launch = nil;
         if (m != MD_LAUNCH_FAILED) _diagnosticText = nil;
-        kind = m == MD_LAUNCH_FAILED ? MDStatusError : MDStatusInfo;
+        kind = m == MD_LAUNCH_FAILED || m == MD_LAUNCH_VERSION_MISMATCH ||
+            md_managed_launch_signer_failed(m) ? MDStatusError : MDStatusInfo;
     }
     [self showConnection:phase kind:kind];
     if (m <= MD_LAUNCH_CONNECTED) _phase = m;

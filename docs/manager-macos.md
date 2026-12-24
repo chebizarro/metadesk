@@ -53,6 +53,14 @@ signing, expect Keychain items to be tied to the exact Manager build that
 created them. After an update, macOS may prompt or refuse access, and pairings
 may need to be made again. These are expected behaviors, not tested results.
 
+Both packaged apps include a versioned certificate authority (CA) bundle at
+`Contents/Resources/cacert.pem` for secure relay WebSockets and HTTPS host
+lookup. The bundle is found relative to the app, not the working directory or
+build machine. If it is missing or unreadable, reinstall the app; TLS does not
+bypass verification. Developer executables outside an app use their default
+trust configuration. Desktop-stream TLS uses the host's certificate pin, not
+this bundle.
+
 Coverage is limited to fixture tests and an offline smoke of the packaged
 `dev.metadesk.Manager` executable. The smoke opens the real AppKit window and
 quits normally without exercising connections, signers, Keychain, host IPC,
@@ -81,6 +89,24 @@ Only unbundled development runs search beside the executable and then `PATH`. GL
 available when configuring, the suite also runs the GTK store against the
 same relay vectors and exchanges real files between both implementations.
 
+## FIPS preferences
+
+New connections without a direct IP route default to `daemon`. In the app
+bundle, FIPS settings are local to the `dev.metadesk.Manager` defaults domain;
+they are never synced with your hosts. To use an embedded node, quit the
+Manager, then set its mode and STUN servers:
+
+```sh
+defaults write dev.metadesk.Manager fipsMode -string embedded
+defaults write dev.metadesk.Manager fipsStunServers -array 'stun:stun.example:3478'
+```
+
+Replace the example with a server you intend to use. Or set `fipsConfig` to an
+absolute configuration file path and clear `fipsStunServers` with `-array`
+and no elements. Don't set both. `auto` also accepts either option, but lets
+you leave both empty. Switching back to `daemon` leaves the other settings
+stored but unused. Direct IP routes don't read these settings.
+
 ## Hosts
 
 1. Assign a client role in **Identity**, then open **Hosts** to load its encrypted
@@ -93,8 +119,15 @@ same relay vectors and exchanges real files between both implementations.
    and **Save and Sync** stays unavailable until it has loaded. Save writes
    exactly the validated list shown — an empty list is saved and nothing
    connects — and its confirmations and results appear in the Relays
-   section. View > Refresh is separate: it syncs the saved list and never
-   writes or offers to replace the file. Without relays, or while they are
+   section. **Check Relays** checks every relay in the field, saved or not,
+   with the same shared check and wording as the Linux Manager's **Check
+   Relay**: each relay gets one line saying whether it is reachable, with
+   neutral NIP-11 detail (sign-in, payment, restricted posting, NIP-40 for
+   host announcements), or why it can't be reached (name not found, refused,
+   network unreachable, secure connection failed, no answer in time, not a
+   relay). Checking saves nothing, publishes nothing and uses no signer; it is
+   cancelled when the window closes. View > Refresh is separate: it syncs the
+   saved list and never writes or offers to replace the file. Without relays, or while they are
    unreachable or catching up, Hosts shows any readable cached hosts and
    explains which actions can proceed. Both managers use the same per-user
    `$XDG_CONFIG_HOME/metadesk/manager-relays.ini` file (default `~/.config/metadesk`).
@@ -116,6 +149,8 @@ same relay vectors and exchanges real files between both implementations.
    verify the new key with the host and type its exact fingerprint to enable
    **Replace Key**. Review again before connecting. **Scan QR Code…** reads one QR code from
    a local image, accepts only a valid public `nprofile`, and sends it through the same review as typed text.
+   Opening or pasting a `metadesk://connect/<nprofile>` link also enters review.
+   See [host resolution](host-resolution.md#share-or-open-a-host-address).
    `nsec` and `ncryptsec` are cleared and refused, including when scanned. No
    camera or camera permission is used.
 3. Search saved hosts from the toolbar, filter by tag, or switch the list to
@@ -141,15 +176,23 @@ Version** or **Reapply My Edit**. Unknown schema and unreadable data are not
 treated as an empty book. Separate collections aren't atomic; review and retry any pending
 collections after partial acknowledgement.
 
-The separate video client reports launch phases and typed relay AUTH, CLOSED,
-and publication rejection outcomes. **Cancel Connection** stops an unfinished
-launch; **Disconnect** ends a connected session. Quitting the manager cancels
-an unfinished launch and leaves a connected video window running.
+The separate video client reports launch progress and relay failures.
+**Cancel Connection** stops an unfinished launch. If a connected stream drops,
+**Retrying** means the client is negotiating a new session. **Disconnect**
+stays available and stops retries. The Manager shows Connected again only after
+the host acknowledges a fresh bind. If the session ends, the Manager shows the
+reason when known, such as “The host removed access.” Quitting the Manager
+cancels an unfinished launch and leaves a handed-off video client running.
+If the Manager reports a version mismatch, reinstall the Manager and client
+together. See the [local launch protocol](stream-binding.md#local-manager-launch-protocol).
 
 ## This Computer and Access
 
 **Show Host QR Code** displays the saved host role's public `nprofile` and
-fingerprint. It does not contact the signer or check whether the host is running.
+fingerprint. From there you can copy a connection link. It does not contact
+the signer or check whether the host is running. For the optional
+[Private Availability and Public Announcement](host-management.md#private-availability)
+settings, connect to the local host first.
 
 When you open This Computer or Access, the manager connects to the saved host
 role's standard [management socket](host-management.md#endpoint-and-peer-trust)
@@ -188,7 +231,11 @@ review of exactly the request it announced, or nothing if that request has
 gone. Remembered clients load when the host connects; View > Refresh reloads
 them before editing with **Edit Access…**. **Revoke…**
 removes the grant and ends that client's admission. **Disconnect and Revoke…**
-uses the same host operation for the selected active client. A failed reply does not prove the grant is gone.
+uses the same host operation for the selected active client. The host blocks
+that client locally before attempting the relay update; local removal and
+unconfirmed relay removal are not the same result. Use **Allow Again** to
+choose a new nonzero grant for a locally blocked client. See
+[local removal](access.md#remove-access-on-this-host) for storage and relay failure behavior.
 
 A signed app may post an open-to-review notification only when already authorized.
 Notifications cannot approve and are withdrawn on expiry, cancellation and other

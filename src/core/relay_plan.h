@@ -5,6 +5,8 @@
 #include <stdint.h>
 
 typedef struct _NostrEvent NostrEvent;
+typedef struct NostrRelay NostrRelay;
+typedef struct _NostrSimplePool NostrSimplePool;
 
 typedef enum { MD_RELAY_CONFIGURED, MD_RELAY_NIP05, MD_RELAY_NPROFILE,
                MD_RELAY_NIP65, MD_RELAY_DM_LIST } MdRelaySource;
@@ -30,9 +32,12 @@ size_t md_relay_plan_union(const MdRelayPlan *plans, const unsigned *roles,
 /* Canonicalize, enforce WSS + public addresses for automatic sources, and
  * deduplicate. Explicitly configured URLs may be private or use WS. */
 bool md_relay_plan_add(MdRelayPlan *plan, const char *url, MdRelaySource source);
-/* Recheck immediately before pool admission. This is not the dial: DNS can
- * change between this check and nostrc's initial/reconnect resolution (md-dc2m). */
-bool md_relay_target_check(const MdRelayTarget *target, uint64_t deadline_ns);
+/* Construct a relay from a validated plan target. Automatic targets must
+ * re-resolve and pass public address admission on every dial. */
+NostrRelay *md_relay_target_new(const MdRelayTarget *target);
+/* Policy-bound persistent bridge relay, borrowed from the pool. The URL
+ * must not already be registered under different provenance. */
+NostrRelay *md_relay_session_register(NostrSimplePool *pool, const MdRelayTarget *target);
 void md_relay_plan_clear(MdRelayPlan *plan);
 const char *md_relay_source_name(MdRelaySource source);
 
@@ -46,6 +51,10 @@ MdRelayPlanStatus md_relay_plan_build(MdRelayPlan *out, MdRelayRole role,
 typedef enum { MD_RELAY_AUTH_UNKNOWN, MD_RELAY_AUTH_NOT_ADVERTISED,
                MD_RELAY_AUTH_REQUIRED } MdRelayAuth;
 MdRelayAuth md_relay_auth_from_json(const char *json);
-MdRelayAuth md_relay_probe_auth(const MdRelayTarget *target);
+bool md_relay_advertises_expiration(const MdRelayTarget *target, uint64_t deadline_ns,
+    bool (*cancelled)(void *), void *data);
+/* The NIP-11 HTTP(S) URL for a canonical ws:// or wss:// relay URL. */
+bool md_relay_information_url(const char *url, char *out, size_t size);
+MdRelayAuth md_relay_probe_auth_until(const MdRelayTarget *target, uint64_t deadline_ns);
 
 #endif

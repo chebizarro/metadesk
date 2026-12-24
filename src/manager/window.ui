@@ -2,6 +2,12 @@
 <interface>
   <requires lib="gtk" version="4.14"/>
   <requires lib="Adw" version="1.5"/>
+  <menu id="primary_menu">
+    <item>
+      <attribute name="label">_Preferences</attribute>
+      <attribute name="action">app.preferences</attribute>
+    </item>
+  </menu>
   <template class="MdManagerWindow" parent="AdwApplicationWindow">
     <property name="title">Metadesk</property>
     <property name="default-width">1000</property>
@@ -12,6 +18,7 @@
       <object class="AdwBreakpoint">
         <condition>max-width: 650sp</condition>
         <setter object="split" property="collapsed">True</setter>
+        <setter object="sidebar_menu" property="visible">True</setter>
       </object>
     </child>
     <property name="content">
@@ -25,7 +32,18 @@
                 <property name="title">Metadesk</property>
                 <property name="child">
                   <object class="AdwToolbarView">
-                    <child type="top"><object class="AdwHeaderBar"/></child>
+                    <child type="top">
+                      <object class="AdwHeaderBar">
+                        <child type="end">
+                          <object class="GtkMenuButton" id="sidebar_menu">
+                            <property name="visible">False</property>
+                            <property name="icon-name">open-menu-symbolic</property>
+                            <property name="menu-model">primary_menu</property>
+                            <property name="tooltip-text">Main Menu</property>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
                     <property name="content">
                       <object class="GtkScrolledWindow">
                         <property name="hscrollbar-policy">never</property>
@@ -49,6 +67,13 @@
                   <object class="AdwToolbarView">
                     <child type="top">
                       <object class="AdwHeaderBar">
+                        <child type="end">
+                          <object class="GtkMenuButton">
+                            <property name="icon-name">open-menu-symbolic</property>
+                            <property name="menu-model">primary_menu</property>
+                            <property name="tooltip-text">Main Menu</property>
+                          </object>
+                        </child>
                         <child type="end">
                           <object class="GtkButton" id="refresh">
                             <property name="icon-name">view-refresh-symbolic</property>
@@ -161,14 +186,14 @@
                                             <child>
                                               <object class="AdwPreferencesGroup">
                                                 <property name="title">Bootstrap Relays</property>
-                                                <property name="description">Choose relays explicitly. No public relay is selected automatically. These local settings are not yet used by the connection or discovery backend (md-2l87).</property>
+                                                <property name="description">The address book, host lookup, signer pairing and connections started from this window use only these relays. No public relay is selected automatically.</property>
                                                 <child><object class="GtkListBox" id="relay_list"><property name="selection-mode">none</property><style><class name="boxed-list"/></style></object></child>
                                               </object>
                                             </child>
                                             <child>
                                               <object class="AdwPreferencesGroup">
                                                 <property name="title">Add a Relay</property>
-                                                <property name="description">Prefer wss:// for encrypted transport. ws:// is unencrypted. Credentials and query parameters cannot be stored here. Saving a URL does not test connectivity.</property>
+                                                <property name="description">Prefer wss:// for encrypted transport. ws:// is unencrypted. Credentials and query parameters cannot be stored here. Saving does not check the relay; use Check Relay on a saved relay.</property>
                                                 <child><object class="AdwEntryRow" id="relay_url"><property name="title">Relay _URL</property><property name="use-underline">True</property></object></child>
                                                 <child><object class="GtkButton" id="add_relay"><property name="label">_Save Relay</property><property name="use-underline">True</property><property name="halign">end</property><property name="margin-top">8</property></object></child>
                                               </object>

@@ -8,6 +8,7 @@
 #ifndef MD_MCP_TOOLS_H
 #define MD_MCP_TOOLS_H
 
+#include "desktop_access.h"
 #include "mcp_server.h"
 #include "agent.h"
 #include "a11y_snapshot.h"
@@ -19,6 +20,9 @@ extern "C" {
 /* Context passed to all MCP tool handlers — holds the agent used to
  * execute actions. */
 typedef struct {
+    MdDesktopAccessStatus (*desktop_status)(void *data);
+    void *desktop_data;
+    MdDesktopAccessStatus desktop_access; /* optional startup accessibility status */
     MdA11ySnapshot *snapshot;   /* borrowed; shared MCP read snapshot */
     MdInput   *input;           /* borrowed; real input readiness gates actions */
     MdAgent   *agent;           /* agent handler for action dispatch   */

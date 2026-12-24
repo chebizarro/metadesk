@@ -3,6 +3,7 @@
  * Tests for session JSON serialization and state machine.
  */
 #include "session.h"
+#include "input_event.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -397,8 +398,9 @@ static void test_keepalive_timeout(void) {
 
     /* Timed out after keepalive * timeout_mult */
     uint64_t timeout = (uint64_t)s.keepalive_ms * MD_SESSION_KEEPALIVE_TIMEOUT_MULT;
-    MD_CHECK(!md_session_is_timed_out(&s, 1000 + timeout));
-    MD_CHECK(md_session_is_timed_out(&s, 1000 + timeout + 1));
+    MD_CHECK(timeout == 6000);
+    MD_CHECK(!md_session_is_timed_out(&s, 1000 + timeout - 1));
+    MD_CHECK(md_session_is_timed_out(&s, 1000 + timeout));
 
     /* Ping returns true when ACTIVE */
     MD_CHECK(md_session_on_ping(&s, 2000) == true);
@@ -623,6 +625,10 @@ static void test_session_reject(void) {
     sprintf(invalid, "%s{}", json);
     MD_CHECK(md_session_reject_from_json(invalid, &parsed) < 0);
     free(invalid); free(json);
+    strcpy(reject.reason, "busy");
+    json = md_session_reject_to_json(&reject);
+    MD_CHECK(json && !md_session_reject_from_json(json, &parsed) && !strcmp(parsed.reason, "busy"));
+    free(json);
     strcpy(reject.reason, "request_refused");
     json = md_session_reject_to_json(&reject);
     MD_CHECK(json && md_session_reject_from_json(json, &parsed) == 0); free(json);
@@ -716,7 +722,121 @@ static void test_fips_node_field(void) {
     }
 }
 
+static MdSessionGrantResult receive_grants(const char *json, bool live, MdSessionGrants *current) {
+    cJSON *root = cJSON_Parse(json);
+    MdSessionGrantResult result = md_session_grants_receive(root, live, "bound", current);
+    cJSON_Delete(root);
+    return result;
+}
+
+static void test_live_grants(void) {
+    MdSessionRequest req;
+    MdSessionAccept acc;
+    MD_CHECK(!md_session_request_from_json("{\"type\":\"session_request\"}", &req) && !req.live_grants);
+    MD_CHECK(!md_session_accept_from_json("{\"type\":\"session_accept\"}", &acc) && !acc.live_grants);
+    MD_CHECK(!md_session_request_from_json("{\"type\":\"session_request\",\"live_grants\":false}", &req) && !req.live_grants);
+    MD_CHECK(md_session_request_from_json("{\"type\":\"session_request\",\"live_grants\":1}", &req) < 0);
+    MD_CHECK(md_session_accept_from_json("{\"type\":\"session_accept\",\"live_grants\":true,\"live_grants\":false}", &acc) < 0);
+
+    MdSessionGrants current = {0, MD_CAP_VIDEO | MD_CAP_AGENT | MD_CAP_INPUT};
+    char *json = md_session_grants_json("bound", (MdSessionGrants){2, MD_CAP_VIDEO | MD_CAP_AGENT});
+    MD_CHECK(json && receive_grants(json, false, &current) == MD_GRANTS_INVALID);
+    MD_CHECK(json && receive_grants(json, true, &current) == MD_GRANTS_REDUCED);
+    MD_CHECK(json && receive_grants(json, true, &current) == MD_GRANTS_UNCHANGED);
+    free(json);
+    json = md_session_grants_json("bound", (MdSessionGrants){1, MD_CAP_VIDEO | MD_CAP_AGENT | MD_CAP_INPUT});
+    MD_CHECK(json && receive_grants(json, true, &current) == MD_GRANTS_UNCHANGED);
+    free(json);
+    json = md_session_grants_json("bound", (MdSessionGrants){2, MD_CAP_VIDEO});
+    MD_CHECK(json && receive_grants(json, true, &current) == MD_GRANTS_INVALID);
+    free(json);
+    json = md_session_grants_json("bound", (MdSessionGrants){3, MD_CAP_VIDEO | MD_CAP_INPUT});
+    MD_CHECK(json && receive_grants(json, true, &current) == MD_GRANTS_INVALID);
+    free(json);
+
+    const char *bad_revision[] = {"0", "-1", "1.25", "9007199254740992", "null", "\"3\"", "1e999"};
+    char invalid[256];
+    for (size_t i = 0; i < sizeof(bad_revision)/sizeof(*bad_revision); ++i) {
+        snprintf(invalid, sizeof(invalid), "{\"type\":\"session_grants\",\"v\":1,"
+                 "\"session_id\":\"bound\",\"revision\":%s,\"granted\":[\"video\"]}", bad_revision[i]);
+        MD_CHECK(receive_grants(invalid, true, &current) == MD_GRANTS_INVALID);
+    }
+    const char *bad_masks[] = {"[]", "[\"video\",\"video\"]", "[\"unknown\"]", "[\"agent\",\"video\"]"};
+    for (size_t i = 0; i < sizeof(bad_masks)/sizeof(*bad_masks); ++i) {
+        snprintf(invalid, sizeof(invalid), "{\"type\":\"session_grants\",\"v\":1,"
+                 "\"session_id\":\"bound\",\"revision\":3,\"granted\":%s}", bad_masks[i]);
+        MD_CHECK(receive_grants(invalid, true, &current) == MD_GRANTS_INVALID);
+    }
+    json = md_session_grants_json("bound", (MdSessionGrants){UINT64_C(9007199254740991), MD_CAP_VIDEO});
+    MD_CHECK(json && receive_grants(json, true, &current) == MD_GRANTS_REDUCED);
+    MD_CHECK(current.granted == MD_CAP_VIDEO && current.revision == UINT64_C(9007199254740991));
+    free(json);
+    json = md_session_end_json("other");
+    MD_CHECK(json && receive_grants(json, true, &current) == MD_GRANTS_INVALID);
+    free(json);
+    json = md_session_end_json("bound");
+    MD_CHECK(json && receive_grants(json, false, &current) == MD_GRANTS_INVALID);
+    MD_CHECK(json && receive_grants(json, true, &current) == MD_GRANTS_REVOKED);
+    free(json);
+}
+
+static void test_repeat_wire_extension(void) {
+    /* Preserve the old edge IDs and add a distinct kind in the same envelope. */
+    MD_CHECK(MD_INPUT_EV_KEY_DOWN == 8 && MD_INPUT_EV_KEY_UP == 9);
+    MD_CHECK(MD_INPUT_EV_KEY_REPEAT == 10 && md_input_event_is_edge(10));
+    uint8_t body[MD_INPUT_EVENT_MAX_LEN];
+    size_t n = md_input_event_pack(body, sizeof(body), MD_INPUT_EV_KEY_REPEAT,
+                                  0, 0, 0, "backspace", 9, 0, 0, 0);
+    uint8_t kind, detail;
+    int16_t x, y;
+    const char *key;
+    uint16_t len, w, h;
+    uint32_t seq;
+    MD_CHECK(n == 25 && body[0] == 10);
+    MD_CHECK(!md_input_event_unpack(body, n, &kind, &detail, &x, &y,
+                                    &key, &len, &w, &h, &seq));
+    MD_CHECK(kind == 10 && !detail && !x && !y && len == 9 &&
+             !memcmp(key, "backspace", len) && !w && !h && !seq);
+}
+
+static void test_input_edge_negotiation(void) {
+    /* Legacy means no offer/echo, not a changed bind or packet version. */
+    for (unsigned pair = 0; pair < 4; pair++) {
+        bool new_viewer = pair & 1, new_host = pair & 2;
+        MdSessionRequest req = {.capabilities = MD_CAP_INPUT, .input_edges = new_viewer};
+        MD_CHECK(!md_session_request_prepare(&req, 100, 10));
+        char *json = md_session_request_to_json(&req);
+        MdSessionRequest received;
+        MD_CHECK(json && !md_session_request_from_json(json, &received));
+        free(json);
+        MD_CHECK(received.input_edges == new_viewer);
+        MdSessionAccept acc = {.session_id = "test", .granted = MD_CAP_INPUT,
+                               .input_edges = new_host && received.input_edges};
+        strcpy(acc.request_id, received.request_id);
+        memset(acc.stream_token, 'a', 64);
+        json = md_session_accept_to_json(&acc);
+        MdSessionAccept answer;
+        MD_CHECK(json && !md_session_accept_from_json(json, &answer));
+        free(json);
+        MD_CHECK(md_session_accept_matches_request(&answer, &req, 100));
+        MD_CHECK(answer.input_edges == (new_host && new_viewer));
+        answer.input_edges = true;
+        MD_CHECK(md_session_accept_matches_request(&answer, &req, 100) == new_viewer);
+        req.capabilities |= MD_CAP_VIDEO;
+        answer.granted = MD_CAP_VIDEO;
+        MD_CHECK(!md_session_accept_matches_request(&answer, &req, 100));
+    }
+    MdSessionRequest req;
+    MdSessionAccept acc;
+    MD_CHECK(md_session_request_from_json("{\"type\":\"session_request\",\"input_edges\":1}", &req) < 0);
+    MD_CHECK(md_session_accept_from_json("{\"type\":\"session_accept\",\"input_edges\":true,"
+                                         "\"input_edges\":false}", &acc) < 0);
+}
+
 int main(void) {
+    test_input_edge_negotiation();
+    test_repeat_wire_extension();
+    test_live_grants();
     test_tls_signaling();
     test_fips_node_field();
     printf("test_session (JSON + state machine):\n");

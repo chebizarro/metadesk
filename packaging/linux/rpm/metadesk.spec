@@ -4,8 +4,8 @@
 %global _smp_build_ncpus 2
 %global _smp_mflags -j2
 %global _lto_cflags -flto=2 -ffat-lto-objects
-%global nostrc_revision 6f7a8d025768d497bef700fe55eea1c687dac328
-%global nostrc_fips_revision 0d990723e4448b36de175f4e317ad2b772ca161d
+%global nostrc_revision e61df5198abef58f079a22ff1e1b5b9971879eee
+%global nostrc_fips_revision e61df5198abef58f079a22ff1e1b5b9971879eee
 %global base_version 0.1.0
 # A release build passes its tag's suffix: --define "prerelease alpha.5".
 %bcond_with manager
@@ -82,6 +82,7 @@ export CFLAGS CXXFLAGS LDFLAGS
 ./packaging/linux/build-fipsnode.sh "$work/nostrc-fips" "$work/fipsnode-build" "$work/fipsnode-prefix"
 )
 export MD_FIPSNODE_PREFIX="$work/fipsnode-prefix"
+export MD_RELEASE_TAG="v%{base_version}%{?prerelease:-%{prerelease}}"
 ./packaging/linux/build.sh native "$PWD" "$work/nostrc" "$work/nostrc-static" "$work/native-build"
 ./packaging/linux/produce.py native "$PWD" "$work/native-build" "$work/nostrc" "$work/native-output" --keep-debug \
   --fipsnode-revision "%{nostrc_fips_revision}"

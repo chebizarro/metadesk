@@ -99,6 +99,8 @@ static const KeyMapEntry key_map[] = {
     { 0x0064, VK_RMENU    },  /* KEY_RIGHTALT  */
     { 0x007D, VK_LWIN     },  /* KEY_LEFTMETA  */
 
+    { 0x007E, VK_RWIN },
+
     /* Special keys */
     { 0x001C, VK_RETURN    },  /* KEY_ENTER     */
     { 0x000F, VK_TAB       },  /* KEY_TAB       */
@@ -152,6 +154,30 @@ static const KeyMapEntry key_map[] = {
     { 0x0034, VK_OEM_PERIOD },  /* KEY_DOT        .>  */
     { 0x0035, VK_OEM_2      },  /* KEY_SLASH      /?  */
 
+
+    /* Extended US keyboard */
+    { 0x0052, VK_NUMPAD0 },
+    { 0x004F, VK_NUMPAD1 },
+    { 0x0050, VK_NUMPAD2 },
+    { 0x0051, VK_NUMPAD3 },
+    { 0x004B, VK_NUMPAD4 },
+    { 0x004C, VK_NUMPAD5 },
+    { 0x004D, VK_NUMPAD6 },
+    { 0x0047, VK_NUMPAD7 },
+    { 0x0048, VK_NUMPAD8 },
+    { 0x0049, VK_NUMPAD9 },
+    { 0x0062, VK_DIVIDE },
+    { 0x0037, VK_MULTIPLY },
+    { 0x004A, VK_SUBTRACT },
+    { 0x004E, VK_ADD },
+    { 0x0053, VK_DECIMAL },
+    { 0x0060, VK_RETURN },
+    { 0x0045, VK_NUMLOCK },
+    { 0x0063, VK_SNAPSHOT },
+    { 0x0046, VK_SCROLL },
+    { 0x0077, VK_PAUSE },
+    { 0x007F, VK_APPS },
+
     { 0, 0 } /* sentinel */
 };
 
@@ -175,7 +201,8 @@ static bool is_extended_key(WORD vk) {
     case VK_HOME: case VK_END:
     case VK_PRIOR: case VK_NEXT:
     case VK_UP: case VK_DOWN: case VK_LEFT: case VK_RIGHT:
-    case VK_LWIN: case VK_RWIN:
+    case VK_LWIN: case VK_RWIN: case VK_APPS:
+    case VK_DIVIDE: case VK_NUMLOCK: case VK_SNAPSHOT:
         return true;
     default:
         return false;
@@ -287,10 +314,15 @@ static int si_key_event(MdInputCtx *ctx, uint32_t keysym, int pressed) {
     input.ki.wScan = (WORD)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
     input.ki.dwFlags = pressed ? 0 : KEYEVENTF_KEYUP;
 
-    if (is_extended_key(vk))
+    if (keysym == 0x0060 || is_extended_key(vk))
         input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
 
     return (SendInput(1, &input, sizeof(INPUT)) == 1) ? 0 : -1;
+}
+
+static int si_key_repeat(MdInputCtx *ctx, uint32_t keysym) {
+    /* Another key-down without a key-up gives WM_KEYDOWN previous-state=1. */
+    return si_key_event(ctx, keysym, 1);
 }
 
 static int si_type_text(MdInputCtx *ctx, const char *utf8) {
@@ -349,6 +381,7 @@ static const MdInputBackend sendinput_backend = {
     si_type_text,
     si_destroy,
     nullptr, /* is_ready: stateless, ctx->ready is set by init */
+    si_key_repeat,
 };
 
 extern "C"

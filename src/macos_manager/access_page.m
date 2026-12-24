@@ -77,6 +77,8 @@ static const uint32_t Caps[] = {MD_CAP_VIDEO, MD_CAP_AGENT, MD_CAP_INPUT, MD_CAP
     NSString *_selectedToken, *_selectedPeer;
     NSView *_requestsEmpty, *_clientsEmpty;
     NSTextField *_requestsEmptyTitle, *_requestsEmptyDetail, *_clientsEmptyTitle, *_clientsEmptyDetail;
+    NSSwitch *_announcement, *_presence;
+    NSTextField *_announcementStatus, *_presenceStatus;
     NSButton *_connect, *_recheck, *_kick, *_review, *_edit, *_revoke, *_kickRevoke;
     NSTimer *_clock;
     MDCapChooser *_chooser;
@@ -163,8 +165,24 @@ static NSTableView *AccessTable(id owner, NSString *label) {
     help.bezelStyle = NSBezelStyleHelpButton; help.accessibilityLabel = @"Metadesk Manager Help";
     _lifecycle = MDNote(@"Metadesk Manager doesn’t start or stop the host; Help explains how to run it yourself.");
     NSStackView *footer = MDRow(@[_lifecycle, help]); footer.alignment = NSLayoutAttributeCenterY;
+    _announcement = [NSSwitch new];
+    _announcement.target = self;
+    _announcement.action = @selector(toggleAnnouncement:);
+    _announcement.accessibilityLabel = @"Public Announcement";
+    _announcementStatus = MDNote(@"");
+    _presence = [NSSwitch new];
+    _presence.target = self;
+    _presence.action = @selector(toggleAnnouncement:);
+    _presence.accessibilityLabel = @"Private Availability";
+    _presenceStatus = MDNote(@"Private availability replies only to allowed clients. Relays can see recipient keys, timing, and approximate size.");
+    NSGridView *discovery = MDForm(@[@[@"Public Announcement", _announcement], @[@"Private Availability", _presence]]);
     NSStackView *stack = nil;
     NSView *page = MDPage(@[MDHeader(@"Local Host"), host, MDSeparator(),
+        MDHeader(@"Discovery"),
+        MDNote(@"Shares this host’s public account and approximate uptime on configured relays. Turning it off cannot erase copies; the announcement may appear until it expires."),
+        discovery, _announcementStatus,
+        _presenceStatus,
+        MDSeparator(),
         MDHeader(@"Permissions"),
         MDNote(@"The host needs these to share this Mac. Grant them to the host app in System Settings, not to Metadesk Manager. Checking doesn’t ask for permission or turn on sharing."),
         permissions, MDSeparator(), footer], &stack);
@@ -313,7 +331,7 @@ static NSString *DefaultDiscovery(NSString **hostKey) {
 
     _edit = MDButton(@"Edit Access…", self, @selector(edit:));
     _revoke = MDButton(@"Revoke…", self, @selector(revoke:));
-    _kickRevoke = MDButton(@"Disconnect and Revoke…", self, @selector(kickRevoke:));
+    _kickRevoke = MDButton(@"Revoke Current Client’s Access…", self, @selector(kickRevoke:));
     NSStackView *clientRow = MDRow(@[]); clientRow.alignment = NSLayoutAttributeCenterY;
     for (NSView *v in @[_edit, _revoke, _kickRevoke]) [clientRow addView:v inGravity:NSStackViewGravityTrailing];
     NSStackView *stack = nil;
@@ -421,7 +439,20 @@ static NSString *DefaultDiscovery(NSString **hostKey) {
                 sheet.accessory = MDColumn(@[center, MDDetails(@[@[@"Fingerprint", MDKeyValue(fingerprint ?: @"")]])], MDGroupSpacing);
             }
             [sheet addButton:@"Done" role:MDSheetDefault response:NSAlertFirstButtonReturn];
-            [sheet beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) { (void)response; }];
+            if (pixels) {
+                [sheet addButton:@"Copy Connection Link" role:MDSheetOther response:NSAlertSecondButtonReturn];
+                [sheet addButton:@"Copy Host Address" role:MDSheetOther response:NSAlertThirdButtonReturn];
+            }
+            [sheet beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
+                if (!profile || self->_closed) return;
+                NSString *prefix = response == NSAlertSecondButtonReturn ? @MD_HOST_LINK_PREFIX :
+                    response == NSAlertThirdButtonReturn ? @"nostr:" : nil;
+                if (prefix) {
+                    NSPasteboard *clipboard = NSPasteboard.generalPasteboard;
+                    [clipboard clearContents];
+                    [clipboard setString:[prefix stringByAppendingString:profile] forType:NSPasteboardTypeString];
+                }
+            }];
         });
     } });
 }
@@ -445,7 +476,10 @@ static NSString *DefaultDiscovery(NSString **hostKey) {
     _retry.hidden = _busy || _snapshot != nil || !_located || (_noHostRole && !_custom);
     _openIdentity.hidden = _busy || _snapshot != nil || !_noHostRole;
     NSString *access = _snapshot || _busy ? text : @"Not connected to the host on this Mac. Requests appear here once This Computer is connected.";
-    [_accessStatus setText:access kind:_snapshot || _busy ? kind : MDStatusInfo];
+    if ([_snapshot[@"local_deny_unreadable"] boolValue]) {
+        access = @"Remembered clients are blocked. Repair the host’s local access settings and restart the host.";
+        [_accessStatus setText:access kind:MDStatusWarning];
+    } else [_accessStatus setText:access kind:_snapshot || _busy ? kind : MDStatusInfo];
 }
 - (void)received:(NSString *)status snapshot:(NSDictionary *)s policy:(NSDictionary *)p permissions:(NSDictionary *)perms busy:(BOOL)busy {
     if (_closed) return;
@@ -492,6 +526,12 @@ static NSString *DefaultDiscovery(NSString **hostKey) {
     else if (_snapshot) [self permissions:nil];
     else [self reconnect:nil];
 }
+- (void)toggleAnnouncement:(NSSwitch *)sender {
+    NSDictionary *cmd = sender == _presence ? MDPrivatePresenceCommand(_snapshot, sender.state == NSControlStateValueOn) :
+        MDPublicAnnouncementCommand(_snapshot, sender.state == NSControlStateValueOn);
+    [self render];
+    if (cmd) [_link command:cmd];
+}
 - (void)permissions:(id)sender { (void)sender; [_link command:@{@"v":@1,@"method":@"host.permissions"}]; }
 - (void)refreshPolicy:(id)sender { (void)sender; [_link command:@{@"v":@1,@"method":@"access.list"}]; }
 - (void)settings:(MDPermissionKind)kind {
@@ -504,6 +544,7 @@ static NSString *DefaultDiscovery(NSString **hostKey) {
 - (NSDictionary *)client {
     NSInteger row = _clients.selectedRow;
     NSString *key = row >= 0 && (NSUInteger)row < _clientRows.count ? _clientRows[(NSUInteger)row][@"peer"] : nil;
+    for (NSDictionary *c in _snapshot[@"locally_denied"]) if ([key isEqual:c[@"peer"]]) return c;
     for (NSDictionary *c in _policy[@"clients"]) if ([key isEqual:c[@"peer"]]) return c;
     return nil;
 }
@@ -546,13 +587,37 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
     Permission(_ax, _permissions, @"accessibility", _snapshot != nil);
     _connect.enabled = !_busy; _endpoint.enabled = !_busy;
     _agent.textColor = _session.textColor = _snapshot ? NSColor.labelColor : NSColor.secondaryLabelColor;
+    BOOL announced = [h[@"public_announcement_enabled"] boolValue];
+    BOOL configurable = MDPublicAnnouncementCommand(_snapshot, announced) != nil;
+    BOOL unsaved = [h[@"public_announcement_status"] isEqual:@"off_unsaved"];
+    _announcement.state = (announced || unsaved) ? NSControlStateValueOn : NSControlStateValueOff;
+    _announcement.enabled = configurable && !_busy;
+    BOOL present = [h[@"private_presence_enabled"] boolValue];
+    BOOL presenceUnsaved = [h[@"private_presence_off_unsaved"] boolValue];
+    _presence.state = (present || presenceUnsaved) ? NSControlStateValueOn : NSControlStateValueOff;
+    _presenceStatus.stringValue = presenceUnsaved ? @"Stopped for this run. Switch off again to save the change." :
+        @"Private availability replies only to allowed clients. Relays can see recipient keys, timing, and approximate size.";
+    _presence.enabled = !_busy && MDPrivatePresenceCommand(_snapshot, present) != nil;
+    _announcementStatus.stringValue = !configurable ? @"Public announcement settings unavailable" :
+        unsaved ? @"Stopped for this run. Turning off was not saved; switch off again to retry." :
+        !announced ? @"Not announcing" : [h[@"public_announcement_status"] isEqual:@"published"] ?
+        @"Publicly announced — this does not grant access" : @"Enabled — no relay has confirmed this announcement";
     _recheck.enabled = _snapshot && !_busy; _kick.enabled = !_busy && MDKickCommand(_snapshot,s) != nil;
     MDSetRowHidden(_kick, !s);
 
     NSDictionary *selected = self.client;
     NSString *peer = selected[@"peer"] ?: _selectedPeer;
     NSMutableArray *clients = [NSMutableArray array];
+    NSMutableSet *denied = [NSMutableSet set];
+    for (NSDictionary *d in _snapshot[@"locally_denied"]) {
+        NSString *key = d[@"peer"];
+        [denied addObject:key];
+        [clients addObject:@{@"peer":key, @"fingerprint":MDHostFingerprint(key) ?: @"Invalid key",
+            @"npub":MDHostNpub(key) ?: @"Invalid key", @"access":[d[@"removal_unconfirmed"] boolValue] ?
+                @"Removed here; removal not confirmed on relays" : @"Local block remains on this host"}];
+    }
     if ([_policy[@"policy_available"] boolValue]) for (NSDictionary *c in _policy[@"clients"]) {
+        if ([denied containsObject:c[@"peer"]]) continue;
         uint32_t bits;
         BOOL known = ![c[@"review_required"] boolValue] && MDPolicyCaps(c[@"caps"], &bits);
         [clients addObject:@{@"peer":c[@"peer"] ?: @"", @"fingerprint":MDHostFingerprint(c[@"peer"]) ?: @"Invalid key",
@@ -606,9 +671,12 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
     NSDictionary *c = self.client;
     if (c) _selectedPeer = c[@"peer"];
     uint32_t bits;
-    BOOL editable = c && ![c[@"review_required"] boolValue] && MDPolicyCaps(c[@"caps"], &bits);
-    _edit.enabled = editable && !_busy; _revoke.enabled = c && !_busy;
-    _kickRevoke.enabled = c && !_busy && [self.session[@"peer"] isEqual:c[@"peer"]];
+    BOOL reallow = c[@"removal_unconfirmed"] != nil;
+    BOOL editable = reallow || (c && ![c[@"review_required"] boolValue] && MDPolicyCaps(c[@"caps"], &bits));
+    BOOL ready = !_busy && ![_snapshot[@"local_deny_unreadable"] boolValue] && [_policy[@"policy_available"] boolValue];
+    _edit.title = reallow ? @"Allow Again…" : @"Edit Access…";
+    _edit.enabled = editable && ready; _revoke.enabled = c && !reallow && ready;
+    _kickRevoke.enabled = _revoke.enabled && [self.session[@"peer"] isEqual:c[@"peer"]];
 }
 - (void)tableViewSelectionDidChange:(NSNotification *)note { (void)note; [self selection:nil]; }
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)table {
@@ -724,22 +792,24 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
     NSDictionary *c = self.client;
     NSDictionary *cmd = MDPolicyCommand(_snapshot,_policy,c,0,YES,kick ? self.session[@"session_id"] : nil);
     NSString *fingerprint = MDHostFingerprint(c[@"peer"]) ?: @"this client";
-    NSString *info = [NSString stringWithFormat:@"The client with fingerprint %@ loses its remembered access%@ and will need a new approval to connect. "
-        @"If the host doesn’t confirm, reload the list — a failed reply doesn’t prove the access is gone.",
-        fingerprint, kick ? @", its current session ends," : @""];
-    if (cmd) [self confirm:kick ? @"Disconnect and Revoke Access?" : @"Revoke Access?" info:info
-                    button:kick ? @"Disconnect and Revoke" : @"Revoke" window:self.accessView.window action:^{ [self->_link command:cmd]; }];
+    NSString *info = [NSString stringWithFormat:@"The client with fingerprint %@ loses its remembered access on this host immediately. "
+        @"The host also asks the relays to remove the remembered access. An Allow Once session must be disconnected separately.", fingerprint];
+    if (cmd) [self confirm:@"Revoke Access?" info:info
+                    button:@"Revoke" window:self.accessView.window action:^{ [self->_link command:cmd]; }];
 }
 - (void)revoke:(id)sender { (void)sender; [self remove:NO]; }
 - (void)kickRevoke:(id)sender { (void)sender; if (self.session) [self remove:YES]; }
 - (void)edit:(id)sender {
     (void)sender;
     NSDictionary *s = _snapshot, *p = _policy, *c = self.client;
-    uint32_t mask;
+    uint32_t mask = 0;
+    BOOL reallow = c[@"removal_unconfirmed"] != nil;
     NSWindow *window = self.accessView.window;
-    if (_closed || _busy || !window || window.attachedSheet || !MDPolicyCaps(c[@"caps"], &mask) || [c[@"review_required"] boolValue]) return;
-    MDSheet *sheet = [[MDSheet alloc] initWithTitle:@"Edit Remembered Access"
-        message:@"The client’s remembered access is replaced with exactly the permissions you check. It’s disconnected and must connect again."
+    if (_closed || !_edit.enabled || !window || window.attachedSheet ||
+        (!reallow && (!MDPolicyCaps(c[@"caps"], &mask) || [c[@"review_required"] boolValue]))) return;
+    MDSheet *sheet = [[MDSheet alloc] initWithTitle:reallow ? @"Allow This Client Again?" : @"Edit Remembered Access"
+        message:reallow ? @"Select the permissions to restore. This removes the local block and saves the selected permissions in the host’s private allowlist."
+                        : @"The client’s remembered access is replaced with exactly the permissions you check."
           width:520];
     MDCapChooser *chooser=[MDCapChooser new]; chooser.sheet = sheet;
     NSView *boxes = [chooser viewWithAllowed:MD_HOST_ACCESS_CAPS initial:mask];
@@ -747,7 +817,14 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
                                 @[@"Public key", MDKeyValue(MDHostNpub(c[@"peer"]) ?: @"Invalid key")], @[@"Allow", boxes]]);
     sheet.accessory = form;
     [sheet addButton:@"Cancel" role:MDSheetCancel response:NSAlertFirstButtonReturn];
-    [sheet addButton:@"Save Access" role:MDSheetDefault response:NSAlertSecondButtonReturn];
+    [sheet addButton:reallow ? @"Allow Again" : @"Save Access" role:reallow ? MDSheetAction : MDSheetDefault response:NSAlertSecondButtonReturn];
+    if (reallow) {
+        __weak MDCapChooser *form = chooser;
+        chooser.update = ^{
+            [form.sheet buttonWithResponse:NSAlertSecondButtonReturn].enabled = form.selected != 0;
+        };
+        chooser.update();
+    }
     NSUInteger epoch = _linkEpoch;
     _decision = sheet.window;
     [sheet beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {

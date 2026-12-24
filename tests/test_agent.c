@@ -757,9 +757,17 @@ static int test_initial_tree_does_not_block_video(void) {
     for (int compact = 0; compact < 2; compact++) {
         BlockedTree state = { .mu = PTHREAD_MUTEX_INITIALIZER,
                               .cv = PTHREAD_COND_INITIALIZER };
-        MdA11yCtx a11y = { .vtable = &backend, .backend_data = &state };
+        MdA11yCtx a11y = { .vtable = &backend, .backend_data = &state,
+                            .snapshot_mu = PTHREAD_MUTEX_INITIALIZER };
         MdAgentConfig cfg = { .a11y = &a11y,
             .tree_format = compact ? MD_TREE_FORMAT_COMPACT : MD_TREE_FORMAT_JSON };
+        if (!compact) {
+            int old_walks = 1;
+            MdA11yCtx old = {.backend_data = &old_walks};
+            MdA11yNode *previous = NULL;
+            MD_CHECK(!agent_fake_tree(&old, &previous));
+            md_a11y_set_snapshot(&a11y, previous);
+        }
         MdAgent *agent = md_agent_create(&cfg);
         MdAgentTreeJob *job = md_agent_tree_start(agent);
         MD_CHECK(job);
@@ -784,7 +792,18 @@ static int test_initial_tree_does_not_block_video(void) {
         tree = md_agent_tree_finish(job);
         MD_CHECK(tree && strstr(tree, "btn1") && strstr(tree, "Before"));
         free(tree);
+        if (!compact) {
+            /* This worker was joined/discarded, not published. The incoming
+             * connection must not patch either the discarded tree or the
+             * previous connection's snapshot. */
+            int count = -1;
+            MdA11yDelta *delta = md_a11y_diff(&a11y, &count);
+            MD_CHECK(!delta && count == 0);
+            md_a11y_delta_free(delta, count);
+            md_a11y_set_snapshot(&a11y, NULL);
+        }
         md_agent_destroy(agent);
+        pthread_mutex_destroy(&a11y.snapshot_mu);
         pthread_cond_destroy(&state.cv);
         pthread_mutex_destroy(&state.mu);
     }

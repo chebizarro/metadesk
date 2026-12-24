@@ -143,7 +143,10 @@ def inside(host, client, bunker, root):
         assert connected.wait(45), "".join(logs["host2"] + logs["client2"])
         assert hp.poll() is None and cp.poll() is None, logs
         assert any("client #1 connected" in line for line in logs["host2"]), logs
-        assert any("ignoring session request from relay history" in line for line in logs["host2"]), logs["host2"]
+        # live_only_dms drops history in the bridge before the host callback.
+        # The fresh bind above must still succeed with that history on the relay.
+        assert not any("ignoring session request from relay history" in line
+                       for line in logs["host2"]), logs["host2"]
         assert any("ignoring session_accept not answering the current request" in line
                    for line in logs["client2"]), logs["client2"]
         print("PASS: second negotiation on the same retaining relay; replayed request/acceptance ignored (md-6ns)")

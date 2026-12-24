@@ -191,6 +191,34 @@ typedef enum {
 
 const char *md_nostr_dm_result_name(MdNostrDmResult result);
 
+/* Borrowed only during an ACL transaction. grant reads the exact winner,
+ * independent of transport readiness. Callbacks may acquire an access lock;
+ * they must not call bridge APIs or perform I/O. */
+typedef struct {
+    uint64_t version;
+    bool loaded;
+    bool local_change; /* Reproject the overlay without changing the remote version. */
+    uint32_t (*grant)(const void *policy, const char *peer);
+    const void *policy;
+} MdNostrAclView;
+typedef void (*MdNostrAclVisit)(const MdNostrAclView *, void *);
+
+int md_nostr_with_host_acl(MdNostr *n, MdNostrAclVisit visit, void *data);
+
+typedef struct MdLocalDeny MdLocalDeny;
+typedef enum {
+    MD_LOCAL_DENY_OK, MD_LOCAL_DENY_CONFLICT, MD_LOCAL_DENY_UNAVAILABLE,
+    MD_LOCAL_DENY_LIMIT, MD_LOCAL_DENY_IO, MD_LOCAL_DENY_UNREADABLE
+} MdLocalDenyResult;
+/* The fence runs under allowlist_mu and may only check the access revision. */
+MdLocalDenyResult md_nostr_local_revoke(MdNostr *, const char *peer, const uint64_t *version,
+                                      bool (*fence)(void *), void *);
+/* Call only after a successful explicit nonzero access.set. */
+MdLocalDenyResult md_nostr_local_reallow(MdNostr *, const char *peer);
+bool md_nostr_local_deny_snapshot(MdNostr *, MdLocalDeny *);
+int md_nostr_allowlist_add_committed(MdNostr *n, const char *peer, const char *caps,
+                                     MdNostrAclVisit commit, void *data);
+
 /* Callback table registered at creation time */
 typedef struct {
     MdNostrDmCallback              on_dm;              /* incoming session DMs     */
@@ -201,15 +229,48 @@ typedef struct {
     void (*on_dm_error)(MdNostrDmResult result, void *userdata);
     MdNostrOwnerRevokedCallback on_owner_revoked;
     void *owner_userdata;
+    /* Host only; once for each applied winner, before releasing allowlist_mu. */
+    MdNostrAclVisit on_acl_winner;
+    void *acl_userdata;
     /* Terminal DM inbox refusal; URL and reason are borrowed for this call. */
     void (*on_dm_relay_unavailable)(const char *url, const char *reason, void *userdata);
     /* Optional signaling diagnostics for every CLOSED, including AUTH recovery. */
     void (*on_dm_relay_closed)(const char *reason, void *userdata);
+    /* Routed client inbox changed/drained; recovered means EOSE after a fault.
+     * This notification must not call bridge APIs. */
+    void (*on_client_inbox_change)(bool recovered, void *userdata);
+    /* After every started EVENT route settles. This callback must not call
+     * bridge APIs: the publish batch is still held under the work lock. */
+    void (*on_client_request_result)(const char *request_id, bool ok, void *userdata);
     /* Management-only connection changes and wire OK diagnostics. */
     void (*on_document_route)(void *userdata);
     void (*on_document_ok)(const char *relay, const char *id, bool ok, const char *reason, void *userdata);
     void *document_userdata;
+    /* Presence has its own subscription and worker. The host predicate
+     * returns its supported mask, or zero (e.g. wrong pinned client). */
+    uint32_t (*presence_host_caps)(const char *peer, void *);
+    const char *(*presence_host_node)(void *); /* borrowed, immutable own node npub or NULL */
+    void (*presence_reply)(const char *peer, const char *nonce, int64_t issued,
+                           const char *fips_node, void *);
+    void (*presence_boundary)(bool refresh, void *);
+    bool (*presence_accepting)(void *);
+    /* Manual client only: defer listening, and return a retained signer
+     * context only while an explicit check can still receive its reply. */
+    MdSignerCancel *(*presence_check_context)(void *);
+    void *presence_userdata;
 } MdNostrCallbacks;
+
+/* Open the manual client subscription once, from the controller worker. */
+bool md_nostr_presence_listen(MdNostr *);
+/* Explicit refresh/check only. Never called from automatic presence work. */
+void md_nostr_presence_reconnect_now(MdNostr *);
+bool md_nostr_presence_ready(MdNostr *);
+CancelContextResult md_nostr_publish_context(MdNostr *);
+bool md_nostr_presence_query(MdNostr *, const char *peer, const char *nonce, GoContext *,
+    const MdSignerCancel *,
+    bool (*current)(void *), bool (*wait_reply)(void *, uint64_t deadline_ns), void *);
+bool md_nostr_presence_enabled(MdNostr *, uint64_t *revision, bool *off_unsaved);
+const char *md_nostr_presence_set(MdNostr *, uint64_t revision, bool enabled);
 
 /* ── Lifecycle ────────────────────────────────────────────────
  * Create sets up the relay pool, connects to all relays, and
@@ -292,15 +353,35 @@ void md_nostr_set_test_hook(MdNostr *n,
  */
 
 /* Send a session request to host_pubkey_hex. Returns 0 on publish success. */
+/* Client-only: schedule signing and independently checked EVENT fan-out.
+ * Zero means queued, not published. The bridge owns the signer job. */
+int md_nostr_start_client_request(MdNostr *n, const char *host_pubkey_hex,
+    const char *json, const char *request_id, uint64_t deadline_ns);
+/* Fence subsequent EVENT dispatch. True means it may have reached the host. */
+bool md_nostr_finish_client_request(MdNostr *n, const char *request_id);
+/* Best-effort cancel: check publication within the separate cleanup budget. */
+int md_nostr_send_client_cancel_until(MdNostr *n, const char *host_pubkey_hex,
+    const char *request_id, uint64_t deadline_ns);
+bool md_nostr_client_routes_failed(MdNostr *n, bool publish_rejected);
+
 int md_nostr_send_session_request(MdNostr *n, const char *host_pubkey_hex,
                                   const char *json_payload);
 
 /* Best-effort cancellation of an exact pending session-v1 request. */
 int md_nostr_send_session_cancel(MdNostr *, const char *host_pubkey_hex, const char *request_id);
 
-/* Send a session accept to client_pubkey_hex. Returns 0 on publish success. */
+/* Configured-only response (e.g. an explicit attended Deny, which does not
+ * authorize discovering or dialing the sender's inbox). */
 int md_nostr_send_session_accept(MdNostr *n, const char *client_pubkey_hex,
                                  const char *json_payload);
+/* Reply to an admitted request, or a policy-eligible, rate-limited busy
+ * request. Caller owns admission; never call on receipt of an unvetted DM.
+ * One positive relay OK is success; other routes continue independently
+ * within the request's Unix-second correlation window. */
+enum { MD_SESSION_REPLY_UNAVAILABLE = -1, MD_SESSION_REPLY_SIGNING = -2,
+       MD_SESSION_REPLY_RELAY = -3, MD_SESSION_REPLY_EXPIRED = -4 };
+int md_nostr_send_session_reply(MdNostr *n, const char *peer, const char *json,
+                                int64_t expires_at);
 
 /* ── Access control (NIP-51 allowlists) ───────────────────────
  * The host maintains a kind:30000 addressable event (NIP-51 list)
@@ -387,9 +468,9 @@ int md_nostr_allowlist_migrate(MdNostr *n, const MdAllowlistEntry *confirmed, si
  * Empty history succeeds with *entries=NULL and *count=0. Caller frees entries.
  * No deadline is interpreted as successful history completion. */
 int md_nostr_allowlist_snapshot(MdNostr *n, MdAllowlistEntry **entries, size_t *count);
-/* Management compare-and-edit: coherent policy version; -2 means stale base.
- * NULL caps removes; non-NULL canonical caps replaces exactly. Same private
- * writer, positive-OK and unchanged-base fences as the CLI. */
+/* Management compare-and-edit: -2 means the base was stale before publish
+ * or the acknowledged event was superseded. NULL caps removes; non-NULL
+ * canonical caps replaces exactly. Same private writer and OK gate as the CLI. */
 int md_nostr_allowlist_snapshot_version(MdNostr *n, MdAllowlistEntry **entries,
                                       size_t *count, uint64_t *version);
 int md_nostr_allowlist_edit_version(MdNostr *n, const char *pk, const char *caps,
@@ -426,6 +507,14 @@ int md_nostr_sign_event_json(MdSigner *signer, NostrEvent *ev,
  * without going through the kind-specific helpers above.
  */
 int md_nostr_publish_signed_json(MdNostr *n, const char *signed_event_json);
+
+/* Host bridge with explicitly configured URLs only. True requires positive OK.
+ * Child cancellation is scoped to one announcement without stopping the bridge. */
+bool md_nostr_announcement_enabled(MdNostr *n);
+bool md_nostr_set_announcement_enabled(MdNostr *n, bool enabled);
+void md_nostr_announcement_wake(MdNostr *n);
+bool md_nostr_publish_host_announcement(MdNostr *n, GoContext *cancel,
+    const MdSignerCancel *signer_cancel, size_t *cursor);
 
 /* ── Key utilities (delegates to nostrc) ──────────────────── */
 

@@ -1,6 +1,7 @@
 {
   "dmg": {
     "cjson": "c859b25da02955fef659d658b8f324b5cde87be3",
+    "curl": "fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174",
     "glib": "edf473b4f5ee70a31d2410622ee605dc4a2c8c46dbc0ec53c9abbaf3960232fd",
     "jansson": "dbb5fb3636e155fccfce4cd215de752779bd6971",
     "libb2": "53626fddce753c454a3fea581cbbc7fe9bbcf0bc70416d48fdbbf5d87ef6c72e",
@@ -8,7 +9,7 @@
     "libwebsockets": "5f39aa483715b813f4d85a692fcb361b5d8d0c1b",
     "libyaml": "2c891fc7a770e8ba2fec34fc6b545c672beb37e6",
     "libyuv": "0ec9f68d82634f6f3414aaaf780e03f9edf002b3",
-    "nostrc": "6f7a8d025768d497bef700fe55eea1c687dac328",
+    "nostrc": "e61df5198abef58f079a22ff1e1b5b9971879eee",
     "nsync": "5b420ef6b16532a4fad4be1fde8e483b6b7bd8f4",
     "openssl": "603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a",
     "pcre2": "53c156e1ba416a20da8e65395daa132da0d80e76910424caca3fcdae7831d384",
@@ -24,7 +25,7 @@
     "libwebsockets": "4415e84c095857629863804e941b9e1c2e9347ef",
     "libyaml": "2c891fc7a770e8ba2fec34fc6b545c672beb37e6",
     "libyuv": "0ec9f68d82634f6f3414aaaf780e03f9edf002b3",
-    "nostrc": "6f7a8d025768d497bef700fe55eea1c687dac328",
+    "nostrc": "e61df5198abef58f079a22ff1e1b5b9971879eee",
     "nsync": "5b420ef6b16532a4fad4be1fde8e483b6b7bd8f4",
     "onevpl": "c45b5d786bf7cdabbe49ff1bab78693ad78feb78",
     "sdl2": "5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165",

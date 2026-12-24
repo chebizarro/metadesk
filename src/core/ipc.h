@@ -124,6 +124,29 @@ bool md_ipc_is_connected(const MdIpcConn *conn);
 /* Close and destroy an IPC connection. */
 void md_ipc_close(MdIpcConn *conn);
 
+#ifdef _WIN32
+#include <windows.h>
+
+/* Owner-only local pipe primitives. All I/O takes an absolute GetTickCount64
+ * deadline (UINT64_MAX = unbounded), and drains pending completion on cancel.
+ * For a read, 0 means the optional wake event fired or the deadline elapsed;
+ * -1 means stop/EOF/error. A successful positive-length read returns bytes. */
+#define MD_IPC_LOCAL_PIPE_PREFIX "\\\\.\\pipe\\"
+#define MD_IPC_LOCAL_PIPE_PATH_MAX 257
+bool md_ipc_local_pipe_path(const char *path);
+HANDLE md_ipc_owner_pipe(const char *path, DWORD instances, bool first);
+bool md_ipc_pipe_client_is_owner(HANDLE pipe);
+HANDLE md_ipc_open_owner_pipe(const char *path, uint64_t deadline);
+/* 1 = connected; 0 = client left before accept (disconnect and retry);
+ * -1 = cancelled or terminal failure. */
+int md_ipc_pipe_accept(HANDLE pipe, HANDLE event, HANDLE stop);
+int md_ipc_pipe_read(HANDLE pipe, HANDLE event, HANDLE stop, HANDLE wake,
+                    uint64_t deadline, void *buf, DWORD len);
+int md_ipc_pipe_write(HANDLE pipe, HANDLE event, HANDLE stop,
+                     uint64_t deadline, const void *buf, DWORD len);
+PTOKEN_USER md_ipc_process_user(HANDLE process);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

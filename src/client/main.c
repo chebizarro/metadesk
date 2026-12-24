@@ -18,11 +18,14 @@
 #include "fips_embed.h"
 #include "session.h"
 #include <openssl/crypto.h>
+#include <openssl/rand.h>
+#include "attempt.h"
 #include "packet.h"
 #include "stream.h"
 #include "decode.h"
 #include "render.h"
 #include "video_geometry.h"
+#include "log.h"
 #include "rates.h"
 #include "signer.h"
 #include "nostr.h"
@@ -30,8 +33,10 @@
 #include "ui.h"
 #include "packet.h"
 #include "input_event.h"
+#include "viewer_input.h"
 #include "md_socket.h"
 #include "md_time.h"
+#include "windows_ca.h"
 #include "managed_launch.h"
 #include "managed_store.h"
 #include <jansson.h>
@@ -58,6 +63,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
+
+#define MD_LOG_TAG "client"
 
 static atomic_int g_running = 1;
 static GoChannel *g_shutdown_ch;
@@ -139,9 +146,25 @@ static pthread_t launch_thread;
 static pthread_mutex_t launch_mu = PTHREAD_MUTEX_INITIALIZER;
 static bool launch_active, launch_cancelled, launch_cancel_reported, launch_thread_started;
 static atomic_bool launch_finished;
+static MdLaunchMessage launch_failure = MD_LAUNCH_FAILED;
 
 static void launch_status(MdLaunchMessage msg) {
     if (launch_fd >= 0 && !launch_finished) md_managed_launch_message_write(launch_fd, msg);
+}
+
+/* The main thread sends this outcome during finalization, after checking
+ * whether a Manager cancel already won. */
+static void launch_account_failure(int rc) {
+    switch (rc) {
+    case MD_SIGNER_ERR_NIP46_RELAY_START: launch_failure = MD_LAUNCH_SIGNER_RELAY_START; break;
+    case MD_SIGNER_ERR_NIP46_UNVERIFIED: launch_failure = MD_LAUNCH_SIGNER_UNVERIFIED; break;
+    case MD_SIGNER_ERR_NIP46_UNANSWERED: launch_failure = MD_LAUNCH_SIGNER_UNANSWERED; break;
+    case MD_SIGNER_ERR_NIP46_REFUSED: launch_failure = MD_LAUNCH_SIGNER_REFUSED; break;
+    case MD_SIGNER_ERR_NIP46_NO_OK: launch_failure = MD_LAUNCH_SIGNER_NO_OK; break;
+    case MD_SIGNER_ERR_NIP46_REJECTED: launch_failure = MD_LAUNCH_SIGNER_RELAY_REJECTED; break;
+    case MD_SIGNER_ERR_KEY_CHANGED: launch_failure = MD_LAUNCH_SIGNER_KEY_CHANGED; break;
+    default: break;
+    }
 }
 
 static void *watch_launch(void *unused) {
@@ -173,12 +196,25 @@ static bool launch_handoff(void) {
     return active;
 }
 
+static void launch_recovery_status(MdLaunchMessage msg) {
+    pthread_mutex_lock(&launch_mu);
+    if (launch_active && !launch_cancelled && g_running) launch_status(msg);
+    pthread_mutex_unlock(&launch_mu);
+}
+
 /* The manager tracks the host it launched, not later overlay connections. */
-static void launch_end_handoff(void) {
+static void launch_end_handoff(MdClientEndReason reason) {
     pthread_mutex_lock(&launch_mu);
     if (!launch_finished && launch_active) {
         launch_finished = true;
-        md_managed_launch_message_write(launch_fd, MD_LAUNCH_ENDED);
+        MdLaunchMessage msg = MD_LAUNCH_ENDED;
+        switch (reason) {
+            case MD_CLIENT_END_REVOKED: msg = MD_LAUNCH_REVOKED; break;
+            case MD_CLIENT_END_REFUSED: msg = MD_LAUNCH_REFUSED; break;
+            case MD_CLIENT_END_FIPS_UNAVAILABLE: msg = MD_LAUNCH_FIPS_UNAVAILABLE; break;
+            case MD_CLIENT_END_NONE: break;
+        }
+        md_managed_launch_message_write(launch_fd, msg);
     }
     pthread_mutex_unlock(&launch_mu);
 }
@@ -206,7 +242,9 @@ static bool launch_open(const char *arg, MdManagedLaunch *launch) {
 }
 #else
 #define launch_status(msg) ((void)0)
-#define launch_end_handoff() ((void)0)
+#define launch_account_failure(rc) ((void)0)
+#define launch_recovery_status(msg) ((void)0)
+#define launch_end_handoff(reason) ((void)0)
 #endif
 
 /* ── State ───────────────────────────────────────────────────── */
@@ -255,10 +293,22 @@ typedef struct {
     char          tls_cert_sha256[65]; /* authenticated DM pin, never an address-derived identity */
     char          host_fips_node[MD_SESSION_FIPS_NODE_MAX]; /* host's embedded node, from the same DM */
     char          stream_token[65];       /* ephemeral DM-only proof    */
-    atomic_uint   granted_caps;       /* from session_accept DM          */
+    atomic_uint   granted_caps;       /* initial acceptance, then receive/UI owner */
+    bool live_grants;
+    bool input_edges;
+    MdViewerInput viewer_input;
+    uint64_t grant_revision;
     MdTreeFormat  accepted_tree_format; /* confirmed tree format          */
+    uint64_t      request_started_ms; /* under g_negotiation_mu */
+    int64_t       startup_until;
     atomic_int    session_accepted;   /* 1 accepted, -1 refused; under mutex */
-    int64_t        request_started_us; /* conservative token lifetime anchor */
+    uint64_t       answer_deadline_ms, route_deadline_ms; /* g_negotiation_mu */
+    bool           publish_rejected, pending_reconnect; /* g_negotiation_mu */
+    bool           has_bound;           /* client/session owner */
+    atomic_uint    inbox_recoveries;
+    uint32_t       retry_upper_ms;
+    unsigned       seen_recoveries;
+    bool           recovery_wake_used;
     GoChannel      *session_ch;       /* signaled on session accepted    */
     MdAccountWatch *owner_watch;      /* also guards direct-IP sessions  */
     MdAccountBinding *owner;          /* borrowed from startup until drain */
@@ -279,8 +329,8 @@ typedef struct {
     MdStream      *binding_stream;    /* borrowed under g_connect_mu */
     GoChannel     *cancel_ch;          /* closed by UI, drained before unref */
     bool           paused;            /* explicit disconnect, not process quit */
-    int            reconnecting;      /* unexpected disconnect recovery  */
-    uint32_t       reconnect_delay_ms; /* next retry delay for overlay     */
+    MdClientRecovery recovery;         /* state for UI / future launch reporting */
+    atomic_uint    reconnect_delay_ms; /* next retry delay for overlay     */
     _Atomic(const char *) connection_status; /* transient user-facing detail     */
 } ClientCtx;
 
@@ -325,7 +375,13 @@ static void client_owner_revoked(void *data) {
 /* Guards pending_req/request_pending and the accepted_* fields between the
  * DM worker and the negotiating thread. */
 static pthread_mutex_t g_negotiation_mu = PTHREAD_MUTEX_INITIALIZER;
+enum { CLIENT_NEGOTIATION_BUSY = -2, CLIENT_NEGOTIATION_REFUSED = -3,
+       CLIENT_NEGOTIATION_RELAY_FAILED = -4, CLIENT_NEGOTIATION_LEGACY_REFUSED = -5 };
 static pthread_mutex_t g_connect_mu = PTHREAD_MUTEX_INITIALIZER;
+
+#ifndef MD_CLIENT_CLOCK_MS
+#define MD_CLIENT_CLOCK_MS() ((uint64_t)md_now_ms())
+#endif
 
 static void on_session_dm(const char *sender_pubkey_hex, const char *content,
                           const MdNostrDmInfo *info, void *userdata) {
@@ -333,6 +389,7 @@ static void on_session_dm(const char *sender_pubkey_hex, const char *content,
     if (!ctx || !content || !sender_pubkey_hex || !info || !client_owner_current(ctx))
         return;
 
+    uint64_t received = MD_CLIENT_CLOCK_MS();
     /* Verify the DM came from the expected host */
     if (ctx->expected_host_pk[0] != '\0' &&
         strcmp(sender_pubkey_hex, ctx->expected_host_pk) != 0) {
@@ -344,14 +401,40 @@ static void on_session_dm(const char *sender_pubkey_hex, const char *content,
         return;
     }
 
+    MdSessionPending pending;
+    if (md_session_pending_from_json(content, &pending) == 0) {
+        pthread_mutex_lock(&g_negotiation_mu);
+        bool matched = info->live && ctx->expected_host_pk[0] && ctx->request_pending &&
+            !ctx->session_accepted && !ctx->startup_until && received < ctx->answer_deadline_ms &&
+            md_session_pending_matches(&pending, &ctx->pending_req, info->rumor_created_at);
+        if (matched) {
+            ctx->startup_until = pending.startup_until;
+            ctx->answer_deadline_ms = ctx->request_started_ms +
+                (uint64_t)(pending.startup_until - ctx->pending_req.issued_at) * 1000;
+            ctx->connection_status = "Waiting for approval on the host (or for capture to become ready)";
+        }
+        pthread_mutex_unlock(&g_negotiation_mu);
+        if (matched) {
+            fprintf(stderr, "client: waiting for approval on the host or capture startup\n");
+            if (ctx->session_ch) go_channel_try_send(ctx->session_ch, (void *)(uintptr_t)1);
+        }
+        return;
+    }
+
     MdSessionReject reject;
     if (md_session_reject_from_json(content, &reject) == 0) {
         pthread_mutex_lock(&g_negotiation_mu);
         bool matched = ctx->request_pending && !ctx->session_accepted &&
+            received < ctx->answer_deadline_ms &&
+            md_session_reply_in_window(&ctx->pending_req, ctx->startup_until, reject.startup_until, info->rumor_created_at) &&
             md_session_reject_matches_request(&reject, &ctx->pending_req,
                                                info->rumor_created_at);
         if (matched) {
-            ctx->session_accepted = -1;
+            if (!strcmp(reject.reason, "busy")) ctx->session_accepted = CLIENT_NEGOTIATION_BUSY;
+            else if (ctx->pending_reconnect && !strcmp(reject.reason, "request_refused"))
+                /* An older host can use this for an old session still occupying its slot. */
+                ctx->session_accepted = CLIENT_NEGOTIATION_LEGACY_REFUSED;
+            else ctx->session_accepted = CLIENT_NEGOTIATION_REFUSED;
             ctx->request_pending = 0;
             ctx->connection_status = md_session_reject_message(&reject);
         }
@@ -370,7 +453,9 @@ static void on_session_dm(const char *sender_pubkey_hex, const char *content,
      * Relay history (NIP-59 timestamps defeat `since`) replays acceptances
      * for earlier requests and sessions; they are ignored, idempotently. */
     pthread_mutex_lock(&g_negotiation_mu);
-    bool matched = ctx->request_pending && !ctx->session_accepted &&
+    uint64_t route_deadline = md_client_route_deadline(ctx->answer_deadline_ms, received);
+    bool matched = ctx->request_pending && !ctx->session_accepted && route_deadline &&
+        md_session_reply_in_window(&ctx->pending_req, ctx->startup_until, acc.startup_until, info->rumor_created_at) &&
         md_session_accept_matches_request(&acc, &ctx->pending_req,
                                           info->rumor_created_at);
     if (matched && !acc.tls_cert_sha256[0]) {
@@ -398,8 +483,12 @@ static void on_session_dm(const char *sender_pubkey_hex, const char *content,
         memcpy(ctx->stream_token, acc.stream_token, sizeof(ctx->stream_token));
         snprintf(ctx->accepted_session_id, sizeof(ctx->accepted_session_id),
                  "%s", acc.session_id);
+        ctx->live_grants = acc.live_grants;
+        ctx->input_edges = acc.input_edges;
         ctx->granted_caps = acc.granted;
         ctx->accepted_tree_format = acc.tree_format;
+        ctx->route_deadline_ms = route_deadline;
+        ctx->connection_status = NULL;
         ctx->session_accepted = 1;
         ctx->request_pending = 0;
     }
@@ -414,6 +503,24 @@ static void on_session_dm(const char *sender_pubkey_hex, const char *content,
                 acc.request_id[0] ? "..." : "", info->live ? "live" : "history");
     }
     OPENSSL_cleanse(acc.stream_token, sizeof(acc.stream_token));
+}
+
+static void on_client_inbox_change(bool recovered, void *data) {
+    ClientCtx *ctx = data;
+    if (recovered) atomic_fetch_add(&ctx->inbox_recoveries, 1);
+    go_channel_try_send(ctx->session_ch, (void *)(uintptr_t)1);
+}
+
+/* An ACK is evidence about publication only; it cannot change either deadline. */
+static void on_client_request_result(const char *id, bool ok, void *data) {
+    if (ok) return;
+    ClientCtx *ctx = data;
+    pthread_mutex_lock(&g_negotiation_mu);
+    bool matched = ctx->request_pending && !ctx->session_accepted &&
+        MD_CLIENT_CLOCK_MS() < ctx->answer_deadline_ms && !strcmp(id, ctx->pending_req.request_id);
+    if (matched) ctx->publish_rejected = true;
+    pthread_mutex_unlock(&g_negotiation_mu);
+    if (matched) go_channel_try_send(ctx->session_ch, (void *)(uintptr_t)1);
 }
 
 static void on_dm_relay_unavailable(const char *url, const char *reason, void *data) {
@@ -570,9 +677,14 @@ static void reset_session_accept_state(ClientCtx *ctx) {
     ctx->accepted_session_id[0] = '\0';
     OPENSSL_cleanse(ctx->stream_token, sizeof(ctx->stream_token));
     ctx->granted_caps = 0;
+    ctx->live_grants = false;
+    ctx->input_edges = false;
+    ctx->grant_revision = 0;
     ctx->accepted_tree_format = MD_TREE_FORMAT_COMPACT;
     ctx->session_accepted = 0;
-    ctx->connection_status = NULL;
+    ctx->answer_deadline_ms = ctx->route_deadline_ms = ctx->request_started_ms = 0;
+    ctx->startup_until = 0;
+    ctx->publish_rejected = ctx->pending_reconnect = false;
 }
 
 static int negotiate_session(MdNostr *nostr, ClientCtx *ctx,
@@ -588,6 +700,9 @@ static int negotiate_session(MdNostr *nostr, ClientCtx *ctx,
             (ctx->clipboard_requested ? MD_CAP_CLIPBOARD : 0),
         .tree_format = MD_TREE_FORMAT_COMPACT,
         .clipboard_directions=ctx->clipboard_requested,
+        .live_grants = true,
+        .input_edges = true,
+        .startup_wait = true,
         .quality = ctx->requested_quality, .quality_present = true,
     };
     strcpy(req.output,ctx->requested_output);
@@ -603,16 +718,13 @@ static int negotiate_session(MdNostr *nostr, ClientCtx *ctx,
 
     /* A fresh id per negotiation (including reconnects); its authenticated
      * validity window is this client's own wait for the answer. */
-    uint64_t wait_ms = (uint64_t)timeout_ms * 2;
-    uint64_t lifetime_s = (wait_ms + 999) / 1000;
-    if (lifetime_s > MD_SESSION_REQUEST_MAX_LIFETIME_S)
-        lifetime_s = MD_SESSION_REQUEST_MAX_LIFETIME_S;
+    uint32_t wait_ms = md_client_answer_budget(timeout_ms);
+    uint32_t lifetime_s = (wait_ms + 999) / 1000;
     if (md_session_request_prepare(&req, (int64_t)time(NULL), (uint32_t)lifetime_s) != 0) {
         fprintf(stderr, "ERROR: failed to generate session request id\n");
         return -1;
     }
 
-    ctx->request_started_us = now_us();
     char *req_json = md_session_request_to_json(&req);
     if (!req_json) {
         fprintf(stderr, "ERROR: failed to serialize session request\n");
@@ -622,19 +734,18 @@ static int negotiate_session(MdNostr *nostr, ClientCtx *ctx,
     /* Arm correlation before publishing: the answer may arrive first. */
     pthread_mutex_lock(&g_negotiation_mu);
     reset_session_accept_state(ctx);
+    ctx->connection_status = NULL;
     ctx->pending_req = req;
+    ctx->pending_reconnect = ctx->has_bound;
     ctx->request_pending = 1;
+    ctx->request_started_ms = MD_CLIENT_CLOCK_MS();
+    uint64_t deadline = ctx->answer_deadline_ms = ctx->request_started_ms + wait_ms;
     pthread_mutex_unlock(&g_negotiation_mu);
 
     printf("client: sending session request DM (request_id=%.8s...)...\n", req.request_id);
-    if (md_nostr_send_session_request(nostr, host_pubkey_hex, req_json) != 0) {
-        fprintf(stderr, "ERROR: failed to send session request\n");
-        free(req_json);
-        pthread_mutex_lock(&g_negotiation_mu);
-        reset_session_accept_state(ctx);
-        pthread_mutex_unlock(&g_negotiation_mu);
-        return -1;
-    }
+    if (md_nostr_start_client_request(nostr, host_pubkey_hex, req_json, req.request_id,
+                                      deadline * 1000000ULL))
+        on_client_request_result(req.request_id, false, ctx);
     free(req_json);
 
     /* Event-driven wait on the accept channel. A wakeup can be stale (an
@@ -645,32 +756,46 @@ static int negotiate_session(MdNostr *nostr, ClientCtx *ctx,
         { .op = GO_SELECT_RECEIVE, .chan = g_shutdown_ch, .recv_buf = &dummy },
         { .op = GO_SELECT_RECEIVE, .chan = ctx->cancel_ch, .recv_buf = &dummy },
     };
-    int64_t deadline_us = now_us() + (int64_t)wait_ms * 1000;
-    int accepted = 0;
+    int accepted;
     for (;;) {
         pthread_mutex_lock(&g_negotiation_mu);
-        accepted = ctx->session_accepted;
+        bool publish_rejected = ctx->publish_rejected;
         pthread_mutex_unlock(&g_negotiation_mu);
-        int64_t left_us = deadline_us - now_us();
-        if (accepted || left_us <= 0 || !client_owner_current(ctx))
-            break;
-        go_select_timeout(cases, ctx->cancel_ch ? 3 : (g_shutdown_ch ? 2 : 1), (uint64_t)(left_us + 999) / 1000);
+        bool routes_failed = md_nostr_client_routes_failed(nostr, publish_rejected);
+        pthread_mutex_lock(&g_negotiation_mu);
+        uint32_t left = md_client_budget_left(ctx->answer_deadline_ms, MD_CLIENT_CLOCK_MS(), UINT32_MAX);
+        if (routes_failed && !ctx->session_accepted && !ctx->startup_until) {
+            ctx->session_accepted = CLIENT_NEGOTIATION_RELAY_FAILED;
+            ctx->connection_status = publish_rejected ? "Session request publication failed on all routes" :
+                "All session inbox routes refused";
+        }
+        accepted = ctx->session_accepted;
+        bool done = accepted || !left || !client_owner_current(ctx);
+        if (done) {
+            ctx->request_pending = 0;
+            if (!accepted && !left)
+                ctx->connection_status = ctx->startup_until ?
+                    "Host startup expired while waiting for local approval or capture" :
+                    "Host did not answer before the request expired (unreachable or not yet approved)";
+        }
+        pthread_mutex_unlock(&g_negotiation_mu);
+        if (done) break;
+        go_select_timeout(cases, 3, left);
     }
-    pthread_mutex_lock(&g_negotiation_mu);
-    ctx->request_pending = 0; /* late answers to this request are ignored */
-    accepted = ctx->session_accepted;
-    pthread_mutex_unlock(&g_negotiation_mu);
+    if (!md_nostr_finish_client_request(nostr, req.request_id))
+        ctx->pending_req.request_id[0] = '\0';
 
     if (!client_owner_current(ctx)) {
         fprintf(stderr, "client: session negotiation cancelled\n");
         return -1;
     }
     if (accepted < 0) {
-        fprintf(stderr, "ERROR: %s\n", ctx->connection_status);
-        return -1;
+        fprintf(stderr, "client: %s\n", ctx->connection_status);
+        if (accepted == CLIENT_NEGOTIATION_REFUSED) ctx->recovery.end_reason = MD_CLIENT_END_REFUSED;
+        return accepted;
     }
     if (!accepted) {
-        fprintf(stderr, "ERROR: timed out waiting for session accept\n");
+        fprintf(stderr, "ERROR: timed out waiting for session accept: %s\n", ctx->connection_status);
         if (ctx->monitor_control || ctx->clipboard_requested)
             fprintf(stderr,"  Requested monitor/clipboard capabilities require an updated host and explicit grants.\n");
         return -1;
@@ -685,9 +810,10 @@ static int send_session_info(MdStream *stream, ClientCtx *ctx) {
     if (!stream || !ctx || !client_owner_current(ctx))
         return -1;
 
-    int64_t token_left_ms = (ctx->request_started_us +
-        (int64_t)MD_SESSION_TOKEN_LIFETIME_MS * 1000 - now_us()) / 1000;
-    if (token_left_ms <= 0) return -1;
+    uint64_t now = md_now_ms();
+    uint32_t budget = md_client_budget_left(ctx->route_deadline_ms, now, MD_SESSION_BIND_TIMEOUT_MS);
+    if (!budget) return -1;
+    uint64_t bind_deadline = now + budget;
     MdSessionAccept acc = { .tree_format = ctx->accepted_tree_format };
     strncpy(acc.session_id, ctx->accepted_session_id, sizeof(acc.session_id) - 1);
     acc.granted = ctx->granted_caps;
@@ -701,9 +827,11 @@ static int send_session_info(MdStream *stream, ClientCtx *ctx) {
     if (!client_owner_current(ctx)) {
         OPENSSL_cleanse(info_json, strlen(info_json)); free(info_json); return -1;
     }
-    int ret = md_stream_send(stream, MD_PKT_SESSION_INFO, 0,
-                             (const uint8_t *)info_json,
-                             (uint32_t)strlen(info_json));
+    uint64_t write_deadline = (uint64_t)md_now_ms() + MD_STREAM_WRITE_STALL_MS;
+    if (write_deadline > bind_deadline) write_deadline = bind_deadline;
+    int ret = md_stream_send_until(stream, MD_PKT_SESSION_INFO, 0,
+                                   (const uint8_t *)info_json,
+                                   (uint32_t)strlen(info_json), write_deadline);
     OPENSSL_cleanse(info_json, strlen(info_json));
     free(info_json);
     OPENSSL_cleanse(ctx->stream_token, sizeof(ctx->stream_token));
@@ -712,11 +840,9 @@ static int send_session_info(MdStream *stream, ClientCtx *ctx) {
     /* Do not declare this client active on a successful send alone. */
     MdPacketHeader hdr;
     uint8_t *payload = NULL;
-    token_left_ms = (ctx->request_started_us +
-        (int64_t)MD_SESSION_TOKEN_LIFETIME_MS * 1000 - now_us()) / 1000;
-    if (token_left_ms <= 0 || !client_owner_current(ctx)) return -1;
-    ret = md_stream_recv(stream, &hdr, &payload,
-        token_left_ms < MD_SESSION_BIND_TIMEOUT_MS ? (uint32_t)token_left_ms : MD_SESSION_BIND_TIMEOUT_MS);
+    budget = md_client_budget_left(bind_deadline, md_now_ms(), MD_SESSION_BIND_TIMEOUT_MS);
+    if (!budget || !client_owner_current(ctx)) return -1;
+    ret = md_stream_recv(stream, &hdr, &payload, budget);
     if (ret != 0) return -1;
     bool valid = hdr.type == MD_PKT_SESSION_INFO && hdr.payload_len > 0 &&
         hdr.payload_len <= MD_SESSION_JSON_MAX &&
@@ -735,8 +861,7 @@ static int send_session_info(MdStream *stream, ClientCtx *ctx) {
             (!ack.quality_present || !memcmp(&ack.quality,&ctx->effective_quality,sizeof(ack.quality))) && !ack.stream_token[0];
     }
     free(payload);
-    return valid && client_owner_current(ctx) && now_us() < ctx->request_started_us +
-        (int64_t)MD_SESSION_TOKEN_LIFETIME_MS * 1000 ? 0 : -1;
+    return valid && client_owner_current(ctx) && (uint64_t)md_now_ms() < bind_deadline ? 0 : -1;
 }
 
 static void cancel_client_connect(ClientCtx *ctx) {
@@ -752,7 +877,7 @@ static void cancel_client_connect(ClientCtx *ctx) {
     pthread_mutex_unlock(&g_connect_mu);
 }
 
-static int bind_client_stream(MdStream *stream, ClientCtx *ctx) {
+static int bind_client_stream(MdStream *stream, ClientCtx *ctx, const MdStreamTlsConfig *tls) {
     pthread_mutex_lock(&g_connect_mu);
     if (!client_owner_current(ctx)) {
         pthread_mutex_unlock(&g_connect_mu);
@@ -761,11 +886,44 @@ static int bind_client_stream(MdStream *stream, ClientCtx *ctx) {
     }
     ctx->binding_stream = stream;
     pthread_mutex_unlock(&g_connect_mu);
-    int rc = send_session_info(stream, ctx);
+    int rc = 0;
+    if (tls) {
+        uint32_t budget = md_client_budget_left(ctx->route_deadline_ms, md_now_ms(), MD_CLIENT_ROUTE_MS);
+        if (!budget || md_stream_start_tls(stream, budget, tls) != 0) {
+            fprintf(stderr, "ERROR: pinned TLS 1.3 failed; no token sent, no plaintext fallback\n");
+            rc = -1;
+        }
+    }
+    if (!rc) {
+        ctx->phase = MD_CLIENT_BINDING;
+        launch_status(MD_LAUNCH_BIND);
+        rc = send_session_info(stream, ctx);
+    }
     pthread_mutex_lock(&g_connect_mu);
+    /* Cancellation publishes its flag before it takes this mutex. A failed
+     * worker may win the mutex, so it must close before withdrawing the
+     * candidate rather than leaving a stream the canceller cannot find. */
+    if (rc || !client_owner_current(ctx)) {
+        md_stream_close(stream);
+        rc = -1;
+    }
     ctx->binding_stream = NULL;
     pthread_mutex_unlock(&g_connect_mu);
     return rc;
+}
+
+static uint32_t retry_uniform(uint32_t n) {
+    uint32_t r;
+    uint32_t floor = (uint32_t)(0u - n) % n;
+    do {
+        if (RAND_bytes((unsigned char *)&r, sizeof(r)) != 1) return n / 2;
+    } while (r < floor);
+    return r % n;
+}
+
+static uint32_t next_retry(ClientCtx *ctx) {
+    if (!ctx->retry_upper_ms) ctx->retry_upper_ms = MD_CLIENT_RETRY_FIRST_MS;
+    return md_client_retry_delay(&ctx->retry_upper_ms, retry_uniform);
 }
 
 static int wait_client_backoff(ClientCtx *ctx, uint32_t delay_ms) {
@@ -784,32 +942,28 @@ static int wait_client_backoff(ClientCtx *ctx, uint32_t delay_ms) {
     return -1;
 }
 
+static MdStream *dial_tcp_session(const char *host, uint16_t port, bool fips, ClientCtx *ctx);
+
 /* No readiness-event command exists in the FIPS control protocol. Use actual
  * dial outcomes and fresh control snapshots, with cancellable exponential
  * retry backoff, never a sleep-based path gate or a new session request. */
 static MdStream *dial_fips_session(const char *npub, const char *control,
-                                   uint16_t port, uint32_t timeout_ms,
-                                   ClientCtx *ctx) {
-    int64_t deadline = ctx->request_started_us +
-        (int64_t)MD_SESSION_TOKEN_LIFETIME_MS * 1000;
+                                   uint16_t port, ClientCtx *ctx) {
+    uint64_t deadline = ctx->route_deadline_ms;
     uint32_t backoff = 100;
+    MdFipsPeerReadiness ready = {0};
+    MdFipsPeerReadinessState state = MD_FIPS_PEER_CONVERGING;
     while (client_owner_current(ctx)) {
-        int64_t left_ms = (deadline - now_us()) / 1000;
-        if (left_ms <= 0) break;
-        uint32_t budget = (uint32_t)left_ms;
-        if (budget > 1000) budget = 1000;
-        if (timeout_ms && budget > timeout_ms) budget = timeout_ms;
-        MdFipsPeerReadiness ready;
-        MdFipsPeerReadinessState state = md_fips_control_check_peer_ready(
-            control, npub, budget, &ready);
+        uint32_t budget = md_client_budget_left(deadline, md_now_ms(), MD_CLIENT_DIAL_MS);
+        if (!budget) break;
+        state = md_fips_control_check_peer_ready(control, npub, budget, &ready);
         if (!client_owner_current(ctx)) break;
-        left_ms = (deadline - now_us()) / 1000;
-        if (left_ms <= 0) break;
-        if (budget > (uint32_t)left_ms) budget = (uint32_t)left_ms;
+        budget = md_client_budget_left(deadline, md_now_ms(), MD_CLIENT_DIAL_MS);
+        if (!budget) break;
         if (state == MD_FIPS_PEER_READY) {
-            MdStream *stream = md_stream_connect_fips(npub, port, budget);
+            MdStream *stream = dial_tcp_session(npub, port, true, ctx);
             if (stream) {
-                if (now_us() < deadline && client_owner_current(ctx)) return stream;
+                if ((uint64_t)md_now_ms() < deadline && client_owner_current(ctx)) return stream;
                 md_stream_destroy(stream);
                 break;
             }
@@ -817,12 +971,12 @@ static MdStream *dial_fips_session(const char *npub, const char *control,
                    ready.control_result != MD_FIPS_CONTROL_DAEMON_UNAVAILABLE) {
             break; /* malformed/unsupported control state is not transient */
         }
-        left_ms = (deadline - now_us()) / 1000;
-        if (left_ms <= 0) break;
-        uint32_t delay = backoff < (uint32_t)left_ms ? backoff : (uint32_t)left_ms;
-        if (wait_client_backoff(ctx, delay) != 0) break;
+        uint32_t delay = md_client_budget_left(deadline, md_now_ms(), backoff);
+        if (!delay || wait_client_backoff(ctx, delay) != 0) break;
         if (backoff < 2000) backoff = backoff * 2 > 2000 ? 2000 : backoff * 2;
     }
+    if (state == MD_FIPS_PEER_NOT_FOUND && client_owner_current(ctx))
+        print_fips_setup_guidance("client", npub, &ready);
     return NULL;
 }
 
@@ -830,28 +984,23 @@ static MdStream *dial_fips_session(const char *npub, const char *control,
  * know that peer beforehand: the dial itself makes the mesh look it up, so
  * dial first and let the node's own events, not a timer, say when a failed
  * route is worth retrying. A refusal on a usable route is a real dial
- * failure and backs off like the daemon path. Bounded by the token's life. */
-static MdStream *dial_embed_session(const char *node_npub, uint16_t port,
-                                    uint32_t timeout_ms, ClientCtx *ctx) {
-    int64_t deadline = ctx->request_started_us +
-        (int64_t)MD_SESSION_TOKEN_LIFETIME_MS * 1000;
+ * failure and backs off like the daemon path. Bounded by the route deadline. */
+static MdStream *dial_embed_session(const char *node_npub, uint16_t port, ClientCtx *ctx) {
+    uint64_t deadline = ctx->route_deadline_ms;
     uint32_t backoff = 100;
     while (client_owner_current(ctx)) {
-        int64_t left_ms = (deadline - now_us()) / 1000;
-        if (left_ms <= 0) break;
-        uint32_t budget = left_ms > 1000 ? 1000 : (uint32_t)left_ms;
-        if (timeout_ms && budget > timeout_ms) budget = timeout_ms;
+        uint32_t budget = md_client_budget_left(deadline, md_now_ms(), MD_CLIENT_DIAL_MS);
+        if (!budget) break;
         MdStream *stream = md_fips_embed_connect(g_fips_node, node_npub, port, budget);
         if (stream) {
-            if (now_us() < deadline && client_owner_current(ctx)) return stream;
+            if ((uint64_t)md_now_ms() < deadline && client_owner_current(ctx)) return stream;
             md_stream_destroy(stream);
             break;
         }
         if (errno == EINVAL || errno == ENETDOWN || errno == ECANCELED ||
             !client_owner_current(ctx)) break;
-        left_ms = (deadline - now_us()) / 1000;
-        if (left_ms <= 0) break;
-        uint32_t delay = backoff < (uint32_t)left_ms ? backoff : (uint32_t)left_ms;
+        uint32_t delay = md_client_budget_left(deadline, md_now_ms(), backoff);
+        if (!delay) break;
         MdFipsPeerReadiness ready;
         MdFipsPeerReadinessState state =
             md_fips_embed_wait_peer_ready(g_fips_node, node_npub, 0, &ready);
@@ -865,6 +1014,91 @@ static MdStream *dial_embed_session(const char *node_npub, uint16_t port,
         if (backoff < 1000) backoff = backoff * 2 > 1000 ? 1000 : backoff * 2;
     }
     return NULL;
+}
+
+/* getaddrinfo() is not cancellable portably. Keep at most one direct dial
+ * worker in flight (direct or daemon-mode FIPS), with no borrowed client state. The caller can leave at
+ * the deadline; a late result is destroyed rather than entering TLS. */
+typedef struct {
+    atomic_uint refs;
+    GoChannel *done;
+    char *host;
+    uint16_t port;
+    uint64_t deadline;
+    bool fips;
+    MdStream *stream; /* g_connect_mu */
+} DirectDial;
+static atomic_bool direct_dial_active;
+
+static void direct_dial_unref(DirectDial *dial) {
+    if (atomic_fetch_sub(&dial->refs, 1) != 1) return;
+    md_stream_destroy(dial->stream);
+    if (dial->done) go_channel_unref(dial->done);
+    free(dial->host);
+    free(dial);
+}
+
+static void *direct_dial_worker(void *data) {
+    DirectDial *dial = data;
+    uint32_t left = md_client_budget_left(dial->deadline, md_now_ms(), MD_CLIENT_DIAL_MS);
+    MdStream *stream = NULL;
+    if (left) stream = dial->fips ? md_stream_connect_fips(dial->host, dial->port, left) :
+        md_stream_connect(dial->host, dial->port, left);
+    pthread_mutex_lock(&g_connect_mu);
+    dial->stream = stream;
+    pthread_mutex_unlock(&g_connect_mu);
+    atomic_store(&direct_dial_active, false);
+    go_channel_close(dial->done);
+    direct_dial_unref(dial);
+    return NULL;
+}
+
+static MdStream *dial_tcp_session(const char *host, uint16_t port, bool fips, ClientCtx *ctx) {
+    uint64_t now = md_now_ms();
+    uint32_t budget = md_client_budget_left(ctx->route_deadline_ms, now, MD_CLIENT_DIAL_MS);
+    if (!budget || atomic_exchange(&direct_dial_active, true)) return NULL;
+    DirectDial *dial = calloc(1, sizeof(*dial));
+    pthread_t thread;
+    if (dial) {
+        dial->refs = 2;
+        dial->deadline = now + budget;
+        dial->port = port;
+        dial->fips = fips;
+        dial->done = go_channel_create(1);
+        dial->host = strdup(host);
+    }
+    if (!dial || !dial->done || !dial->host || pthread_create(&thread, NULL, direct_dial_worker, dial)) {
+        if (dial) { dial->refs = 1; direct_dial_unref(dial); }
+        atomic_store(&direct_dial_active, false);
+        return NULL;
+    }
+    pthread_detach(thread);
+    GoSelectCase wait[] = {{.op = GO_SELECT_RECEIVE, .chan = dial->done},
+        {.op = GO_SELECT_RECEIVE, .chan = ctx->cancel_ch},
+        {.op = GO_SELECT_RECEIVE, .chan = g_shutdown_ch}};
+    budget = md_client_budget_left(dial->deadline, md_now_ms(), MD_CLIENT_DIAL_MS);
+    MdStream *stream = NULL;
+    if (budget && go_select_timeout(wait, 3, budget).selected_case == 0 &&
+        client_owner_current(ctx) && (uint64_t)md_now_ms() < dial->deadline) {
+        pthread_mutex_lock(&g_connect_mu);
+        stream = dial->stream;
+        dial->stream = NULL;
+        pthread_mutex_unlock(&g_connect_mu);
+    }
+    direct_dial_unref(dial);
+    return stream;
+}
+
+static bool embedded_rendezvous_failed(ClientCtx *ctx) {
+    if (!g_fips_node || !g_fips_builtin) return false;
+    MdFipsRendezvous meeting = {0};
+    if (md_fips_embed_wait_rendezvous(g_fips_node, 0, &meeting) != MD_FIPS_RENDEZVOUS_FAILED)
+        return false;
+    char text[320];
+    fprintf(stderr, "ERROR: embedded FIPS node cannot meet the host's node: %s\n",
+            md_fips_rendezvous_describe(&meeting, text, sizeof(text)));
+    ctx->recovery.end_reason = MD_CLIENT_END_FIPS_UNAVAILABLE;
+    return true;
 }
 
 static MdStream *connect_client_stream(const char *host, const char *npub,
@@ -883,10 +1117,7 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
     }
 
     ctx->error = MD_CLIENT_ERROR_NONE;
-    /* Daemon mode: whether the local daemon has a route to a node carrying
-     * the host account's key. It has none when the host runs an embedded
-     * node, which has a key of its own that only the acceptance names. */
-    bool account_route = true;
+    /* Check only the local daemon. The authenticated answer names the route. */
     if (!host && !g_fips_node) {
         ctx->phase = MD_CLIENT_FIPS;
         launch_status(MD_LAUNCH_FIPS);
@@ -895,75 +1126,21 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
                               timeout_ms && timeout_ms < 1000 ? timeout_ms : 1000) != 0)
             return NULL;
 
-        printf("client: waiting for FIPS peer readiness for %.*s...\n", 12, npub);
-        MdFipsPeerReadiness ready = {0};
-        MdFipsPeerReadinessState rstate = MD_FIPS_PEER_CONVERGING;
-        int64_t deadline = now_us() + (int64_t)(timeout_ms ? timeout_ms : 5000) * 1000;
-        uint32_t backoff = 100;
-        while (client_owner_current(ctx)) {
-            int64_t left = (deadline - now_us()) / 1000;
-            if (left <= 0) break;
-            rstate = md_fips_control_check_peer_ready(fips_control_socket, npub,
-                (uint32_t)(left < 1000 ? left : 1000), &ready);
-            if (rstate == MD_FIPS_PEER_READY || rstate == MD_FIPS_PEER_ERROR) break;
-            left = (deadline - now_us()) / 1000;
-            if (left <= 0 || wait_client_backoff(ctx,
-                backoff < (uint32_t)left ? backoff : (uint32_t)left) != 0) break;
-            if (backoff < 2000) backoff = backoff * 2 > 2000 ? 2000 : backoff * 2;
-        }
-        if (rstate == MD_FIPS_PEER_NOT_FOUND && client_owner_current(ctx)) {
-            /* Not a failure yet: the host says in its acceptance whether it
-             * has a node of its own. Without one, this is reported then. */
-            account_route = false;
-            printf("client: the FIPS daemon knows no node with the host account's key; "
-                   "asking the host for its own node\n");
-        } else if (rstate != MD_FIPS_PEER_READY) {
-            fprintf(stderr, "ERROR: FIPS route not ready (%s): %s\n",
-                    md_fips_peer_readiness_string(rstate), ready.detail);
-            return NULL;
-        } else {
-            printf("client: FIPS peer ready: %s\n", ready.detail);
-        }
-
     }
 
-    /* An embedded node that cannot be found is said before the host is asked
-     * for anything (md-yqcl.14), not left for the dial to time out on. */
-    if (g_fips_node) {
-        MdFipsRendezvous meeting = {0};
-        char text[320];
-        uint32_t wait_ms = timeout_ms && timeout_ms < 10000 ? timeout_ms : 10000;
-        int64_t until = now_us() + (int64_t)wait_ms * 1000;
-        MdFipsRendezvousState met = MD_FIPS_RENDEZVOUS_UNKNOWN;
-        /* In short turns, so that a cancelled launch is not kept waiting. */
-        while (client_owner_current(ctx)) {
-            int64_t left = (until - now_us()) / 1000;
-            met = md_fips_embed_wait_rendezvous(g_fips_node, left <= 0 ? 0 : left < 250 ? (uint32_t)left : 250, &meeting);
-            if (left <= 0 || (met != MD_FIPS_RENDEZVOUS_CONNECTING &&
-                              (met != MD_FIPS_RENDEZVOUS_UP || meeting.advert_published))) break;
-        }
-        if (!client_owner_current(ctx)) return NULL;
-        md_fips_rendezvous_describe(&meeting, text, sizeof(text));
-        if (met == MD_FIPS_RENDEZVOUS_FAILED && g_fips_builtin) {
-            /* The built-in configuration has no other way to meet anyone. */
-            fprintf(stderr, "ERROR: embedded FIPS node cannot meet the host's node: %s\n", text);
-            return NULL;
-        }
-        if (md_fips_rendezvous_reachable(&meeting))
-            printf("client: FIPS node rendezvous: %s\n", text);
-        else if (met == MD_FIPS_RENDEZVOUS_FAILED)
-            fprintf(stderr, "WARNING: embedded FIPS node has no relay rendezvous (only the peers --fips-config lists): %s\n", text);
-        else if (met == MD_FIPS_RENDEZVOUS_UP || met == MD_FIPS_RENDEZVOUS_CONNECTING)
-            fprintf(stderr, "WARNING: embedded FIPS node cannot be found yet: %s\n", text);
-    }
+    /* Fail a permanently unsuitable built-in node, but do not wait for route
+     * convergence before asking the host which node to dial. */
+    if (embedded_rendezvous_failed(ctx) || !client_owner_current(ctx)) return NULL;
 
     /* Endpoint selection never bypasses identity-pinned Nostr admission. */
     ctx->phase = MD_CLIENT_NEGOTIATING;
     launch_status(MD_LAUNCH_APPROVAL);
     MdSessionRequest req;
-    if (negotiate_session(nostr, ctx, host_pubkey_hex,
-                          timeout_ms, &req) != 0 || !client_owner_current(ctx))
+    int negotiated = negotiate_session(nostr, ctx, host_pubkey_hex, timeout_ms, &req);
+    if (negotiated || !client_owner_current(ctx)) {
+        if (!ctx->recovery.end_reason && client_owner_current(ctx)) embedded_rendezvous_failed(ctx);
         return NULL;
+    }
 
     if (!ctx->tls_cert_sha256[0]) {
         fprintf(stderr, "ERROR: pinned TLS 1.3 required; host acceptance has no certificate pin; upgrade host\n");
@@ -972,16 +1149,18 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
     }
     ctx->phase = MD_CLIENT_CONNECTING;
     launch_status(MD_LAUNCH_DIAL);
+    if ((uint64_t)md_now_ms() >= ctx->route_deadline_ms) return NULL;
     if (host) {
         printf("client: connecting to %s:%u...\n", host, port);
-        stream = md_stream_connect(host, port,
-                                   timeout_ms && timeout_ms < 1000 ? timeout_ms : 1000);
+        stream = dial_tcp_session(host, port, false, ctx);
     } else if (g_fips_node) {
         /* The host's node is the one its account just named. A host that
          * names none is behind a FIPS daemon, whose node carries the host
          * account's own key: the pinned identity this session was asked of. */
         const char *node = ctx->host_fips_node[0] ? ctx->host_fips_node : npub;
-        /* Meet that node, and only that one, over the rendezvous. */
+        /* Only the correlated, authenticated acceptance lets us add this
+         * node. Doing so before any dial also releases a fresh host offer
+         * that arrived over FIPS rendezvous ahead of the sealed acceptance. */
         int admitted = md_fips_embed_admit(g_fips_node, node);
         if (admitted) {
             fprintf(stderr, "ERROR: embedded FIPS node cannot admit the host's node: %s\n", strerror(admitted));
@@ -990,25 +1169,18 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
         }
         printf("client: connecting via embedded FIPS node to %.*s...%s\n", 12, node,
                ctx->host_fips_node[0] ? "" : " (the host's FIPS daemon)");
-        stream = dial_embed_session(node, port, timeout_ms, ctx);
+        /* Only a node explicitly named in the authenticated acceptance can
+         * select a LAN hint. Do not treat a LAN advert as an account mapping. */
+        if (ctx->host_fips_node[0] && client_owner_current(ctx) &&
+            (uint64_t)md_now_ms() < ctx->route_deadline_ms)
+            (void)md_fips_embed_lan_dial(g_fips_node, node, NULL);
+        stream = dial_embed_session(node, port, ctx);
     } else {
         /* Through the daemon, to the host's embedded node when it named one. */
         const char *node = ctx->host_fips_node[0] ? ctx->host_fips_node : npub;
-        if (!ctx->host_fips_node[0] && !account_route) {
-            /* The host has no node of its own after all. What the daemon
-             * said before the request may be out of date by now (an approval
-             * can take a while), so ask it again before giving up. */
-            MdFipsPeerReadiness now_ready = {0};
-            if (md_fips_control_check_peer_ready(fips_control_socket, npub,
-                    timeout_ms && timeout_ms < 1000 ? timeout_ms : 1000, &now_ready) == MD_FIPS_PEER_NOT_FOUND) {
-                print_fips_setup_guidance("client", npub, &now_ready);
-                OPENSSL_cleanse(ctx->stream_token, sizeof(ctx->stream_token));
-                return NULL;
-            }
-        }
         printf("client: connecting via FIPS to %.*s...%s\n", 12, node,
                ctx->host_fips_node[0] ? " (the host's embedded node)" : "");
-        stream = dial_fips_session(node, fips_control_socket, port, timeout_ms, ctx);
+        stream = dial_fips_session(node, fips_control_socket, port, ctx);
         if (!stream && ctx->host_fips_node[0])
             fprintf(stderr, "  The host runs an embedded FIPS node (%s). The local FIPS daemon reaches it only\n"
                             "  if it can discover that node: Nostr rendezvous on a relay the host also uses, with a\n"
@@ -1016,7 +1188,11 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
                     ctx->host_fips_node);
     }
     if (!stream) {
+        if (embedded_rendezvous_failed(ctx)) return NULL;
         fprintf(stderr, "ERROR: %s connect failed\n", host ? "direct TCP" : "FIPS");
+        if (!host && g_fips_node)
+            fprintf(stderr, "  If NAT traversal is unavailable, use --fips-config with a static peer "
+                            "address reachable from this machine.\n");
         MdFipsRendezvous meeting;
         char text[320];
         MdFipsRendezvousState met = md_fips_embed_wait_rendezvous(g_fips_node, 0, &meeting);
@@ -1027,16 +1203,8 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
         return NULL;
     }
     MdStreamTlsConfig tls = { .enabled = true, .cert_sha256 = ctx->tls_cert_sha256 };
-    if (md_stream_start_tls(stream, timeout_ms, &tls) != 0) {
-        fprintf(stderr, "ERROR: pinned TLS 1.3 failed; no token sent, no plaintext fallback\n");
-        OPENSSL_cleanse(ctx->stream_token, sizeof(ctx->stream_token));
-        md_stream_destroy(stream);
-        return NULL;
-    }
-    ctx->phase = MD_CLIENT_BINDING;
-    launch_status(MD_LAUNCH_BIND);
-    if (!client_owner_current(ctx) || bind_client_stream(stream, ctx) != 0 ||
-        !client_owner_current(ctx)) {
+    if (bind_client_stream(stream, ctx, &tls) != 0 ||
+        !client_owner_current(ctx) || md_stream_start_liveness(stream)) {
         fprintf(stderr, "ERROR: session binding/ACK failed\n");
         md_stream_destroy(stream);
         return NULL;
@@ -1047,9 +1215,6 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
                        ctx->accepted_tree_format);
     md_session_accept(session, ctx->accepted_session_id, ctx->granted_caps);
     md_session_activate(session);
-    /* The host pings every second; silence beyond the keepalive bound means
-     * the path is gone even though no FIN/RST arrived. */
-    md_session_on_pong(session, (uint64_t)md_now_ms());
 
     if (!client_owner_current(ctx)) {
         md_stream_destroy(stream);
@@ -1057,33 +1222,10 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
     }
     ctx->phase = MD_CLIENT_STREAMING;
     ctx->error = MD_CLIENT_ERROR_NONE;
+    ctx->has_bound = true;
+    ctx->retry_upper_ms = MD_CLIENT_RETRY_FIRST_MS;
+    ctx->recovery.retrying = false;
     return stream;
-}
-
-/* Map an SDL non-text key to a name md_input understands, or NULL. */
-static const char *sdl_key_name(SDL_Keycode k) {
-    switch (k) {
-    case SDLK_RETURN: case SDLK_KP_ENTER: return "enter";
-    case SDLK_BACKSPACE: return "backspace";
-    case SDLK_TAB:       return "tab";
-    case SDLK_ESCAPE:    return "escape";
-    case SDLK_DELETE:    return "delete";
-    case SDLK_INSERT:    return "insert";
-    case SDLK_SPACE:     return "space";
-    case SDLK_UP:        return "up";
-    case SDLK_DOWN:      return "down";
-    case SDLK_LEFT:      return "left";
-    case SDLK_RIGHT:     return "right";
-    case SDLK_HOME:      return "home";
-    case SDLK_END:       return "end";
-    case SDLK_PAGEUP:    return "pageup";
-    case SDLK_PAGEDOWN:  return "pagedown";
-    case SDLK_F1: return "f1"; case SDLK_F2: return "f2"; case SDLK_F3: return "f3";
-    case SDLK_F4: return "f4"; case SDLK_F5: return "f5"; case SDLK_F6: return "f6";
-    case SDLK_F7: return "f7"; case SDLK_F8: return "f8"; case SDLK_F9: return "f9";
-    case SDLK_F10: return "f10"; case SDLK_F11: return "f11"; case SDLK_F12: return "f12";
-    default: return NULL;
-    }
 }
 
 /* Serialize and send one input event to the host, tagged with the frame on
@@ -1100,7 +1242,8 @@ static void send_input(ClientCtx *ctx, uint8_t kind, uint8_t button,
                                    text, tlen, fits ? (uint16_t)t->w : 0,
                                    fits ? (uint16_t)t->h : 0, t->pkt_seq);
     if (n == 0) return;
-    md_stream_send(ctx->stream, MD_PKT_INPUT, ctx->input_seq++, buf, (uint32_t)n);
+    if (md_stream_send_progress(ctx->stream, MD_PKT_INPUT, ctx->input_seq++, buf, (uint32_t)n))
+        md_stream_close(ctx->stream);
 }
 
 /* Map window-point coordinates to remote frame pixels. */
@@ -1119,53 +1262,48 @@ static bool map_to_remote(ClientCtx *ctx, int wx, int wy,
     int ow = 0, oh = 0;
     if (!renderer || SDL_GetRendererOutputSize(renderer, &ow, &oh) != 0)
         return false;
-    uint32_t mx, my;
-    if (!md_video_map(fw, fh, ww, wh, ow, oh, wx, wy, &mx, &my) ||
-        mx > INT16_MAX || my > INT16_MAX)
-        return false;
+    uint32_t mx = 0, my = 0;
+    bool mapped = md_video_map(fw, fh, ww, wh, ow, oh, wx, wy, &mx, &my) &&
+                  mx <= INT16_MAX && my <= INT16_MAX;
+    if (md_log_level() == MD_LOG_DEBUG) {
+        MdVideoRect fit = md_video_fit(fw, fh, ow, oh);
+        MD_LOG_D("pointer viewer: event=(%d,%d) window=%dx%d drawable=%dx%d video=%dx%d at (%d,%d) "
+                 "packet=%u frame=%ux%u mapped=%d point=(%u,%u)",
+                 wx, wy, ww, wh, ow, oh, fit.w, fit.h, fit.x, fit.y,
+                 ctx->shown.pkt_seq, fw, fh, mapped, mx, my);
+    }
+    if (!mapped) return false;
     *rx = (int16_t)mx;
     *ry = (int16_t)my;
     return true;
 }
 
-/* Translate an SDL input event to the remote and forward it, unless the
- * ImGui overlay is consuming it (pointer over the panel, widget focused). */
-static void forward_input_event(ClientCtx *ctx, const SDL_Event *ev) {
-    if (!ctx->stream)
-        return;
-    int16_t rx, ry;
-    switch (ev->type) {
-    case SDL_MOUSEMOTION:
-        if (md_overlay_wants_mouse(ctx->overlay)) return;
-        if (map_to_remote(ctx, ev->motion.x, ev->motion.y, &rx, &ry))
-            send_input(ctx, MD_INPUT_EV_MOVE, 0, rx, ry, NULL, 0);
-        break;
-    case SDL_MOUSEBUTTONDOWN:
-        if (md_overlay_wants_mouse(ctx->overlay)) return;
-        if (map_to_remote(ctx, ev->button.x, ev->button.y, &rx, &ry)) {
-            uint8_t b = ev->button.button == SDL_BUTTON_RIGHT  ? 3 :
-                        ev->button.button == SDL_BUTTON_MIDDLE ? 2 : 1;
-            send_input(ctx, MD_INPUT_EV_BUTTON, b, rx, ry, NULL, 0);
+static void emit_viewer_input(void *user, uint8_t kind, uint8_t button,
+                              int16_t x, int16_t y, const char *name) {
+    send_input(user, kind, button, x, y, name, name ? (uint16_t)strlen(name) : 0);
+}
+
+static void release_viewer_input(ClientCtx *ctx, bool mouse, bool keys) {
+    md_viewer_input_release(&ctx->viewer_input, mouse, keys, emit_viewer_input, ctx);
+}
+
+/* Overlay capture and local shortcuts must not swallow a remote up. */
+static void overlay_event_forward(void *event, void *userdata) {
+    ClientCtx *ctx = userdata;
+    const SDL_Event *ev = event;
+    bool local = md_overlay_handle_sdl_event(ctx->overlay, event);
+    unsigned mods = 0;
+    if (ev->type == SDL_KEYUP || ev->type == SDL_KEYDOWN) {
+        unsigned key = ev->key.keysym.scancode;
+        if (key < SDL_NUM_SCANCODES) {
+            if (ev->type == SDL_KEYUP || !ev->key.repeat) ctx->held_at_connect[key] = 0;
+            else if (ctx->held_at_connect[key]) return;
         }
-        break;
-    case SDL_MOUSEWHEEL:
-        if (md_overlay_wants_mouse(ctx->overlay)) return;
-        send_input(ctx, MD_INPUT_EV_WHEEL, 0,
-                   (int16_t)ev->wheel.x, (int16_t)ev->wheel.y, NULL, 0);
-        break;
-    case SDL_KEYDOWN: {
-        if (md_overlay_wants_keyboard(ctx->overlay)) return;
-        SDL_Keycode k = ev->key.keysym.sym;
-        if (k == SDLK_F1 || k == SDLK_ESCAPE) return;
-        char namebuf[2] = {0, 0};
-        const char *name = NULL;
-        if (k >= SDLK_a && k <= SDLK_z) { namebuf[0] = (char)k; name = namebuf; }
-        else if (k >= SDLK_0 && k <= SDLK_9) { namebuf[0] = (char)k; name = namebuf; }
-        else name = sdl_key_name(k);
-        if (!name) break;
-        /* Modifier bitmask: host rebuilds the key combo. Sending shift+"1"
-         * lets the host produce "!", shift+"a" -> "A", etc. */
-        uint8_t mods = 0;
+        if (local) {
+            if (ev->type == SDL_KEYDOWN && !ev->key.repeat)
+                release_viewer_input(ctx, true, true);
+            return;
+        }
         unsigned m = ev->key.keysym.mod;
         if (ctx->held_at_connect[SDL_SCANCODE_LCTRL]) m &= ~KMOD_LCTRL;
         if (ctx->held_at_connect[SDL_SCANCODE_RCTRL]) m &= ~KMOD_RCTRL;
@@ -1175,31 +1313,19 @@ static void forward_input_event(ClientCtx *ctx, const SDL_Event *ev) {
         if (ctx->held_at_connect[SDL_SCANCODE_RALT]) m &= ~KMOD_RALT;
         if (ctx->held_at_connect[SDL_SCANCODE_LGUI]) m &= ~KMOD_LGUI;
         if (ctx->held_at_connect[SDL_SCANCODE_RGUI]) m &= ~KMOD_RGUI;
-        if (m & KMOD_CTRL)  mods |= 1;
-        if (m & KMOD_SHIFT) mods |= 2;
-        if (m & KMOD_ALT)   mods |= 4;
-        if (m & KMOD_GUI)   mods |= 8;
-        send_input(ctx, MD_INPUT_EV_KEY, mods, 0, 0, name, (uint16_t)strlen(name));
-        break;
+        mods = !!(m & KMOD_CTRL) | (!!(m & KMOD_SHIFT) << 1) |
+               (!!(m & KMOD_ALT) << 2) | (!!(m & KMOD_GUI) << 3);
     }
-    default:
-        break;
-    }
-}
-
-/* Feed every SDL event to the overlay, then forward un-consumed input. */
-static void overlay_event_forward(void *event, void *userdata) {
-    ClientCtx *ctx = (ClientCtx *)userdata;
-    const SDL_Event *ev = event;
-    bool local = md_overlay_handle_sdl_event(ctx->overlay, event);
-    if (ev->type == SDL_KEYUP || ev->type == SDL_KEYDOWN) {
-        unsigned key = ev->key.keysym.scancode;
-        if (key < SDL_NUM_SCANCODES) {
-            if (ev->type == SDL_KEYUP || !ev->key.repeat) ctx->held_at_connect[key] = 0;
-            else if (ctx->held_at_connect[key]) local = true;
-        }
-    }
-    if (!local) forward_input_event(ctx, ev);
+    if (!ctx->stream || !(ctx->granted_caps & MD_CAP_INPUT)) return;
+    int16_t x = -1, y = -1;
+    if (ev->type == SDL_MOUSEMOTION)
+        map_to_remote(ctx, ev->motion.x, ev->motion.y, &x, &y);
+    else if (ev->type == SDL_MOUSEBUTTONDOWN || ev->type == SDL_MOUSEBUTTONUP)
+        map_to_remote(ctx, ev->button.x, ev->button.y, &x, &y);
+    md_viewer_input_event(&ctx->viewer_input, ev, ctx->input_edges,
+                          md_overlay_wants_mouse(ctx->overlay),
+                          md_overlay_wants_keyboard(ctx->overlay), x, y,
+                          mods, emit_viewer_input, ctx);
 }
 
 static json_t *read_quick_hosts(MdAccountBinding *owner, MdSignerCancel *cancel) {
@@ -1250,14 +1376,14 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
         .granted_caps = ctx->granted_caps,
         .paused = ctx->paused,
         .connected    = stream && md_stream_is_connected(stream),
-        .reconnecting = ctx->reconnecting != 0,
+        .reconnecting = ctx->recovery.retrying,
         .reconnect_delay_ms = ctx->reconnect_delay_ms,
         .status_message = stream && ctx->control_error[0] ? ctx->control_error : ctx->connection_status,
         .fps          = (int)rates.fps,
         .bitrate_mbps = (float)rates.mbps,
         .encoder_name = NULL,
         .outputs = stream ? &ctx->outputs : NULL,
-        .quality_supported = stream && ctx->quality_supported,
+        .quality_supported = stream && (ctx->granted_caps & MD_CAP_VIDEO) && ctx->quality_supported,
         .quality = stream ? ctx->effective_quality : (MdQuality){0},
     };
 
@@ -1266,20 +1392,22 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
      * same back buffer is what stops the overlay leaving ghost trails. */
     md_renderer_begin_frame(ctx->renderer);
     md_overlay_new_frame(ctx->overlay);
+    release_viewer_input(ctx, md_overlay_wants_mouse(ctx->overlay),
+                              md_overlay_wants_keyboard(ctx->overlay));
     md_overlay_render(ctx->overlay, &overlay_stats);
     char output[32];
-    if (stream && md_overlay_take_output(ctx->overlay,output)) {
+    if (stream && md_overlay_take_output(ctx->overlay,output) && (ctx->granted_caps & MD_CAP_MONITOR)) {
         cJSON *root=cJSON_CreateObject();
         cJSON_AddStringToObject(root,"type","monitor"); cJSON_AddStringToObject(root,"output",output);
         char *json=cJSON_PrintUnformatted(root); cJSON_Delete(root);
-        if (json) { if (md_stream_send(stream,MD_PKT_SESSION_CONTROL,ctx->input_seq++,
+        if (json) { if (md_stream_send_progress(stream,MD_PKT_SESSION_CONTROL,ctx->input_seq++,
             (uint8_t*)json,(uint32_t)strlen(json))) md_stream_close(stream); free(json); }
     }
     MdQuality changed;
-    if (stream && md_overlay_take_quality(ctx->overlay, &changed)) {
+    if (stream && md_overlay_take_quality(ctx->overlay, &changed) && (ctx->granted_caps & MD_CAP_VIDEO)) {
         char *json = md_quality_control(&changed);
         if (json) {
-            if (md_stream_send(stream, MD_PKT_SESSION_CONTROL, ctx->input_seq++,
+            if (md_stream_send_progress(stream, MD_PKT_SESSION_CONTROL, ctx->input_seq++,
                                (uint8_t *)json, (uint32_t)strlen(json))) md_stream_close(stream);
             else ctx->requested_quality = changed;
             free(json);
@@ -1290,6 +1418,7 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
 }
 
 static void reset_client_video(ClientCtx *ctx) {
+    ctx->viewer_input = (MdViewerInput){0};
     ctx->control_error[0]=0;
     md_clipboard_destroy(ctx->clipboard); ctx->clipboard=NULL;
     ctx->stream = NULL;
@@ -1314,6 +1443,7 @@ static bool client_select_host(ClientCtx *ctx, const char pin[65]) {
     memcpy(ctx->quick_target, pin, sizeof(ctx->quick_target));
     ctx->switch_requested = true;
     ctx->paused = true; /* stop any old-host reconnect countdown */
+    release_viewer_input(ctx, true, true);
     ctx->stream = NULL;
     return true;
 }
@@ -1338,8 +1468,10 @@ static void pump_client_ui(ClientCtx *ctx, MdStream *stream) {
         ctx->connection_status = "Disconnected by you";
         cancel_client_connect(ctx);
         close_quick_hosts(ctx);
+        release_viewer_input(ctx, true, true);
         ctx->stream = NULL; /* no input after explicit disconnect */
-    } else if (action == MD_OVERLAY_RETRY) {
+    } else if (action == MD_OVERLAY_RETRY && !ctx->connecting) {
+        ctx->recovery.end_reason = MD_CLIENT_END_NONE;
         ctx->paused = false;
     } else if (action == MD_OVERLAY_LOAD_HOSTS && !ctx->quick_loading) {
         close_quick_hosts(ctx);
@@ -1375,6 +1507,8 @@ static MdNostr *open_client_bridge(ClientCtx *ctx, const MdNostrConfig *cfg, boo
     MdNostrCallbacks cbs = {
         .on_dm = on_session_dm,
         .on_dm_relay_unavailable = on_dm_relay_unavailable,
+        .on_client_inbox_change = on_client_inbox_change,
+        .on_client_request_result = on_client_request_result,
         .dm_userdata = ctx,
     };
 #if defined(__linux__) || defined(__APPLE__)
@@ -1401,7 +1535,7 @@ static MdNostr *prepare_switched_peer(ClientCtx *ctx, ClientPeerSwitch *peer) {
     ctx->phase = MD_CLIENT_RESOLVE;
     md_nostr_destroy(*peer->bridge);
     *peer->bridge = NULL;
-    launch_end_handoff();
+    launch_end_handoff(MD_CLIENT_END_NONE);
     md_identity_clear(peer->identity);
     free(*peer->npub);
     *peer->npub = NULL;
@@ -1499,24 +1633,39 @@ static void *connect_worker(void *data) {
         job->pubkey = peer->identity->pubkey;
         job->port = peer->port;
     }
-    if (job->ctx->managed_caps) {
+    ClientCtx *ctx = job->ctx;
+    bool initial = !ctx->recovery.retrying;
+    bool retried_initial_busy = false;
+    do {
+        job->result = connect_client_stream(job->host, job->npub, job->control,
+            job->port, job->timeout, job->nostr, job->pubkey, ctx, job->session);
+        /* A failed attempt may be held by the host even without an EVENT OK.
+         * Withdraw its exact ID and local admission before starting another. */
+        char abandoned[MD_SESSION_REQUEST_ID_LEN + 1] = {0};
         pthread_mutex_lock(&g_negotiation_mu);
-        job->ctx->request_pending = 0;
-        memset(&job->ctx->pending_req, 0, sizeof(job->ctx->pending_req));
+        int outcome = ctx->session_accepted;
+        if (!job->result) {
+            if (outcome != CLIENT_NEGOTIATION_BUSY && outcome != CLIENT_NEGOTIATION_REFUSED &&
+                outcome != CLIENT_NEGOTIATION_LEGACY_REFUSED)
+                strcpy(abandoned, ctx->pending_req.request_id);
+            reset_session_accept_state(ctx);
+        } else {
+            memset(&ctx->pending_req, 0, sizeof(ctx->pending_req));
+        }
         pthread_mutex_unlock(&g_negotiation_mu);
-    }
-    job->result = connect_client_stream(job->host, job->npub, job->control,
-        job->port, job->timeout, job->nostr, job->pubkey, job->ctx, job->session);
-    if (!job->result && job->ctx->managed_caps && !client_owner_current(job->ctx) &&
-        md_account_binding_is_current(job->ctx->owner) && job->ctx->pending_req.request_id[0]) {
-        /* No session-state mutation on the signaling callback: invalidate
-         * this request locally, then send the existing v1 cancel message. */
-        pthread_mutex_lock(&g_negotiation_mu);
-        job->ctx->request_pending = 0;
-        pthread_mutex_unlock(&g_negotiation_mu);
-        if (md_nostr_send_session_cancel(job->nostr, job->pubkey, job->ctx->pending_req.request_id) != 0)
-            fprintf(stderr, "client: could not confirm delivery of session cancellation\n");
-    }
+        if (abandoned[0] && (!ctx->owner || md_account_binding_is_current(ctx->owner)) &&
+            md_nostr_send_client_cancel_until(job->nostr, job->pubkey, abandoned,
+                ((uint64_t)md_now_ms() + MD_CLIENT_DIAL_MS) * 1000000ULL))
+            fprintf(stderr, "client: could not confirm session cancellation\n");
+        if (job->result || !initial || ctx->recovery.end_reason || !client_owner_current(ctx) ||
+            retried_initial_busy || outcome != CLIENT_NEGOTIATION_BUSY) break;
+        retried_initial_busy = true;
+        ctx->recovery.retrying = true;
+        ctx->phase = MD_CLIENT_BACKOFF;
+        ctx->reconnect_delay_ms = next_retry(ctx);
+        if (wait_client_backoff(ctx, ctx->reconnect_delay_ms)) break;
+    } while (true);
+    if (initial || ctx->recovery.end_reason || !client_owner_current(ctx)) ctx->recovery.retrying = false;
     if (!job->result && client_owner_current(job->ctx)) {
         switch (job->ctx->phase) {
         case MD_CLIENT_FIPS: job->ctx->error = MD_CLIENT_ERROR_FIPS; break;
@@ -1582,6 +1731,10 @@ static int sleep_with_reconnect_ui(ClientCtx *ctx, uint32_t delay_ms,
     while (g_running && !ctx->paused) {
         int64_t left = (deadline - now_us()) / 1000;
         if (left <= 0) return 0;
+        if (!ctx->recovery_wake_used && atomic_load(&ctx->inbox_recoveries) != ctx->seen_recoveries) {
+            ctx->recovery_wake_used = true;
+            return 0;
+        }
         ctx->reconnect_delay_ms = (uint32_t)left;
         pump_client_ui(ctx, NULL);
         if (!g_running || ctx->paused) break;
@@ -1877,7 +2030,10 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
     if (!explicit_signer) {
         int rc = md_account_startup_open_pinned(MD_ACCOUNT_CLIENT, launch ? launch->signer : NULL, &account);
         if (rc) {
-            fprintf(stderr, "ERROR: client account restore: %s\n", md_accounts_error_string(rc));
+            const char *detail = account.detail.text;
+            fprintf(stderr, "ERROR: client account restore: %s%s%s\n", md_accounts_error_string(rc),
+                    *detail ? "; " : "", detail);
+            launch_account_failure(rc);
             return 1;
         }
         if (managed && !account.binding) {
@@ -2079,24 +2235,26 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
     if (launch && (!stream || !launch_handoff())) g_running = 0;
 #endif
     ctx.paused = !stream;
-    if (stream && g_running) printf("client: connected\n");
+    if (stream && g_running) {
+        printf("client: connected\n");
+        printf("client: receiving stream... (Ctrl+C to stop)\n\n");
+    }
 
     /* ── Main loop ───────────────────────────────────────────── */
-    printf("client: receiving stream... (Ctrl+C to stop)\n\n");
 
     uint32_t pkt_seq = 0;
     uint32_t last_stats_ms = md_stream_now_ms();
     uint32_t video_packets = 0;
-    uint32_t reconnect_delay_ms = 1000;
-    const uint32_t reconnect_delay_max_ms = 30000;
     bool deliberate_exit = false;
 
     while (g_running) {
         if (ctx.switch_requested || (!ctx.paused && !nostr && ctx.quick_target[0])) {
             ctx.switch_requested = false;
             ctx.paused = false;
-            ctx.reconnecting = 0;
-            reconnect_delay_ms = 1000;
+            ctx.recovery.retrying = false;
+            ctx.recovery.end_reason = MD_CLIENT_END_NONE;
+            ctx.has_bound = false;
+            ctx.retry_upper_ms = MD_CLIENT_RETRY_FIRST_MS;
             ctx.stream = NULL;
             md_stream_destroy(stream);
             stream = NULL;
@@ -2140,11 +2298,19 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             continue;
         }
         if (ctx.paused) {
-            if (stream) { md_stream_destroy(stream); stream = NULL; }
+            release_viewer_input(&ctx, true, true);
+    launch_end_handoff(ctx.recovery.end_reason);
+            if (stream) {
+                md_stream_destroy(stream);
+                stream = NULL;
+                pthread_mutex_lock(&g_negotiation_mu);
+                reset_session_accept_state(&ctx);
+                pthread_mutex_unlock(&g_negotiation_mu);
+            }
             reset_client_video(&ctx);
             md_session_reset(&session);
             ctx.phase = MD_CLIENT_IDLE;
-            ctx.reconnecting = 0;
+            ctx.recovery.retrying = false;
             ctx.reconnect_delay_ms = 0;
             pump_client_ui(&ctx, NULL);
             /* UI cadence only: input is drained while disconnected. */
@@ -2154,9 +2320,14 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
         }
         if (!stream || !md_stream_is_connected(stream)) {
             if (stream) {
+                if (md_stream_silence_expired(stream))
+                    fprintf(stderr, "client: host silent for %u ms; treating connection as lost\n", MD_SESSION_SILENCE_MS);
                 ctx.stream = NULL;
                 md_stream_destroy(stream);
                 stream = NULL;
+                pthread_mutex_lock(&g_negotiation_mu);
+                reset_session_accept_state(&ctx);
+                pthread_mutex_unlock(&g_negotiation_mu);
             }
             md_session_reset(&session);
             reset_client_video(&ctx);
@@ -2164,8 +2335,14 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             decoder = md_decoder_create();
             if (!decoder) break;
 
-            ctx.reconnecting = 1;
-            if (ctx.session_accepted >= 0)
+            if (!ctx.recovery.retrying) {
+                ctx.recovery.retrying = true;
+                launch_recovery_status(MD_LAUNCH_RETRYING);
+                ctx.seen_recoveries = atomic_load(&ctx.inbox_recoveries);
+                ctx.recovery_wake_used = false;
+            }
+            uint32_t reconnect_delay_ms = next_retry(&ctx);
+            if (!ctx.connection_status)
                 ctx.connection_status = "Disconnected — reconnecting...";
             ctx.reconnect_delay_ms = reconnect_delay_ms;
             render_client_overlay(&ctx, NULL);
@@ -2183,19 +2360,19 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
                                            port, timeout_ms, nostr,
                                            identity->pubkey, &ctx, &session, NULL);
             if (stream) {
-                ctx.reconnecting = 0;
+                ctx.recovery.retrying = false;
                 ctx.reconnect_delay_ms = 0;
                 ctx.connection_status = NULL;
-                reconnect_delay_ms = 1000;
                 last_stats_ms = md_stream_now_ms();
+                launch_recovery_status(MD_LAUNCH_CONNECTED);
                 printf("client: reconnected\n");
                 continue;
             }
 
-            if (reconnect_delay_ms < reconnect_delay_max_ms) {
-                reconnect_delay_ms *= 2;
-                if (reconnect_delay_ms > reconnect_delay_max_ms)
-                    reconnect_delay_ms = reconnect_delay_max_ms;
+            if (ctx.recovery.end_reason) {
+                ctx.recovery.retrying = false;
+                if (!ctx.renderer) break;
+                ctx.paused = true;
             }
             continue;
         }
@@ -2209,7 +2386,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
         char *clipboard_text=NULL; size_t clipboard_size=0;
         int clipboard_result=md_clipboard_poll(ctx.clipboard,&clipboard_text,&clipboard_size);
         if (clipboard_result==1) {
-            if (md_stream_send(stream,MD_PKT_CLIPBOARD,ctx.input_seq++,(uint8_t*)clipboard_text,(uint32_t)clipboard_size)) md_stream_close(stream);
+            if (md_stream_send_progress(stream,MD_PKT_CLIPBOARD,ctx.input_seq++,(uint8_t*)clipboard_text,(uint32_t)clipboard_size)) md_stream_close(stream);
             else fprintf(stderr,"client: clipboard sent (%zu bytes)\n",clipboard_size);
             free(clipboard_text);
         } else if (clipboard_result<0) fprintf(stderr,"client: clipboard read rejected (size, UTF-8 or platform unavailable)\n");
@@ -2223,38 +2400,20 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
         int ret = md_stream_recv(stream, &hdr, &payload, 16 /* ~1 frame at 60fps */);
 
         if (ret == 1) {
-            if (!md_session_is_timed_out(&session, (uint64_t)md_now_ms())) {
-                /* Timeout — no data yet, keep UI responsive and loop back. */
-                render_client_overlay(&ctx, stream);
-                continue;
-            }
-            fprintf(stderr, "client: host silent for over %u ms; treating connection as lost\n",
-                    session.keepalive_ms * MD_SESSION_KEEPALIVE_TIMEOUT_MULT);
-            free(payload);
-            payload = NULL;
-            ret = -1;
+            render_client_overlay(&ctx, stream);
+            continue;
         }
-        if (ret == 0)
-            md_session_on_pong(&session, (uint64_t)md_now_ms());
         if (ret < 0) {
             /* Unexpected connection loss — enter reconnect loop. */
-                fprintf(stderr, "client: connection lost\n");
-            ctx.stream = NULL;
-            md_stream_destroy(stream);
-            stream = NULL;
-            md_session_reset(&session);
-            /* The next stream's frames are numbered afresh: map no point
-             * until one of them is shown. */
-            ctx.uploaded = ctx.shown = (FrameTag){ 0 };
-            ctx.reconnecting = 1;
-            ctx.connection_status = "Disconnected — reconnecting...";
-            ctx.reconnect_delay_ms = reconnect_delay_ms;
+            fprintf(stderr, "client: connection lost\n");
+            md_stream_close(stream); /* common loss path owns withdrawal and rearm */
             continue;
         }
 
         /* Handle packet by type */
         switch (hdr.type) {
         case MD_PKT_VIDEO_FRAME: {
+            if (ctx.live_grants && !(ctx.granted_caps & MD_CAP_VIDEO)) { md_stream_close(stream); break; }
             video_packets++;
 
             /* Forward input queued while the current frame is on screen
@@ -2286,7 +2445,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
 
         case MD_PKT_PING:
             /* Reply with pong */
-            md_stream_send(stream, MD_PKT_PONG, pkt_seq++, NULL, 0);
+            md_stream_send_progress(stream, MD_PKT_PONG, pkt_seq++, NULL, 0);
             break;
 
         case MD_PKT_PONG:
@@ -2294,6 +2453,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             break;
 
         case MD_PKT_UI_TREE:
+            if (ctx.live_grants && !(ctx.granted_caps & MD_CAP_AGENT)) { md_stream_close(stream); break; }
             /* Full UI tree snapshot from host agent.
              * Store the JSON for agent interaction / overlay display. */
             if (payload && hdr.payload_len > 0) {
@@ -2313,6 +2473,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             break;
 
         case MD_PKT_UI_TREE_DELTA:
+            if (ctx.live_grants && !(ctx.granted_caps & MD_CAP_AGENT)) { md_stream_close(stream); break; }
             /* Incremental UI tree delta from host agent.
              * Parse delta JSON and patch ui_tree_json in-place. */
             if (payload && hdr.payload_len > 0 && ctx.ui_tree_json) {
@@ -2355,6 +2516,46 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             memcpy(json, payload, hdr.payload_len); json[hdr.payload_len] = 0;
             cJSON *root = md_session_json_strings_safe(json) ? cJSON_ParseWithOpts(json, NULL, true) : NULL;
             cJSON *type=cJSON_GetObjectItemCaseSensitive(root,"type");
+            if (cJSON_IsString(type) && (!strcmp(type->valuestring,"session_grants") ||
+                                         !strcmp(type->valuestring,"session_end"))) {
+                uint32_t previous = ctx.granted_caps;
+                MdSessionGrants grants = {ctx.grant_revision, previous};
+                MdSessionGrantResult result = md_session_grants_receive(root, ctx.live_grants,
+                    session.session_id, &grants);
+                cJSON_Delete(root);
+                if (result == MD_GRANTS_INVALID) md_stream_close(stream);
+                else if (result == MD_GRANTS_REVOKED) {
+                    ctx.recovery.end_reason = MD_CLIENT_END_REVOKED;
+                    ctx.recovery.retrying = false;
+                    fprintf(stderr, "client: session ended: revoked by host\n");
+                    ctx.granted_caps = 0;
+                    g_running = 0;
+                    md_stream_close(stream);
+                } else {
+                    ctx.grant_revision = grants.revision;
+                    ctx.granted_caps = grants.granted;
+                    uint32_t lost = previous & ~grants.granted;
+                    if (lost) fprintf(stderr, "client: live grants reduced to 0x%x\n", grants.granted);
+                    if (lost & MD_CAP_INPUT) ctx.viewer_input = (MdViewerInput){0};
+                    if (lost & MD_CAP_CLIPBOARD) {
+                        md_clipboard_destroy(ctx.clipboard);
+                        ctx.clipboard = NULL;
+                    }
+                    if (lost & MD_CAP_AGENT) {
+                        free(ctx.ui_tree_json);
+                        ctx.ui_tree_json = NULL;
+                        ctx.ui_tree_len = 0;
+                    }
+                    if (lost & MD_CAP_VIDEO) {
+                        md_decoder_destroy(decoder); /* do not flush old frames to the UI */
+                        decoder = NULL;
+                        ctx.uploaded = ctx.shown = (FrameTag){0};
+                        md_renderer_reset_frame(ctx.renderer);
+                    }
+                    if (lost & MD_CAP_MONITOR) ctx.outputs.switch_supported = false;
+                }
+                break;
+            }
             if (cJSON_IsString(type) && !strcmp(type->valuestring,"outputs")) {
                 bool present;
                 if (md_session_outputs_read(root,&ctx.outputs,&present) || !present) md_stream_close(stream);
@@ -2380,9 +2581,19 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             }
             cJSON_Delete(root); break;
         }
-        case MD_PKT_SESSION_INFO:
-            fprintf(stderr, "client: received session info\n");
+        case MD_PKT_SESSION_INFO: {
+            if (!(ctx.granted_caps & MD_CAP_AGENT) || hdr.payload_len > MD_SESSION_JSON_MAX) break;
+            cJSON *info = cJSON_ParseWithLength((const char *)payload, hdr.payload_len);
+            cJSON *status = cJSON_GetObjectItemCaseSensitive(info, "desktop_accessibility");
+            const char *state = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(status, "state"));
+            const char *reason = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(status, "reason"));
+            if (state && reason)
+                fprintf(stderr, "client: desktop accessibility: %s: %s%s\n", state, reason,
+                    cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(status, "restart_may_be_needed")) ?
+                        "; apps started earlier may need a restart" : "");
+            cJSON_Delete(info);
             break;
+        }
 
         default:
             fprintf(stderr, "client: unknown packet type 0x%02x\n", hdr.type);
@@ -2416,10 +2627,12 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
     }
 
     /* ── Shutdown ────────────────────────────────────────────── */
+    release_viewer_input(&ctx, true, true);
+    launch_end_handoff(ctx.recovery.end_reason);
     printf("\nclient: shutting down...\n");
 
     md_clipboard_destroy(ctx.clipboard); ctx.clipboard=NULL;
-    md_decoder_flush(decoder, on_decoded, &ctx);
+    if (decoder) md_decoder_flush(decoder, on_decoded, &ctx);
     md_decoder_destroy(decoder);
     md_stream_destroy(stream);
 
@@ -2447,6 +2660,9 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    if (!md_windows_ca_init()) return 1;
+#endif
     md_identity_scrub_environment();
     MdIdentity identity = {0};
     MdRelayPlan bootstrap = {0};
@@ -2456,8 +2672,10 @@ int main(int argc, char **argv) {
     MdManagedLaunch config = {0};
     if (argc > 1 && !strcmp(argv[1], "--managed-session-fd")) {
         if (argc != 3 || !launch_open(argv[2], &config)) {
+            bool mismatch = argc == 3 && errno == EPROTONOSUPPORT;
             launch_status(MD_LAUNCH_FAILED);
-            fprintf(stderr, "ERROR: invalid private Manager launch channel or configuration\n");
+            fprintf(stderr, "ERROR: %s\n", mismatch ? md_managed_launch_status_text(MD_LAUNCH_VERSION_MISMATCH) :
+                "invalid private Manager launch channel or configuration");
             return 1;
         }
         launch = &config;
@@ -2471,7 +2689,7 @@ int main(int argc, char **argv) {
     if (launch) {
         pthread_mutex_lock(&launch_mu);
         if (!launch_active) {
-            if (!launch_cancel_reported) launch_status(launch_cancelled ? MD_LAUNCH_CANCELLED : MD_LAUNCH_FAILED);
+            if (!launch_cancel_reported) launch_status(launch_cancelled ? MD_LAUNCH_CANCELLED : launch_failure);
             status = 1;
         } else launch_status(MD_LAUNCH_ENDED);
         launch_finished = true;

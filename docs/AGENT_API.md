@@ -158,11 +158,16 @@ Subscribe to get notified when the UI tree changes:
 2. Read metadesk://ui-tree to get the full accessibility tree
 3. Reason about the UI tree, decide on an action
 4. Call the appropriate tool (e.g. metadesk_click)
-5. Read the tool result (UI tree delta showing what changed)
+5. Read the tool result (tree delta or replacement snapshot)
 6. Repeat from step 3
 ```
 
-The tool result contains a JSON UI tree delta (or a fallback full JSON tree) after the action was executed and the UI settled. This eliminates the need to re-read the full tree after each action. On the stream API, JSON sessions likewise receive JSON deltas (`MD_PKT_UI_TREE_DELTA`), while compact sessions receive full compact snapshot replacements (`MD_PKT_UI_TREE`) after every action.
+The tool result contains a JSON UI tree delta (or a fallback full JSON tree) after the action was executed. On Linux Wayland, native click-by-ID replies
+use a full snapshot after a relevant accessibility change from the target
+application, or after a bounded observation deadline if no change arrives.
+This reports the state observed, not proof that an application completed an
+operation. On the stream API, JSON sessions receive delta packets or full tree
+replacements; compact sessions always receive full compact replacements.
 
 For applications with partial accessibility coverage, use `metadesk_screenshot` to capture specific regions as a vision fallback.
 
@@ -200,14 +205,28 @@ Tool-level errors return `"isError": true` in the result:
 │  MdAgent (action handler)                               │
 │  ├─ Parse action → resolve target via a11y tree         │
 │  ├─ Inject input via platform HAL                       │
-│  ├─ Wait for UI settle (100ms)                          │
-│  └─ Diff a11y tree → return delta                       │
+│  ├─ Observe accessibility change or settle             │
+│  └─ Return tree delta or replacement                    │
 ├─────────────────────────────────────────────────────────┤
 │  Platform HAL                                           │
 │  ├─ A11y: AT-SPI2 (Linux), AXUIElement (macOS), UIA    │
 │  └─ Input: uinput (Linux), CGEvent (macOS), SendInput   │
 └─────────────────────────────────────────────────────────┘
 ```
+
+## GNOME host prerequisites
+
+The host enables GNOME desktop accessibility when an agent session needs it
+and restores the previous setting after the last lease ends. To manage the
+setting yourself, start the host with `--no-enable-accessibility`; if the
+setting is off, enable it before trying agent actions. Already-running
+Chromium or Electron apps may need a restart after enabling it. See
+[desktop accessibility and HTTP leases](host-management.md#desktop-accessibility).
+
+Click-by-ID verifies the hit on X11. On Wayland it activates eligible
+accessibility controls directly and reports `occlusion-unverified`: it cannot
+tell whether another window covers the control. GTK3 and GTK4 were exercised;
+Qt, Chromium and Electron were not runtime-tested in this release round.
 
 ## Accessibility Coverage Tiers
 

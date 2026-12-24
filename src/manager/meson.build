@@ -25,7 +25,7 @@ gnome = import('gnome')
 manager_resources = gnome.compile_resources('manager-resources', 'manager.gresource.xml',
   source_dir : meson.current_source_dir(), c_name : 'md_manager')
 manager_ui_deps = [dep_manager_model, dep_manager_gtk, dep_manager_adw, dependency('jansson')]
-manager_ui_sources = ['window.c', 'pair-dialog.c', 'access-page.c', 'hosts-page.c', manager_resources]
+manager_ui_sources = ['window.c', 'preferences-dialog.c', 'pair-dialog.c', 'access-page.c', 'hosts-page.c', manager_resources]
 manager_qr = get_option('manager_qr')
 manager_qr_deps = [dependency('libqrencode', required : manager_qr),
   dependency('zbar', required : manager_qr), dependency('gdk-pixbuf-2.0', required : manager_qr)]
@@ -38,6 +38,12 @@ if manager_qr_enabled
   manager_ui_deps += manager_qr_deps
   manager_ui_sources += 'host-qr.c'
   manager_ui_args += '-DMD_HAVE_MANAGER_QR'
+endif
+if manager_qr_enabled
+  manager_first_contact = executable('test_manager_first_contact',
+    ['../../tests/test_manager_first_contact.c', 'host-qr.c'],
+    include_directories : manager_inc, dependencies : manager_ui_deps)
+  test('GTK first-contact parser parity', manager_first_contact, suite : 'manager')
 endif
 message('Manager QR: ' + (manager_qr_enabled ? 'enabled' : 'disabled'))
 manager_ui = static_library('metadesk-manager-ui', manager_ui_sources,

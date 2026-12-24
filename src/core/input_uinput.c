@@ -357,6 +357,7 @@ static int create_keyboard(void) {
     }
 
     ioctl(fd, UI_SET_EVBIT, EV_KEY);
+    ioctl(fd, UI_SET_EVBIT, EV_REP);
 
     for (int k = KEY_ESC; k <= KEY_F12; k++)
         ioctl(fd, UI_SET_KEYBIT, k);
@@ -373,6 +374,9 @@ static int create_keyboard(void) {
     ioctl(fd, UI_SET_KEYBIT, KEY_RIGHTMETA);
     ioctl(fd, UI_SET_KEYBIT, KEY_CAPSLOCK);
     ioctl(fd, UI_SET_KEYBIT, KEY_SYSRQ);
+    ioctl(fd, UI_SET_KEYBIT, KEY_KPENTER);
+    ioctl(fd, UI_SET_KEYBIT, KEY_KPSLASH);
+    ioctl(fd, UI_SET_KEYBIT, KEY_COMPOSE);
     ioctl(fd, UI_SET_KEYBIT, KEY_SCROLLLOCK);
     ioctl(fd, UI_SET_KEYBIT, KEY_PAUSE);
     ioctl(fd, UI_SET_KEYBIT, KEY_INSERT);

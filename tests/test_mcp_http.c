@@ -1863,8 +1863,10 @@ static void test_grant_change_list_changed(void)
                      .caps = { MD_CAP_AGENT | MD_CAP_INPUT, MD_CAP_AGENT } };
     snprintf(acl.pk[0], sizeof(acl.pk[0]), "%s", pk1 ? pk1 : "");
     snprintf(acl.pk[1], sizeof(acl.pk[1]), "%s", pk2 ? pk2 : "");
+    MdDesktopAccess desktop;
+    md_desktop_access_init(&desktop, false); /* Detect only. No test mutates the desktop. */
     MdMcpServer *mcp = make_caps_server();
-    MdMcpHttpConfig cfg = { .server = mcp, .ephemeral_port = true, .token_file = token_path,
+    MdMcpHttpConfig cfg = { .server = mcp, .desktop = &desktop, .ephemeral_port = true, .token_file = token_path,
         .nip98_grant = watch_acl_grant, .nip98_grant_userdata = &acl,
         .nip98_grant_watch = watch_acl_watch };
     MdMcpHttp *http = md_mcp_http_create(&cfg);
@@ -1889,6 +1891,27 @@ static void test_grant_change_list_changed(void)
         cJSON_GetObjectItem(resp, "result"), "capabilities"), "tools");
     MD_CHECK(status == 200 && cJSON_IsTrue(cJSON_GetObjectItem(tool_caps, "listChanged")));
     cJSON_Delete(resp);
+    MD_CHECK(!strcmp(md_mcp_http_desktop_status(http).state, "idle"));
+
+    /* The first live NIP-98 SSE holds the same lease as a bearer SSE. */
+    char *auth = loopback_auth(port, "GET", false, false);
+    MdSocket first = sse_connect_auth(port, auth);
+    free(auth);
+    MD_CHECK(first >= 0);
+    int64_t lease_deadline = md_now_ms() + 5000;
+    while (md_mcp_http_sse_client_count(http) != 1 && md_now_ms() < lease_deadline)
+        sched_yield();
+    MD_CHECK(md_mcp_http_sse_client_count(http) == 1);
+    MD_CHECK(strcmp(md_mcp_http_desktop_status(http).state, "idle") != 0);
+    watch_acl_change(&acl, 0, MD_MCP_GRANT_UNKNOWN);
+    MD_CHECK(!strcmp(md_mcp_http_desktop_status(http).state, "idle"));
+    watch_acl_change(&acl, 0, MD_CAP_AGENT | MD_CAP_INPUT);
+    MD_CHECK(strcmp(md_mcp_http_desktop_status(http).state, "idle") != 0);
+    watch_acl_change(&acl, 0, 0);
+    MD_CHECK(!strcmp(md_mcp_http_desktop_status(http).state, "idle"));
+    MD_CHECK(sse_closed(first));
+    md_socket_close(first);
+    watch_acl_change(&acl, 0, MD_CAP_AGENT | MD_CAP_INPUT);
 
     /* Streams: A (pk1, agent+input), B (pk2, agent), T (bearer). */
     MdSocket fds[3];
@@ -1949,6 +1972,7 @@ static void test_grant_change_list_changed(void)
     for (int i = 0; i < 3; i++) md_socket_close(fds[i]);
     shutdown_http(http);
     pthread_join(tid, NULL);
+    MD_CHECK(!strcmp(md_mcp_http_desktop_status(http).state, "idle"));
     md_mcp_http_destroy(http);
     /* destroy unregistered the listener and withdrew the advertisement. */
     MD_CHECK(acl.on_change == NULL);

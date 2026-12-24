@@ -65,7 +65,7 @@ for bundle in Metadesk.app 'Metadesk Manager.app'; do
     MD_MACOS_MIN=13.0 packaging/macos/verify-app.sh "$app"
     fw=$app/Contents/Frameworks
     reject_codecs "$fw"
-    # build-app.sh leaves the node out when its prefix has none; a release may not.
+    # Verify the node in the actual DMG payload, not just the build prefix.
     grep -aq 'embedded FIPS node running as' "$fw/libmetadesk.0.dylib" || {
         echo "$bundle was built without the embedded FIPS node" >&2; exit 1; }
     # Enumerate both copies from the mounted DMG, not the producer prefix.
@@ -94,7 +94,8 @@ git -C "$work/proxy-libintl" fetch -q --depth=1 "$(jq -er .url <<< "$pin")" "$co
 git -C "$work/proxy-libintl" archive --format=tar "$commit" \
     > "$closure/proxy-libintl-$(jq -er .version <<< "$pin").tar"
 cp packaging/macos/GLIB-SOURCE.md "$closure/README.md"
-cp packaging/macos/build-deps.py packaging/git_source.py "$deps/deps.lock.json" "$closure/"
+cp packaging/macos/build-deps.py packaging/macos/macos_ca.h \
+    packaging/macos/libwebsockets-app-trust.patch packaging/git_source.py "$deps/deps.lock.json" "$closure/"
 
 python3 packaging/macos/measure_dmg.py "$mountpoint" "$deps/deps.lock.json" > "$work/inventory.json"
 # Enforce existing reviewed routes on the measured payload before recording it.

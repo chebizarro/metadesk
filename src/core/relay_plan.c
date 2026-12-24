@@ -4,6 +4,8 @@
 #include <curl/curl.h>
 #include <nostr-event.h>
 #include <nostr-kinds.h>
+#include <nostr-relay.h>
+#include <nostr-simple-pool.h>
 #include <nostr/nip11/nip11.h>
 #include <nostr/nip17/nip17.h>
 #include <nostr/nip65/nip65.h>
@@ -11,7 +13,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+static bool local_fixture(const char *url) {
+#ifdef MD_TEST_INBOX_LOOPBACK
+    /* Compiled only into the host-binding fixture, never into libmetadesk. */
+    extern bool md_test_inbox_loopback;
+    if (md_test_inbox_loopback && url && !strncmp(url, "ws://127.0.0.1:", 15)) return true;
+#endif
+    (void)url;
+    return false;
+}
+
 static char *relay_url(const char *url, bool explicit, uint64_t deadline_ns) {
+    explicit |= local_fixture(url);
     if (!url || strlen(url) > MD_RELAY_URL_MAX || !strstr(url, "://") ||
         strpbrk(url, "\\?#") || !md_discovery_http_init()) return NULL;
     for (const unsigned char *p = (const unsigned char *)url; *p; ++p)
@@ -53,12 +66,33 @@ static char *relay_url(const char *url, bool explicit, uint64_t deadline_ns) {
     return out;
 }
 
-bool md_relay_target_check(const MdRelayTarget *target, uint64_t deadline_ns) {
-    if (!deadline_ns) deadline_ns = md_monotonic_ns() + 10000000000ULL;
-    char *url = target ? relay_url(target->url, target->source == MD_RELAY_CONFIGURED, deadline_ns) : NULL;
-    bool valid = url != NULL;
-    free(url);
-    return valid;
+NostrRelay *md_relay_target_new(const MdRelayTarget *target) {
+    bool explicit = target->source == MD_RELAY_CONFIGURED || local_fixture(target->url);
+    return nostr_relay_new_with_dial_policy(NULL, target->url,
+        explicit ? NULL : &md_discovery_dial_policy, NULL);
+}
+
+NostrRelay *md_relay_session_register(NostrSimplePool *pool, const MdRelayTarget *target) {
+    static const NostrRelayReconnectPolicy policy = {
+        .initial_delay_ms = 500, .max_delay_ms = 15000, .jitter_percent = 25,
+        .ws_ping_seconds = 10, .ws_hangup_seconds = 25,
+    };
+    NostrRelay *relay = md_relay_target_new(target);
+    if (!relay || !nostr_relay_set_reconnect_policy(relay, &policy)) {
+        nostr_relay_free(relay);
+        return NULL;
+    }
+    /* Mixed provenance: install the individually constructed relay before
+     * any pool operation that could construct a legacy relay for this URL. */
+    nostr_simple_pool_add_relay(pool, relay);
+    pthread_mutex_lock(&pool->pool_mutex);
+    bool registered = false;
+    for (size_t i = 0; i < pool->relay_count; ++i)
+        if (pool->relays[i] == relay) { registered = true; break; }
+    pthread_mutex_unlock(&pool->pool_mutex);
+    if (registered) return relay;
+    nostr_relay_free(relay);
+    return NULL;
 }
 
 bool md_relay_plan_add(MdRelayPlan *plan, const char *url, MdRelaySource source) {
@@ -230,17 +264,46 @@ MdRelayAuth md_relay_auth_from_json(const char *json) {
     return auth;
 }
 
-MdRelayAuth md_relay_probe_auth(const MdRelayTarget *target) {
-    bool explicit = target && target->source == MD_RELAY_CONFIGURED;
+bool md_relay_information_url(const char *url, char *out, size_t size) {
+    bool tls = url && !strncmp(url, "wss://", 6);
+    if (!url || (!tls && strncmp(url, "ws://", 5))) return false;
+    int n = snprintf(out, size, "%s://%s", tls ? "https" : "http", url + (tls ? 6 : 5));
+    return n > 0 && (size_t)n < size;
+}
+
+static char *relay_information_until(const MdRelayTarget *target, uint64_t deadline_ns,
+    bool (*cancelled)(void *), void *data) {
+    bool explicit = target && (target->source == MD_RELAY_CONFIGURED || local_fixture(target->url));
     char *url = target ? relay_url(target->url, explicit, 0) : NULL;
-    if (!url) return MD_RELAY_AUTH_UNKNOWN;
+    if (!url) return NULL;
     char http[MD_RELAY_URL_MAX + 8];
-    bool tls = !strncmp(url, "wss://", 6);
-    snprintf(http, sizeof(http), "%s://%s", tls ? "https" : "http", url + (tls ? 6 : 5));
+    bool ok = md_relay_information_url(url, http, sizeof(http));
     free(url);
+    if (!ok) return NULL;
     /* Do not let an operator-approved local URL delegate trust via redirects. */
-    char *json = md_discovery_http_get(http, "Accept: application/nostr+json", !explicit, 3000, NULL);
+    uint64_t now = md_monotonic_ns();
+    if (now >= deadline_ns || deadline_ns - now < 1000000ULL) return NULL;
+    uint64_t ms = (deadline_ns - now) / 1000000ULL;
+    return md_discovery_http_get_cancellable(http, "Accept: application/nostr+json", !explicit,
+                                 ms < 3000 ? (int)ms : 3000, NULL, cancelled, data);
+}
+
+MdRelayAuth md_relay_probe_auth_until(const MdRelayTarget *target, uint64_t deadline_ns) {
+    char *json = relay_information_until(target, deadline_ns, NULL, NULL);
     MdRelayAuth auth = md_relay_auth_from_json(json);
     free(json);
     return auth;
+}
+
+bool md_relay_advertises_expiration(const MdRelayTarget *target, uint64_t deadline_ns,
+    bool (*cancelled)(void *), void *data) {
+    if (!target || target->source != MD_RELAY_CONFIGURED) return false;
+    char *json = relay_information_until(target, deadline_ns, cancelled, data);
+    RelayInformationDocument *info = json ? nostr_nip11_parse_info(json) : NULL;
+    bool supported = false;
+    if (info && info->supported_nips) for (int i = 0; i < info->supported_nips_count; ++i)
+        if (info->supported_nips[i] == 40) { supported = true; break; }
+    nostr_nip11_free_info(info);
+    free(json);
+    return supported;
 }

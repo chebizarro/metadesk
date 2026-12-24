@@ -116,7 +116,7 @@ MdFipsEmbed *md_fips_embed_open(const MdFipsEmbedOpen *open, char *err, size_t e
  * anyone: either the previous node is still the one named (its release
  * failed, and the next call tries that again first) or nobody is.
  * A node without the Nostr rendezvous (a --fips-config that does not enable
- * it, or Windows, where libfipsnode has none yet) reaches only the peers its
+ * it) reaches only the peers its
  * configuration lists: there this returns 0 and changes nothing. */
 int md_fips_embed_admit(MdFipsEmbed *node, const char *npub);
 
@@ -127,6 +127,12 @@ int md_fips_embed_admit(MdFipsEmbed *node, const char *npub);
  * them, so give those calls timeouts. Streams still open read end of stream
  * afterwards. NULL is a no-op. */
 void md_fips_embed_stop(MdFipsEmbed *node);
+
+/* Host shutdown: consume the node and its last server, after all application
+ * stream/accept owners have stopped. Stop the runtime before releasing that
+ * listener to avoid a synchronous unlisten against the running stack.
+ * With a NULL node this just destroys the (ordinary TCP) server. */
+void md_fips_embed_stop_with_listener(MdFipsEmbed *node, MdStreamServer *server);
 
 /* The running node's identity. Either output may be NULL. 0, or -1. */
 int md_fips_embed_identity(MdFipsEmbed *node,
@@ -187,6 +193,46 @@ const char *md_fips_rendezvous_describe(const MdFipsRendezvous *r, char *buf, si
 /* The libfipsnode ABI this build was compiled against; 0 without the
  * embedded node. */
 unsigned md_fips_embed_abi(void);
+
+/* Whether the loaded library and platform support the LAN API. This does
+ * not probe multicast permissions or network availability. */
+bool md_fips_embed_lan_supported(void);
+
+/* A browse-only node; no identity, mesh, responder or automatic dialing. */
+MdFipsEmbed *md_fips_embed_lan_browser(void);
+
+#define MD_FIPS_LAN_NODES 64
+#define MD_FIPS_LAN_ENDPOINTS 4
+#define MD_FIPS_LAN_UNAVAILABLE "LAN discovery unavailable"
+typedef struct {
+    uint8_t address[16];
+    uint32_t scope_id;
+    uint16_t port;
+    uint8_t address_len;
+} MdFipsLanEndpoint;
+typedef struct {
+    uint64_t generation;
+    size_t count;
+    struct {
+        char npub[MD_FIPS_EMBED_NPUB_MAX];
+        size_t count;
+        MdFipsLanEndpoint endpoints[MD_FIPS_LAN_ENDPOINTS];
+    } nodes[MD_FIPS_LAN_NODES];
+} MdFipsLanSnapshot;
+
+/* Watch, but never read or close, the borrowed descriptor on one UI owner.
+ * Call read on startup and on wake: it drains the queue then copies the
+ * latest view (including after LAN_CHANGED and OVERFLOW). On error, discard
+ * the old view. These two functions are for report-only handles. */
+int md_fips_embed_lan_fd(MdFipsEmbed *browser);
+int md_fips_embed_lan_read(MdFipsEmbed *browser, MdFipsLanSnapshot *out);
+
+/* Initiate an exact-peer UDP dial, without changing admission. A NULL view
+ * reads the mesh node's current LAN snapshot; an explicit copy is a hint,
+ * not authority. Caller must already have authenticated the exact npub.
+ * Returns an errno value (e.g. ENOENT if there is no usable LAN hint).
+ * Route readiness and streams still use the standard embedded-node API. */
+int md_fips_embed_lan_dial(MdFipsEmbed *node, const char *npub, const MdFipsLanSnapshot *hints);
 
 /* Open a stream to `port` on the node `npub` (plaintext; upgrade with
  * md_stream_start_tls()). timeout_ms 0: TCP's own SYN retries bound it.

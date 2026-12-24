@@ -41,10 +41,11 @@ typedef enum {
 } MdTreeFormat;
 
 /* Default keepalive interval in milliseconds */
-#define MD_SESSION_KEEPALIVE_DEFAULT_MS 5000
+#define MD_SESSION_KEEPALIVE_DEFAULT_MS 1000
 
-/* Timeout multiplier: session is dead after this many missed keepalives */
-#define MD_SESSION_KEEPALIVE_TIMEOUT_MULT 3
+/* Silence is time since the last inbound packet, not a missed-ping counter. */
+#define MD_SESSION_KEEPALIVE_TIMEOUT_MULT 6
+#define MD_SESSION_SILENCE_MS (MD_SESSION_KEEPALIVE_DEFAULT_MS * MD_SESSION_KEEPALIVE_TIMEOUT_MULT)
 
 /* Session context */
 typedef struct {
@@ -91,7 +92,7 @@ bool md_session_on_ping(MdSession *s, uint64_t timestamp_ms);
  * stream binds so a peer that never answers is also detected. */
 void md_session_on_pong(MdSession *s, uint64_t timestamp_ms);
 
-/* True once an ACTIVE session has heard nothing from its peer for more than
+/* True once an ACTIVE session has heard nothing from its peer for at least
  * keepalive_ms * MD_SESSION_KEEPALIVE_TIMEOUT_MULT; the caller must then
  * treat the connection as lost (a silent partition sends no FIN/RST). */
 bool md_session_is_timed_out(const MdSession *s, uint64_t now_ms);
@@ -133,6 +134,7 @@ bool md_session_is_timed_out(const MdSession *s, uint64_t now_ms);
  * 32 lowercase hex characters, bounded by authenticated wall-clock times. */
 #define MD_SESSION_REQUEST_ID_LEN 32
 #define MD_SESSION_REQUEST_MAX_LIFETIME_S 180
+#define MD_SESSION_STARTUP_MAX_S 240 /* continuation only; never ingress freshness */
 #define MD_SESSION_CLOCK_SKEW_S 30
 #define MD_SESSION_FIPS_NODE_MAX 64 /* bech32 npub plus NUL */
 
@@ -147,6 +149,9 @@ typedef struct {
     bool quality_present;
     uint32_t    capabilities;      /* bitwise OR of MdCapability */
     MdTreeFormat tree_format;
+    bool         input_edges;     /* optional raw input down/up */
+    bool         startup_wait;     /* understands session_pending */
+    bool         live_grants;      /* optional v1 stream grant updates */
     bool         stream_tls;       /* supports pinned TLS 1.3 */
     char         fips_addr[128];   /* client's npub / FIPS addr  */
     char         fips_node[MD_SESSION_FIPS_NODE_MAX]; /* client's embedded node npub; "" if absent */
@@ -159,6 +164,9 @@ typedef struct {
 typedef struct {
     MdCaptureOutputs outputs;
     bool outputs_present;
+    int64_t startup_until;        /* echo the signed interim deadline, or zero */
+    bool input_edges;             /* echoed only with an INPUT grant */
+    bool live_grants;              /* echoed only when requested */
     uint8_t clipboard_directions;
     MdQuality quality;
     bool quality_present;
@@ -175,8 +183,19 @@ typedef struct {
  * Unknown reasons fail closed; display only the local, actionable text below. */
 typedef struct {
     char request_id[MD_SESSION_REQUEST_ID_LEN + 1];
+    int64_t startup_until;
     char reason[32]; /* capture_unavailable, request_refused or tls_required */
 } MdSessionReject;
+typedef struct {
+    char request_id[MD_SESSION_REQUEST_ID_LEN + 1];
+    int64_t startup_until;
+} MdSessionPending;
+char *md_session_pending_to_json(const MdSessionPending *pending);
+int md_session_pending_from_json(const char *json, MdSessionPending *out);
+bool md_session_pending_matches(const MdSessionPending *pending, const MdSessionRequest *request,
+                                int64_t rumor_created_at);
+bool md_session_reply_in_window(const MdSessionRequest *request, int64_t announced_until,
+                                 int64_t reply_until, int64_t rumor_created_at);
 char *md_session_reject_to_json(const MdSessionReject *reject);
 int md_session_reject_from_json(const char *json, MdSessionReject *out);
 bool md_session_reject_matches_request(const MdSessionReject *reject,
@@ -205,6 +224,20 @@ int md_session_accept_from_json(const char *json, MdSessionAccept *out);
  * The token is delivered only in the authenticated acceptance DM. */
 #define MD_SESSION_JSON_MAX 8192
 #define MD_SESSION_TOKEN_LIFETIME_MS 30000
+
+/* Post-ACK state on MD_PKT_SESSION_STATE. Revision zero is the initial grant.
+ * The receiver owns this state; update masks are complete, not deltas. */
+typedef struct {
+    uint64_t revision;
+    uint32_t granted;
+} MdSessionGrants;
+typedef enum {
+    MD_GRANTS_INVALID = -1, MD_GRANTS_UNCHANGED, MD_GRANTS_REDUCED, MD_GRANTS_REVOKED
+} MdSessionGrantResult;
+char *md_session_grants_json(const char *session_id, MdSessionGrants grants);
+char *md_session_end_json(const char *session_id);
+MdSessionGrantResult md_session_grants_receive(const cJSON *root, bool negotiated,
+                                               const char *session_id, MdSessionGrants *current);
 #define MD_SESSION_BIND_TIMEOUT_MS 5000
 
 /* Reserve a CSPRNG token for a negotiating host session and fill its DM. */

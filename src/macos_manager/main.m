@@ -6,6 +6,7 @@
 #import "identity_page.h"
 #import "main_window.h"
 #import "ui.h"
+#include "identity_resolver.h"
 #include <signal.h>
 
 static NSString *const MDHelpURL = @"https://github.com/chebizarro/metadesk/blob/master/docs/manager-macos.md";
@@ -38,6 +39,7 @@ static NSMenu *Submenu(NSMenu *bar, NSString *title) {
     dispatch_queue_t _previewQueue;
     dispatch_source_t _terminate;
     NSTimer *_terminationDeadline;
+    NSString *_startupConnectionLink;
     BOOL _terminationPending, _terminationReplied, _smokeReady;
 }
 - (instancetype)initWithHosts:(MDHostsPage *)hosts local:(MDLocalHostPages *)local identity:(MDIdentityPage *)identity {
@@ -231,6 +233,7 @@ static NSMenu *Submenu(NSMenu *bar, NSString *title) {
 }
 - (void)sectionChanged:(NSString *)section {
     if (self.smokeQuit) return; // Don’t read or sync host/account state.
+    [_hostsPage setPresencePageSelected:[section isEqual:@"Hosts"]];
     if ([section isEqual:@"Hosts"]) [_hostsPage activate];
     if ([section isEqual:@"Relays"]) [_hostsPage relaysAppeared];
     if ([section isEqual:@"Identity"]) [_identity activate];
@@ -240,9 +243,24 @@ static NSMenu *Submenu(NSMenu *bar, NSString *title) {
     if (MDContainsSecretKey(text)) { _main.searchField.stringValue=@""; text=@""; } /* backstop */
     [_hostsPage setSearchText:text];
 }
+- (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
+    (void)application;
+    if (urls.count != 1 || _terminationPending || self.smokeQuit) return;
+    NSString *uri = urls.firstObject.absoluteString;
+    if ([uri lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > MD_IDENTITY_INPUT_MAX) return;
+    if (!_main) { _startupConnectionLink = uri; return; }
+    if (!self.canNavigateToHosts) return;
+    [self showSection:@"Hosts"];
+    [_hostsPage openConnectionLink:uri];
+}
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
     [self makeMainWindow];
+    if (_startupConnectionLink) {
+        [self showSection:@"Hosts"];
+        [_hostsPage openConnectionLink:_startupConnectionLink];
+        _startupConnectionLink = nil;
+    }
     /* Publish readiness (the visible window) only once a terminal stop can be
      * observed. SIGTERM uses the same asynchronous drain path as Quit. */
     _terminate=dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL,SIGTERM,0,dispatch_get_main_queue());

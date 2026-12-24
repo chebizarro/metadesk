@@ -5,11 +5,14 @@
 #endif
 #include "launch.h"
 #include "managed_store_controller.h"
+#include "host_presence.h"
+#include "fips_embed.h"
 #include "model.h"
 #include "md_time.h"
 #include "session.h"
 #include "stream.h"
 #include <jansson.h>
+#include <glib-unix.h>
 #include <nostr/nip19/nip19.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,9 +22,9 @@ enum { HOSTS, META, FAVORITES, NDOCS };
 static const char *const coordinates[NDOCS] = {MD_STORE_HOSTS, MD_STORE_MANAGEMENT, MD_STORE_FAVORITES};
 
 typedef struct { char revision[65]; json_t *winner, *draft; MdStoreResult status; MdStoreSync sync; gboolean review_ready; } Doc;
-typedef struct { Doc doc[NDOCS]; json_t *recents; GHashTable *tags; gboolean store; } View;
+typedef struct { Doc doc[NDOCS]; json_t *recents; GHashTable *tags; gboolean store, presence_eligible; size_t presence_count; MdPresenceObservation presence[MD_PRESENCE_REFRESH_LIMIT]; } View;
 typedef enum {
-    CONFIGURE, START_SYNC, READ, RESOLVE, EDIT, RETRY, RECORD, IMPORT, EXPORT, CLOSE,
+    CONFIGURE, START_SYNC, READ, RESOLVE, BROWSE_ANNOUNCEMENTS, EDIT, RETRY, RECORD, IMPORT, EXPORT, CLOSE,
 #ifdef MD_HAVE_MANAGER_QR
     SCAN,
 #endif
@@ -38,6 +41,7 @@ typedef struct {
     GError *error;
     View *view;
     MdIdentity identity;
+    MdPublicHosts *announcements;
     MdResolveResult resolution;
     char review_hosts[65], review_meta[65];
     gboolean action_ok;
@@ -69,18 +73,27 @@ typedef struct {
     MdManagerLaunch *launch;
     char launched[65];
     MdLaunchMessage phase;
-    gboolean record_pending;
-    MdRecentOutcome recent_outcome;
-    char recent_key[65];
+    GQueue pending_recents;
     /* Only the serialized task worker accesses these. */
     MdAccountStartup account;
     MdStoreController *store;
+    GMutex presence_lock;
+    MdStoreController *presence_store; /* borrowed under presence_lock */
+    GtkWidget *presence_controls, *lan_unavailable;
+    MdFipsEmbed *lan_browser;
+    MdFipsLanSnapshot lan;
+    guint lan_watch;
+    gboolean lan_failed;
+    gboolean mapped;
+    GdkSurface *presence_surface;
+    gulong presence_window_handler;
 } Hosts;
 
 static void start(Hosts *, Job *);
 static void render(Hosts *);
 static void present_review(Hosts *, const Job *);
 static void present_import(Hosts *, const char *);
+static void present_announcements(Hosts *, const MdPublicHosts *);
 static void kick(Hosts *);
 static gboolean member_set(json_t *, const char *, gboolean);
 
@@ -111,6 +124,7 @@ static void free_edit(gpointer data) {
 }
 static void free_job(gpointer data) {
     Job *j = data;
+    g_free(j->announcements);
     g_free(j->directory); g_free(j->key); g_strfreev(j->relays);
     g_free(j->address); g_free(j->route); g_free(j->coordinate);
     g_clear_object(&j->file); g_clear_error(&j->error);
@@ -121,17 +135,66 @@ static void free_job(gpointer data) {
     g_free(j);
 }
 static void clear_worker(Hosts *p) {
+    g_mutex_lock(&p->presence_lock);
+    p->presence_store = NULL;
+    g_mutex_unlock(&p->presence_lock);
     md_store_controller_close(p->store);
     p->store = NULL;
     md_account_startup_clear(&p->account);
 }
+static void stop_lan(Hosts *p) {
+    if (p->lan_watch) g_clear_handle_id(&p->lan_watch, g_source_remove);
+    md_fips_embed_stop(p->lan_browser);
+    p->lan_browser = NULL;
+    p->lan.count = 0;
+}
+
+static gboolean lan_changed(gint fd, GIOCondition condition, gpointer data) {
+    (void)fd;
+    Hosts *p = data;
+    if (!(condition & G_IO_IN) || md_fips_embed_lan_read(p->lan_browser, &p->lan)) {
+        p->lan_failed = TRUE;
+        p->lan_watch = 0;
+        stop_lan(p);
+    }
+    render(p);
+    return p->lan_watch != 0;
+}
+
+static void sync_lan(Hosts *p) {
+    gboolean wanted = FALSE;
+    if (p->mapped && p->view)
+        for (size_t i = 0; i < p->view->presence_count; ++i)
+            if (p->view->presence[i].fips_node[0]) { wanted = TRUE; break; }
+    if (!wanted) {
+        stop_lan(p);
+        p->lan_failed = FALSE;
+    } else if (!p->lan_failed && !p->lan_browser && md_fips_embed_lan_supported()) {
+        p->lan_browser = md_fips_embed_lan_browser();
+        int fd = md_fips_embed_lan_fd(p->lan_browser);
+        if (fd < 0 || md_fips_embed_lan_read(p->lan_browser, &p->lan)) {
+            p->lan_failed = TRUE;
+            stop_lan(p);
+        } else {
+            p->lan_watch = g_unix_fd_add(fd, G_IO_IN | G_IO_HUP | G_IO_ERR, lan_changed, p);
+        }
+    }
+    gtk_widget_set_visible(p->lan_unavailable, !md_fips_embed_lan_supported() || p->lan_failed);
+}
+
 static void free_page(gpointer data) {
     Hosts *p = data;
     g_atomic_int_set(&p->closed, TRUE);
+    stop_lan(p);
     md_manager_launch_free(p->launch);
+    g_queue_clear_full(&p->pending_recents, free_job);
     g_assert(p->store == NULL && p->account.accounts == NULL && p->account.store == NULL);
     free_view(p->view);
     g_weak_ref_clear(&p->weak_page);
+    if (p->presence_window_handler)
+        g_signal_handler_disconnect(p->presence_surface, p->presence_window_handler);
+    g_clear_object(&p->presence_surface);
+    g_mutex_clear(&p->presence_lock);
     g_clear_object(&p->application);
     g_free(p->directory); g_free(p->key); g_strfreev(p->relays);
     g_free(p->previous_client); g_free(p->previous_hosts);
@@ -148,6 +211,16 @@ static void changed(void *data) {
     if (g_atomic_int_get(&p->closed) || !g_atomic_int_compare_and_exchange(&p->read_queued, 0, 1)) return;
     GObject *page = g_weak_ref_get(&p->weak_page);
     if (page) g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, refresh_on_main, page, g_object_unref);
+}
+static gboolean presence_on_main(gpointer page) {
+    Hosts *p = g_object_get_data(G_OBJECT(page), HOSTS_DATA);
+    if (!g_atomic_int_get(&p->closed) && p->view) render(p);
+    return G_SOURCE_REMOVE;
+}
+static void presence_changed(void *data) {
+    Hosts *p = data;
+    GObject *page = g_weak_ref_get(&p->weak_page);
+    if (page) g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, presence_on_main, page, g_object_unref);
 }
 static json_t *parse(char *plain) {
     json_t *result = plain ? json_loads(plain, 0, NULL) : NULL;
@@ -179,6 +252,8 @@ static View *snapshot(Hosts *p) {
         g_hash_table_insert(v->tags, g_strdup(uuid), doc);
     }
     v->recents = parse(md_store_controller_recents(p->store));
+    v->presence_eligible = md_store_controller_presence_eligible(p->store);
+    v->presence_count = md_store_controller_presence_snapshot(p->store, v->presence);
     return v;
 }
 static GBytes *read_file(GFile *file, gsize limit, GError **error) {
@@ -219,6 +294,11 @@ static void work(GTask *task, gpointer source, gpointer data, GCancellable *canc
         g_autofree char *dir = g_build_filename(g_get_user_state_dir(), "metadesk", NULL);
         if (!g_mkdir_with_parents(dir, 0700))
             p->store = md_store_controller_open(p->account.binding, dir, changed, p);
+        md_store_controller_on_presence_changed(p->store, presence_changed);
+        g_mutex_lock(&p->presence_lock);
+        p->presence_store = p->store;
+        md_store_controller_presence_visible(p->presence_store, p->mapped && !g_atomic_int_get(&p->closed));
+        g_mutex_unlock(&p->presence_lock);
         break;
     }
     case START_SYNC: {
@@ -228,6 +308,16 @@ static void work(GTask *task, gpointer source, gpointer data, GCancellable *canc
         for (size_t i = 0; j->relays && j->relays[i] && valid; ++i)
             valid = md_relay_plan_add(&plan, j->relays[i], MD_RELAY_CONFIGURED);
         j->action_ok = valid && md_store_controller_start(p->store, &plan);
+        md_relay_plan_clear(&plan);
+        break;
+    }
+    case BROWSE_ANNOUNCEMENTS: {
+        MdRelayPlan plan = {0};
+        gboolean valid = TRUE;
+        for (size_t i = 0; j->relays && j->relays[i] && valid; ++i)
+            valid = md_relay_plan_add(&plan, j->relays[i], MD_RELAY_CONFIGURED);
+        j->announcements = g_new0(MdPublicHosts,1);
+        if (valid) md_host_announcement_browse(&plan, j->key, j->announcements);
         md_relay_plan_clear(&plan);
         break;
     }
@@ -337,6 +427,7 @@ static void completed(GObject *source, GAsyncResult *result, gpointer unused) {
         if (j->action == EDIT || j->action == RETRY) gtk_label_set_text(p->error, store_error(j->result));
         render(p);
         if (j->action == RESOLVE) present_review(p, j);
+        if (j->action == BROWSE_ANNOUNCEMENTS) present_announcements(p, j->announcements);
         if (j->action == IMPORT) {
             if (j->exchange) present_import(p, j->exchange);
             else gtk_label_set_text(p->error, j->error ? j->error->message : "This file is not a supported metadesk-hosts/1 address book");
@@ -344,7 +435,11 @@ static void completed(GObject *source, GAsyncResult *result, gpointer unused) {
         if (j->action == EXPORT) gtk_label_set_text(p->error, j->action_ok ? "" : j->error ? j->error->message : "Could not export hosts to this file");
 #ifdef MD_HAVE_MANAGER_QR
         if (j->action == SCAN) {
-            if (j->address) { gtk_editable_set_text(GTK_EDITABLE(p->address), j->address); gtk_widget_grab_focus(GTK_WIDGET(p->address)); }
+            if (j->address) {
+                gtk_editable_set_text(GTK_EDITABLE(p->route), "");
+                gtk_editable_set_text(GTK_EDITABLE(p->address), j->address);
+                gtk_widget_grab_focus(GTK_WIDGET(p->address));
+            }
             else gtk_label_set_text(p->error, j->error ? j->error->message : "No nprofile QR code found");
         }
 #endif
@@ -388,13 +483,8 @@ static void kick(Hosts *p) {
         j->action = START_SYNC;
         j->relays = g_strdupv(p->relays);
         start(p, j);
-    } else if (p->record_pending) {
-        p->record_pending = FALSE;
-        Job *j = g_new0(Job, 1);
-        j->action = RECORD;
-        j->key = g_strdup(p->recent_key);
-        j->outcome = p->recent_outcome;
-        start(p, j);
+    } else if (!g_queue_is_empty(&p->pending_recents)) {
+        start(p, g_queue_pop_head(&p->pending_recents));
     } else if (p->refresh_pending) {
         p->refresh_pending = FALSE;
         Job *j = g_new0(Job, 1);
@@ -514,16 +604,17 @@ static const char *alias_pin(Hosts *p, const char *alias, gboolean *ambiguous) {
 
 static void launch_progress(MdLaunchMessage msg, gpointer data) {
     Hosts *p = data;
-    if (msg >= MD_LAUNCH_RELAY_AUTH) {
+    if (msg >= MD_LAUNCH_RELAY_AUTH && msg <= MD_LAUNCH_RELAY_REJECTED) {
         const char *detail = msg == MD_LAUNCH_RELAY_AUTH ? "A signaling relay requires authentication" :
             msg == MD_LAUNCH_RELAY_CLOSED ? "A signaling relay closed the subscription" :
             "A signaling relay rejected an event";
         gtk_label_set_text(p->relay_diagnostic, detail);
         return;
     }
-    if (msg == MD_LAUNCH_RESOLVE || msg == MD_LAUNCH_CONNECTED || msg == MD_LAUNCH_CANCELLED || msg == MD_LAUNCH_ENDED)
+    const char *message = md_managed_launch_status_text(msg);
+    if (msg == MD_LAUNCH_RESOLVE || msg == MD_LAUNCH_CONNECTED || msg == MD_LAUNCH_CANCELLED || message)
         gtk_label_set_text(p->relay_diagnostic, "");
-    const char *message = msg == MD_LAUNCH_ENDED ? "Video session ended" : "Connection failed";
+    if (!message) message = "Connection failed";
     static const char *const messages[] = {NULL, "Checking host identity…", "Connecting to signer…",
         "Connecting to relays…", "Checking FIPS route…", "Waiting for approval…", "Connecting…",
         "Binding session…", "Opening video…", "Connected in video window", NULL, "Connection cancelled"};
@@ -536,15 +627,20 @@ static void launch_progress(MdLaunchMessage msg, gpointer data) {
         message = failures[phase];
     }
     gtk_label_set_text(p->progress, message);
-    gtk_button_set_label(p->launch_cancel, msg == MD_LAUNCH_CONNECTED ? "_Disconnect" : "_Cancel Connection");
-    gtk_widget_set_visible(GTK_WIDGET(p->launch_cancel), msg < MD_LAUNCH_FAILED);
+    gboolean disconnect = msg == MD_LAUNCH_CONNECTED || msg == MD_LAUNCH_RETRYING;
+    gtk_button_set_label(p->launch_cancel, disconnect ? "_Disconnect" : "_Cancel Connection");
+    gtk_widget_set_visible(GTK_WIDGET(p->launch_cancel), disconnect || msg < MD_LAUNCH_FAILED);
     if (msg > 0 && msg < MD_LAUNCH_CONNECTED) p->phase = msg;
-    if (msg == MD_LAUNCH_CONNECTED || msg == MD_LAUNCH_FAILED) {
+    if (msg == MD_LAUNCH_CONNECTED || msg == MD_LAUNCH_FAILED || md_managed_launch_signer_failed(msg)) {
         static const MdRecentOutcome outcomes[] = {MD_RECENT_RESOLVE, MD_RECENT_RESOLVE, MD_RECENT_SIGNER,
             MD_RECENT_RELAY, MD_RECENT_FIPS, MD_RECENT_NEGOTIATION, MD_RECENT_FIPS, MD_RECENT_BIND, MD_RECENT_MEDIA};
-        p->recent_outcome = msg == MD_LAUNCH_CONNECTED ? MD_RECENT_CONNECTED : outcomes[MIN(phase, G_N_ELEMENTS(outcomes) - 1)];
-        memcpy(p->recent_key, p->launched, sizeof(p->recent_key));
-        p->record_pending = TRUE;
+        Job *j = g_new0(Job, 1);
+        j->action = RECORD;
+        j->outcome = msg == MD_LAUNCH_CONNECTED ? MD_RECENT_CONNECTED : outcomes[MIN(phase, G_N_ELEMENTS(outcomes) - 1)];
+        j->key = g_strdup(p->launched);
+        /* Keep separate rebinds while the worker is busy, up to the history limit. */
+        if (g_queue_get_length(&p->pending_recents) == 100) free_job(g_queue_pop_head(&p->pending_recents));
+        g_queue_push_tail(&p->pending_recents, j);
         kick(p);
     }
 }
@@ -619,16 +715,11 @@ static void start_launch(Hosts *p, Review *r) {
         ++c->relay_count;
     }
     g_autoptr(GError) error = NULL;
-    /* How this session reaches the mesh is the user's stored preference. One
-     * that cannot be read or used stops the launch here, with the reason. A
-     * direct route is plain TCP and takes none: nothing is read for it. */
-    gboolean usable = TRUE;
-    if (!*c->route) {
-        MdManagerFipsPrefs fips;
-        usable = md_manager_fips_prefs_load(&fips, &error) && md_manager_fips_prefs_apply(&fips, c, &error);
-        md_manager_fips_prefs_clear(&fips);
+    if (!md_manager_fips_prefs_apply_stored(c, &error)) {
+        gtk_label_set_text(p->error, error->message);
+        g_free(c);
+        return;
     }
-    if (!usable) { gtk_label_set_text(p->error, error->message); g_free(c); return; }
     md_manager_launch_free(p->launch);
     g_autofree char *self = g_file_read_link("/proc/self/exe", NULL);
     g_autofree char *directory = self ? g_path_get_dirname(self) : NULL;
@@ -844,7 +935,15 @@ static void resolve(Hosts *p, const char *address, const char *route) {
     g_autofree char *value = g_strstrip(g_strdup(address));
     g_autofree char *hint = g_strstrip(g_strdup(route ? route : ""));
     if (!*value || strlen(value) > MD_MANAGED_ADDRESS_MAX) {
-        gtk_label_set_text(p->error, "Enter an npub, nprofile, public key or NIP-05 name"); return;
+        gtk_label_set_text(p->error, "Enter a connection link, public key or NIP-05 name"); return;
+    }
+    if (g_str_has_prefix(value, MD_HOST_LINK_PREFIX)) {
+        const char *profile = md_identity_profile_input(value, TRUE);
+        if (!profile) {
+            gtk_label_set_text(p->error, "This is not a valid Metadesk connection link.");
+            return;
+        }
+        memmove(value, profile, strlen(profile) + 1);
     }
     if (*hint) {
         g_autoptr(GInetAddress) ip = g_inet_address_new_from_string(hint);
@@ -853,11 +952,9 @@ static void resolve(Hosts *p, const char *address, const char *route) {
     g_autofree char *saved_pin = NULL;
     g_autofree char *alias = md_identity_normalize_nip05(value);
     if (!alias) {
-        if (strchr(value, '@')) { gtk_label_set_text(p->error, md_resolve_error(MD_RESOLVE_INVALID)); return; }
-        /* Non-name identity parsing is local. Look up the saved record before
-         * the worker does any network resolution or relay validation. */
-        MdIdentity id = {0};
-        MdResolveResult result = md_identity_resolve(value, NULL, &id);
+        /* Look up the saved record before any network resolution. */
+        MdIdentity id;
+        MdResolveResult result = md_identity_parse(value, &id);
         if (result != MD_RESOLVE_OK || !reviewable_key(p, id.pubkey)) {
             gtk_label_set_text(p->error, result != MD_RESOLVE_OK ? md_resolve_error(result) :
                 "Reconcile pending or incomplete changes to this host before connecting.");
@@ -917,6 +1014,46 @@ static void review_entry(GtkWidget *widget, gpointer data) {
     Hosts *p = data;
     if (reject_secret(p, GTK_EDITABLE(p->address)) || reject_secret(p, GTK_EDITABLE(p->route))) return;
     resolve(p, gtk_editable_get_text(GTK_EDITABLE(p->address)), gtk_editable_get_text(GTK_EDITABLE(p->route)));
+}
+static void present_announcements(Hosts *p, const MdPublicHosts *result) {
+    GString *text = g_string_new(NULL);
+    time_t now = time(NULL);
+    for (size_t i = 0; result && i < result->count; ++i) {
+        const MdPublicHost *host = &result->hosts[i];
+        gint64 expires = host->created_at + MD_HOST_ANNOUNCEMENT_TTL;
+        if (expires <= now) continue;
+        g_autoptr(GDateTime) end = g_date_time_new_from_unix_local(expires);
+        g_autofree char *stamp = end ? g_date_time_format(end,"%X") : NULL;
+        g_string_append_printf(text,"%s%s\nExpires at %s\n",text->len ? "\n" : "",host->author,stamp ? stamp : "—");
+    }
+    const char *detail = !result || !result->requested ? "Configure address book relays to browse." :
+        result->complete < result->requested ? "Some relays did not finish the query. Results may be incomplete." :
+        !text->len ? "No unexpired announcement found on these relays. Host availability is unknown." :
+        "These host accounts were publicly announced. An announcement does not confirm that a host is connectable.";
+    AdwAlertDialog *dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new("Public Announcements",detail));
+    if (text->len) {
+        GtkWidget *scroll = gtk_scrolled_window_new();
+        gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll),280);
+        gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll),TRUE);
+        GtkWidget *list = label(text->str);
+        gtk_label_set_selectable(GTK_LABEL(list),TRUE);
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll),list);
+        adw_alert_dialog_set_extra_child(dialog,scroll);
+    }
+    g_string_free(text,TRUE);
+    adw_alert_dialog_add_response(dialog,"close","_Close");
+    adw_dialog_present(ADW_DIALOG(dialog),p->page);
+}
+static void browse_announcements_for(Hosts *p, const char *key) {
+    if (p->busy) return;
+    Job *j = g_new0(Job,1);
+    j->action = BROWSE_ANNOUNCEMENTS;
+    j->key = g_strdup(key);
+    j->relays = g_strdupv(p->relays);
+    start(p,j);
+}
+static void browse_announcements(GtkWidget *button, gpointer data) {
+    browse_announcements_for(data, g_object_get_data(G_OBJECT(button), "host-key"));
 }
 static void review_saved(GtkWidget *button, gpointer data) {
     Hosts *p = data;
@@ -1018,6 +1155,52 @@ static void clear_list(GtkListBox *list) {
     while ((child = gtk_widget_get_first_child(GTK_WIDGET(list)))) gtk_list_box_remove(list, child);
 }
 static void edit_host(GtkWidget *, gpointer);
+static void edit_host_for(Hosts *, const char *key);
+
+static void saved_host_action(GSimpleAction *action, GVariant *target, gpointer data) {
+    Hosts *p = data;
+    if (p->busy || !p->view || g_atomic_int_get(&p->closed)) return;
+    const char *key = g_variant_get_string(target, NULL);
+    if (member_index(p->view->doc[HOSTS].winner, key) < 0) return;
+    const char *name = g_action_get_name(G_ACTION(action));
+    if (!strcmp(name, "availability")) {
+        g_mutex_lock(&p->presence_lock);
+        md_store_controller_presence_check(p->presence_store, key);
+        g_mutex_unlock(&p->presence_lock);
+        if (p->lan_failed) { p->lan_failed = FALSE; render(p); }
+    } else if (!strcmp(name, "announcement")) browse_announcements_for(p, key);
+    else edit_host_for(p, key);
+}
+
+static GtkWidget *saved_host_actions(Hosts *p, const char *key) {
+    static const GActionEntry entries[] = {
+        { .name = "availability", .activate = saved_host_action, .parameter_type = "s" },
+        { .name = "announcement", .activate = saved_host_action, .parameter_type = "s" },
+        { .name = "edit", .activate = saved_host_action, .parameter_type = "s" },
+    };
+    const char *labels[] = {"_Check availability", "Check _Public Announcement…", "_Edit Saved Host…"};
+    g_autoptr(GSimpleActionGroup) group = g_simple_action_group_new();
+    g_action_map_add_action_entries(G_ACTION_MAP(group), entries, G_N_ELEMENTS(entries), p);
+    g_simple_action_set_enabled(G_SIMPLE_ACTION(g_action_map_lookup_action(G_ACTION_MAP(group), "availability")),
+        !p->busy && p->relays && *p->relays);
+    g_simple_action_set_enabled(G_SIMPLE_ACTION(g_action_map_lookup_action(G_ACTION_MAP(group), "edit")),
+        !p->busy && (writable(p, META) || writable(p, FAVORITES)));
+    g_autoptr(GMenu) menu = g_menu_new();
+    for (size_t i = 0; i < G_N_ELEMENTS(entries); ++i) {
+        g_autoptr(GMenuItem) item = g_menu_item_new(labels[i], NULL);
+        g_autofree char *action = g_strconcat("host.", entries[i].name, NULL);
+        g_menu_item_set_action_and_target(item, action, "s", key);
+        g_menu_append_item(menu, item);
+    }
+    GtkWidget *button = gtk_menu_button_new();
+    gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(button), "view-more-symbolic");
+    gtk_widget_set_tooltip_text(button, "Saved Host Actions");
+    gtk_accessible_update_property(GTK_ACCESSIBLE(button), GTK_ACCESSIBLE_PROPERTY_LABEL, "Saved Host Actions", -1);
+    gtk_widget_set_valign(button, GTK_ALIGN_CENTER);
+    gtk_widget_insert_action_group(button, "host", G_ACTION_GROUP(group));
+    gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(button), G_MENU_MODEL(menu));
+    return button;
+}
 static void add_host_row(Hosts *p, GtkListBox *list, const char *key, const char *qualified) {
     char fp[MD_KEY_FINGERPRINT_SIZE];
     const char *title = title_for(p, key, fp);
@@ -1025,6 +1208,25 @@ static void add_host_row(Hosts *p, GtkListBox *list, const char *key, const char
     const char *notes = string_field(host_meta(p, key), "notes");
     g_autofree char *recent = last_connected(p, key);
     GString *desc = g_string_new(qualified ? qualified : (alias ? alias : ""));
+    int64_t checked = 0, now = time(NULL);
+    gboolean seen = FALSE;
+    for (size_t i = 0; i < p->view->presence_count; ++i) {
+        const MdPresenceObservation *observation = &p->view->presence[i];
+        if (!strcmp(key, observation->key)) {
+            checked = observation->issued;
+            seen = md_presence_seen_on_lan(observation, md_monotonic_ns(), &p->lan);
+            break;
+        }
+    }
+    if (list == p->saved) {
+        if (desc->len) g_string_append_c(desc, '\n');
+        if (checked && now >= checked && now - checked < MD_PRESENCE_REPLY_TTL) {
+            int min = (int)((now - checked) / 60);
+            if (min) g_string_append_printf(desc, "Available, checked %d min ago", min);
+            else g_string_append(desc, "Available, checked just now");
+        } else g_string_append(desc, "Availability unknown");
+        if (seen) g_string_append(desc, " · " MD_PRESENCE_SEEN_ON_LAN);
+    }
     if (list == p->saved && p->view->tags) {
         const char *uuid; json_t *tag;
         json_object_foreach(tag_labels(p), uuid, tag) {
@@ -1049,7 +1251,16 @@ static void add_host_row(Hosts *p, GtkListBox *list, const char *key, const char
         (!(alias && *alias) || can_review(p)));
     adw_action_row_add_suffix(row, connect);
     adw_action_row_set_activatable_widget(row, connect);
-    if (list == p->saved) {
+    if (list == p->saved && !p->view->presence_eligible) {
+        adw_action_row_add_suffix(row, saved_host_actions(p, key));
+    } else if (list == p->saved) {
+        GtkWidget *announcement = gtk_button_new_from_icon_name("network-workgroup-symbolic");
+        gtk_widget_set_valign(announcement,GTK_ALIGN_CENTER);
+        gtk_widget_set_tooltip_text(announcement,"Check Public Announcement");
+        gtk_accessible_update_property(GTK_ACCESSIBLE(announcement),GTK_ACCESSIBLE_PROPERTY_LABEL,"Check Public Announcement",-1);
+        g_object_set_data_full(G_OBJECT(announcement),"host-key",g_strdup(key),g_free);
+        g_signal_connect(announcement,"clicked",G_CALLBACK(browse_announcements),p);
+        adw_action_row_add_suffix(row,announcement);
         GtkWidget *edit = gtk_button_new_from_icon_name("document-edit-symbolic");
         gtk_widget_set_valign(edit, GTK_ALIGN_CENTER);
         gtk_widget_set_tooltip_text(edit, "Edit Saved Host");
@@ -1099,6 +1310,13 @@ static void document_action(Hosts *p, const char *coord, const Doc *d) {
         gtk_list_box_append(p->saved, label("An address book document is read-only and cannot be overwritten"));
 }
 static void render(Hosts *p) {
+    if (p->view) {
+        g_mutex_lock(&p->presence_lock);
+        p->view->presence_count = md_store_controller_presence_snapshot(p->presence_store, p->view->presence);
+        g_mutex_unlock(&p->presence_lock);
+    }
+    sync_lan(p);
+    gtk_widget_set_visible(p->presence_controls, p->view && p->view->presence_eligible);
     gtk_widget_set_sensitive(GTK_WIDGET(p->review), !p->busy && can_review_key(p));
     gtk_widget_set_sensitive(GTK_WIDGET(p->export_button), !p->busy && p->view && p->view->store && readable(&p->view->doc[HOSTS]) && readable(&p->view->doc[META]));
     gtk_widget_set_sensitive(GTK_WIDGET(p->import_button), !p->busy && writable(p, META) && writable(p, HOSTS));
@@ -1240,8 +1458,9 @@ static void edit_response(AdwAlertDialog *dialog, const char *reply, gpointer da
     if (j->edits) start(p, j); else free_job(j);
 }
 static void edit_host(GtkWidget *button, gpointer data) {
-    Hosts *p = data;
-    const char *key = g_object_get_data(G_OBJECT(button), "host-key");
+    edit_host_for(data, g_object_get_data(G_OBJECT(button), "host-key"));
+}
+static void edit_host_for(Hosts *p, const char *key) {
     if (!p->view || p->busy) return;
     AdwAlertDialog *dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new("Edit Saved Host", NULL));
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
@@ -1553,6 +1772,45 @@ static GtkListBox *section(Hosts *p, const char *title) {
     gtk_box_append(p->content, list);
     return GTK_LIST_BOX(list);
 }
+static void presence_visible(Hosts *p, gboolean mapped) {
+    g_mutex_lock(&p->presence_lock);
+    gboolean minimized = p->presence_surface && GDK_IS_TOPLEVEL(p->presence_surface) &&
+        (gdk_toplevel_get_state(GDK_TOPLEVEL(p->presence_surface)) & GDK_TOPLEVEL_STATE_MINIMIZED);
+    p->mapped = mapped && !minimized && !g_atomic_int_get(&p->closed);
+    md_store_controller_presence_visible(p->presence_store, p->mapped);
+    g_mutex_unlock(&p->presence_lock);
+    if (!p->mapped) { stop_lan(p); p->lan_failed = FALSE; }
+}
+static void presence_window_changed(GdkSurface *surface, GParamSpec *property, gpointer data) {
+    (void)surface; (void)property;
+    Hosts *p = data;
+    presence_visible(p, gtk_widget_get_mapped(p->page));
+}
+static void presence_mapped(GtkWidget *widget, gpointer data) {
+    Hosts *p = data;
+    GtkNative *native = gtk_widget_get_native(widget);
+    GdkSurface *surface = native ? gtk_native_get_surface(native) : NULL;
+    if (surface != p->presence_surface) {
+        if (p->presence_window_handler)
+            g_signal_handler_disconnect(p->presence_surface, p->presence_window_handler);
+        g_set_object(&p->presence_surface, surface);
+        p->presence_window_handler = surface && GDK_IS_TOPLEVEL(surface) ?
+            g_signal_connect(surface, "notify::state", G_CALLBACK(presence_window_changed), p) : 0;
+    }
+    presence_visible(p, TRUE);
+}
+static void presence_unmapped(GtkWidget *widget, gpointer data) {
+    (void)widget;
+    presence_visible(data, FALSE);
+}
+static void presence_refresh_clicked(GtkWidget *widget, gpointer data) {
+    (void)widget;
+    Hosts *p = data;
+    g_mutex_lock(&p->presence_lock);
+    md_store_controller_presence_refresh(p->presence_store);
+    g_mutex_unlock(&p->presence_lock);
+    if (p->lan_failed) { p->lan_failed = FALSE; render(p); }
+}
 static void refresh_clicked(GtkWidget *widget, gpointer data) {
     (void)widget;
     Hosts *p = data;
@@ -1571,6 +1829,9 @@ GtkWidget *md_manager_hosts_page_new(void) {
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), clamp);
     Hosts *p = g_new0(Hosts, 1);
     p->page = scroll;
+    g_mutex_init(&p->presence_lock);
+    g_signal_connect(scroll, "map", G_CALLBACK(presence_mapped), p);
+    g_signal_connect(scroll, "unmap", G_CALLBACK(presence_unmapped), p);
     g_weak_ref_init(&p->weak_page, scroll);
     g_object_set_data_full(G_OBJECT(scroll), HOSTS_DATA, p, free_page);
     p->content = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 8));
@@ -1588,7 +1849,7 @@ GtkWidget *md_manager_hosts_page_new(void) {
     gtk_expander_set_child(GTK_EXPANDER(p->rotation), GTK_WIDGET(p->rotation_hosts));
     gtk_widget_set_visible(p->rotation, FALSE);
     gtk_box_append(p->content, p->rotation);
-    p->address = entry(p, "_Host identity", "npub, nprofile, or name@example.org", MD_MANAGED_ADDRESS_MAX);
+    p->address = entry(p, "_Host identity", "Connection link, public key, or name@example.org", MD_MANAGED_ADDRESS_MAX + 1);
     gtk_widget_set_name(GTK_WIDGET(p->address), "host-identity");
     p->route = entry(p, "_IP address (optional route)", "IPv4 or IPv6", 45);
     p->review = GTK_BUTTON(button("_Review and Connect…", G_CALLBACK(review_entry), p));
@@ -1618,7 +1879,18 @@ GtkWidget *md_manager_hosts_page_new(void) {
     gtk_box_append(p->content, GTK_WIDGET(p->search));
     p->tag_filter = entry(p, "Filter by _tag", "Tag label", 64);
     g_signal_connect(p->tag_filter, "changed", G_CALLBACK(search_changed), p);
+    p->presence_controls = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_box_append(GTK_BOX(p->presence_controls), label(
+        "Relays can see which keys receive checks, when checks happen, and their approximate size. "
+        "This can reveal how many hosts you have saved and when the Manager is in use."));
+    gtk_box_append(GTK_BOX(p->presence_controls),
+        button("Refresh _Availability", G_CALLBACK(presence_refresh_clicked), p));
+    gtk_box_append(p->content, p->presence_controls);
+    p->lan_unavailable = label(MD_FIPS_LAN_UNAVAILABLE);
+    gtk_widget_set_name(p->lan_unavailable, "lan_discovery_unavailable");
+    gtk_box_append(p->content, p->lan_unavailable);
     p->saved = section(p, "Saved Hosts");
+    gtk_box_append(p->content,button("Browse Public _Announcements…",G_CALLBACK(browse_announcements),p));
     p->import_button = GTK_BUTTON(button("_Import Hosts…", G_CALLBACK(import_clicked), p));
     gtk_box_append(p->content, GTK_WIDGET(p->import_button));
     p->export_button = GTK_BUTTON(button("_Export Hosts…", G_CALLBACK(export_clicked), p));
@@ -1652,10 +1924,28 @@ static void show_rotation_guidance(Hosts *p, const char *next_key) {
     gtk_widget_set_visible(p->rotation, show);
 }
 
+void md_manager_hosts_open_link(GtkWidget *page, const char *uri) {
+    Hosts *p = g_object_get_data(G_OBJECT(page), HOSTS_DATA);
+    const char *profile = md_identity_profile_input(uri, TRUE);
+    if (!profile) {
+        gtk_label_set_text(p->error, "This is not a valid Metadesk connection link.");
+        return;
+    }
+    /* Cold starts may still be loading the account. Stage only the identity;
+     * the regular Review action owns resolution and every subsequent step. */
+    gtk_editable_set_text(GTK_EDITABLE(p->route), "");
+    gtk_editable_set_text(GTK_EDITABLE(p->address), profile);
+    gtk_widget_grab_focus(GTK_WIDGET(p->address));
+}
+
 void md_manager_hosts_reload(GtkWidget *page) {
     Hosts *p = g_object_get_data(G_OBJECT(page), HOSTS_DATA);
     if (g_atomic_int_get(&p->closed) || !p->directory) return;
     ++p->generation;
+    g_mutex_lock(&p->presence_lock);
+    md_store_controller_presence_visible(p->presence_store, false);
+    p->presence_store = NULL;
+    g_mutex_unlock(&p->presence_lock);
     g_clear_pointer(&p->view, free_view);
     p->configure_pending = TRUE;
     render(p);
@@ -1678,7 +1968,7 @@ void md_manager_hosts_configure(GtkWidget *page, const char *directory, const ch
         show_rotation_guidance(p, key);
         md_manager_launch_free(p->launch);
         p->launch = NULL;
-        p->record_pending = FALSE;
+        g_queue_clear_full(&p->pending_recents, free_job);
         gtk_label_set_text(p->progress, "");
         gtk_widget_set_visible(GTK_WIDGET(p->launch_cancel), FALSE);
     }
@@ -1691,6 +1981,7 @@ void md_manager_hosts_configure(GtkWidget *page, const char *directory, const ch
 void md_manager_hosts_stop(GtkWidget *page) {
     Hosts *p = g_object_get_data(G_OBJECT(page), HOSTS_DATA);
     g_atomic_int_set(&p->closed, TRUE);
+    presence_visible(p, FALSE);
     g_clear_pointer(&p->launch, md_manager_launch_free);
     kick(p);
 }
