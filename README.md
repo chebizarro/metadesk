@@ -147,15 +147,20 @@ compile-only CI gate and the separate native fixture coverage.
 ### Embedded node (no daemon)
 
 Built with `libfipsnode`, `metadesk-host` and `metadesk-client` can carry the FIPS node in their own process: no `fipsd`, no TUN adapter, no root or administrator rights. The [Windows ARM64 MSI](packaging/windows/README.md),
-macOS DMG and Linux native packages include it. On Windows, launch the installed
-binaries with the flags below; the Start-menu shortcuts do not select it.
+macOS DMG and Linux native packages include it. The Windows embedded node has
+no relay rendezvous in this release (md-yxlk); use `--fips-mode embedded` and
+`--fips-config FILE` with static peer addresses as described in the
+[Windows packaging guide](packaging/windows/README.md). The Windows Start-menu
+shortcuts do not select embedded mode.
+
+On Linux and macOS, use the relay-rendezvous flow below:
 
 ```
 metadesk-host   --fips-mode embedded --fips-stun stun:stun.example:3478   [signer and relay options]
 metadesk-client --fips-mode embedded --fips-stun stun:stun.example:3478 --npub <host account npub>
 ```
 
-Neither side needs to know the other's address or node beforehand: the two nodes meet through the relays metadesk already uses for this account's signaling (`--relay`).
+In this flow, neither side needs to know the other's address or node beforehand: the two nodes meet through the relays metadesk already uses for this account's signaling (`--relay`).
 
 - `--fips-stun URL` (repeatable, at least one) names the STUN server the node asks for its public address, which it needs in order to be found behind a NAT. None is built in: pick one you trust to see your IP address. The node then publishes a small advert under its own key on the `--relay` relays and accepts connection offers only from the one node named in the session being set up: the host admits the client's node when it accepts the session request, the client admits the host's node when it reads the acceptance, and each releases it when the session ends. Until then the node answers nobody. Two nodes behind the same NAT exchange their local addresses with each other so they can connect directly.
 - For built-in rendezvous, configure at least one shared `--relay` on both sides that advertises NIP-1 and NIP-40 (event expiration) in its NIP-11 document and requires neither payment nor proof of work. `libfipsnode` probes the configured relays; the default signaling relay is not guaranteed to qualify, and metadesk does not substitute another relay. Host and client say at start-up whether their node can be found (`FIPS node rendezvous: on 1 of 1 relay, address advert accepted`). If no configured relay can carry built-in rendezvous, the host stays up in a degraded state and the client reports the unusable configuration; correct the relays and restart the host. With `--fips-config` they warn and can still try listed peers; if the node is on a relay but has no address to give, the warning points at the STUN server. This needs libfipsnode ABI 5 or newer: with an older library the node only logs `rendezvous startup failed` and sessions time out.

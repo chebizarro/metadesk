@@ -20,9 +20,8 @@ is not a restorable saved account.
 Both executables carry the embedded mesh node, statically linked into
 `libmetadesk-0.dll`. There is no daemon, TUN adapter, MSYS2 runtime requirement,
 or installer firewall rule. Launch both sides with `--fips-mode embedded` and
-either `--fips-stun stun:HOST:PORT` and a shared `--relay`, or
-`--fips-config FILE` for explicit peers/settings. The generated configuration
-uses only the supplied relay and STUN settings. The MSI supplies no secret key,
+`--fips-config FILE` with static peer addresses. The Windows embedded node
+does not support relay rendezvous in this release (md-yxlk). The MSI supplies no secret key,
 site configuration or default STUN service. See the
 [embedded node guide](../../README.md#embedded-node-no-daemon).
 
@@ -30,7 +29,7 @@ The host and viewer Start-menu shortcuts pass no arguments. The host still uses
 the ordinary TCP listener (direct IP, or daemon/TUN if configured); the viewer
 requires a target and defaults to daemon mode for identity-based connections.
 Neither shortcut selects embedded mesh. Changing them should be a separate
-first-run setup choice, with explicit identity, relay and STUN configuration.
+first-run setup choice, with explicit identity, relay and static peer configuration.
 
 Embedded sessions carry the stream over peer UDP rather than an inbound
 Windows TCP listener. Allow outbound relay and UDP traffic and its replies.
