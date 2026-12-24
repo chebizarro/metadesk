@@ -438,10 +438,10 @@ a11y_atspi: Wayland target click refused: AT-SPI target is not sensitive</pre>
           </div>
         </div>
         <p class="fine">Prefer to read it first? <a href="https://github.com/chebizarro/metadesk/blob/master/install.sh">install.sh</a> is about 370 lines of POSIX shell. Options go after <code class="i">sh -s --</code>.</p>
-        <!-- ALPHA.6 CASK: remove the pending sentence once the cask is live in the tap. -->
-        <div class="note" id="homebrew-install"><b>macOS via Homebrew.</b> The cask is not available yet. Once it is live in the <a href="https://github.com/chebizarro/homebrew-metadesk">tap</a>, run <code class="i">brew install --cask chebizarro/metadesk/metadesk</code>. The apps are ad-hoc signed, not notarized, and the cask leaves quarantine intact. Gatekeeper may block first launch; managed Macs may not allow an exception.</div>
+        <!-- ALPHA.6 CASK -->
+        <div class="note" id="homebrew-install"><b>macOS via Homebrew.</b> Install from the <a href="https://github.com/chebizarro/homebrew-metadesk">tap</a> with <code class="i">brew install --cask chebizarro/metadesk/metadesk</code>. The apps are ad-hoc signed, not notarized, and the cask leaves quarantine intact. Gatekeeper may block first launch; managed Macs may not allow an exception.</div>
         <!-- END ALPHA.6 CASK -->
-        <div class="note"><b>Windows 11 ARM64.</b> The script does not install on Windows. Use the separately built per-user MSI when it is attached to the release. It contains the host, viewer and agent client, but no Manager. For embedded mesh, configure static peer addresses on both ends with <code class="i">--fips-config FILE</code>; Windows does not support relay rendezvous here.</div>
+        <div class="note"><b>Windows 11 ARM64.</b> The script does not install on Windows. Use the separately built per-user MSI in <a href="#downloads">Downloads</a>. It contains the host, viewer and agent client, but no Manager. For embedded mesh, configure static peer addresses on both ends with <code class="i">--fips-config FILE</code>; Windows does not support relay rendezvous here.</div>
       </div>
 
       <div class="stackv">
@@ -487,12 +487,12 @@ a11y_atspi: Wayland target click refused: AT-SPI target is not sensitive</pre>
       <a href="https://github.com/chebizarro/metadesk/releases">All releases</a>
     </div>
 
-    <p class="sub" id="dl-pending">No confirmed download links for this build here yet. Check <a href="https://github.com/chebizarro/metadesk/releases">GitHub Releases</a> for availability.</p>
+    <p class="sub" id="dl-pending">If the download list does not load, check <a href="https://github.com/chebizarro/metadesk/releases">GitHub Releases</a> for availability.</p>
     <div class="dl-grid" id="dl-grid"></div>
 
     <div class="dl-extra" id="dl-extra"></div>
 
-    <div class="note"><b>These are pre-releases and are not signed.</b> The checksums prove a download is intact, not who made it. The macOS build is ad-hoc signed and not notarized, so the install script is the recommended route there. There is no Intel Mac package. The unsigned Windows 11 ARM64 MSI (<code class="i">metadesk-0.1.0-alpha.6-arm64.msi</code>) is attached by hand, so it may appear separately. There is no x64 Windows package.</div>
+    <div class="note"><b>These are pre-releases and are not signed.</b> The checksums prove a download is intact, not who made it. The macOS build is ad-hoc signed and not notarized, so the install script is the recommended route there. There is no Intel Mac package. The unsigned Windows 11 ARM64 MSI (<code class="i">metadesk-0.1.0-alpha.6-arm64.msi</code>) is available in the Windows downloads above. There is no x64 Windows package.</div>
 
     <div class="term" style="margin-top:22px">
       <div class="term-bar"><i></i><i></i><i></i><span>verify a download (in the folder holding it and SHA256SUMS)</span></div>
@@ -673,36 +673,50 @@ a11y_atspi: Wayland target click refused: AT-SPI target is not sensitive</pre>
   'use strict';
   var REPO = 'chebizarro/metadesk';
 
-  // ALPHA.6 FALLBACK: After publication, verify public asset names and sizes
-  // in bytes, replace nulls for confirmed assets, and set published_at.
-  // Leave unconfirmed assets null; the fallback will not link them.
+  // ALPHA.6 FALLBACK: Public GitHub release assets; sizes are in bytes.
+  // The renderer selects user downloads from this inventory. Source offers
+  // and metadata such as metadesk.rb remain on GitHub Releases.
   var FALLBACK = {
-    tag_name: 'v0.1.0-alpha.6', published_at: null,
+    tag_name: 'v0.1.0-alpha.6', published_at: '2026-12-24T03:36:36Z',
     assets: [
-      ['Metadesk-v0.1.0-alpha.6-macos-arm64-adhoc.dmg', null],
-      ['metadesk-0.1.0-alpha.6-arm64.msi', null],
-      ['metadesk-v0.1.0-alpha.6-ubuntu24.04-amd64.deb', null],
-      ['metadesk-v0.1.0-alpha.6-ubuntu24.04-arm64.deb', null],
-      ['metadesk-v0.1.0-alpha.6-ubuntu26.04-amd64.deb', null],
-      ['metadesk-v0.1.0-alpha.6-ubuntu26.04-arm64.deb', null],
-      ['metadesk-v0.1.0-alpha.6-debian13-amd64.deb', null],
-      ['metadesk-v0.1.0-alpha.6-debian13-arm64.deb', null],
-      ['metadesk-manager-v0.1.0-alpha.6-ubuntu24.04-amd64.deb', null],
-      ['metadesk-manager-v0.1.0-alpha.6-ubuntu24.04-arm64.deb', null],
-      ['metadesk-manager-v0.1.0-alpha.6-ubuntu26.04-amd64.deb', null],
-      ['metadesk-manager-v0.1.0-alpha.6-ubuntu26.04-arm64.deb', null],
-      ['metadesk-manager-v0.1.0-alpha.6-debian13-amd64.deb', null],
-      ['metadesk-manager-v0.1.0-alpha.6-debian13-arm64.deb', null],
-      ['metadesk-v0.1.0-alpha.6-fedora44-x86_64.rpm', null],
-      ['metadesk-v0.1.0-alpha.6-fedora44-aarch64.rpm', null],
-      ['Metadesk-v0.1.0-alpha.6-x86_64.AppImage', null],
-      ['Metadesk-v0.1.0-alpha.6-aarch64.AppImage', null],
-      ['org.metadesk.Client-v0.1.0-alpha.6-x86_64.flatpak', null],
-      ['org.metadesk.Client-v0.1.0-alpha.6-aarch64.flatpak', null],
-      ['org.metadesk.Manager-v0.1.0-alpha.6-x86_64.flatpak', null],
-      ['org.metadesk.Manager-v0.1.0-alpha.6-aarch64.flatpak', null],
-      ['SHA256SUMS', null], ['install.sh', null], ['metadesk.cdx.json', null],
-      ['metadesk-0.1.0-alpha.6-source.tar.gz', null]
+      ['build-manifest.json', 485283],
+      ['install.sh', 16269],
+      ['metadesk-0.1.0-alpha.6-arm64.msi', 39400888],
+      ['metadesk-0.1.0-alpha.6-source.tar.gz', 6145327],
+      ['metadesk-manager-v0.1.0-alpha.6-debian13-amd64.deb', 76664],
+      ['metadesk-manager-v0.1.0-alpha.6-debian13-arm64.deb', 69856],
+      ['metadesk-manager-v0.1.0-alpha.6-ubuntu24.04-amd64.deb', 82940],
+      ['metadesk-manager-v0.1.0-alpha.6-ubuntu24.04-arm64.deb', 80400],
+      ['metadesk-manager-v0.1.0-alpha.6-ubuntu26.04-amd64.deb', 82864],
+      ['metadesk-manager-v0.1.0-alpha.6-ubuntu26.04-arm64.deb', 80852],
+      ['Metadesk-v0.1.0-alpha.6-aarch64.AppImage', 21731848],
+      ['Metadesk-v0.1.0-alpha.6-aarch64.AppImage.closure-source.tar', 334059520],
+      ['Metadesk-v0.1.0-alpha.6-aarch64.AppImage.ffmpeg-source.tar.gz', 11898300],
+      ['metadesk-v0.1.0-alpha.6-debian13-amd64.deb', 1610032],
+      ['metadesk-v0.1.0-alpha.6-debian13-arm64.deb', 1503112],
+      ['metadesk-v0.1.0-alpha.6-fedora44-aarch64.rpm', 1700713],
+      ['metadesk-v0.1.0-alpha.6-fedora44-x86_64.rpm', 1736113],
+      ['Metadesk-v0.1.0-alpha.6-macos-arm64-adhoc.dmg', 22817221],
+      ['Metadesk-v0.1.0-alpha.6-macos-arm64-adhoc.dmg.closure-source.tar', 5980160],
+      ['Metadesk-v0.1.0-alpha.6-macos-arm64-adhoc.dmg.ffmpeg-source.tar.gz', 11864997],
+      ['metadesk-v0.1.0-alpha.6-ubuntu24.04-amd64.deb', 1729640],
+      ['metadesk-v0.1.0-alpha.6-ubuntu24.04-arm64.deb', 1722522],
+      ['metadesk-v0.1.0-alpha.6-ubuntu26.04-amd64.deb', 1745528],
+      ['metadesk-v0.1.0-alpha.6-ubuntu26.04-arm64.deb', 1794626],
+      ['Metadesk-v0.1.0-alpha.6-x86_64.AppImage', 22473208],
+      ['Metadesk-v0.1.0-alpha.6-x86_64.AppImage.closure-source.tar', 335738880],
+      ['Metadesk-v0.1.0-alpha.6-x86_64.AppImage.ffmpeg-source.tar.gz', 11898719],
+      ['metadesk.cdx.json', 108961],
+      ['metadesk.rb', 2054],
+      ['org.metadesk.Client-v0.1.0-alpha.6-aarch64.flatpak', 4761912],
+      ['org.metadesk.Client-v0.1.0-alpha.6-aarch64.flatpak.ffmpeg-source.tar.gz', 11844460],
+      ['org.metadesk.Client-v0.1.0-alpha.6-x86_64.flatpak', 10872040],
+      ['org.metadesk.Client-v0.1.0-alpha.6-x86_64.flatpak.ffmpeg-source.tar.gz', 11844539],
+      ['org.metadesk.Manager-v0.1.0-alpha.6-aarch64.flatpak', 4829440],
+      ['org.metadesk.Manager-v0.1.0-alpha.6-aarch64.flatpak.ffmpeg-source.tar.gz', 11844475],
+      ['org.metadesk.Manager-v0.1.0-alpha.6-x86_64.flatpak', 10954744],
+      ['org.metadesk.Manager-v0.1.0-alpha.6-x86_64.flatpak.ffmpeg-source.tar.gz', 11844599],
+      ['SHA256SUMS', 4144]
     ].map(function (a) { return { name: a[0], size: a[1] }; })
   };
   // END ALPHA.6 FALLBACK
@@ -831,7 +845,7 @@ a11y_atspi: Wayland target click refused: AT-SPI target is not sensitive</pre>
   render(FALLBACK);
 
   // Look up only the release described on this page. A missing release or
-  // unavailable API leaves the verified fallback (or the pending notice).
+  // unavailable API leaves the verified fallback.
   function getJSON(u) {
     return fetch(u, { headers: { Accept: 'application/vnd.github+json' } }).then(function (r) {
       if (!r.ok) throw new Error(String(r.status));
