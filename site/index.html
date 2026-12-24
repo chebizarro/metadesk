@@ -242,7 +242,9 @@ td { color: var(--muted); } td:first-child { color: var(--text); }
 /* screenshots */
 .session-shots { margin-top: 36px; }
 .shots { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; }
+@media (min-width: 801px) { .session-shots .shots { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (max-width: 800px) { .shots { grid-template-columns: 1fr; } }
+.session-shots .shot { max-width: 693px; }
 figure { margin: 0; }
 .shot {
   display: block; width: 100%; padding: 0; cursor: zoom-in; border-radius: 14px; overflow: hidden; background: #1b1a24;
@@ -640,6 +642,10 @@ a11y_atspi: Wayland target click refused: AT-SPI target is not sensitive</pre>
       <div class="shots">
         <figure><button class="shot" type="button"><img src="assets/shots/session-macos-viewer.png" width="1072" height="940" loading="lazy" alt="macOS viewer showing an Ubuntu GNOME desktop; the overlay reads Connected and Streaming, with video and input granted and 31 FPS"></button>
           <figcaption><b>macOS viewer, Ubuntu GNOME host.</b> The status overlay shows the session streaming at 31 FPS with video and input granted.</figcaption></figure>
+        <figure><button class="shot" type="button"><img src="assets/shots/session-windows-viewer.png" width="693" height="575" loading="lazy" alt="Windows viewer showing an Ubuntu GNOME desktop; the overlay reads Connected and Streaming"></button>
+          <figcaption><b>Windows viewer, Ubuntu GNOME host.</b> The overlay shows the session connected and streaming.</figcaption></figure>
+        <figure><button class="shot" type="button"><img src="assets/shots/session-linux-viewer.png" width="884" height="731" loading="lazy" alt="GNOME viewer showing a Windows 11 desktop; the overlay reads Connected and Streaming, with video and input granted"></button>
+          <figcaption><b>GNOME viewer, Windows 11 host.</b> The host runs from the installed ARM64 MSI, with video and input granted for this session.</figcaption></figure>
       </div>
     </div>
   </div>
