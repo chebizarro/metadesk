@@ -70,6 +70,15 @@ The release owner tested these paths on the release candidates:
 - With the default viewer timeout, the owner answered the GNOME Wayland
   share prompt after about 42 seconds; the viewer showed it was waiting
   and then streamed.
+- On December 23 at `0038113`, one full attended session ran over the
+  public internet between two separate home/office networks. An Ubuntu 24.04
+  arm64 host (NVIDIA DGX Spark, GNOME) captured a 1024×768 screen through the
+  portal and encoded with hardware H.264 (`h264_nvenc`); the viewer was an
+  Apple silicon Mac. Both ends used embedded mesh nodes and explicitly set
+  `--fips-stun stun:HOST:PORT`. The project's rendezvous relay provided
+  discovery; the pinned TLS 1.3 stream took a direct mesh path with no
+  relay in the media path. About 650 frames were sent, all decoded and
+  displayed, and pointer and keyboard input were delivered.
 
 ## Covered by automated checks
 
@@ -87,9 +96,9 @@ passed 121 tests with two skipped.
 
 ## Known issues and what was not verified
 
-- **GNOME consent:** Sometimes the portal does not return an answer the host
-  can use for the share prompt and the viewer reports that screen sharing was not
-  authorised. Reconnect and approve the prompt again (md-h8in).
+- **GNOME consent:** The portal's share-prompt answer sometimes does not
+  reach the host (seen three times; intermittent, cause unknown, md-h8in).
+  Restart the host and answer the prompt again.
 - **GNOME agent clicks:** Wayland cannot verify that the target is uncovered.
   GNOME persists the desktop accessibility setting while the host's lease
   is active, until the host restores it. Already-running Chromium or Electron
@@ -109,14 +118,25 @@ passed 121 tests with two skipped.
   OpenH264 runtime is available, the host can try libx264 only if its FFmpeg
   provides it. Bundled minimal LGPL FFmpeg does not include libx264; native
   .deb/.rpm packages use the distribution's FFmpeg and its licensing.
-- **macOS:** Not tested by hand this round. Local automated tests passed;
-  hosted macOS runners were mostly unavailable for later verification.
-  Apple silicon apps are ad-hoc signed, not Developer ID signed or notarized
-  (md-wdi3). There is no Intel Mac package.
-- **Networks and artifacts:** No public-internet or cross-NAT session was
-  verified. **NAT-to-NAT LAN test: NOT RUN — result pending.**
-  Flatpak, AppImage, RPM and DEB were not rebuilt at the final candidate and
-  hand-tested this round.
+- **macOS:** The internet session above was the only hands-on run of the
+  viewer this round. The macOS host was not hand-tested. Local automated
+  tests passed; hosted macOS runners were mostly unavailable for later
+  verification. Apple silicon apps are ad-hoc signed, not Developer ID
+  signed or notarized (md-wdi3). There is no Intel Mac package.
+- **Network quality:** The internet session was usable, but the owner saw
+  jittery, heavily pixelated video and jerky pointer movement. Measured
+  round-trip times were 50–500 ms (typically 150–300 ms). This release
+  has not been tuned for internet links (md-dnx1).
+- **Networks and artifacts:** Embedded mode has no default STUN server;
+  for rendezvous both ends must pass `--fips-stun stun:HOST:PORT`. A host
+  behind two layers of NAT (for example, a NATed VM on a machine behind
+  a router) accepted the session over Nostr, but the mesh connect timed
+  out. Traversal also failed between two machines behind different NATs
+  on the same private LAN. The Windows embedded node has no relay
+  rendezvous and needs static peer addresses; Windows was not tested
+  across networks. When no path is found, only a connection timeout is
+  reported (md-yxlk). Flatpak, AppImage, RPM and DEB were not rebuilt at
+  the final candidate and hand-tested this round.
 - **Not included:** Agent application launch (md-uf86).
 
 ## Install
@@ -132,9 +152,11 @@ It picks the right package below and checks it against `SHA256SUMS`. Add
 
 On Windows 11 ARM64, use the separately built MSI if provided by the release
 owner. To use the included mesh node, run the installed host and viewer with
-`--fips-mode embedded` and either a STUN server plus a shared rendezvous relay
-or an explicit FIPS configuration file. A host account is still required;
-the installer does not provision one.
+`--fips-mode embedded` and an explicit FIPS configuration file with static
+peer addresses. The Windows embedded node does not support relay rendezvous.
+On platforms that use relay rendezvous, set `--fips-stun stun:HOST:PORT` on
+both ends and configure a shared rendezvous relay. A host account is still
+required; the installer does not provision one.
 
 ## Downloads and provenance
 
