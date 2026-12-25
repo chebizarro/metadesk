@@ -9,6 +9,8 @@ typedef struct FileTransfer FileTransfer;
 /* All backend calls run on the I/O worker, except pin/recovery during startup
  * and closing drained roots. Backends must not fall back to path-based I/O. */
 FileRoot *file_root_pin(const char *absolute, HostFileDirection);
+FileRoot *file_root_pin_clipboard(const char *absolute); /* trusted local parent only */
+MdMcpCode file_root_preflight(FileTransfer *); /* verify final does not exist */
 bool file_root_recover(FileRoot *); /* caller holds instance and root locks */
 void file_root_close(FileRoot *);
 bool file_root_ready(const FileRoot *); /* nonblocking */

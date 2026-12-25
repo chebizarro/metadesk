@@ -25,6 +25,7 @@
 #define STAGE_NAME_SIZE (sizeof(STAGE_PREFIX) + 32)
 
 struct FileRoot {
+    bool clipboard;
     int fd;
     char path[MD_POLICY_PATH_MAX];
     struct stat identity;
@@ -97,7 +98,8 @@ static bool local_fs(int fd) {
 /* Config paths are trusted, but aliases through symlink ancestors undermine
  * direction/config separation. Pin using no-follow on every component. */
 static int pin_absolute(const char *path) {
-    if (path[0] != '/') return -1;
+    if (path[0] != '/' || strlen(path) >= MD_POLICY_PATH_MAX) return -1;
+    if (!path[1]) return open("/", DIR_FLAGS);
     char copy[MD_POLICY_PATH_MAX];
     strcpy(copy, path + 1);
     int fd = open("/", DIR_FLAGS);
@@ -115,13 +117,14 @@ static int pin_absolute(const char *path) {
     return fd;
 }
 
-FileRoot *file_root_pin(const char *path, HostFileDirection dir) {
+static FileRoot *pin_root(const char *path, HostFileDirection dir, bool clipboard) {
     FileRoot *r = calloc(1, sizeof(*r));
     if (!r) return NULL;
     r->write = dir == HOST_FILE_WRITE;
+    r->clipboard = clipboard;
     r->fd = pin_absolute(path);
     if (r->fd < 0 || fstat(r->fd, &r->identity) || !local_fs(r->fd) ||
-        !controlled_dir(r->fd, &r->identity, r->write) ||
+        (!clipboard && !controlled_dir(r->fd, &r->identity, r->write)) ||
         (r->write && flock(r->fd, LOCK_EX | LOCK_NB))) {
         file_root_close(r);
         return NULL;
@@ -132,6 +135,13 @@ FileRoot *file_root_pin(const char *path, HostFileDirection dir) {
     strcpy(r->path, path);
     atomic_init(&r->enabled, true);
     return r;
+}
+
+FileRoot *file_root_pin(const char *path, HostFileDirection dir) {
+    return pin_root(path, dir, false);
+}
+FileRoot *file_root_pin_clipboard(const char *path) {
+    return pin_root(path, HOST_FILE_READ, true);
 }
 
 void file_root_close(FileRoot *r) {
@@ -149,7 +159,7 @@ static bool root_current(FileRoot *r) {
     if (!file_root_ready(r)) return false;
     if (lstat(r->path, &st) || !S_ISDIR(st.st_mode) || !same(&st, &r->identity) ||
         fstat(r->fd, &pinned) || !same(&pinned, &r->identity) ||
-        !controlled_dir(r->fd, &pinned, r->write)) {
+        (!r->clipboard && !controlled_dir(r->fd, &pinned, r->write))) {
         atomic_store(&r->enabled, false);
         return false;
     }
@@ -407,6 +417,14 @@ MdMcpCode file_root_prepare(FileTransfer *f) {
         (entry.st_mode & 07777) != 0600)
         return MD_MCP_SOURCE_LOST;
     return MD_MCP_OK;
+}
+
+MdMcpCode file_root_preflight(FileTransfer *f) {
+    struct stat st;
+    if (!parent_current(f)) return MD_MCP_SOURCE_LOST;
+    if (!fstatat(f->parent, leaf(f->path), &st, AT_SYMLINK_NOFOLLOW))
+        return MD_MCP_NAME_EXISTS;
+    return errno == ENOENT ? MD_MCP_OK : MD_MCP_IO_ERROR;
 }
 
 MdMcpCode file_root_publish(FileTransfer *f) {

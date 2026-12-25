@@ -51,6 +51,9 @@ int md_clipboard_receive(MdClipboard *c, const uint8_t *text, size_t size);
  * list. These operations access the clipboard only in the granted direction. */
 MdClipboardFilesResult md_clipboard_read_files(MdClipboard *c, MdClipboardFiles *out);
 MdClipboardFilesResult md_clipboard_write_files(MdClipboard *c, const MdClipboardFiles *files);
+bool md_clipboard_file_direction(MdClipboard *, uint8_t direction);
+bool md_clipboard_revision(MdClipboard *, uint64_t *);
+bool md_clipboard_files_echo(MdClipboard *, const MdClipboardFiles *);
 void md_clipboard_destroy(MdClipboard *c);
 #ifdef __cplusplus
 }

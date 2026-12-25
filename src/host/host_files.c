@@ -31,6 +31,7 @@ typedef enum { JOB_NONE, JOB_OPEN, JOB_READ, JOB_WRITE, JOB_FINISH } Job;
 typedef struct {
     FileRoot *backend;
     char id[33];
+    char path[MD_POLICY_PATH_MAX];
 } Root;
 
 struct HostFileChunk {
@@ -69,6 +70,29 @@ typedef struct {
     HostFileResult result;
 } Terminal;
 
+typedef enum { BATCH_IDLE, BATCH_PIN, BATCH_OPEN, BATCH_READ, BATCH_WRITE, BATCH_COMMIT } BatchJob;
+typedef struct {
+    FileRoot *source;
+    FileTransfer *file;
+    EVP_MD_CTX *hash;
+    HostFileResult result;
+    char name[HOST_CLIPBOARD_NAME_MAX + 1];
+} BatchEntry;
+typedef struct {
+    HostOperationOwner owner;
+    HostFileLease lease;
+    HostFileDirection direction;
+    HostClipboardResult result;
+    MdClipboardFiles local;
+    Root *root;
+    BatchEntry entries[MD_CLIPBOARD_MAX_FILES];
+    BatchJob job;
+    size_t index, length;
+    uint64_t offset, declared, progress, deadline, born;
+    HostFileChunk *input;
+    bool used, running, cancelled, cleaned;
+} Batch;
+
 struct HostFiles {
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -87,7 +111,9 @@ struct HostFiles {
 #endif
     Root roots[2][MD_POLICY_ROOT_MAX];
     char clipboard_drop[33];
+    bool clipboard_read;
     Slot slots[OPEN_MAX_HOST];
+    Batch batches[2];
     Terminal terminals[TERMINALS];
 };
 
@@ -230,6 +256,8 @@ static void fence_locked(HostFiles *f) {
     uint64_t now = md_monotonic_ns();
     for (size_t i = 0; i < OPEN_MAX_HOST; ++i)
         if (f->slots[i].result.handle[0]) cancel_slot(&f->slots[i], MD_MCP_CANCELLED, now);
+    for (size_t i = 0; i < 2; ++i)
+        if (f->batches[i].used) f->batches[i].cancelled = true;
     pthread_cond_broadcast(&f->cv);
 }
 
@@ -254,6 +282,16 @@ static uint64_t expire_locked(HostFiles *f, uint64_t now) {
         }
         else if (deadline < wake) wake = deadline;
         if (s->cancel) pthread_cond_signal(&f->cv);
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        Batch *b = &f->batches[i];
+        if (!b->used) continue;
+        if (b->running && now >= b->deadline) fence_locked(f);
+        uint64_t deadline = b->progress + IDLE;
+        if (deadline > b->born + LIFETIME) deadline = b->born + LIFETIME;
+        if (now >= deadline || !b->lease.valid(b->lease.data)) b->cancelled = true;
+        if (deadline < wake) wake = deadline;
+        if (b->cancelled) pthread_cond_signal(&f->cv);
     }
     return wake;
 }
@@ -408,6 +446,8 @@ static void release_files(HostFiles *f) {
     free(f);
 }
 
+#include "clipboard_files_worker.inc"
+
 static void *worker(void *data) {
     HostFiles *f = data;
     pthread_mutex_lock(&f->mu);
@@ -420,7 +460,10 @@ static void *worker(void *data) {
             if (s->cancel) { next = s; break; }
             if (s->job && (!next || s->sequence < next->sequence)) next = s;
         }
-        if (next) run_job(f, next);
+        Batch *batch = batch_next(f);
+        if (batch && batch->cancelled) batch_run(f, batch);
+        else if (next) run_job(f, next);
+        else if (batch) batch_run(f, batch);
         else if (f->stopping) break;
         else if (wake == UINT64_MAX) pthread_cond_wait(&f->cv, &f->mu);
         else md_cond_timedwait_until(&f->cv, &f->mu, wake);
@@ -475,6 +518,7 @@ HostFiles *host_files_create(const MdCapabilityPolicy *p, uint64_t generation,
     bool can_recover = f->recovery_fd >= 0;
 #endif
     strcpy(f->clipboard_drop, p->clipboard_drop);
+    f->clipboard_read = !!(p->enabled & MD_FEATURE_FILES_READ);
     for (size_t d = 0; d < 2; ++d) {
         /* Pin even opposite-direction roots for the physical overlap check. */
         size_t count = d == HOST_FILE_READ ? p->read_count : p->write_count;
@@ -482,6 +526,7 @@ HostFiles *host_files_create(const MdCapabilityPolicy *p, uint64_t generation,
         for (size_t i = 0; i < count; ++i) {
             Root *r = &f->roots[d][i];
             strcpy(r->id, configs[i].id);
+            strcpy(r->path, configs[i].path);
             if (d == HOST_FILE_READ || can_recover)
                 r->backend = file_root_pin(configs[i].path, d);
         }
@@ -519,7 +564,7 @@ HostFiles *host_files_create(const MdCapabilityPolicy *p, uint64_t generation,
         } else if (r->backend) ++ready;
         else fprintf(stderr, "host[files]: read root '%s' disabled\n", r->id);
     }
-    if (!ready) { release_files(f); return NULL; }
+    if (!ready && !(p->enabled & MD_FEATURE_FILES_READ)) { release_files(f); return NULL; }
     atomic_fetch_add(&f->refs, 1);
     if (pthread_create(&f->worker, NULL, worker, f)) {
         atomic_fetch_sub(&f->refs, 1);
@@ -567,6 +612,15 @@ uint32_t host_files_ready(HostFiles *f) {
         for (size_t d = 0; d < 2; ++d)
             for (size_t i = 0; i < MD_POLICY_ROOT_MAX; ++i)
                 if (file_root_ready(f->roots[d][i].backend)) ready |= feature(d);
+    pthread_mutex_unlock(&f->mu);
+    return ready;
+}
+
+uint32_t host_files_viewer_ready(HostFiles *f, bool clipboard_read) {
+    uint32_t ready = host_files_ready(f);
+    if (!f || !clipboard_read) return ready;
+    pthread_mutex_lock(&f->mu);
+    if (!f->stopping && f->clipboard_read) ready |= MD_FEATURE_FILES_READ;
     pthread_mutex_unlock(&f->mu);
     return ready;
 }
@@ -788,6 +842,11 @@ static void revoke_matching(HostFiles *f, uint32_t mask, OwnerFilter match, cons
         uint32_t bit = feature(t->direction);
         if (t->result.handle[0] && (mask & bit) && match(&t->owner, bit, data))
             clear_terminal(t);
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        Batch *b = &f->batches[i];
+        uint32_t bit = feature(b->direction);
+        if (b->used && (mask & bit) && match(&b->owner, bit, data)) b->cancelled = true;
     }
     pthread_cond_signal(&f->cv);
     pthread_mutex_unlock(&f->mu);

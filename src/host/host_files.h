@@ -2,6 +2,7 @@
 #define HOST_FILES_H
 
 #include "host_services.h"
+#include "clipboard.h"
 #include "mcp_context.h"
 
 #define HOST_FILE_STREAM_MAX (64u * 1024 * 1024)
@@ -66,8 +67,37 @@ void host_files_mcp_revoke(HostFiles *, MdMcpContext *, const MdMcpCaller *,
                            uint32_t, MdMcpLiveFeatures, void *);
 void host_files_revoke(HostFiles *, const HostOperationOwner *, uint32_t feature_mask);
 uint32_t host_files_ready(HostFiles *);
+uint32_t host_files_viewer_ready(HostFiles *, bool clipboard_read);
 size_t host_files_root_ids(HostFiles *, HostFileDirection, char ids[MD_POLICY_ROOT_MAX][33]);
 bool host_files_clipboard_root(HostFiles *, char id[33]);
+
+/* Clipboard batch IDs are scoped to a viewer binding and direction. Only
+ * local clipboard snapshots may provide source paths; upload names are leaves. */
+#define HOST_CLIPBOARD_NAME_MAX 255u
+typedef enum {
+    HOST_CLIPBOARD_PENDING, HOST_CLIPBOARD_READY, HOST_CLIPBOARD_COMPLETE,
+    HOST_CLIPBOARD_FAILED
+} HostClipboardState;
+typedef struct {
+    HostClipboardState state;
+    MdMcpCode code;
+    uint64_t bytes;
+    size_t count, published, failed_index;
+    char offer[33];
+} HostClipboardResult;
+MdMcpCode host_clipboard_begin(HostFiles *, const HostOperationOwner *, HostFileLease,
+    HostFileDirection, const MdClipboardFiles *local, size_t count, uint64_t bytes);
+HostClipboardResult host_clipboard_take(HostFiles *, const HostOperationOwner *, HostFileDirection);
+MdMcpCode host_clipboard_open_write(HostFiles *, const HostOperationOwner *, size_t,
+    const char *name, uint64_t bytes);
+HostFileResult host_clipboard_entry(HostFiles *, const HostOperationOwner *, HostFileDirection,
+    size_t index, char name[HOST_CLIPBOARD_NAME_MAX + 1]);
+HostFileResult host_clipboard_read(HostFiles *, const HostOperationOwner *, size_t, uint64_t, size_t);
+HostFileResult host_clipboard_write(HostFiles *, const HostOperationOwner *, size_t, uint64_t,
+    const void *, size_t);
+MdMcpCode host_clipboard_commit(HostFiles *, const HostOperationOwner *);
+bool host_clipboard_paths(HostFiles *, const HostOperationOwner *, MdClipboardFiles *);
+void host_clipboard_cancel(HostFiles *, const HostOperationOwner *, HostFileDirection);
 
 /* Single owning lifecycle thread for create/stop/destroy; fence is nonblocking.
  * Native calls never hold the
