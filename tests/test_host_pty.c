@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <termios.h>
 #endif
 #include "md_mcp_fixture.h"
 #include "md_test.h"
@@ -30,8 +31,9 @@
 
 typedef struct {
     HostServices services;
+    MdCapabilityPolicy policy; /* borrowed by services */
     HostPty *pty;
-    char *cwd;
+    uint64_t progress_ns;      /* WAIT failure bound without progress; 0 = 3 s */
     int sockets[2];
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -52,11 +54,11 @@ static void changed(void *data)
 
 static uint64_t now(void *data) { return atomic_load(&((Fake *)data)->time); }
 
-static bool spawn(void *data, HostPty *pty, uint64_t gen, unsigned cols, unsigned rows,
-                  const char *const *env, const char *cwd)
+static bool spawn(void *data, HostPty *pty, uint64_t gen, unsigned cols, unsigned rows)
 {
     Fake *f = data;
-    MD_CHECK(f->pty == pty && !env && !cwd);
+    HostPtyLaunch launch = host_pty_launch(pty);
+    MD_CHECK(f->pty == pty && !launch.shell && !launch.cwd && !launch.env);
     atomic_store(&f->cols, cols);
     atomic_store(&f->rows, rows);
     atomic_store(&f->gen, gen);
@@ -136,29 +138,34 @@ static void notify(Fake *f, uint64_t gen, HostPtyEvent event, int code)
     host_pty_notify(f->pty, gen, event, (HostPtyChild){fd, fd, gen}, code, 0);
 }
 
-static void init_with_clock(Fake *f, bool real)
+/* Real-launcher fixtures pass the shell and directory through the local
+ * policy and extra launch entries through HostPtyConfig.env. */
+static void init_launch(Fake *f, bool real, const char *shell, const char *const *env)
 {
     MD_CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, f->sockets) == 0);
     MD_CHECK(fcntl(f->sockets[0], F_SETFL, O_NONBLOCK) == 0);
     MD_CHECK(pthread_mutex_init(&f->mu, NULL) == 0);
     MD_CHECK(md_cond_init_monotonic(&f->cv) == 0);
     atomic_store(&f->time, SEC);
-    static const MdCapabilityPolicy policy = {.enabled = MD_FEATURE_SHELL, .stdio = MD_FEATURE_SHELL};
-    MD_CHECK(host_services_init(&f->services, &policy));
-    char *cwd = real ? getcwd(NULL, 0) : NULL;
+    f->policy = (MdCapabilityPolicy){.enabled = MD_FEATURE_SHELL, .stdio = MD_FEATURE_SHELL};
+    if (shell) {
+        MD_CHECK(strlen(shell) < sizeof(f->policy.shell_executable));
+        strcpy(f->policy.shell_executable, shell);
+        MD_CHECK(getcwd(f->policy.shell_cwd, sizeof(f->policy.shell_cwd)));
+    }
+    MD_CHECK(host_services_init(&f->services, &f->policy));
     host_pty_attach(&f->services, &(HostPtyConfig){.changed = changed, .now_ns = real ? NULL : now,
-                                                 .cwd = cwd, .data = f});
-    f->cwd = cwd;
+                                                 .env = env, .data = f});
     f->pty = f->services.pty.instance;
     MD_CHECK(f->pty && !host_pty_ready(f->pty));
 }
 
+static void init_with_clock(Fake *f, bool real) { init_launch(f, real, NULL, NULL); }
 static void init(Fake *f) { init_with_clock(f, false); }
 
 static void clear(Fake *f)
 {
     host_services_destroy(&f->services);
-    free(f->cwd);
     close(f->sockets[0]); close(f->sockets[1]);
     pthread_cond_destroy(&f->cv);
     pthread_mutex_destroy(&f->mu);
@@ -174,7 +181,7 @@ static unsigned change_count(Fake *f)
 
 static void wait_change(Fake *f, unsigned old)
 {
-    uint64_t limit = md_monotonic_ns() + 3 * SEC;
+    uint64_t limit = md_monotonic_ns() + (f->progress_ns ? f->progress_ns : 3 * SEC);
     pthread_mutex_lock(&f->mu);
     while (old == f->changes) {
         int rc = md_cond_timedwait_until(&f->cv, &f->mu, limit);
@@ -1038,7 +1045,17 @@ static bool whole_stop(void *data, uint32_t feature, uint64_t id)
     return true;
 }
 
-enum RealCase { REAL_EOF, REAL_STOP, REAL_CLOSE, REAL_REVOKE, REAL_LOSS, REAL_BACKPRESSURE };
+enum RealCase { REAL_EOF, REAL_STOP, REAL_CLOSE, REAL_REVOKE, REAL_LOSS, REAL_BACKPRESSURE,
+                REAL_ESCAPE, REAL_ESCAPE_FALLBACK };
+enum TreeMode { TREE_WAIT, TREE_FLOOD, TREE_ESCAPE };
+
+/* Failure bounds only: success is always an observed event. Startup covers
+ * supervisor and shell exec on a loaded machine; after the shell is ready
+ * each step must make progress within REAL_PROGRESS. */
+#define REAL_STARTUP (60 * SEC)
+#define REAL_PROGRESS (15 * SEC)
+#define PROMPT "md-pty-ready$ "
+static char self_path[4096]; /* this executable, used as the policy shell */
 
 static int tree_socket(const char *path, bool listen_mode)
 {
@@ -1068,31 +1085,132 @@ static int tree_listener(char *path)
 static int tree_accept(int listener)
 {
     struct pollfd p = {listener, POLLIN, 0};
-    if (poll(&p, 1, 8000) != 1) return -1;
+    if (poll(&p, 1, (int)(REAL_STARTUP / 1000000)) != 1) return -1;
     return accept(listener, NULL, NULL);
 }
 
-static int tree_child(const char *path, bool flood)
+/* A descendant that ignores SIGHUP. TREE_ESCAPE also leaves the terminal's
+ * session and process group (and the PTY) the way a daemon would. Each tree
+ * echoes bytes on its socket until the test closes it, so a descendant that
+ * outlives cleanup still exits with the test. */
+static int tree_child(const char *path, enum TreeMode mode)
 {
     signal(SIGHUP, SIG_IGN);
+    if (mode == TREE_ESCAPE && setsid() < 0) return 1;
     int fd = tree_socket(path, false);
     if (fd < 0) return 1;
     puts("tree-ready");
     fflush(stdout);
-    if (flood) {
+    if (mode == TREE_FLOOD) {
         char output[4096];
         memset(output, 'x', sizeof(output));
         while (write(STDOUT_FILENO, output, sizeof(output)) > 0) {}
         return 1;
     }
-    for (;;) pause();
+    if (mode == TREE_ESCAPE) {
+        int null = open("/dev/null", O_RDWR);
+        if (null < 0 || dup2(null, 0) < 0 || dup2(null, 1) < 0 || dup2(null, 2) < 0) return 1;
+        if (null > 2) close(null);
+    }
+    char byte;
+    while (read(fd, &byte, 1) == 1)
+        if (write(fd, &byte, 1) != 1) break;
+    return 0;
+}
+
+static int name_order(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* Runs as the policy shell (login argv[0] "-test_host_pty"). Reports exactly
+ * what the launcher handed the shell (descriptors, terminal, environment
+ * names), then becomes a POSIX shell that reads no rc files: sh -i reads only
+ * $ENV, which the launcher does not set. */
+static int controlled_shell(void)
+{
+    extern char **environ;
+    char line[4096];
+    size_t used = (size_t)snprintf(line, sizeof(line), "md-probe fds=");
+    struct stat tty, st;
+    bool same = !fstat(0, &tty);
+    long max = sysconf(_SC_OPEN_MAX);
+    if (max < 0 || max > 65536) max = 65536;
+    for (int fd = 0, first = 1; fd < max && used < sizeof(line); ++fd) {
+        if (fcntl(fd, F_GETFD) < 0) continue;
+        same = same && !fstat(fd, &st) && isatty(fd) && st.st_rdev == tty.st_rdev;
+        used += (size_t)snprintf(line + used, sizeof(line) - used, "%s%d", first ? "" : ",", fd);
+        first = 0;
+    }
+    char *names[256];
+    size_t n = 0;
+    for (char **e = environ; *e && n < sizeof(names) / sizeof(*names); ++e) names[n++] = *e;
+    qsort(names, n, sizeof(*names), name_order);
+    if (used < sizeof(line))
+        used += (size_t)snprintf(line + used, sizeof(line) - used, " tty=%s ctty=%s env=",
+                                 same ? "same" : "mixed", tcgetsid(0) == getpid() ? "yes" : "no");
+    for (size_t i = 0; i < n && used < sizeof(line); ++i)
+        used += (size_t)snprintf(line + used, sizeof(line) - used, "%s%.*s", i ? "," : "",
+                                 (int)strcspn(names[i], "="), names[i]);
+    if (used < sizeof(line)) {
+        const char *marker = getenv("MD_PTY_MARKER");
+        used += (size_t)snprintf(line + used, sizeof(line) - used, " marker=%s\n", marker ? marker : "-");
+    }
+    if (used >= sizeof(line)) return 125;
+    if (write(STDOUT_FILENO, line, used) != (ssize_t)used) return 125;
+    if (setenv("PS1", PROMPT, 1) || setenv("HISTFILE", "/dev/null", 1)) return 125;
+    execl("/bin/sh", "sh", "-i", (char *)NULL);
+    return 127;
+}
+
+/* The probe line the launcher must produce: only fds 0-2 on the PTY slave,
+ * which is the controlling terminal, and exactly the launcher's fixed entries
+ * plus the trusted launch entries. */
+static void expected_probe(const char *const *env, char *out, size_t size)
+{
+    const char *names[64] = {"HOME", "USER", "LOGNAME", "SHELL", "TERM", "PATH",
+#ifdef __APPLE__
+        /* CoreFoundation sets this in every process that links it (the
+         * supervisor and this probe) at load; it is not inherited host state. */
+        "__CF_USER_TEXT_ENCODING",
+#else
+        "XDG_RUNTIME_DIR",
+#endif
+    };
+    size_t n = 0;
+    while (names[n]) ++n;
+    char storage[32][64];
+    for (size_t i = 0; env[i]; ++i) {
+        MD_CHECK(i < 32 && strcspn(env[i], "=") < sizeof(storage[i]));
+        snprintf(storage[i], sizeof(storage[i]), "%.*s", (int)strcspn(env[i], "="), env[i]);
+        bool dup = false;
+        for (size_t j = 0; j < n; ++j) dup = dup || !strcmp(names[j], storage[i]);
+        if (!dup) names[n++] = storage[i];
+    }
+    qsort(names, n, sizeof(*names), name_order);
+    size_t used = (size_t)snprintf(out, size, "md-probe fds=0,1,2 tty=same ctty=yes env=");
+    for (size_t i = 0; i < n; ++i)
+        used += (size_t)snprintf(out + used, size - used, "%s%s", i ? "," : "", names[i]);
+    snprintf(out + used, size - used, " marker=intended");
 }
 
 static void real_pty(enum RealCase mode, const char *loss_fifo, int loss_ready)
 {
     bool tree = mode != REAL_EOF;
+    bool escape = mode == REAL_ESCAPE || mode == REAL_ESCAPE_FALLBACK;
+    /* Host state the shell must not see: an inheritable descriptor and an
+     * environment variable present in this (host) process. */
+    int leak[2];
+    MD_CHECK(pipe(leak) == 0 && !setenv("MD_PTY_HOST_SECRET", "host-only", 1));
+    const char *env[16] = {"MD_PTY_MARKER=intended"};
+    size_t envc = 1;
+    for (const char *const *l = host_pty_locale_env(); *l && envc < 14; ++l) env[envc++] = *l;
+    /* An unusable user bus forces the Linux process-group fallback. */
+    if (mode == REAL_ESCAPE_FALLBACK)
+        env[envc++] = "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/metadesk-pty-test";
     Fake f = {0};
-    init_with_clock(&f, true);
+    init_launch(&f, true, self_path, env);
+    f.progress_ns = REAL_STARTUP;
     MD_CHECK(host_pty_posix_register(f.pty));
     MdHostAccess access;
     MD_CHECK(md_host_access_init(&access) == 0);
@@ -1109,48 +1227,83 @@ static void real_pty(enum RealCase mode, const char *loss_fifo, int loss_ready)
 
     MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_START, 1, 0, 0, "{}") == MD_FEATURE_DISPATCH);
     PUMP_WAIT(&f, &ops, &w, w.credits);
+    pthread_mutex_lock(&f.services.status_mu);
+    bool group_only = f.services.shell_group_only;
+    pthread_mutex_unlock(&f.services.status_mu);
     const char *expected = getenv("MD_TEST_PTY_CLEANUP");
-    if (expected) {
-        pthread_mutex_lock(&f.services.status_mu);
-        bool group_only = f.services.shell_group_only;
-        pthread_mutex_unlock(&f.services.status_mu);
-        MD_CHECK(!strcmp(expected, group_only ? "group" : "scope"));
-    }
+    if (mode == REAL_ESCAPE_FALLBACK) MD_CHECK(group_only);
+    else if (expected) MD_CHECK(!strcmp(expected, group_only ? "group" : "scope"));
     MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_COMMAND, 1, 0, 0,
         "{\"op\":\"resize\",\"rows\":7,\"cols\":30}") == MD_FEATURE_DISPATCH);
     PUMP_WAIT(&f, &ops, &w, w.states >= 2);
+    MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_CREDIT, 1, 0, tree ? 4096 : MD_FEATURE_BYTE_WINDOW, NULL) == MD_FEATURE_DISPATCH);
+    /* Readiness barrier: the shell has printed its prompt and reads input. */
+    PUMP_WAIT(&f, &ops, &w, strstr(w.output, PROMPT));
+    f.progress_ns = REAL_PROGRESS;
+    char probe[1024];
+    expected_probe(env, probe, sizeof(probe));
+    if (!strstr(w.output, probe)) {
+        fprintf(stderr, "expected: %s\nshell output: %s\n", probe, w.output);
+        MD_CHECK(false);
+    }
+    MD_CHECK(!strstr(w.output, "MD_PTY_HOST_SECRET"));
+    close(leak[0]);
+    close(leak[1]);
+
     char path[] = "/tmp/md-pty-test-XXXXXX";
     int listener = -1;
-    char cmd[512];
+    char cmd[4600];
     if (tree) {
         if (!loss_fifo) listener = tree_listener(path);
         snprintf(cmd, sizeof(cmd),
-            "exec /bin/sh -c 'trap \"\" HUP; ( \"$1\" %s \"$2\" & wait ) & wait' "
-            "sh ./test_host_pty %s\n", mode == REAL_BACKPRESSURE ? "tree-flood" : "tree-child",
-            loss_fifo ? loss_fifo : path);
+            "exec /bin/sh -c 'trap \"\" HUP; ( \"$1\" %s \"$2\" & wait ) & wait' sh '%s' %s\n",
+            mode == REAL_BACKPRESSURE ? "tree-flood" : escape ? "tree-escape" : "tree-child",
+            self_path, loss_fifo ? loss_fifo : path);
     } else {
         snprintf(cmd, sizeof(cmd), "exec /bin/sh -c 'stty size; printf \"echo-%%s\\n\" real; exit 37'\n");
     }
     MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_DATA, 1, 0, 0, cmd) == MD_FEATURE_DISPATCH);
-    MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_CREDIT, 1, 0, tree ? 4096 : MD_FEATURE_BYTE_WINDOW, NULL) == MD_FEATURE_DISPATCH);
     if (tree) {
         PUMP_WAIT(&f, &ops, &w, strstr(w.output, "tree-ready"));
         if (mode == REAL_LOSS) {
+            /* Readiness doubles as this forked host's verdict so far. */
+            if (atomic_load(&md_test_failures)) _exit(1);
             MD_CHECK(write(loss_ready, "r", 1) == 1);
             for (;;) pause();
         }
         int fd = tree_accept(listener);
-        MD_CHECK(!unlink(path));
+        MD_CHECK(fd >= 0 && !unlink(path));
         close(listener);
         char byte;
         if (mode == REAL_STOP)
             MD_CHECK(!access.feature_stop(access.feature_data, MD_FEATURE_SHELL, 0));
-        if (mode == REAL_CLOSE)
+        if (mode == REAL_CLOSE || escape)
             MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_COMMAND, 1, 0, 0,
                             "{\"op\":\"close\"}") == MD_FEATURE_DISPATCH);
         if (mode == REAL_REVOKE) host_pty_stream_revoke(f.pty, 3);
         struct pollfd ready = {fd, POLLIN, 0};
-        MD_CHECK(poll(&ready, 1, mode == REAL_BACKPRESSURE ? 16000 : 5000) == 1 && read(fd, &byte, 1) == 0);
+        int bound = (int)((mode == REAL_BACKPRESSURE ? 30 : 15) * 1000);
+        if (escape) {
+            /* closed (not process_failed) means the backend confirmed cleanup. */
+            PUMP_WAIT(&f, &ops, &w, !strcmp(w.state, "closed"));
+            MD_CHECK(strcmp(w.code, "process_failed") != 0);
+            cJSON *status;
+            const cJSON *row = shell_row(&access, &status);
+            if (group_only) {
+                /* The weaker guarantee is reported, and is real: the
+                 * descendant that left the session outlives cleanup. */
+                MD_CHECK(!strcmp(str(row, "cleanup"), "process_group"));
+                MD_CHECK(write(fd, "p", 1) == 1);
+                MD_CHECK(poll(&ready, 1, bound) == 1 && read(fd, &byte, 1) == 1 && byte == 'p');
+            } else {
+                /* The user scope's stop job already removed the escaped tree. */
+                MD_CHECK(!get(row, "cleanup"));
+                MD_CHECK(poll(&ready, 1, bound) == 1 && read(fd, &byte, 1) == 0);
+            }
+            cJSON_Delete(status);
+        } else {
+            MD_CHECK(poll(&ready, 1, bound) == 1 && read(fd, &byte, 1) == 0);
+        }
         if (mode == REAL_STOP) PUMP_WAIT(&f, &ops, &w, !strcmp(w.code, "cancelled"));
         if (mode == REAL_CLOSE) PUMP_WAIT(&f, &ops, &w, !strcmp(w.state, "closed"));
         if (mode == REAL_BACKPRESSURE) PUMP_WAIT(&f, &ops, &w, !strcmp(w.code, "timeout"));
@@ -1175,6 +1328,44 @@ static void real_pty(enum RealCase mode, const char *loss_fifo, int loss_ready)
     clear(&f);
     md_host_access_destroy(&access);
 }
+
+/* Registration validates policy overrides and launch entries; failures leave
+ * shell unregistered rather than falling back to the account default. */
+static bool try_register(const char *shell, const char *cwd, const char *const *env)
+{
+    Fake f = {0};
+    init_launch(&f, true, NULL, env);
+    if (shell) strcpy(f.policy.shell_executable, shell);
+    if (cwd) strcpy(f.policy.shell_cwd, cwd);
+    bool ok = host_pty_posix_register(f.pty);
+    MD_CHECK(ok == host_pty_ready(f.pty));
+    clear(&f);
+    return ok;
+}
+
+static void test_launch_policy(void)
+{
+    if (!getuid()) return; /* the launcher refuses root */
+    char plain[] = "/tmp/md-pty-plain-XXXXXX";
+    int fd = mkstemp(plain);
+    MD_CHECK(fd >= 0 && !fchmod(fd, 0600));
+    close(fd);
+    const char *const ok_env[] = {"MD_PTY_MARKER=intended", "TERM=dumb", NULL};
+    const char *const bad_name[] = {"1BAD=x", NULL}, *const no_value[] = {"NOEQUALS", NULL};
+    const char *const control[] = {"MD_PTY_MARKER=a\nb", NULL};
+    MD_CHECK(try_register(NULL, NULL, NULL));
+    MD_CHECK(try_register("/bin/sh", "/", ok_env));
+    MD_CHECK(!try_register("/nonexistent/metadesk-shell", NULL, NULL));
+    MD_CHECK(!try_register("/tmp", NULL, NULL));        /* a directory */
+    MD_CHECK(!try_register(plain, NULL, NULL));         /* not executable */
+    MD_CHECK(!try_register("/bin/sh", plain, NULL));    /* cwd is a file */
+    MD_CHECK(!try_register("/bin/sh", "/nonexistent/metadesk-cwd", NULL));
+    MD_CHECK(!try_register(NULL, NULL, bad_name));
+    MD_CHECK(!try_register(NULL, NULL, no_value));
+    MD_CHECK(!try_register(NULL, NULL, control));
+    MD_CHECK(!unlink(plain));
+}
+
 static void real_host_loss(void)
 {
     char path[] = "/tmp/md-pty-loss-XXXXXX";
@@ -1190,18 +1381,21 @@ static void real_host_loss(void)
         _exit(1);
     }
     close(ready[1]);
-    int fd = tree_accept(listener);
+    /* The forked host reports readiness only after the tree printed
+     * tree-ready, which follows its connection to this listener. */
     struct pollfd start = {ready[0], POLLIN, 0};
     char byte;
-    bool started = poll(&start, 1, 5000) == 1 && read(ready[0], &byte, 1) == 1;
+    bool started = poll(&start, 1, (int)(2 * REAL_STARTUP / 1000000)) == 1 &&
+                   read(ready[0], &byte, 1) == 1;
     close(ready[0]);
+    int fd = started ? tree_accept(listener) : -1;
     MD_CHECK(!unlink(path));
     close(listener);
     MD_CHECK(kill(host, SIGKILL) == 0);
     int status;
     MD_CHECK(waitpid(host, &status, 0) == host && WIFSIGNALED(status));
     struct pollfd done = {fd, POLLIN, 0};
-    MD_CHECK(started && poll(&done, 1, 5000) == 1 && read(fd, &byte, 1) == 0);
+    MD_CHECK(started && fd >= 0 && poll(&done, 1, 15000) == 1 && read(fd, &byte, 1) == 0);
     close(fd);
 }
 
@@ -1209,6 +1403,9 @@ static void real_host_loss(void)
 
 int main(int argc, char **argv)
 {
+#ifdef HAVE_PTY_POSIX
+    if (argv[0][0] == '-') return controlled_shell();
+#endif
     if (argc == 2 && !strcmp(argv[1], "audit")) {
         test_audit();
         return md_test_report();
@@ -1216,16 +1413,24 @@ int main(int argc, char **argv)
 #ifdef HAVE_PTY_POSIX
     if (argc > 1 && !strcmp(argv[1], "--internal-pty-supervisor"))
         return host_pty_posix_helper(argc - 2, argv + 2);
-    if (argc == 3 && !strcmp(argv[1], "tree-child")) return tree_child(argv[2], false);
-    if (argc == 3 && !strcmp(argv[1], "tree-flood")) return tree_child(argv[2], true);
+    if (argc == 3 && !strcmp(argv[1], "tree-child")) return tree_child(argv[2], TREE_WAIT);
+    if (argc == 3 && !strcmp(argv[1], "tree-flood")) return tree_child(argv[2], TREE_FLOOD);
+    if (argc == 3 && !strcmp(argv[1], "tree-escape")) return tree_child(argv[2], TREE_ESCAPE);
     if (argc == 2) {
         if (!getuid()) return 77;
+        if (!realpath(argv[0], self_path)) return 1;
         if (!strcmp(argv[1], "eof")) real_pty(REAL_EOF, NULL, -1);
         else if (!strcmp(argv[1], "stop")) real_pty(REAL_STOP, NULL, -1);
         else if (!strcmp(argv[1], "close")) real_pty(REAL_CLOSE, NULL, -1);
         else if (!strcmp(argv[1], "revoke")) real_pty(REAL_REVOKE, NULL, -1);
         else if (!strcmp(argv[1], "host-loss")) real_host_loss();
         else if (!strcmp(argv[1], "backpressure")) real_pty(REAL_BACKPRESSURE, NULL, -1);
+        else if (!strcmp(argv[1], "escape")) real_pty(REAL_ESCAPE, NULL, -1);
+#ifdef HAVE_PTY_SYSTEMD
+        else if (!strcmp(argv[1], "escape-fallback")) real_pty(REAL_ESCAPE_FALLBACK, NULL, -1);
+#else
+        else if (!strcmp(argv[1], "escape-fallback")) return 77; /* no scope to fall back from */
+#endif
         else return 1;
         return md_test_report();
     }
@@ -1240,5 +1445,8 @@ int main(int argc, char **argv)
     test_limits();
     test_cohost();
     test_local_stop();
+#ifdef HAVE_PTY_POSIX
+    test_launch_policy();
+#endif
     return md_test_report();
 }

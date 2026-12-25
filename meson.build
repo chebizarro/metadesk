@@ -1621,8 +1621,9 @@ if vterm_dep.found() and host_machine.system() != 'windows'
   test('host PTY service', test_host_pty, timeout : 15)
   test('host PTY metadata-only audit', test_host_pty, args : ['audit'], timeout : 15)
   if pty_posix_sources.length() > 0
-    foreach scenario : ['eof', 'stop', 'close', 'revoke', 'host-loss', 'backpressure']
-      test('host PTY POSIX ' + scenario, test_host_pty, args : [scenario], timeout : 20)
+    foreach scenario : ['eof', 'stop', 'close', 'revoke', 'host-loss', 'backpressure',
+                        'escape', 'escape-fallback']
+      test('host PTY POSIX ' + scenario, test_host_pty, args : [scenario], timeout : 90)
     endforeach
   endif
 endif

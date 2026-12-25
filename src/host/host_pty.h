@@ -14,10 +14,15 @@
 typedef struct {
     void (*changed)(void *); /* optional stream writer wake; no service lock held */
     void *data;
-    const char *const *env; /* trusted sanitized launch config, borrowed */
-    const char *cwd;        /* trusted local policy, borrowed */
+    /* Extra trusted NAME=value launch entries, borrowed; see HostPtyLaunch.
+     * Shell executable and directory overrides come from the local policy. */
+    const char *const *env;
     uint64_t (*now_ns)(void *); /* optional clock, tested via host_pty_wake */
 } HostPtyConfig;
+
+/* The host's locale settings (LANG and LC_*), validated, for HostPtyConfig.env.
+ * Static and NULL-terminated; falls back to a UTF-8 LANG on POSIX. */
+const char *const *host_pty_locale_env(void);
 
 /* Optional at startup; HostServices owns a successfully attached instance. */
 void host_pty_attach(HostServices *, const HostPtyConfig *cfg);

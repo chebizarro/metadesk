@@ -4,6 +4,7 @@
 #define _DARWIN_C_SOURCE
 #include "pty_launcher_posix.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -247,11 +248,16 @@ child_error:
 }
 
 typedef struct Launch Launch;
+enum { ENV_MAX = 48 };
 typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t drained;
     Launch *head;
-    char executable[4096], shell[4096], home[4096], user[256];
+    char executable[4096], shell[4096], cwd[4096], login[4097];
+    /* The complete child environment: fixed identity/terminal entries, then
+     * the trusted HostPtyLaunch.env entries (borrowed for the service lifetime). */
+    char home[4096 + 5], user[256 + 5], logname[256 + 8], shell_var[4096 + 6], runtime[64];
+    char *env[ENV_MAX + 1];
 } Launcher;
 
 struct Launch {
@@ -260,7 +266,6 @@ struct Launch {
     Launch *next;
     uint64_t gen;
     struct winsize size;
-    const char *cwd;
     int master, wake[2];
     bool read_arm, write_arm, released, discard;
     unsigned stop;
@@ -325,26 +330,9 @@ static int open_helper(Launch *s, pid_t *pid)
     if (!rc) rc = posix_spawn_file_actions_addclosefrom_np(&actions, CONTROL + 1);
 #endif
     Launcher *l = s->owner;
-    char login[sizeof(l->shell) + 1], home[sizeof(l->home) + 5], user[sizeof(l->user) + 5];
-    char logname[sizeof(l->user) + 8], shell[sizeof(l->shell) + 6];
-    snprintf(login, sizeof(login), "-%s", strrchr(l->shell, '/') + 1);
-    snprintf(home, sizeof(home), "HOME=%s", l->home);
-    snprintf(user, sizeof(user), "USER=%s", l->user);
-    snprintf(logname, sizeof(logname), "LOGNAME=%s", l->user);
-    snprintf(shell, sizeof(shell), "SHELL=%s", l->shell);
-#ifndef __APPLE__
-    char runtime[64];
-    snprintf(runtime, sizeof(runtime), "XDG_RUNTIME_DIR=/run/user/%lu", (unsigned long)getuid());
-#endif
-    char *env[] = {home, user, logname, shell, "TERM=xterm-256color",
-                   "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "LANG=en_US.UTF-8",
-#ifndef __APPLE__
-                   runtime,
-#endif
-                   NULL};
-    char *args[] = {l->executable, "--internal-pty-supervisor", l->shell, login,
-                    (char *)(s->cwd ? s->cwd : l->home), NULL};
-    if (!rc) rc = posix_spawn(pid, l->executable, &actions, &attr, args, env);
+    /* The supervisor and shell see only l->env, never the host's environment. */
+    char *args[] = {l->executable, "--internal-pty-supervisor", l->shell, l->login, l->cwd, NULL};
+    if (!rc) rc = posix_spawn(pid, l->executable, &actions, &attr, args, l->env);
     posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&actions);
     if (!rc) {
@@ -461,17 +449,14 @@ static void *run_launch(void *data)
     return NULL;
 }
 
-static bool submit(void *data, HostPty *pty, uint64_t gen, unsigned cols, unsigned rows,
-                   const char *const *env, const char *cwd)
+static bool submit(void *data, HostPty *pty, uint64_t gen, unsigned cols, unsigned rows)
 {
-    (void)env;
     Launcher *l = data;
     Launch *s = calloc(1, sizeof(*s));
     if (!s) return false;
     s->owner = l;
     s->pty = pty;
     s->gen = gen;
-    s->cwd = cwd;
     s->master = -1;
     s->size = (struct winsize){.ws_col = cols, .ws_row = rows};
     int fds[2];
@@ -577,31 +562,127 @@ static void detach(void *data)
     free(l);
 }
 
+/* Adds or replaces one NAME=value entry. Names are portable shell names. */
+static bool add_env(Launcher *l, size_t *count, char *entry)
+{
+    size_t name = strcspn(entry, "=");
+    if (!name || !entry[name] || !(isalpha((unsigned char)entry[0]) || entry[0] == '_')) return false;
+    for (size_t i = 0; i < name; ++i)
+        if (!isalnum((unsigned char)entry[i]) && entry[i] != '_') return false;
+    for (const unsigned char *p = (const unsigned char *)entry; *p; ++p)
+        if (*p < ' ' || *p == 127) return false;
+    for (size_t i = 0; i < *count; ++i)
+        if (!strncmp(l->env[i], entry, name + 1)) { l->env[i] = entry; return true; }
+    if (*count == ENV_MAX) return false;
+    l->env[(*count)++] = entry;
+    l->env[*count] = NULL;
+    return true;
+}
+
+static bool compose_env(Launcher *l, const char *user, const char *home, const char *const *extra)
+{
+    size_t n = 0;
+    static char term[] = "TERM=xterm-256color";
+    static char path[] = "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+    snprintf(l->home, sizeof(l->home), "HOME=%s", home);
+    snprintf(l->user, sizeof(l->user), "USER=%s", user);
+    snprintf(l->logname, sizeof(l->logname), "LOGNAME=%s", user);
+    snprintf(l->shell_var, sizeof(l->shell_var), "SHELL=%s", l->shell);
+    if (!add_env(l, &n, l->home) || !add_env(l, &n, l->user) || !add_env(l, &n, l->logname) ||
+        !add_env(l, &n, l->shell_var) || !add_env(l, &n, term) || !add_env(l, &n, path))
+        return false;
+#ifndef __APPLE__
+    snprintf(l->runtime, sizeof(l->runtime), "XDG_RUNTIME_DIR=/run/user/%lu", (unsigned long)getuid());
+    if (!add_env(l, &n, l->runtime)) return false;
+#endif
+    for (; extra && *extra; ++extra)
+        if (!add_env(l, &n, (char *)*extra)) return false;
+    return true;
+}
+
+/* Policy overrides are used verbatim: no PATH search, no relative paths. */
+static bool executable_file(const char *path)
+{
+    struct stat st;
+    return path[0] == '/' && !stat(path, &st) && S_ISREG(st.st_mode) && !access(path, X_OK);
+}
+
+static bool directory(const char *path)
+{
+    struct stat st;
+    return path[0] == '/' && !stat(path, &st) && S_ISDIR(st.st_mode) && !access(path, X_OK);
+}
+
 bool host_pty_posix_register(HostPty *pty)
 {
     if (!pty || !getuid() || getuid() != geteuid() || getgid() != getegid()) return false;
     Launcher *l = calloc(1, sizeof(*l));
     if (!l) return false;
+    const char *why = NULL;
+    int error = 0;
+    HostPtyLaunch launch = host_pty_launch(pty);
     struct passwd pwd, *found = NULL;
     char buf[16384];
-    if (getpwuid_r(getuid(), &pwd, buf, sizeof(buf), &found) || !found ||
-        pwd.pw_shell[0] != '/' || pwd.pw_dir[0] != '/' || access(pwd.pw_shell, X_OK) ||
-        snprintf(l->shell, sizeof(l->shell), "%s", pwd.pw_shell) >= (int)sizeof(l->shell) ||
-        snprintf(l->home, sizeof(l->home), "%s", pwd.pw_dir) >= (int)sizeof(l->home) ||
-        snprintf(l->user, sizeof(l->user), "%s", pwd.pw_name) >= (int)sizeof(l->user)) goto fail;
+    if (launch.shell && !executable_file(launch.shell)) {
+        why = "policy shell_executable is not an executable file";
+        goto fail;
+    }
+    if (launch.cwd && !directory(launch.cwd)) {
+        why = "policy shell_cwd is not a searchable directory";
+        goto fail;
+    }
+    do error = getpwuid_r(getuid(), &pwd, buf, sizeof(buf), &found); while (error == EINTR);
+    if (error || !found || pwd.pw_dir[0] != '/' || strlen(pwd.pw_dir) >= 4096 ||
+        strlen(pwd.pw_name) >= 256) {
+        why = "account lookup failed";
+        goto fail;
+    }
+    const char *shell = launch.shell;
+    if (!shell) {
+        if (pwd.pw_shell[0] != '/' || access(pwd.pw_shell, X_OK)) {
+            why = "login shell is not an absolute executable";
+            error = pwd.pw_shell[0] == '/' ? errno : 0;
+            goto fail;
+        }
+        shell = pwd.pw_shell;
+    }
+    const char *cwd = launch.cwd ? launch.cwd : pwd.pw_dir;
+    if (snprintf(l->shell, sizeof(l->shell), "%s", shell) >= (int)sizeof(l->shell) ||
+        snprintf(l->cwd, sizeof(l->cwd), "%s", cwd) >= (int)sizeof(l->cwd)) {
+        why = "shell path too long";
+        goto fail;
+    }
+    /* A login shell: argv[0] is the executable's base name prefixed with '-'. */
+    snprintf(l->login, sizeof(l->login), "-%s", strrchr(l->shell, '/') + 1);
+    if (!compose_env(l, pwd.pw_name, pwd.pw_dir, launch.env)) {
+        why = "invalid shell environment entry";
+        goto fail;
+    }
 #ifdef __APPLE__
     uint32_t size = sizeof(l->executable);
-    if (_NSGetExecutablePath(l->executable, &size)) goto fail;
+    bool located = !_NSGetExecutablePath(l->executable, &size);
 #else
     ssize_t n = readlink("/proc/self/exe", l->executable, sizeof(l->executable) - 1);
-    if (n < 0 || n == sizeof(l->executable) - 1) goto fail;
+    bool located = n > 0 && n < (ssize_t)sizeof(l->executable) - 1;
 #endif
-    if (access(l->executable, X_OK)) goto fail;
+    if (!located || access(l->executable, X_OK)) {
+        why = "cannot locate the host executable for the supervisor";
+        error = located ? errno : 0;
+        goto fail;
+    }
     int watcher = watch_exit(getpid());
-    if (watcher < 0) goto fail;
+    if (watcher < 0) {
+        why = "process exit watch unavailable";
+        error = errno;
+        goto fail;
+    }
     close(watcher);
     int master, slave;
-    if (openpty(&master, &slave, NULL, NULL, NULL)) goto fail;
+    if (openpty(&master, &slave, NULL, NULL, NULL)) {
+        why = "openpty failed";
+        error = errno;
+        goto fail;
+    }
     close(master);
     close(slave);
     if (pthread_mutex_init(&l->mu, NULL)) goto fail;
@@ -612,6 +693,9 @@ bool host_pty_posix_register(HostPty *pty)
     detach(l);
     return false;
 fail:
+    if (why)
+        fprintf(stderr, "host[pty]: %s%s%s; shell unavailable\n", why, error ? ": " : "",
+                error ? strerror(error) : "");
     free(l);
     return false;
 }

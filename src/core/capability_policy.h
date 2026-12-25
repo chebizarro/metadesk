@@ -17,6 +17,9 @@ typedef struct {
     MdCapabilityRoot read_roots[MD_POLICY_ROOT_MAX], write_roots[MD_POLICY_ROOT_MAX];
     size_t read_count, write_count;
     char clipboard_drop[33];
+    /* Optional shell overrides: normalized absolute paths, or empty for the
+     * account default. The platform launcher checks them when it registers. */
+    char shell_executable[MD_POLICY_PATH_MAX], shell_cwd[MD_POLICY_PATH_MAX];
 } MdCapabilityPolicy;
 
 /* NULL path loads the default empty policy. On failure out is untouched.

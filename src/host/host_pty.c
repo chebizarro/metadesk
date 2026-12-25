@@ -483,8 +483,7 @@ static void step(HostPty *pty, Slot *s, uint64_t now, uint64_t *deadline)
     if ((s->state < CLOSING || s->drain) && now >= limit)
         begin_close(pty, s, now, "deadline", MD_MCP_TIMEOUT, false, false);
     if (s->state == STARTING && !s->submitted) {
-        s->submitted = pty->launcher.spawn(pty->backend, pty, s->gen, s->cols, s->rows,
-                                             pty->cfg.env, pty->cfg.cwd);
+        s->submitted = pty->launcher.spawn(pty->backend, pty, s->gen, s->cols, s->rows);
         if (!s->submitted) begin_close(pty, s, now, "spawn", MD_MCP_PROCESS_FAILED, false, false);
     }
     if (io_allowed && s->spawned && !s->eof && s->readable && (s->state == RUNNING || s->drain))
@@ -590,6 +589,53 @@ mutex:
 fail:
     free(pty);
     return NULL;
+}
+
+HostPtyLaunch host_pty_launch(const HostPty *pty)
+{
+    const MdCapabilityPolicy *policy = pty->services->policy;
+    return (HostPtyLaunch){
+        .shell = policy->shell_executable[0] ? policy->shell_executable : NULL,
+        .cwd = policy->shell_cwd[0] ? policy->shell_cwd : NULL,
+        .env = pty->cfg.env,
+    };
+}
+
+static const char *locale_list[10];
+static pthread_once_t locale_once = PTHREAD_ONCE_INIT;
+
+static void locale_init(void)
+{
+#ifndef _WIN32
+    static const char *const names[] = {"LANG", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES",
+                                        "LC_MONETARY", "LC_NUMERIC", "LC_TIME"};
+    static char locale_storage[9][160];
+    size_t n = 0;
+    bool charset = false;
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); ++i) {
+        const char *value = getenv(names[i]);
+        if (!value || !*value) continue;
+        bool printable = true;
+        for (const unsigned char *p = (const unsigned char *)value; *p; ++p)
+            if (*p <= ' ' || *p == 127) printable = false;
+        int len = snprintf(locale_storage[n], sizeof(locale_storage[n]), "%s=%s", names[i], value);
+        if (!printable || len < 0 || (size_t)len >= sizeof(locale_storage[n])) continue;
+        charset = charset || i < 3;
+        locale_list[n] = locale_storage[n];
+        ++n;
+    }
+    /* A launchd or systemd host often has no locale; keep UTF-8 output usable. */
+    if (!charset) {
+        snprintf(locale_storage[n], sizeof(locale_storage[n]), "LANG=en_US.UTF-8");
+        locale_list[n] = locale_storage[n];
+    }
+#endif
+}
+
+const char *const *host_pty_locale_env(void)
+{
+    pthread_once(&locale_once, locale_init);
+    return locale_list;
 }
 
 bool host_pty_register(HostPty *pty, const HostPtyLauncher *launcher, void *data)
