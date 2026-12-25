@@ -12,6 +12,7 @@
 #define md_cond_timedwait_until test_control_wait
 #define md_stream_send_progress test_send_progress
 #include "../src/host/main.c"
+#include "../src/host/capture_owner.c" /* share the fixture's md_capture_create */
 #undef main
 #undef md_nostr_send_session_reply
 #undef md_agent_create
@@ -56,6 +57,7 @@ int test_set_quality(MdEncoder *e,uint32_t w,uint32_t h,uint32_t fps,uint32_t br
     return fail_quality ? -1 : md_encoder_set_quality(e,w,h,fps,br);
 }
 static bool fake_output_capture, fail_output_capture, consent_fixture;
+static MdCaptureCtx *injected_capture; /* transferred to the owner by the next create */
 MdCaptureCtx *md_capture_create(const MdCaptureConfig *cfg);
 static int output_start(MdCaptureCtx *c) {
 #ifndef _WIN32
@@ -81,6 +83,12 @@ static int output_frame(MdCaptureCtx *c,MdFrame *f,uint32_t timeout) {
 }
 static void output_release(MdCaptureCtx *c,MdFrame *f) { (void)c; (void)f; }
 MdCaptureCtx *test_capture_create(const MdCaptureConfig *cfg) {
+    if (injected_capture) {
+        MdCaptureCtx *cap = injected_capture;
+        injected_capture = NULL;
+        cap->config = *cfg;
+        return cap;
+    }
     if (!fake_output_capture) return md_capture_create(cfg);
     if (fail_output_capture) return NULL;
     static const MdCaptureBackend b={.start=output_start,.get_frame=output_frame,.release_frame=output_release};
@@ -243,9 +251,8 @@ static bool dispatch_move(HostCtx *ctx, int16_t x, int16_t y, uint16_t frame_w,
  * sent. */
 static void sync_geometry(HostCtx *ctx, uint32_t w, uint32_t h,
                           const MdCaptureRect *r, uint32_t first_seq) {
-    MdCaptureCtx cap = { .output_rect = *r };
     const MdFrame f = { .width = w, .height = h };
-    (void)host_capture_sync_frame(&ctx->sync, &cap, &f); /* no encoder */
+    (void)host_capture_sync_frame(&ctx->sync, r, &f); /* no encoder */
     MD_CHECK(ctx->sync.width == w && ctx->sync.rect.x == r->x);
     host_capture_sync_packet_sent(&ctx->sync,
                                   host_capture_sync_frame_tag(&ctx->sync),
@@ -1736,13 +1743,16 @@ typedef struct {
     int start_result, frame_result;
     uint32_t width, height, timeout;
     unsigned pulls, releases;
+    bool idle_after_first;
 } AdmissionCapture;
+static int idle_frame(MdCaptureCtx *cap, MdFrame *frame, uint32_t timeout);
 static int admission_start(MdCaptureCtx *cap) {
     AdmissionCapture *m = cap->backend_data;
     return m->start_result;
 }
 static int admission_frame(MdCaptureCtx *cap, MdFrame *frame, uint32_t timeout) {
     AdmissionCapture *m = cap->backend_data;
+    if (m->idle_after_first && m->pulls) return idle_frame(cap, frame, timeout);
     static uint8_t pixel[640 * 360 * 4];
     m->pulls++; m->timeout = timeout;
     *frame = (MdFrame){ .width = m->width, .height = m->height,
@@ -1755,14 +1765,24 @@ static void admission_release(MdCaptureCtx *cap, MdFrame *frame) {
     (void)frame;
     ((AdmissionCapture *)cap->backend_data)->releases++;
 }
-static void test_capture_admission(void) {
-    const MdCaptureBackend backend = { .start = admission_start,
+static HostCaptureOwner *admission_owner(AdmissionCapture *source) {
+    static const MdCaptureBackend backend = { .start = admission_start,
         .get_frame = admission_frame, .release_frame = admission_release };
+    injected_capture = calloc(1, sizeof(*injected_capture));
+    MD_CHECK(injected_capture);
+    injected_capture->vtable = &backend;
+    injected_capture->backend_data = source;
+    HostCaptureOwner *owner = host_capture_owner_create(&(MdCaptureConfig){0});
+    MD_CHECK(owner && !injected_capture);
+    return owner;
+}
+static void test_capture_admission(void) {
     AdmissionCapture interaction = {.start_result = MD_CAPTURE_INTERACTION_REQUIRED};
-    MdCaptureCtx interaction_cap = {.vtable = &backend, .backend_data = &interaction};
-    uint32_t iw = 0, ih = 0; HostCtx interaction_ctx = {0};
-    MD_CHECK(host_start_capture(&interaction_cap, &iw, &ih, &interaction_ctx) == MD_CAPTURE_INTERACTION_REQUIRED);
+    HostCaptureOwner *owner = admission_owner(&interaction);
+    HostCaptureFrame first;
+    MD_CHECK(host_capture_owner_arm(owner, HOST_CAPTURE_FIRST_FRAME_WAIT_MS, &first) == MD_CAPTURE_INTERACTION_REQUIRED);
     MD_CHECK(interaction.pulls == 0);
+    host_capture_owner_destroy(owner);
     AdmissionCapture cases[] = {
         {.start_result = -1}, /* portal denial/timeout */
         {.frame_result = MD_CAPTURE_ERROR}, /* broken/never delivered */
@@ -1771,12 +1791,10 @@ static void test_capture_admission(void) {
         {.width = 640, .height = 360},
     };
     for (unsigned i = 0; i < sizeof(cases)/sizeof(cases[0]); i++) {
-        MdCaptureCtx cap = {.vtable = &backend, .backend_data = &cases[i]};
-        uint32_t w = 0, h = 0;
-        HostCtx snapshot = {0};
+        owner = admission_owner(&cases[i]);
         const int expected[] = { MD_CAPTURE_ERROR, MD_CAPTURE_ERROR,
                                  MD_CAPTURE_IDLE, MD_CAPTURE_ERROR, 0 };
-        int status = host_start_capture(&cap, &w, &h, &snapshot);
+        int status = host_capture_owner_arm(owner, HOST_CAPTURE_FIRST_FRAME_WAIT_MS, &first);
         MD_CHECK(status == expected[i]);
         bool ready = status == 0;
         MD_CHECK(cases[i].pulls == (i == 0 ? 0 : 1));
@@ -1789,7 +1807,7 @@ static void test_capture_admission(void) {
         MD_CHECK(md_session_accept(&session, "capture-admission", MD_CAP_VIDEO) == 0);
         unsigned accepts = publish_calls, rejects = reject_calls;
         if (ready) {
-            MD_CHECK(w == 640 && h == 360);
+            MD_CHECK(first.frame.width == 640 && first.frame.height == 360);
             MD_CHECK(host_publish_session_accept(&ctx, NULL) == 0);
             MD_CHECK(publish_calls == accepts + 1 && session.stream_token[0]);
         } else {
@@ -1803,10 +1821,9 @@ static void test_capture_admission(void) {
                                                        ctx.pending_req.issued_at));
         }
         md_session_reset(&session);
-        free(snapshot.cached_frame.data);
+        host_capture_owner_destroy(owner);
     }
-    uint32_t w = 0, h = 0;
-    MD_CHECK(host_start_capture(NULL, &w, &h, NULL) < 0);
+    MD_CHECK(host_capture_owner_arm(NULL, HOST_CAPTURE_FIRST_FRAME_WAIT_MS, &first) < 0);
     MdSession session; md_session_init(&session);
     HostCtx ctx = {.tls_cert_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .session = &session}; /* explicit --no-capture fixture */
     MD_CHECK(md_session_request_prepare(&ctx.pending_req, (int64_t)time(NULL), 30) == 0);
@@ -1852,15 +1869,12 @@ static void test_idle_capture_rebind(void) {
     HostCtx ctx = {.tls_cert_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .session = &session};
     pthread_mutex_init(&ctx.client_mu, NULL);
     pthread_cond_init(&ctx.capture_control_cv,NULL);
-    AdmissionCapture source = {.width = 640, .height = 360};
-    const MdCaptureBackend startup = {.start = admission_start,
-        .get_frame = admission_frame, .release_frame = admission_release};
-    const MdCaptureBackend idle = {.get_frame = idle_frame};
-    MdCaptureCtx cap = {.vtable = &startup, .backend_data = &source};
-    uint32_t w = 0, h = 0;
-    MD_CHECK(host_start_capture(&cap, &w, &h, &ctx) == 0);
-    MD_CHECK(source.releases == 1 && ctx.cached_frame.data_size);
-    cap.vtable = &idle;
+    AdmissionCapture source = {.width = 640, .height = 360, .idle_after_first = true};
+    HostCaptureOwner *owner = admission_owner(&source);
+    HostCaptureFrame first;
+    MD_CHECK(host_capture_owner_arm(owner, HOST_CAPTURE_FIRST_FRAME_WAIT_MS, &first) == 0);
+    MD_CHECK(source.releases == 1 && first.frame.data_size);
+    uint32_t w = first.frame.width, h = first.frame.height;
     MdEncoderConfig cfg = {.width = w, .height = h, .fps = 30,
                             .bitrate = MD_ENCODER_DEFAULT_BITRATE};
     MdEncoder *encoder = md_encoder_create(&cfg);
@@ -1868,7 +1882,7 @@ static void test_idle_capture_rebind(void) {
     printf("idle capture rebind encoder: %s\n", md_encoder_get_name(encoder));
     host_capture_sync_init(&ctx.sync, encoder, NULL, &ctx.client_mu,
                             &ctx.pkt_seq, w, h, NULL);
-    CaptureThread worker = {.host = &ctx, .capture = &cap};
+    CaptureThread worker = {.host = &ctx, .owner = owner, .encoder = encoder};
     pthread_t thread;
     MD_CHECK(pthread_create(&thread, NULL, capture_thread_func, &worker) == 0);
     for (unsigned round = 0; round < 2; round++) {
@@ -1903,7 +1917,7 @@ static void test_idle_capture_rebind(void) {
     pthread_mutex_unlock(&idle_mu);
     MD_CHECK(pthread_join(thread, NULL) == 0);
     MD_CHECK(source.pulls == 1 && source.releases == 1);
-    free(ctx.cached_frame.data);
+    host_capture_owner_destroy(owner);
     md_encoder_destroy(encoder);
     pthread_cond_destroy(&ctx.capture_control_cv);
     pthread_mutex_destroy(&ctx.client_mu);
@@ -2172,22 +2186,23 @@ static void test_quality_rollback(void) {
     MdEncoder *e=md_encoder_create(&cfg); MD_CHECK(e);
     host_capture_sync_init(&ctx.sync,e,NULL,&ctx.client_mu,&ctx.pkt_seq,64,64,NULL);
     uint8_t pixels[64*64*4]={0};
-    MdFrame f={.data=pixels,.width=64,.height=64,.stride=256,.data_size=sizeof(pixels),.format=MD_PIX_CAPTURE_BGRA,.buf_type=MD_BUF_CPU};
-    MdCaptureCtx cap={.output_rect={0,0,64,64}};
+    HostCaptureFrame f = {.frame = {.data=pixels,.width=64,.height=64,.stride=256,
+        .data_size=sizeof(pixels),.format=MD_PIX_CAPTURE_BGRA,.buf_type=MD_BUF_CPU}, .rect={0,0,64,64}};
+    CaptureThread ct = {.host=&ctx,.encoder=e};
     MD_CHECK(host_start_writer(&ctx, p.host) == 0);
-    fail_quality=true; host_encode_frame(&ctx,&cap,&f,true,true); fail_quality=false;
+    fail_quality=true; host_encode_frame(&ct,&f,true,true); fail_quality=false;
     MD_CHECK(!atomic_load(&ctx.capture_failed) && ctx.quality.max_width==64 && md_encoder_get_bitrate(e)==1000000);
     MdPacketHeader h; uint8_t *body=NULL;
     MD_CHECK(!md_stream_recv(p.peer,&h,&body,1000) && h.type==MD_PKT_SESSION_STATE); free(body);
-    host_encode_frame(&ctx,&cap,&f,true,true);
+    host_encode_frame(&ct,&f,true,true);
     MD_CHECK(!md_stream_recv(p.peer,&h,&body,1000) && h.type==MD_PKT_VIDEO_FRAME); free(body);
     host_stop_writer(&ctx, p.host); destroy_pair(p);
     ctx.quality=(MdQuality){32,32,1000000,15};
     ctx.quality_revision++; ctx.quality_pending=true;
-    fail_quality=true; host_encode_frame(&ctx,&cap,&f,false,false); fail_quality=false;
+    fail_quality=true; host_encode_frame(&ct,&f,false,false); fail_quality=false;
     MD_CHECK(ctx.quality_error && !ctx.quality_pending && !atomic_load(&ctx.capture_failed));
     ctx.quality_error=false; ctx.control_epoch++; ctx.quality_revision++; ctx.quality_pending=true;
-    host_encode_frame(&ctx,&cap,&f,false,false);
+    host_encode_frame(&ct,&f,false,false);
     MD_CHECK(!ctx.quality_pending && !atomic_load(&ctx.capture_failed));
     free(ctx.quality_pixels); md_encoder_destroy(e);
     pthread_cond_destroy(&ctx.capture_control_cv); pthread_mutex_destroy(&ctx.client_mu);
@@ -2216,12 +2231,13 @@ static void test_quality_rebind(void) {
     MdEncoder *e=md_encoder_create(&cfg); MD_CHECK(e);
     host_capture_sync_init(&ctx.sync,e,NULL,&ctx.client_mu,&ctx.pkt_seq,64,64,NULL);
     uint8_t pixels[64*64*4]={0};
-    MdFrame f={.data=pixels,.width=64,.height=64,.stride=256,.data_size=sizeof(pixels),.format=MD_PIX_CAPTURE_BGRA,.buf_type=MD_BUF_CPU};
-    MdCaptureCtx cap={.output_rect={0,0,64,64}};
-    host_encode_frame(&ctx,&cap,&f,false,true); MD_CHECK(md_encoder_get_bitrate(e)==1000000);
+    HostCaptureFrame f = {.frame = {.data=pixels,.width=64,.height=64,.stride=256,
+        .data_size=sizeof(pixels),.format=MD_PIX_CAPTURE_BGRA,.buf_type=MD_BUF_CPU}, .rect={0,0,64,64}};
+    CaptureThread ct = {.host=&ctx,.encoder=e};
+    host_encode_frame(&ct,&f,false,true); MD_CHECK(md_encoder_get_bitrate(e)==1000000);
     MD_CHECK(!md_encoder_set_bitrate(e,8000000)); /* retained encoder from another session */
     ctx.quality_revision++;
-    host_encode_frame(&ctx,&cap,&f,false,true); MD_CHECK(md_encoder_get_bitrate(e)==1000000);
+    host_encode_frame(&ct,&f,false,true); MD_CHECK(md_encoder_get_bitrate(e)==1000000);
     md_encoder_destroy(e); free(ctx.quality_pixels); pthread_mutex_destroy(&ctx.client_mu);
 }
 static void test_clipboard_dispatch(void) {
@@ -2254,20 +2270,23 @@ static void test_monitor_switch(void) {
     ctx.video_seq_end = ctx.pkt_seq;
     pthread_mutex_unlock(&ctx.client_mu);
     MdCaptureConfig capcfg={.output="id:1"};
-    CaptureThread ct={.host=&ctx,.capture=test_capture_create(&capcfg)};
-    MdCaptureCtx *old_capture=ct.capture;
+    CaptureThread ct={.host=&ctx,.owner=host_capture_owner_create(&capcfg),.encoder=e};
+    HostCaptureFrame frame;
+    MD_CHECK(host_capture_owner_arm(ct.owner, HOST_CAPTURE_FIRST_FRAME_WAIT_MS, &frame) == 0);
+    uint64_t old_generation = frame.generation;
     uint8_t stale_byte = 0;
     MdEncodedPacket stale_idr = {.data = &stale_byte, .size = 1, .is_key = true,
         .tag = host_frame_tag(ctx.control_epoch, host_capture_sync_frame_tag(&ctx.sync))};
     host_switch_output(&ct);
-    MD_CHECK(ct.capture!=old_capture && !ctx.output_pending && !strcmp(ctx.outputs.selected,"id:2"));
+    MD_CHECK(host_capture_owner_cached(ct.owner, &frame) && frame.generation != old_generation);
+    MD_CHECK(!ctx.output_pending && !strcmp(ctx.outputs.selected,"id:2"));
     MdPacketHeader hdr; uint8_t *payload=NULL;
     MD_CHECK(!md_stream_recv(p.peer,&hdr,&payload,1000) && hdr.type==MD_PKT_SESSION_STATE); free(payload);
     on_encoded(&stale_idr, &ctx);
     pthread_mutex_lock(&ctx.client_mu);
     MD_CHECK(!ctx.writer.video.count && ctx.writer.awaiting_idr && !ctx.frames_sent);
     pthread_mutex_unlock(&ctx.client_mu);
-    host_encode_frame(&ctx,ct.capture,&ctx.cached_frame,true,true);
+    host_encode_frame(&ct, &frame, true, true);
     MD_CHECK(ctx.sync.rect.x==640);
     int x,y;
     pthread_mutex_lock(&ctx.client_mu);
@@ -2275,10 +2294,12 @@ static void test_monitor_switch(void) {
     pthread_mutex_unlock(&ctx.client_mu);
     MD_CHECK(!md_stream_recv(p.peer,&hdr,&payload,1000) && hdr.type==MD_PKT_VIDEO_FRAME); free(payload);
     fail_output_capture=true; ctx.output_pending=true; strcpy(ctx.desired_output,"id:1"); ctx.output_revision++;
-    old_capture=ct.capture; host_switch_output(&ct);
-    MD_CHECK(ct.capture==old_capture && !strcmp(ctx.outputs.selected,"id:2") && !ctx.output_pending);
+    old_generation = frame.generation;
+    host_switch_output(&ct);
+    MD_CHECK(host_capture_owner_cached(ct.owner, &frame) && frame.generation == old_generation);
+    MD_CHECK(!strcmp(ctx.outputs.selected,"id:2") && !ctx.output_pending);
     MD_CHECK(!md_stream_recv(p.peer,&hdr,&payload,1000) && hdr.type==MD_PKT_SESSION_STATE); free(payload);
-    md_capture_destroy(ct.capture); free(ct.owned_output); free(ctx.cached_frame.data); free(ctx.quality_pixels);
+    host_capture_owner_destroy(ct.owner); free(ctx.quality_pixels);
     host_stop_writer(&ctx, p.host);
     md_encoder_destroy(e); destroy_pair(p); pthread_cond_destroy(&ctx.capture_control_cv); pthread_mutex_destroy(&ctx.client_mu);
     fail_output_capture=fake_output_capture=false;

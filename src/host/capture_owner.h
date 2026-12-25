@@ -1,0 +1,61 @@
+/* Host-local capture lifetime and generation-tagged CPU frames. */
+#ifndef HOST_CAPTURE_OWNER_H
+#define HOST_CAPTURE_OWNER_H
+
+#include "capture.h"
+
+#ifdef MD_HAVE_PORTAL_INPUT
+#include "portal_session.h"
+#endif
+
+typedef struct HostCaptureOwner HostCaptureOwner;
+
+typedef struct {
+    MdFrame frame;
+    MdCaptureRect rect; /* same-frame desktop geometry; zero when unknown */
+    uint64_t generation;
+} HostCaptureFrame;
+
+enum { HOST_CAPTURE_UNUSABLE_FRAME = -6, HOST_CAPTURE_REVOKED = -7 };
+
+/* Create and arm on the platform's startup thread. After an explicit handoff
+ * (e.g. pthread_create), only the worker may use the lifecycle/view functions
+ * until it has joined. The owner never takes an encoder or a client lock. */
+HostCaptureOwner *host_capture_owner_create(const MdCaptureConfig *config);
+int host_capture_owner_arm(HostCaptureOwner *owner, uint32_t timeout_ms,
+                           HostCaptureFrame *first);
+void host_capture_owner_stop(HostCaptureOwner *owner);
+/* All users (including concurrent snapshot callers) must be quiesced. */
+void host_capture_owner_destroy(HostCaptureOwner *owner);
+
+/* Acquire, copy and release the native frame before returning. On success,
+ * out is a read-only view of the owner's copy until the next lifecycle call.
+ * IDLE does not invalidate a healthy cached frame. */
+int host_capture_owner_acquire(HostCaptureOwner *owner, uint32_t timeout_ms,
+                               HostCaptureFrame *out);
+bool host_capture_owner_cached(const HostCaptureOwner *owner, HostCaptureFrame *out);
+
+/* Thread-safe copy-out. Pass 0 for latest or a nonzero expected generation.
+ * False leaves out untouched (no healthy cache, stale generation or OOM).
+ * On success the caller owns out->frame.data and must free it. */
+bool host_capture_owner_snapshot(HostCaptureOwner *owner, uint64_t expected_generation,
+                                 HostCaptureFrame *out);
+
+/* Stage on the owning thread. Arm the candidate before committing it.
+ * Swap is memory-only: it advances the live generation, publishes the new
+ * first frame and leaves the retired context in candidate for destruction.
+ * The candidate must not be shared with readers. */
+HostCaptureOwner *host_capture_owner_create_for_output(const HostCaptureOwner *owner,
+                                                      const char *output);
+void host_capture_owner_swap_source(HostCaptureOwner *owner, HostCaptureOwner *candidate);
+
+/* Apply the stream watchdog's decision. False means capture is terminal. */
+bool host_capture_owner_recover(HostCaptureOwner *owner, MdCaptureRecovery recovery,
+                                uint32_t stall_ms, uint32_t restarts);
+
+#ifdef MD_HAVE_PORTAL_INPUT
+/* Borrowed for input setup; this does not transfer capture ownership. */
+MdPortalSession *host_capture_owner_portal_session(const HostCaptureOwner *owner);
+#endif
+
+#endif

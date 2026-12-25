@@ -129,10 +129,10 @@ void host_capture_sync_request_keyframe(HostCaptureSync *s);
 void host_capture_sync_request_bitrate(HostCaptureSync *s, uint32_t bitrate);
 
 /* Capture thread, for every frame get_frame returned: reconcile the input
- * bounds and the encoder with this frame and cap's published output
+ * bounds and the encoder with this frame and its same-frame output
  * rectangle, then apply pending requests. Returns true when the frame
  * matches the encoder and may be submitted, false to drop it. */
-bool host_capture_sync_frame(HostCaptureSync *s, const MdCaptureCtx *cap,
+bool host_capture_sync_frame(HostCaptureSync *s, const MdCaptureRect *output_rect,
                              const MdFrame *frame);
 
 /* Capture thread, after host_capture_sync_frame accepted a frame: the tag to

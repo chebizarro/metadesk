@@ -275,7 +275,7 @@ static int pump(HostCaptureSync *sync, MdCaptureCtx *cap, Sink *sink, int frames
         }
         if (rc != 0) continue;
         uint32_t before = sync->resizes;
-        if (host_capture_sync_frame(sync, cap, &f) && sync->encoder) {
+        if (host_capture_sync_frame(sync, &cap->output_rect, &f) && sync->encoder) {
             const uint64_t tag = host_capture_sync_frame_tag(sync);
             if (sink) {
                 if (sync->resizes != before) sink->want_key = true;
@@ -414,9 +414,9 @@ static void test_degenerate_frames(void) {
     host_capture_sync_init(&sync, NULL, &inp, NULL, NULL, G0.w, G0.h, &G0.rect);
 
     MdFrame tiny = { .width = 16, .height = 16 };
-    MD_CHECK(!host_capture_sync_frame(&sync, &cap, &tiny));
+    MD_CHECK(!host_capture_sync_frame(&sync, &cap.output_rect, &tiny));
     MD_CHECK(sync.bounds_updates == 0 && inp.config.screen_width == G0.w);
-    MD_CHECK(!host_capture_sync_frame(&sync, &cap, NULL));
+    MD_CHECK(!host_capture_sync_frame(&sync, &cap.output_rect, NULL));
 
     /* Without an encoder frames are never submittable, input still follows. */
     capture_change(&mc, &G1);
@@ -428,7 +428,7 @@ static void test_degenerate_frames(void) {
      * frame == global mapping. */
     cap.output_rect = (MdCaptureRect){0};
     MdFrame f = { .width = G1.w, .height = G1.h };
-    MD_CHECK(!host_capture_sync_frame(&sync, &cap, &f));
+    MD_CHECK(!host_capture_sync_frame(&sync, &cap.output_rect, &f));
     MD_CHECK(sync.bounds_updates == 2 && inp.config.output_width == 0);
     md_capture_stop(&cap);
     printf("OK\n");
@@ -449,19 +449,19 @@ static void test_resize_failure_recovers(void) {
     /* Beyond FFmpeg's image size limit: every codec in the cascade refuses. */
     const MdFrame a = { .width = G0.w, .height = G0.h };
     const MdFrame huge = { .width = 65536, .height = 65536 };
-    MD_CHECK(host_capture_sync_frame(&sync, &cap, &a));
-    MD_CHECK(!host_capture_sync_frame(&sync, &cap, &huge));
+    MD_CHECK(host_capture_sync_frame(&sync, &cap.output_rect, &a));
+    MD_CHECK(!host_capture_sync_frame(&sync, &cap.output_rect, &huge));
     MD_CHECK(sync.failed_w == 65536 && sync.failed_h == 65536);
-    MD_CHECK(!host_capture_sync_frame(&sync, &cap, &huge));
+    MD_CHECK(!host_capture_sync_frame(&sync, &cap.output_rect, &huge));
     uint32_t ew = 0, eh = 0;
     MD_CHECK(md_encoder_get_size(enc, &ew, &eh) == 0 && ew == G0.w && eh == G0.h);
     MD_CHECK(sync.resizes == 0);
 
     /* Back to a size the encoder has: frames flow, the failure is forgotten,
      * and the next change to the failed size tries again. */
-    MD_CHECK(host_capture_sync_frame(&sync, &cap, &a));
+    MD_CHECK(host_capture_sync_frame(&sync, &cap.output_rect, &a));
     MD_CHECK(sync.failed_w == 0 && sync.failed_h == 0);
-    MD_CHECK(!host_capture_sync_frame(&sync, &cap, &huge));
+    MD_CHECK(!host_capture_sync_frame(&sync, &cap.output_rect, &huge));
     MD_CHECK(sync.failed_w == 65536);
 
     md_encoder_destroy(enc);
@@ -481,7 +481,7 @@ static void apply_geometry(HostCaptureSync *sync, MdCaptureCtx *cap,
                            const Geometry *g) {
     cap->output_rect = g->rect;
     MdFrame f = { .width = g->w, .height = g->h };
-    (void)host_capture_sync_frame(sync, cap, &f);
+    (void)host_capture_sync_frame(sync, &cap->output_rect, &f);
 }
 
 /* As host on_encoded, for n video packets of frames captured at the current
@@ -1049,7 +1049,7 @@ static void test_async_encoder_attribution(void) {
             MdFrame f;
             REQUIRE(md_capture_get_frame(&cap, &f, 100) == 0);
             REQUIRE(f.seq < ASYNC_FRAMES);
-            REQUIRE(host_capture_sync_frame(&sync, &cap, &f));
+            REQUIRE(host_capture_sync_frame(&sync, &cap.output_rect, &f));
             if (i == 0) seq_at_change[ph] = seq;  /* applied, as md-383x saw it */
             p.frame_phase[f.seq] = ph;
             p.frame_tag[f.seq] = host_capture_sync_frame_tag(&sync);
@@ -1210,7 +1210,7 @@ static void *e2e_capture_thread(void *arg) {
         }
         if (rc != 0) continue;
         uint32_t before = e->sync->resizes;
-        if (host_capture_sync_frame(e->sync, e->cap, &f)) {
+        if (host_capture_sync_frame(e->sync, &e->cap->output_rect, &f)) {
             if (e->sync->resizes != before) e->armed = true;
             e->frame_geom[f.seq % E2E_RING] =
                 (Geometry){ f.width, f.height, e->cap->output_rect };
