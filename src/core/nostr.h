@@ -442,6 +442,10 @@ size_t md_nostr_allowlist_refusals(MdNostr *n, char *buf, size_t len);
 int md_nostr_allowlist_wait_change(MdNostr *n, MdNostrAclState *state,
                                    uint64_t *version);
 
+/* Like the allowlist wait, but also signals changes to the local deny
+ * projection. Its cursor is not a list edit/version token. */
+int md_nostr_grants_wait_change(MdNostr *n, MdNostrAclState *state, uint64_t *revision);
+
 /* True when history has loaded (including an empty list); not an auth check. */
 bool md_nostr_has_allowlist(const MdNostr *n);
 

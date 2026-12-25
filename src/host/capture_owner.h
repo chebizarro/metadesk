@@ -24,6 +24,8 @@ enum { HOST_CAPTURE_UNUSABLE_FRAME = -6, HOST_CAPTURE_REVOKED = -7 };
 HostCaptureOwner *host_capture_owner_create(const MdCaptureConfig *config);
 int host_capture_owner_arm(HostCaptureOwner *owner, uint32_t timeout_ms,
                            HostCaptureFrame *first);
+/* Thread-safe terminal cache fence; performs no native capture calls. */
+void host_capture_owner_fence(HostCaptureOwner *owner);
 void host_capture_owner_stop(HostCaptureOwner *owner);
 /* All users (including concurrent snapshot callers) must be quiesced. */
 void host_capture_owner_destroy(HostCaptureOwner *owner);
@@ -33,7 +35,7 @@ void host_capture_owner_destroy(HostCaptureOwner *owner);
  * IDLE does not invalidate a healthy cached frame. */
 int host_capture_owner_acquire(HostCaptureOwner *owner, uint32_t timeout_ms,
                                HostCaptureFrame *out);
-bool host_capture_owner_cached(const HostCaptureOwner *owner, HostCaptureFrame *out);
+bool host_capture_owner_cached(HostCaptureOwner *owner, HostCaptureFrame *out);
 
 /* Thread-safe copy-out. Pass 0 for latest or a nonzero expected generation.
  * False leaves out untouched (no healthy cache, stale generation or OOM).

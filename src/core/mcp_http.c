@@ -87,6 +87,7 @@ struct MdMcpHttp {
     MdSocket             listen_fd;
     uint16_t        port;
     atomic_bool     shutdown;
+    atomic_bool     fenced;
 
     /* SSE client file descriptors */
     SseClient      *sse_clients;
@@ -845,7 +846,7 @@ static void handle_client(MdMcpHttp *h, MdSocket client_fd)
         return;
     }
     if (strcmp(req.path, "/healthz") == 0 && strcmp(req.method, "GET") == 0) {
-        bool stopping = atomic_load(&h->shutdown);
+        bool stopping = atomic_load(&h->fenced) || atomic_load(&h->shutdown);
         send_http_text(h, client_fd, stopping ? 503 : 200,
                        stopping ? "Service Unavailable" : "OK", stopping ? "stopping\n" : "ok\n");
         free(req.body);
@@ -882,7 +883,8 @@ static void handle_client(MdMcpHttp *h, MdSocket client_fd)
              * this request's response(s) come back through it. */
             HttpResponseCapture capture = {0};
             pthread_mutex_lock(&h->sse_mu);
-            bool admitted = !atomic_load(&h->shutdown) && (who.caps & MD_CAP_AGENT);
+            bool admitted = !atomic_load(&h->fenced) && !atomic_load(&h->shutdown) &&
+                (who.caps & MD_CAP_AGENT);
             if (admitted) {
                 h->desktop_posts++;
                 desktop_sync_locked(h);
@@ -907,7 +909,10 @@ static void handle_client(MdMcpHttp *h, MdSocket client_fd)
             bool capture_failed = capture.failed;
             capture_free(&capture);
 
-            if (capture_failed) {
+            if (atomic_load(&h->fenced)) {
+                free(resp);
+                send_http_text(h, client_fd, 503, "Service Unavailable", "MCP stopping\n");
+            } else if (capture_failed) {
                 send_http_text(h, client_fd, 500, "Internal Server Error",
                                "Response capture failed\n");
             } else if (resp) {
@@ -923,6 +928,13 @@ static void handle_client(MdMcpHttp *h, MdSocket client_fd)
 
     } else if (strcmp(req.path, "/mcp") == 0 && strcmp(req.method, "GET") == 0) {
         pthread_mutex_lock(&h->sse_mu);
+        if (atomic_load(&h->fenced)) {
+            pthread_mutex_unlock(&h->sse_mu);
+            send_http_text(h, client_fd, 503, "Service Unavailable", "MCP stopping\n");
+            free(req.body);
+            md_socket_close(client_fd);
+            return;
+        }
         /* Held streams must not starve operator credentials of a slot. */
         if (h->sse_count >= h->sse_max_clients && !who.live_auth &&
             !atomic_load(&h->shutdown))
@@ -952,7 +964,7 @@ static void handle_client(MdMcpHttp *h, MdSocket client_fd)
         pthread_mutex_lock(&h->sse_mu);
         for (int i = 0; i < h->sse_count; i++) {
             if (h->sse_clients[i].fd != client_fd) continue;
-            if (ready && !atomic_load(&h->shutdown)) {
+            if (ready && !atomic_load(&h->fenced) && !atomic_load(&h->shutdown)) {
                 h->sse_clients[i].ready = true;
                 /* The change feed skips unready streams: catch a grant change
                  * between authentication and now (may close this stream). */
@@ -1100,7 +1112,7 @@ static int sse_deliver_locked(MdMcpHttp *h, const char *frame, size_t frame_len)
 int md_mcp_http_send_sse(MdMcpHttp *http, const char *event,
                          const char *data, size_t data_len)
 {
-    if (!http || !data) return -1;
+    if (!http || !data || atomic_load(&http->fenced)) return -1;
 
     size_t frame_len;
     char *frame = make_sse_frame(event, data, data_len, &frame_len);
@@ -1188,7 +1200,7 @@ static void sse_grants_changed(void *userdata)
 {
     MdMcpHttp *h = userdata;
     pthread_mutex_lock(&h->sse_mu);
-    if (!atomic_load(&h->shutdown)) sse_regrant_locked(h, -1);
+    if (!atomic_load(&h->fenced) && !atomic_load(&h->shutdown)) sse_regrant_locked(h, -1);
     pthread_mutex_unlock(&h->sse_mu);
 }
 
@@ -1263,6 +1275,7 @@ MdMcpHttp *md_mcp_http_create(const MdMcpHttpConfig *config)
     h->port = config->ephemeral_port ? 0
         : (config->port > 0 ? config->port : MD_MCP_HTTP_DEFAULT_PORT);
     atomic_init(&h->shutdown, false);
+    atomic_init(&h->fenced, false);
     if (!auth_init(h, config)) {
         MD_LOG_E("invalid MCP HTTP authentication configuration");
         auth_free(h);
@@ -1397,6 +1410,11 @@ int md_mcp_http_run(MdMcpHttp *http)
     }
 
     return 0;
+}
+
+void md_mcp_http_fence(MdMcpHttp *http)
+{
+    if (http) atomic_store(&http->fenced, true);
 }
 
 void md_mcp_http_shutdown(MdMcpHttp *http)

@@ -35,6 +35,7 @@ struct MdMcpServer {
     pthread_mutex_t  sub_mu;   /* protects subscriptions only */
     pthread_mutex_t  dispatch_mu; /* serializes request dispatch */
     pthread_mutex_t  sink_mu;     /* short-lived sink/owner metadata lock */
+    bool            fenced;      /* protected by sink_mu */
     bool            quiesced;    /* protected by sink_mu */
     atomic_bool     tools_list_changed; /* advertise tools.listChanged */
     bool            dispatch_active;
@@ -65,7 +66,7 @@ static int send_json(MdMcpServer *s, char *json)
 {
     if (!json) return -1;
     pthread_mutex_lock(&s->sink_mu);
-    MdMcpWriteFn fn = s->active_sink ? s->active_sink : s->write_fn;
+    MdMcpWriteFn fn = s->fenced ? NULL : (s->active_sink ? s->active_sink : s->write_fn);
     void *ud = s->active_sink ? s->active_sink_ud : s->write_userdata;
     pthread_mutex_unlock(&s->sink_mu);
     if (!fn) { free(json); return -1; }  /* no transport wired yet: drop */
@@ -408,6 +409,11 @@ int md_mcp_server_handle_message_as(MdMcpServer *server,
 
     pthread_mutex_lock(&server->dispatch_mu);
     pthread_mutex_lock(&server->sink_mu);
+    if (server->fenced) {
+        pthread_mutex_unlock(&server->sink_mu);
+        pthread_mutex_unlock(&server->dispatch_mu);
+        return -1;
+    }
     server->dispatch_active = true;
     server->dispatch_owner = pthread_self();
     server->active_sink = sink;
@@ -616,6 +622,14 @@ void md_mcp_server_quiesce(MdMcpServer *server)
     if (!server) return;
     pthread_mutex_lock(&server->sink_mu);
     server->quiesced = true;
+    pthread_mutex_unlock(&server->sink_mu);
+}
+
+void md_mcp_server_fence(MdMcpServer *server)
+{
+    if (!server) return;
+    pthread_mutex_lock(&server->sink_mu);
+    server->fenced = server->quiesced = true;
     pthread_mutex_unlock(&server->sink_mu);
 }
 

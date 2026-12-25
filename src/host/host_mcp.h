@@ -11,6 +11,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "nostr.h"
 
 typedef struct HostMcpAcl HostMcpAcl;
 
@@ -21,6 +22,10 @@ typedef struct HostMcpAcl HostMcpAcl;
  * authorization fails closed until EOSE. Caller must have blocked
  * SIGINT/SIGTERM already (bridge threads inherit the mask). */
 HostMcpAcl *host_mcp_acl_start(const char *const *relay_urls, int relay_count);
+
+/* Watch the stream host's existing projection. No new account or REQ.
+ * Caller must stop nostr before joining the borrowed watcher. */
+HostMcpAcl *host_mcp_acl_borrow(MdNostr *nostr);
 
 /* MdMcpHttpConfig.nip98_grant: pubkey_hex's agent/input grant from the live,
  * loaded list (md-ikr v1 format); 0 when unlisted, once the bridge has

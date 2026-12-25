@@ -75,6 +75,12 @@ typedef struct {
                                           void *on_change_ud);
     /* Optional borrowed host provider; must outlive bridge destruction. */
     void         *host_services;
+    pthread_mutex_t *input_mu; /* optional, serializes shared native input */
+    /* Optional supervised-stop hook, before waking the transport. It can
+     * run on either supervisor thread; caller must serialize/idempotently
+     * fence its services. Not invoked by destroy or on ordinary EOF. */
+    void (*before_supervised_stop)(MdMcpServer *, void *);
+    void *supervised_stop_userdata;
 } MdMcpBridgeConfig;
 
 /* Create the full MCP bridge: MdSession + MdAgent + MdMcpServer +
@@ -95,6 +101,9 @@ int md_mcp_bridge_run(MdMcpBridge *bridge);
  * backend/bridge creation). All supervisor threads are joined before return;
  * caller still owns bridge destruction and borrowed a11y/input contexts. */
 int md_mcp_bridge_run_supervised(MdMcpBridge *bridge);
+
+/* Terminal admission/publication fence, without interrupting transport I/O. */
+void md_mcp_bridge_fence(MdMcpBridge *bridge);
 
 /* Signal the bridge to shut down (thread-safe). */
 void md_mcp_bridge_shutdown(MdMcpBridge *bridge);

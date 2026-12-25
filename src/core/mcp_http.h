@@ -105,6 +105,8 @@ int md_mcp_http_run(MdMcpHttp *http);
 
 /* Signal the server to shut down (thread-safe). */
 void md_mcp_http_shutdown(MdMcpHttp *http);
+/* Refuse new MCP requests and SSE peers without closing existing sockets. */
+void md_mcp_http_fence(MdMcpHttp *http);
 
 /* Send an SSE event to all connected clients (live-admitted clients whose
  * grant lost agent are closed instead, and held ones skipped). Used by the
