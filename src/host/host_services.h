@@ -3,8 +3,10 @@
 
 #include "capability_policy.h"
 #include "capture_owner.h"
+#include "instance_lock.h"
 
 #include <stdatomic.h>
+#include <string.h>
 
 typedef struct {
     void *instance;
@@ -13,6 +15,8 @@ typedef struct {
     void (*stop)(void *);
     void (*destroy)(void *);
 } HostServiceSlot;
+
+typedef struct HostFiles HostFiles;
 
 /* Host-owned. Adapters borrow it, never attach services to a connection. */
 typedef struct {
@@ -37,7 +41,25 @@ typedef struct {
     } id;
 } HostOperationOwner;
 
+static inline bool host_operation_owner_matches(const HostOperationOwner *a,
+                                                const HostOperationOwner *b) {
+    if (a->kind != b->kind || a->generation != b->generation) return false;
+    switch (a->kind) {
+    case HOST_OWNER_VIEWER:
+        return a->id.viewer.session[0] && a->id.viewer.peer[0] &&
+            !strcmp(a->id.viewer.session, b->id.viewer.session) &&
+            !strcmp(a->id.viewer.peer, b->id.viewer.peer);
+    case HOST_OWNER_HTTP:
+        return a->id.http_peer[0] && !strcmp(a->id.http_peer, b->id.http_peer);
+    case HOST_OWNER_STDIO:
+        return a->id.stdio_connection && a->id.stdio_connection == b->id.stdio_connection;
+    }
+    return false;
+}
+
 bool host_services_init(HostServices *, const MdCapabilityPolicy *);
+void host_services_start_files(HostServices *, const HostInstanceLock *);
+HostFiles *host_services_files(const HostServices *);
 bool host_services_same_owner(const HostServices *, const HostOperationOwner *,
                               const HostOperationOwner *);
 bool host_services_pin_source(const HostServices *, bool capture_allowed);

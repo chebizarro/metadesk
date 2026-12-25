@@ -955,6 +955,14 @@ host_sources = files('src/core/encode_openh264_fetch.c', 'src/host/main.c', 'src
   'src/host/mcp_nostr_acl.c', 'src/host/mcp_proxy.c',
   'src/host/capture_sync.c', 'src/host/capture_owner.c', 'src/host/mcp_capture.c', 'src/host/lifecycle.c',
   'src/host/host_services.c', 'src/host/instance_lock.c')
+host_files_sources = []
+if host_os == 'linux' or host_os == 'darwin'
+  host_files_sources = files('src/host/host_files.c', 'src/host/file_root_posix.c')
+  host_sources += host_files_sources
+  test_host_files = executable('test_host_files', host_files_sources + files('tests/test_host_files.c'),
+    c_args : ['-DHOST_FILES_TEST'], dependencies : [dep_metadesk, dep_crypto, dep_threads])
+  test('POSIX host files', test_host_files, timeout : 30, workdir : meson.current_build_dir())
+endif
 host_includes = [core_inc]
 host_c_args = []
 host_deps = [dep_metadesk] + dep_oh_fetch
@@ -1515,6 +1523,7 @@ host_binding_sources = files('tests/test_host_binding.c', 'src/core/encode_openh
   'src/host/mcp_nostr_acl.c', 'src/host/mcp_proxy.c', 'src/host/capture_sync.c',
   'src/host/lifecycle.c', 'src/host/capture_cli.c', 'src/host/mcp_capture.c',
   'src/host/host_services.c', 'src/host/instance_lock.c') + screenshot_host_sources
+host_binding_sources += host_files_sources
 host_binding_deps = [dep_metadesk] + dep_oh_fetch + screenshot_host_deps
 test_host_binding = executable('test_host_binding', host_binding_sources,
   c_args : screenshot_host_args, dependencies : host_binding_deps)

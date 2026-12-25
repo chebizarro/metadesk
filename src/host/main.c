@@ -1829,7 +1829,10 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
                         const MdCaptureConfig *capture_config) {
     int rc = 1;
     HostMcpStandalone mcp = { .services = services };
-    if (pthread_mutex_init(&mcp.mu, NULL) != 0) return 1;
+    if (pthread_mutex_init(&mcp.mu, NULL) != 0) {
+        host_services_destroy(services);
+        return 1;
+    }
     MdDesktopAccess desktop;
     md_desktop_access_init(&desktop, auto_accessibility);
     if (stdio_mode) md_desktop_access_update(&desktop, MD_CAP_AGENT);
@@ -2547,6 +2550,7 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
         .http_allow_file = mcp_allow_file,
     };
     if (mcp && !with_stream) {
+        host_services_start_files(&services, instance);
         if (mcp_allow_host_list && relay_count == 0)
             relay_urls[relay_count++] = MD_DEFAULT_RELAY;
         const MdCaptureConfig capture_config = {
@@ -2771,6 +2775,7 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
         md_account_startup_clear(&account);
         return 1;
     }
+    host_services_start_files(&services, instance);
     md_host_access_set_features(&access, capability_policy.enabled &
         (do_capture ? UINT32_MAX : ~(MD_FEATURE_SCREENSHOT | MD_FEATURE_AUDIO_LIVE | MD_FEATURE_AUDIO_RECORD)));
     md_host_access_lifecycle(&access, managed, "starting");
