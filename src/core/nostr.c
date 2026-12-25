@@ -1146,6 +1146,8 @@ static bool list_append_copy(NostrList *list, const char *tag,
 
 /* Both public tags and decrypted NIP-51 items use the md-jqnz raw-tag
  * policy. Wrong-arity grants stay invalid across unrelated edits. */
+#define ACL_WRITER_TAG "metadesk-acl"
+#define ACL_WRITER_FEATURES "features-v1"
 #define FEATURE_TAG "metadesk-features"
 #define FEATURE_WIRE_MAX 128
 static bool allowlist_item(NostrList *list, const char *name, const char *value,
@@ -1165,14 +1167,15 @@ static const char *acl_string(const json_t *value) {
 /* A private feature record with a recognizable principal can fail closed
  * independently of legacy policy, including on wrong type, arity or NUL.
  * Keep an invalid sentinel so an unrelated edit cannot repair the record. */
-static bool private_acl_item(NostrList *list, cJSON *unknown, json_t *item) {
+static bool private_acl_item(NostrList *list, cJSON *unknown, json_t *item, bool marked) {
     if (!json_is_array(item)) return false;
     size_t arity = json_array_size(item);
     const char *name = acl_string(json_array_get(item, 0));
     const char *value = acl_string(json_array_get(item, 1));
     const char *third = acl_string(json_array_get(item, 2));
     if (name && !strcmp(name, FEATURE_TAG))
-        return !value || list_append_copy(list, name, value, arity == 3 && third ? third : "");
+        return !marked || !value ||
+            list_append_copy(list, name, value, arity == 3 && third ? third : "");
 
     size_t i;
     json_t *field;
@@ -1210,10 +1213,11 @@ static bool allowlist_json_strings_safe(const char *json) {
  * envelope with unreadable content replaces old authority with denial, not a
  * fallback to its public tags or an older grant. Only a foreign address is ignored. */
 static bool allowlist_from_event(MdNostr *n, NostrEvent *ev, NostrList **out,
-                                 bool *review, bool *failed, cJSON **unknown_out) {
+                                 bool *review, bool *failed, cJSON **unknown_out,
+                                 bool *marked) {
     *out = NULL;
     *unknown_out = NULL;
-    *review = *failed = false;
+    *review = *failed = *marked = false;
     NostrTags *tags = nostr_event_get_tags(ev);
     size_t count = tags ? nostr_tags_size(tags) : 0;
     const char *identifier = NULL;
@@ -1237,6 +1241,9 @@ static bool allowlist_from_event(MdNostr *n, NostrEvent *ev, NostrList **out,
         const char *third = arity >= 3 ? nostr_tag_get(tag, 2) : NULL;
         if (name && (!strcmp(name, "p") || !strcmp(name, "metadesk-caps")))
             *review = true; /* Mixed lists are review-only as a whole. */
+        if (arity == 2 && name && value && !strcmp(name, ACL_WRITER_TAG) &&
+            !strcmp(value, ACL_WRITER_FEATURES))
+            *marked = true;
         ok = allowlist_item(list, name, value, third, arity);
     }
     const char *content = nostr_event_get_content(ev);
@@ -1257,7 +1264,7 @@ static bool allowlist_from_event(MdNostr *n, NostrEvent *ev, NostrList **out,
         json_t *item;
         json_array_foreach(items, i, item) {
             if (!ok) break;
-            ok = private_acl_item(list, unknown, item);
+            ok = private_acl_item(list, unknown, item, *marked);
         }
     }
     if (plain) { md_secure_zero(plain, strlen(plain)); free(plain); }
@@ -1543,9 +1550,9 @@ static void handle_incoming_event(NostrIncomingEvent *incoming,
 
         if (nostr_event_get_created_at(ev) > (int64_t)time(NULL) + 300) return;
         NostrList *list = NULL;
-        bool review = false, failed = false;
+        bool review = false, failed = false, marked = false;
         cJSON *unknown = NULL;
-        if (allowlist_from_event(n, ev, &list, &review, &failed, &unknown)) {
+        if (allowlist_from_event(n, ev, &list, &review, &failed, &unknown, &marked)) {
             test_point(n, MD_NOSTR_TEST_ALLOWLIST_PROCESSING);
             pthread_mutex_lock(&n->allowlist_mu);
             bool pending = false;
@@ -1558,7 +1565,11 @@ static void handle_incoming_event(NostrIncomingEvent *incoming,
                 list = NULL; unknown = NULL;
             }
             pthread_mutex_unlock(&n->allowlist_mu);
-            if (applied) flush_local_denies(n, NULL);
+            if (applied) {
+                if (!marked)
+                    MD_LOG_W("feature grants suspended: allowlist last written by a host without feature support");
+                flush_local_denies(n, NULL);
+            }
             nostr_nip51_list_free(list);
             cJSON_Delete(unknown);
             test_point(n, MD_NOSTR_TEST_ALLOWLIST_RECEIVED);
@@ -3662,6 +3673,17 @@ static NostrEvent *build_allowlist_event(MdNostr *n, const NostrList *list,
             NOSTR_KIND_CATEGORIZED_PEOPLE_LIST, "metadesk-allowlist", plain, created) : NULL;
     if (plain) { md_secure_zero(plain, strlen(plain)); free(plain); }
     cJSON_Delete(items);
+    if (ev) {
+        NostrTags *tags = nostr_event_get_tags(ev);
+        size_t count = nostr_tags_size(tags);
+        NostrTag *marker = nostr_tag_new(ACL_WRITER_TAG, ACL_WRITER_FEATURES, NULL);
+        if (marker) nostr_tags_append(tags, marker);
+        if (!marker || nostr_tags_size(tags) != count + 1) {
+            nostr_tag_free(marker);
+            nostr_event_free(ev);
+            return NULL;
+        }
+    }
     return ev;
 }
 

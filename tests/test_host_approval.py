@@ -264,7 +264,8 @@ def main(manager_driver=None):
             assert checked([host,'access','--relay',url,'list']).stdout.strip() == CLIENT_PK+'\tvideo'
             with relay.lock:
                 policies = [e for e in relay.events.values() if e['kind']==30000]
-                assert policies and all(e['tags']==[['d','metadesk-allowlist']] and e['content'] for e in policies)
+                public_tags = [['d', 'metadesk-allowlist'], ['metadesk-acl', 'features-v1']]
+                assert policies and all(e['tags'] == public_tags and e['content'] for e in policies)
             assert command('session','kick',listed,listed['session']['session_id'])['ok']
             cp.wait('connection lost'); cp.stop()
             sub.until(lambda v: v['session'] is None)
