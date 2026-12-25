@@ -15,6 +15,7 @@
 #ifndef MD_AGENT_H
 #define MD_AGENT_H
 
+#include <pthread.h>
 #include "action.h"
 #include "a11y.h"
 #include "input.h"
@@ -38,6 +39,7 @@ typedef struct {
     MdInput      *input;        /* shared input injection context       */
     MdTreeFormat  tree_format;  /* negotiated tree format for client   */
     uint32_t      settle_ms;    /* ms to wait after injection (default: 100) */
+    pthread_mutex_t *input_mu; /* optional shared native input lock */
 } MdAgentConfig;
 
 /* Default settle time after action injection */

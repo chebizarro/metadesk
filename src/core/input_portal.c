@@ -584,6 +584,11 @@ static void *worker(void *data) {
     return NULL;
 }
 
+MdPortalSession *md_portal_session_ref(MdPortalSession *p) {
+    if (p) atomic_fetch_add(&p->refs, 1);
+    return p;
+}
+
 void md_portal_session_unref(MdPortalSession *p) {
     if (!p || atomic_fetch_sub(&p->refs, 1) != 1) return;
     if (p->started) {
@@ -805,7 +810,7 @@ static int portal_init(MdInputCtx *ctx) {
                      !p->region ? "no unique pointer for the shared monitor" : "no button or scroll device");
         if (attach) {
             p->input_attached = true;
-            atomic_fetch_add(&p->refs, 1);
+            md_portal_session_ref(p);
         }
         pthread_mutex_unlock(&p->mutex);
         if (!attach) return -1;

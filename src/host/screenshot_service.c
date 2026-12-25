@@ -3,15 +3,23 @@
 
 #include <inttypes.h>
 #include <openssl/evp.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 _Static_assert(HOST_SCREENSHOT_PNG_MAX == MD_MCP_PNG_MAX, "PNG cap mismatch");
 
+enum { SCREENSHOT_BUSY = 1u, SCREENSHOT_STOPPING = 2u };
+
 struct HostScreenshotService {
     HostCaptureOwner *owner;
-    atomic_bool busy;
+#ifdef MD_HAVE_PORTAL_INPUT
+    MdPortalSession *portal; /* retained for the final delivery fence */
+#endif
+    atomic_uint state;
+    pthread_mutex_t mu;
+    pthread_cond_t idle;
 };
 
 typedef struct {
@@ -29,22 +37,67 @@ typedef struct {
 HostScreenshotService *host_screenshot_service_create(HostCaptureOwner *owner)
 {
     HostScreenshotService *service = owner ? calloc(1, sizeof(*service)) : NULL;
-    if (service) {
-        service->owner = owner;
-        atomic_init(&service->busy, false);
+    if (!service) return NULL;
+    if (pthread_mutex_init(&service->mu, NULL)) {
+        free(service);
+        return NULL;
     }
+    if (pthread_cond_init(&service->idle, NULL)) {
+        pthread_mutex_destroy(&service->mu);
+        free(service);
+        return NULL;
+    }
+    service->owner = owner;
+#ifdef MD_HAVE_PORTAL_INPUT
+    service->portal = host_capture_owner_retain_portal_session(owner);
+#endif
+    atomic_init(&service->state, 0);
     return service;
 }
 
 void host_screenshot_service_destroy(HostScreenshotService *service)
 {
+    if (!service) return;
+#ifdef MD_HAVE_PORTAL_INPUT
+    md_portal_session_unref(service->portal);
+#endif
+    pthread_cond_destroy(&service->idle);
+    pthread_mutex_destroy(&service->mu);
     free(service);
+}
+
+static void screenshot_slot_stop(void *data)
+{
+    HostScreenshotService *service = data;
+    atomic_fetch_or(&service->state, SCREENSHOT_STOPPING);
+    /* The bridge has already fenced admission and cancelled leases. Drain
+     * the snapshot/encode job before the host stops the shared capture. */
+    pthread_mutex_lock(&service->mu);
+    while (atomic_load(&service->state) & SCREENSHOT_BUSY)
+        pthread_cond_wait(&service->idle, &service->mu);
+    pthread_mutex_unlock(&service->mu);
+}
+
+static void screenshot_slot_destroy(void *data)
+{
+    host_screenshot_service_destroy(data);
+}
+
+HostServiceSlot host_screenshot_service_slot(const HostServices *services)
+{
+    if (!(services->policy->enabled & MD_FEATURE_SCREENSHOT)) return (HostServiceSlot){0};
+    return (HostServiceSlot){ .instance = host_screenshot_service_create(services->capture),
+        .stop = screenshot_slot_stop, .destroy = screenshot_slot_destroy };
 }
 
 static uint64_t screenshot_geometry(void *data)
 {
     HostScreenshotService *service = data;
-    return service ? host_capture_owner_generation(service->owner) : 0;
+    if (!service || (atomic_load(&service->state) & SCREENSHOT_STOPPING)) return 0;
+#ifdef MD_HAVE_PORTAL_INPUT
+    if (service->portal && md_portal_session_revoked(service->portal)) return 0;
+#endif
+    return host_capture_owner_generation(service->owner);
 }
 
 static uint32_t screenshot_ready(void *data)
@@ -141,10 +194,21 @@ static MdMcpBlob *screenshot_work(const MdMcpLease *lease, void *data)
     return result;
 }
 
+static void screenshot_idle(HostScreenshotService *service)
+{
+    /* Fall through without a lock for normal admission failure or worker
+     * completion. Signal only if a host shutdown could be waiting. */
+    if (atomic_fetch_and(&service->state, ~SCREENSHOT_BUSY) & SCREENSHOT_STOPPING) {
+        pthread_mutex_lock(&service->mu);
+        pthread_cond_signal(&service->idle);
+        pthread_mutex_unlock(&service->mu);
+    }
+}
+
 static void release_job(void *data)
 {
     ScreenshotJob *job = data;
-    atomic_store(&job->service->busy, false);
+    screenshot_idle(job->service);
     free(job);
 }
 
@@ -153,10 +217,12 @@ static MdMcpOutcome screenshot_start(void *data, const MdMcpCaller *caller,
 {
     HostScreenshotService *service = data;
     if (!screenshot_ready(service)) return (MdMcpOutcome){ .code = MD_MCP_UNAVAILABLE };
-    if (atomic_exchange(&service->busy, true)) return (MdMcpOutcome){ .code = MD_MCP_BUSY };
+    unsigned state = 0;
+    if (!atomic_compare_exchange_strong(&service->state, &state, SCREENSHOT_BUSY))
+        return (MdMcpOutcome){ .code = (state & SCREENSHOT_STOPPING) ? MD_MCP_UNAVAILABLE : MD_MCP_BUSY };
     ScreenshotJob *job = calloc(1, sizeof(*job));
     if (!job) {
-        atomic_store(&service->busy, false);
+        screenshot_idle(service);
         return (MdMcpOutcome){ .code = MD_MCP_UNAVAILABLE };
     }
     job->service = service;

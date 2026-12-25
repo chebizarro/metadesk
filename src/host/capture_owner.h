@@ -27,6 +27,8 @@ HostCaptureOwner *host_capture_owner_create(const MdCaptureConfig *config);
 HostCaptureOwner *host_capture_owner_create_bounded(const MdCaptureConfig *config);
 int host_capture_owner_arm(HostCaptureOwner *owner, uint32_t timeout_ms,
                            HostCaptureFrame *first);
+/* Thread-safe terminal cache fence; performs no native capture calls. */
+void host_capture_owner_fence(HostCaptureOwner *owner);
 void host_capture_owner_stop(HostCaptureOwner *owner);
 /* All users (including concurrent snapshot callers) must be quiesced. */
 void host_capture_owner_destroy(HostCaptureOwner *owner);
@@ -36,11 +38,13 @@ void host_capture_owner_destroy(HostCaptureOwner *owner);
  * IDLE does not invalidate a healthy cached frame. */
 int host_capture_owner_acquire(HostCaptureOwner *owner, uint32_t timeout_ms,
                                HostCaptureFrame *out);
-bool host_capture_owner_cached(const HostCaptureOwner *owner, HostCaptureFrame *out);
+bool host_capture_owner_cached(HostCaptureOwner *owner, HostCaptureFrame *out);
 
 /* Thread-safe copy-out. Pass 0 for latest or a nonzero expected generation.
  * False leaves out untouched (no healthy cache, stale generation or OOM).
  * On success the caller owns out->frame.data and must free it. */
+/* Nonblocking readiness projection (no native backend calls, no frame copy). */
+bool host_capture_owner_available(HostCaptureOwner *owner);
 bool host_capture_owner_snapshot(HostCaptureOwner *owner, uint64_t expected_generation,
                                  HostCaptureFrame *out);
 
@@ -72,6 +76,8 @@ bool host_capture_owner_recover(HostCaptureOwner *owner, MdCaptureRecovery recov
 #ifdef MD_HAVE_PORTAL_INPUT
 /* Borrowed for input setup; this does not transfer capture ownership. */
 MdPortalSession *host_capture_owner_portal_session(const HostCaptureOwner *owner);
+/* Retain the armed, pinned source's consent fence for nonblocking readers. */
+MdPortalSession *host_capture_owner_retain_portal_session(HostCaptureOwner *owner);
 #endif
 
 #endif

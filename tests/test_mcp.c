@@ -2055,6 +2055,10 @@ static void test_notification_quiesce(void)
     MD_CHECK(md_mcp_server_notify_resource_updated(s, MD_MCP_URI_UI_TREE) == -1);
     MD_CHECK(md_mcp_server_notify_resource_updated(s, "unsubscribed") == -1);
     MD_CHECK(g_response_count == 1);
+    md_mcp_server_fence(s);
+    md_mcp_server_fence(s);
+    MD_CHECK(md_mcp_server_handle_message(s, subscribe, sizeof(subscribe) - 1) == -1);
+    MD_CHECK(g_response_count == 1);
     md_mcp_server_destroy(s);
     clear_responses();
     PASS("quiesce rejects new notifications without invoking sink; NULL detaches");

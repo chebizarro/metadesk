@@ -22,6 +22,7 @@ struct HostCaptureOwner {
     uint64_t generation;
     atomic_uint_fast64_t published_generation;
     bool bounded;
+    bool fenced;
 };
 
 static void advance_generation(HostCaptureOwner *owner) {
@@ -29,9 +30,11 @@ static void advance_generation(HostCaptureOwner *owner) {
 }
 
 static void invalidate(HostCaptureOwner *owner) {
+    /* Lifecycle thread: stop authorizing cached bytes as soon as loss is
+     * detected, even if a snapshot is still copying under the mutex. */
+    atomic_store(&owner->published_generation, 0);
     pthread_mutex_lock(&owner->mu);
     if (owner->source.valid) {
-        atomic_store(&owner->published_generation, 0);
         owner->source.valid = false;
         advance_generation(owner);
     }
@@ -71,6 +74,15 @@ uint64_t host_capture_owner_generation(const HostCaptureOwner *owner) {
     return owner ? atomic_load(&owner->published_generation) : 0;
 }
 
+void host_capture_owner_fence(HostCaptureOwner *owner) {
+    if (!owner) return;
+    pthread_mutex_lock(&owner->mu);
+    owner->fenced = true;
+    atomic_store(&owner->published_generation, 0);
+    advance_generation(owner);
+    pthread_mutex_unlock(&owner->mu);
+}
+
 void host_capture_owner_stop(HostCaptureOwner *owner) {
     if (!owner) return;
     invalidate(owner);
@@ -89,6 +101,14 @@ void host_capture_owner_destroy(HostCaptureOwner *owner) {
 #ifdef MD_HAVE_PORTAL_INPUT
 MdPortalSession *host_capture_owner_portal_session(const HostCaptureOwner *owner) {
     return owner ? md_capture_portal_session(owner->source.capture) : NULL;
+}
+
+MdPortalSession *host_capture_owner_retain_portal_session(HostCaptureOwner *owner) {
+    pthread_mutex_lock(&owner->mu);
+    MdPortalSession *portal = owner->source.capture->config.portal_input ?
+        md_portal_session_ref(host_capture_owner_portal_session(owner)) : NULL;
+    pthread_mutex_unlock(&owner->mu);
+    return portal;
 }
 #endif
 
@@ -150,6 +170,10 @@ static bool cache_frame(HostCaptureOwner *owner, const MdFrame *frame,
         size = oversized(frame) ? 0 : (size_t)frame->width * frame->height * 4;
     }
     pthread_mutex_lock(&owner->mu);
+    if (owner->fenced) {
+        pthread_mutex_unlock(&owner->mu);
+        return false;
+    }
     CaptureSource *source = &owner->source;
     uint8_t *data = source->frame.data;
     if (!size) {
@@ -224,18 +248,28 @@ int host_capture_owner_arm(HostCaptureOwner *owner, uint32_t timeout_ms,
     return rc == HOST_CAPTURE_UNUSABLE_FRAME ? MD_CAPTURE_ERROR : rc;
 }
 
-bool host_capture_owner_cached(const HostCaptureOwner *owner, HostCaptureFrame *out) {
+bool host_capture_owner_cached(HostCaptureOwner *owner, HostCaptureFrame *out) {
     /* Owner thread only; snapshot readers never mutate the cache. */
-    if (!owner->source.valid || source_revoked(&owner->source)) return false;
-    *out = frame_view(owner);
-    return true;
+    pthread_mutex_lock(&owner->mu);
+    bool ok = !owner->fenced && owner->source.valid && !source_revoked(&owner->source);
+    if (ok) *out = frame_view(owner);
+    pthread_mutex_unlock(&owner->mu);
+    return ok;
+}
+
+bool host_capture_owner_available(HostCaptureOwner *owner) {
+    if (!owner) return false;
+    pthread_mutex_lock(&owner->mu);
+    bool available = !owner->fenced && owner->source.valid && !source_revoked(&owner->source);
+    pthread_mutex_unlock(&owner->mu);
+    return available;
 }
 
 bool host_capture_owner_snapshot(HostCaptureOwner *owner, uint64_t expected_generation,
                                  HostCaptureFrame *out) {
     bool ok = false;
     pthread_mutex_lock(&owner->mu);
-    if ((!expected_generation || owner->generation == expected_generation) &&
+    if (!owner->fenced && (!expected_generation || owner->generation == expected_generation) &&
         owner->source.valid && owner->source.frame.data && !source_revoked(&owner->source)) {
         HostCaptureFrame snapshot = frame_view(owner);
         uint8_t *data = malloc(snapshot.frame.data_size);
@@ -254,7 +288,8 @@ HostCaptureSnapshotStatus host_capture_owner_screenshot(HostCaptureOwner *owner,
     uint64_t expected_generation, HostCaptureFrame *out) {
     pthread_mutex_lock(&owner->mu);
     HostCaptureSnapshotStatus status = HOST_CAPTURE_SNAPSHOT_LOST;
-    if (owner->source.valid && !source_revoked(&owner->source)) {
+    if (!owner->fenced && atomic_load(&owner->published_generation) &&
+        owner->source.valid && !source_revoked(&owner->source)) {
         HostCaptureFrame snapshot = frame_view(owner);
         if (expected_generation && snapshot.generation != expected_generation) {
             status = HOST_CAPTURE_SNAPSHOT_STALE;
@@ -291,7 +326,8 @@ void host_capture_owner_swap_source(HostCaptureOwner *owner, HostCaptureOwner *c
     owner->source = candidate->source;
     candidate->source = retired;
     advance_generation(owner);
-    atomic_store(&owner->published_generation, owner->source.valid ? owner->generation : 0);
+    atomic_store(&owner->published_generation,
+        !owner->fenced && owner->source.valid ? owner->generation : 0);
     pthread_mutex_unlock(&owner->mu);
 }
 

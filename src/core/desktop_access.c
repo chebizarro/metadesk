@@ -253,10 +253,37 @@ void md_desktop_access_init(MdDesktopAccess *d, bool automatic) {
 #endif
 }
 
+int md_desktop_access_group_init(MdDesktopAccessGroup *group, bool automatic) {
+    if (pthread_mutex_init(&group->mu, NULL) != 0) return -1;
+    group->users = 0;
+    md_desktop_access_init(&group->backend, automatic);
+    return 0;
+}
+
+void md_desktop_access_group_attach(MdDesktopAccessGroup *group, MdDesktopAccess *scope) {
+    *scope = (MdDesktopAccess){ .group = group, .status = group->backend.status };
+}
+
+void md_desktop_access_group_destroy(MdDesktopAccessGroup *group) {
+    md_desktop_access_update(&group->backend, 0);
+    pthread_mutex_destroy(&group->mu);
+}
+
 void md_desktop_access_update(MdDesktopAccess *d, uint32_t grants) {
     bool agent = (grants & MD_CAP_AGENT) != 0;
     if (agent == d->active) return;
     d->active = agent;
+    if (d->group) {
+        MdDesktopAccessGroup *group = d->group;
+        pthread_mutex_lock(&group->mu);
+        if (agent) group->users++;
+        else group->users--;
+        md_desktop_access_update(&group->backend, group->users ? MD_CAP_AGENT : 0);
+        d->status = agent || !group->users ? group->backend.status :
+            (MdDesktopAccessStatus){"idle", "No active agent session", false};
+        pthread_mutex_unlock(&group->mu);
+        return;
+    }
     if (agent) {
         d->status = start(d);
         MD_LOG_I("desktop accessibility: %s: %s%s", d->status.state, d->status.reason,

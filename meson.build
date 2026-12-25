@@ -953,7 +953,8 @@ if host_os == 'windows'
 endif
 host_sources = files('src/core/encode_openh264_fetch.c', 'src/host/main.c', 'src/host/capture_cli.c', 'src/host/account_cli.c',
   'src/host/mcp_nostr_acl.c', 'src/host/mcp_proxy.c',
-  'src/host/capture_sync.c', 'src/host/capture_owner.c', 'src/host/mcp_capture.c', 'src/host/lifecycle.c')
+  'src/host/capture_sync.c', 'src/host/capture_owner.c', 'src/host/mcp_capture.c', 'src/host/lifecycle.c',
+  'src/host/host_services.c', 'src/host/instance_lock.c')
 host_includes = [core_inc]
 host_c_args = []
 host_deps = [dep_metadesk] + dep_oh_fetch
@@ -961,10 +962,12 @@ dep_png = dependency('libpng', required : get_option('screenshot'))
 screenshot_host_sources = []
 screenshot_host_args = []
 screenshot_host_deps = []
+screenshot_test_args = []
 if dep_png.found()
   screenshot_host_sources = files('src/host/host_screenshot.c', 'src/host/screenshot_service.c')
   screenshot_host_args = ['-DMD_HAVE_SCREENSHOT']
   screenshot_host_deps = [dep_png]
+  screenshot_test_args = ['--screenshot']
 endif
 host_sources += screenshot_host_sources
 host_c_args += screenshot_host_args
@@ -1026,19 +1029,17 @@ if host_os == 'linux' or host_os == 'darwin'
     proxy_fixture_sources = files('tests/mcp_proxy_host_fixture.c', 'src/host/mcp_nostr_acl.c')
     proxy_fixture_deps = [dep_metadesk]
     proxy_fixture_args = []
-    proxy_test_args = []
     if dep_png.found()
       proxy_fixture_sources += screenshot_fixture_sources
       proxy_fixture_deps += screenshot_host_deps
       proxy_fixture_args += screenshot_host_args + ['-UMD_HAVE_PORTAL_INPUT']
-      proxy_test_args += ['--screenshot']
     endif
     mcp_proxy_host_fixture = executable('mcp_proxy_host_fixture', proxy_fixture_sources,
       include_directories : [core_inc, include_directories('src/host')],
       dependencies : proxy_fixture_deps, c_args : proxy_fixture_args)
     test('mcp-proxy NIP-98 e2e private relay', accounts_python,
       args : [files('tests/test_mcp_proxy.py'), metadesk_host, mcp_proxy_host_fixture,
-              access_signer_fixture] + proxy_test_args,
+              access_signer_fixture] + screenshot_test_args,
       timeout : 120)
   endif
 endif
@@ -1512,7 +1513,8 @@ endif
 
 host_binding_sources = files('tests/test_host_binding.c', 'src/core/encode_openh264_fetch.c',
   'src/host/mcp_nostr_acl.c', 'src/host/mcp_proxy.c', 'src/host/capture_sync.c',
-  'src/host/lifecycle.c', 'src/host/capture_cli.c', 'src/host/mcp_capture.c') + screenshot_host_sources
+  'src/host/lifecycle.c', 'src/host/capture_cli.c', 'src/host/mcp_capture.c',
+  'src/host/host_services.c', 'src/host/instance_lock.c') + screenshot_host_sources
 host_binding_deps = [dep_metadesk] + dep_oh_fetch + screenshot_host_deps
 test_host_binding = executable('test_host_binding', host_binding_sources,
   c_args : screenshot_host_args, dependencies : host_binding_deps)
@@ -1850,6 +1852,9 @@ test_host_lifecycle = executable('test_host_lifecycle',
   files('tests/test_host_lifecycle.c', 'src/host/lifecycle.c'),
   dependencies : dep_metadesk, include_directories : core_inc)
 if enable_nip5f and (host_os == 'linux' or host_os == 'darwin')
+  test('managed co-host lifecycle and instance lock', accounts_python,
+    args : [files('tests/test_cohost.py'), metadesk_host, test_host_binding, access_signer_fixture] + screenshot_test_args,
+    timeout : 90)
   test('managed host signals exits and IPC', accounts_python,
     args : [files('tests/test_managed_mode.py'), metadesk_host, access_signer_fixture, test_host_lifecycle],
     timeout : 60)

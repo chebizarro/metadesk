@@ -37,6 +37,8 @@ struct MdMcpBridge {
     /* Borrowed references */
     MdA11yCtx         *a11y;
     MdInput           *input;
+    void (*before_supervised_stop)(MdMcpServer *, void *);
+    void *supervised_stop_userdata;
 
     /* True while bridge_a11y_change_cb is registered on a11y with
      * this bridge as userdata; destroy must detach it first. */
@@ -77,6 +79,8 @@ MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *config)
 
     b->a11y = config->a11y;
     b->input = config->input;
+    b->before_supervised_stop = config->before_supervised_stop;
+    b->supervised_stop_userdata = config->supervised_stop_userdata;
     b->snapshot = md_a11y_snapshot_create(config->a11y);
     if (!b->snapshot) goto fail;
 
@@ -105,6 +109,7 @@ MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *config)
     MdAgentConfig agent_cfg = {
         .a11y = config->a11y,
         .input = config->input,
+        .input_mu = config->input_mu,
         /* Action results are always JSON, including full-tree fallbacks. */
         .tree_format = MD_TREE_FORMAT_JSON,
         .settle_ms = config->settle_ms > 0 ? config->settle_ms
@@ -245,13 +250,21 @@ typedef struct {
 #endif
 } McpLifecycle;
 
+static void bridge_supervised_stop(MdMcpBridge *bridge) {
+    if (bridge->before_supervised_stop) {
+        md_mcp_bridge_fence(bridge);
+        bridge->before_supervised_stop(bridge->server, bridge->supervised_stop_userdata);
+    }
+    md_mcp_bridge_shutdown(bridge);
+}
+
 static void *bridge_signal_wait(void *userdata)
 {
     McpLifecycle *life = userdata;
 #ifdef _WIN32
     HANDLE events[] = {life->stopped, life->interrupt};
     if (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1)
-        md_mcp_bridge_shutdown(life->bridge);
+        bridge_supervised_stop(life->bridge);
 #else
     sigset_t signals;
     sigemptyset(&signals);
@@ -260,7 +273,7 @@ static void *bridge_signal_wait(void *userdata)
     sigaddset(&signals, SIGHUP);
     int sig;
     if (sigwait(&signals, &sig) == 0)
-        md_mcp_bridge_shutdown(life->bridge);
+        bridge_supervised_stop(life->bridge);
 #endif
     return NULL;
 }
@@ -274,7 +287,7 @@ static void *bridge_watch_desktop(void *userdata)
             life->desktop_lost = true;
             pthread_mutex_unlock(&life->mu);
             MD_LOG_E("accessibility backend disconnected");
-            md_mcp_bridge_shutdown(life->bridge);
+            bridge_supervised_stop(life->bridge);
             return NULL;
         }
         md_cond_timedwait_until(&life->cv, &life->mu,
@@ -312,7 +325,7 @@ int md_mcp_bridge_run_supervised(MdMcpBridge *bridge)
         rc = md_mcp_bridge_run(bridge);
     } else {
         MD_LOG_E("failed to start lifecycle threads");
-        md_mcp_bridge_shutdown(bridge);
+        bridge_supervised_stop(bridge);
     }
     pthread_mutex_lock(&life.mu);
     life.done = true;
@@ -339,6 +352,14 @@ int md_mcp_bridge_run_supervised(MdMcpBridge *bridge)
     pthread_cond_destroy(&life.cv);
     pthread_mutex_destroy(&life.mu);
     return rc;
+}
+
+void md_mcp_bridge_fence(MdMcpBridge *bridge)
+{
+    if (!bridge) return;
+    md_mcp_server_fence(bridge->server);
+    md_mcp_stdio_fence(bridge->stdio_ctx);
+    md_mcp_http_fence(bridge->http_ctx);
 }
 
 void md_mcp_bridge_shutdown(MdMcpBridge *bridge)

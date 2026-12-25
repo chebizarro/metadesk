@@ -36,6 +36,8 @@ int md_mcp_stdio_run(MdMcpStdio *stdio_ctx);
 
 /* Signal the run loop to exit (thread-safe). */
 void md_mcp_stdio_shutdown(MdMcpStdio *stdio_ctx);
+/* Suppress new and queued publication without joining the writer. */
+void md_mcp_stdio_fence(MdMcpStdio *stdio_ctx);
 
 /* Destroy the stdio transport. */
 void md_mcp_stdio_destroy(MdMcpStdio *stdio_ctx);

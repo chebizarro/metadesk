@@ -38,6 +38,7 @@
 struct MdAgent {
     MdA11yCtx    *a11y;
     MdInput      *input;
+    pthread_mutex_t *input_mu;
     MdTreeFormat  tree_format;
     uint32_t      settle_ms;
     uint32_t      action_count;
@@ -203,6 +204,7 @@ MdAgent *md_agent_create(const MdAgentConfig *cfg) {
 
     agent->a11y        = cfg->a11y;
     agent->input       = cfg->input;
+    agent->input_mu = cfg->input_mu;
     agent->tree_format = cfg->tree_format;
     agent->settle_ms   = cfg->settle_ms > 0 ? cfg->settle_ms
                                              : MD_AGENT_DEFAULT_SETTLE_MS;
@@ -282,7 +284,9 @@ static int agent_execute_locked(MdAgent *agent,
     }
 
     /* Do not acknowledge an action that could not be injected. */
+    if (agent->input_mu) pthread_mutex_lock(agent->input_mu);
     if (!md_input_is_ready(agent->input)) {
+        if (agent->input_mu) pthread_mutex_unlock(agent->input_mu);
         MD_LOG_E("input capability unavailable");
         md_action_cleanup(&action);
         return -1;
@@ -302,6 +306,7 @@ static int agent_execute_locked(MdAgent *agent,
                                                action.region[0], action.region[1]);
     else
         ret = md_input_execute_action(agent->input, &action);
+    if (agent->input_mu) pthread_mutex_unlock(agent->input_mu);
     if (ret < 0) {
         MD_LOG_I("action injection failed");
         md_action_cleanup(&action);

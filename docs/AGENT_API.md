@@ -12,6 +12,25 @@ metadesk exposes a standard MCP server that lets AI agents interact with remote 
   NIP-98 auth, the live host-allowlist source and the `metadesk-host mcp-proxy`
   stdio signing shim are described in [MCP HTTP authentication](mcp-auth.md).
 
+### Run MCP alongside the viewer stream
+
+Add `--with-stream` to either `--mcp` (stdio) or `--mcp-http [PORT]`. The
+host uses the normal viewer account and negotiation options; no viewer has
+to connect before MCP can serve. In stdio mode, stdout carries only JSON-RPC.
+EOF on stdin stops the combined host. Either transport can still run on its own.
+
+For HTTP, `--mcp-allow-host-list` uses the stream host's saved host role,
+live allowlist and local denies, without a second relay subscription.
+`--managed --with-stream` requires a pre-bound account and noninteractive
+capture and input backends. It does not enable managed MCP-only mode.
+
+If a capability policy enables any feature, stop older hosts on this desktop
+before starting the new host. Older binaries do not take the per-desktop
+instance lock. Capture is armed locally; a screenshot or audio-enabled
+capture profile pins the selected display while retaining video quality
+controls. Use `--no-capture` to disable pixels and system audio.
+
+
 ## Quick Start
 
 ```bash
@@ -175,8 +194,9 @@ For accessibility text, use tree tools such as `metadesk_find` and
 
 The screenshot tools require a libpng-enabled host, `screenshot` in the
 capability policy's `enabled` list, a locally armed and healthy capture source,
-and the caller's `agent` and `screenshot` grants. They work with `--no-input`;
-`--no-capture` disables them. Stdio receives enabled grants unless narrowed by
+and the caller's `agent` and `screenshot` grants. They work in standalone MCP
+and with `--with-stream`, where MCP uses the stream's capture source even before
+a viewer connects. They work with `--no-input`; `--no-capture` disables them. Stdio receives enabled grants unless narrowed by
 the policy's `stdio` list. For HTTP, only a [live NIP-98 grant](mcp-auth.md#screenshot-grants)
 can authorize pixels. No tool call can arm capture, prompt for OS permission,
 restart a lost source, or switch the selected output.
