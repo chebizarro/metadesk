@@ -31,6 +31,7 @@
 #include <cjson/cJSON.h>
 #include <curl/curl.h>
 #include "windows_ca.h"
+#include "win_private.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -79,6 +80,7 @@ static int usage(void) {
         "       (a loopback form of its port or one of its --mcp-public-url values).\n"
         "SIGNER (default: the saved client role, see 'metadesk-host account'):\n"
         "  --key-file PATH        local key: 64-hex or nsec1, regular file, no group/other access\n"
+        "                         (Windows: owner-only DACL in an owner-only directory)\n"
         "  --socket-signer [PATH] NIP-5F Unix socket signer\n"
         "  --dbus-signer          NIP-55L D-Bus signer (e.g. Grotto)\n"
         "  --bunker URI           NIP-46 remote signer (a relay round trip per request)\n"
@@ -463,6 +465,20 @@ done:
 /* ── Signer selection ───────────────────────────────────────── */
 
 static MdSigner *key_file_signer(const char *path) {
+    char buf[160] = {0};
+    ssize_t n = -1;
+#ifdef _WIN32
+    /* The CRT reports the owner's bits as group/other too, so st_mode cannot
+     * express privacy: use the same owner-only DACL check as --mcp-token-file. */
+    unsigned char *bytes = NULL;
+    size_t size = 0;
+    if (md_win_read_path(path, &bytes, &size, sizeof(buf) - 1)) {
+        memcpy(buf, bytes, size);
+        n = (ssize_t)size;
+        OPENSSL_cleanse(bytes, size);
+        free(bytes);
+    }
+#else
     /* Symlinks are followed (Kubernetes secret mounts are symlinks); the
      * opened file itself must be regular and private. */
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -471,12 +487,11 @@ static MdSigner *key_file_signer(const char *path) {
         return NULL;
     }
     struct stat st;
-    char buf[160] = {0};
-    ssize_t n = -1;
     if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && !(st.st_mode & 077) &&
         st.st_size > 0 && st.st_size < (off_t)sizeof(buf))
         n = read(fd, buf, sizeof(buf) - 1);
     close(fd);
+#endif
     MdSigner *signer = NULL;
     char hex[65] = {0};
     if (n > 0) {
@@ -496,8 +511,14 @@ static MdSigner *key_file_signer(const char *path) {
     OPENSSL_cleanse(buf, sizeof(buf));
     OPENSSL_cleanse(hex, sizeof(hex));
     if (!signer)
+#ifdef _WIN32
+        fprintf(stderr, "mcp-proxy: key file must be a current-user-owned regular file in a "
+                        "private directory, with no DACL grants to other SIDs, reparse points "
+                        "or hardlinks, holding one 64-hex or nsec1 key\n");
+#else
         fprintf(stderr, "mcp-proxy: key file must be a regular file without group/other "
                         "access holding one 64-hex or nsec1 key\n");
+#endif
     return signer;
 }
 
