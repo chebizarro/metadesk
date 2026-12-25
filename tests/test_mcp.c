@@ -849,7 +849,7 @@ static void test_tool_call_key_combo(void)
 static void test_tool_registration_failure_rolls_back(int prefill, bool input_ready)
 {
     MdMcpServer *s = make_server();
-    char names[32][32];
+    char names[MD_MCP_MAX_TOOLS][32];
 
     /* Exercise failure within both the action and read registrations. */
     for (int i = 0; i < prefill; i++) {
@@ -2866,9 +2866,11 @@ int main(int argc, char **argv)
     test_tool_call_click_no_agent();
     test_tool_call_missing_target();
     test_tool_call_key_combo();
-    test_tool_registration_failure_rolls_back(24, true);
-    test_tool_registration_failure_rolls_back(19, true);
-    test_tool_registration_failure_rolls_back(30, false);
+    /* Leave space for seven of eight actions, then for all eight actions
+     * and four of five reads, then for two reads with actions skipped. */
+    test_tool_registration_failure_rolls_back(MD_MCP_MAX_TOOLS - 7, true);
+    test_tool_registration_failure_rolls_back(MD_MCP_MAX_TOOLS - 12, true);
+    test_tool_registration_failure_rolls_back(MD_MCP_MAX_TOOLS - 2, false);
     test_resources_with_session();
     test_bridge_null_a11y_fails_create();
     test_bridge_create_destroy_with_stub_a11y();
