@@ -1252,24 +1252,49 @@ void host_pty_stream_terminal_dequeued(HostPty *pty, uint32_t epoch, MdFeatureOp
 }
 
 static bool stream_state(HostPtySend send, void *data, uint64_t id, const char *state,
-                         const Slot *s, MdMcpCode code, bool terminal, bool discard)
+                         const Slot *s, MdMcpCode code, MdFeatureSendClass kind, bool discard)
 {
     cJSON *o = cJSON_CreateObject();
     bool ok = o && cJSON_AddStringToObject(o, "state", code ? "failed" : state);
     if (ok && code)
         ok = cJSON_AddStringToObject(o, "code", md_mcp_code_name(code)) &&
             cJSON_AddStringToObject(o, "message", md_mcp_code_message(code));
-    else if (ok && terminal) ok = cJSON_AddBoolToObject(o, "eof", true) &&
+    else if (ok && kind == MD_SEND_TERMINAL) ok = cJSON_AddBoolToObject(o, "eof", true) &&
         (!s || !s->exited || exit_metadata(o, s->exit_code, s->exit_signal));
     else if (ok && s && !strcmp(state, "open"))
         ok = cJSON_AddNumberToObject(o, "cols", s->cols) && cJSON_AddNumberToObject(o, "rows", s->rows);
     char *json = ok ? cJSON_PrintUnformatted(o) : NULL;
     MdFeatureFrame frame = {.feature = MD_WIRE_SHELL, .kind = MD_FEATURE_STATE, .operation_id = id,
         .body = (const uint8_t *)json, .body_len = json ? strlen(json) : 0};
-    ok = json && send(data, &frame, terminal ? MD_SEND_TERMINAL : MD_SEND_ORDERED, discard);
+    ok = json && send(data, &frame, kind, discard);
     cJSON_free(json);
     cJSON_Delete(o);
     return ok;
+}
+
+/* A close can replace a successful terminal that hasn't reached dequeue.
+ * Construct its small fixed-shape state without risking a payload allocation
+ * before the writer gets to purge and reclaim that operation's reservation. */
+static bool stream_closed_early(HostPtySend send, void *data, uint64_t id, const Slot *s)
+{
+    char body[128];
+    const char *prefix = "{\"state\":\"closed\",\"eof\":true";
+    int len;
+    if (!s->exited) len = snprintf(body, sizeof(body), "%s}", prefix);
+    else if (s->exit_signal)
+        len = snprintf(body, sizeof(body), "%s,\"exit_code\":null,\"exit_signal\":%d}", prefix, s->exit_signal);
+    else len = snprintf(body, sizeof(body), "%s,\"exit_code\":%d,\"exit_signal\":null}", prefix, s->exit_code);
+    if (len < 0 || (size_t)len >= sizeof(body)) return false;
+    MdFeatureFrame frame = {.feature = MD_WIRE_SHELL, .kind = MD_FEATURE_STATE, .operation_id = id,
+        .body = (const uint8_t *)body, .body_len = (size_t)len};
+    return send(data, &frame, MD_SEND_TERMINAL, true);
+}
+
+static bool stream_close_command(const cJSON *args)
+{
+    const cJSON *cmd = cJSON_GetObjectItemCaseSensitive(args, "op");
+    static const char *const keys[] = {"op"};
+    return cJSON_IsString(cmd) && !strcmp(cmd->valuestring, "close") && md_mcp_args_exact(args, keys, 1, 1);
 }
 
 static MdMcpCode stream_command(Slot *s, const cJSON *args)
@@ -1299,7 +1324,8 @@ void host_pty_stream_receive(HostPty *pty, uint32_t epoch, const char *peer,
     uint64_t id = f->operation_id;
     if (!pty) {
         if (admission != MD_FEATURE_CANCELLED) {
-            bool queued = stream_state(send, data, id, NULL, NULL, MD_MCP_UNAVAILABLE, true, true);
+            bool queued = stream_state(send, data, id, NULL, NULL, MD_MCP_UNAVAILABLE,
+                op ? MD_SEND_TERMINAL : MD_SEND_REFUSAL, op != NULL);
             if (op) {
                 op->terminal_queued = queued;
                 op->service_error = MD_MCP_UNAVAILABLE;
@@ -1318,7 +1344,15 @@ void host_pty_stream_receive(HostPty *pty, uint32_t epoch, const char *peer,
         }
         goto done;
     }
-    if (op && (op->service_error || op->terminal_queued)) goto done;
+    bool close = admission == MD_FEATURE_DISPATCH && f->kind == MD_FEATURE_COMMAND && stream_close_command(json);
+    if (op && op->terminal_queued) {
+        if (close && !op->service_error && s && s->state == CLOSED && !s->revoked) {
+            begin_close(pty, s, now, "owner_close", MD_MCP_OK, false, false);
+            op->terminal_queued = stream_closed_early(send, data, id, s);
+        }
+        goto done;
+    }
+    if (op && op->service_error) goto done;
     if (admission == MD_FEATURE_BUSY) code = MD_MCP_BUSY;
     else if (admission == MD_FEATURE_FLOW_ERROR) code = MD_MCP_OFFSET_CONFLICT;
     else if (f->kind == MD_FEATURE_START) {
@@ -1340,16 +1374,14 @@ void host_pty_stream_receive(HostPty *pty, uint32_t epoch, const char *peer,
     } else if (f->kind == MD_FEATURE_CREDIT) {
         if (s->term && f->position > s->term->first) s->term->first = f->position;
     } else if (f->kind == MD_FEATURE_COMMAND) {
-        const cJSON *cmd = cJSON_GetObjectItemCaseSensitive(json, "op");
-        const char *const close_keys[] = {"op"};
-        if (cJSON_IsString(cmd) && !strcmp(cmd->valuestring, "close") &&
-            md_mcp_args_exact(json, close_keys, 1, 1))
+        if (close)
             begin_close(pty, s, now, "owner_close", MD_MCP_OK, false, false);
         else code = stream_command(s, json);
     }
     if (code) {
         if (s) begin_close(pty, s, now, "stream_error", code, false, true);
-        bool queued = stream_state(send, data, id, NULL, NULL, code, true, true);
+        bool queued = stream_state(send, data, id, NULL, NULL, code,
+            op ? MD_SEND_TERMINAL : MD_SEND_REFUSAL, op != NULL);
         if (op) { op->terminal_queued = queued; op->service_error = code; }
     } else if (s) { s->interaction = now; wake(pty); }
 done:
@@ -1365,30 +1397,30 @@ void host_pty_stream_pump(HostPty *pty, uint32_t epoch, MdFeatureOperations *ops
         if (!id || op->feature != MD_WIRE_SHELL || op->terminal_queued) continue;
         if (op->service_error) {
             op->terminal_queued = stream_state(send, data, id, NULL, NULL,
-                (MdMcpCode)op->service_error, true, true);
+                (MdMcpCode)op->service_error, MD_SEND_TERMINAL, true);
             continue;
         }
         if (!pty) continue;
         Slot *s = stream_find(pty, epoch, id);
         if (!s || s->state == FAILED || s->revoked) {
             op->terminal_queued = stream_state(send, data, id, NULL, s,
-                s ? s->error : MD_MCP_TIMEOUT, true, true);
+                s ? s->error : MD_MCP_TIMEOUT, MD_SEND_TERMINAL, true);
             continue;
         }
         if (s->state == STARTING) continue;
         if (s->state == CLOSING && !s->drain) {
             if (!s->stream_closing)
-                s->stream_closing = stream_state(send, data, id, "pending", s, MD_MCP_OK, false, true);
+                s->stream_closing = stream_state(send, data, id, "pending", s, MD_MCP_OK, MD_SEND_ORDERED, true);
             continue;
         }
         if (s->state == CLOSED && !s->term) {
             MdMcpCode code = s->drain ? MD_MCP_TIMEOUT : MD_MCP_OK;
-            op->terminal_queued = stream_state(send, data, id, "closed", s, code, true, true);
+            op->terminal_queued = stream_state(send, data, id, "closed", s, code, MD_SEND_TERMINAL, true);
             continue;
         }
         if (!op->opened && s->resize_pending) continue;
         if (!op->opened || (s->stream_geometry && !s->resize_pending)) {
-            if (!stream_state(send, data, id, "open", s, MD_MCP_OK, false, false)) continue;
+            if (!stream_state(send, data, id, "open", s, MD_MCP_OK, MD_SEND_ORDERED, false)) continue;
             op->opened = true;
             s->stream_geometry = false;
         }
@@ -1411,7 +1443,7 @@ void host_pty_stream_pump(HostPty *pty, uint32_t epoch, MdFeatureOperations *ops
             if (send(data, &f, MD_SEND_ORDERED, false)) md_feature_data(output, false, f.position, f.body_len);
         }
         if (s->state == CLOSED && output->next == t->end)
-            op->terminal_queued = stream_state(send, data, id, "closed", s, MD_MCP_OK, true, false);
+            op->terminal_queued = stream_state(send, data, id, "closed", s, MD_MCP_OK, MD_SEND_TERMINAL, false);
     }
     if (pty) pthread_mutex_unlock(&pty->mu);
 }

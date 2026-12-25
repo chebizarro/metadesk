@@ -198,6 +198,15 @@ the distro's copyright metadata, not inferred from this macOS snapshot.
 | nv-codec-headers (NVIDIA headers), AMD AMF headers | MIT; build headers only, no vendor encoder binary is bundled. Pin and retain their license notices if incorporated. |
 | oneVPL dispatcher (QSV), libva, libdrm (Linux) | MIT-style/per-file permissive notices; dynamic dispatcher/VA libraries, if private, are additional B entries, not merely headers. GPU driver/runtime libraries are supplied by the user/OS. |
 
+### Optional host audio core (not part of the verified H.264 inventory)
+
+| Component / inspected evidence | License and distribution notes |
+|---|---|
+| libopus 1.6.1 (`opt/opus/COPYING`), Debian `libopus0` | BSD-3-Clause; retain selected-source per-file notices and applicable Opus patent terms. |
+| libogg 1.3.6 (`opt/libogg/COPYING`), Debian `libogg0` | BSD-3-Clause; retain applicable additional notices. |
+| libswresample + libavutil (FFmpeg `LICENSE.md`, Debian `libswresample4` copyright) | FFmpeg LGPL-2.1-or-later baseline, subject to build configuration and per-file terms. Inventory the actual linked build, corresponding source and replacement rights before distributing. The host audio dependency is independent of the minimal H.264 recipe; discovery alone is not release qualification. |
+| SpeexDSP 1.2.1 (`opt/speexdsp/COPYING`), Debian `libspeexdsp1` | BSD-3-Clause for the library; retain applicable selected-source notices. Optional alternative resampler, inventory it if linked even when not the default. |
+
 ### Additional closure and Linux system libraries
 
 | Component | License / distribution boundary |

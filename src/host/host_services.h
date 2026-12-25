@@ -51,7 +51,9 @@ typedef struct {
     HostFeatureActivity operations[HOST_FEATURE_ACTIVITY_LIMIT];
     MdHostAccess *access;
     MdMcpContext *mcp;
+    MdMcpHostProviders mcp_providers;
     void *stream_data;
+    /* Whole-shell Stop also publishes disarm under the viewer writer lock. */
     bool (*stream_stop)(void *, uint32_t, uint64_t);
     void *capture_stop_data;
     void (*capture_stop)(void *);

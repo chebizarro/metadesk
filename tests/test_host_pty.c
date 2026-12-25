@@ -408,18 +408,21 @@ typedef struct {
     uint64_t position;
     uint32_t window;
     bool reject;
+    MdFeatureSendClass state_class;
+    MdSendQueue *queue;
     char state[16], code[32];
 } Wire;
 
 static bool send_wire(void *data, const MdFeatureFrame *frame, MdFeatureSendClass kind, bool discard)
 {
-    (void)kind; (void)discard;
     Wire *w = data;
-    if (w->reject) return false;
+    if (discard && w->queue) md_feature_queue_cancel_for_replacement(w->queue, frame->operation_id);
+    if (w->reject || (w->queue && !md_feature_queue_push(w->queue, frame, MD_FEATURE_HOST, 3, kind, 0))) return false;
     if (frame->kind == MD_FEATURE_STATE) {
         cJSON *json = md_feature_parse_json(frame);
         MD_CHECK(json != NULL);
         ++w->states;
+        w->state_class = kind;
         snprintf(w->state, sizeof(w->state), "%s", str(json, "state"));
         snprintf(w->code, sizeof(w->code), "%s", str(json, "code"));
         cJSON_Delete(json);
@@ -525,8 +528,17 @@ static void test_stream(void)
     host_pty_stream_pump(f.pty, 3, &ops, send_wire, &w);
     MD_CHECK(!strcmp(w.state, "open") && w.chunks == 0);
     MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_CREDIT, 2, 0, MD_FEATURE_DATA_MAX, NULL) == MD_FEATURE_DISPATCH);
+    MdSendPacket packets[MD_FEATURE_QUEUE_SLOTS];
+    MdSendQueue queue = {.slots = packets, .capacity = MD_FEATURE_QUEUE_SLOTS};
+    w.queue = &queue;
+    MD_CHECK(md_feature_queue_reserve(&queue, 2));
+    uint8_t *reservation = queue.terminals[0].data;
     host_pty_stream_pump(f.pty, 3, &ops, send_wire, &w);
-    MD_CHECK(!strcmp(w.state, "closed") && w.chunks == 1);
+    MD_CHECK(!strcmp(w.state, "closed") && w.chunks == 1 && queue.count == 2);
+    MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_COMMAND, 2, 0, 0, "{\"op\":\"close\"}") == MD_FEATURE_DISPATCH);
+    MD_CHECK(queue.count == 1 && queue.slots[queue.head].terminal && queue.slots[queue.head].data == reservation);
+    w.queue = NULL;
+    md_send_queue_clear(&queue);
     /* Process cleanup has finished but the writer still owns final bytes.
      * The status ID remains usable until terminal dequeue. */
     uint64_t status_id = 0, wire_id = 0;
@@ -553,7 +565,13 @@ static void test_stream(void)
     MD_CHECK(!pressured.states);
     pressured.reject = false;
     host_pty_stream_pump(f.pty, 3, &ops, send_wire, &pressured);
-    MD_CHECK(pressured.states == 1 && !strcmp(pressured.code, "invalid_args"));
+    MD_CHECK(pressured.states == 1 && !strcmp(pressured.code, "invalid_args") &&
+        pressured.state_class == MD_SEND_TERMINAL);
+    host_pty_stream_terminal_dequeued(f.pty, 3, &ops, 4);
+    for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i)
+        ops.active[i] = (MdFeatureOperation){.id = i + 20, .feature = MD_WIRE_SCREENSHOT};
+    MD_CHECK(viewer(&f, &ops, &pressured, MD_FEATURE_START, 5, 0, 0, "{}") == MD_FEATURE_BUSY);
+    MD_CHECK(!strcmp(pressured.code, "busy") && pressured.state_class == MD_SEND_REFUSAL);
     md_feature_operations_clear(&ops);
     clear(&f);
 }

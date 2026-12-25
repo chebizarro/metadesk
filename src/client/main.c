@@ -24,6 +24,7 @@
 #include "stream.h"
 #include "send_queue.h"
 #include "viewer_screenshot.h"
+#include "file_actions.h"
 #include "decode.h"
 #include "render.h"
 #include "video_geometry.h"
@@ -51,6 +52,9 @@
 #endif
 
 #include <SDL2/SDL.h>
+#ifdef _WIN32
+#include <SDL2/SDL_syswm.h>
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1391,8 +1395,14 @@ static bool client_queue_feature(ClientCtx *ctx, const MdFeatureFrame *frame,
     ClientWriter *w = &ctx->writer;
     if (!w->stream) return false;
     pthread_mutex_lock(&w->mu);
+    bool start = frame->kind == MD_FEATURE_START;
     bool ok = !w->stopping && (w->features & md_feature_grant(frame->feature)) &&
-        md_feature_queue_push(&w->feature, frame, MD_FEATURE_VIEWER, 0, send_class, md_monotonic_ns());
+        (!start || md_feature_queue_reserve(&w->feature, frame->operation_id));
+    if (ok) {
+        ok = md_feature_queue_push(&w->feature, frame, MD_FEATURE_VIEWER, 0,
+                                   send_class, md_monotonic_ns());
+        if (!ok && start) md_feature_queue_release(&w->feature, frame->operation_id);
+    }
     if (ok) pthread_cond_signal(&w->ready);
     pthread_mutex_unlock(&w->mu);
     return ok;
@@ -1411,11 +1421,50 @@ static void client_screenshot_abort(ClientCtx *ctx, const char *status, bool can
                 .operation_id = id};
             client_queue_feature(ctx, &frame, MD_SEND_TERMINAL);
         }
+        pthread_mutex_lock(&ctx->writer.mu);
+        md_feature_queue_release(&ctx->writer.feature, id);
+        pthread_mutex_unlock(&ctx->writer.mu);
         md_feature_retire(ctx->screenshot_op);
         ctx->screenshot_op = NULL;
     }
     md_viewer_screenshot_clear(&ctx->screenshot);
     ctx->screenshot_status = status;
+}
+
+static bool client_save_cancelled(void *stream) {
+    return !g_running || !md_stream_is_connected(stream);
+}
+
+static void client_save_screenshot(ClientCtx *ctx, MdStream *stream) {
+    if (!ctx->screenshot.complete || !md_stream_is_connected(stream)) return;
+    void *parent = NULL;
+#ifdef _WIN32
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (SDL_GetWindowWMInfo(md_renderer_get_sdl_window(ctx->renderer), &info) &&
+        info.subsystem == SDL_SYSWM_WINDOWS)
+        parent = info.info.win.window;
+#endif
+    char *path = NULL;
+    MdFileResult result = md_file_pick_save(parent, "Save screenshot", "screenshot.png", &path);
+    MdFileStage *stage = NULL;
+    if (result == MD_FILE_OK && client_save_cancelled(stream))
+        result = MD_FILE_CANCELLED;
+    if (result == MD_FILE_OK)
+        result = md_file_stage_open(path, ctx->screenshot.length, &stage);
+    if (result == MD_FILE_OK)
+        result = md_file_stage_append(stage, 0, ctx->screenshot.png, ctx->screenshot.length);
+    if (result == MD_FILE_OK)
+        result = md_file_stage_commit(stage, client_save_cancelled, stream);
+    md_file_stage_destroy(stage);
+    free(path);
+    switch (result) {
+    case MD_FILE_OK: ctx->screenshot_status = "Screenshot saved"; break;
+    case MD_FILE_CANCELLED: ctx->screenshot_status = "Save cancelled"; break;
+    case MD_FILE_UNAVAILABLE: ctx->screenshot_status = "Save dialog unavailable"; break;
+    case MD_FILE_EXISTS: ctx->screenshot_status = "File already exists; choose a new name"; break;
+    default: ctx->screenshot_status = "Could not save screenshot at that location"; break;
+    }
 }
 
 static void client_request_screenshot(ClientCtx *ctx) {
@@ -1457,6 +1506,9 @@ static void client_screenshot_feature(ClientCtx *ctx, const MdFeatureFrame *fram
         client_screenshot_abort(ctx, "Host could not provide a screenshot", false);
         break;
     case MD_SCREENSHOT_COMPLETE:
+        pthread_mutex_lock(&ctx->writer.mu);
+        md_feature_queue_release(&ctx->writer.feature, op->id);
+        pthread_mutex_unlock(&ctx->writer.mu);
         md_feature_retire(op);
         ctx->screenshot_op = NULL;
         ctx->screenshot_status = NULL;
@@ -1491,6 +1543,7 @@ static void client_handle_feature(ClientCtx *ctx, const MdPacketHeader *hdr, con
                                           MD_SEND_TERMINAL, md_monotonic_ns()))
                     pthread_cond_signal(&w->ready);
             }
+            md_feature_queue_release(&w->feature, frame.operation_id);
             pthread_mutex_unlock(&w->mu);
             md_feature_retire(op);
         }
@@ -1740,6 +1793,7 @@ static void pump_client_ui(ClientCtx *ctx, MdStream *stream) {
     if (ctx->screenshot_op && md_monotonic_ns() >= ctx->screenshot_deadline)
         client_screenshot_abort(ctx, "Screenshot timed out", true);
     if (action == MD_OVERLAY_SCREENSHOT && stream) client_request_screenshot(ctx);
+    if (action == MD_OVERLAY_SAVE_SCREENSHOT && stream) client_save_screenshot(ctx, stream);
     if (action == MD_OVERLAY_QUIT) g_running = 0;
     if (action == MD_OVERLAY_DISCONNECT || !g_running) {
         ctx->paused = true;

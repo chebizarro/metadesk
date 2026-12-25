@@ -32,8 +32,9 @@ typedef struct {
  * full frame. Optional cancellation callback runs on the worker thread.
  * Result contains metadata but no PNG on failure. Admission and generation
  * fences are the caller's responsibility. */
+/* rgb, if non-NULL, is an owned, checked crop of region from snapshot. */
 HostScreenshotStatus host_screenshot_encode(HostCaptureFrame *snapshot,
-    const MdCaptureRegion *region, bool (*cancelled)(void *), void *cancel_data,
+    const MdCaptureRegion *region, uint8_t *rgb, bool (*cancelled)(void *), void *cancel_data,
     HostScreenshot *out);
 
 #endif

@@ -153,6 +153,9 @@ def main():
             ('libffi', 'Apple SDK libffi (OS-owned, not redistributed)', '3.4', f'Libs: -lffi\nCflags: -I{sdk}/usr/include/ffi'),
             ('zlib', 'Apple SDK zlib (OS-owned, not redistributed)', '1.2.12', f'Libs: -lz\nCflags: -I{sdk}/usr/include')):
         (prefix / f'lib/pkgconfig/{pc}.pc').write_text(f'Name: {pc}\nDescription: {description}\nVersion: {version}\n{flags}\n')
+    # The screenshot encoder is private to the host; zlib comes from the SDK.
+    cmake('libpng', '-DPNG_SHARED=ON', '-DPNG_STATIC=OFF', '-DPNG_FRAMEWORK=OFF',
+          '-DPNG_TESTS=OFF', '-DPNG_TOOLS=OFF', '-DZLIB_ROOT=' + sdk + '/usr')
     configure('libb2', '--disable-native', '--disable-openmp')
     cmake('cjson', '-DENABLE_CJSON_TEST=OFF', '-DENABLE_CJSON_UTILS=OFF')
     cmake('jansson', '-DJANSSON_BUILD_DOCS=OFF', '-DJANSSON_BUILD_SHARED_LIBS=ON', '-DJANSSON_WITHOUT_TESTS=ON')

@@ -999,6 +999,50 @@ screenshot_fixture_sources = files('tests/screenshot_capture_fixture.c', 'src/co
   'src/host/capture_owner.c', 'src/host/host_services.c') + screenshot_host_sources
 screenshot_fixture_sources += host_files_sources
 
+audio_opt = get_option('audio')
+audio_found = false
+if not audio_opt.disabled()
+  dep_opus = dependency('opus', required : audio_opt)
+  dep_ogg = dependency('ogg', required : audio_opt)
+  # swr_alloc_set_opts2 and AVChannelLayout.
+  dep_swr = dependency('libswresample', required : false)
+  dep_swr_avutil = dependency('libavutil', required : false)
+  swr_found = dep_swr.found() and dep_swr_avutil.found()
+  if swr_found
+    swr_found = cc.has_function('swr_alloc_set_opts2',
+      prefix : '#include <libswresample/swresample.h>', dependencies : [dep_swr, dep_swr_avutil])
+  endif
+  dep_speexdsp = dependency('speexdsp', required : false)
+  audio_found = dep_opus.found() and dep_ogg.found() and (swr_found or dep_speexdsp.found())
+  if audio_opt.enabled() and not audio_found
+    error('Host audio requires opus, ogg and either libswresample + libavutil or speexdsp')
+  endif
+endif
+if audio_found
+  audio_sources = files('src/host/host_audio.c', 'src/host/audio_clip.c', 'src/host/audio_resampler.c',
+    'src/host/mcp_audio.c')
+  audio_deps = [dep_opus, dep_ogg, cc.find_library('m', required : false)]
+  audio_args = ['-DMD_HAVE_HOST_AUDIO']
+  if swr_found
+    audio_deps += [dep_swr, dep_swr_avutil]
+    audio_args += ['-DMD_AUDIO_HAVE_SWR']
+  endif
+  if dep_speexdsp.found()
+    audio_deps += [dep_speexdsp]
+    audio_args += ['-DMD_AUDIO_HAVE_SPEEX']
+  endif
+  host_sources += audio_sources
+  host_deps += audio_deps
+  host_c_args += audio_args
+
+  audio_inc = [core_inc, include_directories('src/host')]
+  audio_benchmark = executable('bench_audio_resampler',
+    files('tests/bench_audio_resampler.c', 'src/host/audio_resampler.c', 'src/core/md_time.c'),
+    include_directories : audio_inc, dependencies : audio_deps + [dep_threads],
+    c_args : audio_args + cc.get_supported_arguments('-O2'), build_by_default : false)
+  benchmark('audio resampler comparison', audio_benchmark)
+endif
+
 # Headless host access administration (md-pss).
 host_sources += files('src/host/access_cli.c')
 
@@ -1075,7 +1119,24 @@ endif
 
 # ── metadesk-client (human video client) ────────────────────────────────────
 if enable_client
+  file_action_deps = []
+  if host_os == 'darwin'
+    file_picker = 'src/client/file_picker_macos.m'
+    file_action_deps += dependency('appleframeworks', modules : ['AppKit'])
+  elif host_os == 'linux'
+    file_picker = 'src/client/file_picker_linux.c'
+    file_action_deps += dep_desktop_gio
+  else
+    file_picker = 'src/client/file_picker_windows.c'
+    file_action_deps += [
+      cc.find_library('ole32'),
+      cc.find_library('advapi32'),
+      cc.find_library('uuid'),
+    ]
+  endif
   client_sources = files(
+    'src/client/file_actions.c',
+    file_picker,
     'src/client/main.c',
     'src/client/viewer_input.c',
     'src/client/viewer_screenshot.c',
@@ -1085,7 +1146,7 @@ if enable_client
   )
   metadesk_client = executable('metadesk-client', client_sources,
     include_directories : [core_inc],
-    dependencies : [dep_metadesk, dep_sdl2, dep_imgui],
+    dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps,
     install : true,
     install_rpath : _product_exe_rpath,
   )
@@ -1106,6 +1167,14 @@ if host_os == 'linux' or host_os == 'darwin'
     args : startup_args, timeout : 120)
 endif
 
+if enable_client
+  test_file_actions = executable('test_file_actions',
+    files('tests/test_file_actions.c', 'src/client/file_actions.c'),
+    include_directories : include_directories('src/client'),
+    dependencies : file_action_deps, c_args : ['-DMD_FILE_ACTIONS_TEST'])
+  test('client staged save', test_file_actions)
+endif
+
 # Renderer selection plan: probed drivers skipped, GLES2 then software (md-rnc).
 if enable_client
   test_render_select = executable('test_render_select',
@@ -1123,10 +1192,10 @@ if enable_client
   endif
   test_client_session = executable('test_client_session',
     files('tests/test_client_session.c', 'src/client/viewer_input.c', 'src/client/rates.c',
-          'src/client/viewer_screenshot.c',
+          'src/client/viewer_screenshot.c', 'src/client/file_actions.c', file_picker,
           'src/client/render.c', 'src/client/ui.cpp'),
     include_directories : [core_inc, include_directories('src/client')],
-    dependencies : [dep_metadesk, dep_sdl2, dep_imgui])
+    dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps)
   test('client session refusal', test_client_session)
 endif
 
@@ -1341,6 +1410,16 @@ test_capture_owner = executable('test_capture_owner',
 )
 test('capture owner generations and idle cache', test_capture_owner)
 
+if audio_found
+  test_host_audio = executable('test_host_audio', audio_sources + host_files_sources +
+    files('tests/test_host_audio.c', 'src/host/capture_owner.c', 'src/host/host_services.c',
+          'src/core/capture.c', 'src/core/md_time.c'),
+    include_directories : audio_inc,
+    c_args : audio_args + ['-UMD_HAVE_PORTAL_INPUT', '-DMD_AUDIO_TEST'],
+    dependencies : audio_deps + [dep_metadesk, dep_threads, dependency('openssl'), dep_cjson])
+  test('host audio PCM, Opus and clip service', test_host_audio)
+endif
+
 if dep_png.found()
   test_screenshot = executable('test_screenshot',
     files('tests/test_screenshot.c', 'src/host/host_screenshot.c',
@@ -1351,7 +1430,7 @@ if dep_png.found()
   )
   test('checked crop and bounded screenshot PNG', test_screenshot)
   test_mcp_screenshot = executable('test_mcp_screenshot',
-    files('tests/test_mcp_screenshot.c') + screenshot_fixture_sources,
+    files('tests/test_mcp_screenshot.c', 'src/host/mcp_capture.c') + screenshot_fixture_sources,
     include_directories : [core_inc, include_directories('src/host')],
     c_args : ['-UMD_HAVE_PORTAL_INPUT'],
     dependencies : [dep_metadesk, dep_png])
@@ -1795,6 +1874,9 @@ test('private session log relay publishing', find_program('python3'),
   args : [files('tests/nostr_acl_fixture.py'), test_session_log],
   env : nostr_test_env, timeout : 20,
 )
+
+test('installed screenshot probe', find_program('python3', 'python'),
+  args : ['-B', files('packaging/test-smoke-screenshot.py')])
 
 test('Windows MSI packaging authoring', find_program('python3', 'python'),
   args : ['-B', files('packaging/windows/test-packaging.py')])

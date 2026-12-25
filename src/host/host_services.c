@@ -1,4 +1,7 @@
 #include "host_services.h"
+#ifdef MD_HAVE_HOST_AUDIO
+#include "host_audio.h"
+#endif
 #if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 #include "host_files.h"
 
@@ -25,6 +28,10 @@ bool host_services_init(HostServices *s, const MdCapabilityPolicy *policy) {
         pthread_mutex_destroy(&s->status_mu);
         return false;
     }
+#ifdef MD_HAVE_HOST_AUDIO
+    /* Optional, initially not ready; failure must not disable accessibility. */
+    host_audio_init_slot(s);
+#endif
     return true;
 }
 
@@ -204,9 +211,11 @@ static const char *feature_stop(void *data, uint32_t feature, uint64_t id) {
             s->operations[i].generation == atomic_load(&s->generation)) { found = true; break; }
     bool was_armed = !!(s->armed & feature);
     bool shell = feature == MD_FEATURE_SHELL;
+    /* An audio-record or shell ID cancels only that operation. */
     bool disarm = found && (s->policy->enabled & feature) &&
-        ((feature & CAPTURE_FEATURES) || (shell && !id));
-    if (disarm) {
+        (shell ? !id : (feature & CAPTURE_FEATURES) && (!id || feature != MD_FEATURE_AUDIO_RECORD));
+    bool stream_shell_stop = shell && !id && s->stream_stop;
+    if (disarm && !stream_shell_stop) {
         atomic_fetch_or(&s->disarmed,feature);
         for (unsigned i = 0; i < MD_FEATURE_COUNT; ++i)
             if (feature == (1u << i)) set_status(s,i,HOST_FEATURE_DISABLED,false);
@@ -219,13 +228,19 @@ static const char *feature_stop(void *data, uint32_t feature, uint64_t id) {
             s->pty.instance && s->pty.stop_operation && s->pty.stop_operation(s->pty.instance,id,NULL);
         if (!stopped) error = "not_found";
     } else if (!id || disarm) {
+        /* Publish shell disarm and replace queued EOFs under the same lock
+         * that commits viewer DATA and terminal packets for transmission. */
+        if (stream_shell_stop) {
+            s->stream_stop(s->stream_data,feature,0);
+            if (disarm) host_services_status_set(s,feature,HOST_FEATURE_DISABLED);
+        }
         if (shell && s->pty.instance && s->pty.stop) s->pty.stop(s->pty.instance);
         if (disarm && was_armed && s->capture_stop && feature == MD_FEATURE_SCREENSHOT) {
             host_capture_owner_fence(s->capture);
             s->capture_stop(s->capture_stop_data);
         }
         md_mcp_context_invalidate(s->mcp,feature);
-        if (s->stream_stop) s->stream_stop(s->stream_data,feature,0);
+        if (s->stream_stop && !stream_shell_stop) s->stream_stop(s->stream_data,feature,0);
     } else if (id <= INT64_MAX) {
         if (!md_mcp_context_invalidate_operation(s->mcp,feature,id)) error = "not_found";
     } else if (!s->stream_stop || !s->stream_stop(s->stream_data,feature,id)) error = "not_found";

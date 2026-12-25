@@ -23,6 +23,7 @@ static void *capture_pump(void *userdata) {
         pthread_mutex_unlock(&capture->mu);
         uint64_t next = md_monotonic_ns() + MCP_CAPTURE_INTERVAL_MS * 1000000ULL;
         HostCaptureFrame frame;
+        /* This worker also completes pending crops before releasing native pixels. */
         int rc = host_capture_owner_acquire(capture->owner, MCP_CAPTURE_INTERVAL_MS, &frame);
         if (rc != 0 && rc != MD_CAPTURE_IDLE) {
             failed = true;

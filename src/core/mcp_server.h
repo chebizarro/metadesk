@@ -61,6 +61,9 @@ typedef struct {
     size_t required_arguments, argument_count;
     bool large_reply; /* reserves a shared off-dispatch serialization slot */
     MdMcpOutcome (*contextual)(const MdMcpCaller *, const cJSON *, void *);
+    /* Optional selector for a shared tool: required_feature is then a mask.
+     * Return one supported feature, or zero for invalid arguments. */
+    uint32_t (*select_feature)(const cJSON *, void *);
 } MdMcpTool;
 
 /* ── Caller capabilities ─────────────────────────────────────── */

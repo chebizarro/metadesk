@@ -57,7 +57,7 @@ cmake --build "$out/nostrc/build" --target nostr nostr_json go_fiber \
 # Use the isolated static node archive from this exact nostrc build.
 cmake --install "$out/nostrc/build/fipsd" --component fipsnode --prefix "$(cygpath -m "$out/fipsnode")"
 export PKG_CONFIG_PATH="$out/fipsnode/lib/pkgconfig:$PKG_CONFIG_PATH"
-meson setup "$out/product" "$repo" --buildtype=release -Dstorage_profile=native -Dsigner_nip46=true \
+meson setup "$out/product" "$repo" --buildtype=release -Dstorage_profile=native -Dsigner_nip46=true -Dscreenshot=enabled \
   -Dfips_embedded=enabled -Dfips_embedded_link=static \
   "-Drelease_tag=${MD_RELEASE_TAG:-}" \
   -Dnostrc_discovery=build-tree -Dnostrc_root="$(cygpath -m "$out/nostrc")" \
