@@ -2711,6 +2711,7 @@ static void test_shell_stop_reclaims_queued_terminal(void) {
     MD_CHECK(host_services_init(&services, &policy));
     MD_CHECK(!md_host_access_init(&access));
     host_services_bind_status(&services, &access);
+    md_host_access_set_features(&access, MD_FEATURE_SHELL | MD_FEATURE_SCREENSHOT);
     HostCtx ctx = {.services = &services};
     MD_CHECK(!pthread_mutex_init(&ctx.client_mu, NULL));
     ctx.writer.feature = (MdSendQueue){.slots = ctx.writer.feature_slots,
@@ -2735,6 +2736,7 @@ static void test_shell_stop_reclaims_queued_terminal(void) {
 
     MD_CHECK(!access.feature_stop(access.feature_data, MD_FEATURE_SHELL, 0));
     MD_CHECK(atomic_load(&services.disarmed) & MD_FEATURE_SHELL);
+    MD_CHECK(md_host_access_features(&access) == MD_FEATURE_SCREENSHOT);
     MD_CHECK(q->count == 0 && op->id == 1 && !op->terminal_queued && op->service_error == MD_MCP_CANCELLED);
     const uint8_t cancelled[] = "{\"state\":\"failed\",\"code\":\"cancelled\"}";
     state.body = cancelled;

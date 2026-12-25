@@ -74,6 +74,8 @@ typedef struct {
 int md_host_access_init(MdHostAccess *a);
 /* Set once before publishing the access state to transport threads. */
 void md_host_access_set_features(MdHostAccess *a, uint32_t features);
+uint32_t md_host_access_features(MdHostAccess *a);
+void md_host_access_remove_features(MdHostAccess *a, uint32_t features);
 void md_host_access_lifecycle(MdHostAccess *a, bool managed, const char *state);
 void md_host_access_feature_changed(MdHostAccess *a);
 void md_host_access_desktop(MdHostAccess *a, MdDesktopAccessStatus status);

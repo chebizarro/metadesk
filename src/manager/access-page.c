@@ -221,7 +221,7 @@ static void review(MdManagerAccess *self,const cJSON *item,gboolean policy,gbool
                 d->features[i]=GTK_CHECK_BUTTON(gtk_check_button_new_with_label(feature_names[i]));
                 gtk_check_button_set_active(d->features[i],(actual & bit)!=0);
                 if (bit==MD_FEATURE_SHELL) gtk_widget_set_tooltip_text(GTK_WIDGET(d->features[i]),
-                    "An interactive shell can run commands as the host user.");
+                    "An interactive shell can run arbitrary commands as the host user. Cleanup is not isolation; deliberately detached processes can outlive the terminal on macOS or when Linux falls back to process-group cleanup.");
                 gtk_box_append(GTK_BOX(box),GTK_WIDGET(d->features[i]));
                 g_signal_connect_object(d->features[i],"toggled",G_CALLBACK(selection_changed),alert,0);
             }

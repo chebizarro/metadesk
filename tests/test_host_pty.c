@@ -1,4 +1,12 @@
 #include "host_pty.h"
+#ifdef HAVE_PTY_POSIX
+#include "pty_launcher_posix.h"
+#include <poll.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#endif
 #include "md_mcp_fixture.h"
 #include "md_test.h"
 #include "md_time.h"
@@ -18,6 +26,7 @@
 typedef struct {
     HostServices services;
     HostPty *pty;
+    char *cwd;
     int sockets[2];
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -114,7 +123,7 @@ static void release(void *data, uint64_t gen, HostPtyChild child)
 
 static void detach(void *data) { (void)data; }
 static const HostPtyLauncher launcher = {spawn, read_child, write_child, resize,
-    interrupt_byte, terminate, release, detach};
+    interrupt_byte, terminate, release, detach, NULL};
 
 static void notify(Fake *f, uint64_t gen, HostPtyEvent event, int code)
 {
@@ -122,7 +131,7 @@ static void notify(Fake *f, uint64_t gen, HostPtyEvent event, int code)
     host_pty_notify(f->pty, gen, event, (HostPtyChild){fd, fd, gen}, code, 0);
 }
 
-static void init(Fake *f)
+static void init_with_clock(Fake *f, bool real)
 {
     MD_CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, f->sockets) == 0);
     MD_CHECK(fcntl(f->sockets[0], F_SETFL, O_NONBLOCK) == 0);
@@ -131,14 +140,20 @@ static void init(Fake *f)
     atomic_store(&f->time, SEC);
     static const MdCapabilityPolicy policy = {.enabled = MD_FEATURE_SHELL, .stdio = MD_FEATURE_SHELL};
     MD_CHECK(host_services_init(&f->services, &policy));
-    host_pty_attach(&f->services, &(HostPtyConfig){.changed = changed, .now_ns = now, .data = f});
+    char *cwd = real ? getcwd(NULL, 0) : NULL;
+    host_pty_attach(&f->services, &(HostPtyConfig){.changed = changed, .now_ns = real ? NULL : now,
+                                                 .cwd = cwd, .data = f});
+    f->cwd = cwd;
     f->pty = f->services.pty.instance;
     MD_CHECK(f->pty && !host_pty_ready(f->pty));
 }
 
+static void init(Fake *f) { init_with_clock(f, false); }
+
 static void clear(Fake *f)
 {
     host_services_destroy(&f->services);
+    free(f->cwd);
     close(f->sockets[0]); close(f->sockets[1]);
     pthread_cond_destroy(&f->cv);
     pthread_mutex_destroy(&f->mu);
@@ -407,7 +422,10 @@ typedef struct {
     unsigned states, credits, chunks;
     uint64_t position;
     uint32_t window;
-    bool reject;
+    bool reject, real;
+    int exit_code;
+    size_t output_size;
+    char output[8192];
     MdFeatureSendClass state_class;
     MdSendQueue *queue;
     char state[16], code[32];
@@ -417,6 +435,13 @@ static bool send_wire(void *data, const MdFeatureFrame *frame, MdFeatureSendClas
 {
     Wire *w = data;
     if (discard && w->queue) md_feature_queue_cancel_for_replacement(w->queue, frame->operation_id);
+    if (w->real && w->queue && frame->kind == MD_FEATURE_DATA) {
+        /* Hold the trailing DATA in the real writer queue until Stop. */
+        char pending[MD_FEATURE_DATA_MAX + 1];
+        memcpy(pending, frame->body, frame->body_len);
+        pending[frame->body_len] = 0;
+        if (!strstr(pending, "echo-real")) return false;
+    }
     if (w->reject || (w->queue && !md_feature_queue_push(w->queue, frame, MD_FEATURE_HOST, 3, kind, 0))) return false;
     if (frame->kind == MD_FEATURE_STATE) {
         cJSON *json = md_feature_parse_json(frame);
@@ -425,6 +450,7 @@ static bool send_wire(void *data, const MdFeatureFrame *frame, MdFeatureSendClas
         w->state_class = kind;
         snprintf(w->state, sizeof(w->state), "%s", str(json, "state"));
         snprintf(w->code, sizeof(w->code), "%s", str(json, "code"));
+        w->exit_code = (int)cJSON_GetNumberValue(get(json, "exit_code"));
         cJSON_Delete(json);
     } else if (frame->kind == MD_FEATURE_CREDIT) {
         MD_CHECK(!strcmp(w->state, "open"));
@@ -433,8 +459,15 @@ static bool send_wire(void *data, const MdFeatureFrame *frame, MdFeatureSendClas
         w->window = frame->value;
     } else if (frame->kind == MD_FEATURE_DATA) {
         MD_CHECK(!strcmp(w->state, "open"));
-        MD_CHECK(frame->position == w->chunks * MD_FEATURE_DATA_MAX);
-        MD_CHECK(frame->body_len == MD_FEATURE_DATA_MAX && frame->body[0] == 'x');
+        if (w->real) {
+            MD_CHECK(frame->position == w->output_size);
+            MD_CHECK(w->output_size + frame->body_len < sizeof(w->output));
+            memcpy(w->output + w->output_size, frame->body, frame->body_len);
+            w->output_size += frame->body_len;
+        } else {
+            MD_CHECK(frame->position == w->chunks * MD_FEATURE_DATA_MAX);
+            MD_CHECK(frame->body_len == MD_FEATURE_DATA_MAX && frame->body[0] == 'x');
+        }
         ++w->chunks;
     } else abort();
     return true;
@@ -768,8 +801,217 @@ static void test_local_stop(void)
     md_host_access_destroy(&access);
 }
 
-int main(void)
+#ifdef HAVE_PTY_POSIX
+typedef struct { Fake *f; MdHostAccess *access; MdFeatureOperations *ops; Wire *w; } RealStop;
+
+static bool real_pump(Fake *f, MdFeatureOperations *ops, Wire *w)
 {
+    host_pty_stream_pump(f->pty, 3, ops, send_wire, w);
+    return true;
+}
+
+#define PUMP_WAIT(f, ops, w, predicate) WAIT(f, real_pump(f, ops, w) && (predicate))
+
+static bool whole_stop(void *data, uint32_t feature, uint64_t id)
+{
+    RealStop *ctx = data;
+    MD_CHECK(feature == MD_FEATURE_SHELL && !id);
+    atomic_fetch_or(&ctx->f->services.disarmed, feature);
+    md_host_access_remove_features(ctx->access, feature);
+    for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i) {
+        MdFeatureOperation *op = &ctx->ops->active[i];
+        if (op->id && ctx->w->queue) {
+            md_feature_queue_cancel_for_replacement(ctx->w->queue, op->id);
+            op->terminal_queued = false;
+            op->service_error = MD_MCP_CANCELLED;
+        }
+    }
+    return true;
+}
+
+enum RealCase { REAL_EOF, REAL_STOP, REAL_CLOSE, REAL_REVOKE, REAL_LOSS, REAL_BACKPRESSURE };
+
+static int tree_socket(const char *path, bool listen_mode)
+{
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    if (listen_mode ? bind(fd, (struct sockaddr *)&addr, sizeof(addr)) || listen(fd, 1)
+                    : connect(fd, (struct sockaddr *)&addr, sizeof(addr))) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int tree_listener(char *path)
+{
+    int file = mkstemp(path);
+    MD_CHECK(file >= 0);
+    close(file);
+    MD_CHECK(!unlink(path));
+    int fd = tree_socket(path, true);
+    MD_CHECK(fd >= 0);
+    return fd;
+}
+
+static int tree_accept(int listener)
+{
+    struct pollfd p = {listener, POLLIN, 0};
+    if (poll(&p, 1, 8000) != 1) return -1;
+    return accept(listener, NULL, NULL);
+}
+
+static int tree_child(const char *path, bool flood)
+{
+    signal(SIGHUP, SIG_IGN);
+    int fd = tree_socket(path, false);
+    if (fd < 0) return 1;
+    puts("tree-ready");
+    fflush(stdout);
+    if (flood) {
+        char output[4096];
+        memset(output, 'x', sizeof(output));
+        while (write(STDOUT_FILENO, output, sizeof(output)) > 0) {}
+        return 1;
+    }
+    for (;;) pause();
+}
+
+static void real_pty(enum RealCase mode, const char *loss_fifo, int loss_ready)
+{
+    bool tree = mode != REAL_EOF;
+    Fake f = {0};
+    init_with_clock(&f, true);
+    MD_CHECK(host_pty_posix_register(f.pty));
+    MdHostAccess access;
+    MD_CHECK(md_host_access_init(&access) == 0);
+    host_services_bind_status(&f.services, &access);
+    md_host_access_set_features(&access, MD_FEATURE_SHELL | MD_FEATURE_SCREENSHOT);
+    MdFeatureOperations ops = {0};
+    MdSendPacket packets[MD_FEATURE_QUEUE_SLOTS];
+    MdSendQueue queue = {.slots = packets, .capacity = MD_FEATURE_QUEUE_SLOTS};
+    Wire w = {.real = true};
+    RealStop stop =
+        {&f, &access, &ops, &w};
+    f.services.stream_stop = whole_stop;
+    f.services.stream_data = &stop;
+
+    MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_START, 1, 0, 0, "{}") == MD_FEATURE_DISPATCH);
+    PUMP_WAIT(&f, &ops, &w, w.credits);
+    MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_COMMAND, 1, 0, 0,
+        "{\"op\":\"resize\",\"rows\":7,\"cols\":30}") == MD_FEATURE_DISPATCH);
+    PUMP_WAIT(&f, &ops, &w, w.states >= 2);
+    char path[] = "/tmp/md-pty-test-XXXXXX";
+    int listener = -1;
+    char cmd[512];
+    if (tree) {
+        if (!loss_fifo) listener = tree_listener(path);
+        snprintf(cmd, sizeof(cmd),
+            "exec /bin/sh -c 'trap \"\" HUP; ( \"$1\" %s \"$2\" & wait ) & wait' "
+            "sh ./test_host_pty %s\n", mode == REAL_BACKPRESSURE ? "tree-flood" : "tree-child",
+            loss_fifo ? loss_fifo : path);
+    } else {
+        snprintf(cmd, sizeof(cmd), "exec /bin/sh -c 'stty size; printf \"echo-%%s\\n\" real; exit 37'\n");
+    }
+    MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_DATA, 1, 0, 0, cmd) == MD_FEATURE_DISPATCH);
+    MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_CREDIT, 1, 0, tree ? 4096 : MD_FEATURE_BYTE_WINDOW, NULL) == MD_FEATURE_DISPATCH);
+    if (tree) {
+        PUMP_WAIT(&f, &ops, &w, strstr(w.output, "tree-ready"));
+        if (mode == REAL_LOSS) {
+            MD_CHECK(write(loss_ready, "r", 1) == 1);
+            for (;;) pause();
+        }
+        int fd = tree_accept(listener);
+        MD_CHECK(!unlink(path));
+        close(listener);
+        char byte;
+        if (mode == REAL_STOP)
+            MD_CHECK(!access.feature_stop(access.feature_data, MD_FEATURE_SHELL, 0));
+        if (mode == REAL_CLOSE)
+            MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_COMMAND, 1, 0, 0,
+                            "{\"op\":\"close\"}") == MD_FEATURE_DISPATCH);
+        if (mode == REAL_REVOKE) host_pty_stream_revoke(f.pty, 3);
+        struct pollfd ready = {fd, POLLIN, 0};
+        MD_CHECK(poll(&ready, 1, mode == REAL_BACKPRESSURE ? 16000 : 5000) == 1 && read(fd, &byte, 1) == 0);
+        if (mode == REAL_STOP) PUMP_WAIT(&f, &ops, &w, !strcmp(w.code, "cancelled"));
+        if (mode == REAL_CLOSE) PUMP_WAIT(&f, &ops, &w, !strcmp(w.state, "closed"));
+        if (mode == REAL_BACKPRESSURE) PUMP_WAIT(&f, &ops, &w, !strcmp(w.code, "timeout"));
+        close(fd);
+    } else {
+        MD_CHECK(md_feature_queue_reserve(&queue, 1));
+        w.queue = &queue;
+        PUMP_WAIT(&f, &ops, &w, w.state_class == MD_SEND_TERMINAL);
+        MD_CHECK(!strcmp(w.state, "closed") && !strcmp(w.code, "") && w.exit_code == 37);
+        MD_CHECK(strstr(w.output, "7 30") && strstr(w.output, "echo-real"));
+        MD_CHECK(queue.count >= 2);
+        MD_CHECK(!access.feature_stop(access.feature_data, MD_FEATURE_SHELL, 0));
+        MD_CHECK(queue.count == 0);
+        PUMP_WAIT(&f, &ops, &w, !strcmp(w.code, "cancelled"));
+        MD_CHECK(queue.count == 1 && queue.slots[queue.head].terminal);
+    }
+    if (mode == REAL_STOP || mode == REAL_EOF)
+        MD_CHECK(md_host_access_features(&access) == MD_FEATURE_SCREENSHOT && !host_pty_ready(f.pty));
+    host_pty_stream_terminal_dequeued(f.pty, 3, &ops, 1);
+    md_send_queue_clear(&queue);
+    md_feature_operations_clear(&ops);
+    clear(&f);
+    md_host_access_destroy(&access);
+}
+static void real_host_loss(void)
+{
+    char path[] = "/tmp/md-pty-loss-XXXXXX";
+    int listener = tree_listener(path);
+    int ready[2];
+    MD_CHECK(pipe(ready) == 0);
+    pid_t host = fork();
+    MD_CHECK(host >= 0);
+    if (!host) {
+        close(ready[0]);
+        close(listener);
+        real_pty(REAL_LOSS, path, ready[1]);
+        _exit(1);
+    }
+    close(ready[1]);
+    int fd = tree_accept(listener);
+    struct pollfd start = {ready[0], POLLIN, 0};
+    char byte;
+    bool started = poll(&start, 1, 5000) == 1 && read(ready[0], &byte, 1) == 1;
+    close(ready[0]);
+    MD_CHECK(!unlink(path));
+    close(listener);
+    MD_CHECK(kill(host, SIGKILL) == 0);
+    int status;
+    MD_CHECK(waitpid(host, &status, 0) == host && WIFSIGNALED(status));
+    struct pollfd done = {fd, POLLIN, 0};
+    MD_CHECK(started && poll(&done, 1, 5000) == 1 && read(fd, &byte, 1) == 0);
+    close(fd);
+}
+
+#endif
+
+int main(int argc, char **argv)
+{
+#ifdef HAVE_PTY_POSIX
+    if (argc > 1 && !strcmp(argv[1], "--internal-pty-supervisor"))
+        return host_pty_posix_helper(argc - 2, argv + 2);
+    if (argc == 3 && !strcmp(argv[1], "tree-child")) return tree_child(argv[2], false);
+    if (argc == 3 && !strcmp(argv[1], "tree-flood")) return tree_child(argv[2], true);
+    if (argc == 2) {
+        if (!getuid()) return 77;
+        if (!strcmp(argv[1], "eof")) real_pty(REAL_EOF, NULL, -1);
+        else if (!strcmp(argv[1], "stop")) real_pty(REAL_STOP, NULL, -1);
+        else if (!strcmp(argv[1], "close")) real_pty(REAL_CLOSE, NULL, -1);
+        else if (!strcmp(argv[1], "revoke")) real_pty(REAL_REVOKE, NULL, -1);
+        else if (!strcmp(argv[1], "host-loss")) real_host_loss();
+        else if (!strcmp(argv[1], "backpressure")) real_pty(REAL_BACKPRESSURE, NULL, -1);
+        else return 1;
+        return md_test_report();
+    }
+#else
+    (void)argc; (void)argv;
+#endif
     test_mcp();
     test_stream();
     test_limits();

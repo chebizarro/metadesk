@@ -51,7 +51,7 @@ static const uint32_t Caps[] = {MD_CAP_VIDEO, MD_CAP_AGENT, MD_CAP_INPUT, MD_CAP
         NSButton *b = [NSButton checkboxWithTitle:MDAccessFeatureName((MdFeature)bit) target:self action:@selector(changed:)];
         b.tag = bit;
         b.state = (actual & bit) ? NSControlStateValueOn : NSControlStateValueOff;
-        if (bit == MD_FEATURE_SHELL) b.toolTip = @"An interactive shell can run commands as the host user.";
+        if (bit == MD_FEATURE_SHELL) b.toolTip = @"An interactive shell can run arbitrary commands as the host user. Cleanup is not isolation; deliberately detached processes can outlive the terminal on macOS or when Linux falls back to process-group cleanup.";
         [list addObject:b]; [checks addObject:b];
     }
     self.featureChoices = [checks copy];

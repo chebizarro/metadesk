@@ -52,6 +52,9 @@
 #include "host_mcp.h"
 #ifdef HAVE_HOST_PTY
 #include "host_pty.h"
+#ifdef HAVE_PTY_POSIX
+#include "pty_launcher_posix.h"
+#endif
 #endif
 #include "capture_sync.h"
 #include "md_time.h"
@@ -696,7 +699,7 @@ static void host_auto_under_acl(const MdNostrAclView *policy, void *data) {
         work->admission = md_host_access_auto_features(work->ctx->access, work->peer, work->request,
             work->grant, work->request->live_grants ?
                 work->request->features & md_nostr_acl_features(policy, work->peer) &
-                    work->ctx->access->view.supported_features : 0, (int64_t)time(NULL));
+                    md_host_access_features(work->ctx->access) : 0, (int64_t)time(NULL));
 }
 
 /* Private presence does not touch the session slot or admission replay ledger. */
@@ -1670,8 +1673,10 @@ static bool host_stop_stream_feature(void *data, uint32_t feature, uint64_t id) 
     bool stopped = false;
     pthread_mutex_lock(&ctx->client_mu);
     uint64_t wire_id = 0;
-    if (feature == MD_FEATURE_SHELL && !id && (ctx->services->policy->enabled & feature))
+    if (feature == MD_FEATURE_SHELL && !id && (ctx->services->policy->enabled & feature)) {
         atomic_fetch_or(&ctx->services->disarmed, feature);
+        if (ctx->services->access) md_host_access_remove_features(ctx->services->access, feature);
+    }
     if (feature == MD_FEATURE_SHELL && id) {
         HostServiceSlot *slot = &ctx->services->pty;
         stopped = slot->instance && slot->stop_operation && slot->stop_operation(slot->instance,id,&wire_id);
@@ -2336,6 +2341,9 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     HostMcpAcl *acl = NULL;
 #ifdef HAVE_HOST_PTY
     host_pty_attach(services, NULL);
+#ifdef HAVE_PTY_POSIX
+    host_pty_posix_register(services->pty.instance);
+#endif
 #endif
 #ifndef MD_HAVE_SCREENSHOT
     (void)capture_allowed;
@@ -3381,6 +3389,9 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
 #endif
 #ifdef HAVE_HOST_PTY
     host_pty_attach(&services, &(HostPtyConfig){.changed = host_pty_changed, .data = &ctx});
+#ifdef HAVE_PTY_POSIX
+    host_pty_posix_register(services.pty.instance);
+#endif
     if (host_pty_ready(services.pty.instance)) offered_features |= MD_FEATURE_SHELL;
 #endif
     md_host_access_set_features(&access, offered_features);
@@ -3499,7 +3510,7 @@ arm_capture:
     services.screenshot = host_screenshot_service_slot(&services);
     ctx.screenshot_service = services.screenshot.instance;
     if (!ctx.screenshot_service)
-        md_host_access_set_features(&access, offered_features & ~MD_FEATURE_SCREENSHOT);
+        md_host_access_remove_features(&access, MD_FEATURE_SCREENSHOT);
 #endif
     display_width = first.frame.width;
     display_height = first.frame.height;
@@ -4222,6 +4233,10 @@ shutdown:
 }
 
 int main(int argc, char **argv) {
+#ifdef HAVE_PTY_POSIX
+    if (argc > 1 && !strcmp(argv[1], "--internal-pty-supervisor"))
+        return host_pty_posix_helper(argc - 2, argv + 2);
+#endif
     if (argc == 2 && !strcmp(argv[1], "--version")) {
         puts("metadesk-host " MD_HOST_VERSION);
         return 0;
