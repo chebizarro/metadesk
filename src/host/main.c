@@ -34,6 +34,7 @@
 #include "secrets.h"
 #include "signer.h"
 #include "mcp_bridge.h"
+#include "mcp_capture.h"
 #include "mcp_http.h"
 #include "bitrate_ctrl.h"
 #include "session_log.h"
@@ -1673,7 +1674,9 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
                         const MdInputConfig *input_options,
                         MdMcpTreeFormat tree_format,
                         const MdMcpBridgeConfig *http_auth,
-                        const char *const *acl_relays, int acl_relay_count) {
+                        const char *const *acl_relays, int acl_relay_count,
+                        bool capture_allowed, uint32_t features,
+                        const MdCaptureConfig *capture_config) {
     int rc = 1;
     MdDesktopAccess desktop;
     md_desktop_access_init(&desktop, auto_accessibility);
@@ -1682,6 +1685,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     MdInput *input = NULL;
     MdMcpBridge *bridge = NULL;
     HostMcpAcl *acl = NULL;
+    HostMcpCapture capture = {0};
     if (!md_a11y_is_connected(a11y)) {
         fprintf(stderr, "host[mcp]: accessibility backend unavailable\n");
         goto cleanup;
@@ -1690,7 +1694,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     if (!no_input) {
         uint32_t width = 0, height = 0;
         host_apply_fallback_dimensions(&width, &height,
-                                       "MCP mode has no capture pipeline");
+                                       "MCP input is independent of capture");
         MdInputConfig input_cfg = *input_options;
         input_cfg.screen_width = width;
         input_cfg.screen_height = height;
@@ -1698,8 +1702,18 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         if (!md_input_is_ready(input))
             fprintf(stderr, "host[mcp]: input unavailable; action tools disabled\n");
     }
+    /* Local startup only, before any transport can admit a caller. Capture
+     * is optional: failure never changes accessibility or input status. */
+    int capture_status = host_mcp_capture_arm(&capture, capture_allowed, features,
+                                               capture_config);
+    if (capture_status == MD_CAPTURE_INTERACTION_REQUIRED)
+        fprintf(stderr, "host[mcp]: capture needs_interaction; screenshot unavailable\n");
+    else if (capture_status != 0)
+        fprintf(stderr, "host[mcp]: optional capture unavailable (%d)\n", capture_status);
+
     MdMcpBridgeConfig cfg = {
         .a11y = a11y,
+        .host_services = capture.owner, /* Borrowed for snapshot access only. */
         .input = input,
         .tree_format = tree_format,
         .desktop_access = desktop.status,
@@ -1734,7 +1748,11 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     rc = md_mcp_bridge_run_supervised(bridge) < 0 ? 1 : 0;
 
 cleanup:
+    md_mcp_bridge_shutdown(bridge);
+    md_mcp_server_quiesce(md_mcp_bridge_get_server(bridge));
+    host_mcp_capture_stop(&capture);
     md_mcp_bridge_destroy(bridge);
+    host_capture_owner_destroy(capture.owner);
     md_desktop_access_update(&desktop, 0);
     host_mcp_acl_stop(acl);
     if (input) md_input_destroy(input);
@@ -2286,10 +2304,20 @@ static int host_run(int argc, char **argv) {
         };
         if (mcp_allow_host_list && relay_count == 0)
             relay_urls[relay_count++] = MD_DEFAULT_RELAY;
+        const MdCaptureConfig capture_config = {
+            .no_interaction = managed,
+            .show_cursor = true,
+            .unattended = managed || capture_unattended,
+            .consent_timeout_ms = capture_consent_timeout_ms,
+            .output = capture_output,
+            .max_width = capture_max_w,
+            .max_height = capture_max_h,
+        };
         return host_run_mcp(mcp_stdio, mcp_http, mcp_http_port, auto_accessibility,
                             mcp_http_bind, no_input, &input_options, mcp_tree_format,
                             &http_auth, mcp_allow_host_list ? relay_urls : NULL,
-                            relay_count);
+                            relay_count, do_capture, capability_policy.enabled,
+                            &capture_config);
     }
 
     /* Video mode only: progress and readiness lines must reach a pipe

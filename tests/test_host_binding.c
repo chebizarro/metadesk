@@ -11,7 +11,11 @@
 #define md_encoder_set_quality test_set_quality
 #define md_cond_timedwait_until test_control_wait
 #define md_stream_send_progress test_send_progress
+#define md_a11y_create test_host_a11y_create
+#define md_mcp_bridge_run_supervised test_host_mcp_run
 #include "../src/host/main.c"
+#undef md_a11y_create
+#undef md_mcp_bridge_run_supervised
 #include "../src/host/capture_owner.c" /* share the fixture's md_capture_create */
 #undef main
 #undef md_nostr_send_session_reply
@@ -21,6 +25,7 @@
 #undef md_cond_timedwait_until
 #undef md_stream_send_progress
 #include "md_test.h"
+#include "md_mcp_fixture.h"
 #include "decode.h"
 /* nostr.h's prototype was renamed by the macro above; restore the real one. */
 int md_nostr_send_session_reply(MdNostr *n, const char *peer, const char *json, int64_t expires_at);
@@ -57,6 +62,7 @@ int test_set_quality(MdEncoder *e,uint32_t w,uint32_t h,uint32_t fps,uint32_t br
     return fail_quality ? -1 : md_encoder_set_quality(e,w,h,fps,br);
 }
 static bool fake_output_capture, fail_output_capture, consent_fixture;
+static bool mcp_capture_failure_test, mcp_capture_attempted;
 static MdCaptureCtx *injected_capture; /* transferred to the owner by the next create */
 MdCaptureCtx *md_capture_create(const MdCaptureConfig *cfg);
 static int output_start(MdCaptureCtx *c) {
@@ -83,6 +89,7 @@ static int output_frame(MdCaptureCtx *c,MdFrame *f,uint32_t timeout) {
 }
 static void output_release(MdCaptureCtx *c,MdFrame *f) { (void)c; (void)f; }
 MdCaptureCtx *test_capture_create(const MdCaptureConfig *cfg) {
+    if (mcp_capture_failure_test) mcp_capture_attempted = true;
     if (injected_capture) {
         MdCaptureCtx *cap = injected_capture;
         injected_capture = NULL;
@@ -94,6 +101,68 @@ MdCaptureCtx *test_capture_create(const MdCaptureConfig *cfg) {
     static const MdCaptureBackend b={.start=output_start,.get_frame=output_frame,.release_frame=output_release};
     MdCaptureCtx *c=calloc(1,sizeof(*c)); MD_CHECK(c); c->vtable=&b; c->config=*cfg; return c;
 }
+static unsigned mcp_tree_reads;
+MdA11yCtx *md_a11y_create(void);
+int md_mcp_bridge_run_supervised(MdMcpBridge *bridge);
+
+static int mcp_fixture_tree(MdA11yCtx *ctx, MdA11yNode **out) {
+    (void)ctx;
+    *out = calloc(1, sizeof(**out));
+    MD_CHECK(*out);
+    (*out)->id = strdup("fixture-root");
+    (*out)->role = strdup("application");
+    (*out)->label = strdup("Capture-independent desktop");
+    mcp_tree_reads++;
+    return 0;
+}
+
+MdA11yCtx *test_host_a11y_create(void) {
+    if (!mcp_capture_failure_test) return md_a11y_create();
+    static const MdA11yBackend backend = { .get_tree = mcp_fixture_tree };
+    MdA11yCtx *ctx = calloc(1, sizeof(*ctx));
+    MD_CHECK(ctx);
+    ctx->vtable = &backend;
+    ctx->backend_data = ctx;
+    MD_CHECK(pthread_mutex_init(&ctx->snapshot_mu, NULL) == 0);
+    MD_CHECK(pthread_mutex_init(&ctx->change_mu, NULL) == 0);
+    MD_CHECK(pthread_cond_init(&ctx->change_cv, NULL) == 0);
+    return ctx;
+}
+
+static int mcp_fixture_response(const char *json, size_t len, void *userdata) {
+    cJSON *response = cJSON_ParseWithLength(json, len);
+    cJSON *contents = cJSON_GetObjectItem(cJSON_GetObjectItem(response, "result"), "contents");
+    const char *tree = cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(contents, 0), "text"));
+    *(bool *)userdata = tree && strstr(tree, "Capture-independent desktop");
+    cJSON_Delete(response);
+    return 0;
+}
+
+int test_host_mcp_run(MdMcpBridge *bridge) {
+    if (!mcp_capture_failure_test) return md_mcp_bridge_run_supervised(bridge);
+    MdMcpServer *server = md_mcp_bridge_get_server(bridge);
+    bool read_ok = false;
+    MD_CHECK(md_mcp_server_set_write_fn(server, mcp_fixture_response, &read_ok) == 0);
+    md_test_mcp_handshake(server);
+    MD_CHECK(md_mcp_server_set_write_fn(server, NULL, NULL) == 0);
+    const char request[] = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\","
+                           "\"params\":{\"uri\":\"metadesk://ui-tree\"}}";
+    MD_CHECK(md_mcp_server_handle_message_with_sink(server, request, sizeof(request) - 1,
+                                                    mcp_fixture_response, &read_ok) == 0);
+    MD_CHECK(mcp_capture_attempted && read_ok && mcp_tree_reads == 1);
+    return 0;
+}
+
+static void test_mcp_capture_failure_keeps_a11y(void) {
+    mcp_capture_failure_test = fake_output_capture = fail_output_capture = true;
+    /* Drive the real bridge through a direct dispatch sink, without opening
+     * a transport or touching the desktop's accessibility settings. */
+    MD_CHECK(host_run_mcp(false, false, 0, false, NULL, true, NULL,
+                          MD_MCP_TREE_FORMAT_JSON, &(MdMcpBridgeConfig){0}, NULL, 0,
+                          true, MD_FEATURE_SCREENSHOT, &(MdCaptureConfig){0}) == 0);
+    mcp_capture_failure_test = fake_output_capture = fail_output_capture = false;
+}
+
 static bool fail_agent_create;
 MdAgent *test_create_agent(const MdAgentConfig *cfg) {
     return fail_agent_create ? NULL : md_agent_create(cfg);
@@ -2512,6 +2581,7 @@ int main(int argc, char **argv) {
         test_relay_history(argv[2]);
         return md_test_report();
     }
+    test_mcp_capture_failure_keeps_a11y();
     test_quality_admission_deadline();
     test_quality_rollback();
     test_encoder_epoch();

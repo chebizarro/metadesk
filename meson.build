@@ -950,7 +950,7 @@ if host_os == 'windows'
 endif
 host_sources = files('src/core/encode_openh264_fetch.c', 'src/host/main.c', 'src/host/capture_cli.c', 'src/host/account_cli.c',
   'src/host/mcp_nostr_acl.c', 'src/host/mcp_proxy.c',
-  'src/host/capture_sync.c', 'src/host/capture_owner.c', 'src/host/lifecycle.c')
+  'src/host/capture_sync.c', 'src/host/capture_owner.c', 'src/host/mcp_capture.c', 'src/host/lifecycle.c')
 host_includes = [core_inc]
 host_c_args = []
 host_deps = [dep_metadesk] + dep_oh_fetch
@@ -1279,11 +1279,11 @@ test('capture geometry sync', test_capture_sync, timeout : 60)
 
 # Exercise the real HAL wrappers with a deterministic, non-desktop backend.
 test_capture_owner = executable('test_capture_owner',
-  files('tests/test_capture_owner.c', 'src/host/capture_owner.c',
+  files('tests/test_capture_owner.c', 'src/host/capture_owner.c', 'src/host/mcp_capture.c',
         'src/core/capture.c', 'src/core/md_time.c'),
   include_directories : [core_inc, include_directories('src/host')],
   c_args : ['-UMD_HAVE_PORTAL_INPUT'],
-  dependencies : [dep_threads],
+  dependencies : [dep_threads, dep_cjson],
 )
 test('capture owner generations and idle cache', test_capture_owner)
 
@@ -1473,7 +1473,7 @@ endif
 
 host_binding_sources = files('tests/test_host_binding.c', 'src/core/encode_openh264_fetch.c',
   'src/host/mcp_nostr_acl.c', 'src/host/mcp_proxy.c', 'src/host/capture_sync.c',
-  'src/host/lifecycle.c', 'src/host/capture_cli.c')
+  'src/host/lifecycle.c', 'src/host/capture_cli.c', 'src/host/mcp_capture.c')
 test_host_binding = executable('test_host_binding', host_binding_sources,
   dependencies : [dep_metadesk] + dep_oh_fetch)
 test('host_binding', test_host_binding, timeout : 30)
