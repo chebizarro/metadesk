@@ -1160,6 +1160,20 @@ if enable_nip46 and (host_os == 'linux' or host_os == 'windows')
     'tests/access_bunker_fixture.c', dependencies : [dep_metadesk])
 endif
 
+client_audio_sources = []
+client_audio_deps = []
+client_audio_args = []
+if enable_client and not audio_opt.disabled() and dep_opus.found()
+  client_audio_sources = files('src/client/audio_playback.c')
+  client_audio_deps = [dep_opus]
+  client_audio_args = ['-DMD_HAVE_CLIENT_AUDIO']
+  test_audio_playback = executable('test_audio_playback',
+    files('tests/test_audio_playback.c') + client_audio_sources,
+    include_directories : [core_inc, include_directories('src/client'), include_directories('tests')],
+    dependencies : [dep_metadesk, dep_sdl2] + client_audio_deps)
+  test('client deterministic audio and A/V playout', test_audio_playback)
+endif
+
 # ── metadesk-client (human video client) ────────────────────────────────────
 if enable_client
   file_action_deps = []
@@ -1196,10 +1210,10 @@ if enable_client
     terminal_deps = [vterm_dep]
     terminal_args = ['-DMD_HAVE_VIEWER_TERMINAL']
   endif
-  metadesk_client = executable('metadesk-client', client_sources + terminal_sources,
-    c_args : terminal_args, cpp_args : terminal_args,
+  metadesk_client = executable('metadesk-client', client_sources + client_audio_sources + terminal_sources,
+    c_args : client_audio_args + terminal_args, cpp_args : terminal_args,
     include_directories : [core_inc],
-    dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps + terminal_deps,
+    dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps + client_audio_deps + terminal_deps,
     install : true,
     install_rpath : _product_exe_rpath,
   )
@@ -1247,10 +1261,10 @@ if enable_client
     files('tests/test_client_session.c', 'src/client/viewer_input.c', 'src/client/rates.c',
           'src/client/viewer_screenshot.c', 'src/client/file_actions.c',
           'src/client/file_picker.c', file_picker,
-          'src/client/render.c', 'src/client/ui.cpp') + terminal_sources,
-    c_args : terminal_args, cpp_args : terminal_args,
+          'src/client/render.c', 'src/client/ui.cpp') + client_audio_sources + terminal_sources,
+    c_args : client_audio_args + terminal_args, cpp_args : terminal_args,
     include_directories : [core_inc, include_directories('src/client')],
-    dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps + terminal_deps)
+    dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps + client_audio_deps + terminal_deps)
   test('client session refusal', test_client_session)
 endif
 
@@ -1718,8 +1732,14 @@ if dep_png.found()
   host_binding_sources += files('src/client/viewer_screenshot.c')
 endif
 host_binding_deps = [dep_metadesk] + dep_oh_fetch + screenshot_host_deps
+host_binding_args = screenshot_host_args
+if audio_found
+  host_binding_sources += audio_sources
+  host_binding_deps += audio_deps
+  host_binding_args += audio_args
+endif
 test_host_binding = executable('test_host_binding', host_binding_sources,
-  c_args : screenshot_host_args, dependencies : host_binding_deps)
+  c_args : host_binding_args, dependencies : host_binding_deps)
 test('host_binding', test_host_binding, timeout : 30)
 if host_os != 'windows'
   test_host_announcement = executable('test_host_announcement', 'tests/test_host_announcement.c',
@@ -1731,7 +1751,7 @@ if host_os != 'windows'
   # Only this fixture binary can use automated literal-loopback WS routes.
   test_host_inbox = executable('test_host_inbox', host_binding_sources +
     files('src/core/nostr.c', 'src/core/relay_plan.c'),
-    c_args : ['-DMD_TEST_INBOX_LOOPBACK'] + screenshot_host_args, dependencies : host_binding_deps)
+    c_args : ['-DMD_TEST_INBOX_LOOPBACK'] + host_binding_args, dependencies : host_binding_deps)
   test('host disjoint NIP-17 inbox reply', find_program('python3'),
     args : [files('tests/inbox_reply_fixture.py'), test_host_inbox], timeout : 50)
 endif

@@ -58,6 +58,7 @@ typedef struct {
     int64_t        pts;     /* presentation timestamp (encoder timebase)               */
     int64_t        dts;     /* decode timestamp                                        */
     bool           is_key;  /* true if IDR / keyframe                                  */
+    uint64_t       capture_ns;
     uint64_t       tag;     /* the tag its frame was submitted with; 0 if unknown      */
 } MdEncodedPacket;
 
@@ -101,6 +102,10 @@ int md_encoder_submit_tagged(MdEncoder *enc, const uint8_t *data,
 
 /* Flush encoder — signal end of stream and retrieve remaining packets. */
 int md_encoder_flush(MdEncoder *enc, MdEncodeCallback cb, void *userdata);
+
+int md_encoder_submit_stamped(MdEncoder *, const uint8_t *, uint32_t, MdPixFmt,
+                              int64_t pts, uint64_t tag, uint64_t capture_ns,
+                              MdEncodeCallback, void *);
 
 /* Request that the next submitted frame be encoded as a keyframe (IDR).
  * Use when a new client connects to a persistent encoder so it gets an

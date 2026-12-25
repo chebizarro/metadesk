@@ -148,6 +148,14 @@ typedef struct {
     } screenshot;
 #endif
     MdFeatureOperations feature_ops; /* client_mu */
+#ifdef MD_HAVE_HOST_AUDIO
+    struct {
+        MdFeatureOperation *op;
+        HostOperationOwner owner;
+        uint64_t id, generation, sent, deadline;
+        uint32_t epoch;
+    } audio_live;
+#endif
     uint64_t next_feature_activity;
     HostServices *services;
     MdAgent      *agent;
@@ -247,7 +255,7 @@ static bool host_send_permitted(HostCtx *ctx, uint32_t required_caps, uint32_t e
 /* client_mu held. Only this short enqueue/permit path borrows the stream
  * from a producer. The writer and serve loop own the actual I/O. */
 static void host_enqueue(HostCtx *ctx, uint8_t type, uint32_t required_caps,
-                         const void *data, size_t len, uint64_t tag, bool key) {
+                         const void *data, size_t len, uint64_t tag, uint64_t capture_ns, bool key) {
     HostWriter *w = &ctx->writer;
     bool video = type == MD_PKT_VIDEO_FRAME;
     uint32_t epoch = video ? (uint32_t)(tag >> 32) : ctx->control_epoch;
@@ -268,7 +276,7 @@ static void host_enqueue(HostCtx *ctx, uint8_t type, uint32_t required_caps,
     if (len) memcpy(owned, data, len);
     q->slots[(q->head + q->count) % q->capacity] = (HostSendPacket){
         .data = owned, .len = len, .type = type, .required_caps = required_caps,
-        .epoch = epoch, .geometry = (uint32_t)tag,
+        .epoch = epoch, .geometry = (uint32_t)tag, .capture_ns = capture_ns,
     };
     q->count++;
     q->bytes += len;
@@ -283,7 +291,7 @@ fail:
 
 static void host_enqueue_control(HostCtx *ctx, uint8_t type, uint32_t caps,
                                  const void *data, size_t len) {
-    host_enqueue(ctx, type, caps, data, len, 0, false);
+    host_enqueue(ctx, type, caps, data, len, 0, 0, false);
 }
 
 static MdHostGrantUpdate host_grant_update(HostCtx *ctx) {
@@ -387,6 +395,35 @@ static void *host_write_packets(void *arg) {
             host_pty_stream_terminal_dequeued(ctx->services->pty.instance, pkt.epoch,
                                               &ctx->feature_ops, pkt.feature.operation_id);
 #endif
+        uint8_t stamp[MD_FEATURE_HEADER_SIZE + 128];
+        size_t stamp_len = 0;
+        uint32_t stamp_seq = 0;
+#ifdef MD_HAVE_HOST_AUDIO
+        MdFeatureOperation *audio = ctx->audio_live.op;
+        bool live = audio && ctx->audio_live.epoch == ctx->control_epoch &&
+            (host_grant_update(ctx).grants.features & MD_FEATURE_AUDIO_LIVE) &&
+            host_audio_live_current(ctx->services->audio.instance,
+                                    ctx->audio_live.generation, ctx->audio_live.id);
+        if (pkt.type == MD_PKT_FEATURE && pkt.feature.feature == MD_WIRE_AUDIO_LIVE &&
+            pkt.feature.kind == MD_FEATURE_DATA) {
+            if (!live || pkt.feature.operation_id != audio->id) {
+                free(pkt.data);
+                continue;
+            }
+            ctx->audio_live.sent = pkt.feature.position + 1;
+        }
+        if (pkt.type == MD_PKT_VIDEO_FRAME && live && pkt.capture_ns &&
+            audio->flow[MD_FEATURE_HOST].cap) {
+            char body[128];
+            int n = snprintf(body, sizeof(body),
+                "{\"video_clock\":{\"sequence\":%u,\"capture_ns\":\"%llu\"}}",
+                ctx->pkt_seq + 1u, (unsigned long long)pkt.capture_ns);
+            MdFeatureFrame state = {.feature = MD_WIRE_AUDIO_LIVE, .kind = MD_FEATURE_STATE,
+                .operation_id = audio->id, .body = (const uint8_t *)body, .body_len = (size_t)n};
+            stamp_len = md_feature_encode(&state, stamp, sizeof(stamp));
+            if (stamp_len) stamp_seq = ctx->pkt_seq++;
+        }
+#endif
         uint32_t seq = ctx->pkt_seq++;
         if (pkt.type == MD_PKT_VIDEO_FRAME) {
             w->feature.audio_sent = w->feature.reliable_sent = false;
@@ -397,7 +434,9 @@ static void *host_write_packets(void *arg) {
             ctx->video_seq_end = seq + 1;
         }
         pthread_mutex_unlock(&ctx->client_mu);
-        int rc = md_stream_send_progress(client, pkt.type, seq, pkt.data, (uint32_t)pkt.len);
+        int rc = stamp_len ? md_stream_send_progress(client, MD_PKT_FEATURE, stamp_seq,
+                                                     stamp, (uint32_t)stamp_len) : 0;
+        if (!rc) rc = md_stream_send_progress(client, pkt.type, seq, pkt.data, (uint32_t)pkt.len);
         free(pkt.data);
         if (rc) {
             md_stream_close(client);
@@ -459,10 +498,20 @@ static void host_screenshot_detach(HostCtx *ctx) {
 }
 #endif
 
+#ifdef MD_HAVE_HOST_AUDIO
+static void host_audio_live_detach(HostCtx *ctx) {
+    host_audio_cancel(ctx->services->audio.instance, &ctx->audio_live.owner, ctx->audio_live.id);
+    memset(&ctx->audio_live, 0, sizeof(ctx->audio_live));
+}
+#endif
+
 /* client_mu held. Stop drops queued bytes before publishing terminal state. */
 static void host_retire_feature(HostCtx *ctx, MdFeatureOperation *op) {
 #ifdef MD_HAVE_SCREENSHOT
     if (ctx->screenshot.op == op) host_screenshot_detach(ctx);
+#endif
+#ifdef MD_HAVE_HOST_AUDIO
+    if (ctx->audio_live.op == op) host_audio_live_detach(ctx);
 #endif
     if (op->local_activity)
         host_services_op_finished(ctx->services,md_feature_grant(op->feature),op->local_activity,
@@ -532,7 +581,7 @@ static void on_encoded(const MdEncodedPacket *pkt, void *userdata) {
         return;
     }
 
-    host_enqueue(ctx, MD_PKT_VIDEO_FRAME, MD_CAP_VIDEO, pkt->data, pkt->size, pkt->tag, pkt->is_key);
+    host_enqueue(ctx, MD_PKT_VIDEO_FRAME, MD_CAP_VIDEO, pkt->data, pkt->size, pkt->tag, pkt->capture_ns, pkt->is_key);
     pthread_mutex_unlock(&ctx->client_mu);
 }
 
@@ -918,11 +967,12 @@ static void host_encode_frame(CaptureThread *ct, const HostCaptureFrame *capture
         fprintf(stderr, "host: quality applied cap=%ux%u bitrate=%u fps=%u frame=%ux%u\n",
             q.max_width, q.max_height, q.bitrate, q.fps, frame->width, frame->height);
     }
-    int ret = md_encoder_submit_tagged(ct->encoder, frame->data,
+    int ret = md_encoder_submit_stamped(ct->encoder, frame->data,
         /* Native sequence gaps are not codec time: FPS follows paced submits.
          * The opaque tag still identifies this captured frame's geometry. */
         frame->stride, capture_fmt_to_enc(frame->format), -1,
-        host_frame_tag(epoch,host_capture_sync_frame_tag(&ctx->sync)), on_encoded, ctx);
+        host_frame_tag(epoch,host_capture_sync_frame_tag(&ctx->sync)),
+        captured->frame.timestamp_ns, on_encoded, ctx);
     if (ret == 0) {
         pthread_mutex_lock(&ctx->client_mu);
         ctx->total_encode_us += (int64_t)((md_monotonic_ns() - start_ns) / 1000u);
@@ -1451,6 +1501,10 @@ static void host_screenshot_feature(HostCtx *, const MdFeatureFrame *, MdFeature
 static void host_handle_pty(HostCtx *, const MdFeatureFrame *, MdFeatureOperation *,
                             const cJSON *, MdFeatureAdmission);
 #endif
+#ifdef MD_HAVE_HOST_AUDIO
+static void host_audio_live_feature(HostCtx *, const MdFeatureFrame *, MdFeatureOperation *,
+                                    const cJSON *, MdFeatureAdmission);
+#endif
 static const HostFeatureHandler host_feature_handlers[MD_WIRE_FEATURE_END] = {
 #ifdef MD_HAVE_SCREENSHOT
     [MD_WIRE_SCREENSHOT] = host_screenshot_feature,
@@ -1458,9 +1512,10 @@ static const HostFeatureHandler host_feature_handlers[MD_WIRE_FEATURE_END] = {
 #ifdef HAVE_HOST_PTY
     [MD_WIRE_SHELL] = host_handle_pty,
 #endif
-#if !defined(MD_HAVE_SCREENSHOT) && !defined(HAVE_HOST_PTY)
-    [0] = NULL,
+#ifdef MD_HAVE_HOST_AUDIO
+    [MD_WIRE_AUDIO_LIVE] = host_audio_live_feature,
 #endif
+    [0] = NULL
 };
 
 /* client_mu held; unlike control, pressure on this queue is local. */
@@ -1501,6 +1556,94 @@ static void host_finish_feature(HostCtx *ctx, const MdFeatureFrame *state,
     host_enqueue_feature(ctx, state, ctx->control_epoch, MD_SEND_TERMINAL);
     host_retire_feature(ctx, op);
 }
+
+#ifdef MD_HAVE_HOST_AUDIO
+static void host_audio_live_finish(HostCtx *ctx, MdFeatureOperation *op, const char *body) {
+    md_feature_queue_cancel(&ctx->writer.feature, op->id);
+    MdFeatureFrame state = {.feature = MD_WIRE_AUDIO_LIVE, .kind = MD_FEATURE_STATE,
+        .operation_id = op->id, .body = (const uint8_t *)body, .body_len = strlen(body)};
+    host_finish_feature(ctx, &state, op);
+}
+
+static void host_audio_live_sink(void *data, const HostAudioPacket *packet) {
+    HostCtx *ctx = data;
+    pthread_mutex_lock(&ctx->client_mu);
+    MdFeatureOperation *op = ctx->audio_live.op;
+    if (op && packet->subscription == ctx->audio_live.id &&
+        host_audio_live_current(ctx->services->audio.instance, packet->generation, packet->subscription)) {
+        ctx->audio_live.generation = packet->generation;
+        MdFeatureFlow *flow = &op->flow[MD_FEATURE_HOST];
+        MdFeatureFlow next = *flow;
+        uint8_t body[MD_FEATURE_AUDIO_HEADER + HOST_AUDIO_PACKET_LIMIT];
+        uint64_t stamp = packet->capture_ns | (packet->discontinuity ? MD_FEATURE_AUDIO_RESET : 0);
+        for (unsigned i = 0; i < MD_FEATURE_AUDIO_HEADER; ++i) body[i] = (uint8_t)(stamp >> (8*i));
+        memcpy(body + MD_FEATURE_AUDIO_HEADER, packet->data, packet->size);
+        MdFeatureFrame frame = {.feature = MD_WIRE_AUDIO_LIVE, .kind = MD_FEATURE_DATA,
+            .operation_id = op->id, .position = flow->next, .body = body,
+            .body_len = MD_FEATURE_AUDIO_HEADER + packet->size};
+        if (md_feature_data(&next, true, frame.position, frame.body_len) &&
+            host_enqueue_feature(ctx, &frame, ctx->audio_live.epoch, MD_SEND_PROGRESS)) {
+            *flow = next;
+            ctx->audio_live.deadline = md_monotonic_ns() + UINT64_C(2000000000);
+        }
+    }
+    pthread_mutex_unlock(&ctx->client_mu);
+}
+
+static void host_audio_live_feature(HostCtx *ctx, const MdFeatureFrame *frame,
+                                   MdFeatureOperation *op, const cJSON *json,
+                                   MdFeatureAdmission admission) {
+    if (admission == MD_FEATURE_CANCELLED) {
+        if (ctx->audio_live.op && !ctx->audio_live.op->id) host_audio_live_detach(ctx);
+        return;
+    }
+    if (frame->kind != MD_FEATURE_START) {
+        if (frame->kind != MD_FEATURE_CREDIT || frame->position > ctx->audio_live.sent)
+            host_audio_live_finish(ctx, op, "{\"error\":\"flow_control\"}");
+        return;
+    }
+    HostAudio *source = ctx->services ? ctx->services->audio.instance : NULL;
+    const char *error = NULL;
+    if (!md_feature_json_fields(json, NULL, 0)) error = "{\"error\":\"invalid_args\"}";
+    else if (ctx->audio_live.op) error = "{\"error\":\"busy\"}";
+    else if (!source) error = "{\"error\":\"unavailable\"}";
+    else {
+        HostOperationOwner owner = {.kind = HOST_OWNER_VIEWER,
+            .generation = atomic_load(&ctx->services->generation)};
+        snprintf(owner.id.viewer.session, sizeof(owner.id.viewer.session), "%s", ctx->session->session_id);
+        snprintf(owner.id.viewer.peer, sizeof(owner.id.viewer.peer), "%.64s", ctx->session->peer_npub);
+        uint64_t id = 0;
+        HostAudioResult result = host_audio_live_begin(source, &owner,
+            host_grant_update(ctx).grants.features, 0, host_audio_live_sink, ctx, &id);
+        if (result != HOST_AUDIO_OK) error = "{\"error\":\"unavailable\"}";
+        else {
+            ctx->audio_live.op = op;
+            ctx->audio_live.owner = owner;
+            ctx->audio_live.id = id;
+            ctx->audio_live.epoch = ctx->control_epoch;
+            ctx->audio_live.deadline = md_monotonic_ns() + UINT64_C(2000000000);
+            static const uint8_t ready[] = "{\"status\":\"ready\"}";
+            MdFeatureFrame state = {.feature = MD_WIRE_AUDIO_LIVE, .kind = MD_FEATURE_STATE,
+                .operation_id = op->id, .body = ready, .body_len = sizeof(ready)-1};
+            if (host_enqueue_feature(ctx, &state, ctx->control_epoch, MD_SEND_ORDERED))
+                op->opened = true;
+            else error = "{\"error\":\"unavailable\"}";
+        }
+    }
+    if (error) host_audio_live_finish(ctx, op, error);
+}
+
+static void host_audio_live_pump(HostCtx *ctx) {
+    pthread_mutex_lock(&ctx->client_mu);
+    MdFeatureOperation *op = ctx->audio_live.op;
+    if (op && (!(host_grant_update(ctx).grants.features & MD_FEATURE_AUDIO_LIVE) ||
+        ctx->audio_live.epoch != ctx->control_epoch ||
+        !(host_audio_ready(ctx->services) & MD_FEATURE_AUDIO_LIVE) ||
+        md_monotonic_ns() >= ctx->audio_live.deadline))
+        host_audio_live_finish(ctx, op, "{\"error\":\"interrupted\"}");
+    pthread_mutex_unlock(&ctx->client_mu);
+}
+#endif
 
 #ifdef MD_HAVE_SCREENSHOT
 static bool host_screenshot_cancelled(void *data) {
@@ -1757,7 +1900,8 @@ static void host_handle_feature(HostCtx *ctx, const MdPacketHeader *hdr, const u
                                   atomic_load(&ctx->services->generation));
     if (result != MD_FEATURE_CLOSE && result != MD_FEATURE_DROP) {
         HostFeatureHandler handle = host_feature_handlers[frame.feature];
-        if (handle && (frame.feature == MD_WIRE_SHELL || result != MD_FEATURE_FLOW_ERROR)) {
+        if (handle && (frame.feature == MD_WIRE_SHELL ||
+                       result == MD_FEATURE_DISPATCH || result == MD_FEATURE_CANCELLED)) {
             /* The PTY slot owns status across both transports and cleanup. */
             if (ctx->services && frame.feature != MD_WIRE_SHELL && result == MD_FEATURE_DISPATCH &&
                 frame.kind == MD_FEATURE_START && op) {
@@ -3416,10 +3560,13 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
     ctx.next_feature_activity = atomic_load(&services.generation) & UINT64_C(0x3fffffffffffffff);
     services.stream_data = &ctx;
     services.stream_stop = host_stop_stream_feature;
-    /* Audio recording is MCP-only; viewer audio is not wired yet. */
+    /* Audio recording is MCP-only. */
     uint32_t offered_features = capability_policy.enabled &
-        ~(uint32_t)(MD_FEATURE_SHELL | MD_FEATURE_AUDIO_LIVE | MD_FEATURE_AUDIO_RECORD);
-    if (!do_capture) offered_features &= ~(uint32_t)MD_FEATURE_SCREENSHOT;
+        ~(uint32_t)(MD_FEATURE_SHELL | MD_FEATURE_AUDIO_RECORD);
+#ifndef MD_HAVE_HOST_AUDIO
+    offered_features &= ~(uint32_t)MD_FEATURE_AUDIO_LIVE;
+#endif
+    if (!do_capture) offered_features &= ~(uint32_t)(MD_FEATURE_SCREENSHOT | MD_FEATURE_AUDIO_LIVE);
 #ifndef MD_HAVE_SCREENSHOT
     offered_features &= ~(uint32_t)MD_FEATURE_SCREENSHOT;
 #endif
@@ -3855,6 +4002,10 @@ start_listener:
                 ctx.supported_caps,host_management_wake,&ctx);
             if (!management && management_socket) goto shutdown;
         }
+        if (!mcp_stdio && !(management && (managed || attended || capture_unattended))) {
+            atomic_fetch_or(&services.disarmed, MD_FEATURE_AUDIO_LIVE);
+            host_services_status_set(&services, MD_FEATURE_AUDIO_LIVE, HOST_FEATURE_DISABLED);
+        }
         if (services.policy->enabled & MD_FEATURE_SCREENSHOT) {
             if (!mcp_stdio && !(management && (managed || attended || capture_unattended))) {
                 /* Background HTTP cannot borrow an attended capture source
@@ -4055,6 +4206,9 @@ start_listener:
         while (host_running() && !atomic_load(&ctx.capture_failed) && md_stream_is_connected(client)) {
 #ifdef MD_HAVE_SCREENSHOT
             host_screenshot_pump(&ctx);
+#endif
+#ifdef MD_HAVE_HOST_AUDIO
+            host_audio_live_pump(&ctx);
 #endif
             host_expire_successor(&ctx);
             if (ctx.clipboard && !host_policy_permit(&ctx, MD_CAP_CLIPBOARD)) {
