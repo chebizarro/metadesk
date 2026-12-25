@@ -7,6 +7,20 @@
 extern "C" {
 #endif
 #define MD_CLIPBOARD_MAX_UTF8 65536u
+#define MD_CLIPBOARD_MAX_FILES 64u
+#define MD_CLIPBOARD_MAX_LOCAL_PATH 32767u
+typedef struct {
+    size_t count;
+    char *paths[MD_CLIPBOARD_MAX_FILES]; /* Native absolute paths, never wire data. */
+} MdClipboardFiles;
+typedef enum {
+    MD_CLIPBOARD_FILES_ERROR = -1,
+    MD_CLIPBOARD_FILES_OK,
+    MD_CLIPBOARD_FILES_EMPTY,
+    MD_CLIPBOARD_FILES_TOO_MANY,
+    MD_CLIPBOARD_FILES_UNAVAILABLE
+} MdClipboardFilesResult;
+void md_clipboard_files_clear(MdClipboardFiles *files);
 #define MD_CLIPBOARD_SEND 1u
 #define MD_CLIPBOARD_RECEIVE 2u
 #define MD_CLIPBOARD_BOTH 3u
@@ -19,6 +33,8 @@ typedef struct {
     int (*revision)(void *ctx, uint64_t *revision);
     int (*read)(void *ctx, char **text, size_t *size); /* 1=no text, -1=error/oversize */
     int (*write)(void *ctx, const uint8_t *text, size_t size);
+    MdClipboardFilesResult (*read_files)(void *ctx, MdClipboardFiles *files);
+    MdClipboardFilesResult (*write_files)(void *ctx, const MdClipboardFiles *files);
 } MdClipboardBackend;
 typedef struct MdClipboard MdClipboard;
 const MdClipboardBackend *md_clipboard_backend(void); /* NULL=unsupported */
@@ -31,6 +47,10 @@ MdClipboard *md_clipboard_create_with_backend(uint32_t granted_caps, uint8_t dir
  * Native revision checks run at the existing stream/UI cadence, not a relay timer. */
 int md_clipboard_poll(MdClipboard *c, char **text, size_t *size);
 int md_clipboard_receive(MdClipboard *c, const uint8_t *text, size_t size);
+/* Snapshots do not consume the text polling revision. Pass a fresh output
+ * list. These operations access the clipboard only in the granted direction. */
+MdClipboardFilesResult md_clipboard_read_files(MdClipboard *c, MdClipboardFiles *out);
+MdClipboardFilesResult md_clipboard_write_files(MdClipboard *c, const MdClipboardFiles *files);
 void md_clipboard_destroy(MdClipboard *c);
 #ifdef __cplusplus
 }

@@ -837,6 +837,7 @@ if host_os == 'darwin'
   core_sources += files('src/core/clipboard_macos.m', 'src/core/managed_launch_spawn_macos.c')
 elif host_os == 'windows'
   core_sources += files('src/core/clipboard_windows.c')
+  core_deps += cc.find_library('shell32', required : true)
 endif
 core_sources += platform_hal_sources
 

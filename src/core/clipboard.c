@@ -71,6 +71,38 @@ int md_clipboard_receive(MdClipboard *c,const uint8_t *text,size_t size) {
     free(c->received); c->received=copy; c->received_size=size;
     c->seen=false; return 0;
 }
+void md_clipboard_files_clear(MdClipboardFiles *files) {
+    if (!files) return;
+    for (size_t i = 0; i < MD_CLIPBOARD_MAX_FILES; ++i) free(files->paths[i]);
+    *files = (MdClipboardFiles){0};
+}
+
+MdClipboardFilesResult md_clipboard_read_files(MdClipboard *c, MdClipboardFiles *out) {
+    if (!out) return MD_CLIPBOARD_FILES_ERROR;
+    *out = (MdClipboardFiles){0};
+    if (!c || !(c->directions & MD_CLIPBOARD_SEND) || !c->backend->read_files)
+        return MD_CLIPBOARD_FILES_UNAVAILABLE;
+    MdClipboardFilesResult result = c->backend->read_files(c->ctx, out);
+    if (result != MD_CLIPBOARD_FILES_OK) md_clipboard_files_clear(out);
+    return result;
+}
+
+MdClipboardFilesResult md_clipboard_write_files(MdClipboard *c, const MdClipboardFiles *files) {
+    if (!c || !(c->directions & MD_CLIPBOARD_RECEIVE) || !c->backend->write_files)
+        return MD_CLIPBOARD_FILES_UNAVAILABLE;
+    if (!files || !files->count) return MD_CLIPBOARD_FILES_EMPTY;
+    if (files->count > MD_CLIPBOARD_MAX_FILES) return MD_CLIPBOARD_FILES_TOO_MANY;
+    for (size_t i = 0; i < files->count; ++i) {
+        const char *path = files->paths[i];
+        if (!path) return MD_CLIPBOARD_FILES_ERROR;
+        size_t n = strnlen(path, MD_CLIPBOARD_MAX_LOCAL_PATH + 1);
+        if (!n || n > MD_CLIPBOARD_MAX_LOCAL_PATH ||
+            !md_clipboard_text_valid((const uint8_t *)path, n))
+            return MD_CLIPBOARD_FILES_ERROR;
+    }
+    return c->backend->write_files(c->ctx, files);
+}
+
 void md_clipboard_destroy(MdClipboard *c) { if (c) free(c->received); free(c); }
 #ifdef __linux__
 const MdClipboardBackend *md_clipboard_backend(void) { return NULL; }
