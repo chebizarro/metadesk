@@ -33,7 +33,7 @@ The codebase is cross-platform from day one. Platform-specific functionality (sc
 
 - A general-purpose VPN (FIPS handles that layer)
 - A replacement for FIPS itself (metadesk runs on top of the FIPS TUN interface and control socket)
-- A vision-model computer use system (the native accessibility tree is the agent interface; MCP screenshot capture is not yet available)
+- A vision-model computer use system (the native accessibility tree is the primary agent interface; authorized MCP callers can separately collect screenshots)
 
 ### 1.3 Non-Goals
 
@@ -1003,7 +1003,7 @@ grant handshake or tree shapes; older clients may ignore it.
 |---|---|---|
 | Full tree | GTK4, Qt, Electron, web browsers, most native apps | a11y tree only — no screenshots needed |
 | Partial tree | Some Java apps, legacy toolkits, complex custom widgets | Available tree nodes only |
-| No tree | Games, custom GPU UIs, fully custom-rendered apps | No agent tree or screenshot fallback |
+| No tree | Games, custom GPU UIs, fully custom-rendered apps | No agent tree; separately authorized MCP screenshots may still work |
 
 ### 10.4 MCP Interface (Model Context Protocol)
 
@@ -1013,10 +1013,11 @@ In addition to the binary packet protocol (§3.1), metadesk provides an MCP serv
 - `metadesk-host --mcp` — stdio transport (newline-delimited JSON on stdin/stdout)
 - `metadesk-host --mcp-http [PORT]` — HTTP+SSE on port 7710 (Phase 2)
 
-The former `metadesk_screenshot` action tool is not exposed; calls return
-`Unknown tool`. Use tree tools for accessibility text.
+MCP screenshot operations are separate from input actions and require an armed
+source and explicit feature authority. See the [screenshot tool contract](AGENT_API.md#screenshots).
+Use tree tools for accessibility text.
 
-**Tools exposed** (13 total): eight action tools (§3.2), plus fresh-snapshot reads:
+**Base tools** (up to 13): eight input action tools (§3.2), plus fresh-snapshot reads:
 - `metadesk_find(role?, label_contains?, state?, limit=50, format=compact|json)` — flat matches; case-insensitive exact role/state and substring label filters.
 - `metadesk_subtree(id, depth=2, format=compact|json)` — depth-bounded subtree (0 includes only the root).
 - `metadesk_node(id)` — JSON node detail with states, bounds and child count.

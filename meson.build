@@ -958,10 +958,20 @@ host_includes = [core_inc]
 host_c_args = []
 host_deps = [dep_metadesk] + dep_oh_fetch
 dep_png = dependency('libpng', required : get_option('screenshot'))
+screenshot_host_sources = []
+screenshot_host_args = []
+screenshot_host_deps = []
 if dep_png.found()
-  host_sources += files('src/host/host_screenshot.c')
-  host_deps += [dep_png]
+  screenshot_host_sources = files('src/host/host_screenshot.c', 'src/host/screenshot_service.c')
+  screenshot_host_args = ['-DMD_HAVE_SCREENSHOT']
+  screenshot_host_deps = [dep_png]
 endif
+host_sources += screenshot_host_sources
+host_c_args += screenshot_host_args
+host_deps += screenshot_host_deps
+
+screenshot_fixture_sources = files('tests/screenshot_capture_fixture.c', 'src/core/capture.c',
+  'src/host/capture_owner.c') + screenshot_host_sources
 
 # Headless host access administration (md-pss).
 host_sources += files('src/host/access_cli.c')
@@ -1013,13 +1023,22 @@ if host_os == 'linux' or host_os == 'darwin'
       args : [files('tests/test_access_cli.py'), metadesk_host, access_signer_fixture, '--migration-only'],
       timeout : 120)
     # md-ah9.14/md-ah9.3: real mcp-proxy <-> NIP-98 MCP HTTP + live host allowlist.
-    mcp_proxy_host_fixture = executable('mcp_proxy_host_fixture',
-      files('tests/mcp_proxy_host_fixture.c', 'src/host/mcp_nostr_acl.c'),
+    proxy_fixture_sources = files('tests/mcp_proxy_host_fixture.c', 'src/host/mcp_nostr_acl.c')
+    proxy_fixture_deps = [dep_metadesk]
+    proxy_fixture_args = []
+    proxy_test_args = []
+    if dep_png.found()
+      proxy_fixture_sources += screenshot_fixture_sources
+      proxy_fixture_deps += screenshot_host_deps
+      proxy_fixture_args += screenshot_host_args + ['-UMD_HAVE_PORTAL_INPUT']
+      proxy_test_args += ['--screenshot']
+    endif
+    mcp_proxy_host_fixture = executable('mcp_proxy_host_fixture', proxy_fixture_sources,
       include_directories : [core_inc, include_directories('src/host')],
-      dependencies : [dep_metadesk])
+      dependencies : proxy_fixture_deps, c_args : proxy_fixture_args)
     test('mcp-proxy NIP-98 e2e private relay', accounts_python,
       args : [files('tests/test_mcp_proxy.py'), metadesk_host, mcp_proxy_host_fixture,
-              access_signer_fixture],
+              access_signer_fixture] + proxy_test_args,
       timeout : 120)
   endif
 endif
@@ -1305,6 +1324,12 @@ if dep_png.found()
     dependencies : [dep_threads, dep_png],
   )
   test('checked crop and bounded screenshot PNG', test_screenshot)
+  test_mcp_screenshot = executable('test_mcp_screenshot',
+    files('tests/test_mcp_screenshot.c') + screenshot_fixture_sources,
+    include_directories : [core_inc, include_directories('src/host')],
+    c_args : ['-UMD_HAVE_PORTAL_INPUT'],
+    dependencies : [dep_metadesk, dep_png])
+  test('MCP screenshot adapter', test_mcp_screenshot, timeout : 15)
 endif
 
 test_stream = executable('test_stream',
@@ -1487,9 +1512,10 @@ endif
 
 host_binding_sources = files('tests/test_host_binding.c', 'src/core/encode_openh264_fetch.c',
   'src/host/mcp_nostr_acl.c', 'src/host/mcp_proxy.c', 'src/host/capture_sync.c',
-  'src/host/lifecycle.c', 'src/host/capture_cli.c', 'src/host/mcp_capture.c')
+  'src/host/lifecycle.c', 'src/host/capture_cli.c', 'src/host/mcp_capture.c') + screenshot_host_sources
+host_binding_deps = [dep_metadesk] + dep_oh_fetch + screenshot_host_deps
 test_host_binding = executable('test_host_binding', host_binding_sources,
-  dependencies : [dep_metadesk] + dep_oh_fetch)
+  c_args : screenshot_host_args, dependencies : host_binding_deps)
 test('host_binding', test_host_binding, timeout : 30)
 if host_os != 'windows'
   test_host_announcement = executable('test_host_announcement', 'tests/test_host_announcement.c',
@@ -1501,7 +1527,7 @@ if host_os != 'windows'
   # Only this fixture binary can use automated literal-loopback WS routes.
   test_host_inbox = executable('test_host_inbox', host_binding_sources +
     files('src/core/nostr.c', 'src/core/relay_plan.c'),
-    c_args : ['-DMD_TEST_INBOX_LOOPBACK'], dependencies : [dep_metadesk] + dep_oh_fetch)
+    c_args : ['-DMD_TEST_INBOX_LOOPBACK'] + screenshot_host_args, dependencies : host_binding_deps)
   test('host disjoint NIP-17 inbox reply', find_program('python3'),
     args : [files('tests/inbox_reply_fixture.py'), test_host_inbox], timeout : 50)
 endif

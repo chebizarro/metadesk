@@ -36,6 +36,9 @@
 #include "signer.h"
 #include "mcp_bridge.h"
 #include "mcp_capture.h"
+#ifdef MD_HAVE_SCREENSHOT
+#include "screenshot_service.h"
+#endif
 #include "mcp_http.h"
 #include "bitrate_ctrl.h"
 #include "session_log.h"
@@ -1726,6 +1729,13 @@ static int host_check_fips_daemon(const char *socket_path, uint32_t timeout_ms) 
 
 /* ── MCP lifecycle ───────────────────────────────────────────── */
 
+#ifdef MD_HAVE_SCREENSHOT
+static void screenshot_source_lost(void *data)
+{
+    md_mcp_context_invalidate(data, MD_FEATURE_SCREENSHOT);
+}
+#endif
+
 static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
                         bool auto_accessibility,
                         const char *bind_addr, bool no_input,
@@ -1744,7 +1754,13 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     MdInput *input = NULL;
     MdMcpBridge *bridge = NULL;
     HostMcpAcl *acl = NULL;
+#ifdef MD_HAVE_SCREENSHOT
     HostMcpCapture capture = {0};
+    HostScreenshotService *screenshot = NULL;
+#else
+    (void)capture_allowed;
+    (void)capture_config;
+#endif
     if (!md_a11y_is_connected(a11y)) {
         fprintf(stderr, "host[mcp]: accessibility backend unavailable\n");
         goto cleanup;
@@ -1763,16 +1779,28 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     }
     /* Local startup only, before any transport can admit a caller. Capture
      * is optional: failure never changes accessibility or input status. */
+#ifdef MD_HAVE_SCREENSHOT
     int capture_status = host_mcp_capture_arm(&capture, capture_allowed, policy->enabled,
                                                capture_config);
     if (capture_status == MD_CAPTURE_INTERACTION_REQUIRED)
         fprintf(stderr, "host[mcp]: capture needs_interaction; screenshot unavailable\n");
     else if (capture_status != 0)
         fprintf(stderr, "host[mcp]: optional capture unavailable (%d)\n", capture_status);
+    screenshot = host_screenshot_service_create(capture.owner);
+    if (capture.owner && !screenshot) {
+        fprintf(stderr, "host[mcp]: screenshot service unavailable\n");
+        host_mcp_capture_stop(&capture);
+        host_capture_owner_destroy(capture.owner);
+        capture.owner = NULL;
+    }
+#endif
 
     MdMcpBridgeConfig cfg = {
         .a11y = a11y,
-        .host_services = capture.owner, /* Borrowed for snapshot access only. */
+#ifdef MD_HAVE_SCREENSHOT
+        .host_providers = &host_screenshot_providers,
+        .host_provider_context = screenshot,
+#endif
         .input = input,
         .tree_format = tree_format,
         .desktop_access = desktop.status,
@@ -1806,7 +1834,11 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         goto cleanup;
     }
 
-    host_mcp_acl_set_context(acl, md_mcp_server_context(md_mcp_bridge_get_server(bridge)));
+    MdMcpContext *context = md_mcp_server_context(md_mcp_bridge_get_server(bridge));
+    host_mcp_acl_set_context(acl, context);
+#ifdef MD_HAVE_SCREENSHOT
+    host_mcp_capture_watch_loss(&capture, screenshot_source_lost, context);
+#endif
     fprintf(stderr, "host[mcp]: serving on %s\n", stdio_mode ? "stdio" : "HTTP");
     rc = md_mcp_bridge_run_supervised(bridge) < 0 ? 1 : 0;
 
@@ -1814,9 +1846,14 @@ cleanup:
     md_mcp_bridge_shutdown(bridge);
     md_mcp_server_quiesce(md_mcp_bridge_get_server(bridge));
     host_mcp_acl_set_context(acl, NULL);
+#ifdef MD_HAVE_SCREENSHOT
     host_mcp_capture_stop(&capture);
+#endif
     md_mcp_bridge_destroy(bridge);
+#ifdef MD_HAVE_SCREENSHOT
+    host_screenshot_service_destroy(screenshot);
     host_capture_owner_destroy(capture.owner);
+#endif
     md_desktop_access_update(&desktop, 0);
     host_mcp_acl_stop(acl);
     if (input) md_input_destroy(input);

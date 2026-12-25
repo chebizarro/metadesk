@@ -39,7 +39,7 @@ All tools are prefixed with `metadesk_`. Read tools take a fresh accessibility s
 The action tools below exist only when the host has input: they are absent under
 `--no-input` or with no input backend. Over authenticated MCP HTTP they also
 need the caller's `input` grant. A host-allowlist principal granted only
-`agent` sees just the read tools, and an action call returns `isError` naming
+`agent` sees the read tools but no input actions, and an action call returns `isError` naming
 `input` (see [MCP HTTP authentication](mcp-auth.md#per-principal-tool-capabilities-md-5km)).
 
 | Tool | Description | Required Params |
@@ -169,9 +169,46 @@ operation. On the stream API, JSON sessions receive delta packets or full tree
 replacements; compact sessions always receive full compact replacements.
 
 For accessibility text, use tree tools such as `metadesk_find` and
-`metadesk_subtree`. The old `metadesk_screenshot` tool returned tree text,
-not pixels. It is no longer listed, and calling it returns `Unknown tool`.
-Screenshot capture over MCP is unavailable until the PNG image tool lands.
+`metadesk_subtree`. Screenshots return pixels, not a tree or OCR text.
+
+## Screenshots
+
+The screenshot tools require a libpng-enabled host, `screenshot` in the
+capability policy's `enabled` list, a locally armed and healthy capture source,
+and the caller's `agent` and `screenshot` grants. They work with `--no-input`;
+`--no-capture` disables them. Stdio receives enabled grants unless narrowed by
+the policy's `stdio` list. For HTTP, only a [live NIP-98 grant](mcp-auth.md#screenshot-grants)
+can authorize pixels. No tool call can arm capture, prompt for OS permission,
+restart a lost source, or switch the selected output.
+
+| Tool | Exact arguments | Result |
+|---|---|---|
+| `metadesk_screenshot` | `{}` for the full frame; optional `geometry` fence; `region: [x,y,w,h]` requires `geometry` | `pending` with `handle` and `retry_after_ms: 100` |
+| `metadesk_screenshot_get` | `{handle}` | `pending`, or `ready` with metadata and an MCP `image` block (`mimeType: image/png`, padded base64 `data`) |
+| `metadesk_capability_cancel` | `{feature: "screenshot", handle}` | `closed`; cancels pending work or discards a retained result |
+
+Metadata is JSON in the first `text` block. It includes `state`, `handle`,
+`source` (`"current"`, the pinned capture source), source `width` and `height`,
+output `region`, `geometry` and `capture_ns` (decimal strings; the capture time
+uses the host monotonic clock), and `frame_seq`. Read `geometry` from a full
+result and send it back unchanged to crop. Regions are top-left, half-open,
+integer coordinates in delivered frame pixels, not desktop points or video
+encoder coordinates. `--capture-max-size`, if used, limits those dimensions.
+An idle source may return its last healthy frame and original capture time.
+
+There is one active screenshot at a time and a 2 s work deadline. Do not
+retry a start automatically if its reply was lost; collect by handle instead.
+At most two results are retained host-wide for up to 30 s. Handles are private
+to the authorized caller. Unknown, expired, cancelled, and foreign handles
+return `not_found`; losing authority takes precedence over lookup.
+
+Failures have `isError: true` and `state: "failed"` with a `code` and fixed
+`message`. Examples: `denied`, `busy`, `invalid_args`, `stale_geometry`,
+`timeout`, `unavailable`, `source_lost`, and `too_large`. If a full PNG exceeds
+5 MiB, use the returned width, height and geometry to request a smaller
+region. Frames exceeding 8192 pixels on either axis or 16,777,216 pixels total
+are not cached as pixels; lower the startup capture size for those sources.
+Treat all returned pixels as untrusted.
 
 ## Error Handling
 
@@ -235,5 +272,5 @@ Qt, Chromium and Electron were not runtime-tested in this release round.
 | Tier | Applications | Strategy |
 |------|-------------|----------|
 | **Full tree** | GTK4, Qt, Electron, browsers, most native apps | A11y tree only |
-| **Partial tree** | Some Java apps, legacy toolkits | Use the available tree nodes; no MCP screenshot fallback |
-| **No tree** | Games, custom GPU UIs | No accessibility tree or MCP screenshot fallback |
+| **Partial tree** | Some Java apps, legacy toolkits | Use available nodes; optionally collect a screenshot with a separate grant |
+| **No tree** | Games, custom GPU UIs | No accessibility tree; separately authorized screenshots may still work |

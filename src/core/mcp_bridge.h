@@ -77,8 +77,6 @@ typedef struct {
     /* Its change feed; see MdMcpHttpConfig.nip98_grant_watch. */
     int         (*http_nip98_grant_watch)(void *userdata, void (*on_change)(void *),
                                           void *on_change_ud);
-    /* Optional borrowed host provider; must outlive bridge destruction. */
-    void         *host_services;
 } MdMcpBridgeConfig;
 
 /* Create the full MCP bridge: MdSession + MdAgent + MdMcpServer +

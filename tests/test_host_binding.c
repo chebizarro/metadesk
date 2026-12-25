@@ -149,7 +149,12 @@ int test_host_mcp_run(MdMcpBridge *bridge) {
                            "\"params\":{\"uri\":\"metadesk://ui-tree\"}}";
     MD_CHECK(md_mcp_server_handle_message_with_sink(server, request, sizeof(request) - 1,
                                                     mcp_fixture_response, &read_ok) == 0);
-    MD_CHECK(mcp_capture_attempted && read_ok && mcp_tree_reads == 1);
+#ifdef MD_HAVE_SCREENSHOT
+    MD_CHECK(mcp_capture_attempted);
+#else
+    MD_CHECK(!mcp_capture_attempted);
+#endif
+    MD_CHECK(read_ok && mcp_tree_reads == 1);
     return 0;
 }
 

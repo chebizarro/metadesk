@@ -544,6 +544,105 @@ static void desktop_metadata(cJSON *result, void *userdata) {
 
 /* ── Registration ────────────────────────────────────────────── */
 
+static MdMcpOutcome screenshot_start(const MdMcpCaller *caller, const cJSON *args, void *data)
+{
+    const MdMcpToolCtx *ctx = data;
+    const cJSON *geometry = cJSON_GetObjectItemCaseSensitive(args, "geometry");
+    const cJSON *region = cJSON_GetObjectItemCaseSensitive(args, "region");
+    MdMcpOutcome invalid = { .code = MD_MCP_INVALID_ARGS };
+    uint64_t generation = 0;
+    if (geometry) {
+        const char *p = cJSON_GetStringValue(geometry);
+        if (!p || *p < '1' || *p > '9') return invalid;
+        for (; *p; ++p) {
+            if (*p < '0' || *p > '9' || generation > (UINT64_MAX - (*p - '0')) / 10)
+                return invalid;
+            generation = generation * 10 + (*p - '0');
+        }
+    }
+    uint32_t rect[4];
+    if (region) {
+        if (!generation || !cJSON_IsArray(region) || cJSON_GetArraySize(region) != 4)
+            return invalid;
+        for (int i = 0; i < 4; ++i) {
+            const cJSON *item = cJSON_GetArrayItem(region, i);
+            double n = cJSON_GetNumberValue(item);
+            if (!cJSON_IsNumber(item) || !(n >= (i >= 2 ? 1 : 0) && n <= UINT32_MAX) ||
+                (double)(uint32_t)n != n) return invalid;
+            rect[i] = (uint32_t)n;
+        }
+    }
+    return ctx->host_providers->screenshot_start(ctx->host_provider_context, caller,
+                                                 region ? rect : NULL, generation);
+}
+
+static MdMcpOutcome screenshot_get(const MdMcpCaller *caller, const cJSON *args, void *data)
+{
+    (void)data;
+    return md_mcp_operation_take(caller,
+        cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, "handle")));
+}
+
+static MdMcpOutcome capability_cancel(const MdMcpCaller *caller, const cJSON *args, void *data)
+{
+    (void)data;
+    const char *feature = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, "feature"));
+    if (!feature || strcmp(feature, "screenshot"))
+        return (MdMcpOutcome){ .code = MD_MCP_INVALID_ARGS };
+    return md_mcp_operation_cancel(caller,
+        cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, "handle")));
+}
+
+int md_mcp_register_screenshot_tools(MdMcpServer *server, MdMcpToolCtx *ctx)
+{
+    if (!md_mcp_server_context(server) || !ctx->host_providers ||
+        !ctx->host_providers->screenshot_start) return 0;
+    static const char *const start_keys[] = { "region", "geometry" };
+    static const char *const get_keys[] = { "handle" };
+    static const char *const cancel_keys[] = { "handle", "feature" };
+#define HANDLE_SCHEMA "\"handle\":{\"type\":\"string\",\"pattern\":\"^[0-9a-f]{32}$\"}"
+    static const struct {
+        const char *name, *description, *schema;
+        MdMcpOutcome (*handler)(const MdMcpCaller *, const cJSON *, void *);
+        const char *const *keys;
+        size_t required, count;
+    } tools[] = {
+        { "metadesk_screenshot", "Start one screenshot of the armed source. Do not automatically retry.",
+          "{\"type\":\"object\",\"additionalProperties\":false,"
+          "\"dependentRequired\":{\"region\":[\"geometry\"]},\"properties\":{"
+          "\"region\":{\"type\":\"array\",\"minItems\":4,\"maxItems\":4,\"items\":false,"
+          "\"prefixItems\":[{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},"
+          "{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},"
+          "{\"type\":\"integer\",\"minimum\":1,\"maximum\":4294967295},"
+          "{\"type\":\"integer\",\"minimum\":1,\"maximum\":4294967295}]},"
+          "\"geometry\":{\"type\":\"string\",\"pattern\":\"^[1-9][0-9]{0,19}$\"}}}",
+          screenshot_start, start_keys, 0, 2 },
+        { "metadesk_screenshot_get", "Collect a screenshot as image/png.",
+          "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"handle\"],"
+          "\"properties\":{" HANDLE_SCHEMA "}}", screenshot_get, get_keys, 1, 1 },
+        { "metadesk_capability_cancel", "Cancel a screenshot or discard its retained result.",
+          "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"handle\",\"feature\"],"
+          "\"properties\":{" HANDLE_SCHEMA ",\"feature\":{\"const\":\"screenshot\"}}}",
+          capability_cancel, cancel_keys, 2, 2 },
+    };
+#undef HANDLE_SCHEMA
+    for (size_t i = 0; i < sizeof(tools) / sizeof(*tools); ++i) {
+        MdMcpTool tool = {
+            .name = tools[i].name, .description = tools[i].description,
+            .input_schema = cJSON_Parse(tools[i].schema), .contextual = tools[i].handler,
+            .required_caps = MD_CAP_AGENT, .required_feature = MD_FEATURE_SCREENSHOT,
+            .userdata = ctx, .argument_keys = tools[i].keys,
+            .required_arguments = tools[i].required, .argument_count = tools[i].count,
+        };
+        if (!tool.input_schema || md_mcp_server_register_tool(server, &tool)) {
+            cJSON_Delete(tool.input_schema);
+            while (i) md_mcp_server_unregister_tool(server, tools[--i].name);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int md_mcp_register_tools(MdMcpServer *server, MdMcpToolCtx *tool_ctx)
 {
     if (!server || !tool_ctx) return -1;

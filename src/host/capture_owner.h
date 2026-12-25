@@ -22,6 +22,9 @@ enum { HOST_CAPTURE_UNUSABLE_FRAME = -6, HOST_CAPTURE_REVOKED = -7 };
  * (e.g. pthread_create), only the worker may use the lifecycle/view functions
  * until it has joined. The owner never takes an encoder or a client lock. */
 HostCaptureOwner *host_capture_owner_create(const MdCaptureConfig *config);
+/* Screenshot-only owner: bounds its CPU cache; oversized frames retain
+ * geometry only so the adapter can report too_large. */
+HostCaptureOwner *host_capture_owner_create_bounded(const MdCaptureConfig *config);
 int host_capture_owner_arm(HostCaptureOwner *owner, uint32_t timeout_ms,
                            HostCaptureFrame *first);
 void host_capture_owner_stop(HostCaptureOwner *owner);
@@ -40,6 +43,19 @@ bool host_capture_owner_cached(const HostCaptureOwner *owner, HostCaptureFrame *
  * On success the caller owns out->frame.data and must free it. */
 bool host_capture_owner_snapshot(HostCaptureOwner *owner, uint64_t expected_generation,
                                  HostCaptureFrame *out);
+
+/* Nonblocking projection: 0 means no healthy frame. */
+uint64_t host_capture_owner_generation(const HostCaptureOwner *owner);
+
+typedef enum {
+    HOST_CAPTURE_SNAPSHOT_OK, HOST_CAPTURE_SNAPSHOT_LOST,
+    HOST_CAPTURE_SNAPSHOT_STALE, HOST_CAPTURE_SNAPSHOT_TOO_LARGE,
+    HOST_CAPTURE_SNAPSHOT_UNAVAILABLE,
+} HostCaptureSnapshotStatus;
+/* Like snapshot(), but reports the reason and bounds the copy even for a
+ * stream owner. TOO_LARGE returns only same-frame metadata (no pixel data). */
+HostCaptureSnapshotStatus host_capture_owner_screenshot(HostCaptureOwner *owner,
+    uint64_t expected_generation, HostCaptureFrame *out);
 
 /* Stage on the owning thread. Arm the candidate before committing it.
  * Swap is memory-only: it advances the live generation, publishes the new

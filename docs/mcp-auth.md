@@ -85,6 +85,19 @@ a grant, and malformed or duplicate records deny.
   or `host[mcp]: host allowlist refused by every relay (ws://relay.example: restricted: not allowed); host-allowlist NIP-98 requests are refused (401) and their SSE streams closed until a relay delivers it`.
   The line is written after the SSE streams have been notified for that version.
 
+## Screenshot grants
+
+An HTTP caller can list, start, collect, or cancel screenshots only if it
+is authenticated through the **live host allowlist**, with both `agent`
+and the separate `screenshot` feature grant (`["metadesk-features", <pubkey>,
+"v1:screenshot"]`). The host policy must enable `screenshot` and the owner
+must have armed a healthy local source. Bearer, static-npub, and unauthenticated
+loopback callers cannot use these tools even when they have all legacy grants.
+Static authorization is checked first, so do not put a screenshot principal
+in the static set too. Grant revocation invalidates pending operations and
+retained results; a re-grant does not revive them. See the
+[screenshot tool contract](AGENT_API.md#screenshots).
+
 ## Per-principal tool capabilities (md-5km)
 
 Admission is not the whole story: each request also carries its principal's
