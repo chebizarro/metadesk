@@ -3807,6 +3807,10 @@ static void test_audio_live_stream(void) {
     md_host_access_destroy(&access);
     pthread_mutex_destroy(&ctx.client_mu);
 }
+
+#if defined(MD_HAVE_CLIENT_AUDIO) && !defined(_WIN32)
+#include "audio_av_route.c"
+#endif
 #endif
 
 static void test_encoder_epoch(void) {
@@ -4075,6 +4079,9 @@ int main(int argc, char **argv) {
 #endif
 #ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
+#endif
+#if defined(MD_HAVE_HOST_AUDIO) && defined(MD_HAVE_CLIENT_AUDIO) && !defined(_WIN32)
+    if (argc == 2 && !strcmp(argv[1], "--audio-av-route")) return test_audio_av_route();
 #endif
     if (argc == 3 && !strcmp(argv[1], "--slow-host")) {
         test_slow_host((MdSocket)atoi(argv[2]));

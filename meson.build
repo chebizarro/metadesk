@@ -1074,6 +1074,8 @@ if audio_found
       files('tests/test_audio_wasapi.cpp', 'src/host/audio_wasapi.cpp'),
       include_directories : include_directories('src/host'), dependencies : wasapi_deps)
     test('WASAPI packet PCM', test_wasapi)
+    # Plays a tone on the default render endpoint; skips unless MD_TEST_WASAPI_LIVE=1.
+    test('WASAPI live loopback (opt-in)', test_wasapi, args : ['--live'], timeout : 60)
   endif
   host_sources += audio_sources
   host_deps += audio_deps
@@ -1534,6 +1536,11 @@ if audio_found
     c_args : audio_args + audio_native_test_args + ['-UMD_HAVE_PORTAL_INPUT', '-DMD_AUDIO_TEST'],
     dependencies : audio_deps + audio_native_test_deps + [dep_metadesk, dep_threads, dependency('openssl'), dep_cjson])
   test('host audio PCM, Opus and clip service', test_host_audio)
+  if host_os == 'linux' and dep_audio_pipewire.found()
+    # Private daemon, session manager and bus; skips (77) without the binaries.
+    test('PipeWire live sink capture (private daemon)', find_program('python3'),
+      args : ['-B', files('tests/pipewire_live.py'), test_host_audio], timeout : 150)
+  endif
 endif
 
 if dep_png.found()
@@ -1783,9 +1790,19 @@ if audio_found
   host_binding_deps += audio_deps
   host_binding_args += audio_args
 endif
+host_binding_av_route = audio_found and client_audio_sources.length() > 0 and host_os != 'windows'
+if host_binding_av_route
+  host_binding_sources += client_audio_sources
+  host_binding_deps += [dep_sdl2] + client_audio_deps
+  host_binding_args += client_audio_args
+endif
 test_host_binding = executable('test_host_binding', host_binding_sources,
   c_args : host_binding_args + ['-DHOST_FILES_TEST'], dependencies : host_binding_deps)
 test('host_binding', test_host_binding, timeout : 30)
+if host_binding_av_route
+  test('live audio and A/V playout over a shaped real route', test_host_binding,
+    args : ['--audio-av-route'], timeout : 90)
+endif
 if host_os != 'windows'
   test('clipboard files real stream loopback', test_host_binding, args : ['--clipboard-files'], timeout : 30)
   test('viewer file transfer real stream loopback', test_host_binding, args : ['--viewer-files'], timeout : 30)
@@ -2153,3 +2170,6 @@ endif
 
 test('PipeWire sink capture state machine', executable('test_audio_pipewire_state',
   'tests/test_audio_pipewire_state.c', include_directories : include_directories('src/host')))
+test('stream audio offer by launch mode', executable('test_host_audio_offer',
+  'tests/test_host_audio_offer.c', include_directories : [core_inc, include_directories('src/host')],
+  dependencies : dep_cjson))

@@ -1,0 +1,641 @@
+/* Real-route live audio and A/V playout measurement (md-72z1.24, plan §5
+ * phase 4). Included by test_host_binding.c, which compiles the real host.
+ *
+ * Path: injected PCM with frequency-coded click markers → HostAudio (real
+ * normalization and libopus encoder) → host writer lane (real feature frames,
+ * credits and video_clock stamps) → md_stream over loopback TCP through a
+ * shaping relay (delay, jitter, bottleneck rate and buffer, outages) →
+ * md_stream_recv → md_audio_playback (real jitter buffer, Opus decoder, PLC)
+ * → SDL queue → SDL "disk" audio driver, whose output file is the audible
+ * signal. Video frames carry capture stamps paired by the host writer, and
+ * presentation follows the client's on_decoded/present_held_video with the
+ * product's md_audio_video_schedule. Video codec time is not modelled.
+ *
+ * Capture→playout latency is when each marker reaches the SDL output (from
+ * the output file's growth) minus its capture time, including the 20 ms
+ * packetization of a real capture device. A/V skew is the capture time
+ * audible when a frame is presented minus that frame's capture time. SDL
+ * consumes in real time, so real time is essential here: the source and the
+ * relay run on the monotonic clock with absolute deadlines, and every wait
+ * is on a socket or condition variable, never a sleep. Resolution is about
+ * one SDL period (±11 ms). The disk driver paces itself with sleeps and runs
+ * several percent off real time on a loaded machine; like a real device's
+ * clock drift, playout must absorb that, and the measured rate is printed. */
+#include "../src/client/audio_playback.h"
+
+#include <fcntl.h>
+#include <limits.h>
+#include <math.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+
+#define ROUTE_MS UINT64_C(1000000)
+#define ROUTE_BLOCK_NS (20 * ROUTE_MS)
+#define ROUTE_MARKER_EVERY 5u /* one marker block per 100 ms */
+#define ROUTE_BURST 720u      /* 15 ms tone burst at the start of a marker block */
+#define ROUTE_WINDOW 672u     /* frequency window inside the burst */
+#define ROUTE_FRAME_NS UINT64_C(33333333)
+#define ROUTE_MAX 4096u
+#define ROUTE_WARMUP_NS (500 * ROUTE_MS)
+
+static const double route_tones[8] = {600, 900, 1350, 2025, 3038, 4556, 6834, 10252};
+
+typedef struct {
+    const char *name;
+    uint64_t delay_ns, jitter_ns; /* one-way base delay and uniform extra delay */
+    uint64_t bytes_per_s;         /* host→viewer bottleneck rate; 0 is unlimited */
+    size_t buffer;                /* bottleneck buffer before TCP backpressure */
+    uint64_t outage_every_ns, outage_ns;
+    uint64_t duration_ns;
+    enum { ROUTE_CLEAN, ROUTE_STALLS, ROUTE_CONGESTED } kind;
+} RouteShape;
+
+typedef struct RouteChunk {
+    struct RouteChunk *next;
+    uint64_t due;
+    size_t len, off;
+    uint8_t data[];
+} RouteChunk;
+
+typedef struct {
+    RouteChunk *head, *tail;
+    size_t queued;
+    uint64_t link_free, last_due;
+} RouteLane;
+
+/* Lane 0 carries host→viewer bytes, lane 1 viewer→host. TCP keeps order, so
+ * jitter delays bytes but never reorders them. */
+typedef struct {
+    int fd[2]; /* 0: viewer side, 1: host side */
+    RouteLane lane[2];
+    const RouteShape *shape;
+    uint64_t start, rng;
+    int wake[2];
+    pthread_t thread;
+} RouteRelay;
+
+static uint64_t route_due(RouteRelay *r, unsigned lane, size_t n, uint64_t now) {
+    const RouteShape *s = r->shape;
+    RouteLane *l = &r->lane[lane];
+    r->rng ^= r->rng << 13; r->rng ^= r->rng >> 7; r->rng ^= r->rng << 17;
+    uint64_t start = now > l->link_free ? now : l->link_free;
+    l->link_free = start + (lane == 0 && s->bytes_per_s ? n * UINT64_C(1000000000) / s->bytes_per_s : 0);
+    uint64_t due = l->link_free + s->delay_ns + (s->jitter_ns ? r->rng % (s->jitter_ns + 1) : 0);
+    if (s->outage_every_ns) {
+        uint64_t phase = (due - r->start) % s->outage_every_ns;
+        if (phase < s->outage_ns) due += s->outage_ns - phase;
+    }
+    if (due < l->last_due) due = l->last_due;
+    return l->last_due = due;
+}
+
+static void *route_relay_main(void *arg) {
+    RouteRelay *r = arg;
+    uint8_t buf[16384];
+    for (;;) {
+        uint64_t now = md_monotonic_ns();
+        int timeout = -1;
+        struct pollfd p[3] = {{.fd = r->wake[0], .events = POLLIN}, {.fd = r->fd[0]}, {.fd = r->fd[1]}};
+        for (unsigned lane = 0; lane < 2; ++lane) {
+            RouteLane *l = &r->lane[lane];
+            size_t limit = lane == 0 ? r->shape->buffer : 65536;
+            if (l->queued < limit) p[lane == 0 ? 2 : 1].events |= POLLIN;
+            if (!l->head) continue;
+            if (l->head->due <= now) p[lane == 0 ? 1 : 2].events |= POLLOUT;
+            else {
+                int ms = (int)((l->head->due - now + ROUTE_MS - 1) / ROUTE_MS);
+                if (timeout < 0 || ms < timeout) timeout = ms;
+            }
+        }
+        if (poll(p, 3, timeout) < 0 && errno != EINTR) break;
+        if (p[0].revents) break;
+        now = md_monotonic_ns();
+        for (unsigned lane = 0; lane < 2; ++lane) {
+            RouteLane *l = &r->lane[lane];
+            struct pollfd *src = &p[lane == 0 ? 2 : 1];
+            if (src->revents & (POLLIN | POLLHUP | POLLERR)) {
+                size_t limit = lane == 0 ? r->shape->buffer : 65536, room = limit - l->queued;
+                ssize_t n = read(src->fd, buf, room < sizeof(buf) ? room : sizeof(buf));
+                if (n <= 0 && !(n < 0 && (errno == EAGAIN || errno == EINTR))) goto done;
+                if (n > 0) {
+                    RouteChunk *c = malloc(sizeof(*c) + (size_t)n);
+                    if (!c) goto done;
+                    *c = (RouteChunk){.due = route_due(r, lane, (size_t)n, now), .len = (size_t)n};
+                    memcpy(c->data, buf, (size_t)n);
+                    if (l->tail) l->tail->next = c; else l->head = c;
+                    l->tail = c;
+                    l->queued += (size_t)n;
+                }
+            }
+            int dst = r->fd[lane == 0 ? 0 : 1];
+            while (l->head && l->head->due <= now) {
+                RouteChunk *c = l->head;
+                ssize_t w = write(dst, c->data + c->off, c->len - c->off);
+                if (w < 0) { if (errno == EAGAIN || errno == EINTR) break; goto done; }
+                c->off += (size_t)w;
+                l->queued -= (size_t)w;
+                if (c->off < c->len) break;
+                l->head = c->next;
+                if (!l->head) l->tail = NULL;
+                free(c);
+            }
+        }
+    }
+done:
+    for (unsigned lane = 0; lane < 2; ++lane)
+        while (r->lane[lane].head) {
+            RouteChunk *c = r->lane[lane].head;
+            r->lane[lane].head = c->next;
+            free(c);
+        }
+    return NULL;
+}
+
+/* host → relay → viewer, all over loopback TCP. */
+static bool route_pair(RouteRelay *r, Pair *p) {
+    MdStreamServer *srv = md_stream_server_create("::1", 0);
+    int listener = socket(AF_INET6, SOCK_STREAM, 0);
+    struct sockaddr_in6 addr = {.sin6_family = AF_INET6, .sin6_addr = in6addr_loopback};
+    socklen_t len = sizeof(addr);
+    if (!srv || listener < 0 || bind(listener, (struct sockaddr *)&addr, sizeof(addr)) ||
+        listen(listener, 1) || getsockname(listener, (struct sockaddr *)&addr, &len)) return false;
+    p->peer = md_stream_connect("::1", ntohs(addr.sin6_port), 1000);
+    r->fd[0] = accept(listener, NULL, NULL);
+    close(listener);
+    struct sockaddr_in6 host = {.sin6_family = AF_INET6, .sin6_addr = in6addr_loopback,
+                                .sin6_port = htons(md_stream_server_port(srv))};
+    r->fd[1] = socket(AF_INET6, SOCK_STREAM, 0);
+    if (!p->peer || r->fd[0] < 0 || r->fd[1] < 0 ||
+        connect(r->fd[1], (struct sockaddr *)&host, sizeof(host))) return false;
+    p->host = md_stream_server_accept(srv, 1000);
+    md_stream_server_destroy(srv);
+    /* The relay's buffer is the bottleneck queue, not the kernel's. */
+    int small = 16384;
+    for (unsigned i = 0; i < 2; ++i) {
+        setsockopt(r->fd[i], SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+        fcntl(r->fd[i], F_SETFL, fcntl(r->fd[i], F_GETFL) | O_NONBLOCK);
+    }
+    r->start = md_monotonic_ns();
+    r->rng = UINT64_C(0x9e3779b97f4a7c15);
+    return p->host && !pipe(r->wake) && !pthread_create(&r->thread, NULL, route_relay_main, r);
+}
+
+static void route_relay_stop(RouteRelay *r) {
+    (void)!write(r->wake[1], "x", 1);
+    pthread_join(r->thread, NULL);
+    close(r->wake[0]); close(r->wake[1]);
+    close(r->fd[0]); close(r->fd[1]);
+}
+
+typedef struct { uint64_t t, frames; } RouteSample;
+typedef struct { uint64_t at, capture; } RouteShown;
+
+typedef struct {
+    const RouteShape *shape;
+    HostCtx *ctx;
+    HostAudio *audio;
+    uint64_t gen, start, end;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool stop;
+    pthread_t source, reader;
+    MdStream *host_stream;
+    uint64_t marker_ns[ROUTE_MAX];
+    unsigned markers, frames_sent, blocks;
+    float block[8][2 * HOST_AUDIO_BLOCK], silence[2 * HOST_AUDIO_BLOCK];
+    /* Viewer side, owned by the test thread. */
+    RouteSample samples[ROUTE_MAX * 2];
+    RouteShown shown[ROUTE_MAX];
+    uint64_t estimates[ROUTE_MAX * 4];
+    unsigned nsamples, nshown, nestimates, dropped, unpaired, resets, packets, starved;
+    uint64_t last_position, last_stamp;
+    bool held;
+    uint64_t held_stamp, held_since;
+} Route;
+
+static void route_build_markers(Route *r) {
+    for (unsigned k = 0; k < 8; ++k)
+        for (unsigned i = 0; i < HOST_AUDIO_BLOCK; ++i) {
+            double env = 0;
+            if (i < 48) env = 0.5 - 0.5 * cos(M_PI * i / 48.0);
+            else if (i < ROUTE_BURST - 48) env = 1;
+            else if (i < ROUTE_BURST) env = 0.5 - 0.5 * cos(M_PI * (ROUTE_BURST - i) / 48.0);
+            float v = (float)(0.5 * env * sin(2 * M_PI * route_tones[k] * i / 48000.0));
+            r->block[k][2 * i] = r->block[k][2 * i + 1] = v;
+        }
+}
+
+/* The capture device: a 20 ms block is delivered once filled, stamped with
+ * its first sample; video is stamped at capture and enqueued at once. */
+static void *route_source(void *arg) {
+    Route *r = arg;
+    static uint8_t video[30000];
+    uint64_t next_audio = r->start + ROUTE_BLOCK_NS, next_video = r->start;
+    unsigned block = 0;
+    pthread_mutex_lock(&r->mu);
+    while (!r->stop) {
+        uint64_t next = next_audio < next_video ? next_audio : next_video, now = md_capture_clock_ns();
+        if (now < next) {
+            md_cond_timedwait_until(&r->cv, &r->mu, next);
+            continue;
+        }
+        pthread_mutex_unlock(&r->mu);
+        if (now >= next_audio) {
+            bool marker = block % ROUTE_MARKER_EVERY == 0 && r->markers < ROUTE_MAX;
+            HostAudioPcm pcm = {.format = {.rate = HOST_AUDIO_RATE, .channels = 2,
+                .layout = HOST_AUDIO_FL_FR, .sample = HOST_AUDIO_F32},
+                .planes = {marker ? r->block[r->markers % 8] : r->silence},
+                .frames = HOST_AUDIO_BLOCK, .capture_ns = next_audio - ROUTE_BLOCK_NS};
+            if (marker) r->marker_ns[r->markers++] = pcm.capture_ns;
+            host_audio_push(r->audio, r->gen, &pcm);
+            ++r->blocks;
+            next_audio += ROUTE_BLOCK_NS;
+            ++block;
+        }
+        if (now >= next_video) {
+            bool key = r->frames_sent % 60 == 0 || atomic_exchange(&r->ctx->initial_frame_requested, false);
+            pthread_mutex_lock(&r->ctx->client_mu);
+            host_enqueue(r->ctx, MD_PKT_VIDEO_FRAME, MD_CAP_VIDEO, video, key ? sizeof(video) : 6000,
+                         host_frame_tag(r->ctx->control_epoch, 0), next_video, key);
+            pthread_mutex_unlock(&r->ctx->client_mu);
+            ++r->frames_sent;
+            next_video += ROUTE_FRAME_NS;
+        }
+        pthread_mutex_lock(&r->mu);
+    }
+    pthread_mutex_unlock(&r->mu);
+    return NULL;
+}
+
+/* The host's own reader path for viewer feature packets (credits, START);
+ * it ends when the route closes, before the writer stops, as in the host. */
+static void *route_host_reader(void *arg) {
+    Route *r = arg;
+    for (;;) {
+        MdPacketHeader h;
+        uint8_t *payload = NULL;
+        if (md_stream_recv(r->host_stream, &h, &payload, 0)) break;
+        if (h.type == MD_PKT_FEATURE) host_handle_feature(r->ctx, &h, payload);
+        free(payload);
+    }
+    return NULL;
+}
+
+static bool route_send(MdStream *peer, uint32_t *seq, const MdFeatureFrame *frame) {
+    uint8_t wire[MD_FEATURE_HEADER_SIZE + 16];
+    size_t len = md_feature_encode(frame, wire, sizeof(wire));
+    return len && !md_stream_send(peer, MD_PKT_FEATURE, (*seq)++, wire, (uint32_t)len);
+}
+
+static void route_show(Route *r, uint64_t stamp, uint64_t now) {
+    if (stamp && r->nshown < ROUTE_MAX) r->shown[r->nshown++] = (RouteShown){now, stamp};
+}
+
+/* Mirrors present_held_video and on_decoded in src/client/main.c. */
+static void route_present_held(Route *r, MdAudioPlayback *pb, uint64_t now) {
+    if (!r->held) return;
+    MdAudioVideo action = md_audio_video_schedule(md_audio_playback_clock(pb, now), r->held_stamp,
+                                                  now - r->held_since);
+    if (action == MD_AUDIO_VIDEO_HOLD) return;
+    if (action == MD_AUDIO_VIDEO_SHOW) route_show(r, r->held_stamp, now);
+    else ++r->dropped;
+    r->held = false;
+}
+
+static void route_decoded(Route *r, MdAudioPlayback *pb, uint64_t stamp, uint64_t now) {
+    route_present_held(r, pb, now);
+    MdAudioVideo action = md_audio_video_schedule(md_audio_playback_clock(pb, now), stamp, 0);
+    if (action == MD_AUDIO_VIDEO_DROP) { ++r->dropped; return; }
+    if (action == MD_AUDIO_VIDEO_HOLD) {
+        if (r->held) { ++r->dropped; return; }
+        r->held = true;
+        r->held_stamp = stamp;
+        r->held_since = now;
+        return;
+    }
+    if (r->held) { ++r->dropped; r->held = false; }
+    route_show(r, stamp, now);
+}
+
+static int route_compare(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static uint64_t route_pct(const uint64_t *values, unsigned n, unsigned pct) {
+    if (!n) return UINT64_MAX;
+    uint64_t sorted[ROUTE_MAX * 4];
+    memcpy(sorted, values, n * sizeof(*values));
+    qsort(sorted, n, sizeof(*sorted), route_compare);
+    unsigned i = (pct * n + 99) / 100;
+    return sorted[i ? i - 1 : 0];
+}
+
+static void route_print(const char *what, const uint64_t *v, unsigned n) {
+    printf("  %s: n=%u p50=%.1f p90=%.1f p95=%.1f max=%.1f ms\n", what, n,
+           route_pct(v, n, 50) / 1e6, route_pct(v, n, 90) / 1e6, route_pct(v, n, 95) / 1e6,
+           route_pct(v, n, 100) / 1e6);
+}
+
+/* When the SDL output contained frame o: the first observation past it. */
+static uint64_t route_time_of(const Route *r, uint64_t o) {
+    for (unsigned i = 0; i < r->nsamples; ++i)
+        if (r->samples[i].frames > o) return r->samples[i].t;
+    return 0;
+}
+
+static uint64_t route_frames_at(const Route *r, uint64_t t) {
+    uint64_t frames = 0;
+    for (unsigned i = 0; i < r->nsamples && r->samples[i].t <= t; ++i) frames = r->samples[i].frames;
+    return frames;
+}
+
+typedef struct {
+    uint64_t latency[ROUTE_MAX], skew[ROUTE_MAX], offset[ROUTE_MAX], capture[ROUTE_MAX];
+    unsigned found, measured, mismatched, skews;
+} RouteResult;
+
+static void route_measure(const Route *r, const float *pcm, uint64_t frames, RouteResult *out) {
+    unsigned last = UINT_MAX;
+    uint64_t quiet = 0;
+    for (uint64_t i = 1; i + ROUTE_BURST < frames; ++i) {
+        if (fabsf(pcm[2 * i]) < 0.01f) { ++quiet; continue; }
+        bool onset = quiet >= 480; /* a burst after at least 10 ms of silence */
+        quiet = 0;
+        float peak = 0;
+        for (uint64_t j = i; onset && j < i + 96; ++j) peak = fmaxf(peak, fabsf(pcm[2 * j]));
+        if (peak < 0.1f) continue;
+        unsigned rising = 0;
+        for (uint64_t j = i + 48; j < i + 48 + ROUTE_WINDOW; ++j)
+            rising += pcm[2 * (j - 1)] < 0 && pcm[2 * j] >= 0;
+        double hz = rising * 48000.0 / ROUTE_WINDOW, err = 1e9;
+        unsigned tone = 0;
+        for (unsigned k = 0; k < 8; ++k)
+            if (fabs(log(hz / route_tones[k])) < err) { err = fabs(log(hz / route_tones[k])); tone = k; }
+        uint64_t t = route_time_of(r, i);
+        if (err < log(1.2) && t) {
+            ++out->found;
+            unsigned m = UINT_MAX;
+            if (last == UINT_MAX) {
+                for (unsigned k = tone; k < r->markers && r->marker_ns[k] <= t; k += 8) m = k;
+            } else {
+                m = last + 1 + (tone + 8 - (last + 1) % 8) % 8;
+            }
+            if (m >= r->markers || r->marker_ns[m] > t) ++out->mismatched;
+            else {
+                last = m;
+                if (r->marker_ns[m] >= r->start + ROUTE_WARMUP_NS) {
+                    out->latency[out->measured] = t - r->marker_ns[m];
+                    out->offset[out->measured] = i;
+                    out->capture[out->measured++] = r->marker_ns[m];
+                }
+            }
+        }
+        i += ROUTE_BURST;
+    }
+    for (unsigned k = 0; k < r->nshown; ++k) {
+        uint64_t o = route_frames_at(r, r->shown[k].at);
+        if (!o || r->shown[k].capture < r->start + ROUTE_WARMUP_NS) continue;
+        --o;
+        unsigned m = UINT_MAX;
+        for (unsigned j = 0; j < out->measured && out->offset[j] <= o; ++j) m = j;
+        if (m == UINT_MAX || o - out->offset[m] > 6000) continue; /* no marker in the last 125 ms */
+        uint64_t audible = out->capture[m] + (o - out->offset[m]) * UINT64_C(1000000000) / 48000;
+        uint64_t v = r->shown[k].capture;
+        out->skew[out->skews++] = audible > v ? audible - v : v - audible;
+    }
+}
+
+static unsigned route_run(const RouteShape *shape, const char *output) {
+    unsigned failures_before = (unsigned)atomic_load(&md_test_failures);
+    static Route route;
+    Route *r = &route;
+    memset(r, 0, sizeof(*r));
+    r->shape = shape;
+    route_build_markers(r);
+
+    const MdCapabilityPolicy policy = {.enabled = MD_FEATURE_AUDIO_LIVE, .audio_source = "fixture:audio"};
+    HostServices services;
+    if (!host_services_init(&services, &policy)) abort();
+    fake_output_capture = true;
+    services.capture = host_capture_owner_create(&(MdCaptureConfig){0});
+    HostCaptureFrame first;
+    MD_CHECK(!host_capture_owner_arm(services.capture, 0, &first));
+    fake_output_capture = false;
+    r->audio = host_audio_arm(&services, policy.audio_source, &r->gen);
+    if (!r->audio) abort();
+
+    RouteRelay relay = {.shape = shape};
+    Pair p = {0};
+    MD_CHECK(route_pair(&relay, &p));
+    MdSession s;
+    MdSessionAccept a = reserve_features(&s, MD_CAP_VIDEO, MD_FEATURE_AUDIO_LIVE);
+    send_proof(p, &a);
+    MD_CHECK(!md_stream_accept_binding(p.host, &s));
+    ack_features(p, MD_CAP_VIDEO, MD_FEATURE_AUDIO_LIVE);
+    static HostCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.session = &s;
+    ctx.services = &services;
+    MD_CHECK(!pthread_mutex_init(&ctx.client_mu, NULL));
+    MD_CHECK(!host_start_writer(&ctx, p.host));
+    r->ctx = &ctx;
+    r->host_stream = p.host;
+    MD_CHECK(!pthread_create(&r->reader, NULL, route_host_reader, r));
+
+    MdAudioPlayback *pb = md_audio_playback_create(true);
+    MD_CHECK(pb);
+    uint32_t seq = 0;
+    MD_CHECK(route_send(p.peer, &seq, &(MdFeatureFrame){.feature = MD_WIRE_AUDIO_LIVE,
+        .kind = MD_FEATURE_START, .operation_id = 1, .body = (const uint8_t *)"{}", .body_len = 2}));
+    pthread_mutex_init(&r->mu, NULL);
+    md_cond_init_monotonic(&r->cv);
+    r->start = md_monotonic_ns();
+    r->end = r->start + shape->duration_ns;
+    MD_CHECK(!pthread_create(&r->source, NULL, route_source, r));
+
+    bool opened = false;
+    uint64_t incoming_stamp = 0;
+    uint32_t incoming_seq = 0;
+    unsigned revision = pb ? md_audio_playback_revision(pb) : 0;
+    for (uint64_t now = md_monotonic_ns(); pb && now < r->end; now = md_monotonic_ns()) {
+        MdPacketHeader h;
+        uint8_t *payload = NULL;
+        int rc = md_stream_recv(p.peer, &h, &payload, 5); /* the client's audio cadence */
+        now = md_monotonic_ns();
+        MD_CHECK(rc >= 0);
+        if (rc < 0) break;
+        if (!rc) {
+            uint64_t stamp = h.type == MD_PKT_VIDEO_FRAME && incoming_seq == h.sequence ? incoming_stamp : 0;
+            incoming_stamp = 0;
+            MdFeatureFrame f;
+            if (h.type == MD_PKT_VIDEO_FRAME) {
+                if (opened && !stamp) ++r->unpaired;
+                route_decoded(r, pb, stamp, now);
+            } else if (h.type == MD_PKT_FEATURE && md_feature_decode(&f, payload, h.payload_len) &&
+                       f.feature == MD_WIRE_AUDIO_LIVE) {
+                if (f.kind == MD_FEATURE_STATE) {
+                    cJSON *json = md_feature_parse_json(&f);
+                    const cJSON *clock = cJSON_GetObjectItemCaseSensitive(json, "video_clock");
+                    const cJSON *status = cJSON_GetObjectItemCaseSensitive(json, "status");
+                    if (cJSON_IsObject(clock)) {
+                        const cJSON *cs = cJSON_GetObjectItemCaseSensitive(clock, "sequence");
+                        const cJSON *cn = cJSON_GetObjectItemCaseSensitive(clock, "capture_ns");
+                        if (cJSON_IsNumber(cs) && cs->valuedouble == h.sequence + 1u && cJSON_IsString(cn)) {
+                            incoming_stamp = strtoull(cn->valuestring, NULL, 10);
+                            incoming_seq = h.sequence + 1u;
+                        }
+                    } else if (!opened && cJSON_IsString(status) && !strcmp(status->valuestring, "ready")) {
+                        opened = true;
+                        MD_CHECK(route_send(p.peer, &seq, &(MdFeatureFrame){.feature = MD_WIRE_AUDIO_LIVE,
+                            .kind = MD_FEATURE_CREDIT, .operation_id = 1, .value = MD_AUDIO_CREDIT}));
+                    }
+                    cJSON_Delete(json);
+                } else if (f.kind == MD_FEATURE_DATA) {
+                    uint64_t stamp_ns = md_feature_capture_ns(&f);
+                    /* A host without credit drops a block without spending a
+                     * position: the next one arrives contiguous but later. */
+                    uint64_t capture = stamp_ns & ~MD_FEATURE_AUDIO_RESET;
+                    if (r->packets && f.position == r->last_position + 1 &&
+                        !(stamp_ns & MD_FEATURE_AUDIO_RESET) && capture > r->last_stamp + 25 * ROUTE_MS)
+                        ++r->starved;
+                    r->last_position = f.position;
+                    r->last_stamp = capture;
+                    ++r->packets;
+                    MD_CHECK(md_audio_playback_push(pb, f.position, stamp_ns & ~MD_FEATURE_AUDIO_RESET,
+                        !!(stamp_ns & MD_FEATURE_AUDIO_RESET), f.body + MD_FEATURE_AUDIO_HEADER,
+                        f.body_len - MD_FEATURE_AUDIO_HEADER, now));
+                    MD_CHECK(route_send(p.peer, &seq, &(MdFeatureFrame){.feature = MD_WIRE_AUDIO_LIVE,
+                        .kind = MD_FEATURE_CREDIT, .operation_id = 1, .position = f.position + 1,
+                        .value = MD_AUDIO_CREDIT}));
+                }
+            }
+        }
+        free(payload);
+        MD_CHECK(md_audio_playback_pump(pb, now));
+        if (revision != md_audio_playback_revision(pb)) {
+            /* clear_video_clock() */
+            revision = md_audio_playback_revision(pb);
+            ++r->resets;
+            r->held = false;
+            incoming_stamp = 0;
+        }
+        route_present_held(r, pb, now);
+        struct stat st;
+        if (!stat(output, &st) && r->nsamples < ROUTE_MAX * 2)
+            r->samples[r->nsamples++] = (RouteSample){now, (uint64_t)st.st_size / (2 * sizeof(float))};
+        uint64_t cursor = md_audio_playback_clock(pb, now);
+        if (cursor && cursor <= now && r->nestimates < ROUTE_MAX * 4)
+            r->estimates[r->nestimates++] = now - cursor;
+    }
+
+    pthread_mutex_lock(&r->mu);
+    r->stop = true;
+    pthread_cond_broadcast(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+    pthread_join(r->source, NULL);
+    route_relay_stop(&relay); /* both ends see EOF */
+    pthread_join(r->reader, NULL);
+    host_stop_writer(&ctx, p.host);
+    md_audio_playback_destroy(pb); /* SDL closes and flushes the output file */
+    destroy_pair(p);
+    host_services_destroy(&services);
+    pthread_mutex_destroy(&ctx.client_mu);
+    pthread_mutex_destroy(&r->mu);
+    pthread_cond_destroy(&r->cv);
+
+    FILE *file = fopen(output, "rb");
+    MD_CHECK(file);
+    static float pcm[48000 * 2 * 30];
+    uint64_t frames = file ? fread(pcm, 2 * sizeof(float), sizeof(pcm) / (2 * sizeof(float)), file) : 0;
+    if (file) fclose(file);
+    unlink(output);
+    static RouteResult res;
+    memset(&res, 0, sizeof(res));
+    route_measure(r, pcm, frames, &res);
+
+    unsigned expected = 0;
+    for (unsigned k = 0; k < r->markers; ++k) expected += r->marker_ns[k] >= r->start + ROUTE_WARMUP_NS;
+    printf("audio/video route '%s': %u markers sent, %u detected, %u measured, %u mismatched; "
+           "%u of %u audio blocks delivered, %u starved, %u playout resets; video %u sent, %u shown, %u dropped, %u unpaired\n",
+           shape->name, expected, res.found, res.measured, res.mismatched, r->packets, r->blocks, r->starved, r->resets,
+           r->frames_sent, r->nshown, r->dropped, r->unpaired);
+    unsigned w = 0;
+    while (w < r->nsamples && r->samples[w].t < r->start + ROUTE_WARMUP_NS) ++w;
+    if (w + 1 < r->nsamples) {
+        const RouteSample *a0 = &r->samples[w], *a1 = &r->samples[r->nsamples - 1];
+        printf("  SDL device consumed %.0f frames/s of wall clock\n",
+               (double)(a1->frames - a0->frames) * 1e9 / (double)(a1->t - a0->t));
+    }
+    route_print("capture→playout (SDL output)", res.latency, res.measured);
+    route_print("capture→playout (playback clock)", r->estimates, r->nestimates);
+    route_print("|A/V skew| at presentation", res.skew, res.skews);
+    /* The product clock covers every played block; the markers sample the
+     * audible output independently and must agree with it. Markers in blocks
+     * the playout skipped to absorb device drift are lost, hence 50%. */
+    MD_CHECK(res.measured >= 20 && res.measured * 2 >= expected);
+    uint64_t m50 = route_pct(res.latency, res.measured, 50), e50 = route_pct(r->estimates, r->nestimates, 50);
+    MD_CHECK((m50 > e50 ? m50 - e50 : e50 - m50) <= 40 * ROUTE_MS);
+    if (shape->kind == ROUTE_CLEAN) {
+        /* Plan §5 phase 4 on a clean local route. */
+        MD_CHECK(!res.mismatched);
+        MD_CHECK(route_pct(res.latency, res.measured, 95) <= 250 * ROUTE_MS);
+        MD_CHECK(route_pct(r->estimates, r->nestimates, 95) <= 250 * ROUTE_MS);
+        MD_CHECK(res.skews >= 30 && route_pct(res.skew, res.skews, 95) <= 100 * ROUTE_MS);
+        MD_CHECK(r->resets == 1); /* the opening anchor only: no rebuffering */
+        MD_CHECK(!r->starved);
+        /* Blocks captured before the host took START or still in flight at
+         * the end are not delivered; none are lost in between. */
+        MD_CHECK(r->packets + 5 >= r->blocks);
+        return (unsigned)atomic_load(&md_test_failures) - failures_before;
+    }
+    /* Under stalls and congestion the plan records the distributions and
+     * requires no growth: the last third is no later than the middle third. */
+    MD_CHECK(res.mismatched * 10 <= res.found);
+    unsigned third = res.measured / 3;
+    uint64_t middle = route_pct(res.latency + third, third, 50);
+    uint64_t tail = route_pct(res.latency + 2 * third, res.measured - 2 * third, 50);
+    printf("  trend: middle-third p50 %.1f ms, last-third p50 %.1f ms\n", middle / 1e6, tail / 1e6);
+    MD_CHECK(tail <= middle + 50 * ROUTE_MS);
+    /* The viewer's credit (the wire's 160 ms window) outlasts a stall, so
+     * the host never drops a block for want of it; four blocks did. */
+    if (shape->kind == ROUTE_STALLS) MD_CHECK(!r->starved);
+    return (unsigned)atomic_load(&md_test_failures) - failures_before;
+}
+
+static int test_audio_av_route(void) {
+    char output[] = "/tmp/metadesk-av-route-XXXXXX";
+    int fd = mkstemp(output);
+    if (fd < 0) return 1;
+    close(fd);
+    setenv("SDL_AUDIODRIVER", "disk", 1);
+    setenv("SDL_DISKAUDIOFILE", output, 1);
+    MdAudioPlayback *probe = md_audio_playback_create(true);
+    if (!probe) {
+        unlink(output);
+        printf("SKIP: SDL disk audio driver unavailable\n");
+        return 77;
+    }
+    md_audio_playback_destroy(probe);
+    /* Clean local route: loopback with small bursty jitter. */
+    static const RouteShape clean = {.name = "clean local", .delay_ns = 1 * ROUTE_MS,
+        .jitter_ns = 4 * ROUTE_MS, .buffer = 262144, .duration_ns = 6000 * ROUTE_MS};
+    /* Congested: ~80% utilization with keyframe bursts, jitter and outages. */
+    static const RouteShape congested = {.name = "congested", .delay_ns = 10 * ROUTE_MS,
+        .jitter_ns = 10 * ROUTE_MS, .bytes_per_s = 250000, .buffer = 48000,
+        .outage_every_ns = 1500 * ROUTE_MS, .outage_ns = 100 * ROUTE_MS,
+        .duration_ns = 8000 * ROUTE_MS, .kind = ROUTE_CONGESTED};
+    /* Stalls: an unlimited link that delivers nothing either way for 100 ms
+     * each second, so no kernel backlog builds and only credit can starve
+     * the host. Held credits make the host's blackout the outage plus a
+     * round trip, within 160 ms of credit but well past 80 ms. */
+    static const RouteShape stalls = {.name = "stalls", .delay_ns = 1 * ROUTE_MS,
+        .jitter_ns = 4 * ROUTE_MS, .buffer = 262144, .outage_every_ns = 1000 * ROUTE_MS,
+        .outage_ns = 100 * ROUTE_MS, .duration_ns = 6000 * ROUTE_MS, .kind = ROUTE_STALLS};
+    route_run(&clean, output);
+    route_run(&stalls, output);
+    route_run(&congested, output);
+    return md_test_report();
+}

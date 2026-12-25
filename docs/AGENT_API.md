@@ -329,9 +329,10 @@ Qt, Chromium and Electron were not runtime-tested in this release round.
 ### macOS system audio recording
 
 ScreenCaptureKit system audio requires macOS 13 or later and a build with host
-audio enabled. To opt in locally, enable `audio-record` in the capability
-policy and set `audio_source` to `"system"`. Callers still need the effective
-`audio-record` grant. Audio comes from the system mix (excluding the host's
+audio enabled. To opt in locally, enable `audio-record` (agent clips),
+`audio-live` (viewer playback) or both in the capability policy and set
+`audio_source` to `"system"`; either feature arms the same SCStream audio
+output. Callers still need the effective `audio-record` or `audio-live` grant. Audio comes from the system mix (excluding the host's
 own process), not from a microphone; selecting a display is **not** an audio
 isolation boundary. The host does not transcribe audio.
 

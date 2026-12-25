@@ -1753,7 +1753,7 @@ static void client_audio_start(ClientCtx *ctx) {
 
 static bool client_audio_credit(ClientCtx *ctx, MdFeatureOperation *op, uint64_t pos) {
     MdFeatureFrame credit = {.feature = MD_WIRE_AUDIO_LIVE, .kind = MD_FEATURE_CREDIT,
-        .operation_id = op->id, .position = pos, .value = MD_AUDIO_JITTER_SLOTS};
+        .operation_id = op->id, .position = pos, .value = MD_AUDIO_CREDIT};
     return md_feature_credit(&op->flow[MD_FEATURE_HOST], true, pos, credit.value) == MD_FEATURE_OK &&
            client_queue_feature(ctx, &credit, MD_SEND_PROGRESS);
 }

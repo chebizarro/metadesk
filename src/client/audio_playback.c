@@ -9,6 +9,11 @@
 #define BLOCK MD_AUDIO_BLOCK_NS
 #define JITTER (3 * BLOCK)
 #define MS UINT64_C(1000000)
+/* Plan §live: a 60 ms target and a 120 ms ceiling including the SDL queue.
+ * The ring holds 80 ms ahead of playout and the pump queues at most two
+ * blocks to SDL. */
+#define RING 4u
+_Static_assert(MD_AUDIO_CREDIT <= MD_FEATURE_AUDIO_WINDOW, "credit within the wire's audio window");
 
 typedef struct {
     uint64_t position, stamp;
@@ -21,7 +26,7 @@ struct MdAudioPlayback {
     SDL_AudioDeviceID device;
     SDL_AudioStream *convert;
     SDL_AudioSpec format;
-    Block ring[MD_AUDIO_JITTER_SLOTS];
+    Block ring[RING];
     uint64_t position, stamp, due, played, end;
     unsigned misses, revision;
     bool audio_init;
@@ -82,27 +87,29 @@ static void reset_playback(MdAudioPlayback *a) {
     if (a->convert) SDL_AudioStreamClear(a->convert);
 }
 
+/* Play forward over the oldest n buffered blocks: the next due slot plays
+ * newer audio, so latency falls by n blocks without a rebuffer. */
+static void skip_blocks(MdAudioPlayback *a, uint64_t n) {
+    for (uint64_t i = 0; i < n && i < RING; ++i) a->ring[(a->position + i) % RING].size = 0;
+    a->position += n;
+    a->stamp += n * BLOCK;
+}
+
 bool md_audio_playback_push(MdAudioPlayback *a, uint64_t pos, uint64_t stamp,
     bool reset, const uint8_t *data, size_t size, uint64_t now) {
     if (!a || !stamp || stamp >= MD_FEATURE_AUDIO_RESET || !size ||
         size > MD_FEATURE_OPUS_MAX || opus_packet_get_nb_samples(data, (opus_int32)size, 48000) != MD_AUDIO_SAMPLES)
         return false;
-    if (!reset && a->due && pos < a->position) return true;
+    if (!reset && a->due && pos < a->position) return true; /* late */
     if (a->due && !reset) {
+        /* Reanchor only if the timeline jumped or playout stalled. */
         uint64_t gap = pos - a->position;
-        if (gap >= MD_AUDIO_JITTER_SLOTS) {
-            /* Stay bounded; only reanchor if the timeline actually jumped. */
-            if (gap < UINT64_MAX / BLOCK && now < a->due + JITTER) {
-                uint64_t delta = stamp >= a->stamp ? stamp - a->stamp : 0;
-                uint64_t expected = gap * BLOCK;
-                if ((delta > expected ? delta - expected : expected - delta) <= 5 * MS)
-                    return true;
-            }
-            reset = true;
-        } else {
-            uint64_t expected = a->stamp + gap * BLOCK;
-            reset = (expected > stamp ? expected - stamp : stamp - expected) > 5 * MS;
-        }
+        uint64_t expected = a->stamp + gap * BLOCK;
+        reset = gap >= UINT64_MAX / BLOCK || now >= a->due + JITTER ||
+                (expected > stamp ? expected - stamp : stamp - expected) > 5 * MS;
+        /* Early past the ceiling (a late anchor, a faster path or a slow
+         * device): shed the oldest audio and keep the newest. */
+        if (!reset && gap >= RING) skip_blocks(a, gap - RING + 1);
     }
     if (reset || !a->due) {
         reset_playback(a);
@@ -110,7 +117,7 @@ bool md_audio_playback_push(MdAudioPlayback *a, uint64_t pos, uint64_t stamp,
         a->stamp = stamp;
         a->due = now + JITTER;
     }
-    Block *b = &a->ring[pos % MD_AUDIO_JITTER_SLOTS];
+    Block *b = &a->ring[pos % RING];
     *b = (Block){.position = pos, .stamp = stamp, .size = size};
     memcpy(b->data, data, size);
     return true;
@@ -122,7 +129,7 @@ uint64_t md_audio_playback_pull(MdAudioPlayback *a, uint64_t now, float *pcm, bo
         reset_playback(a);
         return 0;
     }
-    Block *b = &a->ring[a->position % MD_AUDIO_JITTER_SLOTS];
+    Block *b = &a->ring[a->position % RING];
     bool found = b->size && b->position == a->position;
     *plc = !found;
     if (found) a->misses = 0;
@@ -156,8 +163,21 @@ static uint64_t queued_ns(const MdAudioPlayback *a) {
            (bytes_per_frame * (uint64_t)a->format.freq);
 }
 
+static uint64_t period_ns(const MdAudioPlayback *a) {
+    return (uint64_t)a->format.samples * UINT64_C(1000000000) / a->format.freq;
+}
+
 bool md_audio_playback_pump(MdAudioPlayback *a, uint64_t now) {
-    if (!a || !a->device || queued_ns(a) > BLOCK) return true;
+    if (!a || !a->device) return true;
+    /* The device's clock paces playout, not ours: a device still busy with
+     * queued audio is slow, not late, and one about to run dry is fast.
+     * Either way the jitter buffer absorbs the drift (catch-up or PLC). */
+    uint64_t queued = queued_ns(a);
+    if (queued > BLOCK) {
+        if (a->due && now > a->due) a->due = now;
+        return true;
+    }
+    if (a->played && a->due > now && queued < period_ns(a)) a->due = now;
     if (SDL_GetAudioDeviceStatus(a->device) != SDL_AUDIO_PLAYING) return false;
     float pcm[MD_AUDIO_SAMPLES * 2];
     bool plc;
@@ -175,7 +195,7 @@ uint64_t md_audio_playback_clock(const MdAudioPlayback *a, uint64_t now) {
     if (!a || !a->played || !a->due || now >= a->due + BLOCK) return 0;
     if (!a->device) return a->played;
     uint64_t remaining = queued_ns(a);
-    uint64_t period = (uint64_t)a->format.samples * UINT64_C(1000000000) / a->format.freq;
+    uint64_t period = period_ns(a);
     /* SDL reports software queue depth, not the device's audible cursor. */
     return a->end > remaining + period ? a->end - remaining - period : 0;
 }

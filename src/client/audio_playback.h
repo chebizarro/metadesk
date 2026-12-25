@@ -7,7 +7,10 @@
 
 #define MD_AUDIO_BLOCK_NS UINT64_C(20000000)
 #define MD_AUDIO_SAMPLES 960
-#define MD_AUDIO_JITTER_SLOTS 4
+/* Blocks the viewer lets the host have in flight past the last one received:
+ * the wire's audio window (MD_FEATURE_AUDIO_WINDOW), so a 160 ms congestion
+ * stall delays audio instead of starving the host into dropping blocks. */
+#define MD_AUDIO_CREDIT 8
 
 typedef struct MdAudioPlayback MdAudioPlayback;
 typedef enum { MD_AUDIO_VIDEO_SHOW, MD_AUDIO_VIDEO_HOLD, MD_AUDIO_VIDEO_DROP } MdAudioVideo;

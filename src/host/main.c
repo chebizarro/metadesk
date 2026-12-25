@@ -19,6 +19,7 @@
 #include "mcp_tools.h"
 #ifdef MD_HAVE_HOST_AUDIO
 #include "host_audio.h"
+#include "host_audio_offer.h"
 #include "audio_clip.h"
 #include "audio_resampler.h"
 #include "mcp_audio.h"
@@ -3856,13 +3857,14 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
     ctx.next_feature_activity = atomic_load(&services.generation) & UINT64_C(0x3fffffffffffffff);
     services.stream_data = &ctx;
     services.stream_stop = host_stop_stream_feature;
-    /* Audio recording is MCP-only. */
-    uint32_t offered_features = capability_policy.enabled &
-        ~(uint32_t)(MD_FEATURE_SHELL | MD_FEATURE_AUDIO_RECORD);
-#ifndef MD_HAVE_HOST_AUDIO
-    offered_features &= ~(uint32_t)MD_FEATURE_AUDIO_LIVE;
-#endif
-    if (!do_capture) offered_features &= ~(uint32_t)(MD_FEATURE_SCREENSHOT | MD_FEATURE_AUDIO_LIVE);
+    HostAudioMode audio_mode = {
+        .source_built = HOST_AUDIO_SOURCE_BUILT, .capture = do_capture, .co_host = with_stream,
+        .mcp_stdio = mcp_stdio, .managed = managed, .attended = attended,
+        .capture_unattended = capture_unattended,
+    };
+    uint32_t offered_features = host_audio_stream_offer(
+        capability_policy.enabled & ~(uint32_t)MD_FEATURE_SHELL, &audio_mode);
+    if (!do_capture) offered_features &= ~(uint32_t)MD_FEATURE_SCREENSHOT;
 #ifndef MD_HAVE_SCREENSHOT
     offered_features &= ~(uint32_t)MD_FEATURE_SCREENSHOT;
 #endif
@@ -4001,10 +4003,11 @@ arm_capture:
     if (!ctx.screenshot_service)
         md_host_access_remove_features(&access, MD_FEATURE_SCREENSHOT);
 #endif
+    bool audio_source_armed = false;
 #if defined(__APPLE__) && defined(MD_HAVE_HOST_AUDIO)
     if (cap_cfg.sck_audio) {
         uint64_t generation;
-        host_audio_arm(&services, "system", &generation);
+        audio_source_armed = host_audio_arm(&services, "system", &generation) != NULL;
     }
 #endif
     display_width = first.frame.width;
@@ -4305,10 +4308,6 @@ start_listener:
                 ctx.supported_caps,host_management_wake,&ctx);
             if (!management && management_socket) goto shutdown;
         }
-        if (!mcp_stdio && !(management && (managed || attended || capture_unattended))) {
-            atomic_fetch_or(&services.disarmed, MD_FEATURE_AUDIO_LIVE);
-            host_services_status_set(&services, MD_FEATURE_AUDIO_LIVE, HOST_FEATURE_DISABLED);
-        }
         if (services.policy->enabled & MD_FEATURE_SCREENSHOT) {
             if (!mcp_stdio && !(management && (managed || attended || capture_unattended))) {
                 /* Background HTTP cannot borrow an attended capture source
@@ -4319,6 +4318,24 @@ start_listener:
             }
         }
     }
+    /* Stream-only and co-host share one live-audio rule (§2.9). */
+    audio_mode.management = management != NULL;
+    if ((services.policy->enabled & MD_FEATURE_AUDIO_LIVE) && !host_audio_live_indicator(&audio_mode)) {
+        atomic_fetch_or(&services.disarmed, MD_FEATURE_AUDIO_LIVE);
+        host_services_status_set(&services, MD_FEATURE_AUDIO_LIVE, HOST_FEATURE_DISABLED);
+    }
+#if defined(MD_HAVE_AUDIO_PIPEWIRE) || defined(MD_HAVE_WASAPI)
+    if (host_audio_native_start(services.policy->enabled, &audio_mode)) {
+#ifdef MD_HAVE_AUDIO_PIPEWIRE
+        audio_source_armed = host_audio_pipewire_start(&services);
+#else
+        audio_source_armed = host_audio_wasapi_start(&services);
+#endif
+    }
+#endif
+    if (!(host_audio_stream_served(offered_features, &audio_mode, audio_source_armed) &
+          MD_FEATURE_AUDIO_LIVE))
+        md_host_access_remove_features(&access, MD_FEATURE_AUDIO_LIVE);
 #ifdef MD_HAVE_SCREENSHOT
     if (services.screenshot.instance && host_screenshot_service_generation(ctx.screenshot_service)) {
         host_services_status_arm(&services,MD_FEATURE_SCREENSHOT);
@@ -4351,12 +4368,6 @@ start_listener:
             fprintf(stderr, "host[mcp]: cannot watch the stream host allowlist\n");
             goto shutdown;
         }
-#ifdef MD_HAVE_AUDIO_PIPEWIRE
-        if (mcp_stdio || management) host_audio_pipewire_start(&services);
-#endif
-#ifdef MD_HAVE_WASAPI
-        if (mcp_stdio || management) host_audio_wasapi_start(&services);
-#endif
         host_mcp_configure_services(&http_auth, &services, borrowed_acl);
         mcp_worker.bridge = host_mcp_create_bridge(&http_auth, &services);
         MdMcpContext *context = md_mcp_server_context(md_mcp_bridge_get_server(mcp_worker.bridge));

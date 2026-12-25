@@ -81,9 +81,28 @@ bool audio_wasapi_packet(AudioWasapiSink sink, HostAudioFormat f, const void *da
     return true;
 }
 
+uint64_t AudioWasapiClock::stamp(uint64_t qpc_ns, unsigned frames, unsigned rate, unsigned &flags) {
+    constexpr int64_t reanchor = 20000000;
+    const uint64_t duration = uint64_t(frames) * 1000000000 / rate;
+    bool flagged = flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY | AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR);
+    int64_t error = timed ? static_cast<int64_t>(qpc_ns - next_ns) : 0;
+    uint64_t ns;
+    if (!timed || flagged || error > reanchor || error < -reanchor) {
+        if (timed && !flagged) flags |= AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY;
+        ns = qpc_ns;
+    } else {
+        int64_t slew = static_cast<int64_t>(duration / 10000);
+        ns = next_ns + static_cast<uint64_t>(std::clamp(error, -slew, slew));
+    }
+    timed = true;
+    next_ns = ns + duration;
+    return ns;
+}
+
 struct Stream {
     Com<IAudioClient> client;
     Com<IAudioCaptureClient> capture;
+    AudioWasapiClock clock;
     HostAudioFormat format{};
     bool running = false, first_packet = true;
     ~Stream() { if (running) client->Stop(); }
@@ -127,7 +146,9 @@ struct Stream {
             uint64_t t = ticks.QuadPart, hz = frequency.QuadPart;
             ns = t / hz * 1000000000 + t % hz * 1000000000 / hz;
         }
-        bool valid = audio_wasapi_packet(sink, format, data, frames, flags, ns, first_packet);
+        unsigned packet_flags = flags;
+        ns = clock.stamp(ns, frames, format.rate, packet_flags);
+        bool valid = audio_wasapi_packet(sink, format, data, frames, packet_flags, ns, first_packet);
         if (frames) first_packet = false;
         hr = capture->ReleaseBuffer(frames);
         return valid ? hr : E_UNEXPECTED;

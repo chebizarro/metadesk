@@ -34,5 +34,16 @@ bool host_audio_wasapi_start(HostServices *);
 bool audio_wasapi_packet(AudioWasapiSink, HostAudioFormat, const void *,
                          unsigned frames, unsigned flags, uint64_t capture_ns,
                          bool first_packet = false);
+
+/* Loopback packet QPC times jitter by milliseconds on some endpoints, but
+ * HostAudio needs a sample-exact timeline. Follow the frame count, slew toward
+ * QPC by at most 100 ppm of each packet (device clock drift), and re-anchor on
+ * a flagged gap or a jump beyond 20 ms, adding DATA_DISCONTINUITY to flags
+ * when the driver did not flag it. One per opened stream. */
+struct AudioWasapiClock {
+    uint64_t next_ns = 0;
+    bool timed = false;
+    uint64_t stamp(uint64_t qpc_ns, unsigned frames, unsigned rate, unsigned &flags);
+};
 #endif
 #endif

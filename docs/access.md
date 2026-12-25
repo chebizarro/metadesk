@@ -133,6 +133,23 @@ Without a file, no features are offered. If `stdio` is omitted it inherits
 (also used when omitted). The selected endpoint is pinned at startup; a change
 to the selected default requires a host restart. Windows captures the entire
 endpoint mix, which may include other sessions, never the microphone.
+Live viewer audio (`audio-live`) is attended capture, so a host offers it only
+with a qualified local indicator and Stop: stdio co-hosting (`--with-stream
+--mcp`), or a running management endpoint under `--managed`, `--attended` or
+`--capture-unattended`. Stream-only hosts and co-hosts follow the same rule; a
+host without one does not offer `audio-live` and never opens the native source.
+The offer is also withdrawn when the build has no system-audio backend, under
+`--no-capture`, or when the selected sink or endpoint cannot be armed at
+startup. A source lost later (sink removed, endpoint invalidated) is not
+re-armed or followed to a replacement; restart the host locally. `audio-record`
+is MCP-only and is never offered to viewers.
+The viewer starts live playout 60 ms after the first block arrives and keeps
+at most 80 ms buffered ahead of playout plus up to two blocks queued to SDL
+(the 120 ms ceiling). The output device's clock paces playout: a slow device,
+a late start or an early burst sheds the oldest audio, late blocks are
+dropped, up to three missing blocks are concealed, and longer gaps rebuffer.
+Video waits up to 60 ms for the audio clock. The viewer grants the host eight
+blocks (160 ms) of credit, so a shorter stall delays audio without dropping it.
 File roots are optional arrays of `{"id":"drop","path":"/absolute/path"}`
 entries in `read_roots` and `write_roots`; `clipboard_drop` can name one write
 root. `shell_executable` and `shell_cwd` optionally replace the shell's login
