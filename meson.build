@@ -1130,6 +1130,7 @@ if enable_client
   endif
   client_sources = files(
     'src/client/file_actions.c',
+    'src/client/file_picker.c',
     file_picker,
     'src/client/main.c',
     'src/client/viewer_input.c',
@@ -1163,7 +1164,7 @@ endif
 
 if enable_client
   test_file_actions = executable('test_file_actions',
-    files('tests/test_file_actions.c', 'src/client/file_actions.c'),
+    files('tests/test_file_actions.c', 'src/client/file_actions.c', 'src/client/file_picker.c'),
     include_directories : include_directories('src/client'),
     dependencies : file_action_deps, c_args : ['-DMD_FILE_ACTIONS_TEST'])
   test('client staged save', test_file_actions)
@@ -1186,7 +1187,8 @@ if enable_client
   endif
   test_client_session = executable('test_client_session',
     files('tests/test_client_session.c', 'src/client/viewer_input.c', 'src/client/rates.c',
-          'src/client/viewer_screenshot.c', 'src/client/file_actions.c', file_picker,
+          'src/client/viewer_screenshot.c', 'src/client/file_actions.c',
+          'src/client/file_picker.c', file_picker,
           'src/client/render.c', 'src/client/ui.cpp'),
     include_directories : [core_inc, include_directories('src/client')],
     dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps)

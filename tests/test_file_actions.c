@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #undef NDEBUG
-#include "file_actions.h"
+#include "file_picker_internal.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -64,6 +64,80 @@ static bool cancel_at_publish(void *data) {
     return true;
 }
 
+/* The fake holds the backend reference until explicitly completed; no
+ * desktop, timing assumptions or event sleeps are needed. */
+static MdFilePick *pending;
+
+void md_file_picker_start(MdFilePick *pick, void *parent, const char *title,
+                          const char *name) {
+    assert(!pending && parent == NULL);
+    assert(!strcmp(title, "Save screenshot") && !strcmp(name, "save.png"));
+    pending = pick;
+}
+
+static void finish_pick(MdFileResult result, const char *path) {
+    char *owned = path ? strdup(path) : NULL;
+    if (path) assert(owned);
+    md_file_picker_complete(pending, result, owned);
+    pending = NULL;
+}
+
+static void test_late_destination(const char *dir, const char *final) {
+    MdFileStage *s;
+    MdFileResult result;
+    char *path;
+    MdFilePick *pick = md_file_pick_save_async(NULL, "Save screenshot", "save.png");
+    assert(pick && !md_file_pick_poll(pick, &result, &path));
+    assert(md_file_stage_open_private(6, &s) == MD_FILE_OK);
+    assert(md_file_stage_append(s, 0, "abc", 3) == MD_FILE_OK);
+    assert(!md_file_pick_poll(pick, &result, &path));
+    assert(md_file_stage_append(s, 3, "def", 3) == MD_FILE_OK);
+    expect_entries(dir, 0);
+
+    finish_pick(MD_FILE_OK, final);
+    assert(md_file_pick_poll(pick, &result, &path) && result == MD_FILE_OK);
+    assert(md_file_stage_commit_to(s, path, NULL, NULL) == MD_FILE_OK);
+    md_file_stage_destroy(s);
+    md_file_pick_destroy(pick);
+    free(path);
+    expect_content(final, "abcdef");
+
+    /* Run the cross-device branch without requiring a second volume. */
+    assert(md_file_stage_open_private(3, &s) == MD_FILE_OK);
+    assert(md_file_stage_append(s, 0, "new", 3) == MD_FILE_OK);
+    md_file_test_fault(4);
+    assert(md_file_stage_commit_to(s, final, NULL, NULL) == MD_FILE_EXISTS);
+    md_file_stage_destroy(s);
+    expect_entries(dir, 1);
+    expect_content(final, "abcdef");
+    assert(remove(final) == 0);
+
+    assert(md_file_stage_open_private(3, &s) == MD_FILE_OK);
+    assert(md_file_stage_append(s, 0, "new", 3) == MD_FILE_OK);
+    md_file_test_fault(4);
+    assert(md_file_stage_commit_to(s, final, NULL, NULL) == MD_FILE_OK);
+    md_file_stage_destroy(s);
+    expect_content(final, "new");
+    assert(remove(final) == 0);
+
+    pick = md_file_pick_save_async(NULL, "Save screenshot", "save.png");
+    assert(pick);
+    assert(md_file_stage_open_private(3, &s) == MD_FILE_OK);
+    assert(md_file_stage_append(s, 0, "abc", 3) == MD_FILE_OK);
+    md_file_stage_destroy(s); /* session disconnects while dialog is open */
+    finish_pick(MD_FILE_OK, final);
+    assert(md_file_pick_poll(pick, &result, &path) && result == MD_FILE_OK);
+    free(path); /* discard the late path */
+    md_file_pick_destroy(pick);
+    expect_entries(dir, 0);
+
+    pick = md_file_pick_save_async(NULL, "Save screenshot", "save.png");
+    assert(pick);
+    md_file_pick_destroy(pick); /* quitting must not wait for the backend */
+    finish_pick(MD_FILE_OK, final);
+    expect_entries(dir, 0);
+}
+
 int main(void) {
     char dir[512], final[550];
 #ifdef _WIN32
@@ -85,6 +159,8 @@ int main(void) {
     assert(mkdtemp(dir));
     snprintf(final, sizeof(final), "%s/save.png", dir);
 #endif
+    test_late_destination(dir, final);
+
     MdFileStage *s;
     assert(md_file_stage_open(final, 6, &s) == MD_FILE_OK);
     assert(md_file_stage_append(s, 0, "abc", 3) == MD_FILE_OK);
