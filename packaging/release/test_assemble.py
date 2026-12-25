@@ -174,6 +174,50 @@ class AssemblyTest(unittest.TestCase):
             sha = subprocess.check_output(['git', 'get-tar-commit-id'], input=stream.read()).decode().strip()
         self.assertEqual(sha, self.commit)
 
+    def subset(self, *cells):
+        """A package directory holding only the named cells' files."""
+        job = self.packages.parent / 'subset' / 'job'
+        job.mkdir(parents=True)
+        for cell in cells:
+            for item in (self.packages / 'job').glob(f'{cell}.fixture*'):
+                (shutil.copytree if item.is_dir() else shutil.copy2)(item, job / item.name)
+        return job.parent
+
+    def test_sbom_only_measured_subset(self):
+        cells = ('deb-ubuntu24.04-aarch64', 'rpm-aarch64', 'appimage-aarch64', 'flatpak-Client-aarch64')
+        assemble.sbom_only(self.subset(*cells), self.output)
+        bom = json.loads((self.output / 'metadesk.cdx.json').read_text())
+        apps = [c for c in bom['components'] if c['type'] == 'application']
+        self.assertEqual(sorted(c['name'] for c in apps), sorted(f'{cell}.fixture' for cell in cells))
+        self.assertIn({'name': 'org.metadesk:release-matrix', 'value': 'partial'}, bom['metadata']['component']['properties'])
+        self.assertIn('nostrc', [c['name'] for c in bom['components']])
+        flatpak = next(c for c in apps if c['name'].startswith('flatpak'))
+        self.assertIn('FFmpeg', [c['name'] for c in flatpak['components']])
+        self.assertEqual(len(json.loads((self.output / 'build-manifest.json').read_text())), 4)
+        # Qualification records only: no release asset is produced.
+        for name in ('release-notes.md', 'metadesk.rb', 'install.sh'):
+            self.assertFalse((self.output / name).exists(), name)
+        for row in (self.output / 'SHA256SUMS').read_text().splitlines():
+            digest, name = row.split('  ', 1)
+            self.assertEqual(assemble.sha(self.output / name), digest)
+
+    def test_sbom_only_keeps_per_asset_gates(self):
+        packages = self.subset('rpm-aarch64', 'appimage-aarch64')
+        receipt = packages / 'job/rpm-aarch64.fixture.json'
+        receipt.write_text(receipt.read_text().replace(self.commit, '0' * 40))
+        with self.assertRaisesRegex(ValueError, 'source pin does not match release'):
+            assemble.sbom_only(packages, self.output)
+        shutil.rmtree(self.output)
+        (packages / 'job/appimage-aarch64.fixture.ffmpeg/records/codec-inventory.txt').unlink()
+        receipt.unlink()
+        with self.assertRaisesRegex(ValueError, 'missing records/codec-inventory.txt'):
+            assemble.sbom_only(packages, self.output)
+        shutil.rmtree(self.output)
+        empty = self.packages.parent / 'empty'
+        (empty / 'job').mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, 'no package receipts'):
+            assemble.sbom_only(empty, self.output)
+
     def test_missing_appimage_source_member(self):
         next(self.packages.glob('*/*.closure/ubuntu/*/*.tar.xz')).unlink()
         with self.assertRaisesRegex(ValueError, 'missing source member'):

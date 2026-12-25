@@ -88,21 +88,13 @@ def source_receipt(receipt, output, platform, arch):
     return upstream_name.removeprefix('ffmpeg-').split('.tar.', 1)[0], encoders, pin['sha256']
 
 
-def assemble(packages, out):
-    tag, trigger_sha, nostrc, repo = (os.environ[k] for k in ('TAG', 'GITHUB_SHA', 'NOSTRC_REVISION', 'GITHUB_REPOSITORY'))
-    commit = subprocess.check_output(['git', 'rev-parse', f'{trigger_sha}^{{commit}}'], text=True).strip()
-    version = tag.removeprefix('v')
-    if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?', tag):
-        raise ValueError('invalid tag')
-    if subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() != commit:
-        raise ValueError('checkout does not match workflow SHA')
-    now = datetime.now(timezone.utc)
-    out.mkdir()
-    base = f'https://github.com/{repo}'
+def measured(packages, out, commit, nostrc, version, link):
+    """Verify every package receipt and copy its asset into OUT.
 
-    def link(name):
-        return f'[{name}]({base}/releases/download/{tag}/{name})'
-
+    Each receipt must be for a matrix cell, at most once, from this exact
+    source and nostrc pin; private FFmpeg and other redistributed libraries
+    must have their source receipts and reviewed routes. Returns the cells
+    seen with each asset's SBOM component, manifest entry and notes rows."""
     closure_contents = {
         'appimage': 'exact Ubuntu source packages, distro patches/copyright and AppImage runtime/libfuse '
                     'source, patch and notices.',
@@ -150,6 +142,68 @@ def assemble(packages, out):
                                                 prop('signing', signing), prop('codec-policy', codec)],
                                     components=libraries))
         manifest.append(receipt)
+    return seen, components, manifest, rows, source_rows, closure_rows
+
+
+def common_components(nostrc):
+    return [component('library', 'nostrc', version=nostrc, externalReferences=[
+                {'type': 'vcs', 'url': f'https://github.com/chebizarro/nostrc/tree/{nostrc}'}]),
+            component('library', 'Dear ImGui', version='1.90.4', licenses=[{'license': {'id': 'MIT'}}])]
+
+
+def bom(components, version, commit, now, properties=()):
+    return {'bomFormat': 'CycloneDX', 'specVersion': '1.6', 'version': 1,
+            'metadata': {'timestamp': now.isoformat(), 'component': component(
+                'application', 'metadesk', version=version,
+                properties=[prop('git-revision', commit), *properties],
+                licenses=[{'license': {'id': 'MIT'}}])}, 'components': components}
+
+
+def release_pins():
+    tag, nostrc = os.environ['TAG'], os.environ['NOSTRC_REVISION']
+    if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?', tag):
+        raise ValueError('invalid tag')
+    return tag, tag.removeprefix('v'), nostrc
+
+
+def write_records(out, components, manifest, version, commit, now, properties=()):
+    (out / 'metadesk.cdx.json').write_text(json.dumps(bom(components, version, commit, now, properties), indent=2) + '\n')
+    (out / 'build-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    (out / 'SHA256SUMS').write_text(''.join(f'{sha(path)}  {path.name}\n' for path in sorted(out.iterdir())))
+
+
+def sbom_only(packages, out):
+    """CycloneDX SBOM and build manifest over a measured part of the matrix.
+
+    For qualification of the artifacts actually built: every receipt passes
+    the same checks as a release, but missing cells are allowed and no
+    release asset (source archive, installer, cask, notes) is produced."""
+    tag, version, nostrc = release_pins()
+    commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+    out.mkdir()
+    seen, components, manifest, *_ = measured(packages, out, commit, nostrc, version, lambda name: name)
+    if not seen:
+        raise ValueError('no package receipts')
+    cells = ' '.join(f'{platform}/{arch}' for platform, arch in sorted(seen))
+    write_records(out, components + common_components(nostrc), manifest, version, commit,
+                  datetime.now(timezone.utc), [prop('measured-cells', cells), prop('release-matrix', 'partial')])
+
+
+def assemble(packages, out):
+    tag, version, nostrc = release_pins()
+    trigger_sha, repo = os.environ['GITHUB_SHA'], os.environ['GITHUB_REPOSITORY']
+    commit = subprocess.check_output(['git', 'rev-parse', f'{trigger_sha}^{{commit}}'], text=True).strip()
+    if subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() != commit:
+        raise ValueError('checkout does not match workflow SHA')
+    now = datetime.now(timezone.utc)
+    out.mkdir()
+    base = f'https://github.com/{repo}'
+
+    def link(name):
+        return f'[{name}]({base}/releases/download/{tag}/{name})'
+
+    seen, components, manifest, rows, source_rows, closure_rows = measured(
+        packages, out, commit, nostrc, version, link)
     if seen != MATRIX:
         raise ValueError(f'missing required package cells: {sorted(MATRIX - seen)}')
 
@@ -172,17 +226,7 @@ def assemble(packages, out):
     components.append(component('file', cask.name, hashes=hashes(cask)))
     components.append(component('file', 'install.sh', hashes=hashes(out / 'install.sh')))
     components.append(component('file', source, hashes=hashes(out / source)))
-    components.append(component('library', 'nostrc', version=nostrc, externalReferences=[
-        {'type': 'vcs', 'url': f'https://github.com/chebizarro/nostrc/tree/{nostrc}'}]))
-    components.append(component('library', 'Dear ImGui', version='1.90.4',
-                                licenses=[{'license': {'id': 'MIT'}}]))
-    sbom = {'bomFormat': 'CycloneDX', 'specVersion': '1.6', 'version': 1,
-            'metadata': {'timestamp': now.isoformat(), 'component': component(
-                'application', 'metadesk', version=version, properties=[prop('git-revision', commit)],
-                licenses=[{'license': {'id': 'MIT'}}])}, 'components': components}
-    (out / 'metadesk.cdx.json').write_text(json.dumps(sbom, indent=2) + '\n')
-    (out / 'build-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-    (out / 'SHA256SUMS').write_text(''.join(f'{sha(path)}  {path.name}\n' for path in sorted(out.iterdir())))
+    write_records(out, components + common_components(nostrc), manifest, version, commit, now)
 
     notes = TEMPLATE.read_text()
     notes = re.sub(r'^> Release editor:.*?\n\n', '', notes, flags=re.S | re.M)
@@ -256,4 +300,9 @@ def assemble(packages, out):
 
 
 if __name__ == '__main__':
-    assemble(*(Path(arg) for arg in sys.argv[1:]))
+    if sys.argv[1:2] == ['--sbom-only'] and len(sys.argv) == 4:
+        sbom_only(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif len(sys.argv) == 3:
+        assemble(Path(sys.argv[1]), Path(sys.argv[2]))
+    else:
+        sys.exit('usage: assemble.py [--sbom-only] PACKAGES NEW_OUTPUT')
