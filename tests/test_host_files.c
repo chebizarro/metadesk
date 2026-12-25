@@ -22,6 +22,7 @@ HostFileResult host_files_test_wait(HostFiles *, const HostOperationOwner *, Hos
 void host_files_test_committed(HostFiles *, uint64_t);
 void host_files_test_wall_day(HostFiles *, int);
 void host_files_test_expire_io(HostFiles *);
+void host_files_test_idle(HostFiles *);
 
 #define MIB (1024u * 1024u)
 #define STALE ".metadesk-stage-00112233445566778899aabbccddeeff"
@@ -95,7 +96,7 @@ static void resume(bool success) {
 
 static HostFileResult start_as(HostFiles *f, const HostOperationOwner *o, Lease *l,
                               HostFileDirection d, const char *path, uint64_t size) {
-    HostFileSpec spec = {d, d == HOST_FILE_READ ? "export" : "drop", path, strlen(path), size, false};
+    HostFileSpec spec = {d, d == HOST_FILE_READ ? "export" : "drop", path, strlen(path), size, false, NULL};
     return host_files_begin(f, o, lease(l), &spec);
 }
 
@@ -107,6 +108,206 @@ static HostFileResult opened(HostFiles *f, HostFileDirection d, const char *path
     HostFileResult r = start(f, d, path, size);
     MD_CHECK(r.state == HOST_FILE_PENDING);
     return host_files_test_wait(f, &owner, d, r.handle);
+}
+
+/* Local status sink: the registry contract is one start, then one finish. */
+typedef struct {
+    uint32_t feature;
+    uint64_t id, generation;
+    bool started;
+    HostFeatureOwner owner;
+    HostFeatureTransport transport;
+    HostFeatureDirection direction;
+} StatusEvent;
+static struct {
+    pthread_mutex_t mu;
+    StatusEvent events[64];
+    size_t count;
+} status_log = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+static void status_push(StatusEvent e) {
+    pthread_mutex_lock(&status_log.mu);
+    MD_CHECK(status_log.count < sizeof(status_log.events) / sizeof(*status_log.events));
+    if (status_log.count < sizeof(status_log.events) / sizeof(*status_log.events))
+        status_log.events[status_log.count++] = e;
+    pthread_mutex_unlock(&status_log.mu);
+}
+
+static void status_started(void *data, uint32_t feature, uint64_t id, uint64_t generation,
+                           const HostFeatureOwner *o, HostFeatureTransport t, HostFeatureDirection d) {
+    MD_CHECK(data == &status_log);
+    status_push((StatusEvent){feature, id, generation, true, *o, t, d});
+}
+
+static void status_finished(void *data, uint32_t feature, uint64_t id, uint64_t generation) {
+    MD_CHECK(data == &status_log);
+    status_push((StatusEvent){.feature = feature, .id = id, .generation = generation});
+}
+
+static void status_reset(void) {
+    pthread_mutex_lock(&status_log.mu);
+    status_log.count = 0;
+    pthread_mutex_unlock(&status_log.mu);
+}
+
+/* Started/finished counts for one ID; a finish never precedes its start. */
+static unsigned status_count(uint64_t id, bool started) {
+    unsigned n = 0, starts = 0;
+    pthread_mutex_lock(&status_log.mu);
+    for (size_t i = 0; i < status_log.count; ++i) {
+        const StatusEvent *e = &status_log.events[i];
+        if (e->id != id) continue;
+        if (e->started) ++starts;
+        else MD_CHECK(starts);
+        if (e->started == started) ++n;
+    }
+    pthread_mutex_unlock(&status_log.mu);
+    return n;
+}
+
+static bool status_reported_once(uint64_t id) {
+    return status_count(id, true) == 1 && status_count(id, false) == 1;
+}
+
+static const HostFeatureOwner http_status = { .kind = "live_nip98", .peer = "authority" };
+static const HostFeatureOwner stdio_status = { .kind = "local", .connection = 9 };
+static const HostOperationOwner stdio_owner = {
+    .kind = HOST_OWNER_STDIO, .generation = 123, .id.stdio_connection = 9,
+};
+
+/* Begin a reported handle; its start is reported before begin returns. */
+static HostFileResult start_reported(HostFiles *f, const HostOperationOwner *o, const HostFeatureOwner *status,
+                                     Lease *l, HostFileDirection d, const char *path, uint64_t size,
+                                     bool stat_only, uint64_t *id) {
+    HostFileSpec spec = {d, d == HOST_FILE_READ ? "export" : "drop", path, strlen(path), size, stat_only, status};
+    pthread_mutex_lock(&status_log.mu);
+    size_t before = status_log.count;
+    pthread_mutex_unlock(&status_log.mu);
+    HostFileResult r = host_files_begin(f, o, lease(l), &spec);
+    *id = 0;
+    /* Only this thread begins; concurrent events are worker finishes. */
+    pthread_mutex_lock(&status_log.mu);
+    for (size_t i = before; r.state == HOST_FILE_PENDING && i < status_log.count; ++i)
+        if (status_log.events[i].started) {
+            MD_CHECK(!*id);
+            *id = status_log.events[i].id;
+        }
+    pthread_mutex_unlock(&status_log.mu);
+    MD_CHECK(r.state != HOST_FILE_PENDING || (*id && *id <= INT64_MAX));
+    return r;
+}
+
+static void status_reports(HostFiles *f) {
+    status_reset();
+    /* Viewer-style handles (no status owner) are reported by the stream. */
+    HostFileResult h = opened(f, HOST_FILE_READ, "abc", 0);
+    host_files_cancel(f, &owner, HOST_FILE_READ, h.handle);
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle).state == HOST_FILE_CLOSED);
+    MD_CHECK(status_log.count == 0);
+
+    /* Read: open, chunk and finish. Owner, transport, direction, generation. */
+    uint64_t id, ids[8];
+    h = start_reported(f, &owner, &http_status, &auth, HOST_FILE_READ, "abc", 0, false, &id);
+    ids[0] = id;
+    pthread_mutex_lock(&status_log.mu);
+    const StatusEvent e = status_log.events[0];
+    pthread_mutex_unlock(&status_log.mu);
+    MD_CHECK(e.feature == MD_FEATURE_FILES_READ && e.generation == 123 && !strcmp(e.owner.kind, "live_nip98") &&
+             !strcmp(e.owner.peer, "authority") && !e.owner.connection &&
+             e.transport == HOST_FEATURE_HTTP && e.direction == HOST_FEATURE_OUT);
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle).state == HOST_FILE_OPEN);
+    MD_CHECK(host_files_read(f, &owner, h.handle, 0, 8).state == HOST_FILE_PENDING);
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle).eof);
+    MD_CHECK(status_count(id, true) == 1 && !status_count(id, false));
+    MD_CHECK(host_files_finish(f, &owner, HOST_FILE_READ, h.handle).state == HOST_FILE_PENDING);
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle).state == HOST_FILE_CLOSED);
+    MD_CHECK(status_reported_once(id));
+    /* Collecting the retained terminal result reports nothing more. */
+    MD_CHECK(host_files_take(f, &owner, HOST_FILE_READ, h.handle).state == HOST_FILE_CLOSED);
+    MD_CHECK(status_reported_once(id));
+
+    /* Write committed by a stdio owner: the connection, never a pubkey. */
+    size_t at = status_log.count;
+    h = start_reported(f, &stdio_owner, &stdio_status, &auth, HOST_FILE_WRITE, "status-upload", 3, false, &id);
+    ids[1] = id;
+    pthread_mutex_lock(&status_log.mu);
+    const StatusEvent w = status_log.events[at];
+    pthread_mutex_unlock(&status_log.mu);
+    MD_CHECK(w.feature == MD_FEATURE_FILES_WRITE && !strcmp(w.owner.kind, "local") && w.owner.connection == 9 &&
+             !w.owner.peer[0] && w.transport == HOST_FEATURE_STDIO && w.direction == HOST_FEATURE_IN);
+    MD_CHECK(host_files_test_wait(f, &stdio_owner, HOST_FILE_WRITE, h.handle).state == HOST_FILE_OPEN);
+    MD_CHECK(host_files_write(f, &stdio_owner, h.handle, 0, "abc", 3).state == HOST_FILE_PENDING);
+    MD_CHECK(host_files_test_wait(f, &stdio_owner, HOST_FILE_WRITE, h.handle).next_offset == 3);
+    MD_CHECK(host_files_finish(f, &stdio_owner, HOST_FILE_WRITE, h.handle).state == HOST_FILE_PENDING);
+    HostFileResult done = host_files_test_wait(f, &stdio_owner, HOST_FILE_WRITE, h.handle);
+    MD_CHECK(done.state == HOST_FILE_COMPLETE && done.published);
+    MD_CHECK(status_reported_once(id));
+
+    /* Owner cancel. */
+    h = start_reported(f, &owner, &http_status, &auth, HOST_FILE_WRITE, "status-cancel", 3, false, &id);
+    ids[2] = id;
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_WRITE, h.handle).state == HOST_FILE_OPEN);
+    host_files_cancel(f, &owner, HOST_FILE_WRITE, h.handle);
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_WRITE, h.handle).state == HOST_FILE_CLOSED);
+    MD_CHECK(status_reported_once(id));
+
+    /* Grant revocation, and a lease that stops validating. */
+    h = start_reported(f, &owner, &http_status, &auth, HOST_FILE_READ, "abc", 0, false, &id);
+    ids[3] = id;
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle).state == HOST_FILE_OPEN);
+    host_files_revoke(f, &owner, MD_FEATURE_FILES_READ);
+    host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle);
+    MD_CHECK(status_reported_once(id));
+    Lease lost = { .valid = true };
+    h = start_reported(f, &owner, &http_status, &lost, HOST_FILE_READ, "abc", 0, false, &id);
+    ids[4] = id;
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle).state == HOST_FILE_OPEN);
+    atomic_store(&lost.valid, false);
+    /* The next service call observes the lost lease; then await retirement. */
+    MD_CHECK(host_files_take(f, &owner, HOST_FILE_READ, h.handle).code == MD_MCP_DENIED);
+    host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle);
+    MD_CHECK(status_reported_once(id) && !atomic_load(&lost.refs));
+
+    /* Idle expiry, worker open failure and exact-path stat. */
+    h = start_reported(f, &owner, &http_status, &auth, HOST_FILE_READ, "abc", 0, false, &id);
+    ids[5] = id;
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle).state == HOST_FILE_OPEN);
+    host_files_test_idle(f);
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle).code == MD_MCP_TIMEOUT);
+    MD_CHECK(status_reported_once(id));
+    h = start_reported(f, &owner, &http_status, &auth, HOST_FILE_READ, "missing", 0, false, &id);
+    ids[6] = id;
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle).state == HOST_FILE_FAILED);
+    MD_CHECK(status_reported_once(id));
+    h = start_reported(f, &owner, &http_status, &auth, HOST_FILE_READ, "abc", 0, true, &id);
+    ids[7] = id;
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle).state == HOST_FILE_COMPLETE);
+    MD_CHECK(status_reported_once(id));
+    for (size_t i = 0; i < 8; ++i)
+        for (size_t j = 0; j < i; ++j) MD_CHECK(ids[i] != ids[j]);
+
+    /* A refused begin never reports. */
+    at = status_log.count;
+    HostFileSpec bad = {HOST_FILE_READ, "nope", "abc", 3, 0, false, &http_status};
+    MD_CHECK(host_files_begin(f, &owner, lease(&auth), &bad).code == MD_MCP_NOT_FOUND);
+    MD_CHECK(status_log.count == at);
+
+    /* Local Stop by ID: exactly that handle, feature-checked, then gone. */
+    HostFileResult keep = start_reported(f, &owner, &http_status, &auth, HOST_FILE_READ, "abc", 0, false, &ids[0]);
+    h = start_reported(f, &owner, &http_status, &auth, HOST_FILE_READ, "abc", 0, false, &id);
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, keep.handle).state == HOST_FILE_OPEN);
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle).state == HOST_FILE_OPEN);
+    MD_CHECK(!host_files_stop_operation(f, MD_FEATURE_FILES_WRITE, id));
+    MD_CHECK(!host_files_stop_operation(f, MD_FEATURE_FILES_READ, 0));
+    MD_CHECK(!host_files_stop_operation(f, MD_FEATURE_FILES_READ, ids[1]));
+    MD_CHECK(host_files_stop_operation(f, MD_FEATURE_FILES_READ, id));
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle).code == MD_MCP_NOT_FOUND);
+    MD_CHECK(status_reported_once(id) && !host_files_stop_operation(f, MD_FEATURE_FILES_READ, id));
+    MD_CHECK(host_files_take(f, &owner, HOST_FILE_READ, keep.handle).state == HOST_FILE_OPEN);
+    MD_CHECK(status_count(ids[0], true) == 1 && !status_count(ids[0], false));
+    host_files_cancel(f, &owner, HOST_FILE_READ, keep.handle);
+    host_files_test_wait(f, &owner, HOST_FILE_READ, keep.handle);
+    MD_CHECK(status_reported_once(ids[0]));
 }
 
 #ifndef _WIN32
@@ -181,7 +382,7 @@ static void traversal(HostFiles *f, FixtureDir root, FixtureDir rd) {
         "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a"};
     for (size_t i = 0; i < sizeof(bad)/sizeof(*bad); ++i)
         MD_CHECK(start(f, HOST_FILE_READ, bad[i], 0).code == MD_MCP_INVALID_ARGS);
-    HostFileSpec nul = { HOST_FILE_READ, "export", "a\0b", 3, 0, false };
+    HostFileSpec nul = { HOST_FILE_READ, "export", "a\0b", 3, 0, false, NULL };
     MD_CHECK(host_files_begin(f, &owner, lease(&auth), &nul).code == MD_MCP_INVALID_ARGS);
     MD_CHECK(opened(f, HOST_FILE_READ, "link/secret", 0).code == MD_MCP_DENIED);
     MD_CHECK(opened(f, HOST_FILE_READ, "symlink", 0).code == MD_MCP_DENIED);
@@ -611,6 +812,7 @@ int main(void) {
     HostFiles *f = host_files_create(&policy, 123, &lock);
     MD_CHECK(f && host_files_ready(f) == policy.enabled);
     if (!f || host_files_ready(f) != policy.enabled) return md_test_report();
+    host_files_set_activity(f, (HostFileActivity){&status_log, status_started, status_finished});
     MD_CHECK(!exists(wr, STALE) && !exists(nested, STALE));
     MD_CHECK(exists(wr, FAKE) && exists(wr, LINK) && exists(rd, STALE) && exists(shared, STALE) &&
              exists(wr, ".metadesk-stage-00112233445566778899aabbccddeefc") &&
@@ -643,6 +845,7 @@ int main(void) {
     writes(f, wr, nested);
     clipboard_commit_cases(f, wr);
     quota(f);
+    status_reports(f);
 
     arm(FILE_TEST_PARENT);
     HostFileResult h = start(f, HOST_FILE_READ, "abc", 0);
@@ -665,16 +868,22 @@ int main(void) {
 
     h = opened(f, HOST_FILE_WRITE, "shutdown", 0);
     MD_CHECK(h.state == HOST_FILE_OPEN);
+    /* The service fence finishes reported handles: idle and stuck in I/O. */
+    uint64_t fenced_id, stalled_id;
     size_t before = stages(wr);
+    HostFileResult fenced = start_reported(f, &owner, &http_status, &auth, HOST_FILE_WRITE, "fenced", 0, false, &fenced_id);
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_WRITE, fenced.handle).state == HOST_FILE_OPEN);
     arm(FILE_TEST_STAGED);
-    MD_CHECK(start(f, HOST_FILE_WRITE, "stalled", 0).state == HOST_FILE_PENDING);
+    MD_CHECK(start_reported(f, &owner, &http_status, &auth, HOST_FILE_WRITE, "stalled", 0, false,
+                            &stalled_id).state == HOST_FILE_PENDING);
     entered();
     host_files_test_expire_io(f);
     MD_CHECK(!host_files_ready(f) && start(f, HOST_FILE_WRITE, "stopped", 0).code == MD_MCP_UNAVAILABLE);
     resume(true);
     host_files_destroy(f);
+    MD_CHECK(status_reported_once(fenced_id) && status_reported_once(stalled_id));
     MD_CHECK(stages(wr) == before-1 && !exists(wr, "shutdown") && !exists(wr, "stalled") &&
-             exists(wr, "published"));
+             !exists(wr, "fenced") && exists(wr, "published"));
     MD_CHECK(!atomic_load(&auth.refs));
 #ifdef _WIN32
     host_instance_unlock(&lock);

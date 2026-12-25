@@ -106,10 +106,15 @@ static MdMcpOutcome commit(const MdMcpCaller *caller, const cJSON *args, void *d
         reply->root_count = host_files_root_ids(f, d, reply->roots);
         r->state = HOST_FILE_COMPLETE;
         break;
-    case STAT: case BEGIN:
+    case STAT: case BEGIN: {
+        /* Same authenticated caller identity as MCP leases (local status only). */
+        HostFeatureOwner status = host_feature_owner_mcp(caller);
+        HostFileSpec spec = q->spec;
+        spec.status = &status;
         *r = host_files_begin(f, &owner,
-            (HostFileLease){NULL, ordered_valid, ordered_ref, ordered_ref}, &q->spec);
+            (HostFileLease){NULL, ordered_valid, ordered_ref, ordered_ref}, &spec);
         break;
+    }
     case STATUS: *r = host_files_take(f, &owner, d, q->handle); break;
     case READ: *r = host_files_read(f, &owner, q->handle, q->offset, q->length); break;
     case WRITE: *r = host_files_write(f, &owner, q->handle, q->offset, q->bytes, q->length); break;

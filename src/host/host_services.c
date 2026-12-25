@@ -8,7 +8,25 @@
 static void files_invalidate(void *p) { host_files_fence(p); }
 static void files_stop(void *p) { host_files_stop(p); }
 static void files_destroy(void *p) { host_files_destroy(p); }
+static void files_started(void *s, uint32_t feature, uint64_t id, uint64_t generation,
+                          const HostFeatureOwner *owner, HostFeatureTransport transport,
+                          HostFeatureDirection direction) {
+    host_services_op_started(s, feature, id, generation, owner, transport, direction);
+}
+static void files_finished(void *s, uint32_t feature, uint64_t id, uint64_t generation) {
+    host_services_op_finished(s, feature, id, generation);
+}
 #endif
+
+static bool files_stop_operation(HostServices *s, uint32_t feature, uint64_t id) {
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
+    return (feature & (MD_FEATURE_FILES_READ | MD_FEATURE_FILES_WRITE)) &&
+        host_files_stop_operation(s->files.instance, feature, id);
+#else
+    (void)s; (void)feature; (void)id;
+    return false;
+#endif
+}
 
 #include <openssl/rand.h>
 #include <inttypes.h>
@@ -42,6 +60,12 @@ void host_services_start_files(HostServices *s, const HostInstanceLock *lock) {
         .instance = host_files_create(s->policy, atomic_load(&s->generation), lock),
         .invalidate = files_invalidate, .stop = files_stop, .destroy = files_destroy,
     };
+    /* MCP file handles report to the local status registry (W1.3b). */
+    host_files_set_activity(s->files.instance, (HostFileActivity){s, files_started, files_finished});
+    uint32_t ready = host_files_ready(s->files.instance);
+    for (uint32_t f = MD_FEATURE_FILES_READ; f <= MD_FEATURE_FILES_WRITE; f <<= 1)
+        if (s->policy->enabled & f)
+            host_services_status_set(s, f, (ready & f) ? HOST_FEATURE_READY : HOST_FEATURE_FAILED);
 #else
     (void)s;
     (void)lock;
@@ -78,7 +102,18 @@ void host_services_fence(HostServices *s) {
 }
 
 void host_services_invalidate(HostServices *s) {
-    atomic_fetch_add(&s->generation, 1);
+    pthread_mutex_lock(&s->status_mu);
+    uint64_t generation = atomic_fetch_add(&s->generation, 1) + 1;
+    /* A generation fence ends every reported operation, including ones whose
+     * finish will be reported against the new generation or never (stuck I/O). */
+    bool changed = false;
+    for (size_t i = 0; i < HOST_FEATURE_ACTIVITY_LIMIT; ++i)
+        if (s->operations[i].id && s->operations[i].generation != generation) {
+            s->operations[i] = (HostFeatureActivity){0};
+            changed = true;
+        }
+    if (changed) md_host_access_feature_changed(s->access);
+    pthread_mutex_unlock(&s->status_mu);
     host_capture_owner_fence(s->capture);
     SERVICE_PHASE(s, invalidate);
 }
@@ -277,7 +312,9 @@ static const char *feature_stop(void *data, uint32_t feature, uint64_t id) {
         md_mcp_context_invalidate(s->mcp,feature);
         if (s->stream_stop && !stream_shell_stop) s->stream_stop(s->stream_data,feature,0);
     } else if (id <= INT64_MAX) {
-        if (!md_mcp_context_invalidate_operation(s->mcp,feature,id)) error = "not_found";
+        /* Service-owned file handle IDs, then contextual MCP leases. */
+        if (!files_stop_operation(s,feature,id) &&
+            !md_mcp_context_invalidate_operation(s->mcp,feature,id)) error = "not_found";
     } else if (!s->stream_stop || !s->stream_stop(s->stream_data,feature,id)) error = "not_found";
 done:
     pthread_mutex_unlock(&s->stop_mu);
