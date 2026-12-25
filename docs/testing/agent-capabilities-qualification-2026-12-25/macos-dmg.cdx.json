@@ -1,0 +1,576 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-12-25T23:44:27.691386+00:00",
+    "component": {
+      "type": "application",
+      "name": "metadesk",
+      "version": "0.1.0",
+      "properties": [
+        {
+          "name": "org.metadesk:git-revision",
+          "value": "4896e540f261"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "application",
+      "name": "Metadesk-0.1.0-macos-arm64-adhoc.dmg",
+      "version": "0.1.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "0e1cccda280609e702aee9efc581415011d6c91f4940f49d0ad0e567bf304a52"
+        }
+      ],
+      "properties": [
+        {
+          "name": "org.metadesk:platform",
+          "value": "dmg"
+        },
+        {
+          "name": "org.metadesk:architecture",
+          "value": "arm64"
+        },
+        {
+          "name": "org.metadesk:signing",
+          "value": "Unsigned DMG; ad-hoc apps"
+        },
+        {
+          "name": "org.metadesk:codec-policy",
+          "value": "FFmpeg 8.1.2 LGPL, `h264` decode/parser, `h264_videotoolbox`"
+        }
+      ],
+      "components": [
+        {
+          "type": "application",
+          "name": "Metadesk.app",
+          "components": [
+            {
+              "type": "library",
+              "name": "libSDL2-2.0.0.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "f2528f1c190b3c0b44edc2195285ee7670327d6925037b750db82d5a408cbd79"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libavcodec.62.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "8abff5a2503f0cc21d9df5d08a000b9fe57cf6ed2ac47a2e854b21b54509b0a4"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libavutil.60.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "664f65be396be22b0f1f73b40f795c2ce43d99c8c44bdfd5ec8e3d6a108726f0"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libcjson.1.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "1fdc10b4d25b2ed8f4f7f305e3c76331b985ca7287f8fd5f1070bf4add61eefa"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libcrypto.3.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "cd369f59d12d88d85cb0d4cf2a7834dada896b1fe322fe1929676e4d4e2bbe28"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libcurl.4.8.0.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "f92b9a2bdb50cedc0d78f5daebf377891e187f58cb75429d22e2d3c8c1b20bbd"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libglib-2.0.0.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "aaed9a8cadadd20907fb01930f387090ccb0c7c47ed75a0a4ab3896915d3ece4"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libjansson.4.15.1.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "8a56612a5c8bf601fa24f2524025cdcb2b09895c6485948473b23c9421371bba"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libmetadesk.0.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "6c8945d5c3ddb93776dd4fdd6f8cca51adf2fbf853784803ea9a600b43db5610"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libnostr-json.2.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "d47259df41b2cf5607c288c89eaffe1559dd8471d7524f9f66cb8b5df55a1816"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libnsync.1.30.0.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "14f8ee3012391f15fe29588d0b0fa2ea2b306e825fa3a18609830c6386a12b7d"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libogg.0.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "801a18a896435dfcab882af92aaa82008137afa9b80d87145b9f7e464117c40c"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libopus.0.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "634c97fd340259cca021d8d844654afb9c02ce8190e2ac2d27f0af917c688001"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libpcre2-8.0.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "3fdb2dafb6da060042175bfb2809cc03e3354693ec9d5fc3071514c1d239da1f"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libpng16.16.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "bfc75ef9f60605a559ba18582de06e4e6d5048d57dda9b99be3fa62858152c7d"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libsecp256k1.7.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "21e64269029eba1fae62ee3c9b8be85f281e104b3b20bc02dee168a0af2a2b92"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libsodium.26.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "720c87d0a0ab88409232acff7aebd1a68b887d077be21737f09bc67f063369a2"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libspeexdsp.1.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "4fe37d74402c070d1a270d496942d060a2d1e6d739c45f38ddfc5b3f7cf416b1"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libssl.3.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "e7dd669312ba6e831a10207d299052dc009c748fc385308b493795d1bacf2c75"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libswresample.6.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "20bdfc1ebcd464787b1993438213c2336e39162968207264d8f3a09cdd8f205f"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libvterm.0.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "f55d21a589594e54cf7f91952f795bd26a83b9dbd3e4c7f160b12b51a3b02102"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libwebsockets.23.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "c248db3ebb95c19dcf8dfde63dbccfd21fc9d699e79dc28149fd6ecffa5d9177"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libyaml.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "c69f1ae6b122a00ffdd1ea67565eac0cf20480bc801e3787f99f2e5653f56c74"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libyuv.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "2a0d46bbcabc9204883163744f911180f785996078d13fdd1709c2d787d50eeb"
+                }
+              ]
+            }
+          ],
+          "properties": [
+            {
+              "name": "org.metadesk:bundle-identifier",
+              "value": "dev.metadesk.Metadesk"
+            },
+            {
+              "name": "org.metadesk:main-executable",
+              "value": "metadesk-client"
+            }
+          ]
+        },
+        {
+          "type": "application",
+          "name": "Metadesk Manager.app",
+          "components": [
+            {
+              "type": "library",
+              "name": "libSDL2-2.0.0.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "f2528f1c190b3c0b44edc2195285ee7670327d6925037b750db82d5a408cbd79"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libavcodec.62.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "8abff5a2503f0cc21d9df5d08a000b9fe57cf6ed2ac47a2e854b21b54509b0a4"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libavutil.60.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "664f65be396be22b0f1f73b40f795c2ce43d99c8c44bdfd5ec8e3d6a108726f0"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libcjson.1.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "1fdc10b4d25b2ed8f4f7f305e3c76331b985ca7287f8fd5f1070bf4add61eefa"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libcrypto.3.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "cd369f59d12d88d85cb0d4cf2a7834dada896b1fe322fe1929676e4d4e2bbe28"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libcurl.4.8.0.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "f92b9a2bdb50cedc0d78f5daebf377891e187f58cb75429d22e2d3c8c1b20bbd"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libglib-2.0.0.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "aaed9a8cadadd20907fb01930f387090ccb0c7c47ed75a0a4ab3896915d3ece4"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libjansson.4.15.1.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "8a56612a5c8bf601fa24f2524025cdcb2b09895c6485948473b23c9421371bba"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libmetadesk.0.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "6c8945d5c3ddb93776dd4fdd6f8cca51adf2fbf853784803ea9a600b43db5610"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libnostr-json.2.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "d47259df41b2cf5607c288c89eaffe1559dd8471d7524f9f66cb8b5df55a1816"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libnsync.1.30.0.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "14f8ee3012391f15fe29588d0b0fa2ea2b306e825fa3a18609830c6386a12b7d"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libopus.0.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "634c97fd340259cca021d8d844654afb9c02ce8190e2ac2d27f0af917c688001"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libpcre2-8.0.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "3fdb2dafb6da060042175bfb2809cc03e3354693ec9d5fc3071514c1d239da1f"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libsecp256k1.7.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "21e64269029eba1fae62ee3c9b8be85f281e104b3b20bc02dee168a0af2a2b92"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libsodium.26.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "720c87d0a0ab88409232acff7aebd1a68b887d077be21737f09bc67f063369a2"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libssl.3.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "e7dd669312ba6e831a10207d299052dc009c748fc385308b493795d1bacf2c75"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libvterm.0.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "f55d21a589594e54cf7f91952f795bd26a83b9dbd3e4c7f160b12b51a3b02102"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libwebsockets.23.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "c248db3ebb95c19dcf8dfde63dbccfd21fc9d699e79dc28149fd6ecffa5d9177"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libyaml.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "c69f1ae6b122a00ffdd1ea67565eac0cf20480bc801e3787f99f2e5653f56c74"
+                }
+              ]
+            },
+            {
+              "type": "library",
+              "name": "libyuv.dylib",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "2a0d46bbcabc9204883163744f911180f785996078d13fdd1709c2d787d50eeb"
+                }
+              ]
+            }
+          ],
+          "properties": [
+            {
+              "name": "org.metadesk:bundle-identifier",
+              "value": "dev.metadesk.Manager"
+            },
+            {
+              "name": "org.metadesk:main-executable",
+              "value": "metadesk-macos-manager"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "FFmpeg",
+          "version": "8.1.2",
+          "licenses": [
+            {
+              "license": {
+                "id": "LGPL-2.1-or-later"
+              }
+            }
+          ],
+          "properties": [
+            {
+              "name": "org.metadesk:encoders",
+              "value": "h264_videotoolbox"
+            },
+            {
+              "name": "org.metadesk:source-sha256",
+              "value": "464beb5e7bf0c311e68b45ae2f04e9cc2af88851abb4082231742a74d97b524c"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "nostrc",
+      "version": "e61df5198abef58f079a22ff1e1b5b9971879eee",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/chebizarro/nostrc/tree/e61df5198abef58f079a22ff1e1b5b9971879eee"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "Dear ImGui",
+      "version": "1.90.4",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    }
+  ]
+}
