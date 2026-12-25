@@ -40,6 +40,11 @@ FLATPAK_EXTRA = {
     'amf-headers': 'MIT; build headers only, not shipped',
     'patchelf': 'GPL-3.0-or-later; build tool, removed by manifest cleanup',
 }
+# Built by packaging/windows/build-arm64.sh from sources.lock.json and linked
+# statically (stage.py checks the symbols and stages the license).
+WINDOWS_STATIC = {
+    'libvterm': 'MIT; static, host PTY service and viewer terminal pane',
+}
 
 
 def routes(*maps):
@@ -93,8 +98,14 @@ def flatpak_rows(modules):
     return rows
 
 
-def windows_rows(policy):
-    return [(name, entry['version'], entry['license']) for name, entry in policy.items()]
+def windows_rows(policy, lock):
+    rows = [(name, entry['version'], entry['license']) for name, entry in policy.items()]
+    for name, license_id in WINDOWS_STATIC.items():
+        version = archive_version(lock[name]['url'])
+        if not version:
+            raise ValueError(f'{name}: Windows static library has no versioned archive pin')
+        rows.append((name, version, license_id))
+    return rows
 
 
 def table(header, rows):
@@ -114,7 +125,8 @@ def render(root=ROOT):
         'The macOS and Flatpak licenses are the reviewed routes the release gate',
         '(`packaging/release/source_offers.py`) checks measured libraries against;',
         'the Windows rows are the MSYS2 package policy that `packaging/windows/stage.py`',
-        'enforces. The producers stage each component\'s own license texts. The',
+        'enforces, plus the libraries it links statically from `sources.lock.json`.',
+        'The producers stage each component\'s own license texts. The',
         'AppImage closure is measured at build time from Ubuntu packages and recorded,',
         'with source packages and copyright files, in its `bundle.json` and source',
         'attachment (see "Portable Linux release offers").',
@@ -123,9 +135,11 @@ def render(root=ROOT):
         '',
         table('Component', dmg_rows(load('packaging/macos/deps.lock.json'))),
         '',
-        '### Windows MSI (`packaging/windows/runtime-licenses.json`, MSYS2 CLANGARM64)',
+        '### Windows MSI (`packaging/windows/runtime-licenses.json`, MSYS2 CLANGARM64; '
+        'static from `packaging/windows/sources.lock.json`)',
         '',
-        table('Package', windows_rows(load('packaging/windows/runtime-licenses.json'))),
+        table('Package', windows_rows(load('packaging/windows/runtime-licenses.json'),
+                                      load('packaging/windows/sources.lock.json'))),
         '',
         '### Flatpak Client and Manager (`packaging/flatpak/modules.json`)',
         '',

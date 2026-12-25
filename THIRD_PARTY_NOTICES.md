@@ -199,7 +199,8 @@ Every private component each artifact builds or redistributes, as pinned.
 The macOS and Flatpak licenses are the reviewed routes the release gate
 (`packaging/release/source_offers.py`) checks measured libraries against;
 the Windows rows are the MSYS2 package policy that `packaging/windows/stage.py`
-enforces. The producers stage each component's own license texts. The
+enforces, plus the libraries it links statically from `sources.lock.json`.
+The producers stage each component's own license texts. The
 AppImage closure is measured at build time from Ubuntu packages and recorded,
 with source packages and copyright files, in its `bundle.json` and source
 attachment (see "Portable Linux release offers").
@@ -232,7 +233,7 @@ attachment (see "Portable Linux release offers").
 | nostrc | e61df5198abe | MIT |
 | nostrc-fips | e61df5198abe | MIT; static embedded FIPS node, with lwIP (BSD-3-Clause) and the fips port (MIT) |
 
-### Windows MSI (`packaging/windows/runtime-licenses.json`, MSYS2 CLANGARM64)
+### Windows MSI (`packaging/windows/runtime-licenses.json`, MSYS2 CLANGARM64; static from `packaging/windows/sources.lock.json`)
 
 | Package | Pin | License |
 |---|---|---|
@@ -253,7 +254,6 @@ attachment (see "Portable Linux release offers").
 | libiconv | 1.19.1-1 | LGPL-2.1-or-later (library only) |
 | libidn2 | 2.3.8-5 | LGPL-3.0-or-later (library only) |
 | libjpeg-turbo | 3.2.1-1 | BSD-3-Clause, IJG and Zlib |
-| libvterm | 0.3.3-1 | MIT |
 | libpng | 1.6.59-2 | libpng-2.0 |
 | libpsl | 0.21.5-3 | MIT |
 | libssh2 | 1.11.1-4 | BSD-3-Clause |
@@ -274,6 +274,7 @@ attachment (see "Portable Linux release offers").
 | sdl3 | 3.4.20-1 | Zlib |
 | zlib | 1.4-2 | Zlib |
 | zstd | 1.5.7-2 | BSD-3-Clause (non-GPL alternative) |
+| libvterm | 0.3.3 | MIT; static, host PTY service and viewer terminal pane |
 
 ### Flatpak Client and Manager (`packaging/flatpak/modules.json`)
 

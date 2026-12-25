@@ -62,6 +62,30 @@ class PackagingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'CA bundle SHA256 mismatch'):
                 stage_module.stage_ca(ROOT.parent.parent, build, stage)
 
+    def test_static_libvterm_license_and_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inputs, stage = root / 'inputs', root / 'stage'
+            (inputs / 'libvterm').mkdir(parents=True)
+            (stage / 'licenses').mkdir(parents=True)
+            (inputs / 'libvterm/LICENSE').write_text('MIT fixture')
+            lock = {'libvterm': {'url': 'https://example.invalid/libvterm-0.3.3.tar.gz',
+                                 'sha256': 'a' * 64}}
+            receipt = stage_module.stage_vterm(inputs, stage, lock)
+            self.assertEqual(receipt, {
+                'linkage': 'static', 'license': 'MIT', 'license_path': 'licenses/libvterm-LICENSE',
+                'source': lock['libvterm']})
+            self.assertEqual((stage / 'licenses/libvterm-LICENSE').read_text(), 'MIT fixture')
+            (inputs / 'libvterm/LICENSE').unlink()
+            with self.assertRaisesRegex(ValueError, 'no LICENSE'):
+                stage_module.stage_vterm(inputs, stage, lock)
+
+    def test_static_libvterm_symbol_gate(self):
+        stage_module.require_static_vterm('0000000140001000 T vterm_new\n', 'metadesk-host.exe')
+        for symbols in ('', '0000000140001000 U vterm_new\n', '0000000140001000 T vterm_new_x\n'):
+            with self.subTest(symbols=symbols), self.assertRaisesRegex(ValueError, 'statically link libvterm'):
+                stage_module.require_static_vterm(symbols, 'metadesk-client.exe')
+
     def test_msi_version_order(self):
         versions = ['0.1.0-dev', '0.1.0-alpha.5', '0.1.0-alpha.6', '0.1.0-alpha.63',
                     '0.1.0-beta.1', '0.1.0-beta.63', '0.1.0-rc.1', '0.1.0-rc.63',

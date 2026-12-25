@@ -14,7 +14,7 @@ if (Test-Path $Output) { throw 'Output directory must be new' }
 $Stage = (Resolve-Path $Stage).Path
 $Output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
 if ($Output.StartsWith($Stage.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Output must be outside stage' }
-foreach ($required in 'metadesk-host.exe','metadesk-client.exe','LICENSE','THIRD_PARTY_NOTICES.md','LGPL-SOURCE-OFFER.md','ffmpeg-corresponding-source.tar.gz','runtime-manifest.json','cacert.pem','licenses/cacert-MPL-2.0.txt','source-inputs.json','licenses/nostrc-LICENSE','licenses/lwip-COPYING','licenses/fips-upstream-LICENSE') {
+foreach ($required in 'metadesk-host.exe','metadesk-client.exe','LICENSE','THIRD_PARTY_NOTICES.md','LGPL-SOURCE-OFFER.md','ffmpeg-corresponding-source.tar.gz','runtime-manifest.json','cacert.pem','licenses/cacert-MPL-2.0.txt','source-inputs.json','licenses/nostrc-LICENSE','licenses/lwip-COPYING','licenses/fips-upstream-LICENSE','licenses/libvterm-LICENSE') {
     if (!(Test-Path (Join-Path $Stage $required) -PathType Leaf)) { throw "Incomplete stage: $required" }
 }
 $manifestPath = Join-Path $Stage 'runtime-manifest.json'
@@ -33,6 +33,11 @@ if ($node.linkage -cne 'static' -or $node.library -cne 'libmetadesk-0.dll' -or
     !$manifest.files.'libmetadesk-0.dll' -or $node.source.url -cne $lock.nostrc.url -or
     $node.source.commit -cne $lock.nostrc.commit -or $node.source.tree -cne $lock.nostrc.tree) {
     throw 'Missing embedded FIPS node or mismatch with the locked nostrc source'
+}
+$vterm = $manifest.static_libraries.libvterm
+if ($vterm.linkage -cne 'static' -or $vterm.license_path -cne 'licenses/libvterm-LICENSE' -or
+    $vterm.source.url -cne $lock.libvterm.url -or $vterm.source.sha256 -cne $lock.libvterm.sha256) {
+    throw 'Missing static libvterm receipt or mismatch with the locked archive'
 }
 $nodePatch = '0001-nip11-use-windows-ca.patch'
 $nodePatchPath = "sources/nostrc/$nodePatch"

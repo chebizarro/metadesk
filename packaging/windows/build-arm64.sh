@@ -33,6 +33,18 @@ cmake -S "$out/secp256k1" -B "$out/secp-build" -G Ninja \
   -DSECP256K1_BUILD_BENCHMARK=OFF -DSECP256K1_BUILD_EXAMPLES=OFF
 cmake --build "$out/secp-build" -j2
 cmake --install "$out/secp-build"
+# libvterm (MIT) for the host PTY service and viewer terminal pane: built
+# privately from the same reviewed archive as the macOS and Flatpak producers
+# and linked statically, so the build does not depend on the VM's packages.
+# The release archive carries its generated encoding tables; no libtool/perl.
+mkdir -p "$out/vterm-obj" "$out/vterm-install/include" "$out/vterm-install/lib/pkgconfig"
+for src in "$inputs"/libvterm/src/*.c; do
+  cc -O2 -std=c99 -Wall -I"$inputs/libvterm/include" -c "$src" -o "$out/vterm-obj/$(basename "$src" .c).o"
+done
+llvm-ar rcs "$out/vterm-install/lib/libvterm.a" "$out"/vterm-obj/*.o
+cp "$inputs/libvterm/include/vterm.h" "$inputs/libvterm/include/vterm_keycodes.h" "$out/vterm-install/include/"
+sed -e "s|@LIBDIR@|$(cygpath -m "$out/vterm-install/lib")|" -e "s|@INCDIR@|$(cygpath -m "$out/vterm-install/include")|" \
+  "$inputs/libvterm/vterm.pc.in" > "$out/vterm-install/lib/pkgconfig/vterm.pc"
 mkdir -p "$out/headers"
 cp -R "$inputs/amf/amf/public/include" "$out/headers/AMF"
 cp -R "$inputs/nv-codec-headers" "$out/nv-codec-headers"
@@ -40,7 +52,7 @@ make -C "$out/nv-codec-headers" PREFIX="$out/headers" install
 CC=cc AR=llvm-ar MD_FFMPEG_JOBS=2 MD_FFMPEG_ARCH=aarch64 MD_FFMPEG_TARGET_OS=mingw32 \
   PKG_CONFIG_PATH="$out/headers/lib/pkgconfig" MD_FFMPEG_CFLAGS="-I$out/headers" \
   sh "$repo/packaging/ffmpeg/build-minimal-lgpl.sh" windows "$inputs/ffmpeg" "$out/ffmpeg"
-export PKG_CONFIG_PATH="$out/secp-install/lib/pkgconfig:$out/ffmpeg/install/lib/pkgconfig"
+export PKG_CONFIG_PATH="$out/secp-install/lib/pkgconfig:$out/ffmpeg/install/lib/pkgconfig:$out/vterm-install/lib/pkgconfig"
 cmake -S "$out/nostrc" -B "$out/nostrc/build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
   -DCMAKE_C_FLAGS=-DSECP256K1_STATIC -DCMAKE_CXX_FLAGS=-DSECP256K1_STATIC \

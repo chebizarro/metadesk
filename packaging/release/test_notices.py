@@ -33,11 +33,20 @@ class Notices(unittest.TestCase):
             with self.subTest(artifact=artifact, name=name):
                 self.assertTrue(any(n == name and l.startswith(license_id) for n, _p, l in rows))
 
+    def test_msi_lists_its_static_libvterm(self):
+        # The MSI links libvterm statically from its source lock, not MSYS2.
+        windows = self.text.split('### Windows MSI')[1].split('### ')[0]
+        lock = json.loads((notices.ROOT / 'packaging/windows/sources.lock.json').read_text())
+        self.assertIn('libvterm-0.3.3.tar.gz', lock['libvterm']['url'])
+        self.assertIn('| libvterm | 0.3.3 | MIT; static,', windows)
+        policy = json.loads((notices.ROOT / 'packaging/windows/runtime-licenses.json').read_text())
+        self.assertNotIn('libvterm', policy)
+
     def test_unreviewed_pin_fails_rendering(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for rel in ('packaging/macos/deps.lock.json', 'packaging/windows/runtime-licenses.json',
-                        'packaging/flatpak/modules.json'):
+                        'packaging/windows/sources.lock.json', 'packaging/flatpak/modules.json'):
                 (root / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(notices.ROOT / rel, root / rel)
             notices.render(root)

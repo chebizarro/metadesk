@@ -23,6 +23,11 @@
     "commit": "6e2c8bc4ecdc6e71dbe7a368f360d8d453ce435d",
     "tree": "ad8f91b605a0bc4ad4df97059c4131792abca5ed"
   },
+  "libvterm": {
+    "type": "archive",
+    "url": "https://www.leonerd.org.uk/code/libvterm/libvterm-0.3.3.tar.gz",
+    "sha256": "09156f43dd2128bd347cbeebe50d9a571d32c64e0cf18d211197946aff7226e0"
+  },
   "amf": {
     "type": "git-blobs",
     "base_url": "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/AMF/57ee0cfb0e1a08d9041f77435653794c1b012be0/",

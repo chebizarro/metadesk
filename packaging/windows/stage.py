@@ -68,6 +68,23 @@ def stage_node(repo, nostrc, build, out, nm, lock):
             'source_patch': {'path': patch_path, 'sha256': sha(out / patch_path)}}
 
 
+def stage_vterm(inputs, out, lock):
+    """libvterm is built from the locked archive and linked statically into the
+    host (PTY service) and client (terminal pane): ship its MIT notice."""
+    source = inputs / 'libvterm/LICENSE'
+    require(source.is_file(), 'locked libvterm source has no LICENSE')
+    license_path = 'licenses/libvterm-LICENSE'
+    shutil.copy2(source, out / license_path)
+    spec = lock['libvterm']
+    return {'linkage': 'static', 'license': 'MIT', 'license_path': license_path,
+            'source': {'url': spec['url'], 'sha256': spec['sha256']}}
+
+
+def require_static_vterm(symbols, executable):
+    require(re.search(r'^\S+ T vterm_new$', symbols, re.M),
+            f'{executable} does not statically link libvterm (shell/terminal disabled?)')
+
+
 def stage_glib_source(inputs, out, lock):
     # The DLL is LGPL; offer the matching upstream tarball and every input
     # to the exact MSYS2 build recipe, not just the upstream homepage.
@@ -134,6 +151,9 @@ def main():
     lock = json.loads(lock.read_text())
     ca_bundle = stage_ca(a.repo, a.build, out)
     node = stage_node(a.repo, a.nostrc, a.build, out, a.prefix / 'bin/llvm-nm.exe', lock)
+    vterm = stage_vterm(a.inputs, out, lock)
+    for exe in ('metadesk-host.exe', 'metadesk-client.exe'):
+        require_static_vterm(run(a.prefix / 'bin/llvm-nm.exe', '--defined-only', a.build / exe), exe)
     while queue:
         src = queue.pop(0)
         key = src.name.lower()
@@ -215,9 +235,11 @@ def main():
     (out / 'sources').mkdir(exist_ok=True)
     shutil.copy2(a.inputs / 'libidn2.tar.gz', out / 'sources/libidn2.tar.gz')
     require('libglib-2.0-0.dll' in inventory, 'expected dynamically linked GLib')
+    require(not any(k.startswith('libvterm') for k in inventory), 'libvterm must be static, not a DLL')
     glib_source = stage_glib_source(a.inputs, out, lock)
     (out / 'runtime-manifest.json').write_text(json.dumps({
         'files': inventory, 'ca_bundle': ca_bundle, 'embedded_fips_node': node,
+        'static_libraries': {'libvterm': vterm},
         'os_imports_not_bundled': sorted(systems), 'packages': packages,
         'glib_source_files': glib_source,
         'ffmpeg_source_sha256': sha(out / 'ffmpeg-corresponding-source.tar.gz')}, indent=2) + '\n')

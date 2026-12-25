@@ -50,9 +50,14 @@ DPAPI-encrypted.
 Use a CLANGARM64 shell in a private tree, **never** a sibling's build/install
 paths. Prerequisites: MSYS2 clang, Python >=3.12, CMake, Meson, Ninja, pkgconf;
 MSYS git/make/patch/diffutils; installed CLANGARM64 development/runtime packages
-listed in `docs/testing/windows-build.md` plus libvpl, libsodium, libyaml, GLib, libpng, libvterm (CLANGARM64 0.3.3-1), opus, libogg and speexdsp. The VM qualification
+listed in `docs/testing/windows-build.md` plus libvpl, libsodium, libyaml, GLib, libpng, opus, libogg and speexdsp. The VM qualification
 extracts the three missing MSYS tools privately, without altering its package
-database. All compile commands are bounded to `-j2`. In `sources.lock.json`,
+database. libvterm (MIT; host PTY service and viewer terminal pane) is not an
+MSYS2 package input: `build-arm64.sh` compiles the locked 0.3.3 release archive,
+the one the macOS and Flatpak producers use, and links it statically into both
+executables. `stage.py` fails unless both define `vterm_new` and no libvterm DLL
+is in the closure; it stages the `LICENSE` and records the archive in
+`runtime-manifest.json`, which `build-msi.ps1` checks against the lock. All compile commands are bounded to `-j2`. In `sources.lock.json`,
 `type: git` (FFmpeg, nv-codec-headers, nostrc and secp256k1) shallow-fetches
 the full `commit`, verifies it and its `tree`, and exports only the locked
 source. `type: git-blobs` verifies individual files by Git blob ID (AMF and
