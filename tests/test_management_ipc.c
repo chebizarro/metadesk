@@ -206,6 +206,80 @@ static void subset_test(const char *path,MdHostAccess *a,const char *request_id)
     cJSON_Delete(v);
 }
 
+/* An older host on a real private endpoint: canned access.list replies.
+ * Records every method so the test can prove no access.set was sent. */
+typedef struct {
+    int listener;
+    const char *replies[4];
+    size_t count;
+    char methods[4][32];
+} OlderHost;
+
+static void *older_host_serve(void *data) {
+    OlderHost *h = data;
+    for (size_t i = 0; i < h->count; ++i) {
+        int fd = accept(h->listener,NULL,NULL);
+        MD_CHECK(fd >= 0);
+        char line[4096]; size_t used = 0; char ch = 0;
+        while (used + 1 < sizeof(line) && recv(fd,&ch,1,0) == 1 && ch != '\n') line[used++] = ch;
+        line[used] = 0;
+        cJSON *request = cJSON_Parse(line);
+        const char *method = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(request,"method"));
+        snprintf(h->methods[i],sizeof(h->methods[i]),"%s",method ? method : "");
+        cJSON_Delete(request);
+        MD_CHECK(send(fd,h->replies[i],strlen(h->replies[i]),0) == (ssize_t)strlen(h->replies[i]));
+        close(fd);
+    }
+    return NULL;
+}
+
+#define OLDER_PEER "00000000000000000000000000000000000000000000000000000000000000aa"
+#define OLDER_REPLY(extra) "{\"v\":1,\"ok\":true,\"generation\":\"0123456789abcdef0123456789abcdef\"," \
+    "\"revision\":4,\"requests\":[],\"session\":null,\"policy_available\":true,\"policy_version\":3," \
+    "\"clients\":[{\"peer\":\"" OLDER_PEER "\",\"caps\":\"video\",\"features\":0," \
+    "\"feature_locked\":false,\"review_required\":false}]" extra "}\n"
+
+/* md-lyku: the CLI never edits through a host that cannot enforce the policy
+ * ceiling or the feature vocabulary, and a policy-less host refuses cleanly. */
+static void grants_cli_test(const char *dir,const char *path) {
+    cJSON *v = call(path,"access.list");
+    /* The ceiling is the capability policy, not just today's viewer offer. */
+    MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(v,"grantable_features")) ==
+             (MD_FEATURE_SCREENSHOT | MD_FEATURE_FILES_READ));
+    MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(v,"supported_features")) ==
+             MD_FEATURE_SCREENSHOT);
+    cJSON_Delete(v);
+    MD_CHECK(md_management_grants_cli(path,MD_GRANTS_SHOW,OLDER_PEER,0,false) == 1);
+    MD_CHECK(md_management_grants_cli(path,MD_GRANTS_GRANT,OLDER_PEER,MD_FEATURE_FILES_READ,false) == 1);
+    MD_CHECK(md_management_grants_cli(path,MD_GRANTS_GRANT,"AA",MD_FEATURE_FILES_READ,false) == 2);
+    MD_CHECK(md_management_grants_cli(path,MD_GRANTS_GRANT,OLDER_PEER,1u << 6,false) == 2);
+
+    char fake[108];
+    snprintf(fake,sizeof(fake),"%s/older.sock",dir);
+    OlderHost older = {.listener = socket(AF_UNIX,SOCK_STREAM,0), .count = 3, .replies = {
+        /* No policy ceiling (predates the check). */
+        OLDER_REPLY(",\"features_v1\":[\"screenshot\",\"audio-live\",\"audio-record\","
+                    "\"files-read\",\"files-write\",\"shell\"]"),
+        /* No feature vocabulary at all (predates features_v1). */
+        OLDER_REPLY(",\"grantable_features\":8"),
+        /* A different vocabulary than this CLI knows. */
+        OLDER_REPLY(",\"grantable_features\":8,\"features_v1\":[\"screenshot\"]"),
+    }};
+    MD_CHECK(older.listener >= 0);
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    strcpy(addr.sun_path,fake);
+    MD_CHECK(!bind(older.listener,(struct sockaddr *)&addr,sizeof(addr)) && !chmod(fake,0600));
+    MD_CHECK(!listen(older.listener,4));
+    pthread_t thread;
+    MD_CHECK(!pthread_create(&thread,NULL,older_host_serve,&older));
+    for (size_t i = 0; i < older.count; ++i)
+        MD_CHECK(md_management_grants_cli(fake,MD_GRANTS_GRANT,OLDER_PEER,MD_FEATURE_FILES_READ,false) == 1);
+    MD_CHECK(!pthread_join(thread,NULL));
+    for (size_t i = 0; i < older.count; ++i) MD_CHECK(!strcmp(older.methods[i],"access.list"));
+    close(older.listener);
+    MD_CHECK(!unlink(fake));
+}
+
 static void feature_status_test(const char *path,HostServices *s) {
     const MdMcpHostProviders providers = {.ready=files_ready,.operation=host_services_mcp_operation};
     MdMcpContext *ctx = md_mcp_context_create(&(MdMcpContextConfig){
@@ -601,6 +675,7 @@ int main(void) {
     v=call(path,"access.list");
     MD_CHECK(v && cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(v,"policy_available")));
     MD_CHECK(cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(v,"clients"))); cJSON_Delete(v);
+    grants_cli_test(dir,path);
     // Unknown policy fields and unsupported versions never become commands.
     cJSON *bad=cJSON_Parse("{\"v\":2,\"method\":\"access.remove\"}");
     v=md_management_call(path,bad); MD_CHECK(v && cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(v,"ok"))); cJSON_Delete(v); cJSON_Delete(bad);

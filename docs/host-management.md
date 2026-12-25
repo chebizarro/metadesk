@@ -515,6 +515,19 @@ Oversized policy lists return `policy_too_large`, unavailable and no partial
 clients; the 8192-byte framing bound is unchanged. Normal and subscription
 snapshots also expose `supported`, the host's locally restricted capability mask.
 
+Feature grants ride on `access.set`. An updated client adds an exact
+`features` mask and echoes the host's complete `features_v1` vocabulary, for
+example
+`{"v":1,"method":"access.set",...,"caps":2,"features":8,"features_v1":["screenshot","audio-live","audio-record","files-read","files-write","shell"]}`.
+Each client also reports `features` and `feature_locked`. Policy snapshots
+expose `grantable_features`, the capability-policy `enabled` mask. A set may
+keep features the principal already holds, but may add only grantable ones;
+otherwise the host returns `feature_not_enabled`. A client without the
+vocabulary, or a principal whose feature record is locked, gets
+`feature_vocabulary_required`. The host then publishes nothing. The headless
+`metadesk-host access show-features|grant-features|revoke-features|set-features`
+commands use exactly this path (see [access policy](access.md#grant-features-without-a-manager)).
+
 Set replaces the exact known mask (zero means `none`); remove deletes the
 client from the relay list. Both use the host's private list writer, never GUI
 relay publication. The host checks generation, access revision and policy

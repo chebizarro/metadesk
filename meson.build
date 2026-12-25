@@ -2163,6 +2163,9 @@ if enable_nip5f and (host_os == 'linux' or host_os == 'darwin')
   test('managed co-host lifecycle and instance lock', accounts_python,
     args : [files('tests/test_cohost.py'), metadesk_host, test_host_binding, access_signer_fixture] + screenshot_test_args,
     timeout : 90)
+  test('access feature grants live co-host', accounts_python,
+    args : [files('tests/test_access_features_cli.py'), metadesk_host, test_host_binding, access_signer_fixture],
+    timeout : 90, is_parallel : false) # one capability-enabled host per desktop session
   test('managed host signals exits and IPC', accounts_python,
     args : [files('tests/test_managed_mode.py'), metadesk_host, access_signer_fixture, test_host_lifecycle],
     timeout : 60)

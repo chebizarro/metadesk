@@ -29,10 +29,14 @@ def main():
         member = ["p", CLIENT_PK]
         grant = ["metadesk-caps", CLIENT_PK, "v1:video"]
         feature = ["metadesk-features", CLIENT_PK, "v1:screenshot"]
+        # A newer writer's vocabulary: readable, never rewritten by this host.
+        locked = ["metadesk-features", CLIENT_PK, "v1:screenshot,teleport"]
         cases = [
             ("view-only input/action/tree denial", [member, grant], 1),
             ("private feature tag preserves base scope; legacy Manager edits refused",
              [member, grant, feature], 1),
+            ("unknown feature vocabulary is locked for CLI and Manager edits",
+             [member, grant, locked], 1),
             ("revoked on next negotiation", [member, [*grant[:2], "v1:none"]], 0),
             ("removed on next negotiation", [], 0),
             ("legacy empty", [member], 0),
@@ -68,7 +72,8 @@ def main():
             for offset, (label, tags, expected) in enumerate(cases):
                 event = {"kind": 30000, "pubkey": HOST_PK, "created_at": int(time.time()) + offset,
                          "tags": [["d", "metadesk-allowlist"]], "content": ""}
-                if feature in tags:
+                featured = feature in tags or locked in tags
+                if featured:
                     event["tags"].append(["metadesk-acl", "features-v1"])
                 cipher = subprocess.run([crypto, "host"], input=json.dumps(
                     {"method": "nip44_encrypt", "params": {"peer_pub": HOST_PK, "plaintext": json.dumps(tags)}}),
@@ -81,8 +86,10 @@ def main():
                 with relay.lock:
                     relay.events = {event["id"]: event}
                 args = [binding, "--grant-fixture", url, str(expected)]
-                if feature in tags:
+                if featured:
                     args.append(str(Path(tmp).resolve() / "manager.sock"))
+                if locked in tags:
+                    args.append("locked")
                 result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=25)
                 assert result.returncode == 0, (label, result.stdout, result.stderr)
                 print("PASS:", label)

@@ -54,6 +54,8 @@ typedef struct {
     void *feature_data;
     void (*feature_snapshot)(void *, cJSON *);
     const char *(*feature_stop)(void *, uint32_t, uint64_t);
+    /* Capability-policy enabled set: the ceiling for newly granted features. */
+    uint32_t (*feature_policy)(void *);
     bool stopped, stop_notified;
     bool active_taken;
     int64_t startup_until; /* armed only on a taken, still-fresh reservation */
