@@ -130,13 +130,27 @@ void host_services_status_arm(HostServices *s, uint32_t feature) {
     pthread_mutex_unlock(&s->status_mu);
 }
 
+HostFeatureOwner host_feature_owner_mcp(const MdMcpCaller *caller) {
+    static const char *classes[] = {"loopback","bearer","static_npub","live_nip98","local"};
+    HostFeatureOwner owner = {.kind = classes[caller->provenance]};
+    if (caller->provenance == MD_MCP_STDIO) owner.connection = caller->connection;
+    else snprintf(owner.peer, sizeof(owner.peer), "%s", caller->pubkey);
+    return owner;
+}
+
+HostFeatureOwner host_feature_owner_viewer(const char *peer) {
+    HostFeatureOwner owner = {.kind = "viewer"};
+    snprintf(owner.peer, sizeof(owner.peer), "%s", peer ? peer : "");
+    return owner;
+}
+
 void host_services_op_started(HostServices *s, uint32_t feature, uint64_t id, uint64_t generation,
-                              const char *owner_class, HostFeatureTransport transport,
+                              const HostFeatureOwner *owner, HostFeatureTransport transport,
                               HostFeatureDirection direction) {
     pthread_mutex_lock(&s->status_mu);
     if (generation == atomic_load(&s->generation) && !atomic_load(&s->fenced)) {
         for (size_t i = 0; i < HOST_FEATURE_ACTIVITY_LIMIT; ++i) if (!s->operations[i].id) {
-            s->operations[i] = (HostFeatureActivity){feature,id,generation,transport,owner_class,direction};
+            s->operations[i] = (HostFeatureActivity){feature,id,generation,transport,*owner,direction};
             md_host_access_feature_changed(s->access);
             break;
         }
@@ -157,14 +171,14 @@ void host_services_op_finished(HostServices *s, uint32_t feature, uint64_t id, u
     pthread_mutex_unlock(&s->status_mu);
 }
 
-void host_services_mcp_operation(void *data, uint32_t f, uint64_t id, MdMcpProvenance owner,
+void host_services_mcp_operation(void *data, uint32_t f, uint64_t id, const MdMcpCaller *caller,
                                  bool started) {
-    static const char *classes[] = {"loopback","bearer","static_npub","live_nip98","local"};
     HostServices *s = data;
     uint64_t generation = atomic_load(&s->generation);
+    HostFeatureOwner owner = host_feature_owner_mcp(caller);
     if (!started) host_services_op_finished(s,f,id,generation);
-    else host_services_op_started(s,f,id,generation,classes[owner],
-        owner == MD_MCP_STDIO ? HOST_FEATURE_STDIO : HOST_FEATURE_HTTP,
+    else host_services_op_started(s,f,id,generation,&owner,
+        caller->provenance == MD_MCP_STDIO ? HOST_FEATURE_STDIO : HOST_FEATURE_HTTP,
         f == MD_FEATURE_SHELL ? HOST_FEATURE_DUPLEX :
         f == MD_FEATURE_FILES_WRITE ? HOST_FEATURE_IN : HOST_FEATURE_OUT);
 }
@@ -203,7 +217,14 @@ static void feature_snapshot(void *data, cJSON *snapshot) {
             char id[21];
             snprintf(id,sizeof(id),"%" PRIu64,op->id);
             cJSON_AddStringToObject(entry,"operation_id",id);
-            cJSON_AddStringToObject(entry,"owner_class",op->owner_class);
+            cJSON_AddStringToObject(entry,"owner_class",op->owner.kind);
+            /* Trusted owner-only IPC: identify the principal, never payload. */
+            if (op->owner.peer[0]) cJSON_AddStringToObject(entry,"owner_pubkey",op->owner.peer);
+            else if (op->owner.connection) {
+                char connection[21];
+                snprintf(connection,sizeof(connection),"%" PRIu64,op->owner.connection);
+                cJSON_AddStringToObject(entry,"owner_connection",connection);
+            }
             cJSON_AddStringToObject(entry,"transport",transports[op->transport]);
             cJSON_AddStringToObject(entry,"direction",directions[op->direction]);
         }

@@ -562,8 +562,22 @@ static NSString *DefaultDiscovery(NSString **hostKey) {
     NSDictionary *cmd = [_featureStops objectForKey:sender];
     if (cmd && !_busy) [_link command:cmd];
 }
-- (void)addFeatureRow:(NSString *)text feature:(NSString *)feature operation:(NSString *)operation stop:(BOOL)stop {
+/* Who runs the operation: a peer fingerprint (npub in the tooltip) or the
+ * local stdio connection instance. */
+static NSString *MDFeatureOwner(NSDictionary *op, NSString **npub) {
+    NSString *kind = [op[@"owner_class"] isKindOfClass:NSString.class] ? op[@"owner_class"] : @"";
+    id peer = op[@"owner_pubkey"], connection = op[@"owner_connection"];
+    NSString *fingerprint = [peer isKindOfClass:NSString.class] ? MDHostFingerprint(peer) : nil;
+    *npub = fingerprint ? MDHostNpub(peer) : nil;
+    if (fingerprint) return [NSString stringWithFormat:@"%@ %@",kind,fingerprint];
+    if ([connection isKindOfClass:NSString.class])
+        return [NSString stringWithFormat:@"%@ connection %@",kind,connection];
+    return kind;
+}
+- (void)addFeatureRow:(NSString *)text feature:(NSString *)feature operation:(NSString *)operation
+                 stop:(BOOL)stop tooltip:(NSString *)tooltip {
     NSTextField *label = MDWrappingValue(text);
+    label.toolTip = tooltip;
     if (!stop || ![_snapshot[@"generation"] isKindOfClass:NSString.class]) {
         [_features addArrangedSubview:label];
         return;
@@ -591,12 +605,13 @@ static NSString *DefaultDiscovery(NSString **hostKey) {
         if (![ops isKindOfClass:NSArray.class]) ops = @[];
         BOOL armed = [f[@"armed"] respondsToSelector:@selector(boolValue)] && [f[@"armed"] boolValue];
         [self addFeatureRow:[NSString stringWithFormat:@"%@ · %@%@",name,f[@"state"] ?: @"",armed ? @" · Armed" : @""]
-            feature:name operation:nil stop:armed || [ops count] > 0];
+            feature:name operation:nil stop:armed || [ops count] > 0 tooltip:nil];
         for (NSDictionary *op in ops) {
             if (![op isKindOfClass:NSDictionary.class] || ![op[@"operation_id"] isKindOfClass:NSString.class]) continue;
+            NSString *npub = nil, *owner = MDFeatureOwner(op,&npub);
             [self addFeatureRow:[NSString stringWithFormat:@"%@ · Operation %@ · %@ · %@ · %@",name,
-                op[@"operation_id"],op[@"owner_class"],op[@"transport"],op[@"direction"]]
-                feature:name operation:op[@"operation_id"] stop:YES];
+                op[@"operation_id"],owner,op[@"transport"],op[@"direction"]]
+                feature:name operation:op[@"operation_id"] stop:YES tooltip:npub];
         }
     }
 }

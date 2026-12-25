@@ -46,6 +46,39 @@ static cJSON *stop(const char *path,const char *feature,const char *generation,c
     return r;
 }
 
+/* Run the headless `access features|stop` path in-process and parse stdout. */
+static cJSON *features_cli(const char *path,int *rc,int argc,char **argv) {
+    char name[]="/tmp/md-features-cli-XXXXXX";
+    int fd=mkstemp(name);
+    MD_CHECK(fd>=0 && !unlink(name));
+    fflush(stdout);
+    int saved=dup(STDOUT_FILENO);
+    MD_CHECK(saved>=0 && dup2(fd,STDOUT_FILENO)==STDOUT_FILENO);
+    *rc=md_management_features_cli(path,argc,argv);
+    fflush(stdout);
+    MD_CHECK(dup2(saved,STDOUT_FILENO)==STDOUT_FILENO);
+    close(saved);
+    char text[16384]={0};
+    MD_CHECK(lseek(fd,0,SEEK_SET)==0);
+    ssize_t n=read(fd,text,sizeof(text)-1);
+    close(fd);
+    MD_CHECK(n>=0);
+    return n>0 ? cJSON_Parse(text) : NULL;
+}
+
+static const cJSON *status_row(const cJSON *rows,const char *feature) {
+    const cJSON *row;
+    cJSON_ArrayForEach(row,rows)
+        if (!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(row,"feature")),feature))
+            return row;
+    abort();
+}
+
+static const char *op_string(const cJSON *op,const char *key) {
+    const char *v=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(op,key));
+    return v ? v : "";
+}
+
 static const cJSON *feature_row(const cJSON *snapshot,const char *feature) {
     const cJSON *row;
     cJSON_ArrayForEach(row,cJSON_GetObjectItemCaseSensitive(snapshot,"feature_status"))
@@ -76,7 +109,8 @@ static void feature_status_test(const char *path,HostServices *s) {
 
     MdMcpCaller stdio = {.context=ctx,.provenance=MD_MCP_STDIO,.connection=7,
         .caps=MD_CAP_AGENT,.required_feature=MD_FEATURE_FILES_READ};
-    MdMcpCaller http = {.context=ctx,.provenance=MD_MCP_LIVE_NIP98,.pubkey="private-owner",
+    static const char owner_key[]="7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e";
+    MdMcpCaller http = {.context=ctx,.provenance=MD_MCP_LIVE_NIP98,
         .caps=MD_CAP_AGENT,.required_feature=MD_FEATURE_FILES_READ};
     ContextGate a,b;
     context_gate_init(&a); context_gate_init(&b);
@@ -89,17 +123,59 @@ static void feature_status_test(const char *path,HostServices *s) {
     const cJSON *entry = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(row,"operations"),0);
     char id[21];
     snprintf(id,sizeof(id),"%" PRIu64,op.operation);
-    MD_CHECK(entry && cJSON_GetArraySize(entry) == 4);
+    MD_CHECK(entry && cJSON_GetArraySize(entry) == 5);
     MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(entry,"operation_id")),id));
     MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(entry,"transport")),"stdio"));
+    /* Stdio owner: the connection instance, never a pubkey. */
+    MD_CHECK(!strcmp(op_string(entry,"owner_class"),"local") &&
+             !strcmp(op_string(entry,"owner_connection"),"7") &&
+             !cJSON_GetObjectItemCaseSensitive(entry,"owner_pubkey"));
     MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(row,"state")),"active"));
     cJSON_Delete(snapshot);
     md_management_subscription_close(sub);
 
+    memcpy(http.pubkey,owner_key,sizeof(owner_key));
     md_mcp_caller_refresh(&http);
     MdMcpOutcome other = context_fixture_begin(&http,NULL,&b);
     MD_CHECK(other.code == MD_MCP_OK);
     context_gate_wait(&b,1);
+    char other_id[21];
+    snprintf(other_id,sizeof(other_id),"%" PRIu64,other.operation);
+
+    /* `metadesk-host access features`: both owners, rendered like access lists. */
+    int rc = -1;
+    char *features_argv[] = {"features"};
+    cJSON *printed = features_cli(path,&rc,1,features_argv);
+    MD_CHECK(rc == 0 && cJSON_IsArray(printed) && cJSON_GetArraySize(printed) == MD_FEATURE_COUNT);
+    const cJSON *cli_ops = cJSON_GetObjectItemCaseSensitive(status_row(printed,"files-read"),"operations");
+    MD_CHECK(cJSON_GetArraySize(cli_ops) == 2);
+    const cJSON *cli_op;
+    bool saw_stdio = false, saw_http = false;
+    cJSON_ArrayForEach(cli_op,cli_ops) {
+        if (!strcmp(op_string(cli_op,"operation_id"),id)) {
+            saw_stdio = !strcmp(op_string(cli_op,"owner_connection"),"7") &&
+                !cJSON_GetObjectItemCaseSensitive(cli_op,"owner_npub");
+        } else if (!strcmp(op_string(cli_op,"operation_id"),other_id)) {
+            saw_http = !strcmp(op_string(cli_op,"owner_class"),"live_nip98") &&
+                !strcmp(op_string(cli_op,"transport"),"http") &&
+                !strcmp(op_string(cli_op,"owner_pubkey"),owner_key) &&
+                !strcmp(op_string(cli_op,"owner_fingerprint"),"7e7e 7e7e 7e7e 7e7e") &&
+                !strncmp(op_string(cli_op,"owner_npub"),"npub1",5);
+        }
+    }
+    MD_CHECK(saw_stdio && saw_http);
+    char *printed_text = cJSON_PrintUnformatted(printed);
+    MD_CHECK(printed_text && !strstr(printed_text,op.handle) && !strstr(printed_text,other.handle) &&
+             !strstr(printed_text,"worker-built"));
+    free(printed_text);
+    cJSON_Delete(printed);
+    /* Usage errors never contact the endpoint; a dead endpoint is reported. */
+    char *bad_argv[] = {"stop"}, *extra_argv[] = {"features","x"};
+    MD_CHECK(md_management_features_cli(path,1,bad_argv) == 2);
+    MD_CHECK(md_management_features_cli(path,2,extra_argv) == 2);
+    char missing[128];
+    snprintf(missing,sizeof(missing),"%s.missing",path);
+    MD_CHECK(!features_cli(missing,&rc,1,features_argv) && rc == 1);
     snapshot = stop(path,"files-read","stale",id);
     MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(snapshot,"error")),"conflict"));
     cJSON_Delete(snapshot);
@@ -110,11 +186,24 @@ static void feature_status_test(const char *path,HostServices *s) {
     MD_CHECK(cJSON_GetArraySize(ops) == 1);
     entry = cJSON_GetArrayItem(ops,0);
     MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(entry,"transport")),"http"));
+    /* HTTP owner: the authenticated NIP-98 principal; still no payload. */
+    MD_CHECK(!strcmp(op_string(entry,"owner_pubkey"),owner_key) &&
+             !cJSON_GetObjectItemCaseSensitive(entry,"owner_connection"));
     char *json = cJSON_PrintUnformatted(snapshot);
-    MD_CHECK(json && !strstr(json,"private-owner") && !strstr(json,op.handle) &&
+    MD_CHECK(json && !strstr(json,op.handle) &&
              !strstr(json,other.handle) && !strstr(json,"worker-built"));
     free(json);
     cJSON_Delete(snapshot);
+
+    /* `access stop FEATURE ID`: an unknown ID is refused and changes nothing;
+     * the listed ID stops exactly that operation. */
+    char *unknown_argv[] = {"stop","files-read","999999"};
+    MD_CHECK(!features_cli(path,&rc,3,unknown_argv) && rc == 1);
+    char *stop_argv[] = {"stop","files-read",other_id};
+    printed = features_cli(path,&rc,3,stop_argv);
+    MD_CHECK(rc == 0 && cJSON_IsArray(printed));
+    MD_CHECK(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(status_row(printed,"files-read"),"operations")) == 0);
+    cJSON_Delete(printed);
 
     snapshot = stop(path,"files-read",NULL,NULL);
     MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(snapshot,"ok")));

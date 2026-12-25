@@ -52,8 +52,10 @@ static void host_clipboard_activity(HostCtx *ctx, MdFeatureOperation *op, bool s
     uint32_t feature = md_feature_grant(op->feature);
     if (start && !op->local_activity) {
         op->local_activity = ++ctx->next_feature_activity | (UINT64_C(1) << 63);
+        HostFeatureOwner owner = host_feature_owner_viewer(ctx->pending_client_pk);
+        owner.kind = "clipboard";
         host_services_op_started(ctx->services, feature, op->local_activity, generation,
-            "clipboard", HOST_FEATURE_STREAM, op->feature == MD_WIRE_FILES_READ ? HOST_FEATURE_OUT : HOST_FEATURE_IN);
+            &owner, HOST_FEATURE_STREAM, op->feature == MD_WIRE_FILES_READ ? HOST_FEATURE_OUT : HOST_FEATURE_IN);
     } else if (!start && op->local_activity) {
         host_services_op_finished(ctx->services, feature, op->local_activity, generation);
         op->local_activity = 0;

@@ -525,8 +525,16 @@ is available.
 
 The management snapshot and subscription publish `feature_status` with
 `feature`, `state`, `armed`, and `operations`. The operation ID is an opaque
-decimal string scoped to the enclosing snapshot's `generation`. Operations
-expose only ID, owner class, transport and host-relative direction. A
+decimal string scoped to the enclosing snapshot's `generation`. Each operation
+lists its ID, `owner_class`, transport and host-relative direction, plus the
+owner's identity so you can tell principals apart before pressing Stop:
+`owner_pubkey` (lowercase hex) for a viewer or HTTP/NIP-98 caller, or
+`owner_connection` (an opaque decimal stdio connection instance) for stdio.
+The Managers show the owner as its key fingerprint with the npub as a tooltip,
+and `access features` adds `owner_fingerprint` and `owner_npub` to its output.
+The owner-only endpoint is trusted local state; operations never include
+handles, paths, terminal contents or other payload, and the host's stderr
+logs stay free of peer identities. A
 `feature.stop` command with a specific operation ID must include that
 generation; without an ID it stops the entire named feature. Stopping armed
 capture disarms the feature for this host run, including its other capture

@@ -323,7 +323,7 @@ static void stop_feature(GtkButton *button, MdManagerAccess *self) {
     md_manager_host_command(self->host,g_object_get_data(G_OBJECT(button),"feature-stop"));
 }
 
-static void feature_row(MdManagerAccess *self,const cJSON *snapshot,const char *feature,
+static GtkWidget *feature_row(MdManagerAccess *self,const cJSON *snapshot,const char *feature,
                         const char *title,const char *detail,const char *id,gboolean stop,gboolean enabled) {
     GtkWidget *r=row(title,detail);
     if (stop) {
@@ -341,6 +341,19 @@ static void feature_row(MdManagerAccess *self,const cJSON *snapshot,const char *
         adw_action_row_add_suffix(ADW_ACTION_ROW(r),button);
     }
     gtk_list_box_append(self->features,r);
+    return r;
+}
+
+/* Who runs the operation: a peer fingerprint (npub in the tooltip) or the
+ * local stdio connection instance. */
+static char *feature_owner(const cJSON *op) {
+    const char *kind=md_manager_json_string(op,"owner_class");
+    const char *connection=md_manager_json_string(op,"owner_connection");
+    char fingerprint[20];
+    if (md_manager_fingerprint(md_manager_json_string(op,"owner_pubkey"),fingerprint))
+        return g_strdup_printf("%s %s",kind,fingerprint);
+    if (*connection) return g_strdup_printf("%s connection %s",kind,connection);
+    return g_strdup(kind);
 }
 
 static void render_features(MdManagerAccess *self,const cJSON *snapshot,gboolean enabled) {
@@ -358,9 +371,12 @@ static void render_features(MdManagerAccess *self,const cJSON *snapshot,gboolean
         cJSON_ArrayForEach(op,ops) {
             const char *id=md_manager_json_string(op,"operation_id");
             g_autofree char *title=g_strdup_printf("%s · Operation %s",name,id);
-            g_autofree char *detail=g_strdup_printf("%s · %s · %s",md_manager_json_string(op,"owner_class"),
+            g_autofree char *owner=feature_owner(op);
+            g_autofree char *npub=md_manager_npub(md_manager_json_string(op,"owner_pubkey"));
+            g_autofree char *detail=g_strdup_printf("%s · %s · %s",owner,
                 md_manager_json_string(op,"transport"),md_manager_json_string(op,"direction"));
-            feature_row(self,snapshot,name,title,detail,id,TRUE,enabled);
+            GtkWidget *r=feature_row(self,snapshot,name,title,detail,id,TRUE,enabled);
+            if (npub) gtk_widget_set_tooltip_text(r,npub);
         }
     }
 }

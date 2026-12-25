@@ -19,6 +19,7 @@
 #include <sddl.h>
 #endif
 #include "md_time.h"
+#include "identity_resolver.h"
 #include "host_presence.h"
 #include "managed_store.h"
 #ifdef __APPLE__
@@ -1123,6 +1124,24 @@ int md_host_management_cli(const char *area, int argc, char **argv) {
     cJSON_Delete(reply); return rc;
 }
 
+/* Render peer owners with the same fingerprint/npub helpers as access lists. */
+static void features_cli_owner_names(cJSON *status) {
+    cJSON *row, *op;
+    cJSON_ArrayForEach(row,status) {
+        cJSON_ArrayForEach(op,item(row,"operations")) {
+            MdIdentity owner = {0};
+            const char *peer = str(op,"owner_pubkey");
+            char fingerprint[MD_KEY_FINGERPRINT_SIZE];
+            if (!peer || !md_key_fingerprint(peer,fingerprint)) continue;
+            snprintf(owner.pubkey,sizeof(owner.pubkey),"%s",peer);
+            char *npub = md_identity_npub(&owner);
+            cJSON_AddStringToObject(op,"owner_fingerprint",fingerprint);
+            if (npub) cJSON_AddStringToObject(op,"owner_npub",npub);
+            free(npub);
+        }
+    }
+}
+
 int md_management_features_cli(const char *path, int argc, char **argv) {
     bool stop = argc >= 2 && argc <= 3 && !strcmp(argv[0],"stop");
     if (!stop && (argc != 1 || strcmp(argv[0],"features"))) return 2;
@@ -1144,10 +1163,11 @@ int md_management_features_cli(const char *path, int argc, char **argv) {
         fprintf(stderr,"access: management endpoint unavailable\n");
         return 1;
     }
-    const cJSON *status = item(reply,"feature_status");
+    cJSON *status = cJSON_GetObjectItemCaseSensitive(reply,"feature_status");
     int rc = !cJSON_IsTrue(item(reply,"ok")) || !cJSON_IsArray(status);
     if (rc) fprintf(stderr,"access: %s\n",str(reply,"error") ? str(reply,"error") : "feature status unavailable");
     else {
+        features_cli_owner_names(status);
         char *text = cJSON_PrintUnformatted(status);
         if (text) { puts(text); free(text); } else rc = 1;
     }

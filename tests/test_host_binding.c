@@ -2647,8 +2647,20 @@ static void test_local_stream_stop(void) {
         MD_FEATURE_FILES_READ,&op) == MD_FEATURE_DISPATCH && op);
     uint64_t id = UINT64_C(1) << 63;
     op->local_activity = id;
+    snprintf(ctx.pending_client_pk,sizeof(ctx.pending_client_pk),"%064x",0x5eed);
+    HostFeatureOwner owner = host_feature_owner_viewer(ctx.pending_client_pk);
     host_services_op_started(&services,MD_FEATURE_FILES_READ,id,atomic_load(&services.generation),
-        "viewer",HOST_FEATURE_STREAM,HOST_FEATURE_OUT);
+        &owner,HOST_FEATURE_STREAM,HOST_FEATURE_OUT);
+    cJSON *status = cJSON_CreateObject();
+    access.feature_snapshot(access.feature_data,status);
+    const cJSON *row, *entry = NULL;
+    cJSON_ArrayForEach(row,cJSON_GetObjectItemCaseSensitive(status,"feature_status"))
+        if (!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(row,"feature")),"files-read"))
+            entry = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(row,"operations"),0);
+    MD_CHECK(entry && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(entry,"owner_class")),"viewer"));
+    MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(entry,"owner_pubkey")),
+                     ctx.pending_client_pk));
+    cJSON_Delete(status);
     MD_CHECK(!access.feature_stop(access.feature_data,MD_FEATURE_FILES_READ,id));
     MD_CHECK(!op->id);
     MD_CHECK(md_feature_admit(&ctx.feature_ops,&start,MD_FEATURE_VIEWER,MD_FEATURE_FILES_READ,

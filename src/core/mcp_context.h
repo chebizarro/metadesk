@@ -48,9 +48,10 @@ typedef struct {
     /* Optional final publication fence, called under the context lock. It
      * must not re-enter MCP or take a lock held by a context publisher. */
     uint32_t (*commit_ready)(void *host);
-    /* Serialized under the context lock; do not reenter the context. */
+    /* Serialized under the context lock; do not reenter the context. The
+     * owner is the authenticated lease caller (borrowed for the call only). */
     void (*operation)(void *host, uint32_t feature, uint64_t id,
-                      MdMcpProvenance owner, bool started);
+                      const MdMcpCaller *owner, bool started);
     /* Atomic/nonblocking generation projection, including under runtime lock. */
     uint64_t (*screenshot_geometry)(void *host);
     /* Nonblocking admission, then use the contextual operation worker. */

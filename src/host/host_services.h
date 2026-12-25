@@ -28,12 +28,20 @@ typedef enum {
 typedef enum { HOST_FEATURE_STREAM, HOST_FEATURE_HTTP, HOST_FEATURE_STDIO } HostFeatureTransport;
 typedef enum { HOST_FEATURE_OUT, HOST_FEATURE_IN, HOST_FEATURE_DUPLEX } HostFeatureDirection;
 enum { HOST_PTY_SESSION_LIMIT = 2, HOST_FEATURE_ACTIVITY_LIMIT = 32 + HOST_PTY_SESSION_LIMIT };
+/* Authenticated operation owner for the trusted local status snapshot only.
+ * Never log it: audit records stay metadata-only. */
+typedef struct {
+    const char *kind;     /* static class: viewer, local, live_nip98, ... */
+    char peer[65];        /* viewer or HTTP principal pubkey (hex), else empty */
+    uint64_t connection;  /* stdio connection instance, else zero */
+} HostFeatureOwner;
+
 /* 16 contextual leases + 16 stream operations + independent PTY slots. */
 typedef struct {
     uint32_t feature;
     uint64_t id, generation;
     HostFeatureTransport transport;
-    const char *owner_class; /* static, authenticated class; never an identity or payload */
+    HostFeatureOwner owner;
     HostFeatureDirection direction;
 } HostFeatureActivity;
 
@@ -101,9 +109,12 @@ void host_services_set_mcp(HostServices *, MdMcpContext *);
 void host_services_status_set(HostServices *, uint32_t feature, HostFeatureState);
 void host_services_status_arm(HostServices *, uint32_t feature);
 void host_services_op_started(HostServices *, uint32_t feature, uint64_t id, uint64_t generation,
-                              const char *owner_class, HostFeatureTransport, HostFeatureDirection);
+                              const HostFeatureOwner *, HostFeatureTransport, HostFeatureDirection);
 void host_services_op_finished(HostServices *, uint32_t feature, uint64_t id, uint64_t generation);
-void host_services_mcp_operation(void *, uint32_t, uint64_t, MdMcpProvenance, bool);
+/* Owner from an authenticated MCP caller: class plus pubkey or stdio connection. */
+HostFeatureOwner host_feature_owner_mcp(const MdMcpCaller *);
+HostFeatureOwner host_feature_owner_viewer(const char *peer);
+void host_services_mcp_operation(void *, uint32_t, uint64_t, const MdMcpCaller *, bool);
 bool host_services_same_owner(const HostServices *, const HostOperationOwner *,
                               const HostOperationOwner *);
 bool host_services_pin_source(const HostServices *, bool capture_allowed);

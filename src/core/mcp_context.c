@@ -100,7 +100,7 @@ static void report(MdMcpLease *op, bool started)
     const MdMcpContextConfig *cfg = &op->owner.context->config;
     if (cfg->providers && cfg->providers->operation)
         cfg->providers->operation(cfg->provider_context, op->owner.required_feature,
-                                  op->serial, op->owner.provenance, started);
+                                  op->serial, &op->owner, started);
 }
 
 static void retire(MdMcpLease *op)

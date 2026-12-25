@@ -973,6 +973,9 @@ static void test_local_stop(void)
     const cJSON *viewer_op = cJSON_GetArrayItem(activity, 0), *mcp_op = cJSON_GetArrayItem(activity, 1);
     MD_CHECK(!strcmp(str(viewer_op, "transport"), "stream") && !strcmp(str(viewer_op, "owner_class"), "viewer"));
     MD_CHECK(!strcmp(str(mcp_op, "transport"), "stdio") && !strcmp(str(mcp_op, "owner_class"), "local"));
+    /* The local snapshot names the owner: viewer peer or stdio connection. */
+    MD_CHECK(!strcmp(str(viewer_op, "owner_pubkey"), "peer") && !get(viewer_op, "owner_connection"));
+    MD_CHECK(!strcmp(str(mcp_op, "owner_connection"), "1") && !get(mcp_op, "owner_pubkey"));
     MD_CHECK(!strcmp(str(viewer_op, "direction"), "bidirectional") &&
              !strcmp(str(mcp_op, "direction"), "bidirectional"));
     uint64_t id = strtoull(str(viewer_op, "operation_id"), NULL, 10);
