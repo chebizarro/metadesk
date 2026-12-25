@@ -14,8 +14,11 @@ using `packaging/linux/build-nostrc.sh`). The embedded FIPS node comes from a
 second nostrc source at its own revision (`NOSTRC_FIPS_REVISION` in
 `.github/workflows/release.yml`), with that revision written to its
 `.nostrc-commit`; see [the native packages](../linux/README.md). Never consume a shared build tree.
-Ubuntu native build dependencies are listed in `packaging/linux/Containerfile.producer`;
-add VAAPI/DRM, NV codec and AMF **headers**, not vendor GPU runtimes. The canonical
+Ubuntu native build dependencies are listed in `packaging/linux/debian/build-packages.txt`
+(the release runner installs that list); add VAAPI/DRM, NV codec and AMF
+**headers**, not vendor GPU runtimes. `build-product.sh` requires libvterm
+(`-Dshell=enabled`) for the viewer terminal pane, and `assemble.py` refuses a
+closure without `libopus` or `libvterm`. The canonical
 `container` FFmpeg profile is also the Linux portable-image profile; x86_64
 additionally needs oneVPL, ARM64 must not acquire QSV.
 

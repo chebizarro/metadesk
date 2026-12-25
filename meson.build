@@ -2011,6 +2011,11 @@ if host_os != 'windows'
   test('Release embedded mesh packaging', find_program('python3'),
     args : ['-B', '-m', 'unittest', 'discover', '-s', meson.project_source_root() / 'packaging/release',
             '-p', 'test_mesh.py'])
+  test('Release viewer terminal packaging', find_program('python3'),
+    args : ['-B', '-m', 'unittest', 'discover', '-s', meson.project_source_root() / 'packaging/release',
+            '-p', 'test_terminal.py'])
+  test('AppImage and Flatpak packaging policy', find_program('python3'),
+    args : ['-B', files('packaging/appimage/tests/test_packaging.py')])
 endif
 
 if host_os == 'darwin'

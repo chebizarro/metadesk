@@ -3,12 +3,17 @@
 import importlib.util
 import json
 from pathlib import Path
+import re
+import shlex
 import subprocess
 import unittest
 ROOT = Path(__file__).resolve().parents[3]
 spec = importlib.util.spec_from_file_location('assemble', ROOT / 'packaging/appimage/assemble.py')
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
+spec = importlib.util.spec_from_file_location('source_offers', ROOT / 'packaging/release/source_offers.py')
+offers = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(offers)
 class Packaging(unittest.TestCase):
     def test_glibc_is_not_bundled(self):
         for name in ('libc.so.6','libm.so.6','libpthread.so.0','ld-linux-aarch64.so.1','libresolv.so.2'):
@@ -61,4 +66,36 @@ class Packaging(unittest.TestCase):
             prefix = manifest['modules'][-1]['build-options']['env']['MD_FIPSNODE_PREFIX']
             self.assertIn(prefix,mods['nostrc-fips']['build-commands'][-1])
             self.assertIn(prefix.removeprefix('/app'),manifest['cleanup'])
+    def test_viewer_terminal_is_bundled(self):
+        # md-72z1.31: both Flatpak clients and the AppImage carry libvterm, so
+        # the viewer terminal pane is built rather than silently omitted.
+        script = (ROOT/'packaging/flatpak/build-product.sh').read_text().replace('\\\n',' ')
+        setup, = re.findall(r'^meson setup (.+)$', script, re.M)
+        options = dict(a.removeprefix('-D').split('=',1) for a in shlex.split(setup) if a.startswith('-D'))
+        self.assertEqual(options['shell'],'enabled')
+        mods = json.loads((ROOT/'packaging/flatpak/modules.json').read_text())['modules']
+        names = [m['name'] for m in mods]
+        vterm = mods[names.index('libvterm')]
+        source, = vterm['sources']
+        lock, = (p for p in json.loads((ROOT/'packaging/macos/deps.lock.json').read_text()) if p['name']=='libvterm')
+        pins = json.loads((ROOT/'packaging/release/reviewed-source-pins.json').read_text())
+        # One reviewed libvterm source everywhere it is built from source.
+        self.assertEqual((source['url'],source['sha256']),(lock['url'],lock['sha256']))
+        self.assertEqual(pins['flatpak']['libvterm'],lock['sha256'])
+        self.assertIn('/app/share/licenses/libvterm/LICENSE',' '.join(vterm['post-install']))
+        self.assertTrue(any('install-lib' in c for c in vterm['build-commands']))
+        self.assertNotIn('install-bin',' '.join(vterm['build-commands']))
+        self.assertEqual(offers.FLATPAK['libvterm'],('libvterm','MIT'))
+        # The release gate accepts the measured libvterm DSO only through the reviewed module.
+        inventory = {'libraries': {'libavcodec.so.62':{}, 'libavutil.so.60':{}, 'libvterm.so.0':{}},
+                     'modules': [vterm]}
+        result = offers.verify_libraries({'platform':'flatpak-client'}, inventory, None, 'ffmpeg-source.tar.xz')
+        self.assertEqual(result['libvterm.so.0']['license'],'MIT')
+        drifted = dict(vterm, sources=[dict(source, sha256='0'*64)])
+        with self.assertRaises(ValueError):
+            offers.verify_libraries({'platform':'flatpak-client'}, dict(inventory, modules=[drifted]), None, 'ffmpeg-source.tar.xz')
+        # The AppImage refuses a closure without the pane's runtime.
+        mod.require_viewer_runtimes({'libopus.so.0':{}, 'libvterm.so.0':{}})
+        for records in ({'libopus.so.0':{}}, {'libvterm.so.0':{}}, {'libopus.so.0':{}, 'libvterm-extra.so.0':{}}):
+            with self.assertRaises(ValueError): mod.require_viewer_runtimes(records)
 if __name__ == '__main__': unittest.main()

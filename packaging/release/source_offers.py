@@ -18,6 +18,8 @@ LAUNCHPAD = 'https://api.launchpad.net/1.0/ubuntu/+archive/primary'
 # Reviews apply to the selected libraries, not to every file of the source tree.
 FLATPAK = {
     'libopus': ('opus', 'BSD-3-Clause'),
+    # The viewer terminal pane (md-72z1.31); the GNOME runtime has no libvterm.
+    'libvterm': ('libvterm', 'MIT'),
     'libSDL2-2.0': ('sdl2', 'Zlib'), 'libcjson': ('cjson', 'MIT'),
     'libb2': ('libb2', 'CC0-1.0'), 'libjansson': ('jansson', 'MIT'),
     'libsecp256k1': ('secp256k1', 'MIT'), 'libnsync': ('nsync', 'Apache-2.0'),
