@@ -964,6 +964,49 @@ if dep_png.found()
   host_deps += [dep_png]
 endif
 
+audio_opt = get_option('audio')
+audio_found = false
+if not audio_opt.disabled()
+  dep_opus = dependency('opus', required : audio_opt)
+  dep_ogg = dependency('ogg', required : audio_opt)
+  # swr_alloc_set_opts2 and AVChannelLayout.
+  dep_swr = dependency('libswresample', required : false)
+  dep_swr_avutil = dependency('libavutil', required : false)
+  swr_found = dep_swr.found() and dep_swr_avutil.found()
+  if swr_found
+    swr_found = cc.has_function('swr_alloc_set_opts2',
+      prefix : '#include <libswresample/swresample.h>', dependencies : [dep_swr, dep_swr_avutil])
+  endif
+  dep_speexdsp = dependency('speexdsp', required : false)
+  audio_found = dep_opus.found() and dep_ogg.found() and (swr_found or dep_speexdsp.found())
+  if audio_opt.enabled() and not audio_found
+    error('Host audio requires opus, ogg and either libswresample + libavutil or speexdsp')
+  endif
+endif
+if audio_found
+  audio_sources = files('src/host/host_audio.c', 'src/host/audio_clip.c', 'src/host/audio_resampler.c')
+  audio_deps = [dep_opus, dep_ogg, cc.find_library('m', required : false)]
+  audio_args = []
+  if swr_found
+    audio_deps += [dep_swr, dep_swr_avutil]
+    audio_args += ['-DMD_AUDIO_HAVE_SWR']
+  endif
+  if dep_speexdsp.found()
+    audio_deps += [dep_speexdsp]
+    audio_args += ['-DMD_AUDIO_HAVE_SPEEX']
+  endif
+  host_sources += audio_sources
+  host_deps += audio_deps
+  host_c_args += audio_args
+
+  audio_inc = [core_inc, include_directories('src/host')]
+  audio_benchmark = executable('bench_audio_resampler',
+    files('tests/bench_audio_resampler.c', 'src/host/audio_resampler.c', 'src/core/md_time.c'),
+    include_directories : audio_inc, dependencies : audio_deps + [dep_threads],
+    c_args : audio_args + cc.get_supported_arguments('-O2'), build_by_default : false)
+  benchmark('audio resampler comparison', audio_benchmark)
+endif
+
 # Headless host access administration (md-pss).
 host_sources += files('src/host/access_cli.c')
 
@@ -1296,6 +1339,16 @@ test_capture_owner = executable('test_capture_owner',
   dependencies : [dep_threads, dep_cjson],
 )
 test('capture owner generations and idle cache', test_capture_owner)
+
+if audio_found
+  test_host_audio = executable('test_host_audio', audio_sources +
+    files('tests/test_host_audio.c', 'src/host/capture_owner.c', 'src/host/host_services.c',
+          'src/core/capture.c', 'src/core/md_time.c'),
+    include_directories : audio_inc,
+    c_args : audio_args + ['-UMD_HAVE_PORTAL_INPUT', '-DMD_AUDIO_TEST'],
+    dependencies : audio_deps + [dep_threads, dependency('openssl'), dep_cjson])
+  test('host audio PCM, Opus and clip service', test_host_audio)
+endif
 
 if dep_png.found()
   test_screenshot = executable('test_screenshot',

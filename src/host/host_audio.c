@@ -1,0 +1,530 @@
+#include "host_audio.h"
+#include "audio_clip.h"
+#include "audio_resampler.h"
+
+#include <math.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+
+_Static_assert(HOST_AUDIO_RATE == AUDIO_RESAMPLE_RATE, "resampler output rate mismatch");
+
+#define RING_SLOTS 8u
+#define NS_PER_SEC UINT64_C(1000000000)
+/* Worst-case conversion (8 kHz to 48 kHz) plus filter slack. */
+#define OUTPUT_FRAMES (6 * HOST_AUDIO_SOURCE_MAX_FRAMES + 512)
+
+#ifdef MD_AUDIO_TEST
+uint64_t host_audio_test_clock_ns(void);
+#define record_clock_ns host_audio_test_clock_ns
+#else
+#define record_clock_ns md_capture_clock_ns
+#endif
+
+typedef struct {
+    HostAudioFormat format;
+    uint64_t seq, ns;
+    unsigned frames;
+    bool gap;
+    uint8_t bytes[HOST_AUDIO_SOURCE_MAX_FRAMES * 2 * sizeof(float)];
+} SourceBlock;
+
+typedef struct {
+    uint64_t id, first;
+    HostOperationOwner owner;
+    unsigned bitrate;
+    HostAudioLiveSink sink;
+    void *arg;
+} Live;
+
+typedef struct {
+    uint64_t id, first, since_ns;
+    HostOperationOwner owner;
+    unsigned duration_ms;
+    HostAudioClipFormat format;
+} Record;
+
+struct HostAudio {
+    HostServices *services;
+    uint64_t generation, next_seq, next_id, revision;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t worker;
+    struct Worker *scratch;
+    bool revoked, stopping, joined;
+    unsigned head, count;
+    SourceBlock ring[RING_SLOTS];
+    Live live;
+    Record record;
+    HostAudioResult result;
+    HostAudioClip clip;
+#ifdef MD_AUDIO_TEST
+    bool working;
+#endif
+};
+
+typedef struct {
+    AudioResampler resampler;
+    HostAudioFormat format;
+    uint64_t seq, prev_ns, base_ns, emitted;
+    unsigned prev_frames, used;
+    bool started, gap;
+    float block[HOST_AUDIO_BLOCK * 2];
+} Pipeline;
+
+typedef struct Worker {
+    Pipeline live, record;
+    uint64_t live_id, record_id;
+    OpusEncoder *opus;
+    AudioClipWriter clip;
+    SourceBlock source;
+    float in[HOST_AUDIO_SOURCE_MAX_FRAMES * 2], out[OUTPUT_FRAMES * 2];
+} Worker;
+
+static uint64_t time_for(uint64_t frames, unsigned rate) {
+    return frames / rate * NS_PER_SEC + frames % rate * NS_PER_SEC / rate;
+}
+
+static bool same_format(const HostAudioFormat *a, const HostAudioFormat *b) {
+    return a->rate == b->rate && a->channels == b->channels && a->layout == b->layout &&
+           a->sample == b->sample && a->planar == b->planar;
+}
+
+static bool valid_pcm(const HostAudioPcm *p) {
+    const HostAudioFormat *f = &p->format;
+    return p->frames && p->frames <= HOST_AUDIO_SOURCE_MAX_FRAMES &&
+           f->rate >= 8000 && f->rate <= 192000 && p->capture_ns < UINT64_MAX - NS_PER_SEC &&
+           ((f->channels == 1 && f->layout == HOST_AUDIO_MONO) ||
+            (f->channels == 2 && f->layout == HOST_AUDIO_FL_FR)) &&
+           (f->sample == HOST_AUDIO_F32 || f->sample == HOST_AUDIO_S16) &&
+           p->planes[0] && (!f->planar || f->channels == 1 || p->planes[1]);
+}
+
+static size_t sample_bytes(const HostAudioFormat *f) {
+    return f->sample == HOST_AUDIO_F32 ? sizeof(float) : sizeof(int16_t);
+}
+
+static float clamp(float x) {
+    if (!isfinite(x)) return 0;
+    return x < -1 ? -1 : x > 1 ? 1 : x;
+}
+
+static void normalize(const SourceBlock *b, unsigned offset, float *stereo) {
+    const HostAudioFormat *f = &b->format;
+    const size_t bytes = sample_bytes(f);
+    for (unsigned i = offset; i < b->frames; ++i) {
+        for (unsigned c = 0; c < f->channels; ++c) {
+            size_t index = f->planar ? c * b->frames + i : i * f->channels + c;
+            float x;
+            if (f->sample == HOST_AUDIO_F32) {
+                memcpy(&x, b->bytes + index * bytes, bytes);
+                x = clamp(x);
+            } else {
+                int16_t v;
+                memcpy(&v, b->bytes + index * bytes, bytes);
+                x = v / 32768.0f;
+            }
+            stereo[2 * (i - offset) + c] = x;
+        }
+        if (f->channels == 1) stereo[2 * (i - offset) + 1] = stereo[2 * (i - offset)];
+    }
+}
+
+static void pipe_clear(Pipeline *p) {
+    audio_resampler_clear(&p->resampler);
+    *p = (Pipeline){0};
+}
+
+static bool interrupted(const Pipeline *p, const SourceBlock *b, uint64_t first) {
+    if (b->gap || b->seq != (p->started ? p->seq + 1 : first)) return true;
+    if (!p->started) return false;
+    if (!same_format(&p->format, &b->format)) return true;
+    uint64_t expected = p->prev_ns + time_for(p->prev_frames, p->format.rate);
+    uint64_t delta = b->ns > expected ? b->ns - expected : expected - b->ns;
+    /* Sub-sample rounding is not a missing or duplicated sample. */
+    return delta > NS_PER_SEC / (2 * p->format.rate);
+}
+
+static int convert(Worker *w, Pipeline *p, unsigned offset, const float **samples) {
+    const SourceBlock *b = &w->source;
+    if (!p->started) {
+        if (!audio_resampler_init(&p->resampler, AUDIO_RESAMPLE_DEFAULT, b->format.rate)) return -1;
+        p->started = true;
+        p->format = b->format;
+        p->base_ns = b->ns + time_for(offset, b->format.rate);
+    }
+    p->seq = b->seq;
+    p->prev_ns = b->ns;
+    p->prev_frames = b->frames;
+    normalize(b, offset, w->in);
+    return audio_resampler_run(&p->resampler, w->in, b->frames - offset,
+                               w->out, OUTPUT_FRAMES, samples);
+}
+
+static unsigned fill_block(Pipeline *p, const float **samples, unsigned remaining) {
+    unsigned count = HOST_AUDIO_BLOCK - p->used;
+    if (count > remaining) count = remaining;
+    for (unsigned i = 0; i < count * 2; ++i) p->block[p->used * 2 + i] = clamp((*samples)[i]);
+    *samples += count * 2;
+    p->used += count;
+    return count;
+}
+
+/* mu protects publication and the ring, never codec work or sink callbacks. */
+static void changed(HostAudio *a) {
+    if (!a->live.id && (!a->record.id || a->result != HOST_AUDIO_PENDING))
+        a->head = a->count = 0;
+    ++a->revision;
+    pthread_cond_signal(&a->cv);
+}
+
+static bool usable(const HostAudio *a) {
+    return !a->revoked && !a->stopping && !atomic_load(&a->services->fenced);
+}
+
+bool host_audio_live_current(HostAudio *a, uint64_t generation, uint64_t id) {
+    pthread_mutex_lock(&a->mu);
+    bool ok = usable(a) && generation == a->generation && id && id == a->live.id;
+    pthread_mutex_unlock(&a->mu);
+    return ok;
+}
+
+static void live_block(HostAudio *a, Worker *w, const Live *live) {
+    Pipeline *p = &w->live;
+    if (!live->id || w->source.seq < live->first) return;
+    if (interrupted(p, &w->source, live->first)) {
+        pipe_clear(p);
+        p->gap = true;
+        if (w->opus && opus_encoder_ctl(w->opus, OPUS_RESET_STATE) != OPUS_OK) goto error;
+    }
+    if (!w->opus && !(w->opus = audio_encoder_create(live->bitrate))) goto error;
+    const float *samples;
+    int frames = convert(w, p, 0, &samples);
+    if (frames < 0) goto error;
+    while (frames && host_audio_live_current(a, a->generation, live->id)) {
+        frames -= (int)fill_block(p, &samples, (unsigned)frames);
+        if (p->used != HOST_AUDIO_BLOCK) continue;
+        HostAudioPacket packet = { .generation = a->generation, .subscription = live->id,
+            .capture_ns = p->base_ns + time_for(p->emitted, HOST_AUDIO_RATE), .discontinuity = p->gap };
+        int size = opus_encode_float(w->opus, p->block, HOST_AUDIO_BLOCK, packet.data, sizeof(packet.data));
+        if (size < 0) goto error;
+        packet.size = (size_t)size;
+        if (host_audio_live_current(a, a->generation, live->id)) live->sink(live->arg, &packet);
+        p->used = 0;
+        p->emitted += HOST_AUDIO_BLOCK;
+        p->gap = false;
+    }
+    return;
+error:
+    pthread_mutex_lock(&a->mu);
+    if (a->live.id == live->id) {
+        a->live = (Live){0};
+        changed(a);
+    }
+    pthread_mutex_unlock(&a->mu);
+}
+
+static HostAudioResult record_block(Worker *w, const Record *rec) {
+    Pipeline *p = &w->record;
+    const SourceBlock *b = &w->source;
+    if (b->seq < rec->first) return HOST_AUDIO_PENDING;
+    /* A first callback can straddle the call, or arrive late with old PCM.
+     * Do not feed that prefix into even the recording resampler's filter. */
+    unsigned offset = 0;
+    if (!p->started && b->ns < rec->since_ns) {
+        uint64_t delta = rec->since_ns - b->ns;
+        if (delta > time_for(b->frames, b->format.rate)) return HOST_AUDIO_PENDING;
+        offset = (unsigned)((delta * b->format.rate + NS_PER_SEC - 1) / NS_PER_SEC);
+        if (offset >= b->frames) return HOST_AUDIO_PENDING;
+    }
+    if (interrupted(p, b, p->started ? rec->first : b->seq)) return HOST_AUDIO_INTERRUPTED;
+    if (!w->clip.clip.bytes && !audio_clip_init(&w->clip, rec->format, rec->duration_ms))
+        return HOST_AUDIO_ERROR;
+    const float *samples;
+    int frames = convert(w, p, offset, &samples);
+    if (frames < 0) return HOST_AUDIO_ERROR;
+    w->clip.clip.start_ns = p->base_ns;
+    while (frames) {
+        frames -= (int)fill_block(p, &samples, (unsigned)frames);
+        if (p->used != HOST_AUDIO_BLOCK) continue;
+        if (!audio_clip_block(&w->clip, p->block)) return HOST_AUDIO_ERROR;
+        if (w->clip.blocks * 20 == rec->duration_ms) return HOST_AUDIO_OK;
+        p->used = 0;
+    }
+    return HOST_AUDIO_PENDING;
+}
+
+static void worker_reset(Worker *w, uint64_t live, uint64_t record) {
+    if (live != w->live_id) {
+        pipe_clear(&w->live);
+        if (w->opus) opus_encoder_destroy(w->opus);
+        w->opus = NULL;
+        w->live_id = live;
+    }
+    if (record != w->record_id) {
+        pipe_clear(&w->record);
+        audio_clip_clear(&w->clip);
+        w->record_id = record;
+    }
+}
+
+static void *worker_main(void *arg) {
+    HostAudio *a = arg;
+    Worker *w = a->scratch;
+    uint64_t seen = 0;
+    pthread_mutex_lock(&a->mu);
+    while (!a->stopping) {
+        while (!a->stopping && !a->count && seen == a->revision)
+            pthread_cond_wait(&a->cv, &a->mu);
+        if (a->stopping) break;
+        seen = a->revision;
+        Live live = a->live;
+        Record rec = a->result == HOST_AUDIO_PENDING ? a->record : (Record){0};
+        bool have_source = a->count != 0;
+        if (have_source) {
+            SourceBlock *src = &a->ring[a->head];
+            size_t used = src->frames * src->format.channels * sample_bytes(&src->format);
+            memcpy(&w->source, src, offsetof(SourceBlock, bytes) + used);
+            a->head = (a->head + 1) % RING_SLOTS;
+            --a->count;
+        }
+#ifdef MD_AUDIO_TEST
+        a->working = true;
+#endif
+        pthread_mutex_unlock(&a->mu);
+        worker_reset(w, live.id, rec.id);
+        HostAudioResult result = HOST_AUDIO_PENDING;
+        if (have_source && rec.id) result = record_block(w, &rec);
+        pthread_mutex_lock(&a->mu);
+        if (result != HOST_AUDIO_PENDING && usable(a) &&
+            a->record.id == rec.id && a->result == HOST_AUDIO_PENDING) {
+            a->result = result;
+            if (result == HOST_AUDIO_OK) {
+                a->clip = w->clip.clip;
+                w->clip.clip.bytes = NULL;
+            }
+            changed(a);
+        }
+        if (have_source && live.id) {
+            pthread_mutex_unlock(&a->mu);
+            live_block(a, w, &live);
+            pthread_mutex_lock(&a->mu);
+        }
+#ifdef MD_AUDIO_TEST
+        a->working = false;
+        pthread_cond_broadcast(&a->cv);
+#endif
+    }
+    pthread_mutex_unlock(&a->mu);
+    worker_reset(w, 0, 0);
+    return NULL;
+}
+
+static void invalidate_locked(HostAudio *a) {
+    a->revoked = true;
+    a->live = (Live){0};
+    free(a->clip.bytes);
+    a->clip = (HostAudioClip){0};
+    if (a->record.id) a->result = HOST_AUDIO_INTERRUPTED;
+    changed(a);
+}
+
+static void audio_invalidate(void *instance) {
+    HostAudio *a = instance;
+    pthread_mutex_lock(&a->mu);
+    invalidate_locked(a);
+    pthread_mutex_unlock(&a->mu);
+}
+
+static void audio_stop(void *instance) {
+    HostAudio *a = instance;
+    if (a->joined) return;
+    pthread_mutex_lock(&a->mu);
+    a->stopping = true;
+    invalidate_locked(a);
+    pthread_mutex_unlock(&a->mu);
+    pthread_join(a->worker, NULL);
+    a->joined = true;
+}
+
+static void audio_destroy(void *instance) {
+    HostAudio *a = instance;
+    host_capture_owner_unbind_audio(a->services->capture, a);
+    audio_stop(a);
+    pthread_cond_destroy(&a->cv);
+    pthread_mutex_destroy(&a->mu);
+    free(a->scratch);
+    free(a);
+}
+
+HostAudio *host_audio_arm(HostServices *s, const char *endpoint, uint64_t *generation) {
+    if (!s || !s->capture || s->audio.instance || !generation || !endpoint || !*endpoint ||
+        !(s->policy->enabled & (MD_FEATURE_AUDIO_LIVE | MD_FEATURE_AUDIO_RECORD)) ||
+        strcmp(endpoint, s->policy->audio_source) || atomic_load(&s->fenced)) return NULL;
+    HostAudio *a = calloc(1, sizeof(*a));
+    if (!a) return NULL;
+    a->services = s;
+    a->scratch = calloc(1, sizeof(*a->scratch));
+    if (!a->scratch || pthread_mutex_init(&a->mu, NULL)) goto fail_alloc;
+    if (pthread_cond_init(&a->cv, NULL)) goto fail_mutex;
+    if (pthread_create(&a->worker, NULL, worker_main, a)) goto fail_cond;
+    if (!host_capture_owner_bind_audio(s->capture, a, audio_invalidate, &a->generation)) {
+        audio_destroy(a);
+        return NULL;
+    }
+    s->audio = (HostServiceSlot){ .instance = a, .invalidate = audio_invalidate,
+                                  .stop = audio_stop, .destroy = audio_destroy };
+    *generation = a->generation;
+    return a;
+fail_cond:
+    pthread_cond_destroy(&a->cv);
+fail_mutex:
+    pthread_mutex_destroy(&a->mu);
+fail_alloc:
+    free(a->scratch);
+    free(a);
+    return NULL;
+}
+
+static uint32_t demand(const HostAudio *a) {
+    return (a->live.id ? MD_FEATURE_AUDIO_LIVE : 0) |
+           (a->record.id && a->result == HOST_AUDIO_PENDING ? MD_FEATURE_AUDIO_RECORD : 0);
+}
+
+uint32_t host_audio_demand(HostAudio *a, uint64_t generation) {
+    pthread_mutex_lock(&a->mu);
+    uint32_t bits = usable(a) && generation == a->generation ? demand(a) : 0;
+    pthread_mutex_unlock(&a->mu);
+    return bits;
+}
+
+bool host_audio_push(HostAudio *a, uint64_t generation, const HostAudioPcm *pcm) {
+    pthread_mutex_lock(&a->mu);
+    bool accepted = false;
+    if (!usable(a) || generation != a->generation || !demand(a)) goto out;
+    uint64_t seq = ++a->next_seq;
+    if (!pcm || !valid_pcm(pcm)) {
+        if (demand(a) & MD_FEATURE_AUDIO_RECORD) a->result = HOST_AUDIO_INTERRUPTED;
+        changed(a);
+        goto out;
+    }
+    if (a->count == RING_SLOTS) {
+        if ((demand(a) & MD_FEATURE_AUDIO_RECORD) && a->ring[a->head].seq >= a->record.first)
+            a->result = HOST_AUDIO_INTERRUPTED;
+        a->head = (a->head + 1) % RING_SLOTS;
+        --a->count;
+        changed(a);
+        if (!demand(a)) goto out;
+    }
+    SourceBlock *b = &a->ring[(a->head + a->count) % RING_SLOTS];
+    b->format = pcm->format;
+    b->seq = seq;
+    b->ns = pcm->capture_ns;
+    b->frames = pcm->frames;
+    b->gap = pcm->discontinuity;
+    size_t bytes = b->frames * sample_bytes(&b->format);
+    if (!b->format.planar) bytes *= b->format.channels;
+    memcpy(b->bytes, pcm->planes[0], bytes);
+    if (b->format.planar && b->format.channels == 2) memcpy(b->bytes + bytes, pcm->planes[1], bytes);
+    ++a->count;
+    pthread_cond_signal(&a->cv);
+    accepted = true;
+out:
+    pthread_mutex_unlock(&a->mu);
+    return accepted;
+}
+
+void host_audio_source_lost(HostAudio *a, uint64_t generation) {
+    pthread_mutex_lock(&a->mu);
+    if (generation == a->generation) invalidate_locked(a);
+    pthread_mutex_unlock(&a->mu);
+}
+
+static bool authorized(HostAudio *a, const HostOperationOwner *owner, uint32_t grants,
+                       uint32_t feature) {
+    return (grants & a->services->policy->enabled & feature) &&
+           host_services_same_owner(a->services, owner, owner);
+}
+
+HostAudioResult host_audio_live_begin(HostAudio *a, const HostOperationOwner *owner, uint32_t grants,
+                                      unsigned bitrate, HostAudioLiveSink sink, void *arg, uint64_t *id) {
+    if (!id || !sink || (bitrate && (bitrate < 6000 || bitrate > 510000))) return HOST_AUDIO_INVALID;
+    pthread_mutex_lock(&a->mu);
+    HostAudioResult result = HOST_AUDIO_DENIED;
+    if (owner && owner->kind == HOST_OWNER_VIEWER && authorized(a, owner, grants, MD_FEATURE_AUDIO_LIVE)) {
+        result = !usable(a) ? HOST_AUDIO_UNAVAILABLE : a->live.id ? HOST_AUDIO_BUSY : HOST_AUDIO_OK;
+        if (result == HOST_AUDIO_OK) {
+            *id = ++a->next_id;
+            a->live = (Live){ .id = *id, .first = a->next_seq + 1, .owner = *owner,
+                              .bitrate = bitrate ? bitrate : 96000, .sink = sink, .arg = arg };
+            changed(a);
+        }
+    }
+    pthread_mutex_unlock(&a->mu);
+    return result;
+}
+
+HostAudioResult host_audio_record_begin(HostAudio *a, const HostOperationOwner *owner, uint32_t grants,
+                                        HostAudioClipFormat format, unsigned duration_ms, uint64_t *id) {
+    if (!id || duration_ms < 100 || duration_ms > 10000 ||
+        (format != HOST_AUDIO_WAV && format != HOST_AUDIO_OGG_OPUS)) return HOST_AUDIO_INVALID;
+    pthread_mutex_lock(&a->mu);
+    HostAudioResult result = HOST_AUDIO_DENIED;
+    if (owner && owner->kind != HOST_OWNER_VIEWER && authorized(a, owner, grants, MD_FEATURE_AUDIO_RECORD)) {
+        result = !usable(a) ? HOST_AUDIO_UNAVAILABLE : a->record.id ? HOST_AUDIO_BUSY : HOST_AUDIO_OK;
+        if (result == HOST_AUDIO_OK) {
+            *id = ++a->next_id;
+            a->record = (Record){ .id = *id, .first = a->next_seq + 1, .since_ns = record_clock_ns(),
+                                  .owner = *owner, .format = format,
+                                  .duration_ms = (duration_ms + 19) / 20 * 20 };
+            a->result = HOST_AUDIO_PENDING;
+            changed(a);
+        }
+    }
+    pthread_mutex_unlock(&a->mu);
+    return result;
+}
+
+HostAudioResult host_audio_record_take(HostAudio *a, const HostOperationOwner *owner, uint32_t grants,
+                                       uint64_t id, HostAudioClip *out) {
+    if (!out) return HOST_AUDIO_INVALID;
+    pthread_mutex_lock(&a->mu);
+    HostAudioResult result = HOST_AUDIO_DENIED;
+    if (owner && id && id == a->record.id && authorized(a, owner, grants, MD_FEATURE_AUDIO_RECORD) &&
+        host_services_same_owner(a->services, owner, &a->record.owner)) {
+        result = a->result;
+        if (result != HOST_AUDIO_PENDING) {
+            if (result == HOST_AUDIO_OK) *out = a->clip;
+            a->clip = (HostAudioClip){0};
+            a->record = (Record){0};
+            changed(a);
+        }
+    }
+    pthread_mutex_unlock(&a->mu);
+    return result;
+}
+
+void host_audio_cancel(HostAudio *a, const HostOperationOwner *owner, uint64_t id) {
+    if (!owner || !id) return;
+    pthread_mutex_lock(&a->mu);
+    if (id == a->live.id && host_services_same_owner(a->services, owner, &a->live.owner)) {
+        a->live = (Live){0};
+        changed(a);
+    }
+    if (id == a->record.id && host_services_same_owner(a->services, owner, &a->record.owner)) {
+        a->record = (Record){0};
+        free(a->clip.bytes);
+        a->clip = (HostAudioClip){0};
+        changed(a);
+    }
+    pthread_mutex_unlock(&a->mu);
+}
+
+#ifdef MD_AUDIO_TEST
+/* Synthetic tests only: wait until all pushed input has been processed. */
+void host_audio_test_drain(HostAudio *a) {
+    pthread_mutex_lock(&a->mu);
+    while (a->working || a->count) pthread_cond_wait(&a->cv, &a->mu);
+    pthread_mutex_unlock(&a->mu);
+}
+#endif

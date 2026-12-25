@@ -20,10 +20,13 @@ struct HostCaptureOwner {
     CaptureSource source;
     uint64_t generation;
     bool fenced;
+    void *audio;
+    void (*invalidate_audio)(void *);
 };
 
 static void advance_generation(HostCaptureOwner *owner) {
     if (++owner->generation == 0) ++owner->generation;
+    if (owner->audio) owner->invalidate_audio(owner->audio);
 }
 
 static void invalidate(HostCaptureOwner *owner) {
@@ -95,6 +98,30 @@ static bool source_revoked(const CaptureSource *source) {
     (void)source;
     return false;
 #endif
+}
+
+bool host_capture_owner_bind_audio(HostCaptureOwner *owner, void *audio,
+                                   void (*invalidate_audio)(void *), uint64_t *generation) {
+    if (!owner || !audio || !invalidate_audio || !generation) return false;
+    pthread_mutex_lock(&owner->mu);
+    bool ok = !owner->audio && !owner->fenced && owner->source.valid &&
+              !source_revoked(&owner->source);
+    if (ok) {
+        *generation = owner->generation;
+        owner->audio = audio;
+        owner->invalidate_audio = invalidate_audio;
+    }
+    pthread_mutex_unlock(&owner->mu);
+    return ok;
+}
+
+void host_capture_owner_unbind_audio(HostCaptureOwner *owner, void *audio) {
+    pthread_mutex_lock(&owner->mu);
+    if (owner->audio == audio) {
+        owner->audio = NULL;
+        owner->invalidate_audio = NULL;
+    }
+    pthread_mutex_unlock(&owner->mu);
 }
 
 static bool rect_equal(const MdCaptureRect *a, const MdCaptureRect *b) {
