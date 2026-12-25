@@ -3,17 +3,38 @@
 #import <AppKit/AppKit.h>
 #include <string.h>
 
-void md_file_picker_start(MdFilePick *pick, void *parent, const char *title,
-                          const char *name) {
+#ifdef MD_FILE_PICKER_TEST
+id<MdFilePanel> (*md_file_picker_test_panel)(MdFilePickMode mode);
+#endif
+
+static id<MdFilePanel> make_panel(MdFilePickMode mode) {
+#ifdef MD_FILE_PICKER_TEST
+    if (md_file_picker_test_panel) return md_file_picker_test_panel(mode);
+#endif
+    return mode == MD_FILE_PICK_OPEN ? (id<MdFilePanel>)[NSOpenPanel openPanel]
+                                     : (id<MdFilePanel>)[NSSavePanel savePanel];
+}
+
+void md_file_picker_start(MdFilePick *pick, MdFilePickMode mode, void *parent,
+                          const char *title, const char *name) {
     @autoreleasepool {
-        NSSavePanel *panel = [NSSavePanel savePanel];
+        id<MdFilePanel> panel = make_panel(mode);
         if (!panel) {
             md_file_picker_complete(pick, MD_FILE_UNAVAILABLE, NULL);
             return;
         }
         panel.title = [NSString stringWithUTF8String:title];
-        panel.nameFieldStringValue = [NSString stringWithUTF8String:name];
-        panel.message = @"Choose a new file name. Existing files are not replaced.";
+        if (mode == MD_FILE_PICK_OPEN) {
+            panel.canChooseFiles = YES;
+            panel.canChooseDirectories = NO;
+            panel.allowsMultipleSelection = NO;
+            panel.resolvesAliases = YES;
+            panel.prompt = @"Send";
+            panel.message = @"Choose one file to send to the host.";
+        } else {
+            panel.nameFieldStringValue = [NSString stringWithUTF8String:name];
+            panel.message = @"Choose a new file name. Existing files are not replaced.";
+        }
         void (^completion)(NSModalResponse) = ^(NSModalResponse response) {
             char *path = NULL;
             MdFileResult result = MD_FILE_CANCELLED;

@@ -1,6 +1,7 @@
-/* The viewer's real Send file / Receive file… state machine against the real
- * host stream handler over a TCP session. The Save As picker is a fake the
- * test completes explicitly, and the stall clock is injected, so every
+/* The viewer's real Send file… / Receive file… state machine, and the
+ * --send-file / --receive-file command line that drives it, against the real
+ * host stream handler over a TCP session. The pickers are fakes the test
+ * completes explicitly, and the stall clock is injected, so every
  * transition is causal and nothing sleeps. */
 #include "../src/client/viewer_files.h"
 
@@ -13,8 +14,8 @@ typedef struct {
     MdFeatureOperations ops;
     uint32_t grants, bound;
     uint64_t id, now;
-    unsigned starts, sent, closes, picks;
-    bool linked, tamper;
+    unsigned starts, sent, closes, picks, open_picks, opens;
+    bool linked, tamper, pick_refuse;
     int pick_token;
     bool pick_open, pick_done;
     MdFileResult pick_result;
@@ -109,6 +110,39 @@ static void vf_pick_destroy(void *data, MdFilePick *pick) {
     l->pick_open = false;
 }
 static bool vf_cancelled(void *data) { return !((ViewerFileLoop *)data)->linked; }
+static MdFilePick *vf_pick_open(void *data) {
+    ViewerFileLoop *l = data;
+    if (l->pick_refuse) return NULL;
+    MD_CHECK(!l->pick_open);
+    ++l->open_picks;
+    l->pick_open = true;
+    l->pick_done = false;
+    l->pick_name[0] = 0;
+    return (MdFilePick *)&l->pick_token;
+}
+/* The viewer's real opener, wrapped to count closes. */
+typedef struct { ViewerFileLoop *loop; MdViewerFileSource inner; } VfOpened;
+static bool vf_opened_read(void *handle, void *data, size_t length) {
+    VfOpened *o = handle;
+    return o->inner.read(o->inner.handle, data, length);
+}
+static void vf_opened_close(void *handle) {
+    VfOpened *o = handle;
+    ++o->loop->closes;
+    o->inner.close(o->inner.handle);
+    free(o);
+}
+static bool vf_open_source(void *data, const char *path, MdViewerFileSource *source, int64_t *size) {
+    ViewerFileLoop *l = data;
+    ++l->opens;
+    MdViewerFileSource inner;
+    if (!md_viewer_file_source_open(path, &inner, size)) return false;
+    VfOpened *o = malloc(sizeof(*o));
+    if (!o) abort();
+    *o = (VfOpened){l, inner};
+    *source = (MdViewerFileSource){o, vf_opened_read, vf_opened_close};
+    return true;
+}
 
 typedef struct { ViewerFileLoop *loop; int fd; } VfSource;
 static bool vf_read(void *handle, void *data, size_t length) {
@@ -216,11 +250,261 @@ static void vf_status(ViewerFileLoop *l, const char *want) {
     if (!l->file.status || strcmp(l->file.status, want))
         fprintf(stderr, "viewer files: status \"%s\", want \"%s\"\n", l->file.status ? l->file.status : "", want);
 }
+static void vf_status_has(ViewerFileLoop *l, const char *a, const char *b) {
+    bool ok = l->file.status && strstr(l->file.status, a) && (!b || strstr(l->file.status, b));
+    MD_CHECK(ok);
+    if (!ok) fprintf(stderr, "viewer files: status \"%s\", want \"%s\" and \"%s\"\n",
+                     l->file.status ? l->file.status : "", a, b ? b : "");
+}
+static void vf_outcome(ViewerFileLoop *l, MdViewerFileOutcome want, int exit_code) {
+    MD_CHECK(l->file.outcome == want && md_viewer_file_exit_code(l->file.outcome) == exit_code);
+    if (l->file.outcome != want)
+        fprintf(stderr, "viewer files: outcome %d, want %d (%s)\n", (int)l->file.outcome, (int)want,
+                l->file.status ? l->file.status : "");
+}
 static void vf_join(char out[MD_POLICY_PATH_MAX], const char *dir, const char *leaf) {
     if (snprintf(out, MD_POLICY_PATH_MAX, "%s/%s", dir, leaf) >= MD_POLICY_PATH_MAX) abort();
 }
 static void vf_reset_bucket(ViewerFileLoop *l) {
     md_feature_file_bucket_init(&l->host->writer.files, md_monotonic_ns());
+}
+
+/* Typed local paths: the Files panel fallback for a desktop without a
+ * portal or a failing chooser, through the same reader and state machine. */
+static void vf_typed(ViewerFileLoop *l, const char *local, const char *drop, const char *upload,
+                     const uint8_t *original) {
+    char out[64], path[MD_POLICY_PATH_MAX], typed[MD_POLICY_PATH_MAX], fifo[MD_POLICY_PATH_MAX];
+    MD_CHECK(md_viewer_file_expand_path("~/up.bin", "/home/fixture", out, sizeof(out)) &&
+             !strcmp(out, "/home/fixture/up.bin"));
+    MD_CHECK(md_viewer_file_expand_path("~", "/home/fixture", out, sizeof(out)) &&
+             !strcmp(out, "/home/fixture"));
+    MD_CHECK(md_viewer_file_expand_path("/srv/$HOME/*.bin", "/home/fixture", out, sizeof(out)) &&
+             !strcmp(out, "/srv/$HOME/*.bin")); /* no shell expansion */
+    MD_CHECK(!md_viewer_file_expand_path("~fixture/up.bin", "/home/fixture", out, sizeof(out)));
+    MD_CHECK(!md_viewer_file_expand_path("up.bin", "/home/fixture", out, sizeof(out)));
+    MD_CHECK(!md_viewer_file_expand_path("./up.bin", "/home/fixture", out, sizeof(out)));
+    MD_CHECK(!md_viewer_file_expand_path("$HOME/up.bin", "/home/fixture", out, sizeof(out)));
+    MD_CHECK(!md_viewer_file_expand_path("~\\up.bin", "/home/fixture", out, sizeof(out)));
+    MD_CHECK(!md_viewer_file_expand_path("", "/home/fixture", out, sizeof(out)));
+    MD_CHECK(!md_viewer_file_expand_path("~/up.bin", NULL, out, sizeof(out)));
+    MD_CHECK(!md_viewer_file_expand_path("~/up.bin", "relative-home", out, sizeof(out)));
+    MD_CHECK(!md_viewer_file_expand_path("~/a-name-longer-than-the-buffer.bin", "/home/fixture", out, 16));
+    MD_CHECK(strstr(md_viewer_file_typed_hint(true, false), "No file chooser is available") &&
+             !strstr(md_viewer_file_typed_hint(true, false), "Flatpak"));
+    MD_CHECK(strstr(md_viewer_file_typed_hint(true, true), "No file chooser is available") &&
+             strstr(md_viewer_file_typed_hint(true, true), "reach only the sandbox's own files") &&
+             strstr(md_viewer_file_typed_hint(true, true), "~/.var/app/org.metadesk.Client"));
+    MD_CHECK(!strncmp(md_viewer_file_typed_hint(false, false), "Or type an absolute local path", 30) &&
+             strstr(md_viewer_file_typed_hint(false, true), "sandbox's own files"));
+
+    /* Send an absolute path; an empty destination keeps the local name. */
+    vf_reset_bucket(l);
+    unsigned opens = l->opens, closes = l->closes;
+    md_viewer_file_send_local(&l->file, upload, NULL, "drop", "", l->grants, l->now);
+    MD_CHECK(md_viewer_file_busy(&l->file) && l->opens == opens + 1);
+    vf_run(l, 0);
+    vf_status(l, "File sent and verified");
+    vf_outcome(l, MD_VIEWER_FILE_DONE, 0);
+    vf_join(path, drop, "upload.bin");
+    MD_CHECK(vf_same(path, original, VF_BYTES) && !unlink(path) && l->closes == closes + 1 && vf_host_idle(l));
+    /* A leading ~ is home; the typed destination name is used. */
+    vf_reset_bucket(l);
+    md_viewer_file_send_local(&l->file, "~/upload.bin", local, "drop", "typed.bin", l->grants, l->now);
+    vf_run(l, 0);
+    vf_status(l, "File sent and verified");
+    vf_join(path, drop, "typed.bin");
+    MD_CHECK(vf_same(path, original, VF_BYTES) && !unlink(path) && vf_host_idle(l));
+
+    /* Refused locally, before anything reaches the host. */
+    unsigned sent = l->sent;
+    static const char *const relative[] = {"upload.bin", "./upload.bin", "~fixture/upload.bin", ""};
+    for (size_t i = 0; i < sizeof(relative) / sizeof(*relative); ++i) {
+        md_viewer_file_send_local(&l->file, relative[i], local, "drop", "x.bin", l->grants, l->now);
+        vf_status(l, "Type an absolute local path; only a leading ~ is expanded");
+        vf_outcome(l, MD_VIEWER_FILE_LOCAL_IO, 6);
+    }
+    vf_join(typed, local, "missing.bin");
+    vf_join(fifo, local, "pipe");
+    MD_CHECK(!mkfifo(fifo, 0600));
+    const char *unreadable[] = {typed, local, fifo}; /* nonexistent, directory, FIFO (not blocked) */
+    for (size_t i = 0; i < 3; ++i) {
+        md_viewer_file_send_local(&l->file, unreadable[i], local, "drop", "x.bin", l->grants, l->now);
+        vf_status(l, "Cannot read this file or it exceeds 64 MiB");
+        vf_outcome(l, MD_VIEWER_FILE_LOCAL_IO, 6);
+        MD_CHECK(!md_viewer_file_active(&l->file));
+    }
+    MD_CHECK(!unlink(fifo));
+    md_viewer_file_send_local(&l->file, upload, local, "drop", "x.bin", MD_FEATURE_FILES_READ, l->now);
+    MD_CHECK(l->sent == sent && !md_viewer_file_active(&l->file) && vf_host_idle(l));
+
+    /* Receive into a typed path (with ~), verified and published. */
+    vf_reset_bucket(l);
+    vf_join(typed, local, "typed-saved.bin");
+    md_viewer_file_receive_local(&l->file, "export", "report.bin", "~/typed-saved.bin", local,
+                                 l->grants, l->now);
+    MD_CHECK(md_viewer_file_busy(&l->file) && l->sent > sent);
+    vf_run(l, 0);
+    vf_status(l, "File saved");
+    MD_CHECK(vf_same(typed, original, VF_BYTES) && vf_host_idle(l));
+    /* Existing typed destination: refused before START, with a free name. */
+    sent = l->sent;
+    md_viewer_file_receive_local(&l->file, "export", "report.bin", typed, local, l->grants, l->now);
+    vf_status_has(l, "\"typed-saved.bin\" already exists. metadesk never overwrites files",
+                  "\"typed-saved (1).bin\"");
+    vf_outcome(l, MD_VIEWER_FILE_EXISTS, 3);
+    MD_CHECK(l->sent == sent && !md_viewer_file_busy(&l->file) && vf_host_idle(l));
+    MD_CHECK(vf_same(typed, original, VF_BYTES) && !unlink(typed));
+    /* Relative or ~user destinations are refused, nothing sent. */
+    md_viewer_file_receive_local(&l->file, "export", "report.bin", "typed.bin", local, l->grants, l->now);
+    vf_status(l, "Type an absolute local path; only a leading ~ is expanded");
+    md_viewer_file_receive_local(&l->file, "export", "report.bin", "~fixture/t.bin", local, l->grants, l->now);
+    vf_outcome(l, MD_VIEWER_FILE_LOCAL_IO, 6);
+    MD_CHECK(l->sent == sent && access(typed, F_OK) == -1);
+    MD_CHECK(l->file.chooser_unavailable); /* still leading with typed paths */
+}
+
+static void vf_cli_parse(const char *upload, const char *local) {
+    MdViewerFileCli cli;
+    char error[256];
+    MD_CHECK(md_viewer_file_cli_parse(&cli, NULL, NULL, NULL, NULL, error, sizeof(error)) && !cli.direction);
+    MD_CHECK(md_viewer_file_cli_parse(&cli, upload, "drop", NULL, NULL, error, sizeof(error)) &&
+             cli.direction == MD_WIRE_FILES_WRITE && !strcmp(cli.root, "drop") &&
+             !strcmp(cli.path, "upload.bin") && !strcmp(cli.local, upload));
+    md_viewer_file_cli_free(&cli);
+    MD_CHECK(md_viewer_file_cli_parse(&cli, upload, "drop/", NULL, NULL, error, sizeof(error)) &&
+             !strcmp(cli.path, "upload.bin"));
+    md_viewer_file_cli_free(&cli);
+    MD_CHECK(md_viewer_file_cli_parse(&cli, upload, "drop/in/renamed.bin", NULL, NULL, error, sizeof(error)) &&
+             !strcmp(cli.root, "drop") && !strcmp(cli.path, "in/renamed.bin"));
+    md_viewer_file_cli_free(&cli);
+    MD_CHECK(md_viewer_file_cli_parse(&cli, NULL, NULL, "export/sub/report.bin", "relative.bin",
+                                      error, sizeof(error)) &&
+             cli.direction == MD_WIRE_FILES_READ && !strcmp(cli.root, "export") &&
+             !strcmp(cli.path, "sub/report.bin") && cli.local[0] == '/' &&
+             !strcmp(cli.local + strlen(cli.local) - strlen("/relative.bin"), "/relative.bin"));
+    md_viewer_file_cli_free(&cli);
+    static const char *const bad[][4] = {
+        {"x", NULL, NULL, NULL}, {NULL, "drop", NULL, NULL}, {"x", "drop", "export/a", "b"},
+        {"x", "drop", NULL, "b"}, {"x", "/name", NULL, NULL}, {"x", "0123456789abcdef0123456789abcdefX", NULL, NULL},
+        {"dir/", "drop", NULL, NULL}, {NULL, NULL, "export", "b"}, {NULL, NULL, "export/", "b"},
+        {NULL, NULL, "/report.bin", "b"}, {NULL, NULL, "export/a", NULL}, {NULL, NULL, NULL, "b"},
+        {NULL, NULL, "export/a", ""},
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+        error[0] = 0;
+        bool parsed = md_viewer_file_cli_parse(&cli, bad[i][0], bad[i][1], bad[i][2], bad[i][3],
+                                               error, sizeof(error));
+        MD_CHECK(!parsed && error[0] && !cli.direction && !cli.local);
+        if (parsed) fprintf(stderr, "viewer files: CLI case %zu parsed\n", i);
+    }
+    (void)local;
+}
+
+/* metadesk-client --send-file / --receive-file over the real stream: the
+ * same state machine, receipt verification and no-replace save, with the
+ * outcome mapped to the process exit code. */
+static void vf_cli(ViewerFileLoop *l, MdSession *session, const char *local, const char *drop,
+                   const char *upload, const uint8_t *original) {
+    MdViewerFileCli cli;
+    char error[1024], path[MD_POLICY_PATH_MAX], saved[MD_POLICY_PATH_MAX], handle[33];
+    vf_cli_parse(upload, local);
+    (void)session;
+
+    /* Upload: verified, exit 0. */
+    vf_reset_bucket(l);
+    MD_CHECK(md_viewer_file_cli_parse(&cli, upload, "drop/cli.bin", NULL, NULL, error, sizeof(error)));
+    MD_CHECK(md_viewer_file_cli_check(&cli, error, sizeof(error)) == MD_VIEWER_FILE_NONE && !error[0]);
+    md_viewer_file_cli_start(&l->file, &cli, l->grants, l->now);
+    MD_CHECK(md_viewer_file_busy(&l->file));
+    vf_run(l, 0);
+    vf_outcome(l, MD_VIEWER_FILE_DONE, 0);
+    vf_join(path, drop, "cli.bin");
+    MD_CHECK(vf_same(path, original, VF_BYTES) && vf_host_idle(l));
+    /* Again: the host already has the name, exit 3. */
+    vf_reset_bucket(l);
+    md_viewer_file_cli_start(&l->file, &cli, l->grants, l->now);
+    vf_run(l, 0);
+    vf_outcome(l, MD_VIEWER_FILE_EXISTS, 3);
+    vf_status_has(l, "The host already has \"cli.bin\"", "\"cli (1).bin\"");
+    for (int i = 0; i < 2; ++i) vf_step(l);
+    MD_CHECK(vf_same(path, original, VF_BYTES) && !unlink(path) && vf_host_idle(l));
+    /* Not granted: refused before anything is sent, exit 4. */
+    unsigned sent = l->sent;
+    md_viewer_file_cli_start(&l->file, &cli, MD_FEATURE_FILES_READ, l->now);
+    vf_outcome(l, MD_VIEWER_FILE_REFUSED, 4);
+    vf_status(l, "The host did not grant files-write to this viewer");
+    MD_CHECK(l->sent == sent && !md_viewer_file_active(&l->file));
+    /* Receipt mismatch: exit 5. The host published what it received. */
+    vf_reset_bucket(l);
+    md_viewer_file_cli_free(&cli);
+    MD_CHECK(md_viewer_file_cli_parse(&cli, upload, "drop/cli-tampered.bin", NULL, NULL, error, sizeof(error)));
+    md_viewer_file_cli_start(&l->file, &cli, l->grants, l->now);
+    l->tamper = true;
+    vf_run(l, 0);
+    vf_outcome(l, MD_VIEWER_FILE_INVALID, 5);
+    vf_join(path, drop, "cli-tampered.bin");
+    MD_CHECK(!l->tamper && !unlink(path));
+    for (int i = 0; i < 2; ++i) vf_step(l);
+    MD_CHECK(vf_host_idle(l));
+    md_viewer_file_cli_free(&cli);
+    /* Unreadable upload: refused before connecting and on the session, exit 6. */
+    MD_CHECK(md_viewer_file_cli_parse(&cli, local, "drop/dir.bin", NULL, NULL, error, sizeof(error)));
+    MD_CHECK(md_viewer_file_cli_check(&cli, error, sizeof(error)) == MD_VIEWER_FILE_LOCAL_IO &&
+             strstr(error, "at most 64 MiB"));
+    sent = l->sent;
+    md_viewer_file_cli_start(&l->file, &cli, l->grants, l->now);
+    vf_outcome(l, MD_VIEWER_FILE_LOCAL_IO, 6);
+    MD_CHECK(l->sent == sent);
+    md_viewer_file_cli_free(&cli);
+
+    /* Download: verified and saved, exit 0. */
+    vf_reset_bucket(l);
+    vf_join(saved, local, "cli-saved.bin");
+    MD_CHECK(md_viewer_file_cli_parse(&cli, NULL, NULL, "export/report.bin", saved, error, sizeof(error)));
+    MD_CHECK(md_viewer_file_cli_check(&cli, error, sizeof(error)) == MD_VIEWER_FILE_NONE);
+    md_viewer_file_cli_start(&l->file, &cli, l->grants, l->now);
+    MD_CHECK(md_viewer_file_busy(&l->file));
+    vf_run(l, 0);
+    vf_outcome(l, MD_VIEWER_FILE_DONE, 0);
+    vf_status(l, "File saved");
+    MD_CHECK(vf_same(saved, original, VF_BYTES) && vf_host_idle(l));
+    /* The destination now exists: refused up front, before connecting and
+     * again on the session before START, exit 3. */
+    MD_CHECK(md_viewer_file_cli_check(&cli, error, sizeof(error)) == MD_VIEWER_FILE_EXISTS &&
+             strstr(error, "\"cli-saved.bin\" already exists. metadesk never overwrites files") &&
+             strstr(error, "\"cli-saved (1).bin\""));
+    sent = l->sent;
+    md_viewer_file_cli_start(&l->file, &cli, l->grants, l->now);
+    vf_outcome(l, MD_VIEWER_FILE_EXISTS, 3);
+    vf_status_has(l, "\"cli-saved.bin\" already exists", "\"cli-saved (1).bin\"");
+    MD_CHECK(l->sent == sent && !md_viewer_file_busy(&l->file) && vf_host_idle(l));
+    MD_CHECK(vf_same(saved, original, VF_BYTES) && !unlink(saved));
+    /* Not granted: exit 4. */
+    md_viewer_file_cli_start(&l->file, &cli, MD_FEATURE_FILES_WRITE, l->now);
+    vf_outcome(l, MD_VIEWER_FILE_REFUSED, 4);
+    vf_status(l, "The host did not grant files-read to this viewer");
+    MD_CHECK(l->sent == sent);
+    /* Receipt mismatch: nothing saved, exit 5. */
+    vf_reset_bucket(l);
+    md_viewer_file_cli_start(&l->file, &cli, l->grants, l->now);
+    l->tamper = true;
+    vf_run(l, 0);
+    vf_outcome(l, MD_VIEWER_FILE_INVALID, 5);
+    MD_CHECK(!l->tamper && access(saved, F_OK) == -1 && vf_host_idle(l));
+    /* A stall times out on the injected clock and cancels the host, exit 7. */
+    vf_reset_bucket(l);
+    md_viewer_file_cli_start(&l->file, &cli, l->grants, l->now);
+    vf_step(l);
+    MD_CHECK(md_viewer_file_busy(&l->file));
+    vf_handle(l, handle);
+    l->now = l->file.deadline;
+    md_viewer_file_pump(&l->file, true, l->now);
+    vf_outcome(l, MD_VIEWER_FILE_CANCELLED, 7);
+    vf_settle(l, HOST_FILE_READ, handle);
+    MD_CHECK(access(saved, F_OK) == -1 && vf_host_idle(l));
+    md_viewer_file_cli_free(&cli);
+    MD_CHECK(md_viewer_file_exit_code(MD_VIEWER_FILE_NONE) == 7 &&
+             md_viewer_file_exit_code(MD_VIEWER_FILE_UNCONFIRMED) == 8);
 }
 
 static void test_viewer_files_loopback(void) {
@@ -269,7 +553,8 @@ static void test_viewer_files_loopback(void) {
     *l = (ViewerFileLoop){.p = p, .host = &host, .grants = policy.enabled, .bound = policy.enabled,
         .now = md_monotonic_ns(), .linked = true};
     md_viewer_file_init(&l->file, (MdViewerFileWire){l, vf_start, vf_send, vf_retire,
-        vf_pick, vf_pick_poll, vf_pick_destroy, vf_cancelled});
+        vf_pick, vf_pick_poll, vf_pick_destroy, vf_cancelled, vf_pick_open, vf_open_source});
+    MD_CHECK(!l->file.chooser_unavailable);
 
     /* Drop admission: over-cap and ungranted sources are closed, not held. */
     vf_drop(l, upload, (int64_t)MD_VIEWER_FILE_MAX + 1);
@@ -286,16 +571,84 @@ static void test_viewer_files_loopback(void) {
              !strcmp(l->file.source_name, "upload.bin") && l->file.size == VF_BYTES && !l->sent);
     md_viewer_file_send(&l->file, "drop", "in/../sent.bin", l->grants, l->now);
     vf_run(l, 0);
-    vf_status(l, "Host refused or stopped the file transfer"); /* traversal refused by the host */
+    vf_status(l, "Host refused or stopped the file transfer (invalid_args)"); /* traversal */
+    vf_outcome(l, MD_VIEWER_FILE_REFUSED, 4);
     MD_CHECK(l->closes == 3 && vf_entries(drop) == 0);
     vf_drop(l, upload, -1);
     md_viewer_file_send(&l->file, "drop", "sent.bin", l->grants, l->now);
     MD_CHECK(l->starts == 2 && md_viewer_file_busy(&l->file));
     vf_run(l, 0);
     vf_status(l, "File sent and verified");
+    vf_outcome(l, MD_VIEWER_FILE_DONE, 0);
     vf_join(path, drop, "sent.bin");
     MD_CHECK(vf_same(path, original, VF_BYTES) && vf_entries(drop) == 1 && l->closes == 4);
     MD_CHECK(vf_host_idle(l));
+
+    /* The same host name again: the host never replaces, and says so. */
+    vf_reset_bucket(l);
+    vf_drop(l, upload, -1);
+    md_viewer_file_send(&l->file, "drop", "sent.bin", l->grants, l->now);
+    vf_run(l, 0);
+    vf_status_has(l, "The host already has \"sent.bin\". metadesk never overwrites files",
+                  "such as \"sent (1).bin\"");
+    vf_outcome(l, MD_VIEWER_FILE_EXISTS, 3);
+    MD_CHECK(vf_same(path, original, VF_BYTES) && vf_entries(drop) == 1 && l->closes == 5);
+    for (int i = 0; i < 2; ++i) vf_step(l);
+    MD_CHECK(vf_host_idle(l));
+
+    /* Send file…: the open picker prepares the upload exactly like a drop. */
+    vf_reset_bucket(l);
+    unsigned before = l->sent, closes = l->closes;
+    md_viewer_file_choose(&l->file, l->grants);
+    MD_CHECK(l->open_picks == 1 && l->pick_open && md_viewer_file_busy(&l->file) && l->sent == before);
+    vf_status(l, "Choose a file to send");
+    for (int i = 0; i < 3; ++i) vf_step(l); /* chooser still open: nothing opened or sent */
+    MD_CHECK(l->pick_open && l->opens == 0 && l->sent == before);
+    vf_choose(l, MD_FILE_OK, upload);
+    vf_step(l);
+    MD_CHECK(!l->pick_open && l->opens == 1 && !md_viewer_file_busy(&l->file) &&
+             md_viewer_file_active(&l->file) && !strcmp(l->file.source_name, "upload.bin") &&
+             l->file.size == VF_BYTES && l->sent == before);
+    vf_status(l, "Choose the host write root and destination, then Send");
+    md_viewer_file_send(&l->file, "drop", "picked.bin", l->grants, l->now);
+    vf_run(l, 0);
+    vf_status(l, "File sent and verified");
+    vf_join(path, drop, "picked.bin");
+    MD_CHECK(vf_same(path, original, VF_BYTES) && l->closes == closes + 1 && !unlink(path));
+    MD_CHECK(vf_host_idle(l));
+
+    /* Chooser cancelled, unavailable, an unreadable choice, a disconnect or
+     * a revoked grant while choosing: nothing reaches the host. */
+    before = l->sent;
+    md_viewer_file_choose(&l->file, l->grants);
+    vf_choose(l, MD_FILE_CANCELLED, NULL);
+    vf_step(l);
+    vf_status(l, "No file chosen");
+    MD_CHECK(!md_viewer_file_active(&l->file) && !l->pick_open);
+    l->pick_refuse = true;
+    md_viewer_file_choose(&l->file, l->grants);
+    vf_status(l, "File chooser unavailable; type the local file path under Local file, or drop the file");
+    l->pick_refuse = false;
+    MD_CHECK(l->file.chooser_unavailable); /* sticky: the typed paths now lead */
+    md_viewer_file_choose(&l->file, l->grants);
+    vf_choose(l, MD_FILE_UNAVAILABLE, NULL);
+    vf_step(l);
+    vf_status(l, "File chooser unavailable; type the local file path under Local file, or drop the file");
+    md_viewer_file_choose(&l->file, l->grants);
+    vf_choose(l, MD_FILE_OK, local); /* a directory */
+    vf_step(l);
+    vf_status(l, "Cannot read this file or it exceeds 64 MiB");
+    MD_CHECK(!md_viewer_file_active(&l->file) && l->opens == 2);
+    md_viewer_file_choose(&l->file, l->grants);
+    l->linked = false;
+    vf_step(l);
+    vf_status(l, "File selection cancelled");
+    l->linked = true;
+    md_viewer_file_choose(&l->file, l->grants);
+    md_viewer_file_grants(&l->file, MD_FEATURE_FILES_READ);
+    vf_status(l, "File grant removed");
+    md_viewer_file_choose(&l->file, MD_FEATURE_FILES_READ); /* ungranted: no chooser */
+    MD_CHECK(!l->pick_open && l->open_picks == 6 && l->sent == before && vf_host_idle(l));
 
     /* Receive: the Save As picker opens first; cancelling it sends nothing. */
     unsigned sent = l->sent;
@@ -331,13 +684,31 @@ static void test_viewer_files_loopback(void) {
     vf_status(l, "File saved");
     MD_CHECK(vf_same(saved, original, VF_BYTES) && vf_entries(local) == 2 && vf_host_idle(l));
 
-    /* An existing destination is never replaced; it is reported after verification. */
+    /* An existing destination (Replace chosen in the dialog) is refused
+     * before the host is asked for any byte, and explained. */
     vf_reset_bucket(l);
+    sent = l->sent;
     md_viewer_file_receive(&l->file, "export", "report.bin", l->grants);
     vf_choose(l, MD_FILE_OK, upload);
-    vf_run(l, 0);
-    vf_status(l, "File already exists; choose a new name");
+    vf_step(l);
+    vf_status_has(l, "\"upload.bin\" already exists. metadesk never overwrites files, even if you chose Replace",
+                  "such as \"upload (1).bin\"");
+    vf_outcome(l, MD_VIEWER_FILE_EXISTS, 3);
+    MD_CHECK(l->sent == sent && !md_viewer_file_busy(&l->file) && vf_host_idle(l));
     MD_CHECK(vf_same(upload, original, VF_BYTES) && vf_entries(local) == 2);
+
+    /* A name created during the transfer is still never replaced. */
+    vf_reset_bucket(l);
+    vf_join(saved, local, "race.bin");
+    md_viewer_file_receive(&l->file, "export", "report.bin", l->grants);
+    vf_choose(l, MD_FILE_OK, saved);
+    vf_step(l);
+    MD_CHECK(l->sent > sent && md_viewer_file_busy(&l->file));
+    vf_write(saved, (const uint8_t *)"old", 3);
+    vf_run(l, 0);
+    vf_status_has(l, "\"race.bin\" already exists. metadesk never overwrites files", "\"race (1).bin\"");
+    vf_outcome(l, MD_VIEWER_FILE_EXISTS, 3);
+    MD_CHECK(vf_same(saved, (const uint8_t *)"old", 3) && vf_entries(local) == 3 && !unlink(saved));
 
     /* Receipt mismatch: download discards its stage; upload reports failure. */
     vf_reset_bucket(l);
@@ -347,14 +718,16 @@ static void test_viewer_files_loopback(void) {
     l->tamper = true;
     vf_step(l);
     vf_run(l, 0);
-    vf_status(l, "File transfer failed validation or local I/O");
+    vf_status(l, "Download failed verification (length or SHA-256 mismatch); nothing was saved");
+    vf_outcome(l, MD_VIEWER_FILE_INVALID, 5);
     MD_CHECK(!l->tamper && access(saved, F_OK) == -1 && vf_entries(local) == 2);
     vf_reset_bucket(l);
     vf_drop(l, upload, -1);
     md_viewer_file_send(&l->file, "drop", "tampered.bin", l->grants, l->now);
     l->tamper = true;
     vf_run(l, 0);
-    vf_status(l, "File transfer failed validation or local I/O");
+    vf_status(l, "Upload failed verification: the host's length or SHA-256 receipt does not match the bytes sent");
+    vf_outcome(l, MD_VIEWER_FILE_INVALID, 5);
     MD_CHECK(!l->tamper);
     vf_join(path, drop, "tampered.bin");
     MD_CHECK(!unlink(path));
@@ -447,6 +820,9 @@ static void test_viewer_files_loopback(void) {
     vf_status(l, "File transfer timed out");
     vf_settle(l, HOST_FILE_READ, handle);
     MD_CHECK(access(saved, F_OK) == -1 && vf_host_idle(l));
+
+    vf_typed(l, local, drop, upload, original);
+    vf_cli(l, &session, local, drop, upload, original);
 
     md_viewer_file_clear(&l->file, NULL, false);
     md_feature_operations_clear(&l->ops);

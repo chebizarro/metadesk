@@ -231,6 +231,101 @@ static void test_bind_cancel(void) {
     }
 }
 
+/* Send file… / Receive file… without drag and drop: the keyboard shortcuts
+ * act only while the controls are shown, stay local (never reach the host)
+ * and resolve against the live grants; a prepared upload names the path. */
+static MdOverlayAction overlay_frame(MdOverlay *overlay, const MdOverlayStats *stats) {
+    md_overlay_new_frame(overlay);
+    md_overlay_render(overlay, stats);
+    return md_overlay_take_action(overlay);
+}
+
+static void test_overlay_file_shortcuts(MdOverlay *overlay) {
+#ifdef __APPLE__
+    const unsigned primary = KMOD_LGUI;
+#else
+    const unsigned primary = KMOD_LCTRL;
+#endif
+    MdOverlayStats stats = {.phase = MD_CLIENT_STREAMING, .connected = true,
+        .file_read = true, .file_write = true, .granted_caps = MD_CAP_VIDEO};
+    SDL_Event key = {.type = SDL_KEYDOWN};
+    key.key.keysym.sym = SDLK_o;
+    key.key.keysym.scancode = SDL_SCANCODE_O;
+    key.key.keysym.mod = primary | KMOD_LSHIFT;
+    MD_CHECK(overlay_frame(overlay, &stats) == MD_OVERLAY_NONE); /* controls shown */
+    MD_CHECK(md_overlay_local_key(overlay, &key) && md_overlay_handle_sdl_event(overlay, &key));
+    MD_CHECK(overlay_frame(overlay, &stats) == MD_OVERLAY_FILE_CHOOSE);
+    key.type = SDL_KEYUP;
+    MD_CHECK(md_overlay_handle_sdl_event(overlay, &key));      /* the release stays local too */
+    MD_CHECK(overlay_frame(overlay, &stats) == MD_OVERLAY_NONE);
+    key.type = SDL_KEYDOWN;
+    key.key.repeat = 1;                                          /* auto-repeat starts nothing */
+    MD_CHECK(md_overlay_handle_sdl_event(overlay, &key));
+    MD_CHECK(overlay_frame(overlay, &stats) == MD_OVERLAY_NONE);
+    key.key.repeat = 0;
+    /* Without files-write, or while a transfer runs, the chord does nothing. */
+    stats.file_write = false;
+    MD_CHECK(md_overlay_handle_sdl_event(overlay, &key));
+    MD_CHECK(overlay_frame(overlay, &stats) == MD_OVERLAY_NONE);
+    stats.file_write = true;
+    stats.file_busy = true;
+    MD_CHECK(md_overlay_handle_sdl_event(overlay, &key));
+    MD_CHECK(overlay_frame(overlay, &stats) == MD_OVERLAY_NONE);
+    stats.file_busy = false;
+    /* Plain Ctrl+O, Ctrl+Alt+Shift+O or the unshifted key belong to the host. */
+    key.key.keysym.mod = primary;
+    MD_CHECK(!md_overlay_local_key(overlay, &key));
+    key.key.keysym.mod = primary | KMOD_LSHIFT | KMOD_LALT;
+    MD_CHECK(!md_overlay_local_key(overlay, &key));
+    key.key.keysym.mod = KMOD_LSHIFT;
+    MD_CHECK(!md_overlay_local_key(overlay, &key));
+    /* Receive needs a typed target first. */
+    key.key.keysym.mod = primary | KMOD_LSHIFT;
+    key.key.keysym.sym = SDLK_s;
+    key.key.keysym.scancode = SDL_SCANCODE_S;
+    MD_CHECK(md_overlay_handle_sdl_event(overlay, &key));
+    MD_CHECK(overlay_frame(overlay, &stats) == MD_OVERLAY_NONE);
+    md_overlay_file_prefill(overlay, "export", NULL);
+    stats.file_source = "report.pdf"; /* a prepared upload fills the empty path */
+    stats.file_size = 3;
+    MD_CHECK(overlay_frame(overlay, &stats) == MD_OVERLAY_NONE);
+    char root[33], path[1025];
+    md_overlay_file_target(overlay, root, path);
+    MD_CHECK(!strcmp(root, "export") && !strcmp(path, "report.pdf"));
+    md_overlay_file_prefill(overlay, "other", "other.bin");       /* typed fields are kept */
+    md_overlay_file_target(overlay, root, path);
+    MD_CHECK(!strcmp(root, "export") && !strcmp(path, "report.pdf"));
+    MD_CHECK(md_overlay_handle_sdl_event(overlay, &key));
+    MD_CHECK(overlay_frame(overlay, &stats) == MD_OVERLAY_FILE_RECEIVE);
+    /* Hidden controls: the chords go to the host, F1 and Escape stay local. */
+    SDL_Event f1 = {.type = SDL_KEYDOWN};
+    f1.key.keysym.sym = SDLK_F1;
+    f1.key.keysym.scancode = SDL_SCANCODE_F1;
+    MD_CHECK(md_overlay_handle_sdl_event(overlay, &f1));
+    MD_CHECK(!md_overlay_local_key(overlay, &key) && !md_overlay_handle_sdl_event(overlay, &key));
+    MD_CHECK(overlay_frame(overlay, &stats) == MD_OVERLAY_NONE);
+    MD_CHECK(md_overlay_local_key(overlay, &f1) && md_overlay_local_key(NULL, &f1));
+    MD_CHECK(!md_overlay_local_key(NULL, &key));
+    MD_CHECK(md_overlay_handle_sdl_event(overlay, &f1));          /* show the controls again */
+    MD_CHECK(overlay_frame(overlay, &stats) == MD_OVERLAY_NONE);
+
+    /* Typed local paths are always offered, and lead with the hint once a
+     * chooser is unavailable; typed values are kept across frames. */
+    stats.file_typed_hint = "Or type an absolute local path (a leading ~ is expanded).";
+    MD_CHECK(overlay_frame(overlay, &stats) == MD_OVERLAY_NONE);
+    stats.file_chooser_unavailable = true;
+    stats.file_typed_hint = "No file chooser is available. Type an absolute local path "
+                            "(a leading ~ is expanded).";
+    md_overlay_file_local_prefill(overlay, "~/upload.bin", "/tmp/saved.bin");
+    MD_CHECK(overlay_frame(overlay, &stats) == MD_OVERLAY_NONE);
+    md_overlay_file_local_prefill(overlay, "/other", "/other");
+    char local[1025], save_to[1025];
+    md_overlay_file_local(overlay, local, save_to);
+    MD_CHECK(!strcmp(local, "~/upload.bin") && !strcmp(save_to, "/tmp/saved.bin"));
+    stats.file_read = stats.file_write = false;                  /* no grants: no fields */
+    MD_CHECK(overlay_frame(overlay, &stats) == MD_OVERLAY_NONE);
+}
+
 static void test_overlay_controls(void) {
     /* Real SDL + ImGui, isolated software window, no host input backend. */
     SDL_setenv("SDL_VIDEODRIVER", "dummy", 1);
@@ -265,6 +360,7 @@ static void test_overlay_controls(void) {
         MD_CHECK(md_client_phase_label(phase)[0]);
     }
     MD_CHECK(strstr(md_client_error_label(MD_CLIENT_ERROR_ADMISSION), "authorization"));
+    test_overlay_file_shortcuts(overlay);
     ClientCtx ctx = {.stream = (MdStream *)(uintptr_t)1,
         .shown = {640, 480, 99}, .uploaded = {640, 480, 99},
         .ui_tree_json = strdup("old tree"), .ui_tree_len = 8};

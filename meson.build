@@ -1253,6 +1253,22 @@ if enable_client
     include_directories : include_directories('src/client'),
     dependencies : file_action_deps, c_args : ['-DMD_FILE_ACTIONS_TEST'])
   test('client staged save', test_file_actions)
+  # The native picker adapters against fakes behind MD_FILE_PICKER_TEST
+  # seams: a recording NSOpenPanel, a fake portal on a private test bus, a
+  # fake IFileDialog. No dialog opens and the desktop session is untouched.
+  picker_test_args = ['-DMD_FILE_PICKER_TEST']
+  if host_os == 'darwin'
+    picker_test_sources = files('tests/test_file_picker_macos.m', 'src/client/file_picker_macos.m',
+                                'src/client/file_picker.c')
+  elif host_os == 'linux'
+    picker_test_sources = files('tests/test_file_picker_linux.c', 'src/client/file_picker_linux.c')
+  else
+    picker_test_sources = files('tests/test_file_picker_windows.c', 'src/client/file_picker_windows.c')
+  endif
+  test_file_picker = executable('test_file_picker', picker_test_sources,
+    include_directories : include_directories('src/client'),
+    dependencies : file_action_deps, c_args : picker_test_args, objc_args : picker_test_args)
+  test('client file picker adapters', test_file_picker, timeout : 60)
 endif
 
 # Renderer selection plan: probed drivers skipped, GLES2 then software (md-rnc).

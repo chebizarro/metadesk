@@ -327,6 +327,9 @@ typedef struct {
     MdFilePick *screenshot_picker;
     MdFileStage *screenshot_stage;
     MdViewerFile file;
+    const MdViewerFileCli *file_cli;   /* --send-file / --receive-file, or NULL */
+    bool file_cli_started, file_cli_done;
+    int file_cli_exit;
     MdFeatureOperations feature_ops;   /* receive/UI owner */
     uint32_t      bound_features;      /* immutable for this writer lifetime */
     uint8_t       held_at_connect[SDL_NUM_SCANCODES];
@@ -689,6 +692,16 @@ static void usage(const char *argv0) {
     fprintf(stderr, "  --auto-signer      Auto-detect local signer\n");
     fprintf(stderr, "  --feature TOKEN   Explicitly request a feature (repeatable)\n");
     fprintf(stderr, "  --clipboard MODE  Opt in to granted text sync: send|receive|both (default off)\n");
+    fprintf(stderr, "  --send-file LOCAL --to ROOT_ID[/NAME]\n");
+    fprintf(stderr, "                    Upload one file (64 MiB max) into a host write root, verify\n");
+    fprintf(stderr, "                    the receipt and exit; NAME defaults to the local file name\n");
+    fprintf(stderr, "  --receive-file ROOT_ID/PATH --save-as LOCAL\n");
+    fprintf(stderr, "                    Download one file from a host read root, verify it and exit.\n");
+    fprintf(stderr, "                    Never overwrites: an existing LOCAL is refused before connecting\n");
+    fprintf(stderr, "                    Both request the files grant, imply --no-display and exit\n");
+    fprintf(stderr, "                    0 done, 1 usage or connection, 3 name exists, 4 refused or\n");
+    fprintf(stderr, "                    not granted, 5 verification, 6 local file, 7 cancelled or\n");
+    fprintf(stderr, "                    disconnected, 8 published but unconfirmed\n");
     fprintf(stderr, "  --monitor-control Request monitor switching capability (off by default)\n");
     fprintf(stderr, "  --output id:N     Select host output at connect (requires monitor grant)\n");
     fprintf(stderr, "  --save-quality    Save requested quality per host (self-encrypted NIP-78)\n");
@@ -1867,6 +1880,14 @@ static void client_file_retire(void *data, uint64_t id, MdWireFeature feature, b
 static MdFilePick *client_file_pick(void *data, const char *name) {
     return md_file_pick_save_async(client_picker_parent(data), "Save received file", name);
 }
+static MdFilePick *client_file_pick_open(void *data) {
+    return md_file_pick_open_async(client_picker_parent(data), "Send file to host");
+}
+static bool client_file_open_source(void *data, const char *path, MdViewerFileSource *source,
+                                    int64_t *size) {
+    (void)data;
+    return md_viewer_file_source_open(path, source, size);
+}
 static bool client_file_pick_poll(void *data, MdFilePick *pick, MdFileResult *result, char **path) {
     (void)data;
     return md_file_pick_poll(pick, result, path);
@@ -1879,18 +1900,32 @@ static bool client_file_cancelled(void *data) {
     ClientCtx *ctx = data;
     return !ctx->stream || client_save_cancelled(ctx->stream);
 }
-static bool client_file_read(void *rw, void *data, size_t length) {
-    return SDL_RWread(rw, data, 1, length) == length;
-}
-static void client_file_close(void *rw) { SDL_RWclose(rw); }
+/* --send-file / --receive-file. Process lifetime, so it is freed exactly once. */
+static MdViewerFileCli g_file_cli;
 
-/* Takes ownership of the SDL drop string, even on rejection. */
+/* Report the scripted transfer once; the exit code follows the outcome. */
+static void client_file_cli_end(ClientCtx *ctx, MdViewerFileOutcome outcome, const char *message) {
+    if (ctx->file_cli_done) return;
+    ctx->file_cli_done = true;
+    ctx->file_cli_exit = md_viewer_file_exit_code(outcome);
+    const MdViewerFileCli *cli = ctx->file_cli;
+    bool upload = cli->direction == MD_WIRE_FILES_WRITE;
+    if (outcome == MD_VIEWER_FILE_DONE)
+        printf("client: %s: %s %s %s/%s\n", message, cli->local, upload ? "->" : "<-", cli->root, cli->path);
+    else
+        fprintf(stderr, "ERROR: file %s %s/%s: %s (exit %d)\n", upload ? "send to" : "receive from",
+                cli->root, cli->path, message ? message : "did not finish", ctx->file_cli_exit);
+}
+
+/* Takes ownership of the SDL drop string, even on rejection. Drops and the
+ * Send file… picker open the file the same way (md_viewer_file_source_open). */
 static void client_file_drop(ClientCtx *ctx, char *path) {
     if (path && ctx->stream && !md_viewer_file_busy(&ctx->file) &&
         (ctx->granted_features & MD_FEATURE_FILES_WRITE)) {
-        SDL_RWops *rw = SDL_RWFromFile(path, "rb");
-        MdViewerFileSource source = {rw, rw ? client_file_read : NULL, rw ? client_file_close : NULL};
-        md_viewer_file_drop(&ctx->file, source, rw ? SDL_RWsize(rw) : -1, path, ctx->granted_features);
+        MdViewerFileSource source;
+        int64_t size;
+        md_viewer_file_source_open(path, &source, &size);
+        md_viewer_file_drop(&ctx->file, source, size, path, ctx->granted_features);
     }
     SDL_free(path);
 }
@@ -2030,8 +2065,7 @@ static void overlay_event_forward(void *event, void *userdata) {
     ClientCtx *ctx = userdata;
     const SDL_Event *ev = event;
     if (ev->type == SDL_DROPFILE) { client_file_drop(ctx, ev->drop.file); return; }
-    bool local = (ev->type == SDL_KEYDOWN || ev->type == SDL_KEYUP) &&
-        (ev->key.keysym.sym == SDLK_F1 || ev->key.keysym.sym == SDLK_ESCAPE);
+    bool local = md_overlay_local_key(ctx->overlay, ev);
     unsigned mods = 0;
     if (ev->type == SDL_KEYUP || ev->type == SDL_KEYDOWN) {
         unsigned key = ev->key.keysym.scancode;
@@ -2112,6 +2146,17 @@ static void *load_quick_hosts(void *data) {
     return NULL;
 }
 
+/* Typed paths under Flatpak reach only the sandbox's files; the hint says so. */
+static bool client_in_flatpak(void) {
+#ifdef __linux__
+    static int cached = -1;
+    if (cached < 0) cached = getenv("FLATPAK_ID") || access("/.flatpak-info", F_OK) == 0;
+    return cached;
+#else
+    return false;
+#endif
+}
+
 static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
 #ifdef MD_HAVE_CLIENT_AUDIO
     if (ctx && ctx->audio) {
@@ -2167,6 +2212,8 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
         .file_write = stream && (ctx->granted_features & MD_FEATURE_FILES_WRITE),
         .file_busy = md_viewer_file_busy(&ctx->file) || client_clipboard_files_busy(ctx->clipboard_files),
         .file_source = ctx->file.source.read ? ctx->file.source_name : NULL,
+        .file_chooser_unavailable = ctx->file.chooser_unavailable,
+        .file_typed_hint = md_viewer_file_typed_hint(ctx->file.chooser_unavailable, client_in_flatpak()),
         .file_status = md_viewer_file_active(&ctx->file) ? ctx->file.status :
             client_clipboard_files_notice(ctx->clipboard_files) ? client_clipboard_files_notice(ctx->clipboard_files) : ctx->file.status, .file_done = ctx->file.progress, .file_size = ctx->file.size,
         .screenshot_available = stream && (ctx->granted_features & MD_FEATURE_SCREENSHOT) && !ctx->screenshot_op,
@@ -2293,6 +2340,19 @@ static void pump_client_ui(ClientCtx *ctx, MdStream *stream) {
         if (action == MD_OVERLAY_FILE_SEND)
             md_viewer_file_send(&ctx->file, root, path, ctx->granted_features, md_monotonic_ns());
         else md_viewer_file_receive(&ctx->file, root, path, ctx->granted_features);
+    }
+    if (action == MD_OVERLAY_FILE_CHOOSE && stream)
+        md_viewer_file_choose(&ctx->file, ctx->granted_features);
+    if ((action == MD_OVERLAY_FILE_SEND_LOCAL || action == MD_OVERLAY_FILE_RECEIVE_LOCAL) && stream) {
+        char root[33], path[1025], local[1025], save_to[1025];
+        md_overlay_file_target(ctx->overlay, root, path);
+        md_overlay_file_local(ctx->overlay, local, save_to);
+        if (action == MD_OVERLAY_FILE_SEND_LOCAL)
+            md_viewer_file_send_local(&ctx->file, local, md_viewer_file_home(), root, path,
+                                      ctx->granted_features, md_monotonic_ns());
+        else
+            md_viewer_file_receive_local(&ctx->file, root, path, save_to, md_viewer_file_home(),
+                                         ctx->granted_features, md_monotonic_ns());
     }
     if (action == MD_OVERLAY_FILE_CANCEL) {
         if (md_viewer_file_active(&ctx->file))
@@ -2651,6 +2711,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
     uint16_t port = MD_STREAM_PORT;
     bool quality_cli = false, save_quality = false;
     bool do_display = true;
+    const char *send_file = NULL, *send_to = NULL, *receive_file = NULL, *save_as = NULL;
     uint8_t clipboard_requested=0;
     uint32_t requested_features=0;
     bool monitor_control=false;
@@ -2711,6 +2772,11 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
         else if (strcmp(argv[i], "--save-quality") == 0) save_quality = true;
         else if (strcmp(argv[i], "--no-display") == 0)
             do_display = false;
+        else if (!strcmp(argv[i], "--send-file") && i + 1 < argc && !send_file) send_file = argv[++i];
+        else if (!strcmp(argv[i], "--to") && i + 1 < argc && !send_to) send_to = argv[++i];
+        else if (!strcmp(argv[i], "--receive-file") && i + 1 < argc && !receive_file)
+            receive_file = argv[++i];
+        else if (!strcmp(argv[i], "--save-as") && i + 1 < argc && !save_as) save_as = argv[++i];
         else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc)
             timeout_ms = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--fips-control") == 0 && i + 1 < argc)
@@ -2768,6 +2834,23 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             fprintf(stderr, "ERROR: unknown or incomplete option: %s\n", argv[i]);
             return 1;
         }
+    }
+    char file_error[1024];
+    if (!md_viewer_file_cli_parse(&g_file_cli, send_file, send_to, receive_file, save_as,
+                                  file_error, sizeof(file_error))) {
+        fprintf(stderr, "ERROR: %s\n", file_error);
+        return 1;
+    }
+    if (g_file_cli.direction) {
+        /* Refuse before connecting: an unreadable upload, or a destination
+         * that exists and would never be replaced. */
+        MdViewerFileOutcome early = md_viewer_file_cli_check(&g_file_cli, file_error, sizeof(file_error));
+        if (early != MD_VIEWER_FILE_NONE) {
+            fprintf(stderr, "ERROR: %s\n", file_error);
+            return md_viewer_file_exit_code(early);
+        }
+        requested_features |= md_feature_grant(g_file_cli.direction);
+        do_display = false;
     }
 
     if (launch) {
@@ -2942,7 +3025,8 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
     strcpy(ctx.requested_output,requested_output);
     md_viewer_file_init(&ctx.file, (MdViewerFileWire){&ctx, client_file_start, client_file_send,
         client_file_retire, client_file_pick, client_file_pick_poll, client_file_pick_destroy,
-        client_file_cancelled});
+        client_file_cancelled, client_file_pick_open, client_file_open_source});
+    ctx.file_cli = g_file_cli.direction ? &g_file_cli : NULL;
     /* The owner's revocation watch and each successive bridge share this
      * process-lifetime wake channel. The request ID still gates every reply. */
     ctx.session_ch = go_channel_create(1);
@@ -3089,6 +3173,12 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
         md_account_startup_clear(&account);
         if (!g_running) {
             printf("client: done. decoded 0 frames, displayed 0, tree updates 0\n");
+            if (g_file_cli.direction) {
+                /* A scripted transfer that never started did not succeed. */
+                fprintf(stderr, "ERROR: file transfer: stopped before the session started (exit %d)\n",
+                        md_viewer_file_exit_code(MD_VIEWER_FILE_CANCELLED));
+                return md_viewer_file_exit_code(MD_VIEWER_FILE_CANCELLED);
+            }
             return 0;
         }
         return 1;
@@ -3182,6 +3272,12 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             continue;
         }
         if (!stream || !md_stream_is_connected(stream)) {
+            if (ctx.file_cli) {
+                /* A scripted transfer never resumes on a new session. */
+                client_file_cli_end(&ctx, MD_VIEWER_FILE_CANCELLED,
+                                    "connection lost before the file transfer finished");
+                break;
+            }
             if (stream) {
                 if (md_stream_silence_expired(stream))
                     fprintf(stderr, "client: host silent for %u ms; treating connection as lost\n", MD_SESSION_SILENCE_MS);
@@ -3265,7 +3361,16 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             free(clipboard_text);
         } else if (clipboard_result<0) fprintf(stderr,"client: clipboard read rejected (size, UTF-8 or platform unavailable)\n");
 
+        if (ctx.file_cli && !ctx.file_cli_started) {
+            ctx.file_cli_started = true;
+            md_viewer_file_cli_start(&ctx.file, ctx.file_cli, ctx.granted_features, md_monotonic_ns());
+        }
         pump_client_ui(&ctx, stream);
+        if (ctx.file_cli && ctx.file_cli_started && !md_viewer_file_busy(&ctx.file)) {
+            client_file_cli_end(&ctx, ctx.file.outcome, ctx.file.status);
+            deliberate_exit = true;
+            g_running = 0;
+        }
         if (!g_running || ctx.paused || ctx.switch_requested) continue;
 
         /* Receive next packet */
@@ -3573,7 +3678,10 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
 
     printf("client: done. decoded %u frames, displayed %u, tree updates %u\n",
            ctx.frames_decoded, ctx.frames_displayed, ctx.tree_updates);
-    return 0;
+    if (ctx.file_cli && !ctx.file_cli_done)
+        client_file_cli_end(&ctx, MD_VIEWER_FILE_CANCELLED, "stopped before the file transfer finished");
+    md_viewer_file_cli_free(&g_file_cli);
+    return ctx.file_cli_exit;
 }
 
 int main(int argc, char **argv) {

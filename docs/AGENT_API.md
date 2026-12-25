@@ -261,6 +261,83 @@ agent launched (`md-186e`), see
 `files-read` is separate from `launch` (`md-uf86`) and `shell`, and neither
 implies it.
 
+### Agent file workflow
+
+These tools are the agent's way to download and upload files. They need no
+viewer window, drag-and-drop or picker. Human viewers and scripts use
+**Send file…**, **Receive file…** or `metadesk-client --send-file` /
+`--receive-file` instead ([viewer file transfer](access.md#viewer-file-transfer)).
+
+**Grants.** Each direction needs host setup and a grant to the calling
+principal, which also needs the `agent` capability:
+
+1. The host owner lists `files-read` and/or `files-write` in the capability
+   policy's `enabled` list (and in `stdio` for a stdio agent) and configures
+   export roots (`read_roots`) and drop roots (`write_roots`). See
+   [host file roots](host-file-roots.md).
+2. An authenticated HTTP (NIP-98) agent is granted `files-read` or
+   `files-write` as a feature grant: from a Manager's Access page, or with the
+   `metadesk-host access` feature-grant commands where the installed host
+   provides them. A stdio agent's grant is the policy's `stdio` list.
+3. Revoking the grant, closing the MCP connection, or a local Stop
+   (`metadesk-host access stop files-read OPERATION_ID`) ends open handles.
+   The Managers' activity view and `access features` show each operation.
+
+**Download (host → agent), `files-read`:**
+
+1. `metadesk_files_list_roots {"direction":"read"}` returns `roots`, the
+   export root IDs. Roots are never listed beyond their IDs, so the agent
+   must know the exact relative path.
+2. Optional: `metadesk_files_stat {"root","path"}` returns `pending` and a
+   `handle`; `metadesk_files_read_status {"handle"}` then reports `complete`
+   with `size`, or the failure.
+3. `metadesk_files_open_read {"root","path"}` returns `pending` and a
+   `handle`. `metadesk_files_read_status {"handle"}` reports `open` with
+   `size`.
+4. `metadesk_files_read {"handle","offset","max_bytes"}` (`max_bytes` at
+   most 262144). A `pending` reply means repeat the same request; the
+   repeat returns base64 `data`, its `offset`, `next_offset` and `eof`.
+   Repeating a request also replays the most recent chunk if a reply was
+   lost. Set `offset` to `next_offset` until `eof` is `true`. The final
+   chunk carries `sha256` of the whole file: hash the assembled bytes and
+   compare.
+5. `metadesk_files_finish_read {"handle"}` closes the handle
+   (`metadesk_files_cancel_read` abandons it).
+
+**Upload (agent → host), `files-write`:**
+
+1. `metadesk_files_list_roots {"direction":"write"}` returns the drop root IDs.
+2. `metadesk_files_open_write {"root","path","size"}` declares the exact size
+   (at most 16 MiB) and returns `pending` and a `handle`;
+   `metadesk_files_write_status {"handle"}` reports `open`.
+3. `metadesk_files_write {"handle","offset","data"}` sends contiguous base64
+   chunks of at most 256 KiB decoded, starting at offset 0. Repeat a
+   `pending` request until it reports `next_offset`, then send the next chunk
+   from there.
+4. `metadesk_files_commit_write {"handle"}` returns `pending`; repeat it
+   until it reports `published: true` and the `sha256` of the staged bytes,
+   which must equal the hash of what you sent. The host publishes without
+   replacing: if the name exists, the result is `name_exists` and the
+   existing file is untouched. Choose a new path.
+5. `metadesk_files_cancel_write {"handle"}` abandons the upload; the host
+   removes its staging and publishes nothing.
+
+```json
+→ {"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"metadesk_files_read","arguments":{"handle":"<32 hex>","offset":0,"max_bytes":262144}}}
+← … "text":"{\"state\":\"pending\",\"handle\":\"<32 hex>\"}" …
+→ (the same request again)
+← … "text":"{\"state\":\"open\",\"size\":3,\"next_offset\":3,\"sha256\":\"26a66b061e8f48f39927c312f25293959729eee95978e2892d49d3512a5cc092\",\"data\":\"AAH/\",\"offset\":0,\"eof\":true}" …
+```
+
+**Limits.** 16 MiB per MCP file and 256 KiB per chunk; exact relative paths
+of up to 1024 bytes and 16 components, without `..`, absolute or drive
+paths; handles are private to the caller. Failures have `isError: true`,
+`state: "failed"` and a `code`: `invalid_args`, `not_found`, `denied`,
+`busy`, `too_large`, `offset_conflict`, `name_exists`, `timeout`,
+`cancelled` or `io_error`. Timeouts and quotas are in
+[host file roots](host-file-roots.md). `tests/test_host_binding.c`
+(`files_agent_workflow`) runs this sequence end to end over stdio MCP.
+
 ## Error Handling
 
 | Code | Meaning |

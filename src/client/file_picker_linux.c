@@ -1,3 +1,8 @@
+/* XDG Desktop Portal FileChooser: works on Wayland and X11, natively and in
+ * Flatpak (where the chosen file arrives as a document-portal path,
+ * /run/user/UID/doc/ID/NAME, readable inside the sandbox). There is no
+ * GTK or zenity fallback: without a portal the picker reports unavailable
+ * and the viewer points at drag-and-drop and the --send-file option. */
 #include "file_picker_internal.h"
 
 #include <gio/gio.h>
@@ -47,9 +52,10 @@ static void owner_changed(GObject *object, GParamSpec *property, gpointer data) 
     reply->done = TRUE;
 }
 
-MdFileResult md_file_picker_native(void *native_window, const char *title,
-                              const char *suggested_name, char **path) {
+MdFileResult md_file_picker_native(MdFilePickMode mode, void *native_window, const char *title,
+                                   const char *suggested_name, char **path) {
     (void)native_window;
+    bool open = mode == MD_FILE_PICK_OPEN;
     *path = NULL;
     SaveResponse reply = {.result = MD_FILE_UNAVAILABLE};
     GMainContext *context = g_main_context_new();
@@ -71,9 +77,14 @@ MdFileResult md_file_picker_native(void *native_window, const char *title,
         GVariantBuilder options;
         g_variant_builder_init(&options, G_VARIANT_TYPE_VARDICT);
         g_variant_builder_add(&options, "{sv}", "handle_token", g_variant_new_string(token));
-        g_variant_builder_add(&options, "{sv}", "current_name", g_variant_new_string(suggested_name));
+        if (open) {
+            g_variant_builder_add(&options, "{sv}", "multiple", g_variant_new_boolean(FALSE));
+            g_variant_builder_add(&options, "{sv}", "accept_label", g_variant_new_string("_Send"));
+        } else {
+            g_variant_builder_add(&options, "{sv}", "current_name", g_variant_new_string(suggested_name));
+        }
         GVariant *handle = g_dbus_connection_call_sync(bus, owner, DESKTOP,
-            "org.freedesktop.portal.FileChooser", "SaveFile",
+            "org.freedesktop.portal.FileChooser", open ? "OpenFile" : "SaveFile",
             g_variant_new("(ssa{sv})", "", title, &options), G_VARIANT_TYPE("(o)"),
             G_DBUS_CALL_FLAGS_NONE, 5000, NULL, NULL);
         if (handle) {
@@ -95,6 +106,9 @@ MdFileResult md_file_picker_native(void *native_window, const char *title,
     }
     g_free(owner);
     g_clear_object(&portal);
+    /* GDBus queues subscription teardown on this context: run what is
+     * already pending (never blocking) so nothing is stranded with it. */
+    while (g_main_context_iteration(context, FALSE)) {}
     g_main_context_pop_thread_default(context);
     g_main_context_unref(context);
     *path = reply.path;
