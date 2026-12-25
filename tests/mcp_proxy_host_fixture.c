@@ -75,6 +75,37 @@ static cJSON *act_tool(const cJSON *args, bool *is_error, char **msg, void *ud) 
     return text_result("acted");
 }
 
+static uint32_t media_ready(void *data) {
+    (void)data;
+    return MD_FEATURE_SCREENSHOT;
+}
+
+static MdMcpBlob *max_media(const MdMcpLease *lease, void *data) {
+    (void)data;
+    /* Synthetic bytes only: test transport sizing, not PNG decoding. */
+    size_t n = 4 * ((MD_MCP_PNG_MAX + 2) / 3);
+    char *encoded = malloc(n + 1);
+    if (!encoded) return NULL;
+    memset(encoded, 'A', n);
+    /* 5 MiB mod 3 is 2, hence one pad character. */
+    encoded[n - 1] = '=';
+    encoded[n] = '\0';
+    MdMcpBlob *result = md_mcp_lease_result(lease, "ready", MD_MCP_OK,
+        NULL, "image/png", encoded, MD_MCP_PNG_MAX);
+    free(encoded);
+    return result;
+}
+
+static MdMcpOutcome media_begin(const MdMcpCaller *caller, const cJSON *args, void *data) {
+    (void)args; (void)data;
+    return md_mcp_operation_begin(caller, 0, true, max_media, NULL, NULL);
+}
+
+static MdMcpOutcome media_take(const MdMcpCaller *caller, const cJSON *args, void *data) {
+    (void)data;
+    return md_mcp_operation_take(caller, cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, "handle")));
+}
+
 static void *serve(void *arg) {
     md_mcp_http_run(arg);
     return NULL;
@@ -102,7 +133,11 @@ int main(int argc, char **argv) {
 
     HostMcpAcl *acl = host_mcp_acl_start((const char *const *)&argv[1], relay_count);
     if (!acl) return 1;
-    MdMcpServerConfig scfg = { .server_name = "mcp-proxy-fixture", .server_version = "0" };
+    static const MdMcpHostProviders providers = { .ready = media_ready };
+    MdMcpContextConfig context = { .enabled = MD_FEATURE_SCREENSHOT, .providers = &providers,
+        .live_features = host_mcp_acl_features, .live_data = acl };
+    MdMcpServerConfig scfg = { .server_name = "mcp-proxy-fixture", .server_version = "0",
+        .contextual = &context };
     MdMcpServer *server = md_mcp_server_create(&scfg);
     MdMcpTool echo = { .name = "echo", .description = "echo text",
                        .input_schema = schema(), .handler = echo_tool,
@@ -113,6 +148,11 @@ int main(int argc, char **argv) {
     MdMcpTool act = { .name = "act", .description = "stand-in action tool",
                       .input_schema = schema(), .handler = act_tool,
                       .required_caps = MD_CAP_AGENT | MD_CAP_INPUT };
+    static const char *const keys[] = { "handle" };
+    MdMcpTool begin = { .name = "fixture_media", .required_feature = MD_FEATURE_SCREENSHOT,
+        .contextual = media_begin };
+    MdMcpTool take = { .name = "fixture_media_get", .required_feature = MD_FEATURE_SCREENSHOT,
+        .contextual = media_take, .argument_keys = keys, .required_arguments = 1, .argument_count = 1 };
     const char *npubs[] = { npub };
     MdMcpHttpConfig hcfg = {
         .server = server, .ephemeral_port = true,
@@ -123,18 +163,26 @@ int main(int argc, char **argv) {
     if (!server || md_mcp_server_register_tool(server, &echo) ||
         md_mcp_server_register_tool(server, &notify) ||
         md_mcp_server_register_tool(server, &act) ||
+        md_mcp_server_register_tool(server, &begin) ||
+        md_mcp_server_register_tool(server, &take) ||
         !(g_http = md_mcp_http_create(&hcfg)) ||
         md_mcp_server_set_write_fn(server, md_mcp_http_write, g_http)) {
         fprintf(stderr, "fixture: setup failed\n");
         return 1;
     }
+    host_mcp_acl_set_context(acl, md_mcp_server_context(server));
     pthread_t tid;
     pthread_create(&tid, NULL, serve, g_http);
     printf("PORT %u\n", md_mcp_http_port(g_http));
     fflush(stdout);
 
     char buf[64];
-    while (fread(buf, 1, sizeof(buf), stdin) > 0) {}
+    while (fgets(buf, sizeof(buf), stdin)) {
+        if (!strcmp(buf, "wait-idle\n")) {
+            if (!md_mcp_context_wait_idle(md_mcp_server_context(server), md_now_ms() + 5000)) abort();
+            fprintf(stderr, "fixture: contextual workers idle\n");
+        }
+    }
 
     md_mcp_http_shutdown(g_http);
     /* Wake the accept loop promptly (as tests/test_mcp_http.c does). */
@@ -144,6 +192,7 @@ int main(int argc, char **argv) {
     if (fd >= 0) { connect(fd, (struct sockaddr *)&addr, sizeof(addr)); close(fd); }
     pthread_join(tid, NULL);
     md_mcp_http_destroy(g_http);
+    host_mcp_acl_set_context(acl, NULL);
     md_mcp_server_destroy(server);
     host_mcp_acl_stop(acl);
     return 0;

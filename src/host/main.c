@@ -1673,6 +1673,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
                         const MdInputConfig *input_options,
                         MdMcpTreeFormat tree_format,
                         const MdMcpBridgeConfig *http_auth,
+                        const MdCapabilityPolicy *policy,
                         const char *const *acl_relays, int acl_relay_count) {
     int rc = 1;
     MdDesktopAccess desktop;
@@ -1715,6 +1716,8 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         .http_allow_npubs = http_auth->http_allow_npubs,
         .http_allow_npub_count = http_auth->http_allow_npub_count,
         .http_allow_file = http_auth->http_allow_file,
+        .enabled_features = policy->enabled,
+        .stdio_features = policy->stdio,
     };
     /* Optional live NIP-98 source; outlives the bridge's HTTP handlers. */
     if (acl_relays) {
@@ -1723,6 +1726,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         cfg.http_nip98_grant = host_mcp_acl_grant;
         cfg.http_nip98_grant_userdata = acl;
         cfg.http_nip98_grant_watch = host_mcp_acl_watch;
+        cfg.http_live_features = host_mcp_acl_features;
     }
     bridge = md_mcp_bridge_create(&cfg);
     if (!bridge) {
@@ -1730,10 +1734,12 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         goto cleanup;
     }
 
+    host_mcp_acl_set_context(acl, md_mcp_server_context(md_mcp_bridge_get_server(bridge)));
     fprintf(stderr, "host[mcp]: serving on %s\n", stdio_mode ? "stdio" : "HTTP");
     rc = md_mcp_bridge_run_supervised(bridge) < 0 ? 1 : 0;
 
 cleanup:
+    host_mcp_acl_set_context(acl, NULL);
     md_mcp_bridge_destroy(bridge);
     md_desktop_access_update(&desktop, 0);
     host_mcp_acl_stop(acl);
@@ -2288,7 +2294,7 @@ static int host_run(int argc, char **argv) {
             relay_urls[relay_count++] = MD_DEFAULT_RELAY;
         return host_run_mcp(mcp_stdio, mcp_http, mcp_http_port, auto_accessibility,
                             mcp_http_bind, no_input, &input_options, mcp_tree_format,
-                            &http_auth, mcp_allow_host_list ? relay_urls : NULL,
+                            &http_auth, &capability_policy, mcp_allow_host_list ? relay_urls : NULL,
                             relay_count);
     }
 

@@ -32,6 +32,7 @@
 #include <errno.h>
 #include <stdatomic.h>
 #include "md_test.h"
+#include "mcp_context_fixture.h"
 #include "md_socket.h"
 #ifdef _WIN32
 #define read(fd, buf, n) md_socket_recv(fd, buf, n, 0)
@@ -1606,6 +1607,86 @@ static MdMcpServer *make_caps_server(void)
     return mcp;
 }
 
+static uint32_t live_fixture_features(const char *pk, uint32_t need, void *data)
+{
+    return (need & ~live_acl_grant(pk, data)) ? 0 : MD_FEATURE_SCREENSHOT;
+}
+
+static void test_http_contextual(void)
+{
+    ContextGate gate;
+    context_gate_init(&gate);
+    char *pk1 = nostr_key_get_public(auth_sk);
+    char *npub2 = npub_for(auth_sk2);
+    char *pk2 = nostr_key_get_public(auth_sk2);
+    if (!pk1 || !pk2 || !npub2) abort();
+    LiveAcl acl = { .mu = PTHREAD_MUTEX_INITIALIZER };
+    live_acl_set(&acl, pk1);
+    MdMcpContextConfig context = { .enabled = MD_FEATURE_SCREENSHOT,
+        .providers = &context_fixture_providers, .live_features = live_fixture_features,
+        .live_data = &acl };
+    MdMcpServer *mcp = md_mcp_server_create(&(MdMcpServerConfig){
+        .contextual = &context, .write_fn = context_fixture_discard });
+    if (!mcp) abort();
+    context_fixture_register(mcp, &gate);
+    md_test_mcp_handshake(mcp);
+    const char *npubs[] = {npub2};
+    MdMcpHttpConfig cfg = { .server = mcp, .ephemeral_port = true,
+        .nip98_grant = live_acl_grant, .nip98_grant_userdata = &acl,
+        .allow_npubs = npubs, .allow_npub_count = 1 };
+    MdMcpHttp *http = md_mcp_http_create(&cfg);
+    if (!http) abort();
+    wire_server_to_http(mcp, http);
+    ServerArgs sa = { .http = http, .result = -1 };
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, server_thread, &sa)) abort();
+    uint16_t port = md_mcp_http_port(http);
+    bool ignored;
+    MD_CHECK(listed_as(port, 1, NULL, &ignored) == 3);
+    live_acl_set(&acl, pk2); /* Both sources admit key 2; static must win. */
+    MD_CHECK(listed_as(port, 2, NULL, &ignored) == 0);
+    int status;
+    cJSON *rpc = rpc_post(port, 2, NULL, FIXTURE_BEGIN, &status);
+    cJSON *meta = context_fixture_meta(rpc);
+    MD_CHECK(status == 200 && context_meta_is(meta, "code", "denied"));
+    cJSON_Delete(meta);
+    cJSON_Delete(rpc);
+    live_acl_set(&acl, pk1);
+    rpc = rpc_post(port, 1, NULL, FIXTURE_BEGIN, &status);
+    meta = context_fixture_meta(rpc);
+    MD_CHECK(status == 200 && context_meta_is(meta, "state", "pending"));
+    const char *handle = cJSON_GetStringValue(cJSON_GetObjectItem(meta, "handle"));
+    if (!handle || strlen(handle) != 32) abort();
+    char take[256];
+    snprintf(take, sizeof(take), FIXTURE_HANDLE_RPC, "take", handle);
+    cJSON_Delete(meta);
+    cJSON_Delete(rpc);
+    context_gate_wait(&gate, 1);
+    rpc = rpc_post(port, 1, NULL, take, &status);
+    meta = context_fixture_meta(rpc);
+    MD_CHECK(status == 200 && context_meta_is(meta, "state", "pending"));
+    cJSON_Delete(meta);
+    cJSON_Delete(rpc);
+    context_gate_release(&gate);
+    MD_CHECK(md_mcp_context_wait_idle(md_mcp_server_context(mcp), md_now_ms() + 3000));
+    strcat(take, " "); /* Distinct signed payload: must not replay the NIP-98 event. */
+    rpc = rpc_post(port, 1, NULL, take, &status);
+    meta = context_fixture_meta(rpc);
+    MD_CHECK(status == 200 && context_meta_is(meta, "state", "ready") &&
+             context_meta_is(meta, "fixture", "worker-built"));
+    cJSON_Delete(meta);
+    cJSON_Delete(rpc);
+    shutdown_http(http);
+    pthread_join(tid, NULL);
+    md_mcp_http_destroy(http);
+    md_mcp_server_destroy(mcp);
+    context_gate_destroy(&gate);
+    pthread_mutex_destroy(&acl.mu);
+    free(pk1);
+    free(pk2);
+    free(npub2);
+}
+
 static void test_per_principal_tool_caps(void)
 {
     char *pk1 = nostr_key_get_public(auth_sk);
@@ -2131,6 +2212,7 @@ int main(void)
     test_http_auth();
     test_live_authorizer();
     test_per_principal_tool_caps();
+    test_http_contextual();
     test_grant_change_list_changed();
     test_grant_outage_holds_streams();
     test_unauthenticated_guards_and_read_budget();

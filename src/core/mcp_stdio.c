@@ -23,6 +23,15 @@
 #define INITIAL_BUF_SIZE 4096
 #define MD_MCP_STDIO_WRITE_TIMEOUT_MS 2000
 
+#define WRITER_DEPTH 16
+
+typedef struct {
+    char *json;
+    MdMcpReply reply;
+} StdioFrame;
+
+static atomic_uint_fast64_t next_connection = 1;
+
 /* ── stdio context ───────────────────────────────────────────── */
 
 struct MdMcpStdio {
@@ -33,15 +42,21 @@ struct MdMcpStdio {
     int             write_timeout_ms;
     bool            write_error_logged;
     bool            output_failed; /* partial frame cannot be safely resumed */
-    atomic_bool     shutdown;
+    atomic_bool     shutdown, input_ended;
     pthread_mutex_t write_mu;  /* serialize writes to out_fd */
+    MdMcpCaller     caller;
+    pthread_mutex_t queue_mu;
+    pthread_cond_t  queue_cv;
+    pthread_t       writer;
+    bool            queued, drain;
+    size_t          head, count;
+    StdioFrame      queue[WRITER_DEPTH];
 };
 
 /* ── Write callback (called by MCP server to send responses) ── */
 
-int md_mcp_stdio_write(const char *json, size_t len, void *userdata)
+static int write_frame(MdMcpStdio *ctx, const char *json, size_t len, const MdMcpReply *reply)
 {
-    MdMcpStdio *ctx = (MdMcpStdio *)userdata;
     if (!ctx || atomic_load(&ctx->shutdown)) return -1;
 
     pthread_mutex_lock(&ctx->write_mu);
@@ -50,6 +65,10 @@ int md_mcp_stdio_write(const char *json, size_t len, void *userdata)
         pthread_mutex_unlock(&ctx->write_mu);
         return -1;
     }
+
+    char *body = reply ? md_mcp_reply_render(reply, NULL) : NULL;
+    if (reply && !body) { pthread_mutex_unlock(&ctx->write_mu); return -1; }
+    if (body) { json = body; len = strlen(body); }
 
     /* Responses and notifications share a budget, including the newline. */
     int64_t deadline = md_now_ms() + ctx->write_timeout_ms;
@@ -73,10 +92,100 @@ int md_mcp_stdio_write(const char *json, size_t len, void *userdata)
         }
     }
     pthread_mutex_unlock(&ctx->write_mu);
+    free(body);
     return rc;
 }
 
+static int enqueue_locked(MdMcpStdio *ctx, StdioFrame frame)
+{
+    if (ctx->drain || atomic_load(&ctx->shutdown) || ctx->count == WRITER_DEPTH) return -1;
+    ctx->queue[(ctx->head + ctx->count++) % WRITER_DEPTH] = frame;
+    pthread_cond_signal(&ctx->queue_cv);
+    return 0;
+}
+
+static int stdio_send(const char *json, size_t len, void *userdata, bool response)
+{
+    MdMcpStdio *ctx = userdata;
+    if (!ctx) return -1;
+    pthread_mutex_lock(&ctx->queue_mu);
+    if (!ctx->queued) {
+        pthread_mutex_unlock(&ctx->queue_mu);
+        return write_frame(ctx, json, len, NULL);
+    }
+    /* Reserve one slot for the reader's current response. Notifications
+     * are best-effort, like the existing deadline-bounded writer. */
+    size_t limit = response ? WRITER_DEPTH : WRITER_DEPTH - 1;
+    char *copy = ctx->count < limit && len <= MD_MCP_REPLY_MAX ? malloc(len + 1) : NULL;
+    if (copy) { memcpy(copy, json, len); copy[len] = '\0'; }
+    int rc = copy ? enqueue_locked(ctx, (StdioFrame){ .json = copy }) : -1;
+    pthread_mutex_unlock(&ctx->queue_mu);
+    if (rc) free(copy);
+    return rc;
+}
+
+int md_mcp_stdio_write(const char *json, size_t len, void *userdata)
+{
+    return stdio_send(json, len, userdata, false);
+}
+
+typedef struct {
+    MdMcpStdio *ctx;
+    const char *input;
+    size_t len;
+} StdioRequest;
+
+static int stdio_response(const char *json, size_t len, void *userdata)
+{
+    const StdioRequest *request = userdata;
+    MdMcpStdio *ctx = request->ctx;
+    if (!ctx->queued || len <= MD_MCP_REPLY_MAX) return stdio_send(json, len, ctx, true);
+    /* Rare legacy overflow: recover the ID from the bounded input, never
+     * reparse the oversized output or silently drop a valid request. */
+    MdJsonRpcRequest rpc;
+    if (md_jsonrpc_parse_request(&rpc, request->input, request->len) != MD_JSONRPC_OK)
+        return -1;
+    char *error = md_jsonrpc_make_error_simple(&rpc.id, MD_JSONRPC_INTERNAL_ERROR,
+                                               "Response exceeds stdio size limit");
+    md_jsonrpc_request_free(&rpc);
+    int rc = error ? stdio_send(error, strlen(error), ctx, true) : -1;
+    free(error);
+    return rc;
+}
+
+static void *stdio_writer(void *data)
+{
+    MdMcpStdio *ctx = data;
+    pthread_mutex_lock(&ctx->queue_mu);
+    while (!atomic_load(&ctx->shutdown)) {
+        if (!ctx->count) {
+            if (ctx->drain) break;
+            pthread_cond_wait(&ctx->queue_cv, &ctx->queue_mu);
+            continue;
+        }
+        StdioFrame frame = ctx->queue[ctx->head];
+        ctx->queue[ctx->head] = (StdioFrame){0};
+        ctx->head = (ctx->head + 1) % WRITER_DEPTH;
+        --ctx->count;
+        pthread_cond_broadcast(&ctx->queue_cv);
+        pthread_mutex_unlock(&ctx->queue_mu);
+        if (frame.json) write_frame(ctx, frame.json, strlen(frame.json), NULL);
+        else write_frame(ctx, NULL, 0, &frame.reply);
+        free(frame.json);
+        md_mcp_reply_clear(&frame.reply);
+        pthread_mutex_lock(&ctx->queue_mu);
+    }
+    pthread_mutex_unlock(&ctx->queue_mu);
+    return NULL;
+}
+
 /* ── Lifecycle ───────────────────────────────────────────────── */
+
+static bool stdio_connected(void *data)
+{
+    const MdMcpStdio *ctx = data;
+    return !atomic_load(&ctx->shutdown) && !atomic_load(&ctx->input_ended);
+}
 
 MdMcpStdio *md_mcp_stdio_create(MdMcpServer *server, int in_fd, int out_fd)
 {
@@ -105,16 +214,22 @@ MdMcpStdio *md_mcp_stdio_create_ex(MdMcpServer *server, int in_fd, int out_fd,
     ctx->in_fd = in_fd;
     ctx->out_fd = out_fd;
     atomic_init(&ctx->shutdown, false);
+    atomic_init(&ctx->input_ended, false);
     pthread_mutex_init(&ctx->write_mu, NULL);
+    pthread_mutex_init(&ctx->queue_mu, NULL);
+    pthread_cond_init(&ctx->queue_cv, NULL);
+    ctx->caller = (MdMcpCaller){ .context = md_mcp_server_context(server),
+        .provenance = MD_MCP_STDIO, .caps = MD_MCP_CALLER_ALL_CAPS,
+        .connected = stdio_connected, .transport = ctx,
+        .connection = atomic_fetch_add(&next_connection, 1) };
 
     return ctx;
 }
 
 /* ── Run loop ────────────────────────────────────────────────── */
 
-int md_mcp_stdio_run(MdMcpStdio *ctx)
+static int run_input(MdMcpStdio *ctx)
 {
-    if (!ctx) return -1;
 
     /* Line buffer for reading newline-delimited JSON */
     size_t buf_cap = INITIAL_BUF_SIZE;
@@ -165,9 +280,23 @@ int md_mcp_stdio_run(MdMcpStdio *ctx)
 
             /* Skip empty lines */
             if (line_len > 0) {
-                md_mcp_server_handle_message_with_sink(ctx->server,
-                                                       start, line_len,
-                                                       md_mcp_stdio_write, ctx);
+                /* Backpressure is on the transport reader, before taking
+                 * dispatch_mu, and never on the contextual handler. */
+                pthread_mutex_lock(&ctx->queue_mu);
+                while (ctx->count == WRITER_DEPTH && !atomic_load(&ctx->shutdown))
+                    pthread_cond_wait(&ctx->queue_cv, &ctx->queue_mu);
+                pthread_mutex_unlock(&ctx->queue_mu);
+                if (atomic_load(&ctx->shutdown)) break;
+                MdMcpReply reply = {0};
+                StdioRequest request = { .ctx = ctx, .input = start, .len = line_len };
+                md_mcp_server_handle_caller(ctx->server, start, line_len,
+                                            stdio_response, &request, ctx->caller, &reply);
+                if (reply.prefix) {
+                    pthread_mutex_lock(&ctx->queue_mu);
+                    int rc = enqueue_locked(ctx, (StdioFrame){ .reply = reply });
+                    pthread_mutex_unlock(&ctx->queue_mu);
+                    if (rc) md_mcp_reply_clear(&reply);
+                }
             }
 
             start = newline + 1;
@@ -185,14 +314,48 @@ int md_mcp_stdio_run(MdMcpStdio *ctx)
     return 0;
 }
 
+int md_mcp_stdio_run(MdMcpStdio *ctx)
+{
+    if (!ctx) return -1;
+    bool contextual = md_mcp_server_has_contextual(ctx->server);
+    if (contextual) {
+        pthread_mutex_lock(&ctx->queue_mu);
+        ctx->queued = pthread_create(&ctx->writer, NULL, stdio_writer, ctx) == 0;
+        pthread_mutex_unlock(&ctx->queue_mu);
+        if (!ctx->queued) return -1;
+    }
+    int rc = run_input(ctx);
+    atomic_store(&ctx->input_ended, true);
+    md_mcp_caller_disconnect(&ctx->caller);
+    if (contextual) {
+        pthread_mutex_lock(&ctx->queue_mu);
+        ctx->drain = true;
+        pthread_cond_broadcast(&ctx->queue_cv);
+        pthread_mutex_unlock(&ctx->queue_mu);
+        pthread_join(ctx->writer, NULL);
+    }
+    return rc;
+}
+
 void md_mcp_stdio_shutdown(MdMcpStdio *ctx)
 {
-    if (ctx) atomic_store(&ctx->shutdown, true);
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->queue_mu);
+    atomic_store(&ctx->shutdown, true);
+    pthread_cond_broadcast(&ctx->queue_cv);
+    pthread_mutex_unlock(&ctx->queue_mu);
+    md_mcp_caller_disconnect(&ctx->caller);
 }
 
 void md_mcp_stdio_destroy(MdMcpStdio *ctx)
 {
     if (!ctx) return;
+    for (size_t i = 0; i < WRITER_DEPTH; ++i) {
+        free(ctx->queue[i].json);
+        md_mcp_reply_clear(&ctx->queue[i].reply);
+    }
+    pthread_cond_destroy(&ctx->queue_cv);
+    pthread_mutex_destroy(&ctx->queue_mu);
     pthread_mutex_destroy(&ctx->write_mu);
     free(ctx);
 }

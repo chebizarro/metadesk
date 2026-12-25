@@ -22,6 +22,8 @@ extern "C" {
 typedef struct {
     MdDesktopAccessStatus (*desktop_status)(void *data);
     void *desktop_data;
+    const MdMcpHostProviders *host_providers; /* borrowed */
+    void *host_provider_context;
     MdDesktopAccessStatus desktop_access; /* optional startup accessibility status */
     MdA11ySnapshot *snapshot;   /* borrowed; shared MCP read snapshot */
     MdInput   *input;           /* borrowed; real input readiness gates actions */

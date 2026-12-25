@@ -122,6 +122,8 @@ int md_mcp_http_write(const char *json, size_t len, void *userdata);
 /* Test/diagnostic support: snapshot the number of ready SSE clients under
  * the client-list lock. Returns 0 for NULL. */
 int md_mcp_http_sse_client_count(MdMcpHttp *http);
+/* Use after a backend readiness change, off the ordered projection lock. */
+void md_mcp_http_refresh_tools(MdMcpHttp *http);
 
 /* Test/diagnostic getsockopt(SO_SNDBUF) snapshot for a ready-client index.
  * Returns -1 for an invalid index or socket-option error. */

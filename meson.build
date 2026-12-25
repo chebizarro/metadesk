@@ -780,6 +780,7 @@ core_sources = files(
   'src/core/management_ipc.c',
   'src/core/jsonrpc.c',
   'src/core/mcp_server.c',
+  'src/core/mcp_context.c',
   'src/core/mcp_tools.c',
   'src/core/mcp_stdio.c',
   'src/core/mcp_resources.c',
@@ -1371,6 +1372,11 @@ test_mcp = executable('test_mcp',
 )
 test('MCP server core', test_mcp)
 test('MCP accessibility queries', test_mcp, args : ['--a11y-queries'])
+test_mcp_context = executable('test_mcp_context',
+  files('tests/test_mcp_context.c'),
+  dependencies : [dep_metadesk],
+)
+test('MCP contextual dispatch', test_mcp_context, timeout : 15)
 
 # ── Tools ────────────────────────────────────────────────────────────────────
 # Diagnostic utilities (capture_frame, atspi_dump are useful for manual backend
