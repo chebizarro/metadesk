@@ -1,0 +1,801 @@
+#include "mcp_context.h"
+#include "md_time.h"
+
+#include <openssl/rand.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define OP_LIMIT 16
+#define PRINCIPAL_LIMIT 4
+#define BUILD_LIMIT 4
+#define MEDIA_LIMIT 2
+#define TOMBSTONE_LIMIT 32
+/* Active operations plus the independent per-service retention budgets. */
+#define TABLE_LIMIT (OP_LIMIT + 2 * MEDIA_LIMIT + 2 * TOMBSTONE_LIMIT)
+#define MEDIA_RETAIN_MS 30000
+#define TERMINAL_RETAIN_MS 60000
+#define FILE_IDLE_MS 60000
+#define SHELL_IDLE_MS 300000
+#define SERVICE_LIFETIME_MS 1800000
+
+struct MdMcpBlob {
+    atomic_uint refs;
+    char *json;
+    size_t len;
+    bool open, complete;
+    MdMcpBlob *tombstone;
+};
+
+struct MdMcpLease {
+    MdMcpCaller owner;
+    uint64_t serial;
+    char handle[33];
+    int64_t deadline, expires, hard_limit, payload_expires;
+    bool running, large, retired, open, closed;
+    MdMcpCode error;
+    MdMcpBlob *result;
+    MdMcpWork work;
+    void *data;
+    void (*destroy)(void *);
+};
+
+struct MdMcpContext {
+    MdMcpContextConfig config;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t reaper;
+    bool stopping;
+    unsigned workers, builds;
+    uint64_t next, projection;
+    MdMcpLease ops[TABLE_LIMIT];
+    MdMcpCaller dispatch[OP_LIMIT];
+};
+
+static int64_t now_ms(const MdMcpContext *ctx)
+{
+    return ctx->config.now_ms ? ctx->config.now_ms(ctx->config.clock_data) : md_now_ms();
+}
+
+static void blob_release(MdMcpBlob *blob)
+{
+    if (blob && atomic_fetch_sub(&blob->refs, 1) == 1) {
+        blob_release(blob->tombstone);
+        cJSON_free(blob->json);
+        free(blob);
+    }
+}
+
+static bool is_media(uint32_t feature)
+{
+    return (feature & (MD_FEATURE_SCREENSHOT | MD_FEATURE_AUDIO_RECORD)) != 0;
+}
+
+static bool is_file(uint32_t feature)
+{
+    return (feature & (MD_FEATURE_FILES_READ | MD_FEATURE_FILES_WRITE)) != 0;
+}
+
+static int64_t idle_budget(uint32_t feature)
+{
+    return feature == MD_FEATURE_SHELL ? SHELL_IDLE_MS : FILE_IDLE_MS;
+}
+
+static void retire(MdMcpLease *op)
+{
+    blob_release(op->result);
+    op->result = NULL;
+    op->retired = true;
+    if (!op->running) op->serial = 0;
+}
+
+static bool same_owner(const MdMcpCaller *a, const MdMcpCaller *b)
+{
+    return a->context == b->context && a->provenance == b->provenance &&
+        (a->provenance == MD_MCP_STDIO ? a->connection == b->connection :
+         !strcmp(a->pubkey, b->pubkey));
+}
+
+static void expire(MdMcpContext *ctx, int64_t now)
+{
+    for (size_t i = 0; i < TABLE_LIMIT; ++i) {
+        MdMcpLease *op = &ctx->ops[i];
+        if (!op->serial || op->retired) continue;
+        if (op->expires && now >= op->expires) retire(op);
+        else if (op->payload_expires && now >= op->payload_expires) {
+            MdMcpBlob *old = op->result;
+            op->result = old->tombstone;
+            atomic_fetch_add(&op->result->refs, 1);
+            op->payload_expires = 0;
+            blob_release(old);
+        } else if (op->running && !op->expires && now >= op->deadline) {
+            op->error = MD_MCP_TIMEOUT;
+            op->expires = now + (is_media(op->owner.required_feature) ? MEDIA_RETAIN_MS : TERMINAL_RETAIN_MS);
+        }
+    }
+}
+
+static void *reap(void *data)
+{
+    MdMcpContext *ctx = data;
+    pthread_mutex_lock(&ctx->mu);
+    while (!ctx->stopping) {
+        int64_t now = now_ms(ctx);
+        expire(ctx, now);
+        int64_t next = INT64_MAX;
+        for (size_t i = 0; i < TABLE_LIMIT; ++i) {
+            MdMcpLease *op = &ctx->ops[i];
+            if (!op->serial || op->retired) continue;
+            int64_t when = op->expires ? op->expires : op->deadline;
+            if (when < next) next = when;
+            if (op->payload_expires && op->payload_expires < next) next = op->payload_expires;
+        }
+        if (next == INT64_MAX) pthread_cond_wait(&ctx->cv, &ctx->mu);
+        else md_cond_timedwait_until(&ctx->cv, &ctx->mu,
+            md_monotonic_ns() + (uint64_t)(next - now) * 1000000u);
+    }
+    pthread_mutex_unlock(&ctx->mu);
+    return NULL;
+}
+
+MdMcpContext *md_mcp_context_create(const MdMcpContextConfig *config)
+{
+    MdMcpContext *ctx = calloc(1, sizeof(*ctx));
+    if (!ctx) return NULL;
+    ctx->config = *config;
+    if (pthread_mutex_init(&ctx->mu, NULL)) goto fail;
+    if (md_cond_init_monotonic(&ctx->cv)) goto fail_mu;
+    if (pthread_create(&ctx->reaper, NULL, reap, ctx)) goto fail_cv;
+    return ctx;
+fail_cv:
+    pthread_cond_destroy(&ctx->cv);
+fail_mu:
+    pthread_mutex_destroy(&ctx->mu);
+fail:
+    free(ctx);
+    return NULL;
+}
+
+void md_mcp_context_stop(MdMcpContext *ctx)
+{
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->mu);
+    ctx->stopping = true;
+    for (size_t i = 0; i < TABLE_LIMIT; ++i) retire(&ctx->ops[i]);
+    pthread_cond_broadcast(&ctx->cv);
+    pthread_mutex_unlock(&ctx->mu);
+}
+
+bool md_mcp_context_wait_idle(MdMcpContext *ctx, int64_t deadline_ms)
+{
+    pthread_mutex_lock(&ctx->mu);
+    while (ctx->workers && md_now_ms() < deadline_ms)
+        md_cond_timedwait_until(&ctx->cv, &ctx->mu, (uint64_t)deadline_ms * 1000000u);
+    bool idle = !ctx->workers;
+    pthread_mutex_unlock(&ctx->mu);
+    return idle;
+}
+
+void md_mcp_context_destroy(MdMcpContext *ctx)
+{
+    if (!ctx) return;
+    md_mcp_context_stop(ctx);
+    pthread_mutex_lock(&ctx->mu);
+    while (ctx->workers) pthread_cond_wait(&ctx->cv, &ctx->mu);
+    pthread_mutex_unlock(&ctx->mu);
+    pthread_join(ctx->reaper, NULL);
+    pthread_cond_destroy(&ctx->cv);
+    pthread_mutex_destroy(&ctx->mu);
+    free(ctx);
+}
+
+static bool connected(const MdMcpCaller *caller)
+{
+    return !caller->connected || caller->connected(caller->transport);
+}
+
+/* Never hold ctx->mu while reading a provider projection. The provider's
+ * commit path can hold its own lock when it enters md_mcp_context_project. */
+static uint32_t caller_authority(const MdMcpCaller *caller)
+{
+    if (!caller->context || !(caller->caps & MD_CAP_AGENT) || !connected(caller)) return 0;
+    const MdMcpContextConfig *cfg = &caller->context->config;
+    uint32_t authority = 0;
+    if (caller->provenance == MD_MCP_STDIO && caller->connection)
+        authority = cfg->stdio;
+    else if (caller->provenance == MD_MCP_LIVE_NIP98 && cfg->live_features)
+        authority = cfg->live_features(caller->pubkey, caller->required_caps | MD_CAP_AGENT, cfg->live_data);
+    return authority && cfg->providers && cfg->providers->ready ?
+        authority & cfg->enabled & MD_FEATURE_ALL & cfg->providers->ready(cfg->provider_context) : 0;
+}
+
+void md_mcp_caller_refresh(MdMcpCaller *caller)
+{
+    MdMcpContext *ctx = caller->context;
+    caller->features = 0;
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->mu);
+    caller->projection = ctx->projection;
+    pthread_mutex_unlock(&ctx->mu);
+    uint32_t authority = caller_authority(caller);
+    pthread_mutex_lock(&ctx->mu);
+    if (!ctx->stopping && caller->projection == ctx->projection)
+        caller->features = authority;
+    pthread_mutex_unlock(&ctx->mu);
+}
+
+void md_mcp_context_project(MdMcpContext *ctx, MdMcpLiveFeatures lookup, void *data)
+{
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->mu);
+    ++ctx->projection;
+    for (size_t i = 0; i < TABLE_LIMIT; ++i) {
+        MdMcpLease *op = &ctx->ops[i];
+        if (!op->serial || op->retired || op->owner.provenance != MD_MCP_LIVE_NIP98) continue;
+        if (!lookup || !(lookup(op->owner.pubkey, op->owner.required_caps, data) & op->owner.required_feature))
+            retire(op);
+    }
+    pthread_cond_broadcast(&ctx->cv);
+    pthread_mutex_unlock(&ctx->mu);
+}
+
+void md_mcp_context_invalidate(MdMcpContext *ctx, uint32_t features)
+{
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->mu);
+    ++ctx->projection;
+    for (size_t i = 0; i < TABLE_LIMIT; ++i)
+        if (ctx->ops[i].serial && (ctx->ops[i].owner.required_feature & features))
+            retire(&ctx->ops[i]);
+    pthread_cond_broadcast(&ctx->cv);
+    pthread_mutex_unlock(&ctx->mu);
+}
+
+void md_mcp_caller_disconnect(const MdMcpCaller *caller)
+{
+    MdMcpContext *ctx = caller->context;
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->mu);
+    for (size_t i = 0; i < TABLE_LIMIT; ++i)
+        if (ctx->ops[i].serial && same_owner(caller, &ctx->ops[i].owner))
+            retire(&ctx->ops[i]);
+    pthread_cond_broadcast(&ctx->cv);
+    pthread_mutex_unlock(&ctx->mu);
+}
+
+bool md_mcp_args_exact(const cJSON *args, const char *const *keys,
+                       size_t required, size_t count)
+{
+    if (!cJSON_IsObject(args) || required > count || count > 64) return false;
+    uint64_t seen = 0;
+    const cJSON *item;
+    cJSON_ArrayForEach(item, args) {
+        size_t i = 0;
+        while (i < count && strcmp(item->string, keys[i])) ++i;
+        if (i == count || (seen & (UINT64_C(1) << i))) return false;
+        seen |= UINT64_C(1) << i;
+    }
+    uint64_t mask = required == 64 ? UINT64_MAX : (UINT64_C(1) << required) - 1;
+    return (seen & mask) == mask;
+}
+
+static bool authorized(const MdMcpCaller *caller)
+{
+    uint32_t feature = caller->required_feature;
+    return caller->context && connected(caller) && (caller->caps & MD_CAP_AGENT) && feature &&
+        !(feature & (feature - 1)) && !(feature & ~caller->features) &&
+        (caller->provenance == MD_MCP_STDIO || caller->provenance == MD_MCP_LIVE_NIP98) &&
+        !(caller->required_caps & ~caller->caps);
+}
+
+bool md_mcp_lease_valid(const MdMcpLease *lease)
+{
+    MdMcpCaller caller = lease->owner;
+    caller.features = caller_authority(&caller);
+    MdMcpContext *ctx = caller.context;
+    pthread_mutex_lock(&ctx->mu);
+    /* The lease already exists: ordered retirement, not unrelated epoch
+     * changes, fences a grant reduction racing the authority lookup. */
+    bool valid = authorized(&caller) && !lease->retired && !lease->closed && !ctx->stopping &&
+        now_ms(ctx) < lease->deadline;
+    pthread_mutex_unlock(&ctx->mu);
+    return valid;
+}
+
+const char *md_mcp_lease_handle(const MdMcpLease *lease)
+{
+    return lease->handle;
+}
+
+static void retain_result(MdMcpContext *ctx, MdMcpLease *op)
+{
+    uint32_t feature = op->owner.required_feature;
+    bool media = is_media(feature);
+    unsigned limit = media ? MEDIA_LIMIT : TOMBSTONE_LIMIT;
+    unsigned retained = 0;
+    MdMcpLease *oldest = NULL;
+    for (size_t i = 0; i < TABLE_LIMIT; ++i) {
+        MdMcpLease *other = &ctx->ops[i];
+        if (other == op || !other->serial || !other->expires || other->retired || other->open) continue;
+        uint32_t other_feature = other->owner.required_feature;
+        if (other_feature != feature && !(is_file(feature) && is_file(other_feature))) continue;
+        ++retained;
+        if (!oldest || other->expires < oldest->expires) oldest = other;
+    }
+    if (retained >= limit) retire(oldest);
+}
+
+static void *run_operation(void *data)
+{
+    MdMcpLease *op = data;
+    MdMcpContext *ctx = op->owner.context;
+    MdMcpBlob *blob = md_mcp_lease_valid(op) ? op->work(op, op->data) : NULL;
+    if (op->destroy) op->destroy(op->data);
+    bool valid = md_mcp_lease_valid(op);
+    pthread_mutex_lock(&ctx->mu);
+    op->running = false;
+    if (op->large) --ctx->builds;
+    --ctx->workers;
+    int64_t now = now_ms(ctx);
+    expire(ctx, now);
+    if (op->retired || (!op->closed && !valid && now < op->deadline)) retire(op);
+    else if (!op->closed) {
+        uint32_t f = op->owner.required_feature;
+        if (now >= op->deadline) op->error = MD_MCP_TIMEOUT;
+        else if (!blob) op->error = MD_MCP_IO_ERROR;
+        else {
+            op->result = blob;
+            op->open = blob->open;
+            if (blob->tombstone) op->payload_expires = now + MEDIA_RETAIN_MS;
+            blob = NULL;
+        }
+        if (op->open) {
+            op->expires = now + idle_budget(f);
+            if (op->expires > op->hard_limit) op->expires = op->hard_limit;
+        } else {
+            retain_result(ctx, op);
+            if (!op->expires) op->expires = now + (is_media(f) ? MEDIA_RETAIN_MS : TERMINAL_RETAIN_MS);
+        }
+    }
+    blob_release(blob);
+    pthread_cond_broadcast(&ctx->cv);
+    pthread_mutex_unlock(&ctx->mu);
+    return NULL;
+}
+
+static MdMcpOutcome status(const MdMcpLease *op, const char *state, MdMcpCode code)
+{
+    MdMcpOutcome out = { .state = state, .code = code };
+    if (op) {
+        memcpy(out.handle, op->handle, sizeof(out.handle));
+        out.operation = op->serial;
+    }
+    return out;
+}
+
+MdMcpOutcome md_mcp_operation_begin(const MdMcpCaller *caller, unsigned duration_ms,
+                                    bool large, MdMcpWork work, void *data,
+                                    void (*destroy)(void *))
+{
+    if (!authorized(caller)) return status(NULL, NULL, MD_MCP_DENIED);
+    uint32_t f = caller->required_feature;
+    if (!work || (!is_media(f) && !is_file(f) && f != MD_FEATURE_SHELL) ||
+        (f == MD_FEATURE_AUDIO_RECORD && (duration_ms < 100 || duration_ms > 10000)) ||
+        (f != MD_FEATURE_AUDIO_RECORD && duration_ms))
+        return status(NULL, NULL, MD_MCP_INVALID_ARGS);
+    large = large || is_media(f);
+    unsigned char bytes[16];
+    if (RAND_bytes(bytes, sizeof(bytes)) != 1) return status(NULL, NULL, MD_MCP_UNAVAILABLE);
+    char handle[33] = {0};
+    for (size_t i = 0; i < sizeof(bytes); ++i) {
+        handle[2*i] = "0123456789abcdef"[bytes[i] >> 4];
+        handle[2*i+1] = "0123456789abcdef"[bytes[i] & 15];
+    }
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr)) return status(NULL, NULL, MD_MCP_UNAVAILABLE);
+    if (pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED)) {
+        pthread_attr_destroy(&attr);
+        return status(NULL, NULL, MD_MCP_UNAVAILABLE);
+    }
+    MdMcpContext *ctx = caller->context;
+    pthread_mutex_lock(&ctx->mu);
+    int64_t now = now_ms(ctx);
+    expire(ctx, now);
+    MdMcpLease *slot = NULL;
+    unsigned principal = 0, active = 0;
+    for (size_t i = 0; i < TABLE_LIMIT; ++i) {
+        MdMcpLease *op = &ctx->ops[i];
+        if (!op->serial) { if (!slot) slot = op; continue; }
+        if (op->running || op->open) {
+            ++active;
+            if (same_owner(caller, &op->owner)) ++principal;
+        }
+        if (!strcmp(handle, op->handle)) { slot = NULL; break; }
+    }
+    MdMcpOutcome out = status(NULL, NULL, MD_MCP_BUSY);
+    if (ctx->stopping || !connected(caller) || caller->projection != ctx->projection)
+        out.code = MD_MCP_DENIED;
+    else if (slot && active < OP_LIMIT && principal < PRINCIPAL_LIMIT &&
+             (!large || ctx->builds < BUILD_LIMIT) &&
+             ctx->next != UINT64_MAX) {
+        int64_t budget = is_media(f) ? 2000 + duration_ms : idle_budget(f);
+        *slot = (MdMcpLease){ .owner = *caller, .serial = ++ctx->next,
+            .deadline = now + budget, .hard_limit = now + SERVICE_LIFETIME_MS, .running = true, .large = large,
+            .work = work, .data = data, .destroy = destroy };
+        slot->owner.connected = NULL;
+        slot->owner.transport = NULL;
+        memcpy(slot->handle, handle, sizeof(handle));
+        pthread_t thread;
+        if (!pthread_create(&thread, &attr, run_operation, slot)) {
+            ++ctx->workers;
+            if (large) ++ctx->builds;
+            out = status(slot, "pending", MD_MCP_OK);
+            pthread_cond_broadcast(&ctx->cv);
+        } else {
+            slot->serial = 0;
+            out.code = MD_MCP_UNAVAILABLE;
+        }
+    }
+    pthread_mutex_unlock(&ctx->mu);
+    pthread_attr_destroy(&attr);
+    return out;
+}
+
+typedef enum { TAKE, CANCEL, PROGRESS } LookupAction;
+
+static MdMcpOutcome lookup(const MdMcpCaller *caller, const char *handle, LookupAction action)
+{
+    if (!authorized(caller)) return status(NULL, NULL, MD_MCP_DENIED);
+    if (!handle || strlen(handle) != 32 || strspn(handle, "0123456789abcdef") != 32)
+        return status(NULL, NULL, MD_MCP_INVALID_ARGS);
+    MdMcpContext *ctx = caller->context;
+    pthread_mutex_lock(&ctx->mu);
+    expire(ctx, now_ms(ctx));
+    MdMcpOutcome out = status(NULL, NULL, MD_MCP_NOT_FOUND);
+    if (ctx->stopping || !connected(caller) || caller->projection != ctx->projection) out.code = MD_MCP_DENIED;
+    else for (size_t i = 0; i < TABLE_LIMIT; ++i) {
+        MdMcpLease *op = &ctx->ops[i];
+        if (!op->serial || op->retired || op->owner.required_feature != caller->required_feature ||
+            !same_owner(caller, &op->owner) || strcmp(handle, op->handle)) continue;
+        if (action == PROGRESS) {
+            if (!op->open) break;
+            int64_t until = now_ms(ctx) + idle_budget(op->owner.required_feature);
+            op->expires = until < op->hard_limit ? until : op->hard_limit;
+            pthread_cond_broadcast(&ctx->cv);
+            out.code = MD_MCP_OK;
+            break;
+        }
+        out = status(op, op->closed ? "closed" : "pending", op->error);
+        if (action == CANCEL && !(op->result && op->result->complete)) {
+            out = status(op, "closed", MD_MCP_OK);
+            if (is_media(op->owner.required_feature)) {
+                retire(op);
+                out.operation = 0;
+            } else if (!op->closed) {
+                retain_result(ctx, op);
+                op->open = false;
+                op->closed = true;
+                op->error = MD_MCP_OK;
+                op->expires = now_ms(ctx) + TERMINAL_RETAIN_MS;
+                op->payload_expires = 0;
+                blob_release(op->result);
+                op->result = NULL;
+                pthread_cond_broadcast(&ctx->cv);
+            }
+        } else if (op->result) {
+            out.blob = op->result;
+            atomic_fetch_add(&out.blob->refs, 1);
+        }
+        break;
+    }
+    pthread_mutex_unlock(&ctx->mu);
+    return out;
+}
+
+MdMcpOutcome md_mcp_operation_take(const MdMcpCaller *caller, const char *handle)
+{
+    return lookup(caller, handle, TAKE);
+}
+
+MdMcpOutcome md_mcp_operation_cancel(const MdMcpCaller *caller, const char *handle)
+{
+    return lookup(caller, handle, CANCEL);
+}
+
+MdMcpCode md_mcp_operation_progress(const MdMcpCaller *caller, const char *handle)
+{
+    return lookup(caller, handle, PROGRESS).code;
+}
+
+static const struct { const char *code, *message; } errors[] = {
+    [MD_MCP_DENIED] = {"denied", "Feature permission denied"},
+    [MD_MCP_UNAVAILABLE] = {"unavailable", "Feature unavailable"},
+    [MD_MCP_BUSY] = {"busy", "Operation capacity exhausted"},
+    [MD_MCP_INVALID_ARGS] = {"invalid_args", "Invalid operation arguments"},
+    [MD_MCP_NOT_FOUND] = {"not_found", "Operation not found"},
+    [MD_MCP_STALE_GEOMETRY] = {"stale_geometry", "Source geometry changed"},
+    [MD_MCP_TOO_LARGE] = {"too_large", "Result exceeds the size limit"},
+    [MD_MCP_OFFSET_CONFLICT] = {"offset_conflict", "Unexpected offset"},
+    [MD_MCP_TIMEOUT] = {"timeout", "Operation timed out"},
+    [MD_MCP_CANCELLED] = {"cancelled", "Operation cancelled"},
+    [MD_MCP_SOURCE_LOST] = {"source_lost", "Source lost"},
+    [MD_MCP_IO_ERROR] = {"io_error", "Operation failed"},
+    [MD_MCP_NAME_EXISTS] = {"name_exists", "Name already exists"},
+    [MD_MCP_PROCESS_FAILED] = {"process_failed", "Process failed"},
+};
+
+static char *result_json(const MdMcpOutcome *out, cJSON *meta,
+                         const char *type, const char *mime, const char *encoded)
+{
+    MdMcpCode code = out->code;
+    if ((unsigned)code >= sizeof(errors)/sizeof(errors[0])) code = MD_MCP_IO_ERROR;
+    if (code || !cJSON_IsObject(meta)) { cJSON_Delete(meta); meta = cJSON_CreateObject(); }
+    if (!meta) return NULL;
+    const char *state = code ? "failed" : out->state;
+    const char *reserved[] = { "state", "handle", "code", "message", "retry_after_ms" };
+    for (size_t i = 0; i < sizeof(reserved)/sizeof(reserved[0]); ++i)
+        cJSON_DeleteItemFromObjectCaseSensitive(meta, reserved[i]);
+    bool ok = cJSON_AddStringToObject(meta, "state", state ? state : "ready") &&
+        (!out->handle[0] || cJSON_AddStringToObject(meta, "handle", out->handle));
+    if (code) ok = ok && cJSON_AddStringToObject(meta, "code", errors[code].code) &&
+        cJSON_AddStringToObject(meta, "message", errors[code].message);
+    else if (state && !strcmp(state, "pending"))
+        ok = ok && cJSON_AddNumberToObject(meta, "retry_after_ms", 100);
+    char *text = ok ? cJSON_PrintUnformatted(meta) : NULL;
+    cJSON_Delete(meta);
+    cJSON *result = cJSON_CreateObject();
+    cJSON *arr = cJSON_AddArrayToObject(result, "content");
+    cJSON *item = arr ? cJSON_CreateObject() : NULL;
+    if (item) cJSON_AddItemToArray(arr, item);
+    ok = text && item && cJSON_AddStringToObject(item, "type", "text") &&
+        cJSON_AddStringToObject(item, "text", text);
+    if (code) ok = ok && cJSON_AddBoolToObject(result, "isError", true);
+    else if (ok && type) {
+        cJSON *media = cJSON_CreateObject();
+        if (media) cJSON_AddItemToArray(arr, media);
+        ok = media && cJSON_AddStringToObject(media, "type", type) &&
+            cJSON_AddStringToObject(media, "mimeType", mime) &&
+            cJSON_AddStringToObject(media, "data", encoded);
+    }
+    char *json = ok ? cJSON_PrintUnformatted(result) : NULL;
+    cJSON_free(text);
+    cJSON_Delete(result);
+    return json;
+}
+
+/* Bounded check of RFC 4648 alphabet, padding and zero pad bits. */
+static MdMcpCode base64_size(const char *text, size_t limit, size_t *raw)
+{
+    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t n = strnlen(text, 4 * ((limit + 2) / 3) + 1);
+    if (n > 4 * ((limit + 2) / 3)) return MD_MCP_TOO_LARGE;
+    if (n % 4) return MD_MCP_INVALID_ARGS;
+    size_t pad = 0, last = 0;
+    if (n && text[n-1] == '=') {
+        ++pad;
+        if (text[n-2] == '=') ++pad;
+    }
+    for (size_t i = 0; i < n - pad; ++i) {
+        const char *at = strchr(alphabet, text[i]);
+        if (!at) return MD_MCP_INVALID_ARGS;
+        last = (size_t)(at - alphabet);
+    }
+    if ((pad == 1 && (last & 3)) || (pad == 2 && (last & 15))) return MD_MCP_INVALID_ARGS;
+    *raw = (n / 4) * 3 - pad;
+    return *raw <= limit ? MD_MCP_OK : MD_MCP_TOO_LARGE;
+}
+
+static MdMcpBlob *new_blob(char *json)
+{
+    MdMcpBlob *blob = json ? calloc(1, sizeof(*blob)) : NULL;
+    if (!blob) { cJSON_free(json); return NULL; }
+    atomic_init(&blob->refs, 1);
+    blob->json = json;
+    blob->len = strlen(json);
+    return blob;
+}
+
+MdMcpBlob *md_mcp_lease_result(const MdMcpLease *lease, const char *state,
+                              MdMcpCode code, cJSON *metadata,
+                              const char *mime, const char *base64, size_t raw_size)
+{
+    const char *type = NULL;
+    uint32_t f = lease->owner.required_feature;
+    if (!code && (!state || (strcmp(state, "ready") && strcmp(state, "open") &&
+        strcmp(state, "complete") && strcmp(state, "closed")))) code = MD_MCP_INVALID_ARGS;
+    if (!code && ((is_media(f) && strcmp(state, "ready")) ||
+        (!is_media(f) && !strcmp(state, "ready")) ||
+        (!is_file(f) && !strcmp(state, "complete")))) code = MD_MCP_INVALID_ARGS;
+    if (!code && mime) {
+        if (f == MD_FEATURE_SCREENSHOT && !strcmp(mime, "image/png")) {
+            type = "image";
+            if (raw_size > MD_MCP_PNG_MAX) code = MD_MCP_TOO_LARGE;
+        } else if (f == MD_FEATURE_AUDIO_RECORD &&
+                   (!strcmp(mime, "audio/wav") || !strcmp(mime, "audio/ogg"))) {
+            type = "audio";
+            if (raw_size >= MD_MCP_CLIP_LIMIT) code = MD_MCP_TOO_LARGE;
+        } else code = MD_MCP_INVALID_ARGS;
+        if (!code) {
+            size_t decoded;
+            code = base64 ? base64_size(base64, raw_size, &decoded) : MD_MCP_INVALID_ARGS;
+            if (!code && decoded != raw_size) code = MD_MCP_INVALID_ARGS;
+        }
+    }
+    if (!code && is_file(f)) {
+        cJSON *size = cJSON_GetObjectItemCaseSensitive(metadata, "size");
+        if (size && (!cJSON_IsNumber(size) || !isfinite(size->valuedouble) ||
+            size->valuedouble < 0 || floor(size->valuedouble) != size->valuedouble))
+            code = MD_MCP_INVALID_ARGS;
+        else if (size && size->valuedouble > MD_MCP_FILE_MAX) code = MD_MCP_TOO_LARGE;
+        if (!code && strcmp(state, "open")) {
+            /* File terminal outcomes carry metadata only, never upload or
+             * download bytes (not even under a different key). */
+            cJSON *terminal = cJSON_CreateObject();
+            if (size && terminal) cJSON_AddNumberToObject(terminal, "size", size->valuedouble);
+            cJSON_Delete(metadata);
+            metadata = terminal;
+        }
+    }
+    cJSON *chunk = cJSON_GetObjectItemCaseSensitive(metadata, "data");
+    if (!code && chunk) {
+        size_t raw;
+        if (!cJSON_IsString(chunk) || (!is_file(f) && f != MD_FEATURE_SHELL) ||
+            (is_file(f) && strcmp(state, "open"))) code = MD_MCP_INVALID_ARGS;
+        else code = base64_size(chunk->valuestring,
+            is_file(f) ? MD_MCP_FILE_CHUNK_MAX : MD_MCP_PTY_CHUNK_MAX, &raw);
+    }
+    MdMcpOutcome out = status(lease, state, code);
+    MdMcpBlob *tombstone = NULL;
+    if (!code && f == MD_FEATURE_SHELL && !strcmp(state, "closed")) {
+        /* A closed shell may hand off its final output for 30 s. Only its
+         * exit status survives in the remaining metadata-only tombstone. */
+        cJSON *exit = cJSON_CreateObject();
+        const char *keys[] = { "exit_code", "exit_signal" };
+        for (size_t i = 0; i < sizeof(keys)/sizeof(keys[0]); ++i) {
+            const cJSON *value = cJSON_GetObjectItemCaseSensitive(metadata, keys[i]);
+            if (cJSON_IsNumber(value) || cJSON_IsNull(value))
+                cJSON_AddItemToObject(exit, keys[i], cJSON_Duplicate(value, false));
+        }
+        tombstone = new_blob(result_json(&out, exit, NULL, NULL, NULL));
+        if (!tombstone) out.code = MD_MCP_IO_ERROR;
+    }
+    MdMcpBlob *blob = new_blob(result_json(&out, metadata, type, mime, base64));
+    if (blob && blob->len > MD_MCP_REPLY_MAX - 1024) {
+        blob_release(blob);
+        out.code = MD_MCP_TOO_LARGE;
+        blob = new_blob(result_json(&out, NULL, NULL, NULL, NULL));
+    }
+    if (!blob || out.code) blob_release(tombstone);
+    if (!blob) return NULL;
+    blob->open = !out.code && !strcmp(state, "open");
+    blob->complete = !out.code && !strcmp(state, "complete");
+    if (!out.code) blob->tombstone = tombstone;
+    return blob;
+}
+
+bool md_mcp_reply_reserve(MdMcpReply *reply, const MdMcpCaller *caller)
+{
+    MdMcpContext *ctx = caller->context;
+    pthread_mutex_lock(&ctx->mu);
+    unsigned free_slot = OP_LIMIT, principal = 0;
+    for (unsigned i = 0; i < OP_LIMIT; ++i) {
+        if (!ctx->dispatch[i].context) free_slot = i;
+        else if (same_owner(caller, &ctx->dispatch[i])) ++principal;
+    }
+    bool ok = !ctx->stopping && connected(caller) &&
+        free_slot < OP_LIMIT && principal < PRINCIPAL_LIMIT;
+    if (ok) {
+        ctx->dispatch[free_slot] = *caller;
+        reply->dispatch_slot = free_slot + 1;
+        reply->caller = *caller;
+    }
+    pthread_mutex_unlock(&ctx->mu);
+    return ok;
+}
+
+int md_mcp_reply_init(MdMcpReply *reply, const MdJsonRpcId *id,
+                      MdMcpOutcome outcome, const MdMcpCaller *caller)
+{
+    reply->outcome = outcome;
+    if (caller) reply->caller = *caller;
+    reply->prefix = md_jsonrpc_make_response(id, cJSON_CreateNull());
+    if (!reply->prefix) { md_mcp_reply_clear(reply); return -1; }
+    size_t n = strlen(reply->prefix);
+    if (n < 5 || strcmp(reply->prefix + n - 5, "null}")) {
+        md_mcp_reply_clear(reply);
+        return -1;
+    }
+    reply->prefix[n - 5] = '\0';
+    return 0;
+}
+
+static MdMcpCode delivery_code(const MdMcpReply *reply)
+{
+    if (reply->outcome.code || !reply->caller.context) return reply->outcome.code;
+    MdMcpCaller caller = reply->caller;
+    if (reply->outcome.operation) caller.features = caller_authority(&caller);
+    else md_mcp_caller_refresh(&caller);
+    MdMcpContext *ctx = caller.context;
+    pthread_mutex_lock(&ctx->mu);
+    expire(ctx, now_ms(ctx));
+    MdMcpCode code = MD_MCP_OK;
+    if (!authorized(&caller) || ctx->stopping ||
+        (!reply->outcome.operation && caller.projection != ctx->projection))
+        code = MD_MCP_DENIED;
+    else if (reply->outcome.operation) {
+        code = MD_MCP_NOT_FOUND;
+        for (size_t i = 0; i < TABLE_LIMIT; ++i)
+            if (!ctx->ops[i].retired && ctx->ops[i].serial == reply->outcome.operation) {
+                const MdMcpLease *op = &ctx->ops[i];
+                if (reply->outcome.blob && op->result != reply->outcome.blob) break;
+                code = op->error;
+                if (op->closed && (!reply->outcome.state || strcmp(reply->outcome.state, "closed")))
+                    code = MD_MCP_CANCELLED;
+                break;
+            }
+    } else if (caller.projection != reply->caller.projection) code = MD_MCP_DENIED;
+    pthread_mutex_unlock(&ctx->mu);
+    return code;
+}
+
+static char *join_reply(const char *prefix, const char *result, size_t len)
+{
+    size_t n = strlen(prefix);
+    if (n > MD_MCP_REPLY_MAX || len + 1 > MD_MCP_REPLY_MAX - n) return NULL;
+    char *body = malloc(n + len + 2);
+    if (!body) return NULL;
+    memcpy(body, prefix, n);
+    memcpy(body + n, result, len);
+    memcpy(body + n + len, "}", 2);
+    return body;
+}
+
+bool md_mcp_reply_can_deliver(const MdMcpReply *reply)
+{
+    return delivery_code(reply) == MD_MCP_OK;
+}
+
+char *md_mcp_reply_render(const MdMcpReply *reply, bool *guarded)
+{
+    if (guarded) *guarded = false;
+    if (!reply->prefix) return NULL;
+    MdMcpCode code = delivery_code(reply);
+    char *body = NULL;
+    if (!code && reply->outcome.blob)
+        body = join_reply(reply->prefix, reply->outcome.blob->json, reply->outcome.blob->len);
+    else if (!code) {
+        char *result = result_json(&reply->outcome, NULL, NULL, NULL, NULL);
+        if (result) body = join_reply(reply->prefix, result, strlen(result));
+        cJSON_free(result);
+    }
+    if (body) {
+        code = delivery_code(reply);
+        if (!code) {
+            if (guarded) *guarded = reply->caller.context != NULL;
+            return body;
+        }
+        free(body);
+    }
+    MdMcpOutcome out = { .code = code ? code : MD_MCP_TOO_LARGE };
+    if (code == reply->outcome.code || code == MD_MCP_TIMEOUT)
+        memcpy(out.handle, reply->outcome.handle, sizeof(out.handle));
+    char *result = result_json(&out, NULL, NULL, NULL, NULL);
+    body = result ? join_reply(reply->prefix, result, strlen(result)) : NULL;
+    cJSON_free(result);
+    return body;
+}
+
+void md_mcp_reply_clear(MdMcpReply *reply)
+{
+    if (reply->dispatch_slot) {
+        MdMcpContext *ctx = reply->caller.context;
+        pthread_mutex_lock(&ctx->mu);
+        ctx->dispatch[reply->dispatch_slot - 1] = (MdMcpCaller){0};
+        pthread_mutex_unlock(&ctx->mu);
+    }
+    free(reply->prefix);
+    blob_release(reply->outcome.blob);
+    *reply = (MdMcpReply){0};
+}

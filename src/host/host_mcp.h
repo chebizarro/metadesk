@@ -30,6 +30,9 @@ HostMcpAcl *host_mcp_acl_start(const char *const *relay_urls, int relay_count);
  * streams are held). The MCP transport
  * admits only a grant with agent and gates actions on input. */
 uint32_t host_mcp_acl_grant(const char *pubkey_hex, void *acl);
+struct MdMcpContext;
+uint32_t host_mcp_acl_features(const char *pubkey, uint32_t required_caps, void *acl);
+void host_mcp_acl_set_context(HostMcpAcl *acl, struct MdMcpContext *context);
 
 /* MdMcpHttpConfig.nip98_grant_watch: register on_change (one listener;
  * -1 if one is already registered) or, with NULL, unregister after any

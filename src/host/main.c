@@ -1732,8 +1732,9 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
                         const MdInputConfig *input_options,
                         MdMcpTreeFormat tree_format,
                         const MdMcpBridgeConfig *http_auth,
+                        const MdCapabilityPolicy *policy,
                         const char *const *acl_relays, int acl_relay_count,
-                        bool capture_allowed, uint32_t features,
+                        bool capture_allowed,
                         const MdCaptureConfig *capture_config) {
     int rc = 1;
     MdDesktopAccess desktop;
@@ -1762,7 +1763,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     }
     /* Local startup only, before any transport can admit a caller. Capture
      * is optional: failure never changes accessibility or input status. */
-    int capture_status = host_mcp_capture_arm(&capture, capture_allowed, features,
+    int capture_status = host_mcp_capture_arm(&capture, capture_allowed, policy->enabled,
                                                capture_config);
     if (capture_status == MD_CAPTURE_INTERACTION_REQUIRED)
         fprintf(stderr, "host[mcp]: capture needs_interaction; screenshot unavailable\n");
@@ -1787,6 +1788,8 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         .http_allow_npubs = http_auth->http_allow_npubs,
         .http_allow_npub_count = http_auth->http_allow_npub_count,
         .http_allow_file = http_auth->http_allow_file,
+        .enabled_features = policy->enabled,
+        .stdio_features = policy->stdio,
     };
     /* Optional live NIP-98 source; outlives the bridge's HTTP handlers. */
     if (acl_relays) {
@@ -1795,6 +1798,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         cfg.http_nip98_grant = host_mcp_acl_grant;
         cfg.http_nip98_grant_userdata = acl;
         cfg.http_nip98_grant_watch = host_mcp_acl_watch;
+        cfg.http_live_features = host_mcp_acl_features;
     }
     bridge = md_mcp_bridge_create(&cfg);
     if (!bridge) {
@@ -1802,12 +1806,14 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         goto cleanup;
     }
 
+    host_mcp_acl_set_context(acl, md_mcp_server_context(md_mcp_bridge_get_server(bridge)));
     fprintf(stderr, "host[mcp]: serving on %s\n", stdio_mode ? "stdio" : "HTTP");
     rc = md_mcp_bridge_run_supervised(bridge) < 0 ? 1 : 0;
 
 cleanup:
     md_mcp_bridge_shutdown(bridge);
     md_mcp_server_quiesce(md_mcp_bridge_get_server(bridge));
+    host_mcp_acl_set_context(acl, NULL);
     host_mcp_capture_stop(&capture);
     md_mcp_bridge_destroy(bridge);
     host_capture_owner_destroy(capture.owner);
@@ -2373,9 +2379,8 @@ static int host_run(int argc, char **argv) {
         };
         return host_run_mcp(mcp_stdio, mcp_http, mcp_http_port, auto_accessibility,
                             mcp_http_bind, no_input, &input_options, mcp_tree_format,
-                            &http_auth, mcp_allow_host_list ? relay_urls : NULL,
-                            relay_count, do_capture, capability_policy.enabled,
-                            &capture_config);
+                            &http_auth, &capability_policy, mcp_allow_host_list ? relay_urls : NULL,
+                            relay_count, do_capture, &capture_config);
     }
 
     /* Video mode only: progress and readiness lines must reach a pipe

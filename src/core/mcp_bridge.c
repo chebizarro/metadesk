@@ -119,7 +119,13 @@ MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *config)
     /* 3. Create MCP server. The notification write_fn is wired once a
      * transport exists (steps 7/8) — the transport needs the server
      * first, so it cannot be supplied here. */
+    MdMcpContextConfig contextual = {
+        .enabled = config->enabled_features, .stdio = config->stdio_features,
+        .providers = config->host_providers, .provider_context = config->host_provider_context,
+        .live_features = config->http_live_features, .live_data = config->http_nip98_grant_userdata,
+    };
     MdMcpServerConfig srv_cfg = {
+        .contextual = contextual.enabled && contextual.providers ? &contextual : NULL,
         .server_name = "metadesk",
         .server_version = MD_MCP_BRIDGE_VERSION,
     };
@@ -132,6 +138,8 @@ MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *config)
     b->tool_ctx.input = config->input;
     b->tool_ctx.snapshot = b->snapshot;
     b->tool_ctx.desktop_access = config->desktop_access;
+    b->tool_ctx.host_providers = config->host_providers;
+    b->tool_ctx.host_provider_context = config->host_provider_context;
     if (md_mcp_register_tools(b->server, &b->tool_ctx) != 0)
         goto fail;
 
@@ -337,10 +345,16 @@ int md_mcp_bridge_run_supervised(MdMcpBridge *bridge)
 void md_mcp_bridge_shutdown(MdMcpBridge *bridge)
 {
     if (!bridge) return;
+    md_mcp_context_stop(md_mcp_server_context(bridge->server));
     if (bridge->stdio_ctx)
         md_mcp_stdio_shutdown(bridge->stdio_ctx);
     if (bridge->http_ctx)
         md_mcp_http_shutdown(bridge->http_ctx);
+}
+
+void md_mcp_bridge_refresh_tools(MdMcpBridge *bridge)
+{
+    if (bridge) md_mcp_http_refresh_tools(bridge->http_ctx);
 }
 
 MdSessionState md_mcp_bridge_get_state(const MdMcpBridge *bridge)
@@ -377,11 +391,9 @@ void md_mcp_bridge_destroy(MdMcpBridge *bridge)
     if (bridge->http_ctx)
         md_mcp_http_destroy(bridge->http_ctx);
 
-    /* Free heap-allocated per-tool handler contexts before destroying server */
+    /* Join contextual workers before releasing borrowed tool dependencies. */
+    md_mcp_server_destroy(bridge->server);
     md_mcp_tools_cleanup(&bridge->tool_ctx);
-
-    if (bridge->server)
-        md_mcp_server_destroy(bridge->server);
     if (bridge->agent)
         md_agent_destroy(bridge->agent);
     md_a11y_snapshot_destroy(bridge->snapshot);

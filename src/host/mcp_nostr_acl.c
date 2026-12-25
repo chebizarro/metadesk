@@ -42,7 +42,34 @@ struct HostMcpAcl {
     pthread_mutex_t watch_mu;
     void (*watch_fn)(void *);
     void *watch_ud;
+    /* Separate from watch_mu: SSE may look up the ACL under watch_mu. */
+    pthread_mutex_t projection_mu;
+    MdMcpContext *context;
 };
+
+static uint32_t view_features(const char *pubkey, uint32_t required_caps, void *data) {
+    const MdNostrAclView *view = data;
+    if (!view->loaded || (required_caps & ~view->grant(view->policy, pubkey))) return 0;
+    return md_nostr_acl_features(view, pubkey);
+}
+
+static void acl_project(const MdNostrAclView *view, void *data) {
+    HostMcpAcl *acl = data;
+    pthread_mutex_lock(&acl->projection_mu);
+    md_mcp_context_project(acl->context, view ? view_features : NULL, (void *)view);
+    pthread_mutex_unlock(&acl->projection_mu);
+}
+
+static void acl_ready(bool loaded, void *data) {
+    if (!loaded) acl_project(NULL, data);
+}
+
+void host_mcp_acl_set_context(HostMcpAcl *acl, MdMcpContext *context) {
+    if (!acl) return;
+    pthread_mutex_lock(&acl->projection_mu);
+    acl->context = context;
+    pthread_mutex_unlock(&acl->projection_mu);
+}
 
 static void acl_notify(HostMcpAcl *acl) {
     pthread_mutex_lock(&acl->watch_mu);
@@ -51,7 +78,7 @@ static void acl_notify(HostMcpAcl *acl) {
 }
 
 static void acl_owner_revoked(void *userdata) {
-    (void)userdata;
+    acl_project(NULL, userdata);
     /* The binding is already invalid: every live grant now denies. */
     fprintf(stderr, "host[mcp]: host role changed; host-allowlist NIP-98 grants now deny\n");
 }
@@ -65,8 +92,8 @@ static void acl_owner_revoked(void *userdata) {
 static void *acl_watch_thread(void *arg) {
     HostMcpAcl *acl = arg;
     MdNostrAclState state = MD_NOSTR_ACL_UNKNOWN, logged = MD_NOSTR_ACL_UNKNOWN;
-    uint64_t version = 0;
-    while (md_nostr_allowlist_wait_change(acl->nostr, &state, &version) == 0) {
+    uint64_t version = 0, local_version = 0;
+    while (md_nostr_allowlist_wait_projection(acl->nostr, &state, &version, &local_version) == 0) {
         acl_notify(acl);
         if (state == MD_NOSTR_ACL_LOADED) {
             MdAllowlistEntry *entries = NULL;
@@ -109,6 +136,7 @@ HostMcpAcl *host_mcp_acl_start(const char *const *relay_urls, int relay_count) {
     HostMcpAcl *acl = calloc(1, sizeof(*acl));
     if (!acl) return NULL;
     pthread_mutex_init(&acl->watch_mu, NULL);
+    pthread_mutex_init(&acl->projection_mu, NULL);
     int rc = md_account_startup_open(MD_ACCOUNT_HOST, &acl->account);
     if (rc || !acl->account.binding) {
         fprintf(stderr, "host[mcp]: --mcp-allow-host-list needs a saved host role: %s\n",
@@ -116,7 +144,8 @@ HostMcpAcl *host_mcp_acl_start(const char *const *relay_urls, int relay_count) {
         host_mcp_acl_stop(acl);
         return NULL;
     }
-    MdNostrCallbacks cbs = { .on_owner_revoked = acl_owner_revoked };
+    MdNostrCallbacks cbs = { .on_owner_revoked = acl_owner_revoked, .owner_userdata = acl,
+        .on_acl_winner = acl_project, .on_acl_readiness = acl_ready, .acl_userdata = acl };
     MdNostrConfig cfg = {
         .signer = md_account_binding_signer(acl->account.binding),
         .owner = acl->account.binding,
@@ -153,6 +182,24 @@ uint32_t host_mcp_acl_grant(const char *pubkey_hex, void *userdata) {
     return known ? caps : MD_MCP_GRANT_UNKNOWN;
 }
 
+typedef struct {
+    const char *pubkey;
+    uint32_t required_caps, features;
+} FeatureLookup;
+
+static void features_under_acl(const MdNostrAclView *view, void *data) {
+    FeatureLookup *lookup = data;
+    lookup->features = view_features(lookup->pubkey, lookup->required_caps, (void *)view);
+}
+
+uint32_t host_mcp_acl_features(const char *pubkey, uint32_t required_caps, void *userdata) {
+    HostMcpAcl *acl = userdata;
+    FeatureLookup lookup = { .pubkey = pubkey, .required_caps = required_caps };
+    if (!acl || !acl->nostr || md_nostr_with_host_acl(acl->nostr, features_under_acl, &lookup))
+        return 0;
+    return lookup.features;
+}
+
 int host_mcp_acl_watch(void *userdata, void (*on_change)(void *), void *on_change_ud) {
     HostMcpAcl *acl = userdata;
     if (!acl) return -1;
@@ -172,6 +219,7 @@ void host_mcp_acl_stop(HostMcpAcl *acl) {
     if (acl->watch_started) pthread_join(acl->watch_thread, NULL);
     md_nostr_destroy(acl->nostr);
     md_account_startup_clear(&acl->account);
+    pthread_mutex_destroy(&acl->projection_mu);
     pthread_mutex_destroy(&acl->watch_mu);
     free(acl);
 }

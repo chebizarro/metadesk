@@ -20,6 +20,8 @@
 #include <sys/socket.h>
 #include "md_test_net.h"
 #include "md_test.h"
+#include "md_mcp_fixture.h"
+#include "mcp_context_fixture.h"
 
 
 /* ── Pipe-based test harness ─────────────────────────────────── */
@@ -438,6 +440,110 @@ static void test_stdio_shutdown_blocking_input(bool partial)
 
 /* ── Main ────────────────────────────────────────────────────── */
 
+typedef struct {
+    MdMcpStdio *stdio_ctx;
+    ContextGate *gate;
+} WriterProbe;
+
+static cJSON *writer_probe(const cJSON *args, bool *is_error, char **message, void *data)
+{
+    (void)is_error; (void)message;
+    WriterProbe *probe = data;
+    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(args, "oversize"))) {
+        char *payload = malloc(MD_MCP_REPLY_MAX + 1);
+        if (!payload) abort();
+        memset(payload, 'a', MD_MCP_REPLY_MAX);
+        payload[MD_MCP_REPLY_MAX] = '\0';
+        cJSON *result = cJSON_CreateArray();
+        cJSON_AddItemToArray(result, cJSON_CreateString(payload));
+        free(payload);
+        return result;
+    }
+    const char note[] = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/fixture\"}";
+    MD_CHECK(md_mcp_stdio_write(note, sizeof(note) - 1, probe->stdio_ctx) == 0);
+    pthread_mutex_lock(&probe->gate->mu);
+    ++probe->gate->entered;
+    pthread_cond_broadcast(&probe->gate->cv);
+    pthread_mutex_unlock(&probe->gate->mu);
+    return cJSON_CreateArray();
+}
+
+static void test_contextual_writer_order(void)
+{
+    ContextGate work, legacy;
+    context_gate_init(&work);
+    context_gate_init(&legacy);
+    MdMcpContextConfig context = { .enabled = MD_FEATURE_SCREENSHOT,
+        .stdio = MD_FEATURE_SCREENSHOT, .providers = &context_fixture_providers };
+    TestHarness *h = calloc(1, sizeof(*h));
+    if (!h || pipe(h->agent_to_server) || pipe(h->server_to_agent)) abort();
+    h->server = md_mcp_server_create(&(MdMcpServerConfig){
+        .contextual = &context, .write_fn = context_fixture_discard });
+    h->stdio_ctx = md_mcp_stdio_create(h->server, h->agent_to_server[0], h->server_to_agent[1]);
+    if (!h->stdio_ctx) abort();
+    context_fixture_register(h->server, &work);
+    WriterProbe probe = { .stdio_ctx = h->stdio_ctx, .gate = &legacy };
+    MdMcpTool tool = { .name = "writer_probe", .handler = writer_probe, .userdata = &probe };
+    MD_CHECK(md_mcp_server_register_tool(h->server, &tool) == 0);
+    md_test_mcp_handshake(h->server);
+    md_mcp_server_set_write_fn(h->server, md_mcp_stdio_write, h->stdio_ctx);
+
+    /* Fill the real output pipe before dispatch. Legacy probe enqueues a
+     * notification and reaches the barrier without the pipe draining. */
+    int fd = h->server_to_agent[1];
+    int flags = fcntl(fd, F_GETFL);
+    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) abort();
+    char filler[4096];
+    memset(filler, 'x', sizeof(filler));
+    size_t fill = 0;
+    ssize_t n;
+    while ((n = write(fd, filler, sizeof(filler))) > 0) fill += (size_t)n;
+    while (write(fd, filler, 1) == 1) ++fill;
+    if (!fill || fcntl(fd, F_SETFL, flags) < 0) abort();
+    harness_start(h);
+    harness_send(h, FIXTURE_BEGIN);
+    harness_send(h, "{\"jsonrpc\":\"2.0\",\"id\":73,\"method\":\"tools/call\","
+                    "\"params\":{\"name\":\"writer_probe\",\"arguments\":{}}}");
+    context_gate_wait(&work, 1);
+    context_gate_wait(&legacy, 1);
+    while (fill) {
+        n = read(h->server_to_agent[0], filler, fill < sizeof(filler) ? fill : sizeof(filler));
+        if (n <= 0) abort();
+        fill -= (size_t)n;
+    }
+    char *line = harness_recv(h);
+    cJSON *rpc = cJSON_Parse(line);
+    cJSON *meta = context_fixture_meta(rpc);
+    MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(rpc, "id")) == 71 &&
+             context_meta_is(meta, "state", "pending"));
+    cJSON_Delete(meta);
+    cJSON_Delete(rpc);
+    free(line);
+    line = harness_recv(h);
+    MD_CHECK(line && strstr(line, "notifications/fixture"));
+    free(line);
+    line = harness_recv(h);
+    rpc = cJSON_Parse(line);
+    MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(rpc, "id")) == 73);
+    cJSON_Delete(rpc);
+    free(line);
+    harness_send(h, "{\"jsonrpc\":\"2.0\",\"id\":74,\"method\":\"tools/call\","
+                    "\"params\":{\"name\":\"writer_probe\",\"arguments\":{\"oversize\":true}}}");
+    line = harness_recv(h);
+    rpc = cJSON_Parse(line);
+    MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(rpc, "id")) == 74);
+    const cJSON *err = cJSON_GetObjectItem(rpc, "error");
+    MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(err, "code")) == MD_JSONRPC_INTERNAL_ERROR);
+    cJSON_Delete(rpc);
+    free(line);
+    md_mcp_stdio_shutdown(h->stdio_ctx);
+    context_gate_release(&work);
+    harness_destroy(h);
+    MD_CHECK(atomic_load(&work.invalidated) == 1 && atomic_load(&work.freed) == 1);
+    context_gate_destroy(&work);
+    context_gate_destroy(&legacy);
+}
+
 int main(void)
 {
     MD_CHECK(signal(SIGPIPE, SIG_IGN) != SIG_ERR); /* same policy as host main */
@@ -446,6 +552,7 @@ int main(void)
     test_stdio_init_and_ping();
     test_stdio_tools_list();
     test_stdio_tool_call();
+    test_contextual_writer_order();
     test_stdio_broken_pipe();
     test_stdio_stalled_pipe();
     test_stdio_shared_nonblocking_input();

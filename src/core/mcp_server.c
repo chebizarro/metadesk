@@ -44,6 +44,8 @@ struct MdMcpServer {
      * dispatch owner may use this sink; other threads use write_fn. */
     MdMcpWriteFn     active_sink;
     void            *active_sink_ud;
+    MdMcpContext    *context;
+    uint32_t         active_features;
     uint32_t         active_caps; /* caller grant of the active dispatch */
 
     /* Registered tools */
@@ -65,8 +67,10 @@ static int send_json(MdMcpServer *s, char *json)
 {
     if (!json) return -1;
     pthread_mutex_lock(&s->sink_mu);
-    MdMcpWriteFn fn = s->active_sink ? s->active_sink : s->write_fn;
-    void *ud = s->active_sink ? s->active_sink_ud : s->write_userdata;
+    bool use_request_sink = s->active_sink && s->dispatch_active &&
+        pthread_equal(s->dispatch_owner, pthread_self());
+    MdMcpWriteFn fn = use_request_sink ? s->active_sink : s->write_fn;
+    void *ud = use_request_sink ? s->active_sink_ud : s->write_userdata;
     pthread_mutex_unlock(&s->sink_mu);
     if (!fn) { free(json); return -1; }  /* no transport wired yet: drop */
     int rc = fn(json, strlen(json), ud);
@@ -155,14 +159,30 @@ static int handle_ping(MdMcpServer *s, const MdJsonRpcId *id)
     return send_json(s, md_jsonrpc_make_response(id, cJSON_CreateObject()));
 }
 
+static bool tool_eligible(const MdMcpTool *tool, const MdMcpCaller *caller)
+{
+    return !(tool->required_caps & ~caller->caps) &&
+        (!tool->contextual || ((caller->caps & MD_CAP_AGENT) &&
+         (caller->provenance == MD_MCP_STDIO || caller->provenance == MD_MCP_LIVE_NIP98) &&
+         (caller->features & tool->required_feature)));
+}
+
+uint32_t md_mcp_server_visible_tools(const MdMcpServer *s, const MdMcpCaller *caller)
+{
+    uint32_t mask = 0;
+    for (int i = 0; i < s->tool_count; ++i)
+        if (tool_eligible(&s->tools[i], caller)) mask |= UINT32_C(1) << i;
+    return mask;
+}
+
 static int handle_tools_list(MdMcpServer *s, const MdJsonRpcId *id,
-                             uint32_t caller_caps)
+                             const MdMcpCaller *caller)
 {
     cJSON *result = cJSON_CreateObject();
     cJSON *tools = cJSON_CreateArray();
 
     for (int i = 0; i < s->tool_count; i++) {
-        if (s->tools[i].required_caps & ~caller_caps)
+        if (!tool_eligible(&s->tools[i], caller))
             continue;  /* not this principal's tool surface */
         cJSON *tool = cJSON_CreateObject();
         cJSON_AddStringToObject(tool, "name", s->tools[i].name);
@@ -203,7 +223,8 @@ static cJSON *missing_grant_result(const char *tool, uint32_t missing)
 }
 
 static int handle_tools_call(MdMcpServer *s, const MdJsonRpcId *id,
-                             const cJSON *params, uint32_t caller_caps)
+                             const cJSON *params, const MdMcpCaller *caller,
+                             MdMcpReply *reply, bool ambiguous_strings)
 {
     if (!params) {
         return send_error(s, id, MD_JSONRPC_INVALID_PARAMS, "Missing params");
@@ -230,7 +251,30 @@ static int handle_tools_call(MdMcpServer *s, const MdJsonRpcId *id,
 
     /* Clients may call tools they were not listed: refuse before the
      * handler runs, as a tool error rather than a protocol error. */
-    uint32_t missing = tool->required_caps & ~caller_caps;
+    if (tool->contextual) {
+        MdMcpCaller bound = *caller;
+        bound.required_caps = tool->required_caps | MD_CAP_AGENT;
+        bound.required_feature = tool->required_feature;
+        MdMcpOutcome outcome = { .code = MD_MCP_DENIED };
+        if (tool_eligible(tool, caller)) {
+            static const char *const keys[] = {"name", "arguments", "_meta"};
+            const cJSON *arguments = cJSON_GetObjectItemCaseSensitive(params, "arguments");
+            if (ambiguous_strings || !md_mcp_args_exact(params, keys, 2, 3) ||
+                !md_mcp_args_exact(arguments, tool->argument_keys,
+                                   tool->required_arguments, tool->argument_count))
+                outcome.code = MD_MCP_INVALID_ARGS;
+            else if (id->type != MD_JSONRPC_ID_NONE) {
+                md_mcp_caller_refresh(&bound);
+                if (!tool_eligible(tool, &bound)) outcome.code = MD_MCP_DENIED;
+                else if (!md_mcp_reply_reserve(reply, &bound)) outcome.code = MD_MCP_BUSY;
+                else outcome = tool->contextual(&bound, arguments, tool->userdata);
+            }
+        }
+        if (id->type == MD_JSONRPC_ID_NONE) return 0;
+        return md_mcp_reply_init(reply, id, outcome, &bound);
+    }
+
+    uint32_t missing = tool->required_caps & ~caller->caps;
     if (missing) {
         MD_LOG_I("refusing %s: caller lacks grant 0x%x", tool->name, missing);
         return send_json(s, md_jsonrpc_make_response(
@@ -396,34 +440,52 @@ static int handle_resources_unsubscribe(MdMcpServer *s, const MdJsonRpcId *id,
 
 static int dispatch_message(MdMcpServer *server,
                             const char *json, size_t len,
-                            uint32_t caller_caps);
+                            const MdMcpCaller *caller, MdMcpReply *reply);
 
-int md_mcp_server_handle_message_as(MdMcpServer *server,
-                                    const char *json, size_t len,
-                                    MdMcpWriteFn sink, void *sink_ud,
-                                    uint32_t caller_caps)
+int md_mcp_server_handle_caller(MdMcpServer *server, const char *json, size_t len,
+                                MdMcpWriteFn sink, void *sink_ud,
+                                MdMcpCaller caller, MdMcpReply *reply)
 {
-    if (!server || !json || len == 0)
+    if (!server || !json || len == 0 || !reply)
         return -1;
 
     pthread_mutex_lock(&server->dispatch_mu);
+    caller.context = server->context;
+    md_mcp_caller_refresh(&caller);
     pthread_mutex_lock(&server->sink_mu);
     server->dispatch_active = true;
     server->dispatch_owner = pthread_self();
     server->active_sink = sink;
     server->active_sink_ud = sink_ud;
-    server->active_caps = caller_caps;
+    server->active_caps = caller.caps;
+    server->active_features = caller.features;
     pthread_mutex_unlock(&server->sink_mu);
 
-    int rc = dispatch_message(server, json, len, caller_caps);
+    int rc = dispatch_message(server, json, len, &caller, reply);
 
     pthread_mutex_lock(&server->sink_mu);
     server->dispatch_active = false;
     server->active_sink = NULL;
     server->active_sink_ud = NULL;
     server->active_caps = 0;
+    server->active_features = 0;
     pthread_mutex_unlock(&server->sink_mu);
     pthread_mutex_unlock(&server->dispatch_mu);
+    return rc;
+}
+
+int md_mcp_server_handle_message_as(MdMcpServer *server, const char *json, size_t len,
+                                    MdMcpWriteFn sink, void *sink_ud, uint32_t caller_caps)
+{
+    MdMcpReply reply = {0};
+    MdMcpCaller caller = { .caps = caller_caps };
+    int rc = md_mcp_server_handle_caller(server, json, len, sink, sink_ud, caller, &reply);
+    if (reply.prefix) {
+        char *body = md_mcp_reply_render(&reply, NULL);
+        rc = body ? (sink ? sink(body, strlen(body), sink_ud) : send_json(server, body)) : -1;
+        if (sink) free(body);
+        md_mcp_reply_clear(&reply);
+    }
     return rc;
 }
 
@@ -446,10 +508,34 @@ uint32_t md_mcp_server_caller_caps(MdMcpServer *server)
     return caps;
 }
 
+uint32_t md_mcp_server_caller_features(MdMcpServer *server)
+{
+    if (!server) return 0;
+    pthread_mutex_lock(&server->sink_mu);
+    uint32_t features = server->dispatch_active &&
+                        pthread_equal(server->dispatch_owner, pthread_self())
+                        ? server->active_features : 0;
+    pthread_mutex_unlock(&server->sink_mu);
+    return features;
+}
+
+MdMcpContext *md_mcp_server_context(MdMcpServer *server)
+{
+    return server ? server->context : NULL;
+}
+
+bool md_mcp_server_has_contextual(const MdMcpServer *server)
+{
+    for (int i = 0; i < server->tool_count; ++i)
+        if (server->tools[i].contextual) return true;
+    return false;
+}
+
 bool md_mcp_server_same_tools(const MdMcpServer *server, uint32_t a, uint32_t b)
 {
     if (!server) return true;
     for (int i = 0; i < server->tool_count; i++) {
+        if (server->tools[i].contextual) continue;
         uint32_t need = server->tools[i].required_caps;
         if (!(need & ~a) != !(need & ~b))
             return false;
@@ -468,7 +554,7 @@ int md_mcp_server_handle_message(MdMcpServer *server,
  * per-request sink. */
 static int dispatch_message(MdMcpServer *server,
                             const char *json, size_t len,
-                            uint32_t caller_caps)
+                            const MdMcpCaller *caller, MdMcpReply *reply)
 {
     MdJsonRpcRequest req;
     MdJsonRpcParseResult prc = md_jsonrpc_parse_request(&req, json, len);
@@ -518,9 +604,17 @@ static int dispatch_message(MdMcpServer *server,
     if (strcmp(req.method, "ping") == 0) {
         rc = handle_ping(server, &req.id);
     } else if (strcmp(req.method, "tools/list") == 0) {
-        rc = handle_tools_list(server, &req.id, caller_caps);
+        rc = handle_tools_list(server, &req.id, caller);
     } else if (strcmp(req.method, "tools/call") == 0) {
-        rc = handle_tools_call(server, &req.id, req.params, caller_caps);
+        /* cJSON strings cannot represent an embedded NUL. Don't let an
+         * escaped NUL alias a trusted contextual argument key or handle. */
+        bool nul = false;
+        for (size_t i = 0; i + 6 <= len; ++i) {
+            if (json[i] != '\\') continue;
+            if (!memcmp(json + i, "\\u0000", 6)) { nul = true; break; }
+            ++i;
+        }
+        rc = handle_tools_call(server, &req.id, req.params, caller, reply, nul);
     } else if (strcmp(req.method, "resources/list") == 0) {
         rc = handle_resources_list(server, &req.id);
     } else if (strcmp(req.method, "resources/read") == 0) {
@@ -642,6 +736,10 @@ MdMcpServer *md_mcp_server_create(const MdMcpServerConfig *config)
     /* Nested request dispatch remains unsupported (non-recursive). */
     pthread_mutex_init(&s->dispatch_mu, NULL);
     pthread_mutex_init(&s->sink_mu, NULL);
+    if (config->contextual && !(s->context = md_mcp_context_create(config->contextual))) {
+        md_mcp_server_destroy(s);
+        return NULL;
+    }
 
     return s;
 }
@@ -649,6 +747,8 @@ MdMcpServer *md_mcp_server_create(const MdMcpServerConfig *config)
 void md_mcp_server_destroy(MdMcpServer *server)
 {
     if (!server) return;
+
+    md_mcp_context_destroy(server->context);
 
     /* Free tool input schemas */
     for (int i = 0; i < server->tool_count; i++) {
@@ -672,19 +772,18 @@ void md_mcp_server_destroy(MdMcpServer *server)
 
 int md_mcp_server_register_tool(MdMcpServer *server, const MdMcpTool *tool)
 {
-    if (!server || !tool || !tool->name || !tool->handler)
+    if (!server || !tool || !tool->name || (!!tool->handler == !!tool->contextual))
         return -1;
+    if (tool->contextual && (!server->context || !tool->required_feature ||
+        (tool->required_feature & ~MD_FEATURE_ALL) ||
+        (tool->required_feature & (tool->required_feature - 1)) ||
+        tool->required_arguments > tool->argument_count || tool->argument_count > 64 ||
+        (tool->argument_count && !tool->argument_keys))) return -1;
     if (server->tool_count >= MD_MCP_MAX_TOOLS)
         return -1;
 
     MdMcpTool *slot = &server->tools[server->tool_count];
-    slot->name = tool->name;
-    slot->description = tool->description;
-    slot->input_schema = tool->input_schema;  /* takes ownership */
-    slot->handler = tool->handler;
-    slot->userdata = tool->userdata;
-    slot->required_caps = tool->required_caps;
-    slot->result_metadata = tool->result_metadata;
+    *slot = *tool; /* takes ownership of input_schema */
     server->tool_count++;
 
     return 0;

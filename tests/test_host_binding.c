@@ -158,8 +158,9 @@ static void test_mcp_capture_failure_keeps_a11y(void) {
     /* Drive the real bridge through a direct dispatch sink, without opening
      * a transport or touching the desktop's accessibility settings. */
     MD_CHECK(host_run_mcp(false, false, 0, false, NULL, true, NULL,
-                          MD_MCP_TREE_FORMAT_JSON, &(MdMcpBridgeConfig){0}, NULL, 0,
-                          true, MD_FEATURE_SCREENSHOT, &(MdCaptureConfig){0}) == 0);
+                          MD_MCP_TREE_FORMAT_JSON, &(MdMcpBridgeConfig){0},
+                          &(MdCapabilityPolicy){.enabled = MD_FEATURE_SCREENSHOT},
+                          NULL, 0, true, &(MdCaptureConfig){0}) == 0);
     mcp_capture_failure_test = fake_output_capture = fail_output_capture = false;
 }
 
