@@ -1,15 +1,20 @@
 #include "file_root.h"
 #include "md_time.h"
 
-#include <fcntl.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
 #include <time.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
+#endif
 
 #define OPEN_MAX_HOST 8
 #define OPEN_MAX_AUTHORITY 4
@@ -69,7 +74,11 @@ struct HostFiles {
     pthread_cond_t cv;
     pthread_t worker;
     atomic_uint refs;
+#ifdef _WIN32
+    HANDLE instance_handle, recovery_handle;
+#else
     int instance_fd, recovery_fd;
+#endif
     bool stopping, exited, joined;
     uint64_t generation, sequence, staged, committed;
     time_t day;
@@ -386,8 +395,13 @@ static void release_files(HostFiles *f) {
     for (size_t d = 0; d < 2; ++d)
         for (size_t i = 0; i < MD_POLICY_ROOT_MAX; ++i)
             file_root_close(f->roots[d][i].backend);
+#ifdef _WIN32
+    if (f->recovery_handle) CloseHandle(f->recovery_handle);
+    if (f->instance_handle) CloseHandle(f->instance_handle);
+#else
     if (f->recovery_fd >= 0) close(f->recovery_fd);
     if (f->instance_fd >= 0) close(f->instance_fd);
+#endif
     for (size_t i = 0; i < TERMINALS; ++i) clear_terminal(&f->terminals[i]);
     pthread_cond_destroy(&f->cv);
     pthread_mutex_destroy(&f->mu);
@@ -420,27 +434,46 @@ static void *worker(void *data) {
 
 HostFiles *host_files_create(const MdCapabilityPolicy *p, uint64_t generation,
                              const HostInstanceLock *lock) {
-    if (!(p->enabled & (MD_FEATURE_FILES_READ | MD_FEATURE_FILES_WRITE)) || !lock || lock->fd < 0)
+    if (!(p->enabled & (MD_FEATURE_FILES_READ | MD_FEATURE_FILES_WRITE)) || !lock)
         return NULL;
+#ifdef _WIN32
+    if (!lock->handle || lock->handle == INVALID_HANDLE_VALUE) return NULL;
+#else
+    if (lock->fd < 0) return NULL;
+#endif
     HostFiles *f = calloc(1, sizeof(*f));
     if (!f) return NULL;
+#ifndef _WIN32
     f->instance_fd = f->recovery_fd = -1;
+#endif
     if (pthread_mutex_init(&f->mu, NULL)) { free(f); return NULL; }
     if (md_cond_init_monotonic(&f->cv)) { pthread_mutex_destroy(&f->mu); free(f); return NULL; }
     atomic_init(&f->refs, 1);
+    f->generation = generation;
+    bool may_write = p->write_count && (p->enabled & MD_FEATURE_FILES_WRITE);
+#ifdef _WIN32
+    if (!DuplicateHandle(GetCurrentProcess(), lock->handle, GetCurrentProcess(),
+                         &f->instance_handle, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        release_files(f);
+        return NULL;
+    }
+    if (may_write) f->recovery_handle = host_instance_lock_files();
+    bool can_recover = f->recovery_handle != NULL;
+#else
     f->instance_fd = fcntl(lock->fd, F_DUPFD_CLOEXEC, 0);
     if (f->instance_fd < 0) { release_files(f); return NULL; }
-    f->generation = generation;
     /* Desktop locks have different names, but their private per-user lock
      * directory is shared. Lock it independently before touching staging:
      * two desktop profiles can point at nested, not just identical, roots. */
-    if (p->write_count && (p->enabled & MD_FEATURE_FILES_WRITE) && lock->dir_fd >= 0) {
+    if (may_write && lock->dir_fd >= 0) {
         int fd = openat(lock->dir_fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (fd >= 0) {
             if (flock(fd, LOCK_EX | LOCK_NB) == 0) f->recovery_fd = fd;
             else close(fd);
         }
     }
+    bool can_recover = f->recovery_fd >= 0;
+#endif
     strcpy(f->clipboard_drop, p->clipboard_drop);
     for (size_t d = 0; d < 2; ++d) {
         /* Pin even opposite-direction roots for the physical overlap check. */
@@ -449,7 +482,7 @@ HostFiles *host_files_create(const MdCapabilityPolicy *p, uint64_t generation,
         for (size_t i = 0; i < count; ++i) {
             Root *r = &f->roots[d][i];
             strcpy(r->id, configs[i].id);
-            if (d == HOST_FILE_READ || f->recovery_fd >= 0)
+            if (d == HOST_FILE_READ || can_recover)
                 r->backend = file_root_pin(configs[i].path, d);
         }
     }
@@ -467,10 +500,17 @@ HostFiles *host_files_create(const MdCapabilityPolicy *p, uint64_t generation,
         else if (p->enabled & MD_FEATURE_FILES_WRITE)
             fprintf(stderr, "host[files]: write root '%s' disabled\n", r->id);
     }
+#ifdef _WIN32
+    if (!ready && f->recovery_handle) {
+        CloseHandle(f->recovery_handle);
+        f->recovery_handle = NULL;
+    }
+#else
     if (!ready && f->recovery_fd >= 0) {
         close(f->recovery_fd);
         f->recovery_fd = -1;
     }
+#endif
     for (size_t i = 0; i < p->read_count; ++i) {
         Root *r = &f->roots[HOST_FILE_READ][i];
         if (!(p->enabled & MD_FEATURE_FILES_READ)) {

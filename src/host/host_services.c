@@ -1,5 +1,5 @@
 #include "host_services.h"
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 #include "host_files.h"
 
 static void files_invalidate(void *p) { host_files_fence(p); }
@@ -21,7 +21,7 @@ bool host_services_init(HostServices *s, const MdCapabilityPolicy *policy) {
 }
 
 void host_services_start_files(HostServices *s, const HostInstanceLock *lock) {
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
     if (s->files.instance || atomic_load(&s->fenced)) return;
     s->files = (HostServiceSlot){
         .instance = host_files_create(s->policy, atomic_load(&s->generation), lock),

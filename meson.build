@@ -956,12 +956,20 @@ host_sources = files('src/core/encode_openh264_fetch.c', 'src/host/main.c', 'src
   'src/host/capture_sync.c', 'src/host/capture_owner.c', 'src/host/mcp_capture.c', 'src/host/lifecycle.c',
   'src/host/host_services.c', 'src/host/instance_lock.c')
 host_files_sources = []
-if host_os == 'linux' or host_os == 'darwin'
+host_files_deps = []
+host_files_test_sources = []
+if host_os == 'windows'
+  host_files_sources = files('src/host/host_files.c', 'src/host/file_root_win32.c')
+  host_files_test_sources = files('src/host/instance_lock.c')
+  host_files_deps = [cc.find_library('advapi32')]
+elif host_os == 'linux' or host_os == 'darwin'
   host_files_sources = files('src/host/host_files.c', 'src/host/file_root_posix.c')
+endif
+if host_files_sources.length() > 0
   host_sources += host_files_sources
-  test_host_files = executable('test_host_files', host_files_sources + files('tests/test_host_files.c'),
-    c_args : ['-DHOST_FILES_TEST'], dependencies : [dep_metadesk, dep_crypto, dep_threads])
-  test('POSIX host files', test_host_files, timeout : 30, workdir : meson.current_build_dir())
+  test_host_files = executable('test_host_files', host_files_sources + host_files_test_sources + files('tests/test_host_files.c'),
+    c_args : ['-DHOST_FILES_TEST'], dependencies : [dep_metadesk, dep_crypto, dep_threads] + host_files_deps)
+  test('host files', test_host_files, timeout : 30, workdir : meson.current_build_dir())
 endif
 host_includes = [core_inc]
 host_c_args = []
