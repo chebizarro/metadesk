@@ -31,6 +31,7 @@
 #ifdef MD_HAVE_VIEWER_TERMINAL
 #include "terminal_view.h"
 #endif
+#include "clipboard_files.h"
 #include "file_actions.h"
 #include "decode.h"
 #include "render.h"
@@ -285,6 +286,7 @@ typedef struct {
     MdOverlay    *overlay;
     MdClientRates rates;
     MdClipboard *clipboard;
+    ClientClipboardFiles *clipboard_files;
     uint8_t clipboard_requested, clipboard_directions;
     bool monitor_control;
     char requested_output[32];
@@ -1422,6 +1424,8 @@ static void client_stop_writer(ClientCtx *ctx) {
     pthread_mutex_unlock(&w->mu);
     pthread_join(w->thread, NULL);
     client_file_clear(ctx, NULL, false);
+    client_clipboard_files_destroy(ctx->clipboard_files);
+    ctx->clipboard_files = NULL;
     md_send_queue_clear(&w->control);
     md_send_queue_clear(&w->feature);
 #ifdef MD_HAVE_CLIENT_AUDIO
@@ -1510,6 +1514,58 @@ static bool client_queue_feature(ClientCtx *ctx, const MdFeatureFrame *frame,
     if (ok) pthread_cond_signal(&w->ready);
     pthread_mutex_unlock(&w->mu);
     return ok;
+}
+
+static bool client_clipboard_send(void *data, const MdFeatureFrame *f, MdFeatureSendClass cls) {
+    ClientCtx *ctx = data;
+    ClientWriter *w = &ctx->writer;
+    if (!w->stream) return false;
+    pthread_mutex_lock(&w->mu);
+    bool start = f->kind == MD_FEATURE_START;
+    bool ok = !w->stopping && (w->features & md_feature_grant(f->feature)) &&
+        (w->caps & MD_CAP_CLIPBOARD) && (!start || md_feature_queue_reserve(&w->feature, f->operation_id));
+    if (ok) {
+        ok = md_feature_queue_push(&w->feature, f, MD_FEATURE_VIEWER, 0, cls, md_monotonic_ns());
+        if (ok) {
+            md_feature_queue_require(&w->feature, f->operation_id, MD_CAP_CLIPBOARD);
+            pthread_cond_signal(&w->ready);
+        } else if (start) md_feature_queue_release(&w->feature, f->operation_id);
+    }
+    pthread_mutex_unlock(&w->mu);
+    return ok;
+}
+
+static MdFeatureOperation *client_clipboard_start(void *data, MdWireFeature feature, const cJSON *args) {
+    ClientCtx *ctx = data;
+    if (ctx->next_feature_id == UINT64_MAX) return NULL;
+    char *json = cJSON_PrintUnformatted(args);
+    if (!json) return NULL;
+    MdFeatureFrame f = {.feature = feature, .kind = MD_FEATURE_START, .operation_id = ++ctx->next_feature_id,
+        .body = (const uint8_t *)json, .body_len = strlen(json)};
+    MdFeatureOperation *op;
+    MdFeatureAdmission admission = md_feature_admit(&ctx->feature_ops, &f, MD_FEATURE_VIEWER,
+        ctx->bound_features, ctx->granted_features, &op);
+    bool ok = admission == MD_FEATURE_DISPATCH && client_clipboard_send(ctx, &f, MD_SEND_ORDERED);
+    if (!ok && op) md_feature_retire(op);
+    cJSON_free(json);
+    return ok ? op : NULL;
+}
+
+static void client_clipboard_retire(void *data, uint64_t id, MdWireFeature feature, bool cancel) {
+    ClientCtx *ctx = data;
+    ClientWriter *w = &ctx->writer;
+    if (cancel) {
+        MdFeatureFrame f = {.kind = MD_FEATURE_CANCEL, .feature = feature, .operation_id = id};
+        if (!client_clipboard_send(ctx, &f, MD_SEND_TERMINAL) && w->stream &&
+            (ctx->granted_features & md_feature_grant(feature)) && (ctx->granted_caps & MD_CAP_CLIPBOARD))
+            md_stream_close(w->stream);
+    }
+    pthread_mutex_lock(&w->mu);
+    if (!cancel) md_feature_queue_cancel(&w->feature, id);
+    md_feature_queue_release(&w->feature, id);
+    pthread_mutex_unlock(&w->mu);
+    for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i)
+        if (ctx->feature_ops.active[i].id == id) { md_feature_retire(&ctx->feature_ops.active[i]); break; }
 }
 
 static void client_screenshot_abort(ClientCtx *ctx, const char *status, bool cancel) {
@@ -2013,6 +2069,8 @@ static void client_handle_feature(ClientCtx *ctx, const MdPacketHeader *hdr, con
     MdFeatureAdmission result = md_feature_receive(&ctx->feature_ops, payload, hdr->payload_len,
         MD_FEATURE_HOST, ctx->bound_features, ctx->granted_features, &frame, &op, &json);
     if (result == MD_FEATURE_CLOSE) md_stream_close(ctx->stream);
+    else if (result != MD_FEATURE_DROP && client_clipboard_files_receive(ctx->clipboard_files,
+        ctx->clipboard, &frame, result, json, md_monotonic_ns())) { /* owned by clipboard adapter */ }
 #ifdef MD_HAVE_VIEWER_TERMINAL
     else if (frame.feature == MD_WIRE_SHELL) {
         if (result == MD_FEATURE_CANCELLED || result == MD_FEATURE_FLOW_ERROR)
@@ -2260,9 +2318,10 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
 #endif
         .file_read = stream && (ctx->granted_features & MD_FEATURE_FILES_READ),
         .file_write = stream && (ctx->granted_features & MD_FEATURE_FILES_WRITE),
-        .file_busy = ctx->file.op || ctx->file.picker,
+        .file_busy = ctx->file.op || ctx->file.picker || client_clipboard_files_busy(ctx->clipboard_files),
         .file_source = ctx->file.source_path ? client_file_basename(ctx->file.source_path) : NULL,
-        .file_status = ctx->file.status, .file_done = ctx->file.progress, .file_size = ctx->file.size,
+        .file_status = ctx->file.op || ctx->file.picker || ctx->file.source ? ctx->file.status :
+            client_clipboard_files_notice(ctx->clipboard_files) ? client_clipboard_files_notice(ctx->clipboard_files) : ctx->file.status, .file_done = ctx->file.progress, .file_size = ctx->file.size,
         .screenshot_available = stream && (ctx->granted_features & MD_FEATURE_SCREENSHOT) && !ctx->screenshot_op,
         .screenshot_status = stream ? ctx->screenshot_status : NULL,
         .screenshot_png = stream && ctx->screenshot.complete ? ctx->screenshot.png : NULL,
@@ -2383,7 +2442,11 @@ static void pump_client_ui(ClientCtx *ctx, MdStream *stream) {
 #endif
     if (action == MD_OVERLAY_FILE_SEND && stream) client_file_start(ctx, true);
     if (action == MD_OVERLAY_FILE_RECEIVE && stream) client_file_start(ctx, false);
-    if (action == MD_OVERLAY_FILE_CANCEL) client_file_clear(ctx, "File transfer cancelled", true);
+    if (action == MD_OVERLAY_FILE_CANCEL) {
+        if (ctx->file.op || ctx->file.picker || ctx->file.source)
+            client_file_clear(ctx, "File transfer cancelled", true);
+        else client_clipboard_files_cancel(ctx->clipboard_files);
+    }
     client_file_pump(ctx, stream);
     if (action == MD_OVERLAY_SCREENSHOT && stream) client_request_screenshot(ctx);
     if (action == MD_OVERLAY_SAVE_SCREENSHOT && stream) client_save_screenshot(ctx, stream);
@@ -3333,6 +3396,12 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             ctx.clipboard=md_clipboard_create(ctx.granted_caps,ctx.clipboard_directions);
             if (!ctx.clipboard) { fprintf(stderr,"client: %s\n",md_clipboard_unavailable_reason()); md_stream_close(stream); }
         }
+        if (ctx.clipboard && !ctx.clipboard_files) {
+            ClientClipboardWire wire = {&ctx, client_clipboard_start, client_clipboard_send, client_clipboard_retire};
+            ctx.clipboard_files = client_clipboard_files_create(wire);
+        }
+        client_clipboard_files_pump(ctx.clipboard_files, ctx.clipboard, ctx.granted_features,
+                                    md_monotonic_ns());
         char *clipboard_text=NULL; size_t clipboard_size=0;
         int clipboard_result=md_clipboard_poll(ctx.clipboard,&clipboard_text,&clipboard_size);
         if (clipboard_result==1) {
@@ -3527,6 +3596,9 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
                     uint32_t lost = previous & ~grants.granted;
                     if (lost) fprintf(stderr, "client: live grants reduced to 0x%x\n", grants.granted);
                     if (lost & MD_CAP_INPUT) ctx.viewer_input = (MdViewerInput){0};
+                    client_clipboard_files_pump(ctx.clipboard_files,
+                        (lost & MD_CAP_CLIPBOARD) ? NULL : ctx.clipboard, ctx.granted_features,
+                        md_monotonic_ns());
                     if (lost & MD_CAP_CLIPBOARD) {
                         md_clipboard_destroy(ctx.clipboard);
                         ctx.clipboard = NULL;

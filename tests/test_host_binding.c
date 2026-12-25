@@ -3586,6 +3586,10 @@ static void test_slow_peer(uint16_t port, const char *pin, const char *token) {
     md_stream_destroy(p.peer);
 }
 
+#ifndef _WIN32
+#include "clipboard_files_loopback.inc"
+#endif
+
 int main(int argc, char **argv) {
 #ifndef _WIN32
     if (argc > 3 && !strcmp(argv[1], "--cohost-fixture")) {
@@ -3649,6 +3653,12 @@ int main(int argc, char **argv) {
         test_relay_history(argv[2]);
         return md_test_report();
     }
+#ifndef _WIN32
+    if (argc == 2 && !strcmp(argv[1], "--clipboard-files")) {
+        test_clipboard_files_loopback();
+        return md_test_report();
+    }
+#endif
     test_host_service_owners();
     test_mcp_capture_failure_keeps_a11y();
     test_quality_admission_deadline();

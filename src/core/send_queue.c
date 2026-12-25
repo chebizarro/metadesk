@@ -161,6 +161,13 @@ static void cancel_queued(MdSendQueue *q, uint64_t id, bool replace_terminal) {
     }
 }
 
+void md_feature_queue_require(MdSendQueue *q, uint64_t id, uint32_t caps) {
+    for (unsigned i = 0; i < q->count; ++i) {
+        MdSendPacket *p = &q->slots[(q->head + i) % q->capacity];
+        if (p->feature.operation_id == id) p->required_caps |= caps;
+    }
+}
+
 void md_feature_queue_cancel(MdSendQueue *q, uint64_t id) {
     cancel_queued(q, id, false);
 }

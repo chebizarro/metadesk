@@ -119,7 +119,7 @@ typedef struct {
 } HostWriter;
 
 typedef struct {
-    atomic_uint refs, features;
+    atomic_uint refs, features, caps;
 } HostFileBinding;
 
 typedef struct {
@@ -158,9 +158,18 @@ typedef struct {
     MdFeatureOperations feature_ops; /* client_mu */
     HostFileBinding *file_binding;
     struct {
+        uint64_t watch, upload, revision, used_indices, upload_bytes;
+        size_t read_done, upload_count;
+        bool seen, pinning, committing, watch_pending, upload_start, resample;
+        MdClipboardFiles pending;
+        char offer[33], upload_offer[33];
+        const char *notice;
+    } clipboard_files;
+    struct {
         uint64_t id;
         char handle[33];
-        size_t read_request;
+        size_t read_request, index;
+        bool clipboard;
     } file_ops[MD_FEATURE_ACTIVE_MAX];
 #ifdef MD_HAVE_HOST_AUDIO
     struct {
@@ -512,9 +521,10 @@ static void host_screenshot_detach(HostCtx *ctx) {
 }
 #endif
 
-static void host_file_binding_project(void *data, uint32_t features) {
+static void host_file_binding_project(void *data, uint32_t features, uint32_t caps) {
     HostFileBinding *b = data;
     atomic_fetch_and(&b->features, features);
+    atomic_fetch_and(&b->caps, caps);
 }
 
 static void host_file_binding_retain(void *data) {
@@ -531,7 +541,7 @@ static void host_file_binding_clear(HostCtx *ctx) {
     HostFileBinding *b = ctx->file_binding;
     if (!b) return;
     if (ctx->access) md_host_access_unwatch_binding_features(ctx->access,b);
-    host_file_binding_project(b,0);
+    host_file_binding_project(b,0,0);
     host_file_binding_release(b);
     ctx->file_binding = NULL;
 }
@@ -548,9 +558,16 @@ static HostOperationOwner host_file_owner(HostCtx *ctx) {
     return owner;
 }
 
+static void host_clipboard_detach(HostCtx *, uint64_t);
+
 static void host_file_detach(HostCtx *ctx, uint64_t id, MdWireFeature feature) {
+    host_clipboard_detach(ctx, id);
     for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i) {
         if (!id || ctx->file_ops[i].id != id) continue;
+        if (ctx->file_ops[i].clipboard) {
+            memset(&ctx->file_ops[i], 0, sizeof(ctx->file_ops[i]));
+            break;
+        }
         HostOperationOwner owner = host_file_owner(ctx);
         HostFileResult r = host_files_cancel(host_services_files(ctx->services), &owner,
             feature == MD_WIRE_FILES_WRITE ? HOST_FILE_WRITE : HOST_FILE_READ,
@@ -588,6 +605,8 @@ static void host_clear_features(HostCtx *ctx) {
     for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i)
         if (ctx->feature_ops.active[i].id) host_retire_feature(ctx,&ctx->feature_ops.active[i]);
     md_feature_operations_clear(&ctx->feature_ops);
+    md_clipboard_files_clear(&ctx->clipboard_files.pending);
+    memset(&ctx->clipboard_files, 0, sizeof(ctx->clipboard_files));
 }
 
 static void host_stop_writer(HostCtx *ctx, MdStream *client) {
@@ -1601,6 +1620,12 @@ static bool host_enqueue_feature(HostCtx *ctx, const MdFeatureFrame *frame, uint
         !md_feature_queue_push(&w->feature, frame, MD_FEATURE_HOST, epoch,
                                send_class, md_monotonic_ns()))
         return false;
+    if (frame->operation_id == ctx->clipboard_files.watch ||
+        frame->operation_id == ctx->clipboard_files.upload)
+        md_feature_queue_require(&w->feature, frame->operation_id, MD_CAP_CLIPBOARD);
+    for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i)
+        if (ctx->file_ops[i].clipboard && ctx->file_ops[i].id == frame->operation_id)
+            md_feature_queue_require(&w->feature, frame->operation_id, MD_CAP_CLIPBOARD);
     pthread_cond_signal(&w->ready);
     return true;
 }
@@ -1902,6 +1927,7 @@ static HostFileBinding *host_file_binding(HostCtx *ctx) {
     HostFileBinding *b = malloc(sizeof(*b));
     if (!b) return NULL;
     atomic_init(&b->refs,1);
+    atomic_init(&b->caps,host_grant_update(ctx).grants.granted);
     atomic_init(&b->features, ctx->session->features & ~atomic_load(&ctx->services->disarmed));
     if (ctx->access && !md_host_access_watch_binding_features(ctx->access,ctx->pending_req.request_id,
             host_file_binding_project,b)) {
@@ -1929,9 +1955,12 @@ static void host_file_terminal(HostCtx *ctx, MdFeatureOperation *op, MdMcpCode c
     host_finish_feature(ctx, &state, op);
 }
 
+#include "clipboard_files_stream.inc"
+
 static void host_file_receive(HostCtx *ctx, const MdFeatureFrame *frame, MdFeatureOperation *op,
                               const cJSON *json, MdFeatureAdmission admission) {
     if (admission == MD_FEATURE_CANCELLED) {
+        host_clipboard_cancel_entry(ctx, frame);
         host_file_detach(ctx, frame->operation_id, frame->feature);
         return;
     }
@@ -1942,6 +1971,7 @@ static void host_file_receive(HostCtx *ctx, const MdFeatureFrame *frame, MdFeatu
         host_enqueue_feature(ctx, &state, ctx->control_epoch, MD_SEND_REFUSAL);
         return;
     }
+    if (host_clipboard_receive(ctx, frame, op, json, admission)) return;
     if (admission == MD_FEATURE_FLOW_ERROR || frame->kind == MD_FEATURE_COMMAND) {
         host_file_terminal(ctx, op, MD_MCP_OFFSET_CONFLICT, NULL);
         return;
@@ -2003,9 +2033,11 @@ static void host_file_pump(HostCtx *ctx) {
     pthread_mutex_lock(&ctx->client_mu);
     uint32_t current = host_grant_update(ctx).grants.features;
     host_file_revoke_binding(ctx, current);
+    host_clipboard_pump(ctx);
     for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i) {
         MdFeatureOperation *op = &ctx->feature_ops.active[i];
         if (!ctx->file_ops[i].id || op->id != ctx->file_ops[i].id) continue;
+        if (ctx->file_ops[i].clipboard) continue;
         bool write = op->feature == MD_WIRE_FILES_WRITE;
         HostFiles *files = host_services_files(ctx->services);
         HostOperationOwner owner = host_file_owner(ctx);
@@ -2099,7 +2131,7 @@ static bool host_stop_stream_feature(void *data, uint32_t feature, uint64_t id) 
             stopped = true;
             continue;
         }
-        if (host_file_feature_kind(op->feature) && ctx->file_ops[i].id == op->id) {
+        if (host_file_feature_kind(op->feature) && ctx->file_ops[i].id == op->id && !ctx->file_ops[i].clipboard) {
             md_feature_queue_cancel(&ctx->writer.feature, op->id);
             op->service_error = MD_MCP_CANCELLED;
             HostOperationOwner owner = host_file_owner(ctx);
@@ -2166,7 +2198,7 @@ static void host_handle_feature(HostCtx *ctx, const MdPacketHeader *hdr, const u
                        result == MD_FEATURE_DISPATCH || result == MD_FEATURE_CANCELLED)) {
             /* The PTY slot owns status across both transports and cleanup. */
             if (ctx->services && frame.feature != MD_WIRE_SHELL && result == MD_FEATURE_DISPATCH &&
-                frame.kind == MD_FEATURE_START && op) {
+                frame.kind == MD_FEATURE_START && op && !host_clipboard_start_json(frame.feature, json)) {
                 uint32_t feature = md_feature_grant(frame.feature);
                 op->local_activity = ++ctx->next_feature_activity | (UINT64_C(1) << 63);
                 host_services_op_started(ctx->services,feature,op->local_activity,
@@ -3840,7 +3872,8 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
     if (host_pty_ready(services.pty.instance)) offered_features |= MD_FEATURE_SHELL;
 #endif
     const uint32_t file_bits = MD_FEATURE_FILES_READ | MD_FEATURE_FILES_WRITE;
-    offered_features = (offered_features & ~file_bits) | host_files_ready(host_services_files(&services));
+    offered_features = (offered_features & ~file_bits) | host_files_viewer_ready(
+        host_services_files(&services), md_clipboard_backend() && (clipboard_policy & MD_CLIPBOARD_SEND));
     for (uint32_t bit = MD_FEATURE_FILES_READ; bit <= MD_FEATURE_FILES_WRITE; bit <<= 1)
         if (offered_features & bit) host_services_status_arm(&services, bit);
     md_host_access_set_features(&access, offered_features);
@@ -4491,7 +4524,11 @@ start_listener:
                 md_clipboard_poll(ctx.clipboard,&clipboard_text,&clipboard_size) : 0;
             if (clipboard_result==1) {
                 pthread_mutex_lock(&ctx.client_mu);
-                host_enqueue_control(&ctx, MD_PKT_CLIPBOARD, MD_CAP_CLIPBOARD, clipboard_text, clipboard_size);
+                /* Mixed native offers may also advertise plain text. Do not
+                 * replace the viewer's clipboard mid-file-offer with that flavor. */
+                if (!ctx.clipboard_files.watch || (!ctx.clipboard_files.pending.count &&
+                    !ctx.clipboard_files.pinning && !ctx.clipboard_files.offer[0]))
+                    host_enqueue_control(&ctx, MD_PKT_CLIPBOARD, MD_CAP_CLIPBOARD, clipboard_text, clipboard_size);
                 pthread_mutex_unlock(&ctx.client_mu); free(clipboard_text);
             } else if (clipboard_result<0) fprintf(stderr,"host: clipboard read rejected (size, UTF-8 or platform unavailable)\n");
             char *tree = NULL;

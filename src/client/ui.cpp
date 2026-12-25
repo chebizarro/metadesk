@@ -401,7 +401,7 @@ void md_overlay_render(MdOverlay *o, const MdOverlayStats *stats) {
         }
     }
 #endif
-    if (stats->connected && (stats->file_read || stats->file_write || stats->file_busy)) {
+    if (stats->connected && (stats->file_read || stats->file_write || stats->file_busy || stats->file_status)) {
         if (stats->file_status) ImGui::TextUnformatted(stats->file_status);
         if (stats->file_busy) {
             ImGui::ProgressBar(stats->file_size ? (float)stats->file_done / stats->file_size : 0.0f);

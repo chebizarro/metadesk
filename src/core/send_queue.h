@@ -44,6 +44,7 @@ bool md_feature_queue_reserve(MdSendQueue *queue, uint64_t id);
 void md_feature_queue_release(MdSendQueue *queue, uint64_t id);
 bool md_feature_queue_push(MdSendQueue *queue, const MdFeatureFrame *frame,
     MdFeatureSender sender, uint32_t epoch, MdFeatureSendClass send_class, uint64_t now_ns);
+void md_feature_queue_require(MdSendQueue *, uint64_t operation_id, uint32_t caps);
 void md_feature_queue_cancel(MdSendQueue *queue, uint64_t operation_id);
 /* Purge queued packets for a still-admitted operation. Reclaim a queued
  * non-refusal terminal's backing buffer for an allocation-free replacement. */

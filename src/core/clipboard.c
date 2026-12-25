@@ -2,7 +2,7 @@
 #include "session.h"
 #include <stdlib.h>
 #include <string.h>
-struct MdClipboard { const MdClipboardBackend *backend; void *ctx; uint8_t directions; bool seen; uint64_t revision; char *received; size_t received_size; };
+struct MdClipboard { const MdClipboardBackend *backend; void *ctx; uint8_t directions; bool seen; uint64_t revision; char *received; size_t received_size; MdClipboardFiles received_files; };
 uint8_t md_clipboard_reverse(uint8_t d) { return ((d&1u)<<1)|((d&2u)>>1); }
 int md_clipboard_directions_parse(const char *s) {
     if (!s) return -1;
@@ -71,7 +71,70 @@ int md_clipboard_receive(MdClipboard *c,const uint8_t *text,size_t size) {
     free(c->received); c->received=copy; c->received_size=size;
     c->seen=false; return 0;
 }
-void md_clipboard_destroy(MdClipboard *c) { if (c) free(c->received); free(c); }
+void md_clipboard_files_clear(MdClipboardFiles *files) {
+    if (!files) return;
+    for (size_t i = 0; i < MD_CLIPBOARD_MAX_FILES; ++i) free(files->paths[i]);
+    *files = (MdClipboardFiles){0};
+}
+
+MdClipboardFilesResult md_clipboard_read_files(MdClipboard *c, MdClipboardFiles *out) {
+    if (!out) return MD_CLIPBOARD_FILES_ERROR;
+    *out = (MdClipboardFiles){0};
+    if (!c || !(c->directions & MD_CLIPBOARD_SEND) || !c->backend->read_files)
+        return MD_CLIPBOARD_FILES_UNAVAILABLE;
+    MdClipboardFilesResult result = c->backend->read_files(c->ctx, out);
+    if (result != MD_CLIPBOARD_FILES_OK) md_clipboard_files_clear(out);
+    return result;
+}
+
+MdClipboardFilesResult md_clipboard_write_files(MdClipboard *c, const MdClipboardFiles *files) {
+    if (!c || !(c->directions & MD_CLIPBOARD_RECEIVE) || !c->backend->write_files)
+        return MD_CLIPBOARD_FILES_UNAVAILABLE;
+    if (!files || !files->count) return MD_CLIPBOARD_FILES_EMPTY;
+    if (files->count > MD_CLIPBOARD_MAX_FILES) return MD_CLIPBOARD_FILES_TOO_MANY;
+    for (size_t i = 0; i < files->count; ++i) {
+        const char *path = files->paths[i];
+        if (!path) return MD_CLIPBOARD_FILES_ERROR;
+        size_t n = strnlen(path, MD_CLIPBOARD_MAX_LOCAL_PATH + 1);
+        if (!n || n > MD_CLIPBOARD_MAX_LOCAL_PATH ||
+            !md_clipboard_text_valid((const uint8_t *)path, n))
+            return MD_CLIPBOARD_FILES_ERROR;
+    }
+    MdClipboardFiles copy = {0};
+    for (size_t i = 0; i < files->count; ++i) {
+        char *path = strdup(files->paths[i]);
+        if (!path) { md_clipboard_files_clear(&copy); return MD_CLIPBOARD_FILES_ERROR; }
+        copy.paths[copy.count++] = path;
+    }
+    MdClipboardFilesResult result = c->backend->write_files(c->ctx, files);
+    if (result == MD_CLIPBOARD_FILES_OK) {
+        md_clipboard_files_clear(&c->received_files);
+        c->received_files = copy;
+    } else md_clipboard_files_clear(&copy);
+    return result;
+}
+
+bool md_clipboard_file_direction(MdClipboard *c, uint8_t direction) {
+    return c && (c->directions & direction) &&
+        (direction == MD_CLIPBOARD_SEND ? c->backend->read_files != NULL :
+         direction == MD_CLIPBOARD_RECEIVE && c->backend->write_files != NULL);
+}
+
+bool md_clipboard_revision(MdClipboard *c, uint64_t *revision) {
+    return c && !c->backend->revision(c->ctx, revision);
+}
+
+bool md_clipboard_files_echo(MdClipboard *c, const MdClipboardFiles *files) {
+    if (!c || !files->count || c->received_files.count != files->count) return false;
+    for (size_t i = 0; i < files->count; ++i)
+        if (strcmp(files->paths[i], c->received_files.paths[i])) return false;
+    return true;
+}
+
+void md_clipboard_destroy(MdClipboard *c) {
+    if (c) { free(c->received); md_clipboard_files_clear(&c->received_files); }
+    free(c);
+}
 #ifdef __linux__
 const MdClipboardBackend *md_clipboard_backend(void) { return NULL; }
 const char *md_clipboard_unavailable_reason(void) { return "text clipboard unsupported: Linux Wayland/X11 clipboard backend is not available in this build"; }

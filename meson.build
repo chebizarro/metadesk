@@ -837,6 +837,7 @@ if host_os == 'darwin'
   core_sources += files('src/core/clipboard_macos.m', 'src/core/managed_launch_spawn_macos.c')
 elif host_os == 'windows'
   core_sources += files('src/core/clipboard_windows.c')
+  core_deps += cc.find_library('shell32', required : true)
 endif
 core_sources += platform_hal_sources
 
@@ -1192,6 +1193,7 @@ if enable_client
     ]
   endif
   client_sources = files(
+    'src/client/clipboard_files.c',
     'src/client/file_actions.c',
     'src/client/file_picker.c',
     file_picker,
@@ -1259,7 +1261,7 @@ if enable_client
   endif
   test_client_session = executable('test_client_session',
     files('tests/test_client_session.c', 'src/client/viewer_input.c', 'src/client/rates.c',
-          'src/client/viewer_screenshot.c', 'src/client/file_actions.c',
+          'src/client/viewer_screenshot.c', 'src/client/file_actions.c', 'src/client/clipboard_files.c',
           'src/client/file_picker.c', file_picker,
           'src/client/render.c', 'src/client/ui.cpp') + client_audio_sources + terminal_sources,
     c_args : client_audio_args + terminal_args, cpp_args : terminal_args,
@@ -1733,6 +1735,9 @@ if dep_png.found()
   host_binding_sources += files('src/client/viewer_screenshot.c')
 endif
 host_binding_deps = [dep_metadesk] + dep_oh_fetch + screenshot_host_deps
+if host_os != 'windows'
+  host_binding_sources += files('src/client/clipboard_files.c', 'src/client/file_actions.c')
+endif
 host_binding_args = screenshot_host_args
 if audio_found
   host_binding_sources += audio_sources
@@ -1742,6 +1747,9 @@ endif
 test_host_binding = executable('test_host_binding', host_binding_sources,
   c_args : host_binding_args + ['-DHOST_FILES_TEST'], dependencies : host_binding_deps)
 test('host_binding', test_host_binding, timeout : 30)
+if host_os != 'windows'
+  test('clipboard files real stream loopback', test_host_binding, args : ['--clipboard-files'], timeout : 30)
+endif
 if host_os != 'windows'
   test_host_announcement = executable('test_host_announcement', 'tests/test_host_announcement.c',
     dependencies : [dep_metadesk])

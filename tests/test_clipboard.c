@@ -8,7 +8,7 @@ typedef struct { unsigned reads,writes,revisions; uint64_t seq; char text[128]; 
 static int revision(void *ctx,uint64_t *out) { Fake *f=ctx; f->revisions++; *out=f->seq; return 0; }
 static int read_text(void *ctx,char **out,size_t *n) { Fake *f=ctx; f->reads++; *out=strdup(f->text); *n=strlen(f->text); return 0; }
 static int write_text(void *ctx,const uint8_t *text,size_t n) { Fake *f=ctx; f->writes++; MD_CHECK(n<sizeof(f->text)); memcpy(f->text,text,n); f->text[n]=0; f->seq++; return 0; }
-static const MdClipboardBackend backend={revision,read_text,write_text};
+static const MdClipboardBackend backend={.revision=revision,.read=read_text,.write=write_text};
 static void gates(void) {
     Fake f={.text="local"}; char *text=NULL; size_t n=0;
     MdClipboard *c=md_clipboard_create_with_backend(MD_CAP_VIDEO,3,&backend,&f);
@@ -33,6 +33,40 @@ static void gates(void) {
     c=md_clipboard_create_with_backend(MD_CAP_CLIPBOARD,MD_CLIPBOARD_SEND,&backend,&f);
     MD_CHECK(md_clipboard_receive(c,(uint8_t*)"x",1)<0 && f.writes==writes); md_clipboard_destroy(c);
 }
+static MdClipboardFilesResult fake_read_files(void *ctx, MdClipboardFiles *out) {
+    Fake *f = ctx;
+    ++f->reads;
+    out->paths[0] = strdup("/file");
+    out->count = 1;
+    return MD_CLIPBOARD_FILES_TOO_MANY; /* A backend rejected after reading one entry. */
+}
+static MdClipboardFilesResult fake_write_files(void *ctx, const MdClipboardFiles *files) {
+    Fake *f = ctx;
+    ++f->writes;
+    return files->count == 1 ? MD_CLIPBOARD_FILES_OK : MD_CLIPBOARD_FILES_ERROR;
+}
+static void file_gates(void) {
+    MdClipboardBackend b = backend;
+    b.read_files = fake_read_files;
+    b.write_files = fake_write_files;
+    Fake f = {0};
+    MdClipboardFiles files = {.count = 1, .paths = {"/file"}}, out;
+    MdClipboard *c = md_clipboard_create_with_backend(MD_CAP_VIDEO, MD_CLIPBOARD_BOTH, &b, &f);
+    MD_CHECK(!c && md_clipboard_read_files(c, &out) == MD_CLIPBOARD_FILES_UNAVAILABLE);
+    c = md_clipboard_create_with_backend(MD_CAP_CLIPBOARD, MD_CLIPBOARD_SEND, &b, &f);
+    MD_CHECK(md_clipboard_read_files(c, &out) == MD_CLIPBOARD_FILES_TOO_MANY);
+    MD_CHECK(f.reads == 1 && out.count == 0 && out.paths[0] == NULL);
+    MD_CHECK(md_clipboard_write_files(c, &files) == MD_CLIPBOARD_FILES_UNAVAILABLE && !f.writes);
+    md_clipboard_destroy(c);
+    c = md_clipboard_create_with_backend(MD_CAP_CLIPBOARD, MD_CLIPBOARD_RECEIVE, &b, &f);
+    MD_CHECK(md_clipboard_read_files(c, &out) == MD_CLIPBOARD_FILES_UNAVAILABLE && f.reads == 1);
+    MD_CHECK(md_clipboard_write_files(c, &files) == MD_CLIPBOARD_FILES_OK && f.writes == 1);
+    files.paths[0] = "\xc0";
+    MD_CHECK(md_clipboard_write_files(c, &files) == MD_CLIPBOARD_FILES_ERROR && f.writes == 1);
+    files.count = MD_CLIPBOARD_MAX_FILES + 1;
+    MD_CHECK(md_clipboard_write_files(c, &files) == MD_CLIPBOARD_FILES_TOO_MANY && f.writes == 1);
+    md_clipboard_destroy(c);
+}
 static void protocol(void) {
     uint32_t caps=0;
     MD_CHECK(!md_nostr_parse_caps("video,clipboard",&caps) && caps==(MD_CAP_VIDEO|MD_CAP_CLIPBOARD));
@@ -50,4 +84,4 @@ static void protocol(void) {
     uint8_t *max=malloc(MD_CLIPBOARD_MAX_UTF8); memset(max,'x',MD_CLIPBOARD_MAX_UTF8);
     MD_CHECK(md_clipboard_text_valid(max,MD_CLIPBOARD_MAX_UTF8)); free(max);
 }
-int main(void) { gates(); protocol(); return md_test_report(); }
+int main(void) { gates(); file_gates(); protocol(); return md_test_report(); }

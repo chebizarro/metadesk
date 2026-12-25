@@ -125,8 +125,34 @@ static void offset_transitions(void) {
     MD_CHECK(!md_feature_data(&flow, false, UINT64_MAX, 1));
 }
 
+static void clipboard_stays_within_feature_envelope(void) {
+    static const char watch[] = "{\"op\":\"clipboard_watch\"}";
+    uint8_t wire[MD_FEATURE_PAYLOAD_MAX], json_cap[MD_FEATURE_JSON_MAX + 1] = {0};
+    MdFeatureOperations ops = {0};
+    MdFeatureOperation *op = NULL;
+    uint32_t grant = MD_FEATURE_FILES_READ;
+    MdFeatureFrame f = {.feature = MD_WIRE_FILES_READ, .kind = MD_FEATURE_START,
+        .operation_id = 2, .body = (const uint8_t *)watch, .body_len = sizeof(watch)-1};
+    MD_CHECK(md_feature_admit(&ops, &f, MD_FEATURE_HOST, grant, grant, &op) == MD_FEATURE_CLOSE);
+    MD_CHECK(md_feature_admit(&ops, &f, MD_FEATURE_VIEWER, grant, grant, &op) == MD_FEATURE_DISPATCH);
+    md_feature_retire(op);
+    MD_CHECK(md_feature_admit(&ops, &f, MD_FEATURE_VIEWER, grant, grant, &op) == MD_FEATURE_CLOSE);
+    f.operation_id = 1;
+    MD_CHECK(md_feature_admit(&ops, &f, MD_FEATURE_VIEWER, grant, grant, &op) == MD_FEATURE_CLOSE);
+    f.body = json_cap;
+    for (MdFeatureKind kind = MD_FEATURE_START; kind <= MD_FEATURE_COMMAND; ++kind) {
+        f.kind = kind;
+        f.body_len = MD_FEATURE_JSON_MAX;
+        MD_CHECK(md_feature_encode(&f, wire, sizeof(wire)) == MD_FEATURE_HEADER_SIZE + MD_FEATURE_JSON_MAX);
+        ++f.body_len;
+        MD_CHECK(!md_feature_encode(&f, wire, sizeof(wire)));
+    }
+    md_feature_operations_clear(&ops);
+}
+
 int main(void) {
     envelope_table();
+    clipboard_stays_within_feature_envelope();
     command_table();
     offset_transitions();
     return md_test_report();

@@ -73,9 +73,11 @@ static bool attended_seen(MdHostAccess *a, const char *peer, const char *id,
 static bool slot_valid(MdHostAccess *, const char *);
 
 static void project_binding_features(MdHostAccess *a) {
-    if (a->binding_features)
-        a->binding_features(a->binding_features_data,
-            slot_valid(a, a->binding_features_id) ? a->view.active.features : 0);
+    if (a->binding_features) {
+        bool valid = slot_valid(a, a->binding_features_id);
+        a->binding_features(a->binding_features_data, valid ? a->view.active.features : 0,
+                            valid ? a->view.active.granted : 0);
+    }
 }
 
 static void changed(MdHostAccess *a) {
@@ -86,7 +88,7 @@ static void changed(MdHostAccess *a) {
         a->observers[i].notify(a->observers[i].data);
 }
 bool md_host_access_watch_binding_features(MdHostAccess *a, const char *id,
-                                            void (*project)(void *, uint32_t), void *data) {
+                                            void (*project)(void *, uint32_t, uint32_t), void *data) {
     pthread_mutex_lock(&a->mu);
     bool ok = !a->binding_features && a->view.session_id[0] && slot_valid(a,id);
     if (ok) {
@@ -102,7 +104,7 @@ bool md_host_access_watch_binding_features(MdHostAccess *a, const char *id,
 void md_host_access_unwatch_binding_features(MdHostAccess *a, void *data) {
     pthread_mutex_lock(&a->mu);
     if (a->binding_features && a->binding_features_data == data) {
-        a->binding_features(data,0);
+        a->binding_features(data,0,0);
         a->binding_features = NULL;
         a->binding_features_data = NULL;
     }

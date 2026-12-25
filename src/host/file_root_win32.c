@@ -22,6 +22,7 @@ typedef NTSTATUS (NTAPI *SetInformation)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG,
 typedef ULONG (NTAPI *StatusError)(NTSTATUS);
 
 struct FileRoot {
+    bool clipboard;
     CreateRelative create;
     SetInformation set_info;
     StatusError error;
@@ -167,11 +168,11 @@ static bool utf16(const char *path, wchar_t *out, int cap) {
     return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, out, cap) != 0;
 }
 
-FileRoot *file_root_pin(const char *path, HostFileDirection direction) {
+static FileRoot *pin_root(const char *path, HostFileDirection direction, bool clipboard) {
     wchar_t copy[MD_POLICY_PATH_MAX];
     if (!utf16(path, copy, MD_POLICY_PATH_MAX) ||
         !((copy[0] >= L'A' && copy[0] <= L'Z') || (copy[0] >= L'a' && copy[0] <= L'z')) ||
-        copy[1] != L':' || copy[2] != L'/' || !copy[3]) return NULL;
+        copy[1] != L':' || copy[2] != L'/' || (!copy[3] && !clipboard)) return NULL;
     wchar_t drive[] = {copy[0], L':', L'\\', 0};
     if (GetDriveTypeW(drive) != DRIVE_FIXED) return NULL;
     size_t capacity = 2;
@@ -180,6 +181,7 @@ FileRoot *file_root_pin(const char *path, HostFileDirection direction) {
     FileRoot *r = calloc(1, sizeof(*r));
     if (!r) return NULL;
     r->write = direction == HOST_FILE_WRITE;
+    r->clipboard = clipboard;
     HMODULE nt = GetModuleHandleW(L"ntdll.dll");
     r->create = (CreateRelative)GetProcAddress(nt, "NtCreateFile");
     r->set_info = (SetInformation)GetProcAddress(nt, "NtSetInformationFile");
@@ -202,10 +204,10 @@ FileRoot *file_root_pin(const char *path, HostFileDirection direction) {
         wcscmp(fs, L"NTFS") || len < 13 || len >= 128 ||
         wcsncmp(volume, L"\\\\?\\Volume{", 11) || wcscmp(volume + len - 2, L"}\\")) goto fail;
 
-    for (wchar_t *part = copy + 3;;) {
+    for (wchar_t *part = copy + 3; copy[3];) {
         wchar_t *slash = wcschr(part, L'/');
         if (slash) *slash = 0;
-        h = open_dir(r, h, part, !slash);
+        h = open_dir(r, h, part, !clipboard && !slash);
         if (h == INVALID_HANDLE_VALUE) goto fail;
         size_t i = r->count++;
         r->dirs[i] = h;
@@ -214,12 +216,19 @@ FileRoot *file_root_pin(const char *path, HostFileDirection direction) {
         if (!slash) break;
         part = slash + 1;
     }
-    if (!controlled(r, h, false)) goto fail;
+    if (!clipboard && !controlled(r, h, false)) goto fail;
     atomic_init(&r->enabled, true);
     return r;
 fail:
     file_root_close(r);
     return NULL;
+}
+
+FileRoot *file_root_pin(const char *path, HostFileDirection direction) {
+    return pin_root(path, direction, false);
+}
+FileRoot *file_root_pin_clipboard(const char *path) {
+    return pin_root(path, HOST_FILE_READ, true);
 }
 
 void file_root_close(FileRoot *r) {
@@ -241,7 +250,7 @@ static bool root_current(FileRoot *r) {
     BY_HANDLE_FILE_INFORMATION id;
     for (size_t i = 0; i < r->count; ++i)
         if (!info(r->dirs[i], &id, true) || !same(&id, &r->ids[i])) goto lost;
-    if (controlled(r, r->dirs[r->count - 1], false)) return true;
+    if (r->clipboard || controlled(r, r->dirs[r->count - 1], false)) return true;
 lost:
     atomic_store(&r->enabled, false);
     return false;
@@ -474,6 +483,14 @@ MdMcpCode file_root_prepare(FileTransfer *f) {
     BY_HANDLE_FILE_INFORMATION id;
     return parent_current(f) && on_root(f->root, f->file, &id, false) &&
         controlled(f->root, f->file, true) ? MD_MCP_OK : MD_MCP_SOURCE_LOST;
+}
+
+MdMcpCode file_root_preflight(FileTransfer *f) {
+    if (!parent_current(f)) return MD_MCP_SOURCE_LOST;
+    HANDLE found = relative(f->root, parent(f), f->leaf, FILE_READ_ATTRIBUTES,
+        DIR_SHARE | FILE_SHARE_DELETE, FILE_OPEN, 0, NULL);
+    if (found != INVALID_HANDLE_VALUE) { CloseHandle(found); return MD_MCP_NAME_EXISTS; }
+    return missing(GetLastError()) ? MD_MCP_OK : MD_MCP_IO_ERROR;
 }
 
 MdMcpCode file_root_publish(FileTransfer *f) {
