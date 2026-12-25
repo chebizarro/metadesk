@@ -28,6 +28,7 @@
  * Plain streams never take ssl_mu.
  */
 #include "stream.h"
+#include "feature_wire.h"
 #include "md_time.h"
 #include "md_socket.h"
 
@@ -1143,6 +1144,7 @@ static int send_packet(MdStream *s, uint8_t type, uint32_t seq,
     if (!s || !RLX_LOAD(s->connected) || (payload_len && !payload) ||
         payload_len>MD_STREAM_MAX_PAYLOAD ||
         (type==MD_PKT_CLIPBOARD && payload_len>MD_CLIPBOARD_MAX_UTF8) ||
+        (type==MD_PKT_FEATURE && payload_len>MD_FEATURE_PAYLOAD_MAX) ||
         ((type==MD_PKT_SESSION_CONTROL || type==MD_PKT_SESSION_STATE) && payload_len>MD_SESSION_JSON_MAX))
         return -1;
 
@@ -1304,6 +1306,9 @@ static bool liveness_packet(const MdPacketHeader *hdr) {
     case MD_PKT_SESSION_CONTROL:
     case MD_PKT_SESSION_STATE:
         return hdr->payload_len != 0;
+    case MD_PKT_FEATURE:
+        /* Neither complete nor partial feature payloads replace keepalives. */
+        return false;
     default:
         return false;
     }
@@ -1325,6 +1330,7 @@ int md_stream_recv(MdStream *s, MdPacketHeader *hdr,
                                   sizeof(s->recv_header_buf)) < 0 ||
             s->recv_header.payload_len > MD_STREAM_MAX_PAYLOAD ||
             (s->recv_header.type==MD_PKT_CLIPBOARD && s->recv_header.payload_len>MD_CLIPBOARD_MAX_UTF8) ||
+            (s->recv_header.type==MD_PKT_FEATURE && s->recv_header.payload_len>MD_FEATURE_PAYLOAD_MAX) ||
             ((s->recv_header.type==MD_PKT_SESSION_CONTROL || s->recv_header.type==MD_PKT_SESSION_STATE) &&
              s->recv_header.payload_len>MD_SESSION_JSON_MAX)) {
             ret = -1;

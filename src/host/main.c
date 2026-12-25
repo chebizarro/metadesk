@@ -26,6 +26,7 @@
 #include "capability_policy.h"
 #include "packet.h"
 #include "stream.h"
+#include "send_queue.h"
 #include "agent.h"
 #include "fips_addr.h"
 #include "fips_control.h"
@@ -74,22 +75,14 @@ typedef struct {
 
 enum { HOST_CONTROL_PACKETS = 32, HOST_VIDEO_PACKETS = 3 };
 
-typedef struct {
-    uint8_t *data;
-    size_t len;
-    uint8_t type;
-    uint32_t required_caps, epoch, geometry;
-} HostSendPacket;
-
-typedef struct {
-    HostSendPacket *slots;
-    unsigned capacity, head, count;
-    size_t bytes;
-} HostSendQueue;
+typedef MdSendPacket HostSendPacket;
+typedef MdSendQueue HostSendQueue;
 
 typedef struct {
     HostSendPacket control_slots[HOST_CONTROL_PACKETS], video_slots[HOST_VIDEO_PACKETS];
-    HostSendQueue control, video;
+    HostSendPacket feature_slots[MD_FEATURE_QUEUE_SLOTS];
+    HostSendQueue control, video, feature;
+    MdFeatureFileBucket files; /* both directions, client_mu */
     MdStream *stream; /* writer may own a terminal-only stream, not published to producers */
     pthread_cond_t ready;
     pthread_t thread;
@@ -116,6 +109,7 @@ typedef struct {
     pthread_mutex_t desktop_access_mu; /* never acquired under client_mu or access->mu */
     pthread_mutex_t input_mu;   /* serialize native actions with input retargeting */
     HostWriter    writer;       /* owned/joined by the serve loop */
+    MdFeatureOperations feature_ops; /* ingress owner */
     MdAgent      *agent;
     MdInput      *input;        /* raw human input injection (MD_PKT_INPUT) */
 #ifdef MD_HAVE_PORTAL_INPUT
@@ -195,18 +189,6 @@ typedef struct {
 static void host_request_initial_frame(HostCtx *ctx);
 static void host_release_input(HostCtx *ctx);
 
-static HostSendPacket host_queue_pop(HostSendQueue *q) {
-    HostSendPacket pkt = q->slots[q->head];
-    q->head = (q->head + 1) % q->capacity;
-    q->count--;
-    q->bytes -= pkt.len;
-    return pkt;
-}
-
-static void host_queue_clear(HostSendQueue *q) {
-    while (q->count) free(host_queue_pop(q).data);
-}
-
 static bool host_policy_permit(HostCtx *ctx, uint32_t required) {
     return host_running() && (!ctx->access ||
         md_host_access_permit(ctx->access, ctx->pending_req.request_id, required));
@@ -224,14 +206,14 @@ static void host_enqueue(HostCtx *ctx, uint8_t type, uint32_t required_caps,
     HostWriter *w = &ctx->writer;
     bool video = type == MD_PKT_VIDEO_FRAME;
     uint32_t epoch = video ? (uint32_t)(tag >> 32) : ctx->control_epoch;
-    if (!w->started || !host_send_permitted(ctx, required_caps, epoch)) return;
+    if (type == MD_PKT_FEATURE || !w->started || !host_send_permitted(ctx, required_caps, epoch)) return;
     if (video && ctx->output_geometry_floor &&
         (int32_t)((uint32_t)tag - ctx->output_geometry_floor) < 0) return;
     if (len > MD_STREAM_MAX_PAYLOAD || (len && !data)) goto fail;
     HostSendQueue *q = video ? &w->video : &w->control;
     if (q->count == q->capacity || len > MD_STREAM_MAX_PAYLOAD - q->bytes) {
         if (!video) goto fail;
-        host_queue_clear(q);
+        md_send_queue_clear(q);
         if (!key && !w->awaiting_idr) host_request_initial_frame(ctx);
         w->awaiting_idr = true;
     }
@@ -261,7 +243,8 @@ static void host_enqueue_control(HostCtx *ctx, uint8_t type, uint32_t caps,
 
 static MdHostGrantUpdate host_grant_update(HostCtx *ctx) {
     return ctx->access ? md_host_access_grant_update(ctx->access, ctx->pending_req.request_id) :
-        (MdHostGrantUpdate){.grants.granted = ctx->session->capabilities};
+        (MdHostGrantUpdate){.grants = {.granted = ctx->session->capabilities,
+            .features = ctx->session->features}};
 }
 
 static void *host_write_packets(void *arg) {
@@ -290,18 +273,30 @@ static void *host_write_packets(void *arg) {
             pthread_mutex_lock(&ctx->client_mu);
             continue;
         }
-        HostSendQueue *q = w->control.count ? &w->control : &w->video;
-        if (!q->count) {
-            pthread_cond_wait(&w->ready, &ctx->client_mu);
-            continue;
+        HostSendPacket pkt;
+        uint64_t ready_ns = 0;
+        if (w->control.count) pkt = md_send_queue_pop(&w->control);
+        else {
+            md_feature_queue_prune(&w->feature, update.grants.features, ctx->control_epoch);
+            if (!md_feature_queue_take(&w->feature, w->video.count != 0, &w->files,
+                                      md_monotonic_ns(), &pkt, &ready_ns)) {
+                if (w->video.count) pkt = md_send_queue_pop(&w->video);
+                else {
+                    if (ready_ns) md_cond_timedwait_until(&w->ready, &ctx->client_mu, ready_ns);
+                    else pthread_cond_wait(&w->ready, &ctx->client_mu);
+                    continue;
+                }
+            }
         }
-        HostSendPacket pkt = host_queue_pop(q);
-        if (!host_send_permitted(ctx, pkt.required_caps, pkt.epoch)) {
+        if (!host_send_permitted(ctx, pkt.required_caps, pkt.epoch) ||
+            (pkt.type == MD_PKT_FEATURE && !(host_grant_update(ctx).grants.features &
+                md_feature_grant(pkt.feature.feature)))) {
             free(pkt.data);
             continue;
         }
         uint32_t seq = ctx->pkt_seq++;
         if (pkt.type == MD_PKT_VIDEO_FRAME) {
+            w->feature.audio_sent = w->feature.reliable_sent = false;
             /* Commit geometry with the wire sequence, before a fast peer can
              * answer this frame. A later write failure ends the transport;
              * queued/dropped frames never reach this commit point. */
@@ -327,7 +322,9 @@ static int host_start_writer(HostCtx *ctx, MdStream *client) {
     HostWriter *w = &ctx->writer;
     w->control = (HostSendQueue){.slots = w->control_slots, .capacity = HOST_CONTROL_PACKETS};
     w->video = (HostSendQueue){.slots = w->video_slots, .capacity = HOST_VIDEO_PACKETS};
-    if (pthread_cond_init(&w->ready, NULL)) return -1;
+    w->feature = (HostSendQueue){.slots = w->feature_slots, .capacity = MD_FEATURE_QUEUE_SLOTS};
+    md_feature_file_bucket_init(&w->files, md_monotonic_ns());
+    if (md_cond_init_monotonic(&w->ready)) return -1;
     pthread_mutex_lock(&ctx->client_mu);
     MdHostGrantUpdate update = host_grant_update(ctx);
     if (!host_running() || (!update.grants.granted && !update.send_end) || !md_stream_is_connected(client)) {
@@ -374,10 +371,12 @@ static void host_stop_writer(HostCtx *ctx, MdStream *client) {
     md_stream_close(client);
     if (join) {
         pthread_join(w->thread, NULL);
-        host_queue_clear(&w->control);
-        host_queue_clear(&w->video);
+        md_send_queue_clear(&w->control);
+        md_send_queue_clear(&w->video);
+        md_send_queue_clear(&w->feature);
         pthread_cond_destroy(&w->ready);
     }
+    md_feature_operations_clear(&ctx->feature_ops);
 }
 
 static uint64_t host_frame_tag(uint32_t epoch,uint64_t geometry) {
@@ -826,7 +825,7 @@ static void host_switch_output(CaptureThread *ct) {
         /* New source identity matters even for identical rects and sizes. */
         host_capture_sync_reset_output(&ctx->sync);
         ctx->output_geometry_floor = (uint32_t)host_capture_sync_frame_tag(&ctx->sync);
-        host_queue_clear(&ctx->writer.video);
+        md_send_queue_clear(&ctx->writer.video);
         if (ctx->writer.started) ctx->writer.awaiting_idr = true;
         host_request_initial_frame(ctx);
     }
@@ -1273,6 +1272,62 @@ static MdAgentTreeJob *host_send_initial_tree(HostCtx *ctx) {
 
 /* ── Handle incoming packets from client ─────────────────────── */
 
+typedef void (*HostFeatureHandler)(HostCtx *, const MdFeatureFrame *,
+                                  MdFeatureOperation *, const cJSON *);
+/* Only installed services register a handler. Authorization and availability
+ * are independent: an authorized START still gets a terminal STATE. */
+static const HostFeatureHandler host_feature_handlers[MD_WIRE_FEATURE_END] = {0};
+
+/* client_mu held; unlike control, pressure on this queue is local. */
+static bool host_enqueue_feature(HostCtx *ctx, const MdFeatureFrame *frame, uint32_t epoch,
+                                 MdFeatureSendClass send_class) {
+    HostWriter *w = &ctx->writer;
+    uint32_t bit = md_feature_grant(frame->feature);
+    if (!w->started || !ctx->client || epoch != ctx->control_epoch || !host_running() ||
+        !(ctx->session->features & host_grant_update(ctx).grants.features & bit) ||
+        !md_feature_queue_push(&w->feature, frame, MD_FEATURE_HOST, epoch,
+                               send_class, md_monotonic_ns()))
+        return false;
+    pthread_cond_signal(&w->ready);
+    return true;
+}
+
+static void host_handle_feature(HostCtx *ctx, const MdPacketHeader *hdr, const uint8_t *payload) {
+    MdFeatureFrame frame;
+    MdFeatureOperation *op;
+    cJSON *json;
+    pthread_mutex_lock(&ctx->client_mu);
+    uint32_t current = host_grant_update(ctx).grants.features;
+    uint32_t epoch = ctx->control_epoch;
+    MdFeatureAdmission result = md_feature_receive(&ctx->feature_ops, payload, hdr->payload_len,
+        MD_FEATURE_VIEWER, ctx->session->features, current, &frame, &op, &json);
+    if (result == MD_FEATURE_DISPATCH && md_feature_is_file_data(&frame) &&
+        !md_feature_file_take(&ctx->writer.files, frame.body_len, md_monotonic_ns(), NULL))
+        result = MD_FEATURE_FLOW_ERROR;
+    if (result == MD_FEATURE_CANCELLED || result == MD_FEATURE_FLOW_ERROR)
+        md_feature_queue_cancel(&ctx->writer.feature, frame.operation_id);
+    pthread_mutex_unlock(&ctx->client_mu);
+
+    if (result == MD_FEATURE_CLOSE) md_stream_close(ctx->client);
+    else if (result != MD_FEATURE_DROP) {
+        HostFeatureHandler handle = host_feature_handlers[frame.feature];
+        if (handle && (result == MD_FEATURE_DISPATCH || result == MD_FEATURE_CANCELLED))
+            handle(ctx, &frame, op, json);
+        else if (result != MD_FEATURE_CANCELLED) {
+            const char *body = result == MD_FEATURE_BUSY ? "{\"error\":\"busy\"}" :
+                result == MD_FEATURE_FLOW_ERROR ? "{\"error\":\"flow_control\"}" :
+                "{\"error\":\"unsupported\"}";
+            MdFeatureFrame state = {.feature = frame.feature, .kind = MD_FEATURE_STATE,
+                .operation_id = frame.operation_id, .body = (const uint8_t *)body, .body_len = strlen(body)};
+            pthread_mutex_lock(&ctx->client_mu);
+            host_enqueue_feature(ctx, &state, epoch, MD_SEND_TERMINAL);
+            pthread_mutex_unlock(&ctx->client_mu);
+            md_feature_retire(op);
+        }
+    }
+    cJSON_Delete(json);
+}
+
 static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
                                  const uint8_t *payload) {
     /* Only the published, proven stream can dispatch. Rebinding is always a
@@ -1294,6 +1349,9 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
      * is removed. Drop it, rather than killing an opted-in reduced session. */
     if (!host_policy_permit(ctx, needed)) return;
     switch (hdr->type) {
+    case MD_PKT_FEATURE:
+        host_handle_feature(ctx, hdr, payload);
+        break;
     case MD_PKT_CLIPBOARD:
         if (md_clipboard_receive(ctx->clipboard,payload,hdr->payload_len)) {
             fprintf(stderr,"host: clipboard update rejected (direction, size, UTF-8 or platform error)\n");

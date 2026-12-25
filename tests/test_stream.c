@@ -8,6 +8,9 @@
 #include "stream.h"
 #include "md_socket.h"
 #include "packet.h"
+#include "send_queue.h"
+#include "session.h"
+#include "md_time.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -602,6 +605,197 @@ static MdStreamServer *connect_pair(bool tls, MdStream **client, MdStream **peer
     return srv;
 }
 
+static int test_feature_outer_bound(void) {
+    MdStream *client = NULL, *peer = NULL;
+    MdStreamServer *srv = connect_pair(false, &client, &peer);
+    uint8_t wire[MD_FEATURE_PAYLOAD_MAX + 1] = {0};
+    REQUIRE(md_stream_send(client, MD_PKT_FEATURE, 0, wire, sizeof(wire)) < 0);
+    REQUIRE(md_stream_is_connected(client));
+    REQUIRE(!md_stream_send(client, MD_PKT_FEATURE, 0, wire, sizeof(wire) - 1));
+    MdPacketHeader hdr;
+    uint8_t *body = NULL;
+    REQUIRE(!md_stream_recv(peer, &hdr, &body, 1000) && hdr.payload_len == sizeof(wire) - 1);
+    free(body);
+    hdr.payload_len++;
+    /* Bypass the sender cap, and send only the header. A receiver that
+     * allocates then waits for its body times out rather than rejecting it. */
+    REQUIRE(md_packet_header_write(&hdr, wire, sizeof(wire)) == MD_PACKET_HEADER_SIZE);
+    REQUIRE(md_socket_send(md_stream_get_fd(client), wire, MD_PACKET_HEADER_SIZE, 0) == MD_PACKET_HEADER_SIZE);
+    REQUIRE(md_stream_recv(peer, &hdr, &body, 1000) < 0 && !body && !md_stream_is_connected(peer));
+    md_stream_destroy(client);
+    md_stream_destroy(peer);
+    md_stream_server_destroy(srv);
+    return 0;
+}
+
+static int test_feature_not_keepalive(void) {
+    MdStream *client = NULL, *peer = NULL;
+    MdStreamServer *srv = connect_pair(true, &client, &peer);
+    static const uint8_t feature[] = {1, 1, 6, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    REQUIRE(!md_stream_start_liveness(peer));
+    uint64_t deadline = md_now_ms() + 2 * MD_SESSION_SILENCE_MS;
+    unsigned complete = 0;
+    MdPacketHeader hdr;
+    do {
+        /* Both frames must be delivered, but neither counts as a ping. Use
+         * the receive API's timeout, not a sleep or an expiry margin. */
+        if (md_stream_send_until(client, 0x7f, 0, feature, sizeof(feature), deadline) ||
+            md_stream_send_until(client, MD_PKT_FEATURE, 1, feature, sizeof(feature), deadline)) break;
+        if (md_stream_recv(peer, &hdr, NULL, 1000)) break;
+        REQUIRE(hdr.type == 0x7f);
+        if (md_stream_recv(peer, &hdr, NULL, 1000)) break;
+        REQUIRE(hdr.type == MD_PKT_FEATURE);
+        complete++;
+        int rc = md_stream_recv(peer, &hdr, NULL, 500);
+        if (rc < 0) break;
+        REQUIRE(rc == 1);
+    } while ((uint64_t)md_now_ms() < deadline);
+    REQUIRE(complete && md_stream_silence_expired(peer));
+    md_stream_destroy(client);
+    md_stream_destroy(peer);
+    md_stream_server_destroy(srv);
+    return 0;
+}
+
+static int test_feature_blocked_receiver(void) {
+    MdStream *client = NULL, *peer = NULL;
+    MdStreamServer *srv = connect_pair(true, &client, &peer);
+    int small = 32768;
+    REQUIRE(!md_socket_setopt(md_stream_get_fd(client), SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)));
+    REQUIRE(!md_socket_setopt(md_stream_get_fd(peer), SOL_SOCKET, SO_RCVBUF, &small, sizeof(small)));
+    static const uint8_t body[MD_FEATURE_DATA_MAX] = {0};
+    uint8_t wire[MD_FEATURE_PAYLOAD_MAX];
+    MdFeatureFrame f = {.feature = MD_WIRE_FILES_WRITE, .kind = MD_FEATURE_DATA,
+        .operation_id = 1, .body = body, .body_len = sizeof(body)};
+    /* Keep the receiver blocked deliberately; the TCP writer, not feature
+     * queue pressure, eventually hits its unchanged write deadline. */
+    uint64_t deadline = md_now_ms() + 200;
+    int rc = 0;
+    for (uint32_t seq = 0; seq < 1024 && !rc; seq++) {
+        f.position = (uint64_t)seq * sizeof(body);
+        REQUIRE(md_feature_encode(&f, wire, sizeof(wire)) == sizeof(wire));
+        rc = md_stream_send_until(client, MD_PKT_FEATURE, seq, wire, sizeof(wire), deadline);
+    }
+    REQUIRE(rc < 0 && !md_stream_is_connected(client));
+    md_stream_destroy(client);
+    md_stream_destroy(peer);
+    md_stream_server_destroy(srv);
+    return 0;
+}
+
+static int test_feature_admission(void) {
+    MdFeatureOperations ops = {0};
+    MdFeatureOperation *op = NULL;
+    const uint32_t bit = MD_FEATURE_SHELL;
+    MdFeatureFrame f = {.feature = MD_WIRE_SHELL, .kind = MD_FEATURE_START,
+        .operation_id = 5, .body = (const uint8_t *)"{}", .body_len = 2};
+    REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_VIEWER, 0, bit, &op) == MD_FEATURE_CLOSE);
+    REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_VIEWER, bit, 0, &op) == MD_FEATURE_DROP);
+    REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_HOST, bit, bit, &op) == MD_FEATURE_CLOSE);
+    REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_VIEWER, bit, bit, &op) == MD_FEATURE_DISPATCH && op);
+    MdFeatureOperation *active = op;
+    REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_VIEWER, bit, bit, &op) == MD_FEATURE_CLOSE);
+    f.kind = MD_FEATURE_CREDIT; f.body_len = 0; f.value = MD_FEATURE_BYTE_WINDOW;
+    REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_VIEWER, bit, bit, &op) == MD_FEATURE_DISPATCH);
+    REQUIRE(active->flow[MD_FEATURE_HOST].cap == MD_FEATURE_BYTE_WINDOW && !active->flow[MD_FEATURE_VIEWER].cap);
+    REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_VIEWER, bit, bit, &op) == MD_FEATURE_DROP);
+    f.kind = MD_FEATURE_DATA; f.body_len = 2; f.value = 0;
+    REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_HOST, bit, bit, &op) == MD_FEATURE_FLOW_ERROR);
+    active->opened = true;
+    REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_HOST, bit, bit, &op) == MD_FEATURE_DISPATCH);
+    REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_HOST, bit, bit, &op) == MD_FEATURE_FLOW_ERROR);
+    REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_VIEWER, bit, bit, &op) == MD_FEATURE_FLOW_ERROR);
+    f.kind = MD_FEATURE_CANCEL; f.body_len = 0;
+    REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_VIEWER, bit, 0, &op) == MD_FEATURE_DROP && active->id == 5);
+    REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_VIEWER, bit, bit, &op) == MD_FEATURE_CANCELLED && !active->id);
+    REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_VIEWER, bit, bit, &op) == MD_FEATURE_DROP);
+    f.operation_id = 4;
+    REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_VIEWER, bit, bit, &op) == MD_FEATURE_CLOSE);
+    f.operation_id = 5; f.feature = MD_WIRE_SCREENSHOT;
+    REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_VIEWER, MD_FEATURE_ALL, MD_FEATURE_ALL, &op) == MD_FEATURE_CLOSE);
+    md_feature_operations_clear(&ops);
+    REQUIRE(md_feature_stall_deadline(MD_WIRE_SHELL, 123) == UINT64_C(10000000123));
+    REQUIRE(md_feature_stall_deadline(MD_WIRE_FILES_READ, 123) == UINT64_C(30000000123));
+    REQUIRE(md_feature_stall_deadline(MD_WIRE_AUDIO_LIVE, 123) == 0);
+    return 0;
+}
+
+static int test_feature_queue(void) {
+    MdSendPacket slots[MD_FEATURE_QUEUE_SLOTS];
+    MdSendQueue q = {.slots = slots, .capacity = MD_FEATURE_QUEUE_SLOTS};
+    MdFeatureFileBucket files;
+    const uint64_t now = 700;
+    uint64_t at;
+    md_feature_file_bucket_init(&files, now);
+    uint8_t bytes[MD_FEATURE_DATA_MAX] = {0};
+    MdFeatureFrame audio = {.feature = MD_WIRE_AUDIO_LIVE, .kind = MD_FEATURE_DATA,
+        .operation_id = 2, .body = bytes, .body_len = 9};
+    for (uint64_t i = 0; i < 10; i++) {
+        audio.position = i;
+        REQUIRE(md_feature_queue_push(&q, &audio, MD_FEATURE_HOST, 0, MD_SEND_PROGRESS, now));
+    }
+    REQUIRE(q.count == MD_FEATURE_AUDIO_WINDOW);
+    MdFeatureFrame a = {.feature = MD_WIRE_FILES_READ, .kind = MD_FEATURE_DATA,
+        .operation_id = 3, .body = bytes, .body_len = sizeof(bytes)};
+    REQUIRE(md_feature_queue_push(&q, &a, MD_FEATURE_HOST, 0, MD_SEND_PROGRESS, now));
+    REQUIRE(!md_feature_queue_push(&q, &a, MD_FEATURE_HOST, 0, MD_SEND_PROGRESS, now));
+    MdFeatureFrame b = a;
+    b.operation_id = 4; b.feature = MD_WIRE_SHELL;
+    REQUIRE(md_feature_queue_push(&q, &b, MD_FEATURE_HOST, 0, MD_SEND_PROGRESS, now));
+    MdSendPacket p;
+    REQUIRE(md_feature_queue_take(&q, true, &files, now, &p, &at));
+    REQUIRE(p.feature.operation_id == 2 && p.feature.position == 2); free(p.data);
+    REQUIRE(md_feature_queue_take(&q, true, &files, now, &p, &at));
+    REQUIRE(p.feature.operation_id == 3); free(p.data);
+    REQUIRE(!md_feature_queue_take(&q, true, &files, now, &p, &at));
+    REQUIRE(md_feature_queue_push(&q, &a, MD_FEATURE_HOST, 0, MD_SEND_PROGRESS, now));
+    /* Idle video: continue round robin from op 3, including when op 3
+     * immediately refills. The seven queued audio blocks have gone stale. */
+    REQUIRE(md_feature_queue_take(&q, false, &files, now + 160000000, &p, &at));
+    REQUIRE(p.feature.operation_id == 4 && q.count == 1); free(p.data);
+    md_feature_queue_cancel(&q, a.operation_id);
+    REQUIRE(!q.count && !q.bytes);
+
+    MdFeatureFrame state = {.feature = MD_WIRE_SHELL, .kind = MD_FEATURE_STATE,
+        .operation_id = 1, .body = (const uint8_t *)"{}", .body_len = 2};
+    REQUIRE(md_feature_queue_push(&q, &state, MD_FEATURE_HOST, 0, MD_SEND_ORDERED, now));
+    REQUIRE(md_feature_queue_push(&q, &state, MD_FEATURE_HOST, 0, MD_SEND_PROGRESS, now));
+    REQUIRE(md_feature_queue_push(&q, &state, MD_FEATURE_HOST, 0, MD_SEND_PROGRESS, now));
+    MdFeatureFrame credit = {.feature = MD_WIRE_SHELL, .kind = MD_FEATURE_CREDIT, .operation_id = 1};
+    REQUIRE(md_feature_queue_push(&q, &credit, MD_FEATURE_HOST, 0, MD_SEND_PROGRESS, now));
+    credit.position++;
+    REQUIRE(md_feature_queue_push(&q, &credit, MD_FEATURE_HOST, 0, MD_SEND_PROGRESS, now));
+    REQUIRE(q.count == 3);
+    REQUIRE(md_feature_queue_push(&q, &state, MD_FEATURE_HOST, 0, MD_SEND_TERMINAL, now));
+    REQUIRE(!md_feature_queue_push(&q, &state, MD_FEATURE_HOST, 0, MD_SEND_PROGRESS, now));
+    p = md_send_queue_pop(&q); REQUIRE(p.ordered && !p.terminal); free(p.data);
+    p = md_send_queue_pop(&q); REQUIRE(p.feature.kind == MD_FEATURE_CREDIT && p.feature.position == 1); free(p.data);
+    p = md_send_queue_pop(&q); REQUIRE(p.terminal); free(p.data);
+    REQUIRE(md_feature_queue_push(&q, &state, MD_FEATURE_HOST, 0, MD_SEND_PROGRESS, now));
+    state.operation_id++;
+    REQUIRE(md_feature_queue_push(&q, &state, MD_FEATURE_HOST, 1, MD_SEND_PROGRESS, now));
+    md_feature_queue_prune(&q, MD_FEATURE_SHELL, 1);
+    REQUIRE(q.count == 1);
+    md_feature_queue_prune(&q, 0, 1);
+    REQUIRE(!q.count && !q.bytes);
+
+    /* RX and TX charges share the host bucket. Token starvation doesn't
+     * hold up an uncharged PTY packet, even with an older file op pending. */
+    md_feature_file_bucket_init(&files, now);
+    REQUIRE(md_feature_file_take(&files, MD_FEATURE_BYTE_WINDOW, now, NULL));
+    REQUIRE(md_feature_queue_push(&q, &a, MD_FEATURE_HOST, 0, MD_SEND_PROGRESS, now));
+    REQUIRE(md_feature_queue_push(&q, &b, MD_FEATURE_HOST, 0, MD_SEND_PROGRESS, now));
+    REQUIRE(md_feature_queue_take(&q, false, &files, now, &p, &at));
+    REQUIRE(p.feature.operation_id == 4); free(p.data);
+    REQUIRE(!md_feature_queue_take(&q, false, &files, now, &p, &at));
+    REQUIRE(at == now + 31250000);
+    REQUIRE(md_feature_queue_take(&q, false, &files, at, &p, &at));
+    REQUIRE(p.feature.operation_id == 3); free(p.data);
+    REQUIRE(!q.count && !q.bytes);
+    return 0;
+}
+
 static int test_deadline_send(void) {
     printf("  test_deadline_send... ");
     MdStream *client = NULL, *peer = NULL;
@@ -1101,6 +1295,11 @@ int main(void) {
     failures += test_concurrent_send_recv_peer_close(true);
     failures += test_tls_concurrent_duplex();
     failures += test_deadline_send();
+    failures += test_feature_outer_bound();
+    failures += test_feature_not_keepalive();
+    failures += test_feature_blocked_receiver();
+    failures += test_feature_admission();
+    failures += test_feature_queue();
     failures += test_reject_without_handshake();
 #ifndef _WIN32
     failures += test_acceptor_and_adopt();
