@@ -10,6 +10,7 @@
 #define HOST_AUDIO_SOURCE_MAX_FRAMES 4096u
 
 typedef struct HostAudio HostAudio;
+struct MdMcpContext;
 
 typedef enum { HOST_AUDIO_F32, HOST_AUDIO_S16 } HostAudioSample;
 /* Only qualified mappings: mono (duplicated) or stereo in FL, FR order. */
@@ -58,9 +59,16 @@ typedef enum {
     HOST_AUDIO_ERROR,
 } HostAudioResult;
 
+/* HostServices startup (allocates the slot, does not arm a source). */
+bool host_audio_init_slot(HostServices *);
+uint32_t host_audio_ready(const HostServices *);
+/* Attach before dispatch. The context must outlive the audio worker, which
+ * delivers terminal source invalidation outside the capture/audio locks. */
+void host_audio_attach_mcp(HostAudio *, struct MdMcpContext *);
+
 /* Local startup only, after the capture owner and named endpoint have been
- * approved/armed without starting sample acquisition. Installs the one HostServices
- * slot. Stop native callbacks before destroying the slot; the platform owner
+ * approved/armed without starting sample acquisition. Registers the source with
+ * the existing slot. Stop native callbacks before destroying it; the platform owner
  * must stop acquisition on zero demand or generation invalidation. Neither
  * remote admission nor this core opens/reopens an OS source. */
 HostAudio *host_audio_arm(HostServices *, const char *selected_endpoint, uint64_t *generation);
@@ -81,7 +89,16 @@ HostAudioResult host_audio_live_begin(HostAudio *, const HostOperationOwner *, u
 bool host_audio_live_current(HostAudio *, uint64_t generation, uint64_t id);
 HostAudioResult host_audio_record_begin(HostAudio *, const HostOperationOwner *, uint32_t grants,
                                         HostAudioClipFormat, unsigned duration_ms, uint64_t *id);
+/* Like begin, with a clock-only permit checked at PCM admission under the
+ * audio mutex. It must not lock MCP or perform I/O. */
+HostAudioResult host_audio_record_begin_guarded(HostAudio *, const HostOperationOwner *, uint32_t grants,
+                                                 HostAudioClipFormat, unsigned duration_ms, uint64_t *id,
+                                                 bool (*permit)(const void *), const void *);
 HostAudioResult host_audio_record_take(HostAudio *, const HostOperationOwner *, uint32_t grants,
+                                       uint64_t id, HostAudioClip *);
+/* Worker-only collection; wakes on terminal result, cancel or revocation.
+ * The caller must arrange cancellation on its own deadline. */
+HostAudioResult host_audio_record_wait(HostAudio *, const HostOperationOwner *, uint32_t grants,
                                        uint64_t id, HostAudioClip *);
 void host_audio_cancel(HostAudio *, const HostOperationOwner *, uint64_t id);
 

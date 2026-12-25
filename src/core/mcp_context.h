@@ -35,6 +35,9 @@ typedef struct {
  * never wait on a backend. Publish reductions in order via project(). */
 typedef struct {
     uint32_t (*ready)(void *host);
+    /* Optional final publication fence, called under the context lock. It
+     * must not re-enter MCP or take a lock held by a context publisher. */
+    uint32_t (*commit_ready)(void *host);
 } MdMcpHostProviders;
 typedef uint32_t (*MdMcpLiveFeatures)(const char *pubkey, uint32_t required_caps, void *data);
 
@@ -105,12 +108,22 @@ typedef MdMcpBlob *(*MdMcpWork)(const MdMcpLease *lease, void *data);
 MdMcpOutcome md_mcp_operation_begin(const MdMcpCaller *caller, unsigned duration_ms,
                                     bool large, MdMcpWork work, void *data,
                                     void (*destroy)(void *));
+/* Like begin, with an optional one-shot interruption hook. It runs under
+ * the context lock on cancellation, revocation, or deadline; it must only
+ * fence/wake local work and must not call back into MCP or perform I/O.
+ * The hook is detached before destroy() runs. */
+MdMcpOutcome md_mcp_operation_begin_notify(const MdMcpCaller *caller, unsigned duration_ms,
+                                           bool large, MdMcpWork work, void *data,
+                                           void (*destroy)(void *), void (*interrupt)(void *));
 MdMcpOutcome md_mcp_operation_take(const MdMcpCaller *caller, const char *handle);
 MdMcpOutcome md_mcp_operation_cancel(const MdMcpCaller *caller, const char *handle);
 /* Record successful file progress or authorized shell owner interaction.
  * Merely collecting file status does not extend its lease. */
 MdMcpCode md_mcp_operation_progress(const MdMcpCaller *caller, const char *handle);
 bool md_mcp_lease_valid(const MdMcpLease *lease);
+/* Clock-only admission check; no context lock or authority lookup. Use
+ * together with ordered interruption, not as an authorization check. */
+bool md_mcp_lease_before_deadline(const MdMcpLease *lease);
 const char *md_mcp_lease_handle(const MdMcpLease *lease);
 
 /* Builds the complete MCP result off-lock. Takes metadata (or NULL).

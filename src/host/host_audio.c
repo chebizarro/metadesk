@@ -1,6 +1,7 @@
 #include "host_audio.h"
 #include "audio_clip.h"
 #include "audio_resampler.h"
+#include "mcp_context.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -16,6 +17,7 @@ _Static_assert(HOST_AUDIO_RATE == AUDIO_RESAMPLE_RATE, "resampler output rate mi
 
 #ifdef MD_AUDIO_TEST
 uint64_t host_audio_test_clock_ns(void);
+void host_audio_test_before_record_publish(void);
 #define record_clock_ns host_audio_test_clock_ns
 #else
 #define record_clock_ns md_capture_clock_ns
@@ -46,9 +48,11 @@ typedef struct {
 
 struct HostAudio {
     HostServices *services;
+    HostCaptureOwner *capture;
+    MdMcpContext *mcp;
     uint64_t generation, next_seq, next_id, revision;
     pthread_mutex_t mu;
-    pthread_cond_t cv;
+    pthread_cond_t cv, record_cv;
     pthread_t worker;
     struct Worker *scratch;
     bool revoked, stopping, joined;
@@ -59,6 +63,7 @@ struct HostAudio {
     HostAudioResult result;
     HostAudioClip clip;
 #ifdef MD_AUDIO_TEST
+    unsigned record_starts;
     bool working;
 #endif
 };
@@ -176,10 +181,11 @@ static void changed(HostAudio *a) {
         a->head = a->count = 0;
     ++a->revision;
     pthread_cond_signal(&a->cv);
+    pthread_cond_broadcast(&a->record_cv);
 }
 
 static bool usable(const HostAudio *a) {
-    return !a->revoked && !a->stopping && !atomic_load(&a->services->fenced);
+    return a->generation && !a->revoked && !a->stopping && !atomic_load(&a->services->fenced);
 }
 
 bool host_audio_live_current(HostAudio *a, uint64_t generation, uint64_t id) {
@@ -278,6 +284,8 @@ static void *worker_main(void *arg) {
             pthread_cond_wait(&a->cv, &a->mu);
         if (a->stopping) break;
         seen = a->revision;
+        MdMcpContext *revoke = a->revoked ? a->mcp : NULL;
+        if (revoke) a->mcp = NULL;
         Live live = a->live;
         Record rec = a->result == HOST_AUDIO_PENDING ? a->record : (Record){0};
         bool have_source = a->count != 0;
@@ -292,9 +300,13 @@ static void *worker_main(void *arg) {
         a->working = true;
 #endif
         pthread_mutex_unlock(&a->mu);
+        if (revoke) md_mcp_context_invalidate(revoke, MD_FEATURE_AUDIO_RECORD);
         worker_reset(w, live.id, rec.id);
         HostAudioResult result = HOST_AUDIO_PENDING;
         if (have_source && rec.id) result = record_block(w, &rec);
+#ifdef MD_AUDIO_TEST
+        if (result == HOST_AUDIO_OK) host_audio_test_before_record_publish();
+#endif
         pthread_mutex_lock(&a->mu);
         if (result != HOST_AUDIO_PENDING && usable(a) &&
             a->record.id == rec.id && a->result == HOST_AUDIO_PENDING) {
@@ -349,41 +361,75 @@ static void audio_stop(void *instance) {
 
 static void audio_destroy(void *instance) {
     HostAudio *a = instance;
-    host_capture_owner_unbind_audio(a->services->capture, a);
+    if (a->capture) host_capture_owner_unbind_audio(a->capture, a);
     audio_stop(a);
+    pthread_cond_destroy(&a->record_cv);
     pthread_cond_destroy(&a->cv);
     pthread_mutex_destroy(&a->mu);
     free(a->scratch);
     free(a);
 }
 
-HostAudio *host_audio_arm(HostServices *s, const char *endpoint, uint64_t *generation) {
-    if (!s || !s->capture || s->audio.instance || !generation || !endpoint || !*endpoint ||
-        !(s->policy->enabled & (MD_FEATURE_AUDIO_LIVE | MD_FEATURE_AUDIO_RECORD)) ||
-        strcmp(endpoint, s->policy->audio_source) || atomic_load(&s->fenced)) return NULL;
+bool host_audio_init_slot(HostServices *s) {
+    if (s->audio.instance || !s->policy->audio_source[0] ||
+        !(s->policy->enabled & (MD_FEATURE_AUDIO_LIVE | MD_FEATURE_AUDIO_RECORD))) return false;
     HostAudio *a = calloc(1, sizeof(*a));
-    if (!a) return NULL;
+    if (!a) return false;
     a->services = s;
     a->scratch = calloc(1, sizeof(*a->scratch));
     if (!a->scratch || pthread_mutex_init(&a->mu, NULL)) goto fail_alloc;
     if (pthread_cond_init(&a->cv, NULL)) goto fail_mutex;
-    if (pthread_create(&a->worker, NULL, worker_main, a)) goto fail_cond;
-    if (!host_capture_owner_bind_audio(s->capture, a, audio_invalidate, &a->generation)) {
-        audio_destroy(a);
-        return NULL;
-    }
+    if (pthread_cond_init(&a->record_cv, NULL)) goto fail_cv;
+    if (pthread_create(&a->worker, NULL, worker_main, a)) goto fail_record_cv;
     s->audio = (HostServiceSlot){ .instance = a, .invalidate = audio_invalidate,
                                   .stop = audio_stop, .destroy = audio_destroy };
-    *generation = a->generation;
-    return a;
-fail_cond:
+    return true;
+fail_record_cv:
+    pthread_cond_destroy(&a->record_cv);
+fail_cv:
     pthread_cond_destroy(&a->cv);
 fail_mutex:
     pthread_mutex_destroy(&a->mu);
 fail_alloc:
     free(a->scratch);
     free(a);
-    return NULL;
+    return false;
+}
+
+HostAudio *host_audio_arm(HostServices *s, const char *endpoint, uint64_t *generation) {
+    if (!s || !s->capture || !generation || !endpoint ||
+        strcmp(endpoint, s->policy->audio_source) || atomic_load(&s->fenced)) return NULL;
+    HostAudio *a = s->audio.instance;
+    uint64_t bound;
+    if (!a || !host_capture_owner_bind_audio(s->capture, a, audio_invalidate, &bound)) return NULL;
+    pthread_mutex_lock(&a->mu);
+    a->generation = bound;
+    bool ready = usable(a);
+    if (ready) a->capture = s->capture;
+    else a->generation = 0;
+    pthread_mutex_unlock(&a->mu);
+    if (!ready) {
+        host_capture_owner_unbind_audio(s->capture, a);
+        return NULL;
+    }
+    *generation = bound;
+    return a;
+}
+
+uint32_t host_audio_ready(const HostServices *s) {
+    HostAudio *a = s->audio.instance;
+    if (!a) return 0;
+    pthread_mutex_lock(&a->mu);
+    uint32_t ready = usable(a) ? s->policy->enabled & (MD_FEATURE_AUDIO_LIVE | MD_FEATURE_AUDIO_RECORD) : 0;
+    pthread_mutex_unlock(&a->mu);
+    return ready;
+}
+
+void host_audio_attach_mcp(HostAudio *a, MdMcpContext *ctx) {
+    pthread_mutex_lock(&a->mu);
+    a->mcp = ctx;
+    changed(a);
+    pthread_mutex_unlock(&a->mu);
 }
 
 static uint32_t demand(const HostAudio *a) {
@@ -466,13 +512,23 @@ HostAudioResult host_audio_live_begin(HostAudio *a, const HostOperationOwner *ow
 
 HostAudioResult host_audio_record_begin(HostAudio *a, const HostOperationOwner *owner, uint32_t grants,
                                         HostAudioClipFormat format, unsigned duration_ms, uint64_t *id) {
+    return host_audio_record_begin_guarded(a, owner, grants, format, duration_ms, id, NULL, NULL);
+}
+
+HostAudioResult host_audio_record_begin_guarded(HostAudio *a, const HostOperationOwner *owner, uint32_t grants,
+                                                 HostAudioClipFormat format, unsigned duration_ms, uint64_t *id,
+                                                 bool (*permit)(const void *), const void *arg) {
     if (!id || duration_ms < 100 || duration_ms > 10000 ||
         (format != HOST_AUDIO_WAV && format != HOST_AUDIO_OGG_OPUS)) return HOST_AUDIO_INVALID;
     pthread_mutex_lock(&a->mu);
     HostAudioResult result = HOST_AUDIO_DENIED;
     if (owner && owner->kind != HOST_OWNER_VIEWER && authorized(a, owner, grants, MD_FEATURE_AUDIO_RECORD)) {
         result = !usable(a) ? HOST_AUDIO_UNAVAILABLE : a->record.id ? HOST_AUDIO_BUSY : HOST_AUDIO_OK;
+        if (result == HOST_AUDIO_OK && permit && !permit(arg)) result = HOST_AUDIO_DENIED;
         if (result == HOST_AUDIO_OK) {
+#ifdef MD_AUDIO_TEST
+            ++a->record_starts;
+#endif
             *id = ++a->next_id;
             a->record = (Record){ .id = *id, .first = a->next_seq + 1, .since_ns = record_clock_ns(),
                                   .owner = *owner, .format = format,
@@ -485,23 +541,39 @@ HostAudioResult host_audio_record_begin(HostAudio *a, const HostOperationOwner *
     return result;
 }
 
-HostAudioResult host_audio_record_take(HostAudio *a, const HostOperationOwner *owner, uint32_t grants,
-                                       uint64_t id, HostAudioClip *out) {
+static HostAudioResult record_collect(HostAudio *a, const HostOperationOwner *owner, uint32_t grants,
+                                      uint64_t id, HostAudioClip *out, bool wait) {
     if (!out) return HOST_AUDIO_INVALID;
     pthread_mutex_lock(&a->mu);
     HostAudioResult result = HOST_AUDIO_DENIED;
-    if (owner && id && id == a->record.id && authorized(a, owner, grants, MD_FEATURE_AUDIO_RECORD) &&
-        host_services_same_owner(a->services, owner, &a->record.owner)) {
+    while (owner && id && id == a->record.id && authorized(a, owner, grants, MD_FEATURE_AUDIO_RECORD) &&
+           host_services_same_owner(a->services, owner, &a->record.owner)) {
         result = a->result;
+        if (result == HOST_AUDIO_PENDING && wait) {
+            pthread_cond_wait(&a->record_cv, &a->mu);
+            result = HOST_AUDIO_DENIED;
+            continue;
+        }
         if (result != HOST_AUDIO_PENDING) {
             if (result == HOST_AUDIO_OK) *out = a->clip;
             a->clip = (HostAudioClip){0};
             a->record = (Record){0};
             changed(a);
         }
+        break;
     }
     pthread_mutex_unlock(&a->mu);
     return result;
+}
+
+HostAudioResult host_audio_record_take(HostAudio *a, const HostOperationOwner *owner, uint32_t grants,
+                                       uint64_t id, HostAudioClip *out) {
+    return record_collect(a, owner, grants, id, out, false);
+}
+
+HostAudioResult host_audio_record_wait(HostAudio *a, const HostOperationOwner *owner, uint32_t grants,
+                                       uint64_t id, HostAudioClip *out) {
+    return record_collect(a, owner, grants, id, out, true);
 }
 
 void host_audio_cancel(HostAudio *a, const HostOperationOwner *owner, uint64_t id) {
@@ -521,6 +593,21 @@ void host_audio_cancel(HostAudio *a, const HostOperationOwner *owner, uint64_t i
 }
 
 #ifdef MD_AUDIO_TEST
+unsigned host_audio_test_record_starts(HostAudio *a) {
+    pthread_mutex_lock(&a->mu);
+    unsigned starts = a->record_starts;
+    pthread_mutex_unlock(&a->mu);
+    return starts;
+}
+
+/* Synthetic tests only: wait for operation admission, without polling. */
+void host_audio_test_wait_record(HostAudio *a) {
+    pthread_mutex_lock(&a->mu);
+    while (usable(a) && !(demand(a) & MD_FEATURE_AUDIO_RECORD))
+        pthread_cond_wait(&a->record_cv, &a->mu);
+    pthread_mutex_unlock(&a->mu);
+}
+
 /* Synthetic tests only: wait until all pushed input has been processed. */
 void host_audio_test_drain(HostAudio *a) {
     pthread_mutex_lock(&a->mu);

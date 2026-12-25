@@ -2,15 +2,37 @@
 #include "host_audio.h"
 #include "md_test.h"
 #include "mcp_context.h"
+#include "mcp_audio.h"
+#include "mcp_context_fixture.h"
+#include "md_mcp_fixture.h"
 
 #include <math.h>
 #include <ogg/ogg.h>
 #include <opus.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 void host_audio_test_drain(HostAudio *);
+void host_audio_test_wait_record(HostAudio *);
+unsigned host_audio_test_record_starts(HostAudio *);
+
+static _Atomic(ContextGate *) publish_gate, begin_gate, collect_gate;
+
+static void pause_at(_Atomic(ContextGate *) *point) {
+    ContextGate *gate = atomic_load(point);
+    if (!gate) return;
+    pthread_mutex_lock(&gate->mu);
+    ++gate->entered;
+    pthread_cond_broadcast(&gate->cv);
+    while (!gate->release) pthread_cond_wait(&gate->cv, &gate->mu);
+    pthread_mutex_unlock(&gate->mu);
+}
+
+void host_audio_test_before_record_publish(void) { pause_at(&publish_gate); }
+void host_mcp_audio_test_before_begin(void) { pause_at(&begin_gate); }
+void host_mcp_audio_test_after_collect(void) { pause_at(&collect_gate); }
 
 #define LIVE MD_FEATURE_AUDIO_LIVE
 #define RECORD MD_FEATURE_AUDIO_RECORD
@@ -43,22 +65,34 @@ typedef struct {
 
 static const MdCapabilityPolicy policy = { .enabled = LIVE | RECORD, .audio_source = "fixture:endpoint" };
 
-static void setup(Fixture *f) {
+static void setup_unarmed(Fixture *f) {
     HostServices *s = &f->services;
     if (!host_services_init(s, &policy)) abort();
     s->capture = host_capture_owner_create(&(MdCaptureConfig){0});
-    HostCaptureFrame first;
-    if (!s->capture || host_capture_owner_arm(s->capture, 0, &first)) abort();
-    MD_CHECK(!host_audio_arm(s, "fixture:wrong-endpoint", &f->gen));
-    f->audio = host_audio_arm(s, policy.audio_source, &f->gen);
-    if (!f->audio) abort();
-    MD_CHECK(f->gen == first.generation);
+    if (!s->capture || !s->audio.instance) abort();
+    MD_CHECK(!host_audio_ready(s));
     MD_CHECK(!host_audio_arm(s, policy.audio_source, &f->gen));
     uint64_t gen = atomic_load(&s->generation);
     f->agent = (HostOperationOwner){ .kind = HOST_OWNER_STDIO, .generation = gen, .id.stdio_connection = 1 };
     f->viewer = (HostOperationOwner){ .kind = HOST_OWNER_VIEWER, .generation = gen,
                                       .id.viewer = { .session = "session", .peer = "peer" } };
     f->ns = host_audio_test_clock_ns() + UINT64_C(1000000000);
+}
+
+static void arm(Fixture *f) {
+    HostServices *s = &f->services;
+    HostCaptureFrame first;
+    if (host_capture_owner_arm(s->capture, 0, &first)) abort();
+    MD_CHECK(!host_audio_arm(s, "fixture:wrong-endpoint", &f->gen));
+    f->audio = host_audio_arm(s, policy.audio_source, &f->gen);
+    if (!f->audio) abort();
+    MD_CHECK(s->audio.instance == f->audio && f->gen == first.generation);
+    MD_CHECK(!host_audio_arm(s, policy.audio_source, &f->gen));
+}
+
+static void setup(Fixture *f) {
+    setup_unarmed(f);
+    arm(f);
 }
 
 static void teardown(Fixture *f) {
@@ -434,6 +468,232 @@ static void test_interrupt(void) {
     teardown(&f);
 }
 
+static uint32_t ready(void *host) { return host_audio_ready(host); }
+
+static uint32_t live_grant(const char *pubkey, uint32_t caps, void *data) {
+    return pubkey[0] == 'a' && !(caps & ~MD_CAP_AGENT) ? atomic_load((atomic_uint *)data) : 0;
+}
+
+static int64_t mcp_clock(void *clock) { return atomic_load((atomic_int_fast64_t *)clock); }
+
+static int capture_rpc(const char *json, size_t len, void *arg) {
+    (void)len;
+    *(char **)arg = strdup(json);
+    return *(char **)arg ? 0 : -1;
+}
+
+static cJSON *rpc(MdMcpServer *server, MdMcpCaller caller, const char *request) {
+    MdMcpReply reply = {0};
+    char *wire = NULL;
+    if (md_mcp_server_handle_caller(server, request, strlen(request), capture_rpc, &wire, caller, &reply)) abort();
+    if (reply.prefix) wire = md_mcp_reply_render(&reply, NULL);
+    md_mcp_reply_clear(&reply);
+    cJSON *json = wire ? cJSON_Parse(wire) : NULL;
+    free(wire);
+    if (!json) abort();
+    return json;
+}
+
+static cJSON *call(MdMcpServer *server, MdMcpCaller caller, const char *name, const char *args) {
+    char request[512];
+    snprintf(request, sizeof(request), "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\","
+             "\"params\":{\"name\":\"%s\",\"arguments\":%s}}", name, args);
+    return rpc(server, caller, request);
+}
+
+static void expect_field(cJSON *response, const char *key, const char *value) {
+    cJSON *meta = context_fixture_meta(response);
+    MD_CHECK(context_meta_is(meta, key, value));
+    cJSON_Delete(meta);
+    cJSON_Delete(response);
+}
+
+static void expect_list(MdMcpServer *server, MdMcpCaller caller, int count) {
+    cJSON *json = rpc(server, caller, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}");
+    const cJSON *tools = cJSON_GetObjectItem(cJSON_GetObjectItem(json, "result"), "tools");
+    MD_CHECK(cJSON_IsArray(tools) && cJSON_GetArraySize(tools) == count);
+    cJSON_Delete(json);
+}
+
+#define MCP_START "metadesk_audio_record"
+#define MCP_GET "metadesk_audio_record_get"
+#define MCP_CANCEL "metadesk_capability_cancel"
+
+static void mcp_start(MdMcpServer *server, MdMcpCaller caller, const char *args, char handle[33]) {
+    cJSON *json = call(server, caller, MCP_START, args);
+    cJSON *meta = context_fixture_meta(json);
+    MD_CHECK(context_meta_is(meta, "state", "pending"));
+    const char *h = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(meta, "handle"));
+    if (!h || strlen(h) != 32) abort();
+    memcpy(handle, h, 33);
+    cJSON_Delete(meta);
+    cJSON_Delete(json);
+}
+
+static void expect_clip(cJSON *json, bool wav, unsigned ms, uint64_t ns) {
+    cJSON *meta = context_fixture_meta(json);
+    MD_CHECK(context_meta_is(meta, "state", "ready"));
+    MD_CHECK(context_meta_is(meta, "format", wav ? "wav" : "ogg-opus"));
+    MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(meta, "duration_ms")) == ms);
+    MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(meta, "sample_rate")) == 48000);
+    MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(meta, "channels")) == 2);
+    MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(meta, "start_ns")) == (double)ns);
+    double bytes = cJSON_GetNumberValue(cJSON_GetObjectItem(meta, "bytes"));
+    MD_CHECK(wav ? bytes == 44 + ms*48*4 : bytes > 0 && bytes <= 512*1024);
+    const cJSON *result = cJSON_GetObjectItem(json, "result");
+    const cJSON *content = cJSON_GetObjectItem(result, "content");
+    const cJSON *media = cJSON_GetArrayItem(content, 1);
+    MD_CHECK(cJSON_GetArraySize(content) == 2 && context_meta_is(media, "type", "audio"));
+    MD_CHECK(context_meta_is(media, "mimeType", wav ? "audio/wav" : "audio/ogg"));
+    const char *payload = cJSON_GetStringValue(cJSON_GetObjectItem(media, "data"));
+    MD_CHECK(payload && !strncmp(payload, wav ? "UklG" : "T2dnUw", wav ? 4 : 6));
+    cJSON_Delete(meta);
+    cJSON_Delete(json);
+}
+
+static void test_mcp_record(void) {
+    Fixture f = {0};
+    setup_unarmed(&f);
+    static const MdMcpHostProviders providers = { .ready = ready, .commit_ready = ready };
+    atomic_uint live = RECORD;
+    atomic_int_fast64_t now = 1000;
+    const MdMcpContextConfig context = { .enabled = RECORD, .stdio = RECORD, .providers = &providers,
+        .provider_context = &f.services, .live_features = live_grant, .live_data = &live,
+        .now_ms = mcp_clock, .clock_data = &now };
+    MdMcpServer *server = md_mcp_server_create(&(MdMcpServerConfig){
+        .contextual = &context, .write_fn = context_fixture_discard });
+    if (!server || host_mcp_audio_register(server, &f.services)) abort();
+    md_test_mcp_handshake(server);
+    MdMcpContext *runtime = md_mcp_server_context(server);
+    MdMcpCaller stdio = { .provenance = MD_MCP_STDIO, .caps = MD_CAP_AGENT, .connection = 10 };
+    MdMcpCaller http = { .provenance = MD_MCP_LIVE_NIP98, .caps = MD_CAP_AGENT };
+    memset(http.pubkey, 'a', 64);
+    const char args[] = "{\"duration_ms\":101}";
+    expect_list(server, stdio, 0);
+    expect_list(server, http, 0);
+    expect_field(call(server, stdio, MCP_START, args), "code", "denied");
+    arm(&f);
+    expect_list(server, stdio, 3);
+    expect_list(server, http, 3);
+    for (MdMcpProvenance p = MD_MCP_LOOPBACK; p <= MD_MCP_STATIC_NPUB; ++p) {
+        MdMcpCaller legacy = http;
+        legacy.provenance = p;
+        legacy.caps = MD_MCP_CALLER_ALL_CAPS;
+        expect_list(server, legacy, 0);
+        expect_field(call(server, legacy, MCP_START, args), "code", "denied");
+    }
+    MdMcpCaller not_agent = http;
+    not_agent.caps = 0;
+    expect_field(call(server, not_agent, MCP_START, args), "code", "denied");
+    expect_field(call(server, stdio, MCP_START, "{\"duration_ms\":100.5}"), "code", "invalid_args");
+    expect_field(call(server, stdio, MCP_START, "{\"duration_ms\":99}"), "code", "invalid_args");
+    expect_field(call(server, stdio, MCP_START, "{\"duration_ms\":10001}"), "code", "invalid_args");
+    expect_field(call(server, stdio, MCP_START, "{\"duration_ms\":100,\"format\":\"mp3\"}"), "code", "invalid_args");
+    expect_field(call(server, stdio, MCP_START, "{\"duration_ms\":100,\"source\":\"other\"}"), "code", "invalid_args");
+
+    char handle[33], get[64], cancel[96];
+    float silence[960] = {0};
+    HostAudioPcm pcm = mono(silence, 960, f.ns);
+    mcp_start(server, stdio, args, handle);
+    host_audio_test_wait_record(f.audio);
+    snprintf(get, sizeof(get), "{\"handle\":\"%s\"}", handle);
+    expect_field(call(server, stdio, MCP_GET, get), "state", "pending");
+    expect_field(call(server, http, MCP_GET, get), "code", "not_found");
+    feed(&f, &pcm, 6);
+    MD_CHECK(md_mcp_context_wait_idle(runtime, md_now_ms() + 3000));
+    expect_clip(call(server, stdio, MCP_GET, get), true, 120, f.ns);
+
+    mcp_start(server, http, "{\"duration_ms\":100,\"format\":\"ogg-opus\"}", handle);
+    host_audio_test_wait_record(f.audio);
+    snprintf(get, sizeof(get), "{\"handle\":\"%s\"}", handle);
+    uint64_t ns = pcm.capture_ns;
+    feed(&f, &pcm, 5);
+    MD_CHECK(md_mcp_context_wait_idle(runtime, md_now_ms() + 3000));
+    expect_clip(call(server, http, MCP_GET, get), false, 100, ns);
+
+    mcp_start(server, stdio, args, handle);
+    host_audio_test_wait_record(f.audio);
+    snprintf(cancel, sizeof(cancel), "{\"feature\":\"audio-record\",\"handle\":\"%s\"}", handle);
+    expect_field(call(server, http, MCP_CANCEL, cancel), "code", "not_found");
+    expect_field(call(server, stdio, MCP_CANCEL, cancel), "state", "closed");
+    MD_CHECK(md_mcp_context_wait_idle(runtime, md_now_ms() + 3000));
+    MD_CHECK(!host_audio_demand(f.audio, f.gen) && !push(&f, &pcm));
+
+    /* Stall the finished PCM clip before host publication; revoke while the
+     * handle is still pending and make the old worker complete after re-grant. */
+    ContextGate gate;
+    context_gate_init(&gate);
+    atomic_store(&publish_gate, &gate);
+    mcp_start(server, http, args, handle);
+    host_audio_test_wait_record(f.audio);
+    snprintf(get, sizeof(get), "{\"handle\":\"%s\"}", handle);
+    feed(&f, &pcm, 5);
+    MD_CHECK(push(&f, &pcm));
+    context_gate_wait(&gate, 1);
+    atomic_store(&live, 0);
+    md_mcp_context_project(runtime, live_grant, &live);
+    MD_CHECK(md_mcp_context_wait_idle(runtime, md_now_ms() + 3000));
+    MD_CHECK(!host_audio_demand(f.audio, f.gen));
+    expect_field(call(server, http, MCP_GET, get), "code", "denied");
+    atomic_store(&live, RECORD);
+    md_mcp_context_project(runtime, live_grant, &live);
+    context_gate_release(&gate);
+    host_audio_test_drain(f.audio);
+    atomic_store(&publish_gate, NULL);
+    context_gate_destroy(&gate);
+    expect_field(call(server, http, MCP_GET, get), "code", "not_found");
+
+    mcp_start(server, stdio, args, handle);
+    host_audio_test_wait_record(f.audio);
+    snprintf(get, sizeof(get), "{\"handle\":\"%s\"}", handle);
+    atomic_store(&now, 3100);
+    expect_field(call(server, stdio, MCP_GET, get), "state", "pending");
+    atomic_store(&now, 3101);
+    expect_field(call(server, stdio, MCP_GET, get), "code", "timeout");
+    MD_CHECK(md_mcp_context_wait_idle(runtime, md_now_ms() + 3000));
+    MD_CHECK(!host_audio_demand(f.audio, f.gen));
+
+    /* Delay the worker past its deadline after the first lease check, without
+     * a Get call to process expiration before the worker attempts admission. */
+    context_gate_init(&gate);
+    atomic_store(&begin_gate, &gate);
+    unsigned starts = host_audio_test_record_starts(f.audio);
+    mcp_start(server, stdio, args, handle);
+    context_gate_wait(&gate, 1);
+    atomic_store(&now, 5202);
+    context_gate_release(&gate);
+    MD_CHECK(md_mcp_context_wait_idle(runtime, md_now_ms() + 3000));
+    atomic_store(&begin_gate, NULL);
+    context_gate_destroy(&gate);
+    MD_CHECK(host_audio_test_record_starts(f.audio) == starts);
+    snprintf(get, sizeof(get), "{\"handle\":\"%s\"}", handle);
+    expect_field(call(server, stdio, MCP_GET, get), "code", "timeout");
+
+    /* The adapter already owns the bytes, but source revocation still fences
+     * its MCP result and invalidates older ready handles for this generation. */
+    context_gate_init(&gate);
+    atomic_store(&collect_gate, &gate);
+    mcp_start(server, http, args, handle);
+    host_audio_test_wait_record(f.audio);
+    feed(&f, &pcm, 6);
+    context_gate_wait(&gate, 1);
+    host_audio_source_lost(f.audio, f.gen);
+    expect_list(server, http, 0);
+    context_gate_release(&gate);
+    MD_CHECK(md_mcp_context_wait_idle(runtime, md_now_ms() + 3000));
+    atomic_store(&collect_gate, NULL);
+    context_gate_destroy(&gate);
+    snprintf(get, sizeof(get), "{\"handle\":\"%s\"}", handle);
+    expect_field(call(server, http, MCP_GET, get), "code", "denied");
+    host_services_fence(&f.services);
+    host_services_invalidate(&f.services);
+    md_mcp_context_stop(runtime);
+    host_services_wake(&f.services);
+    host_services_stop(&f.services);
+    md_mcp_server_destroy(server);
+    host_services_destroy(&f.services);
+}
+
 int main(void) {
 #ifdef MD_AUDIO_HAVE_SWR
     resample(AUDIO_RESAMPLE_SWR);
@@ -448,5 +708,6 @@ int main(void) {
     test_live_overflow();
     test_record_during_live();
     test_interrupt();
+    test_mcp_record();
     return md_test_report();
 }

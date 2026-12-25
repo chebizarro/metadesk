@@ -984,9 +984,10 @@ if not audio_opt.disabled()
   endif
 endif
 if audio_found
-  audio_sources = files('src/host/host_audio.c', 'src/host/audio_clip.c', 'src/host/audio_resampler.c')
+  audio_sources = files('src/host/host_audio.c', 'src/host/audio_clip.c', 'src/host/audio_resampler.c',
+    'src/host/mcp_audio.c')
   audio_deps = [dep_opus, dep_ogg, cc.find_library('m', required : false)]
-  audio_args = []
+  audio_args = ['-DMD_HAVE_HOST_AUDIO']
   if swr_found
     audio_deps += [dep_swr, dep_swr_avutil]
     audio_args += ['-DMD_AUDIO_HAVE_SWR']
@@ -1346,7 +1347,7 @@ if audio_found
           'src/core/capture.c', 'src/core/md_time.c'),
     include_directories : audio_inc,
     c_args : audio_args + ['-UMD_HAVE_PORTAL_INPUT', '-DMD_AUDIO_TEST'],
-    dependencies : audio_deps + [dep_threads, dependency('openssl'), dep_cjson])
+    dependencies : audio_deps + [dep_metadesk, dep_threads, dependency('openssl'), dep_cjson])
   test('host audio PCM, Opus and clip service', test_host_audio)
 endif
 

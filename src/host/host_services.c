@@ -1,4 +1,7 @@
 #include "host_services.h"
+#ifdef MD_HAVE_HOST_AUDIO
+#include "host_audio.h"
+#endif
 
 #include <openssl/rand.h>
 #include <string.h>
@@ -10,6 +13,10 @@ bool host_services_init(HostServices *s, const MdCapabilityPolicy *policy) {
     *s = (HostServices){ .policy = policy };
     atomic_init(&s->generation, generation ? generation : 1);
     atomic_init(&s->fenced, false);
+#ifdef MD_HAVE_HOST_AUDIO
+    /* Optional, initially not ready; failure must not disable accessibility. */
+    host_audio_init_slot(s);
+#endif
     return true;
 }
 

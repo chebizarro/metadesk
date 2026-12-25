@@ -14,6 +14,10 @@
  */
 #include "md_host_version.h"
 #include "host_services.h"
+#ifdef MD_HAVE_HOST_AUDIO
+#include "host_audio.h"
+#include "mcp_audio.h"
+#endif
 #include "instance_lock.h"
 #ifdef MD_HAVE_PORTAL_INPUT
 #include "portal_session.h"
@@ -1767,13 +1771,28 @@ static int host_check_fips_daemon(const char *socket_path, uint32_t timeout_ms) 
 
 static uint32_t host_mcp_ready(void *data) {
     HostServices *services = data;
-    return !atomic_load(&services->fenced) && host_capture_owner_available(services->capture)
-        ? MD_FEATURE_SCREENSHOT : 0;
+    if (atomic_load(&services->fenced)) return 0;
+    uint32_t ready = host_capture_owner_available(services->capture) ? MD_FEATURE_SCREENSHOT : 0;
+#ifdef MD_HAVE_HOST_AUDIO
+    ready |= host_audio_ready(services) & MD_FEATURE_AUDIO_RECORD;
+#endif
+    return ready;
 }
 
-static void host_mcp_configure_services(MdMcpBridgeConfig *config, HostServices *services,
-                                        HostMcpAcl *acl) {
-    static const MdMcpHostProviders providers = { .ready = host_mcp_ready };
+#ifdef MD_HAVE_HOST_AUDIO
+static uint32_t host_mcp_commit_ready(void *data) {
+    return (MD_FEATURE_ALL & ~MD_FEATURE_AUDIO_RECORD) | (host_audio_ready(data) & MD_FEATURE_AUDIO_RECORD);
+}
+#endif
+
+static MdMcpBridge *host_mcp_create_bridge(MdMcpBridgeConfig *config, HostServices *services,
+                                            HostMcpAcl *acl) {
+    static const MdMcpHostProviders providers = {
+        .ready = host_mcp_ready,
+#ifdef MD_HAVE_HOST_AUDIO
+        .commit_ready = host_mcp_commit_ready,
+#endif
+    };
     config->host_services = services;
     config->host_providers = &providers;
     config->host_provider_context = services;
@@ -1785,6 +1804,14 @@ static void host_mcp_configure_services(MdMcpBridgeConfig *config, HostServices 
         config->http_nip98_grant_watch = host_mcp_acl_watch;
         config->http_live_features = host_mcp_acl_features;
     }
+    MdMcpBridge *bridge = md_mcp_bridge_create(config);
+#ifdef MD_HAVE_HOST_AUDIO
+    if (bridge && host_mcp_audio_register(md_mcp_bridge_get_server(bridge), services)) {
+        md_mcp_bridge_destroy(bridge);
+        return NULL;
+    }
+#endif
+    return bridge;
 }
 
 typedef struct {
@@ -1879,8 +1906,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         acl = host_mcp_acl_start(acl_relays, acl_relay_count);
         if (!acl) goto cleanup;
     }
-    host_mcp_configure_services(&cfg, services, acl);
-    bridge = md_mcp_bridge_create(&cfg);
+    bridge = host_mcp_create_bridge(&cfg, services, acl);
     if (!bridge) {
         fprintf(stderr, "host[mcp]: failed to create MCP bridge\n");
         goto cleanup;
@@ -2751,8 +2777,11 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
         md_account_startup_clear(&account);
         return 1;
     }
-    md_host_access_set_features(&access, capability_policy.enabled &
-        (do_capture ? UINT32_MAX : ~(MD_FEATURE_SCREENSHOT | MD_FEATURE_AUDIO_LIVE | MD_FEATURE_AUDIO_RECORD)));
+    /* Audio policy opt-in alone is not stream support. MCP record is
+     * projected by the registered source; viewer audio is not wired yet. */
+    uint32_t stream_features = capability_policy.enabled & ~(MD_FEATURE_AUDIO_LIVE | MD_FEATURE_AUDIO_RECORD);
+    if (!do_capture) stream_features &= ~MD_FEATURE_SCREENSHOT;
+    md_host_access_set_features(&access, stream_features);
     md_host_access_lifecycle(&access, managed, "starting");
     MdManagementIpc *management = NULL;
     /* Initialize session state */
@@ -3211,8 +3240,7 @@ start_listener:
             fprintf(stderr, "host[mcp]: cannot watch the stream host allowlist\n");
             goto shutdown;
         }
-        host_mcp_configure_services(&http_auth, &services, borrowed_acl);
-        mcp_worker.bridge = md_mcp_bridge_create(&http_auth);
+        mcp_worker.bridge = host_mcp_create_bridge(&http_auth, &services, borrowed_acl);
         host_mcp_acl_set_context(borrowed_acl,
             md_mcp_server_context(md_mcp_bridge_get_server(mcp_worker.bridge)));
         if (!mcp_worker.bridge || pthread_create(&mcp_worker.thread, NULL, host_cohost_mcp, &mcp_worker)) {

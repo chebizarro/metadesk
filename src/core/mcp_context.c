@@ -40,6 +40,7 @@ struct MdMcpLease {
     MdMcpWork work;
     void *data;
     void (*destroy)(void *);
+    void (*interrupt)(void *); /* guarded by ctx->mu */
 };
 
 struct MdMcpContext {
@@ -83,8 +84,17 @@ static int64_t idle_budget(uint32_t feature)
     return feature == MD_FEATURE_SHELL ? SHELL_IDLE_MS : FILE_IDLE_MS;
 }
 
+static void interrupt_work(MdMcpLease *op)
+{
+    if (op->interrupt) {
+        op->interrupt(op->data);
+        op->interrupt = NULL;
+    }
+}
+
 static void retire(MdMcpLease *op)
 {
+    interrupt_work(op);
     blob_release(op->result);
     op->result = NULL;
     op->retired = true;
@@ -111,6 +121,7 @@ static void expire(MdMcpContext *ctx, int64_t now)
             op->payload_expires = 0;
             blob_release(old);
         } else if (op->running && !op->expires && now >= op->deadline) {
+            interrupt_work(op);
             op->error = MD_MCP_TIMEOUT;
             op->expires = now + (is_media(op->owner.required_feature) ? MEDIA_RETAIN_MS : TERMINAL_RETAIN_MS);
         }
@@ -304,6 +315,11 @@ bool md_mcp_lease_valid(const MdMcpLease *lease)
     return valid;
 }
 
+bool md_mcp_lease_before_deadline(const MdMcpLease *lease)
+{
+    return now_ms(lease->owner.context) < lease->deadline;
+}
+
 const char *md_mcp_lease_handle(const MdMcpLease *lease)
 {
     return lease->handle;
@@ -332,6 +348,9 @@ static void *run_operation(void *data)
     MdMcpLease *op = data;
     MdMcpContext *ctx = op->owner.context;
     MdMcpBlob *blob = md_mcp_lease_valid(op) ? op->work(op, op->data) : NULL;
+    pthread_mutex_lock(&ctx->mu);
+    op->interrupt = NULL;
+    pthread_mutex_unlock(&ctx->mu);
     if (op->destroy) op->destroy(op->data);
     bool valid = md_mcp_lease_valid(op);
     pthread_mutex_lock(&ctx->mu);
@@ -340,6 +359,9 @@ static void *run_operation(void *data)
     --ctx->workers;
     int64_t now = now_ms(ctx);
     expire(ctx, now);
+    const MdMcpHostProviders *providers = ctx->config.providers;
+    if (valid && providers && providers->commit_ready)
+        valid = (providers->commit_ready(ctx->config.provider_context) & op->owner.required_feature) != 0;
     if (op->retired || (!op->closed && !valid && now < op->deadline)) retire(op);
     else if (!op->closed) {
         uint32_t f = op->owner.required_feature;
@@ -378,6 +400,13 @@ static MdMcpOutcome status(const MdMcpLease *op, const char *state, MdMcpCode co
 MdMcpOutcome md_mcp_operation_begin(const MdMcpCaller *caller, unsigned duration_ms,
                                     bool large, MdMcpWork work, void *data,
                                     void (*destroy)(void *))
+{
+    return md_mcp_operation_begin_notify(caller, duration_ms, large, work, data, destroy, NULL);
+}
+
+MdMcpOutcome md_mcp_operation_begin_notify(const MdMcpCaller *caller, unsigned duration_ms,
+                                           bool large, MdMcpWork work, void *data,
+                                           void (*destroy)(void *), void (*interrupt)(void *))
 {
     if (!authorized(caller)) return status(NULL, NULL, MD_MCP_DENIED);
     uint32_t f = caller->required_feature;
@@ -423,7 +452,7 @@ MdMcpOutcome md_mcp_operation_begin(const MdMcpCaller *caller, unsigned duration
         int64_t budget = is_media(f) ? 2000 + duration_ms : idle_budget(f);
         *slot = (MdMcpLease){ .owner = *caller, .serial = ++ctx->next,
             .deadline = now + budget, .hard_limit = now + SERVICE_LIFETIME_MS, .running = true, .large = large,
-            .work = work, .data = data, .destroy = destroy };
+            .work = work, .data = data, .destroy = destroy, .interrupt = interrupt };
         slot->owner.connected = NULL;
         slot->owner.transport = NULL;
         memcpy(slot->handle, handle, sizeof(handle));
@@ -434,7 +463,7 @@ MdMcpOutcome md_mcp_operation_begin(const MdMcpCaller *caller, unsigned duration
             out = status(slot, "pending", MD_MCP_OK);
             pthread_cond_broadcast(&ctx->cv);
         } else {
-            slot->serial = 0;
+            *slot = (MdMcpLease){0};
             out.code = MD_MCP_UNAVAILABLE;
         }
     }
@@ -474,6 +503,7 @@ static MdMcpOutcome lookup(const MdMcpCaller *caller, const char *handle, Lookup
                 retire(op);
                 out.operation = 0;
             } else if (!op->closed) {
+                interrupt_work(op);
                 retain_result(ctx, op);
                 op->open = false;
                 op->closed = true;
