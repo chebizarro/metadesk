@@ -1,5 +1,8 @@
 #include "management_ipc.h"
 #include "md_test.h"
+#include "../src/host/host_services.h"
+#include "mcp_context_fixture.h"
+#include <inttypes.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -25,6 +28,115 @@ static cJSON *call(const char *path,const char *method) {
     cJSON *j=cJSON_CreateObject();cJSON_AddNumberToObject(j,"v",1);cJSON_AddStringToObject(j,"method",method);
     cJSON *r=md_management_call(path,j);cJSON_Delete(j);return r;
 }
+static uint32_t files_ready(void *host) { (void)host; return MD_FEATURE_FILES_READ; }
+static uint32_t live_files(const char *peer, uint32_t caps, void *data) {
+    (void)peer; (void)caps; (void)data; return MD_FEATURE_FILES_READ;
+}
+
+static cJSON *stop(const char *path,const char *feature,const char *generation,const char *id) {
+    cJSON *j=cJSON_CreateObject();
+    cJSON_AddNumberToObject(j,"v",1);
+    cJSON_AddStringToObject(j,"method","feature.stop");
+    cJSON_AddStringToObject(j,"feature",feature);
+    if (generation) cJSON_AddStringToObject(j,"generation",generation);
+    if (id) cJSON_AddStringToObject(j,"operation_id",id);
+    cJSON *r=md_management_call(path,j);
+    cJSON_Delete(j);
+    MD_CHECK(r);
+    return r;
+}
+
+static const cJSON *feature_row(const cJSON *snapshot,const char *feature) {
+    const cJSON *row;
+    cJSON_ArrayForEach(row,cJSON_GetObjectItemCaseSensitive(snapshot,"feature_status"))
+        if (!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(row,"feature")),feature))
+            return row;
+    abort();
+}
+
+static void feature_status_test(const char *path,HostServices *s) {
+    const MdMcpHostProviders providers = {.ready=files_ready,.operation=host_services_mcp_operation};
+    MdMcpContext *ctx = md_mcp_context_create(&(MdMcpContextConfig){
+        .enabled=MD_FEATURE_FILES_READ,.stdio=MD_FEATURE_FILES_READ,.providers=&providers,
+        .provider_context=s,.live_features=live_files,
+    });
+    MD_CHECK(ctx);
+    host_services_set_mcp(s,ctx);
+    host_services_status_set(s,MD_FEATURE_FILES_READ,HOST_FEATURE_READY);
+    host_services_status_set(s,MD_FEATURE_SCREENSHOT,HOST_FEATURE_NEEDS_INTERACTION);
+    host_services_status_arm(s,MD_FEATURE_SCREENSHOT);
+    MdManagementSubscription *sub = md_management_subscribe(path);
+    MD_CHECK(sub);
+    cJSON *snapshot = md_management_subscription_next(sub);
+    const cJSON *shot = feature_row(snapshot,"screenshot");
+    MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(shot,"armed")));
+    char generation[33];
+    snprintf(generation,sizeof(generation),"%s",cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(snapshot,"generation")));
+    cJSON_Delete(snapshot);
+
+    MdMcpCaller stdio = {.context=ctx,.provenance=MD_MCP_STDIO,.connection=7,
+        .caps=MD_CAP_AGENT,.required_feature=MD_FEATURE_FILES_READ};
+    MdMcpCaller http = {.context=ctx,.provenance=MD_MCP_LIVE_NIP98,.pubkey="private-owner",
+        .caps=MD_CAP_AGENT,.required_feature=MD_FEATURE_FILES_READ};
+    ContextGate a,b;
+    context_gate_init(&a); context_gate_init(&b);
+    md_mcp_caller_refresh(&stdio);
+    MdMcpOutcome op = context_fixture_begin(&stdio,NULL,&a);
+    MD_CHECK(op.code == MD_MCP_OK);
+    context_gate_wait(&a,1);
+    snapshot = md_management_subscription_next(sub);
+    const cJSON *row = feature_row(snapshot,"files-read");
+    const cJSON *entry = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(row,"operations"),0);
+    char id[21];
+    snprintf(id,sizeof(id),"%" PRIu64,op.operation);
+    MD_CHECK(entry && cJSON_GetArraySize(entry) == 4);
+    MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(entry,"operation_id")),id));
+    MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(entry,"transport")),"stdio"));
+    MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(row,"state")),"active"));
+    cJSON_Delete(snapshot);
+    md_management_subscription_close(sub);
+
+    md_mcp_caller_refresh(&http);
+    MdMcpOutcome other = context_fixture_begin(&http,NULL,&b);
+    MD_CHECK(other.code == MD_MCP_OK);
+    context_gate_wait(&b,1);
+    snapshot = stop(path,"files-read","stale",id);
+    MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(snapshot,"error")),"conflict"));
+    cJSON_Delete(snapshot);
+    snapshot = stop(path,"files-read",generation,id);
+    MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(snapshot,"ok")));
+    row = feature_row(snapshot,"files-read");
+    const cJSON *ops = cJSON_GetObjectItemCaseSensitive(row,"operations");
+    MD_CHECK(cJSON_GetArraySize(ops) == 1);
+    entry = cJSON_GetArrayItem(ops,0);
+    MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(entry,"transport")),"http"));
+    char *json = cJSON_PrintUnformatted(snapshot);
+    MD_CHECK(json && !strstr(json,"private-owner") && !strstr(json,op.handle) &&
+             !strstr(json,other.handle) && !strstr(json,"worker-built"));
+    free(json);
+    cJSON_Delete(snapshot);
+
+    snapshot = stop(path,"files-read",NULL,NULL);
+    MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(snapshot,"ok")));
+    row = feature_row(snapshot,"files-read");
+    MD_CHECK(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(row,"operations")) == 0);
+    MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(row,"state")),"ready"));
+    cJSON_Delete(snapshot);
+    snapshot = stop(path,"screenshot",generation,NULL);
+    MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(snapshot,"ok")));
+    MD_CHECK(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(feature_row(snapshot,"screenshot"),"armed")));
+    cJSON_Delete(snapshot);
+    host_services_status_arm(s,MD_FEATURE_SCREENSHOT);
+    snapshot = call(path,"management.snapshot");
+    MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(feature_row(snapshot,"screenshot"),"state")),"disabled"));
+    cJSON_Delete(snapshot);
+    context_gate_release(&a); context_gate_release(&b);
+    MD_CHECK(md_mcp_context_wait_idle(ctx,md_now_ms()+3000));
+    MD_CHECK(atomic_load(&a.invalidated) == 1 && atomic_load(&b.invalidated) == 1);
+    context_gate_destroy(&a); context_gate_destroy(&b);
+    host_services_set_mcp(s,NULL);
+    md_mcp_context_destroy(ctx);
+}
 int main(void) {
     int pair[2];MD_CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
     MD_CHECK(md_management_peer_is_user(pair[0],(uint64_t)geteuid()));
@@ -37,9 +149,14 @@ int main(void) {
     MD_CHECK(mkdtemp(dir));char path[108];snprintf(path,sizeof(path),"%s/host.sock",dir);
     MdHostAccess a;MD_CHECK(!md_host_access_init(&a));
     md_host_access_set_features(&a, MD_FEATURE_SCREENSHOT);
+    HostServices services;
+    const MdCapabilityPolicy policy = {.enabled=MD_FEATURE_SCREENSHOT|MD_FEATURE_FILES_READ};
+    MD_CHECK(host_services_init(&services,&policy));
+    host_services_bind_status(&services,&a);
     MdManagementIpc *server=md_management_start(&a,NULL,NULL,path,7,NULL,NULL);MD_CHECK(server);
     MD_CHECK(!md_management_start(&a,NULL,NULL,path,7,NULL,NULL)); // cannot replace live endpoint
     cJSON *v=call(path,"management.snapshot");MD_CHECK(v&&cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(v,"ok")));cJSON_Delete(v);
+    feature_status_test(path,&services);
     md_host_access_lifecycle(&a,true,"waiting");
     v=call(path,"management.snapshot");
     cJSON *host=cJSON_GetObjectItemCaseSensitive(v,"host");
@@ -139,7 +256,9 @@ int main(void) {
     char link[108];snprintf(link,sizeof(link),"%s/link",dir);MD_CHECK(!symlink(path,link));
     MD_CHECK(!call(link,"management.snapshot"));unlink(link);
     MD_CHECK(!chmod(dir,0755));MD_CHECK(!call(path,"management.snapshot"));MD_CHECK(!chmod(dir,0700));
-    md_management_stop(server);MD_CHECK(lstat(path,&st)<0);md_host_access_destroy(&a);
+    md_management_stop(server);
+    host_services_destroy(&services);
+    MD_CHECK(lstat(path,&st)<0);md_host_access_destroy(&a);
     MD_CHECK(!md_host_access_init(&a));
     FILE *regular=fopen(path,"wx");MD_CHECK(regular);fclose(regular);
     MD_CHECK(!md_management_start(&a,NULL,NULL,path,7,NULL,NULL));

@@ -35,7 +35,7 @@ struct MdMcpLease {
     uint64_t serial;
     char handle[33];
     int64_t deadline, expires, hard_limit, payload_expires;
-    bool running, large, retired, open, closed;
+    bool running, large, retired, open, closed, reported;
     MdMcpCode error;
     MdMcpBlob *result;
     MdMcpWork work;
@@ -84,8 +84,19 @@ static int64_t idle_budget(uint32_t feature)
     return feature == MD_FEATURE_SHELL ? SHELL_IDLE_MS : FILE_IDLE_MS;
 }
 
+static void report(MdMcpLease *op, bool started)
+{
+    if (op->reported == started) return;
+    op->reported = started;
+    const MdMcpContextConfig *cfg = &op->owner.context->config;
+    if (cfg->providers && cfg->providers->operation)
+        cfg->providers->operation(cfg->provider_context, op->owner.required_feature,
+                                  op->serial, op->owner.provenance, started);
+}
+
 static void retire(MdMcpLease *op)
 {
+    report(op, false);
     blob_release(op->result);
     op->result = NULL;
     op->retired = true;
@@ -146,6 +157,12 @@ MdMcpContext *md_mcp_context_create(const MdMcpContextConfig *config)
     MdMcpContext *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) return NULL;
     ctx->config = *config;
+    /* CLI callers can copy IDs independently of the snapshot generation.
+     * Don't reuse the same sequence on the next host run. */
+    if (config->providers && config->providers->operation) {
+        if (RAND_bytes((unsigned char *)&ctx->next, sizeof(ctx->next)) != 1) goto fail;
+        ctx->next &= UINT64_C(0x3fffffffffffffff);
+    }
     if (pthread_mutex_init(&ctx->mu, NULL)) goto fail;
     if (md_cond_init_monotonic(&ctx->cv)) goto fail_mu;
     if (pthread_create(&ctx->reaper, NULL, reap, ctx)) goto fail_cv;
@@ -252,6 +269,23 @@ void md_mcp_context_invalidate(MdMcpContext *ctx, uint32_t features)
             retire(&ctx->ops[i]);
     pthread_cond_broadcast(&ctx->cv);
     pthread_mutex_unlock(&ctx->mu);
+}
+
+bool md_mcp_context_invalidate_operation(MdMcpContext *ctx, uint32_t feature, uint64_t id)
+{
+    if (!ctx || !id) return false;
+    bool stopped = false;
+    pthread_mutex_lock(&ctx->mu);
+    for (size_t i = 0; i < TABLE_LIMIT; ++i) {
+        MdMcpLease *op = &ctx->ops[i];
+        if (op->serial != id || op->retired || op->owner.required_feature != feature) continue;
+        retire(op);
+        stopped = true;
+        pthread_cond_broadcast(&ctx->cv);
+        break;
+    }
+    pthread_mutex_unlock(&ctx->mu);
+    return stopped;
 }
 
 void md_mcp_caller_disconnect(const MdMcpCaller *caller)
@@ -375,6 +409,7 @@ static void *run_operation(void *data)
             if (!op->expires) op->expires = now + (is_media(f) ? MEDIA_RETAIN_MS : TERMINAL_RETAIN_MS);
         }
     }
+    if (!op->open || op->retired) report(op, false);
     blob_release(blob);
     pthread_cond_broadcast(&ctx->cv);
     pthread_mutex_unlock(&ctx->mu);
@@ -435,7 +470,7 @@ MdMcpOutcome md_mcp_operation_begin(const MdMcpCaller *caller, unsigned duration
         out.code = MD_MCP_DENIED;
     else if (slot && active < OP_LIMIT && principal < PRINCIPAL_LIMIT &&
              (!large || ctx->builds < BUILD_LIMIT) &&
-             ctx->next != UINT64_MAX) {
+             ctx->next < INT64_MAX) {
         int64_t budget = is_media(f) ? 2000 + duration_ms : idle_budget(f);
         *slot = (MdMcpLease){ .owner = *caller, .serial = ++ctx->next,
             .deadline = now + budget, .hard_limit = now + SERVICE_LIFETIME_MS, .running = true, .large = large,
@@ -445,6 +480,7 @@ MdMcpOutcome md_mcp_operation_begin(const MdMcpCaller *caller, unsigned duration
         memcpy(slot->handle, handle, sizeof(handle));
         pthread_t thread;
         if (!pthread_create(&thread, &attr, run_operation, slot)) {
+            report(slot, true);
             ++ctx->workers;
             if (large) ++ctx->builds;
             out = status(slot, "pending", MD_MCP_OK);
@@ -497,6 +533,7 @@ static MdMcpOutcome lookup(const MdMcpCaller *caller, const char *handle, Lookup
                 out.operation = 0;
             } else if (!op->closed) {
                 retain_result(ctx, op);
+                report(op, false);
                 op->open = false;
                 op->closed = true;
                 op->error = MD_MCP_OK;

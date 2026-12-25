@@ -955,6 +955,14 @@ host_sources = files('src/core/encode_openh264_fetch.c', 'src/host/main.c', 'src
   'src/host/mcp_nostr_acl.c', 'src/host/mcp_proxy.c',
   'src/host/capture_sync.c', 'src/host/capture_owner.c', 'src/host/mcp_capture.c', 'src/host/lifecycle.c',
   'src/host/host_services.c', 'src/host/instance_lock.c')
+host_files_sources = []
+if host_os == 'linux' or host_os == 'darwin'
+  host_files_sources = files('src/host/host_files.c', 'src/host/file_root_posix.c')
+  host_sources += host_files_sources
+  test_host_files = executable('test_host_files', host_files_sources + files('tests/test_host_files.c'),
+    c_args : ['-DHOST_FILES_TEST'], dependencies : [dep_metadesk, dep_crypto, dep_threads])
+  test('POSIX host files', test_host_files, timeout : 30, workdir : meson.current_build_dir())
+endif
 host_includes = [core_inc]
 host_c_args = []
 host_deps = [dep_metadesk] + dep_oh_fetch
@@ -974,7 +982,8 @@ host_c_args += screenshot_host_args
 host_deps += screenshot_host_deps
 
 screenshot_fixture_sources = files('tests/screenshot_capture_fixture.c', 'src/core/capture.c',
-  'src/host/capture_owner.c') + screenshot_host_sources
+  'src/host/capture_owner.c', 'src/host/host_services.c') + screenshot_host_sources
+screenshot_fixture_sources += host_files_sources
 
 # Headless host access administration (md-pss).
 host_sources += files('src/host/access_cli.c')
@@ -1517,6 +1526,7 @@ host_binding_sources = files('tests/test_host_binding.c', 'src/core/encode_openh
   'src/host/mcp_nostr_acl.c', 'src/host/mcp_proxy.c', 'src/host/capture_sync.c',
   'src/host/lifecycle.c', 'src/host/capture_cli.c', 'src/host/mcp_capture.c',
   'src/host/host_services.c', 'src/host/instance_lock.c') + screenshot_host_sources
+host_binding_sources += host_files_sources
 if dep_png.found()
   host_binding_sources += files('src/client/viewer_screenshot.c')
 endif
@@ -1824,8 +1834,10 @@ test_host_access = executable('test_host_access', files('tests/test_host_access.
   dependencies : dep_metadesk)
 test('host attended access state machine', test_host_access, timeout : 30)
 if host_os == 'linux' or host_os == 'darwin'
-  test_management_ipc = executable('test_management_ipc', files('tests/test_management_ipc.c'),
-    dependencies : dep_metadesk)
+  test_management_ipc = executable('test_management_ipc',
+    files('tests/test_management_ipc.c', 'src/host/host_services.c', 'src/host/capture_owner.c') +
+    host_files_sources,
+    dependencies : [dep_metadesk, dep_crypto, dep_threads])
   test('management IPC peer credentials', test_management_ipc, timeout : 30)
 elif host_os == 'windows'
   test_management_win32 = executable('test_management_win32', files('tests/test_management_win32.c'),

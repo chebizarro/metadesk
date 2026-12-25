@@ -50,6 +50,10 @@ typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t changed;
     MdHostAccessSnapshot view;
+    /* Optional host feature projection, installed before management starts. */
+    void *feature_data;
+    void (*feature_snapshot)(void *, cJSON *);
+    const char *(*feature_stop)(void *, uint32_t, uint64_t);
     bool stopped, stop_notified;
     bool active_taken;
     int64_t startup_until; /* armed only on a taken, still-fresh reservation */
@@ -71,6 +75,7 @@ int md_host_access_init(MdHostAccess *a);
 /* Set once before publishing the access state to transport threads. */
 void md_host_access_set_features(MdHostAccess *a, uint32_t features);
 void md_host_access_lifecycle(MdHostAccess *a, bool managed, const char *state);
+void md_host_access_feature_changed(MdHostAccess *a);
 void md_host_access_desktop(MdHostAccess *a, MdDesktopAccessStatus status);
 void md_host_access_destroy(MdHostAccess *a);
 /* Fence new work without waking watchers; stop completes the wake phase. */

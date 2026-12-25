@@ -17,6 +17,7 @@ static void notify_source_lost(HostMcpCapture *capture) {
 
 static void *capture_pump(void *userdata) {
     HostMcpCapture *capture = userdata;
+    bool failed = false;
     pthread_mutex_lock(&capture->mu);
     while (!capture->stopping) {
         pthread_mutex_unlock(&capture->mu);
@@ -24,12 +25,11 @@ static void *capture_pump(void *userdata) {
         HostCaptureFrame frame;
         int rc = host_capture_owner_acquire(capture->owner, MCP_CAPTURE_INTERVAL_MS, &frame);
         if (rc != 0 && rc != MD_CAPTURE_IDLE) {
+            failed = true;
             fprintf(stderr, "host[mcp]: capture stopped (%d); restart locally to rearm\n", rc);
             /* acquire() has already fenced the cache. Retire MCP results
              * before backend stop, which can wait for platform teardown. */
-            notify_source_lost(capture);
-            host_capture_owner_stop(capture->owner);
-            return NULL;
+            goto stop;
         }
         /* Damage-idle keeps the last healthy frame. Pace even backends that
          * return immediately, and let shutdown wake the pacing wait. */
@@ -39,14 +39,19 @@ static void *capture_pump(void *userdata) {
             if (rc == ETIMEDOUT) break;
             if (rc != 0) {
                 pthread_mutex_unlock(&capture->mu);
+                host_capture_owner_fence(capture->owner);
+                failed = true;
                 goto stop;
             }
         }
     }
     pthread_mutex_unlock(&capture->mu);
 stop:
+    if (failed) {
+        notify_source_lost(capture);
+        if (capture->failed) capture->failed(capture->failed_data);
+    }
     host_capture_owner_stop(capture->owner);
-    notify_source_lost(capture);
     return NULL;
 }
 
@@ -88,12 +93,16 @@ void host_mcp_capture_watch_loss(HostMcpCapture *capture, void (*callback)(void 
     pthread_mutex_unlock(&capture->mu);
 }
 
-void host_mcp_capture_stop(HostMcpCapture *capture) {
-    if (!capture->owner) return;
+void host_mcp_capture_request_stop(HostMcpCapture *capture) {
     pthread_mutex_lock(&capture->mu);
     capture->stopping = true;
     pthread_cond_signal(&capture->wake);
     pthread_mutex_unlock(&capture->mu);
+}
+
+void host_mcp_capture_stop(HostMcpCapture *capture) {
+    if (!capture->owner) return;
+    host_mcp_capture_request_stop(capture);
     pthread_join(capture->thread, NULL);
     pthread_cond_destroy(&capture->wake);
     pthread_mutex_destroy(&capture->mu);

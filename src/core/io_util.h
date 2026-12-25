@@ -26,4 +26,7 @@ int md_fd_write_deadline(MdSocket fd, const void *buf, size_t len,
 /* Sole-reader CRT/POSIX fd read. Timeout returns -1/EAGAIN; EOF returns 0. */
 ssize_t md_fd_read_timeout(int fd, void *buf, size_t len, int timeout_ms);
 
+/* Sole-reader fd read. EOF or a signalled stop (POSIX pipe / Win32 event) returns 0. */
+ssize_t md_fd_read_until_stop(int fd, void *buf, size_t len, intptr_t stop);
+
 #endif

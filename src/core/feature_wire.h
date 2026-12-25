@@ -58,6 +58,7 @@ typedef struct {
     uint64_t id;
     MdWireFeature feature;
     bool opened;
+    uint64_t local_activity; /* host-local status ID, not a wire field */
     MdFeatureFlow flow[2];
 } MdFeatureOperation;
 

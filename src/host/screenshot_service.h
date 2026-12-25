@@ -12,7 +12,7 @@ typedef struct HostScreenshotService HostScreenshotService;
 HostScreenshotService *host_screenshot_service_create(HostCaptureOwner *owner);
 void host_screenshot_service_destroy(HostScreenshotService *service);
 /* Host startup only. Empty slot if disabled or no capture was armed. */
-HostServiceSlot host_screenshot_service_slot(const HostServices *services);
+HostServiceSlot host_screenshot_service_slot(HostServices *services);
 /* Both transports share the reservation and capture/encode implementation.
  * A successful reservation must be released after capture (including errors). */
 uint64_t host_screenshot_service_generation(HostScreenshotService *service);

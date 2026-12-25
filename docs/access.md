@@ -471,3 +471,32 @@ Quality uses `--max-size WxH --bitrate BPS --fps FPS`, clamped by host policy.
 F1 exposes session quality and granted monitor switching. `--save-quality` stores
 per-host preferences in a self-encrypted NIP-78 document; it stores no grants.
 See [W15 design and verification](reviews/w15-session-features.md) for boundaries.
+
+### Local feature activity and Stop
+
+The Managers show host feature status and active operations. On a headless
+host or on Windows, use the same owner-only management endpoint:
+
+```sh
+metadesk-host access features
+metadesk-host access stop screenshot
+metadesk-host access stop files-read OPERATION_ID
+```
+
+Use `access --socket PATH` (including a named-pipe path on Windows) for a
+custom endpoint, or `access --host-key HEX` to choose an identity explicitly.
+A standalone MCP host uses the saved host role’s endpoint, or the reserved
+host key of 64 zeroes when there is no saved role, unless started with
+`--management-socket`. These commands do not contact a signer or relay.
+Closing stdio also stops a stdio host, even when no management endpoint
+is available.
+
+The management snapshot and subscription publish `feature_status` with
+`feature`, `state`, `armed`, and `operations`. The operation ID is an opaque
+decimal string scoped to the enclosing snapshot's `generation`. Operations
+expose only ID, owner class, transport and host-relative direction. A
+`feature.stop` command with a specific operation ID must include that
+generation; without an ID it stops the entire named feature. Stopping armed
+capture disarms the feature for this host run, including its other capture
+operations. Restart locally to rearm. This does not stop legacy desktop video
+from a shared capture source or recall bytes already delivered.

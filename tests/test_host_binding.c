@@ -210,9 +210,26 @@ static void test_mcp_capture_failure_keeps_a11y(void) {
     HostServices services;
     const MdCapabilityPolicy policy = { .enabled = MD_FEATURE_SCREENSHOT };
     MD_CHECK(host_services_init(&services, &policy));
+    char endpoint[128];
+#ifdef _WIN32
+    snprintf(endpoint,sizeof(endpoint),"\\\\.\\pipe\\md-capture-fixture-%lu",(unsigned long)GetCurrentProcessId());
+#else
+#ifdef __APPLE__
+    char dir[] = "/private/tmp/md-capture-fixture-XXXXXX";
+#else
+    char dir[] = "/tmp/md-capture-fixture-XXXXXX";
+#endif
+    MD_CHECK(mkdtemp(dir));
+    snprintf(endpoint,sizeof(endpoint),"%s/control.sock",dir);
+#endif
     MD_CHECK(host_run_mcp(false, false, 0, false, NULL, true, NULL,
                           MD_MCP_TREE_FORMAT_JSON, &(MdMcpBridgeConfig){0}, NULL, 0,
-                          true, &services, &(MdCaptureConfig){0}) == 0);
+                          true, &services, &(MdCaptureConfig){.unattended=true}, endpoint) == 0);
+#ifndef _WIN32
+    char lock[140];
+    snprintf(lock,sizeof(lock),"%s.lock",endpoint);
+    MD_CHECK(unlink(lock) == 0 && rmdir(dir) == 0);
+#endif
     mcp_capture_failure_test = fake_output_capture = fail_output_capture = false;
 }
 
@@ -2587,6 +2604,37 @@ static void test_legacy_feature_stream(void) {
     destroy_pair(p);
 }
 
+static void test_local_stream_stop(void) {
+    MdHostAccess access;
+    HostServices services;
+    const MdCapabilityPolicy policy = {.enabled=MD_FEATURE_FILES_READ};
+    MD_CHECK(!md_host_access_init(&access));
+    MD_CHECK(host_services_init(&services,&policy));
+    HostCtx ctx = {.services=&services};
+    MD_CHECK(!pthread_mutex_init(&ctx.client_mu,NULL));
+    host_services_bind_status(&services,&access);
+    services.stream_data = &ctx;
+    services.stream_stop = host_stop_stream_feature;
+    MdFeatureFrame start = {.feature=MD_WIRE_FILES_READ,.kind=MD_FEATURE_START,
+        .operation_id=33,.body=(const uint8_t *)"{}",.body_len=2};
+    MdFeatureOperation *op = NULL;
+    MD_CHECK(md_feature_admit(&ctx.feature_ops,&start,MD_FEATURE_VIEWER,MD_FEATURE_FILES_READ,
+        MD_FEATURE_FILES_READ,&op) == MD_FEATURE_DISPATCH && op);
+    uint64_t id = UINT64_C(1) << 63;
+    op->local_activity = id;
+    host_services_op_started(&services,MD_FEATURE_FILES_READ,id,atomic_load(&services.generation),
+        "viewer",HOST_FEATURE_STREAM,HOST_FEATURE_OUT);
+    MD_CHECK(!access.feature_stop(access.feature_data,MD_FEATURE_FILES_READ,id));
+    MD_CHECK(!op->id);
+    MD_CHECK(md_feature_admit(&ctx.feature_ops,&start,MD_FEATURE_VIEWER,MD_FEATURE_FILES_READ,
+        MD_FEATURE_FILES_READ,&op) == MD_FEATURE_CLOSE);
+    MD_CHECK(!strcmp(access.feature_stop(access.feature_data,MD_FEATURE_FILES_READ,id),"not_found"));
+    host_clear_features(&ctx);
+    pthread_mutex_destroy(&ctx.client_mu);
+    host_services_destroy(&services);
+    md_host_access_destroy(&access);
+}
+
 static void test_feature_dispatch(void) {
     Pair p = pair();
     MdSession s;
@@ -2646,6 +2694,95 @@ static bool screenshot_receive(Pair p, MdFeatureFrame *frame, uint8_t **body) {
         md_feature_decode(frame, *body, header.payload_len);
 }
 
+static bool screenshot_join_worker(HostCtx *ctx) {
+    host_screenshot_pump(ctx);
+    if (!ctx->screenshot.started) return false;
+    pthread_join(ctx->screenshot.thread, NULL);
+    pthread_mutex_lock(&ctx->client_mu);
+    ctx->screenshot.started = false;
+    pthread_mutex_unlock(&ctx->client_mu);
+    host_screenshot_pump(ctx);
+    return true;
+}
+
+static void test_screenshot_local_stop(void) {
+    const MdCapabilityPolicy policy = {.enabled = MD_FEATURE_SCREENSHOT};
+    HostServices services;
+    MdHostAccess access;
+    MD_CHECK(host_services_init(&services, &policy));
+    MD_CHECK(!md_host_access_init(&access));
+    host_services_bind_status(&services, &access);
+
+    fake_output_capture = true;
+    services.capture = host_capture_owner_create(&(MdCaptureConfig){0});
+    HostCaptureFrame first;
+    MD_CHECK(!host_capture_owner_arm(services.capture, 0, &first));
+    fake_output_capture = false;
+    services.screenshot = host_screenshot_service_slot(&services);
+    host_services_status_arm(&services, MD_FEATURE_SCREENSHOT);
+
+    Pair p = pair();
+    MdSession s;
+    MdSessionAccept a = reserve_features(&s, MD_CAP_VIDEO, MD_FEATURE_SCREENSHOT);
+    send_proof(p, &a); MD_CHECK(!md_stream_accept_binding(p.host, &s));
+    ack_features(p, MD_CAP_VIDEO, MD_FEATURE_SCREENSHOT);
+    HostCtx ctx = {.session = &s, .services = &services, .client = p.host,
+        .screenshot_service = services.screenshot.instance};
+    MD_CHECK(!pthread_mutex_init(&ctx.client_mu, NULL));
+    MD_CHECK(!pthread_cond_init(&ctx.writer.ready, NULL));
+    ctx.writer.feature = (MdSendQueue){.slots = ctx.writer.feature_slots,
+        .capacity = MD_FEATURE_QUEUE_SLOTS};
+    ctx.writer.started = true; /* Hold writer at the queue boundary. */
+    services.stream_data = &ctx;
+    services.stream_stop = host_stop_stream_feature;
+
+    /* Hold snapshot acquisition until local Stop returns: Stop must neither
+     * wait for the worker nor allow queued bytes to survive cancellation. */
+    pthread_mutex_lock(&services.capture->mu);
+    screenshot_send(&ctx, (MdFeatureFrame){.feature = MD_WIRE_SCREENSHOT, .kind = MD_FEATURE_START,
+        .operation_id = 33, .body = (const uint8_t *)"{}", .body_len = 2});
+    host_screenshot_pump(&ctx);
+
+    pthread_mutex_lock(&ctx.client_mu);
+    uint64_t id = ctx.screenshot.op ? ctx.screenshot.op->local_activity : 0;
+    MD_CHECK(id > INT64_MAX && ctx.screenshot.started);
+    const uint8_t byte = 42;
+    MdFeatureFrame queued = {.feature = MD_WIRE_SCREENSHOT, .kind = MD_FEATURE_DATA,
+        .operation_id = 33, .body = &byte, .body_len = 1};
+    MD_CHECK(host_enqueue_feature(&ctx, &queued, ctx.control_epoch, MD_SEND_PROGRESS));
+    pthread_mutex_unlock(&ctx.client_mu);
+
+    pthread_mutex_lock(&services.status_mu);
+    MD_CHECK(services.operations[0].id == id &&
+        services.operations[0].transport == HOST_FEATURE_STREAM &&
+        services.operations[0].direction == HOST_FEATURE_OUT);
+    pthread_mutex_unlock(&services.status_mu);
+    MD_CHECK(!access.feature_stop(access.feature_data, MD_FEATURE_SCREENSHOT, id));
+    pthread_mutex_lock(&ctx.client_mu);
+    MD_CHECK(!ctx.screenshot.op && atomic_load(&ctx.screenshot.cancelled));
+    MD_CHECK(ctx.writer.feature.count == 1);
+    MdSendPacket packet = md_send_queue_pop(&ctx.writer.feature);
+    MD_CHECK(packet.feature.kind == MD_FEATURE_STATE && packet.feature.operation_id == 33);
+    free(packet.data);
+    pthread_mutex_unlock(&ctx.client_mu);
+
+    pthread_mutex_lock(&services.status_mu);
+    MD_CHECK(!services.operations[0].id);
+    pthread_mutex_unlock(&services.status_mu);
+    pthread_mutex_unlock(&services.capture->mu);
+    host_screenshot_drain(&ctx);
+
+    pthread_mutex_lock(&ctx.client_mu);
+    host_clear_features(&ctx);
+    md_send_queue_clear(&ctx.writer.feature);
+    pthread_mutex_unlock(&ctx.client_mu);
+    pthread_cond_destroy(&ctx.writer.ready);
+    pthread_mutex_destroy(&ctx.client_mu);
+    destroy_pair(p);
+    host_services_destroy(&services);
+    md_host_access_destroy(&access);
+}
+
 static void test_screenshot_transfer(void) {
     fake_output_capture = true;
     HostCaptureOwner *owner = host_capture_owner_create(&(MdCaptureConfig){0});
@@ -2674,6 +2811,7 @@ static void test_screenshot_transfer(void) {
     /* MCP and the viewer contend for the same service reservation. */
     MD_CHECK(host_screenshot_service_reserve(service) == MD_MCP_OK);
     screenshot_send(&ctx, start);
+    MD_CHECK(screenshot_join_worker(&ctx));
     if (!screenshot_receive(p, &frame, &body)) { MD_CHECK(false); goto done; }
     state = md_feature_parse_json(&frame);
     const char *error = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(state, "error"));
@@ -2684,10 +2822,7 @@ static void test_screenshot_transfer(void) {
 
     ++start.operation_id;
     screenshot_send(&ctx, start);
-    if (!ctx.screenshot.started) { MD_CHECK(false); goto done; }
-    pthread_join(ctx.screenshot.thread, NULL);
-    ctx.screenshot.started = false;
-    host_screenshot_pump(&ctx);
+    if (!screenshot_join_worker(&ctx)) { MD_CHECK(false); goto done; }
     if (!screenshot_receive(p, &frame, &body)) { MD_CHECK(false); goto done; }
     state = md_feature_parse_json(&frame);
     MD_CHECK(frame.operation_id == start.operation_id && frame.kind == MD_FEATURE_STATE);
@@ -3066,7 +3201,9 @@ int main(int argc, char **argv) {
     test_feature_dispatch();
 #ifdef MD_HAVE_SCREENSHOT
     test_screenshot_transfer();
+    test_screenshot_local_stop();
 #endif
+    test_local_stream_stop();
     test_quality_rebind();
     test_clipboard_dispatch();
     test_monitor_switch();

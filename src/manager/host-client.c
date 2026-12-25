@@ -297,7 +297,9 @@ static void command_done(GObject *source,GAsyncResult *result,gpointer data) {
     cJSON *j=g_task_propagate_pointer(G_TASK(result),NULL);
     if (op->epoch!=self->epoch) { cJSON_Delete(j); return; }
     self->busy=FALSE;
-    if (!j) { failed(self,"Host reply unavailable — a policy write may have reached the relay; reconnect and review before retrying"); return; }
+    gboolean stop=!strcmp(md_manager_json_string(op->command,"method"),"feature.stop");
+    if (!j) { failed(self,stop ? "Stop reply unavailable — reconnect and review feature activity" :
+        "Host reply unavailable — a policy write may have reached the relay; reconnect and review before retrying"); return; }
     if (apply(self,j)) {
         if (cJSON_GetObjectItemCaseSensitive(j,"clients")) {
             cJSON_Delete(self->policy); self->policy=cJSON_Duplicate(j,TRUE);
@@ -312,18 +314,19 @@ static void command_done(GObject *source,GAsyncResult *result,gpointer data) {
             else if (!strcmp(error,"local_reallow_write_failed")) detail="The client is still blocked here. The host couldn’t save the change.";
             else if (!strcmp(error,"local_deny_limit")) detail="The local removal list is full. No new removal was made.";
             g_autofree char *message=detail?g_strdup_printf("Not completed: %s",detail):
+                stop ? g_strdup_printf("Stop not completed: %s",error) :
                 g_strdup_printf("Not completed: %s. Review current state before retrying; a policy publication may already be durable.",error);
             status(self,message);
         }
         changed(self);
-        if (!cJSON_GetObjectItemCaseSensitive(j,"clients")) md_manager_host_refresh_access(self);
+        if (!stop && !cJSON_GetObjectItemCaseSensitive(j,"clients")) md_manager_host_refresh_access(self);
     }
     cJSON_Delete(j);
 }
 void md_manager_host_command(MdManagerHost *self,const cJSON *command) {
     if (!self->ready || self->busy) return;
-    self->busy=TRUE; changed(self);
     Operation *op=operation(self); op->command=cJSON_Duplicate(command,TRUE);
+    self->busy=TRUE; changed(self);
     GTask *task=g_task_new(self,NULL,command_done,NULL);
     g_task_set_task_data(task,op,operation_free); g_task_run_in_thread(task,command_work); g_object_unref(task);
 }

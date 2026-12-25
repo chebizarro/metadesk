@@ -239,6 +239,7 @@ static NSDictionary *Query(NSString *method) { return @{@"v":@1, @"method":metho
 static uint64_t Rev(NSDictionary *j) { return [j[@"revision"] unsignedLongLongValue]; }
 static NSString *Failure(NSString *error) {
     if ([error isEqual:@"conflict"]) return @"Host or policy changed. Review current state before trying again.";
+    if ([error isEqual:@"not_found"]) return @"That feature operation is no longer active.";
     if ([error isEqual:@"feature_vocabulary_required"]) return @"This feature grant is read-only with this manager.";
     if ([error isEqual:@"cancelled_or_expired_after_publish"]) return @"Request cancelled or expired after publication. Refresh private policy; the remembered grant may already be durable.";
     if ([error isEqual:@"removed_here_unconfirmed"]) return @"Removed here; removal not confirmed on relays.";
@@ -414,8 +415,9 @@ static NSString *Failure(NSString *error) {
         NSString *method = command[@"method"];
         BOOL list = [method isEqual:@"access.list"], permissions = [method isEqual:@"host.permissions"];
         BOOL discovery = [method isEqual:@"host.set_discovery"];
+        BOOL stop = [method isEqual:@"feature.stop"];
         BOOL valid = list || permissions || ([command[@"generation"] isEqual:self->_snapshot[@"generation"]] &&
-            (discovery || Rev(command) == Rev(self->_snapshot)));
+            (stop || discovery || Rev(command) == Rev(self->_snapshot)));
         if (valid && [method isEqual:@"requests.decide"]) {
             NSString *token = [NSString stringWithFormat:@"%@/%@", command[@"generation"], command[@"request_id"]];
             NSTimeInterval now = NSDate.date.timeIntervalSince1970;
@@ -441,7 +443,7 @@ static NSString *Failure(NSString *error) {
             else valid = Bool(command[@"public_announcement_enabled"]) &&
                 [command isEqual:MDPublicAnnouncementCommand(self->_snapshot,[command[@"public_announcement_enabled"] boolValue])];
         }
-        if (![@[@"access.list",@"access.set",@"access.remove",@"host.permissions",@"requests.decide",@"session.kick",@"host.set_discovery"] containsObject:method ?: NSNull.null]) valid=NO;
+        if (![@[@"access.list",@"access.set",@"access.remove",@"host.permissions",@"requests.decide",@"session.kick",@"host.set_discovery",@"feature.stop"] containsObject:method ?: NSNull.null]) valid=NO;
         if (!valid) { self->_status = Failure(@"conflict"); [self emit]; return; }
         self->_busy = YES; [self emit];
         if (list) {
@@ -461,8 +463,10 @@ static NSString *Failure(NSString *error) {
         if (!reply) { [self fail:@"Host reply unavailable. An edit may already be durable; reconnect and review before retrying."]; return; }
         if (![self apply:reply]) return;
         NSString *outcome = [reply[@"ok"] boolValue] ? @"Host acknowledged the operation" : Failure(reply[@"error"]);
-        self->_policy = nil;
-        [self fetchPolicy];
+        if (!stop) {
+            self->_policy = nil;
+            [self fetchPolicy];
+        }
         if (self->_fd >= 0) { self->_status = outcome; [self emit]; }
     } });
 }

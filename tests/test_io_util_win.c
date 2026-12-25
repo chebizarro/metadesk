@@ -14,6 +14,13 @@ static void read_cancel_and_reuse(void) {
     char byte = 0;
     MD_CHECK(md_fd_read_timeout(fds[0], &byte, 1, 10) == -1 && errno == EAGAIN);
     MD_CHECK(_get_osfhandle(fds[0]) == handle);
+    HANDLE stop = CreateEventW(NULL, TRUE, TRUE, NULL);
+    MD_CHECK(stop != NULL);
+    if (stop) {
+        /* Stdin remains open and empty; only the event can end this read. */
+        MD_CHECK(md_fd_read_until_stop(fds[0], &byte, 1, (intptr_t)stop) == 0);
+        CloseHandle(stop);
+    }
     MD_CHECK(_write(fds[1], "x", 1) == 1);
     MD_CHECK(md_fd_read_timeout(fds[0], &byte, 1, 2000) == 1 && byte == 'x');
     _close(fds[1]);
