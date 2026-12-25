@@ -18,6 +18,10 @@
 #include "session.h"
 #include "log.h"
 #include "md_time.h"
+#ifdef MD_HAVE_SCREENSHOT
+#include "mcp_tools.h"
+#include "screenshot_service.h"
+#endif
 
 #include <cjson/cJSON.h>
 #include <netinet/in.h>
@@ -75,37 +79,6 @@ static cJSON *act_tool(const cJSON *args, bool *is_error, char **msg, void *ud) 
     return text_result("acted");
 }
 
-static uint32_t media_ready(void *data) {
-    (void)data;
-    return MD_FEATURE_SCREENSHOT;
-}
-
-static MdMcpBlob *max_media(const MdMcpLease *lease, void *data) {
-    (void)data;
-    /* Synthetic bytes only: test transport sizing, not PNG decoding. */
-    size_t n = 4 * ((MD_MCP_PNG_MAX + 2) / 3);
-    char *encoded = malloc(n + 1);
-    if (!encoded) return NULL;
-    memset(encoded, 'A', n);
-    /* 5 MiB mod 3 is 2, hence one pad character. */
-    encoded[n - 1] = '=';
-    encoded[n] = '\0';
-    MdMcpBlob *result = md_mcp_lease_result(lease, "ready", MD_MCP_OK,
-        NULL, "image/png", encoded, MD_MCP_PNG_MAX);
-    free(encoded);
-    return result;
-}
-
-static MdMcpOutcome media_begin(const MdMcpCaller *caller, const cJSON *args, void *data) {
-    (void)args; (void)data;
-    return md_mcp_operation_begin(caller, 0, true, max_media, NULL, NULL);
-}
-
-static MdMcpOutcome media_take(const MdMcpCaller *caller, const cJSON *args, void *data) {
-    (void)data;
-    return md_mcp_operation_take(caller, cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, "handle")));
-}
-
 static void *serve(void *arg) {
     md_mcp_http_run(arg);
     return NULL;
@@ -133,11 +106,19 @@ int main(int argc, char **argv) {
 
     HostMcpAcl *acl = host_mcp_acl_start((const char *const *)&argv[1], relay_count);
     if (!acl) return 1;
-    static const MdMcpHostProviders providers = { .ready = media_ready };
-    MdMcpContextConfig context = { .enabled = MD_FEATURE_SCREENSHOT, .providers = &providers,
-        .live_features = host_mcp_acl_features, .live_data = acl };
-    MdMcpServerConfig scfg = { .server_name = "mcp-proxy-fixture", .server_version = "0",
-        .contextual = &context };
+    MdMcpServerConfig scfg = { .server_name = "mcp-proxy-fixture", .server_version = "0" };
+#ifdef MD_HAVE_SCREENSHOT
+    HostCaptureOwner *owner = host_capture_owner_create_bounded(&(MdCaptureConfig){.output = "near-cap"});
+    HostCaptureFrame frame;
+    if (host_capture_owner_arm(owner, 0, &frame)) return 1;
+    HostScreenshotService *service = host_screenshot_service_create(owner);
+    if (!service) return 1;
+    MdMcpToolCtx tools = { .host_providers = &host_screenshot_providers,
+                          .host_provider_context = service };
+    MdMcpContextConfig context = { .enabled = MD_FEATURE_SCREENSHOT, .providers = tools.host_providers,
+        .provider_context = service, .live_features = host_mcp_acl_features, .live_data = acl };
+    scfg.contextual = &context;
+#endif
     MdMcpServer *server = md_mcp_server_create(&scfg);
     MdMcpTool echo = { .name = "echo", .description = "echo text",
                        .input_schema = schema(), .handler = echo_tool,
@@ -148,11 +129,6 @@ int main(int argc, char **argv) {
     MdMcpTool act = { .name = "act", .description = "stand-in action tool",
                       .input_schema = schema(), .handler = act_tool,
                       .required_caps = MD_CAP_AGENT | MD_CAP_INPUT };
-    static const char *const keys[] = { "handle" };
-    MdMcpTool begin = { .name = "fixture_media", .required_feature = MD_FEATURE_SCREENSHOT,
-        .contextual = media_begin };
-    MdMcpTool take = { .name = "fixture_media_get", .required_feature = MD_FEATURE_SCREENSHOT,
-        .contextual = media_take, .argument_keys = keys, .required_arguments = 1, .argument_count = 1 };
     const char *npubs[] = { npub };
     MdMcpHttpConfig hcfg = {
         .server = server, .ephemeral_port = true,
@@ -163,8 +139,10 @@ int main(int argc, char **argv) {
     if (!server || md_mcp_server_register_tool(server, &echo) ||
         md_mcp_server_register_tool(server, &notify) ||
         md_mcp_server_register_tool(server, &act) ||
-        md_mcp_server_register_tool(server, &begin) ||
-        md_mcp_server_register_tool(server, &take) ||
+#ifdef MD_HAVE_SCREENSHOT
+        md_mcp_register_screenshot_tools(server, &tools) ||
+        md_mcp_register_media_cancel(server, MD_FEATURE_SCREENSHOT) ||
+#endif
         !(g_http = md_mcp_http_create(&hcfg)) ||
         md_mcp_server_set_write_fn(server, md_mcp_http_write, g_http)) {
         fprintf(stderr, "fixture: setup failed\n");
@@ -194,6 +172,10 @@ int main(int argc, char **argv) {
     md_mcp_http_destroy(g_http);
     host_mcp_acl_set_context(acl, NULL);
     md_mcp_server_destroy(server);
+#ifdef MD_HAVE_SCREENSHOT
+    host_screenshot_service_destroy(service);
+    host_capture_owner_destroy(owner);
+#endif
     host_mcp_acl_stop(acl);
     return 0;
 }

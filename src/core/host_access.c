@@ -76,6 +76,12 @@ static void changed(MdHostAccess *a) {
     for (size_t i=0; i<8; ++i) if (a->observers[i].notify)
         a->observers[i].notify(a->observers[i].data);
 }
+void md_host_access_feature_changed(MdHostAccess *a) {
+    if (!a) return;
+    pthread_mutex_lock(&a->mu);
+    if (!a->stopped) changed(a);
+    pthread_mutex_unlock(&a->mu);
+}
 static void remove_at(MdHostAccess *a, size_t i) {
     memmove(&a->view.requests[i], &a->view.requests[i+1],
             (--a->view.count - i) * sizeof(a->view.requests[0]));

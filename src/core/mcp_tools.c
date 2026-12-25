@@ -544,6 +544,135 @@ static void desktop_metadata(cJSON *result, void *userdata) {
 
 /* ── Registration ────────────────────────────────────────────── */
 
+static MdMcpOutcome screenshot_start(const MdMcpCaller *caller, const cJSON *args, void *data)
+{
+    const MdMcpToolCtx *ctx = data;
+    const cJSON *geometry = cJSON_GetObjectItemCaseSensitive(args, "geometry");
+    const cJSON *region = cJSON_GetObjectItemCaseSensitive(args, "region");
+    MdMcpOutcome invalid = { .code = MD_MCP_INVALID_ARGS };
+    uint64_t generation = 0;
+    if (geometry) {
+        const char *p = cJSON_GetStringValue(geometry);
+        if (!p || *p < '1' || *p > '9') return invalid;
+        for (; *p; ++p) {
+            if (*p < '0' || *p > '9' || generation > (UINT64_MAX - (*p - '0')) / 10)
+                return invalid;
+            generation = generation * 10 + (*p - '0');
+        }
+    }
+    uint32_t rect[4];
+    if (region) {
+        if (!generation || !cJSON_IsArray(region) || cJSON_GetArraySize(region) != 4)
+            return invalid;
+        for (int i = 0; i < 4; ++i) {
+            const cJSON *item = cJSON_GetArrayItem(region, i);
+            double n = cJSON_GetNumberValue(item);
+            if (!cJSON_IsNumber(item) || !(n >= (i >= 2 ? 1 : 0) && n <= UINT32_MAX) ||
+                (double)(uint32_t)n != n) return invalid;
+            rect[i] = (uint32_t)n;
+        }
+    }
+    return ctx->host_providers->screenshot_start(ctx->host_provider_context, caller,
+                                                 region ? rect : NULL, generation);
+}
+
+static MdMcpOutcome screenshot_get(const MdMcpCaller *caller, const cJSON *args, void *data)
+{
+    (void)data;
+    return md_mcp_operation_take(caller,
+        cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, "handle")));
+}
+
+static uint32_t cancel_feature(const cJSON *args, void *data)
+{
+    (void)data;
+    const char *feature = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, "feature"));
+    if (!feature) return 0;
+    if (!strcmp(feature, "screenshot")) return MD_FEATURE_SCREENSHOT;
+    return !strcmp(feature, "audio-record") ? MD_FEATURE_AUDIO_RECORD : 0;
+}
+
+static MdMcpOutcome capability_cancel(const MdMcpCaller *caller, const cJSON *args, void *data)
+{
+    (void)data;
+    return md_mcp_operation_cancel(caller,
+        cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, "handle")));
+}
+
+int md_mcp_register_media_cancel(MdMcpServer *server, uint32_t features)
+{
+    features &= MD_FEATURE_SCREENSHOT | MD_FEATURE_AUDIO_RECORD;
+    if (!features || !md_mcp_server_context(server)) return 0;
+    static const char *const keys[] = { "handle", "feature" };
+    cJSON *schema = cJSON_Parse("{\"type\":\"object\",\"additionalProperties\":false,"
+        "\"required\":[\"handle\",\"feature\"],\"properties\":{"
+        "\"handle\":{\"type\":\"string\",\"pattern\":\"^[0-9a-f]{32}$\"},\"feature\":{\"enum\":[]}}}");
+    cJSON *properties = cJSON_GetObjectItemCaseSensitive(schema, "properties");
+    cJSON *allowed = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(properties, "feature"), "enum");
+    const char *names[2];
+    int count = md_features_to_strings(features, names, 2);
+    for (int i = 0; allowed && i < count; ++i) {
+        cJSON *name = cJSON_CreateString(names[i]);
+        if (!cJSON_AddItemToArray(allowed, name)) { cJSON_Delete(name); break; }
+    }
+    MdMcpTool tool = {
+        .name = "metadesk_capability_cancel", .description = "Cancel a media operation or discard its retained result.",
+        .input_schema = schema, .contextual = capability_cancel, .select_feature = cancel_feature,
+        .required_caps = MD_CAP_AGENT, .required_feature = features,
+        .argument_keys = keys, .required_arguments = 2, .argument_count = 2,
+    };
+    if (!allowed || cJSON_GetArraySize(allowed) != count || md_mcp_server_register_tool(server, &tool)) {
+        cJSON_Delete(schema);
+        return -1;
+    }
+    return 0;
+}
+
+int md_mcp_register_screenshot_tools(MdMcpServer *server, MdMcpToolCtx *ctx)
+{
+    if (!md_mcp_server_context(server) || !ctx->host_providers ||
+        !ctx->host_providers->screenshot_start) return 0;
+    static const char *const start_keys[] = { "region", "geometry" };
+    static const char *const get_keys[] = { "handle" };
+#define HANDLE_SCHEMA "\"handle\":{\"type\":\"string\",\"pattern\":\"^[0-9a-f]{32}$\"}"
+    static const struct {
+        const char *name, *description, *schema;
+        MdMcpOutcome (*handler)(const MdMcpCaller *, const cJSON *, void *);
+        const char *const *keys;
+        size_t required, count;
+    } tools[] = {
+        { "metadesk_screenshot", "Start one screenshot of the armed source. Do not automatically retry.",
+          "{\"type\":\"object\",\"additionalProperties\":false,"
+          "\"dependentRequired\":{\"region\":[\"geometry\"]},\"properties\":{"
+          "\"region\":{\"type\":\"array\",\"minItems\":4,\"maxItems\":4,\"items\":false,"
+          "\"prefixItems\":[{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},"
+          "{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},"
+          "{\"type\":\"integer\",\"minimum\":1,\"maximum\":4294967295},"
+          "{\"type\":\"integer\",\"minimum\":1,\"maximum\":4294967295}]},"
+          "\"geometry\":{\"type\":\"string\",\"pattern\":\"^[1-9][0-9]{0,19}$\"}}}",
+          screenshot_start, start_keys, 0, 2 },
+        { "metadesk_screenshot_get", "Collect a screenshot as image/png.",
+          "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"handle\"],"
+          "\"properties\":{" HANDLE_SCHEMA "}}", screenshot_get, get_keys, 1, 1 },
+    };
+#undef HANDLE_SCHEMA
+    for (size_t i = 0; i < sizeof(tools) / sizeof(*tools); ++i) {
+        MdMcpTool tool = {
+            .name = tools[i].name, .description = tools[i].description,
+            .input_schema = cJSON_Parse(tools[i].schema), .contextual = tools[i].handler,
+            .required_caps = MD_CAP_AGENT, .required_feature = MD_FEATURE_SCREENSHOT,
+            .userdata = ctx, .argument_keys = tools[i].keys,
+            .required_arguments = tools[i].required, .argument_count = tools[i].count,
+        };
+        if (!tool.input_schema || md_mcp_server_register_tool(server, &tool)) {
+            cJSON_Delete(tool.input_schema);
+            while (i) md_mcp_server_unregister_tool(server, tools[--i].name);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int md_mcp_register_tools(MdMcpServer *server, MdMcpToolCtx *tool_ctx)
 {
     if (!server || !tool_ctx) return -1;

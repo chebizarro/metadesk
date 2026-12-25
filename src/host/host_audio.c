@@ -190,7 +190,8 @@ static bool usable(const HostAudio *a) {
 
 bool host_audio_live_current(HostAudio *a, uint64_t generation, uint64_t id) {
     pthread_mutex_lock(&a->mu);
-    bool ok = usable(a) && generation == a->generation && id && id == a->live.id;
+    bool ok = usable(a) && generation == a->generation && id && id == a->live.id &&
+              !(atomic_load(&a->services->disarmed) & MD_FEATURE_AUDIO_LIVE);
     pthread_mutex_unlock(&a->mu);
     return ok;
 }
@@ -274,16 +275,32 @@ static void worker_reset(Worker *w, uint64_t live, uint64_t record) {
     }
 }
 
+static uint32_t configured_audio(const HostAudio *a) {
+    return a->services->policy->enabled & (MD_FEATURE_AUDIO_LIVE | MD_FEATURE_AUDIO_RECORD);
+}
+
+static void report_source_lost(HostAudio *a) {
+    if (atomic_load(&a->services->fenced)) return;
+    uint32_t configured = configured_audio(a);
+    if (configured & MD_FEATURE_AUDIO_RECORD)
+        host_services_status_set(a->services, MD_FEATURE_AUDIO_RECORD, HOST_FEATURE_FAILED);
+    if (configured & MD_FEATURE_AUDIO_LIVE)
+        host_services_status_set(a->services, MD_FEATURE_AUDIO_LIVE, HOST_FEATURE_FAILED);
+}
+
 static void *worker_main(void *arg) {
     HostAudio *a = arg;
     Worker *w = a->scratch;
     uint64_t seen = 0;
+    bool loss_reported = false;
     pthread_mutex_lock(&a->mu);
     while (!a->stopping) {
         while (!a->stopping && !a->count && seen == a->revision)
             pthread_cond_wait(&a->cv, &a->mu);
         if (a->stopping) break;
         seen = a->revision;
+        bool report_loss = a->revoked && a->generation && !loss_reported;
+        loss_reported |= report_loss;
         MdMcpContext *revoke = a->revoked ? a->mcp : NULL;
         if (revoke) a->mcp = NULL;
         Live live = a->live;
@@ -300,6 +317,7 @@ static void *worker_main(void *arg) {
         a->working = true;
 #endif
         pthread_mutex_unlock(&a->mu);
+        if (report_loss) report_source_lost(a);
         if (revoke) md_mcp_context_invalidate(revoke, MD_FEATURE_AUDIO_RECORD);
         worker_reset(w, live.id, rec.id);
         HostAudioResult result = HOST_AUDIO_PENDING;
@@ -412,6 +430,14 @@ HostAudio *host_audio_arm(HostServices *s, const char *endpoint, uint64_t *gener
         host_capture_owner_unbind_audio(s->capture, a);
         return NULL;
     }
+    uint32_t configured = configured_audio(a);
+    if (configured & MD_FEATURE_AUDIO_RECORD) host_services_status_arm(s, MD_FEATURE_AUDIO_RECORD);
+    if (configured & MD_FEATURE_AUDIO_LIVE) host_services_status_arm(s, MD_FEATURE_AUDIO_LIVE);
+    /* A terminal loss can win concurrently with the arm status update. */
+    pthread_mutex_lock(&a->mu);
+    bool lost = a->revoked;
+    pthread_mutex_unlock(&a->mu);
+    if (lost) report_source_lost(a);
     *generation = bound;
     return a;
 }
@@ -420,7 +446,7 @@ uint32_t host_audio_ready(const HostServices *s) {
     HostAudio *a = s->audio.instance;
     if (!a) return 0;
     pthread_mutex_lock(&a->mu);
-    uint32_t ready = usable(a) ? s->policy->enabled & (MD_FEATURE_AUDIO_LIVE | MD_FEATURE_AUDIO_RECORD) : 0;
+    uint32_t ready = usable(a) ? configured_audio(a) & ~atomic_load(&s->disarmed) : 0;
     pthread_mutex_unlock(&a->mu);
     return ready;
 }
@@ -433,8 +459,9 @@ void host_audio_attach_mcp(HostAudio *a, MdMcpContext *ctx) {
 }
 
 static uint32_t demand(const HostAudio *a) {
-    return (a->live.id ? MD_FEATURE_AUDIO_LIVE : 0) |
-           (a->record.id && a->result == HOST_AUDIO_PENDING ? MD_FEATURE_AUDIO_RECORD : 0);
+    uint32_t bits = (a->live.id ? MD_FEATURE_AUDIO_LIVE : 0) |
+                    (a->record.id && a->result == HOST_AUDIO_PENDING ? MD_FEATURE_AUDIO_RECORD : 0);
+    return bits & ~atomic_load(&a->services->disarmed);
 }
 
 uint32_t host_audio_demand(HostAudio *a, uint64_t generation) {
@@ -488,7 +515,7 @@ void host_audio_source_lost(HostAudio *a, uint64_t generation) {
 
 static bool authorized(HostAudio *a, const HostOperationOwner *owner, uint32_t grants,
                        uint32_t feature) {
-    return (grants & a->services->policy->enabled & feature) &&
+    return (grants & a->services->policy->enabled & feature & ~atomic_load(&a->services->disarmed)) &&
            host_services_same_owner(a->services, owner, owner);
 }
 

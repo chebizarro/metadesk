@@ -37,6 +37,10 @@ typedef struct {
  * Returns 0 on success, -1 if any registration fails. */
 int md_mcp_register_tools(MdMcpServer *server, MdMcpToolCtx *tool_ctx);
 
+/* Register contextual capture tools when the host supplies their provider. */
+int md_mcp_register_screenshot_tools(MdMcpServer *server, MdMcpToolCtx *tool_ctx);
+int md_mcp_register_media_cancel(MdMcpServer *server, uint32_t features);
+
 /* Free internal allocations made by md_mcp_register_tools().
  * Call this when destroying the MCP server. */
 void md_mcp_tools_cleanup(MdMcpToolCtx *tool_ctx);

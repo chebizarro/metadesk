@@ -37,7 +37,6 @@ struct MdMcpBridge {
     /* Borrowed references */
     MdA11yCtx         *a11y;
     MdInput           *input;
-    void              *host_services;
     void (*before_supervised_stop)(MdMcpServer *, void *);
     void *supervised_stop_userdata;
 
@@ -80,7 +79,6 @@ MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *config)
 
     b->a11y = config->a11y;
     b->input = config->input;
-    b->host_services = config->host_services;
     b->before_supervised_stop = config->before_supervised_stop;
     b->supervised_stop_userdata = config->supervised_stop_userdata;
     b->snapshot = md_a11y_snapshot_create(config->a11y);
@@ -145,7 +143,8 @@ MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *config)
     b->tool_ctx.desktop_access = config->desktop_access;
     b->tool_ctx.host_providers = config->host_providers;
     b->tool_ctx.host_provider_context = config->host_provider_context;
-    if (md_mcp_register_tools(b->server, &b->tool_ctx) != 0)
+    if (md_mcp_register_tools(b->server, &b->tool_ctx) != 0 ||
+        md_mcp_register_screenshot_tools(b->server, &b->tool_ctx) != 0)
         goto fail;
 
     /* 5. Register resources */

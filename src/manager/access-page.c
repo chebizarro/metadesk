@@ -14,7 +14,8 @@ struct _MdManagerAccess {
     GtkLabel *announcement_status;
     gboolean rendering_announcement;
     AdwBanner *connection, *activity_connection;
-    GtkListBox *requests, *clients, *sessions;
+    GtkListBox *requests, *clients, *sessions, *features;
+    GtkWidget *feature_group;
     GHashTable *notifications;
     guint expiry;
     gboolean stopped;
@@ -316,6 +317,54 @@ static void toggle_announcement(AdwSwitchRow *row, GParamSpec *property, MdManag
     }
     render(self);
 }
+static void delete_command(gpointer command) { cJSON_Delete(command); }
+
+static void stop_feature(GtkButton *button, MdManagerAccess *self) {
+    md_manager_host_command(self->host,g_object_get_data(G_OBJECT(button),"feature-stop"));
+}
+
+static void feature_row(MdManagerAccess *self,const cJSON *snapshot,const char *feature,
+                        const char *title,const char *detail,const char *id,gboolean stop,gboolean enabled) {
+    GtkWidget *r=row(title,detail);
+    if (stop) {
+        GtkWidget *button=gtk_button_new_with_label("Stop");
+        gtk_widget_set_valign(button,GTK_ALIGN_CENTER);
+        gtk_widget_set_sensitive(button,enabled);
+        cJSON *command=cJSON_CreateObject();
+        cJSON_AddNumberToObject(command,"v",1);
+        cJSON_AddStringToObject(command,"method","feature.stop");
+        cJSON_AddStringToObject(command,"generation",md_manager_json_string(snapshot,"generation"));
+        cJSON_AddStringToObject(command,"feature",feature);
+        if (id) cJSON_AddStringToObject(command,"operation_id",id);
+        g_object_set_data_full(G_OBJECT(button),"feature-stop",command,delete_command);
+        g_signal_connect_object(button,"clicked",G_CALLBACK(stop_feature),self,0);
+        adw_action_row_add_suffix(ADW_ACTION_ROW(r),button);
+    }
+    gtk_list_box_append(self->features,r);
+}
+
+static void render_features(MdManagerAccess *self,const cJSON *snapshot,gboolean enabled) {
+    clear(self->features);
+    const cJSON *features=cJSON_GetObjectItemCaseSensitive(snapshot,"feature_status"), *f;
+    gtk_widget_set_visible(self->feature_group,cJSON_IsArray(features));
+    if (!cJSON_IsArray(features)) return;
+    cJSON_ArrayForEach(f,features) {
+        const char *name=md_manager_json_string(f,"feature");
+        const cJSON *ops=cJSON_GetObjectItemCaseSensitive(f,"operations"), *op;
+        gboolean armed=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(f,"armed"));
+        g_autofree char *state=g_strdup_printf("%s%s",md_manager_json_string(f,"state"),armed?" · Armed":"");
+        feature_row(self,snapshot,name,name,state,NULL,armed||cJSON_GetArraySize(ops),enabled);
+        if (!cJSON_IsArray(ops)) continue;
+        cJSON_ArrayForEach(op,ops) {
+            const char *id=md_manager_json_string(op,"operation_id");
+            g_autofree char *title=g_strdup_printf("%s · Operation %s",name,id);
+            g_autofree char *detail=g_strdup_printf("%s · %s · %s",md_manager_json_string(op,"owner_class"),
+                md_manager_json_string(op,"transport"),md_manager_json_string(op,"direction"));
+            feature_row(self,snapshot,name,title,detail,id,TRUE,enabled);
+        }
+    }
+}
+
 static void render(MdManagerAccess *self) {
     if (self->stopped) return;
     const cJSON *snapshot=md_manager_host_snapshot(self->host), *policy=md_manager_host_policy(self->host), *q;
@@ -342,6 +391,7 @@ static void render(MdManagerAccess *self) {
         unsaved ? "Stopped for this run. Turning off was not saved; switch off again to retry." :
         !on ? "Not announcing" : !strcmp(announcement_status,"published") ?
         "Publicly announced — this does not grant access" : "Enabled — no relay has confirmed this announcement");
+    render_features(self,snapshot,enabled);
     sync_dialog(self);
     notifications(self,snapshot); clear(self->requests); clear(self->clients); clear(self->sessions);
     cJSON_ArrayForEach(q,cJSON_GetObjectItemCaseSensitive(snapshot,"requests")) {
@@ -418,12 +468,13 @@ static GtkWidget *page(MdManagerAccess *self,const char *name,AdwBanner **banner
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll),clamp); gtk_widget_set_vexpand(scroll,TRUE);
     gtk_box_append(GTK_BOX(outer),scroll); gtk_stack_add_named(self->pages,outer,name); return outer;
 }
-static void group(GtkWidget *box,const char *title,const char *description,GtkListBox **list) {
+static GtkWidget *group(GtkWidget *box,const char *title,const char *description,GtkListBox **list) {
     GtkWidget *g=adw_preferences_group_new(); adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(g),title);
     adw_preferences_group_set_description(ADW_PREFERENCES_GROUP(g),description);
     *list=GTK_LIST_BOX(gtk_list_box_new()); gtk_list_box_set_selection_mode(*list,GTK_SELECTION_NONE);
     gtk_widget_add_css_class(GTK_WIDGET(*list),"boxed-list"); adw_preferences_group_add(ADW_PREFERENCES_GROUP(g),GTK_WIDGET(*list));
     gtk_box_append(GTK_BOX(box),g);
+    return g;
 }
 MdManagerAccess *md_manager_access_new(GtkWindow *window,GtkStack *pages) {
     MdManagerAccess *self=g_object_new(MD_TYPE_MANAGER_ACCESS,NULL); self->window=window; self->pages=pages;
@@ -458,6 +509,7 @@ MdManagerAccess *md_manager_access_new(GtkWindow *window,GtkStack *pages) {
     button=gtk_button_new_with_mnemonic("_Refresh Private Policy"); gtk_widget_set_halign(button,GTK_ALIGN_END);
     g_signal_connect_object(button,"clicked",G_CALLBACK(refresh_clicked),self,0); gtk_box_append(GTK_BOX(box),button);
     page(self,"Activity",&self->activity_connection,&box);
+    self->feature_group=group(box,"Host Features","Local feature activity. Stopped capture requires a host restart to rearm.",&self->features);
     group(box,"Current Session","Live host state, not an audit log. End Session revokes the reservation; cleanup is complete only when it disappears.",&self->sessions);
     g_signal_connect_object(self->host,"changed",G_CALLBACK(render),self,G_CONNECT_SWAPPED);
     render(self); return self;

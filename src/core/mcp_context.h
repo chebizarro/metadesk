@@ -33,11 +33,21 @@ typedef struct {
 
 /* Borrowed by the bridge. These callbacks must only read a projection,
  * never wait on a backend. Publish reductions in order via project(). */
+typedef struct MdMcpOutcome MdMcpOutcome;
+
 typedef struct {
     uint32_t (*ready)(void *host);
     /* Optional final publication fence, called under the context lock. It
      * must not re-enter MCP or take a lock held by a context publisher. */
     uint32_t (*commit_ready)(void *host);
+    /* Serialized under the context lock; do not reenter the context. */
+    void (*operation)(void *host, uint32_t feature, uint64_t id,
+                      MdMcpProvenance owner, bool started);
+    /* Atomic/nonblocking generation projection, including under runtime lock. */
+    uint64_t (*screenshot_geometry)(void *host);
+    /* Nonblocking admission, then use the contextual operation worker. */
+    MdMcpOutcome (*screenshot_start)(void *host, const MdMcpCaller *caller,
+                                    const uint32_t region[4], uint64_t geometry);
 } MdMcpHostProviders;
 typedef uint32_t (*MdMcpLiveFeatures)(const char *pubkey, uint32_t required_caps, void *data);
 
@@ -60,13 +70,13 @@ typedef enum {
     MD_MCP_NAME_EXISTS, MD_MCP_PROCESS_FAILED,
 } MdMcpCode;
 
-typedef struct {
+struct MdMcpOutcome {
     MdMcpCode code;
     const char *state; /* static string */
     char handle[33];
     MdMcpBlob *blob; /* held reference, released by the reply */
     uint64_t operation;
-} MdMcpOutcome;
+};
 
 typedef struct {
     char *prefix;
@@ -95,6 +105,7 @@ void md_mcp_caller_disconnect(const MdMcpCaller *caller);
 void md_mcp_context_project(MdMcpContext *ctx, MdMcpLiveFeatures lookup, void *data);
 /* Backend reductions and local stops. Re-arming affects new leases only. */
 void md_mcp_context_invalidate(MdMcpContext *ctx, uint32_t features);
+bool md_mcp_context_invalidate_operation(MdMcpContext *ctx, uint32_t feature, uint64_t id);
 
 /* Exact object validation. Optional keys may be absent. Types and operation-
  * specific constraints remain the adapter's responsibility. */
@@ -132,6 +143,10 @@ const char *md_mcp_lease_handle(const MdMcpLease *lease);
 MdMcpBlob *md_mcp_lease_result(const MdMcpLease *lease, const char *state,
                               MdMcpCode code, cJSON *metadata,
                               const char *mime, const char *base64, size_t raw_size);
+
+/* Worker-only, before publishing: fence a screenshot blob to the selected
+ * capture generation, through collection and final transport delivery. */
+void md_mcp_blob_screenshot_fence(MdMcpBlob *blob, uint64_t geometry);
 
 /* Transport-only. Join the JSON-RPC envelope to the result outside dispatch;
  * recheck authorization after assembling, just before handing off bytes. */

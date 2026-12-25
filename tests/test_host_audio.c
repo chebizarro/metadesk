@@ -3,6 +3,7 @@
 #include "md_test.h"
 #include "mcp_context.h"
 #include "mcp_audio.h"
+#include "mcp_tools.h"
 #include "mcp_context_fixture.h"
 #include "md_mcp_fixture.h"
 
@@ -562,7 +563,8 @@ static void test_mcp_record(void) {
         .now_ms = mcp_clock, .clock_data = &now };
     MdMcpServer *server = md_mcp_server_create(&(MdMcpServerConfig){
         .contextual = &context, .write_fn = context_fixture_discard });
-    if (!server || host_mcp_audio_register(server, &f.services)) abort();
+    if (!server || host_mcp_audio_register(server, &f.services) ||
+        md_mcp_register_media_cancel(server, RECORD | MD_FEATURE_SCREENSHOT)) abort();
     md_test_mcp_handshake(server);
     MdMcpContext *runtime = md_mcp_server_context(server);
     MdMcpCaller stdio = { .provenance = MD_MCP_STDIO, .caps = MD_CAP_AGENT, .connection = 10 };
@@ -694,6 +696,100 @@ static void test_mcp_record(void) {
     host_services_destroy(&f.services);
 }
 
+static cJSON *audio_status(MdHostAccess *access) {
+    cJSON *snapshot = cJSON_CreateObject();
+    access->feature_snapshot(access->feature_data, snapshot);
+    cJSON *row;
+    cJSON_ArrayForEach(row, cJSON_GetObjectItemCaseSensitive(snapshot, "feature_status")) {
+        if (context_meta_is(row, "feature", "audio-record")) {
+            cJSON *copy = cJSON_Duplicate(row, true);
+            cJSON_Delete(snapshot);
+            if (!copy) abort();
+            return copy;
+        }
+    }
+    abort();
+}
+
+static void test_local_stop(void) {
+    Fixture f = {0};
+    setup_unarmed(&f);
+    MdHostAccess access;
+    if (md_host_access_init(&access)) abort();
+    host_services_bind_status(&f.services, &access);
+    cJSON *row = audio_status(&access);
+    MD_CHECK(context_meta_is(row, "state", "disabled"));
+    MD_CHECK(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(row, "armed")));
+    cJSON_Delete(row);
+    arm(&f);
+    row = audio_status(&access);
+    MD_CHECK(context_meta_is(row, "state", "ready"));
+    MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(row, "armed")));
+    cJSON_Delete(row);
+
+    static const MdMcpHostProviders providers = { .ready = ready, .commit_ready = ready,
+                                                  .operation = host_services_mcp_operation };
+    atomic_int_fast64_t now = 1000;
+    const MdMcpContextConfig context = { .enabled = RECORD, .stdio = RECORD, .providers = &providers,
+        .provider_context = &f.services, .now_ms = mcp_clock, .clock_data = &now };
+    MdMcpServer *server = md_mcp_server_create(&(MdMcpServerConfig){
+        .contextual = &context, .write_fn = context_fixture_discard });
+    if (!server || host_mcp_audio_register(server, &f.services) ||
+        md_mcp_register_media_cancel(server, RECORD | MD_FEATURE_SCREENSHOT)) abort();
+    md_test_mcp_handshake(server);
+    MdMcpContext *runtime = md_mcp_server_context(server);
+    host_services_set_mcp(&f.services, runtime);
+    MdMcpCaller stdio = { .provenance = MD_MCP_STDIO, .caps = MD_CAP_AGENT, .connection = 10 };
+    const char args[] = "{\"duration_ms\":100}";
+    char handle[33], get[64];
+    mcp_start(server, stdio, args, handle);
+    host_audio_test_wait_record(f.audio);
+    char wrong_feature[96];
+    snprintf(wrong_feature, sizeof(wrong_feature), "{\"feature\":\"screenshot\",\"handle\":\"%s\"}", handle);
+    expect_field(call(server, stdio, MCP_CANCEL, wrong_feature), "code", "denied");
+    row = audio_status(&access);
+    MD_CHECK(context_meta_is(row, "state", "active"));
+    const cJSON *ops = cJSON_GetObjectItemCaseSensitive(row, "operations");
+    MD_CHECK(cJSON_GetArraySize(ops) == 1);
+    const cJSON *op = cJSON_GetArrayItem(ops, 0);
+    const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(op, "operation_id"));
+    if (!id) abort();
+    uint64_t serial = strtoull(id, NULL, 10);
+    MD_CHECK(serial && context_meta_is(op, "transport", "stdio") && context_meta_is(op, "direction", "outbound"));
+    cJSON_Delete(row);
+    MD_CHECK(!access.feature_stop(access.feature_data, RECORD, serial));
+    MD_CHECK(md_mcp_context_wait_idle(runtime, md_now_ms() + 3000));
+    snprintf(get, sizeof(get), "{\"handle\":\"%s\"}", handle);
+    expect_field(call(server, stdio, MCP_GET, get), "code", "not_found");
+    row = audio_status(&access);
+    MD_CHECK(context_meta_is(row, "state", "ready"));
+    MD_CHECK(!cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(row, "operations")));
+    cJSON_Delete(row);
+
+    mcp_start(server, stdio, args, handle);
+    host_audio_test_wait_record(f.audio);
+    MD_CHECK(!access.feature_stop(access.feature_data, RECORD, 0));
+    MD_CHECK(md_mcp_context_wait_idle(runtime, md_now_ms() + 3000));
+    MD_CHECK(host_audio_ready(&f.services) == LIVE);
+    host_services_status_arm(&f.services, RECORD);
+    row = audio_status(&access);
+    MD_CHECK(context_meta_is(row, "state", "disabled"));
+    MD_CHECK(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(row, "armed")));
+    MD_CHECK(!cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(row, "operations")));
+    cJSON_Delete(row);
+    expect_list(server, stdio, 0);
+    expect_field(call(server, stdio, MCP_START, args), "code", "denied");
+    MD_CHECK(!host_audio_demand(f.audio, f.gen));
+    host_services_fence(&f.services);
+    host_services_invalidate(&f.services);
+    md_mcp_context_stop(runtime);
+    host_services_stop(&f.services);
+    host_services_set_mcp(&f.services, NULL);
+    md_mcp_server_destroy(server);
+    host_services_destroy(&f.services);
+    md_host_access_destroy(&access);
+}
+
 int main(void) {
 #ifdef MD_AUDIO_HAVE_SWR
     resample(AUDIO_RESAMPLE_SWR);
@@ -709,5 +805,6 @@ int main(void) {
     test_record_during_live();
     test_interrupt();
     test_mcp_record();
+    test_local_stop();
     return md_test_report();
 }

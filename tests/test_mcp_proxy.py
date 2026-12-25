@@ -28,6 +28,7 @@ closes, requests get 401 and the host log names the relay and the reason
 list reloads. One refusing relay beside a live one stays live, and beside a
 relay that is down the stream is held, not closed.
 """
+import base64
 import json
 import os
 from pathlib import Path
@@ -251,6 +252,7 @@ def expect_401(proc, rid):
 
 def main():
     host, fixture, crypto = map(os.path.abspath, sys.argv[1:4])
+    screenshot = "--screenshot" in sys.argv[4:]
     with tempfile.TemporaryDirectory(prefix="md-ah9-14-") as tmp:
         root = Path(tmp).resolve()
         home = root / "home"
@@ -352,24 +354,30 @@ def main():
 
             # 2b. agent without input: no action tool listed; calling it anyway
             # is a tool error naming the missing grant (md-5km).
-            assert tool_names(agent, 20) == ["echo", "fixture_media", "fixture_media_get", "notify"]
+            names = ["echo", "notify"]
+            if screenshot:
+                names += ["metadesk_capability_cancel", "metadesk_screenshot", "metadesk_screenshot_get"]
+            assert tool_names(agent, 20) == sorted(names)
             expect_refused(agent, 21, "act")
             print("PASS: agent-only grant hides action tools and refuses calls naming 'input'")
 
-            started = call_result(agent, 22, "fixture_media")
-            meta = json.loads(started["content"][0]["text"])
-            assert meta["state"] == "pending" and meta["retry_after_ms"] == 100, meta
-            hostp.p.stdin.write("wait-idle\n")
-            hostp.p.stdin.flush()
-            hostp.expect_err("fixture: contextual workers idle")
-            reply = call_result(agent, 23, "fixture_media_get", {"handle": meta["handle"]})
-            assert not reply.get("isError") and len(reply["content"]) == 2
-            assert json.loads(reply["content"][0]["text"])["state"] == "ready"
-            image = reply["content"][1]
-            assert image["type"] == "image" and image["mimeType"] == "image/png"
-            assert len(image["data"]) == 4 * ((5 * 1024 * 1024 + 2) // 3)
-            assert image["data"].endswith("AA=")
-            print("PASS: max-size synthetic PNG result crosses the real proxy")
+            if screenshot:
+                started = call_result(agent, 22, "metadesk_screenshot")
+                meta = json.loads(started["content"][0]["text"])
+                assert meta["state"] == "pending" and meta["retry_after_ms"] == 100, meta
+                hostp.p.stdin.write("wait-idle\n")
+                hostp.p.stdin.flush()
+                hostp.expect_err("fixture: contextual workers idle")
+                reply = call_result(agent, 23, "metadesk_screenshot_get", {"handle": meta["handle"]})
+                assert not reply.get("isError") and len(reply["content"]) == 2
+                assert json.loads(reply["content"][0]["text"])["state"] == "ready"
+                image = reply["content"][1]
+                assert image["type"] == "image" and image["mimeType"] == "image/png"
+                png = base64.b64decode(image["data"], validate=True)
+                assert 5_100_000 < len(png) <= 5 * 1024 * 1024, len(png)
+                assert png.startswith(b"\x89PNG\r\n\x1a\n")
+                assert png.endswith(b"IEND\xaeB`\x82")
+                print(f"PASS: {len(png)}-byte PNG crosses the real proxy and signed HTTP path")
 
             # 3. Unlisted and video-only npubs get 401 (exit cleanly on EOF).
             for name in ("stranger", "video"):
@@ -480,6 +488,10 @@ def main():
             assert json.loads(static.line())["result"]["serverInfo"]["name"] == "mcp-proxy-fixture"
             static.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
             assert tool_names(static, 2) == ["act", "echo", "notify"]
+            if screenshot:
+                refused = call_result(static, 70, "metadesk_screenshot")
+                assert refused.get("isError")
+                assert json.loads(refused["content"][0]["text"])["code"] == "denied"
             expect_acted(static, 3)
             print("PASS: static --allow-npub principal keeps action tools")
 

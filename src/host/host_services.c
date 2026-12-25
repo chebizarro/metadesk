@@ -2,8 +2,17 @@
 #ifdef MD_HAVE_HOST_AUDIO
 #include "host_audio.h"
 #endif
+#if defined(__linux__) || defined(__APPLE__)
+#include "host_files.h"
+
+static void files_invalidate(void *p) { host_files_fence(p); }
+static void files_stop(void *p) { host_files_stop(p); }
+static void files_destroy(void *p) { host_files_destroy(p); }
+#endif
 
 #include <openssl/rand.h>
+#include <inttypes.h>
+#include <stdio.h>
 #include <string.h>
 
 bool host_services_init(HostServices *s, const MdCapabilityPolicy *policy) {
@@ -13,6 +22,12 @@ bool host_services_init(HostServices *s, const MdCapabilityPolicy *policy) {
     *s = (HostServices){ .policy = policy };
     atomic_init(&s->generation, generation ? generation : 1);
     atomic_init(&s->fenced, false);
+    atomic_init(&s->disarmed, 0);
+    if (pthread_mutex_init(&s->status_mu, NULL)) return false;
+    if (pthread_mutex_init(&s->stop_mu, NULL)) {
+        pthread_mutex_destroy(&s->status_mu);
+        return false;
+    }
 #ifdef MD_HAVE_HOST_AUDIO
     /* Optional, initially not ready; failure must not disable accessibility. */
     host_audio_init_slot(s);
@@ -20,22 +35,28 @@ bool host_services_init(HostServices *s, const MdCapabilityPolicy *policy) {
     return true;
 }
 
+void host_services_start_files(HostServices *s, const HostInstanceLock *lock) {
+#if defined(__linux__) || defined(__APPLE__)
+    if (s->files.instance || atomic_load(&s->fenced)) return;
+    s->files = (HostServiceSlot){
+        .instance = host_files_create(s->policy, atomic_load(&s->generation), lock),
+        .invalidate = files_invalidate, .stop = files_stop, .destroy = files_destroy,
+    };
+#else
+    (void)s;
+    (void)lock;
+#endif
+}
+
+HostFiles *host_services_files(const HostServices *s) {
+    return s->files.instance;
+}
+
 bool host_services_same_owner(const HostServices *s, const HostOperationOwner *a,
                               const HostOperationOwner *b) {
     uint64_t generation = atomic_load(&s->generation);
-    if (atomic_load(&s->fenced) || a->generation != generation ||
-        b->generation != generation || a->kind != b->kind) return false;
-    switch (a->kind) {
-    case HOST_OWNER_VIEWER:
-        return a->id.viewer.session[0] && a->id.viewer.peer[0] &&
-            !strcmp(a->id.viewer.session, b->id.viewer.session) &&
-            !strcmp(a->id.viewer.peer, b->id.viewer.peer);
-    case HOST_OWNER_HTTP:
-        return a->id.http_peer[0] && !strcmp(a->id.http_peer, b->id.http_peer);
-    case HOST_OWNER_STDIO:
-        return a->id.stdio_connection && a->id.stdio_connection == b->id.stdio_connection;
-    }
-    return false;
+    return !atomic_load(&s->fenced) && a->generation == generation &&
+        host_operation_owner_matches(a, b);
 }
 
 bool host_services_pin_source(const HostServices *s, bool capture_allowed) {
@@ -50,7 +71,10 @@ bool host_services_pin_source(const HostServices *s, bool capture_allowed) {
 } while (0)
 
 void host_services_fence(HostServices *s) {
+    pthread_mutex_lock(&s->stop_mu);
     atomic_store(&s->fenced, true);
+    pthread_mutex_unlock(&s->stop_mu);
+    if (s->files.instance && s->files.invalidate) s->files.invalidate(s->files.instance);
 }
 
 void host_services_invalidate(HostServices *s) {
@@ -69,6 +93,158 @@ void host_services_stop(HostServices *s) {
 
 void host_services_destroy(HostServices *s) {
     SERVICE_PHASE(s, destroy);
+    s->files = (HostServiceSlot){0};
     host_capture_owner_destroy(s->capture);
     s->capture = NULL;
+    pthread_mutex_destroy(&s->stop_mu);
+    pthread_mutex_destroy(&s->status_mu);
+}
+
+#define CAPTURE_FEATURES (MD_FEATURE_SCREENSHOT | MD_FEATURE_AUDIO_LIVE | MD_FEATURE_AUDIO_RECORD)
+
+static void set_status(HostServices *s, unsigned i, HostFeatureState state, bool armed) {
+    uint32_t bit = 1u << i;
+    if (atomic_load(&s->disarmed) & bit) { state = HOST_FEATURE_DISABLED; armed = false; }
+    if (s->status[i] == state && !!(s->armed & bit) == armed) return;
+    s->status[i] = state;
+    if (armed) s->armed |= bit;
+    else s->armed &= ~bit;
+    md_host_access_feature_changed(s->access);
+}
+
+void host_services_status_set(HostServices *s, uint32_t feature, HostFeatureState state) {
+    pthread_mutex_lock(&s->status_mu);
+    for (unsigned i = 0; i < MD_FEATURE_COUNT; ++i)
+        if (feature == (1u << i)) set_status(s,i,state,false);
+    pthread_mutex_unlock(&s->status_mu);
+}
+
+void host_services_status_arm(HostServices *s, uint32_t feature) {
+    pthread_mutex_lock(&s->status_mu);
+    for (unsigned i = 0; i < MD_FEATURE_COUNT; ++i)
+        if (feature == (1u << i)) set_status(s,i,HOST_FEATURE_READY,true);
+    pthread_mutex_unlock(&s->status_mu);
+}
+
+void host_services_op_started(HostServices *s, uint32_t feature, uint64_t id, uint64_t generation,
+                              const char *owner_class, HostFeatureTransport transport,
+                              HostFeatureDirection direction) {
+    pthread_mutex_lock(&s->status_mu);
+    if (generation == atomic_load(&s->generation) && !atomic_load(&s->fenced)) {
+        for (size_t i = 0; i < HOST_FEATURE_ACTIVITY_LIMIT; ++i) if (!s->operations[i].id) {
+            s->operations[i] = (HostFeatureActivity){feature,id,generation,transport,owner_class,direction};
+            md_host_access_feature_changed(s->access);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&s->status_mu);
+}
+
+void host_services_op_finished(HostServices *s, uint32_t feature, uint64_t id, uint64_t generation) {
+    pthread_mutex_lock(&s->status_mu);
+    for (size_t i = 0; i < HOST_FEATURE_ACTIVITY_LIMIT; ++i) {
+        HostFeatureActivity *op = &s->operations[i];
+        if (op->feature == feature && op->id == id && op->generation == generation) {
+            *op = (HostFeatureActivity){0};
+            md_host_access_feature_changed(s->access);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&s->status_mu);
+}
+
+void host_services_mcp_operation(void *data, uint32_t f, uint64_t id, MdMcpProvenance owner,
+                                 bool started) {
+    static const char *classes[] = {"loopback","bearer","static_npub","live_nip98","local"};
+    HostServices *s = data;
+    uint64_t generation = atomic_load(&s->generation);
+    if (!started) host_services_op_finished(s,f,id,generation);
+    else host_services_op_started(s,f,id,generation,classes[owner],
+        owner == MD_MCP_STDIO ? HOST_FEATURE_STDIO : HOST_FEATURE_HTTP,
+        f == MD_FEATURE_SHELL ? HOST_FEATURE_DUPLEX :
+        f == MD_FEATURE_FILES_WRITE ? HOST_FEATURE_IN : HOST_FEATURE_OUT);
+}
+
+static void feature_snapshot(void *data, cJSON *snapshot) {
+    static const char *states[] = {"disabled","needs_interaction","ready","failed"};
+    static const char *transports[] = {"stream","http","stdio"};
+    static const char *directions[] = {"outbound","inbound","bidirectional"};
+    HostServices *s = data;
+    const char *tokens[MD_FEATURE_COUNT];
+    md_features_to_strings(MD_FEATURE_ALL,tokens,MD_FEATURE_COUNT);
+    cJSON *rows = cJSON_AddArrayToObject(snapshot,"feature_status");
+    pthread_mutex_lock(&s->status_mu);
+    for (unsigned i = 0; i < MD_FEATURE_COUNT; ++i) {
+        uint32_t bit = 1u << i;
+        cJSON *row = cJSON_CreateObject();
+        if (!cJSON_AddItemToArray(rows,row)) { cJSON_Delete(row); break; }
+        cJSON_AddStringToObject(row,"feature",tokens[i]);
+        cJSON_AddBoolToObject(row,"armed",!!(s->armed & bit));
+        cJSON *ops = cJSON_AddArrayToObject(row,"operations");
+        for (size_t k = 0; k < HOST_FEATURE_ACTIVITY_LIMIT; ++k) {
+            const HostFeatureActivity *op = &s->operations[k];
+            if (op->feature != bit || op->generation != atomic_load(&s->generation)) continue;
+            cJSON *entry = cJSON_CreateObject();
+            if (!cJSON_AddItemToArray(ops,entry)) { cJSON_Delete(entry); break; }
+            char id[21];
+            snprintf(id,sizeof(id),"%" PRIu64,op->id);
+            cJSON_AddStringToObject(entry,"operation_id",id);
+            cJSON_AddStringToObject(entry,"owner_class",op->owner_class);
+            cJSON_AddStringToObject(entry,"transport",transports[op->transport]);
+            cJSON_AddStringToObject(entry,"direction",directions[op->direction]);
+        }
+        cJSON_AddStringToObject(row,"state",cJSON_GetArraySize(ops) ? "active" : states[s->status[i]]);
+    }
+    pthread_mutex_unlock(&s->status_mu);
+}
+
+static const char *feature_stop(void *data, uint32_t feature, uint64_t id) {
+    HostServices *s = data;
+    const char *error = NULL;
+    pthread_mutex_lock(&s->stop_mu);
+    if (atomic_load(&s->fenced)) { error = "conflict"; goto done; }
+
+    pthread_mutex_lock(&s->status_mu);
+    bool found = !id;
+    for (size_t i = 0; id && i < HOST_FEATURE_ACTIVITY_LIMIT; ++i)
+        if (s->operations[i].feature == feature && s->operations[i].id == id &&
+            s->operations[i].generation == atomic_load(&s->generation)) { found = true; break; }
+    bool was_armed = !!(s->armed & feature);
+    /* An audio operation ID stops only that recording. Feature-wide Stop
+     * disables new recordings without affecting the live/video source. */
+    bool disarm = found && (!id || feature != MD_FEATURE_AUDIO_RECORD) &&
+                  (s->policy->enabled & feature & CAPTURE_FEATURES);
+    if (disarm) {
+        atomic_fetch_or(&s->disarmed,feature);
+        for (unsigned i = 0; i < MD_FEATURE_COUNT; ++i)
+            if (feature == (1u << i)) set_status(s,i,HOST_FEATURE_DISABLED,false);
+    }
+    pthread_mutex_unlock(&s->status_mu);
+    if (!found) { error = "not_found"; goto done; }
+    if (!id || disarm) {
+        if (disarm && was_armed && s->capture_stop && feature == MD_FEATURE_SCREENSHOT) {
+            host_capture_owner_fence(s->capture);
+            s->capture_stop(s->capture_stop_data);
+        }
+        md_mcp_context_invalidate(s->mcp,feature);
+        if (s->stream_stop) s->stream_stop(s->stream_data,feature,0);
+    } else if (id <= INT64_MAX) {
+        if (!md_mcp_context_invalidate_operation(s->mcp,feature,id)) error = "not_found";
+    } else if (!s->stream_stop || !s->stream_stop(s->stream_data,feature,id)) error = "not_found";
+done:
+    pthread_mutex_unlock(&s->stop_mu);
+    return error;
+}
+
+void host_services_bind_status(HostServices *s, MdHostAccess *access) {
+    s->access = access;
+    access->feature_data = s;
+    access->feature_snapshot = feature_snapshot;
+    access->feature_stop = feature_stop;
+}
+
+void host_services_set_mcp(HostServices *s, MdMcpContext *mcp) {
+    pthread_mutex_lock(&s->stop_mu);
+    s->mcp = mcp;
+    pthread_mutex_unlock(&s->stop_mu);
 }

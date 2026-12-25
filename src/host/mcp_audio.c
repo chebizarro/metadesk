@@ -9,7 +9,6 @@
 #define RECORD MD_FEATURE_AUDIO_RECORD
 #define START_TOOL "metadesk_audio_record"
 #define GET_TOOL "metadesk_audio_record_get"
-#define CANCEL_TOOL "metadesk_capability_cancel"
 
 typedef struct {
     HostAudio *audio;
@@ -148,18 +147,10 @@ static MdMcpOutcome record_get(const MdMcpCaller *caller, const cJSON *args, voi
     return md_mcp_operation_take(caller, cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, "handle")));
 }
 
-static MdMcpOutcome record_cancel(const MdMcpCaller *caller, const cJSON *args, void *unused) {
-    (void)unused;
-    const char *feature = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, "feature"));
-    if (!feature || strcmp(feature, "audio-record")) return (MdMcpOutcome){ .code = MD_MCP_INVALID_ARGS };
-    return md_mcp_operation_cancel(caller, cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, "handle")));
-}
-
 int host_mcp_audio_register(MdMcpServer *server, HostServices *services) {
     if (!services->audio.instance || !(services->policy->enabled & RECORD)) return 0;
     static const char *const start_keys[] = {"duration_ms", "format"};
     static const char *const get_keys[] = {"handle"};
-    static const char *const cancel_keys[] = {"feature", "handle"};
     static const struct {
         const char *name, *description, *schema;
         const char *const *keys;
@@ -173,10 +164,6 @@ int host_mcp_audio_register(MdMcpServer *server, HostServices *services) {
         { GET_TOOL, "Collect a pending or finished system audio recording.",
           "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"handle\"],\"properties\":{"
           "\"handle\":{\"type\":\"string\",\"pattern\":\"^[0-9a-f]{32}$\"}}}", get_keys, 1, 1, record_get },
-        { CANCEL_TOOL, "Cancel an audio recording and discard its result.",
-          "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"feature\",\"handle\"],\"properties\":{"
-          "\"feature\":{\"enum\":[\"audio-record\"]},\"handle\":{\"type\":\"string\",\"pattern\":\"^[0-9a-f]{32}$\"}}}",
-          cancel_keys, 2, 2, record_cancel },
     };
     for (size_t i = 0; i < sizeof(tools) / sizeof(*tools); ++i) {
         MdMcpTool tool = { .name = tools[i].name, .description = tools[i].description,
