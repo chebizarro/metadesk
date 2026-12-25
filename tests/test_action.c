@@ -3,6 +3,7 @@
  * Unit tests for action JSON parse/encode and type mapping.
  */
 #include "action.h"
+#include "input.h"
 #include <cjson/cJSON.h>
 
 #include <stdio.h>
@@ -117,7 +118,7 @@ static void test_parse_scroll(void)
 
 /* ── Parse: screenshot action ────────────────────────────────── */
 
-static void test_parse_screenshot(void)
+static void test_legacy_screenshot_unsupported(void)
 {
     const char *json = "{\"v\":1,\"action\":\"screenshot\",\"target_id\":\"win_1\","
                        "\"payload\":{\"region\":[10,20,640,480]}}";
@@ -128,9 +129,12 @@ static void test_parse_screenshot(void)
     MD_CHECK(action.region[1] == 20);
     MD_CHECK(action.region[2] == 640);
     MD_CHECK(action.region[3] == 480);
+
+    MdInput input = { .ready = true };
+    MD_CHECK(md_input_execute_action(&input, &action) == -1);
     md_action_cleanup(&action);
 
-    PASS("parse screenshot");
+    PASS("legacy screenshot parses but execution is unsupported");
 }
 
 /* ── Parse: set_value action ─────────────────────────────────── */
@@ -425,7 +429,7 @@ int main(void)
     test_parse_type();
     test_parse_key_combo();
     test_parse_scroll();
-    test_parse_screenshot();
+    test_legacy_screenshot_unsupported();
     test_parse_set_value();
     test_parse_focus();
     test_parse_unknown_type();

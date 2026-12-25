@@ -91,7 +91,7 @@ try:
     names = [tool["name"] for tool in tools["result"]["tools"]]
     forbidden = {"metadesk_click", "metadesk_dbl_click", "metadesk_right_click",
                  "metadesk_type", "metadesk_key_combo", "metadesk_scroll",
-                 "metadesk_focus", "metadesk_set_value", "metadesk_screenshot"}
+                 "metadesk_focus", "metadesk_set_value"}
     assert forbidden.isdisjoint(names), names
     tree = request("resources/read", {"uri": "metadesk://ui-tree"}, ident=3)
     assert "result" in tree, tree

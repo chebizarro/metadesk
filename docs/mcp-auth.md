@@ -91,8 +91,8 @@ Admission is not the whole story: each request also carries its principal's
 **effective capabilities**, computed when that request is authenticated, and
 MCP dispatch gates tools on them. The rule matches video sessions: the
 accessibility read tools (`metadesk_find`, `_subtree`, `_node`, `_focused`,
-`_windows`) and the `metadesk://` resources need `agent`, and the nine action
-tools (`metadesk_click` … `metadesk_screenshot`) need `agent` **and**
+`_windows`) and the `metadesk://` resources need `agent`, and the eight action
+tools (`metadesk_click` … `metadesk_set_value`) need `agent` **and**
 `input`. No grant implies another one.
 
 | Principal | Effective capabilities |

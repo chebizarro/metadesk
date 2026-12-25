@@ -169,8 +169,7 @@ def main():
     require("result" in listing, listing)
     tools = listing["result"]["tools"]
     forbidden = {"metadesk_click", "metadesk_dbl_click", "metadesk_right_click", "metadesk_type",
-                 "metadesk_key_combo", "metadesk_scroll", "metadesk_set_value", "metadesk_focus",
-                 "metadesk_screenshot"}
+                 "metadesk_key_combo", "metadesk_scroll", "metadesk_set_value", "metadesk_focus"}
     require(forbidden.isdisjoint(tool["name"] for tool in tools), tools)
     windows = send("tools/call", {"name": "metadesk_windows", "arguments": {}})
     require("result" in windows and not windows["result"].get("isError"), windows)
