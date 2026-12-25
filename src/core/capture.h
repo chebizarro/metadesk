@@ -64,6 +64,27 @@ typedef struct {
     uint32_t          seq;           /* monotonic frame sequence number               */
 } MdFrame;
 
+/* Half-open region in delivered frame pixels. */
+typedef struct {
+    int64_t x, y, width, height;
+} MdCaptureRegion;
+
+#define MD_CAPTURE_CROP_MAX_DIMENSION 8192u
+#define MD_CAPTURE_CROP_MAX_PIXELS 16777216u
+
+typedef enum {
+    MD_CAPTURE_CROP_OK,
+    MD_CAPTURE_CROP_INVALID,
+    MD_CAPTURE_CROP_UNSUPPORTED,
+    MD_CAPTURE_CROP_TOO_LARGE,
+    MD_CAPTURE_CROP_OOM,
+} MdCaptureCropResult;
+
+/* NULL region selects the full frame. On success *rgb owns a tightly packed
+ * RGB8 crop (free with free()); on failure *rgb is unchanged. */
+MdCaptureCropResult md_capture_crop_checked(const MdFrame *frame,
+    const MdCaptureRegion *region, uint8_t **rgb);
+
 /* ── Configuration ───────────────────────────────────────────── */
 
 typedef struct {

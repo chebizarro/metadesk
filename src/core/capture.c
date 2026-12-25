@@ -14,6 +14,59 @@
 #include <stdlib.h>
 #include <string.h>
 
+MdCaptureCropResult md_capture_crop_checked(const MdFrame *frame,
+    const MdCaptureRegion *region, uint8_t **rgb) {
+    if (!frame || !rgb || !frame->width || !frame->height)
+        return MD_CAPTURE_CROP_INVALID;
+    if (frame->buf_type != MD_BUF_CPU)
+        return MD_CAPTURE_CROP_UNSUPPORTED;
+
+    bool bgr;
+    switch (frame->format) {
+    case MD_PIX_CAPTURE_BGRX:
+    case MD_PIX_CAPTURE_BGRA: bgr = true; break;
+    case MD_PIX_CAPTURE_RGBX:
+    case MD_PIX_CAPTURE_RGBA: bgr = false; break;
+    default: return MD_CAPTURE_CROP_UNSUPPORTED;
+    }
+
+    /* The division checks both row width and the last row's accessible
+     * extent without overflowing or requiring trailing row padding. */
+    if (!frame->data || frame->width > frame->stride / 4)
+        return MD_CAPTURE_CROP_INVALID;
+    size_t row_bytes = (size_t)frame->width * 4;
+    if (frame->data_size < row_bytes ||
+        frame->height - 1 > (frame->data_size - row_bytes) / frame->stride)
+        return MD_CAPTURE_CROP_INVALID;
+
+    MdCaptureRegion r = region ? *region :
+        (MdCaptureRegion){0, 0, frame->width, frame->height};
+    if (r.x < 0 || r.y < 0 || r.width <= 0 || r.height <= 0 ||
+        r.x >= frame->width || r.y >= frame->height ||
+        r.width > frame->width - r.x || r.height > frame->height - r.y)
+        return MD_CAPTURE_CROP_INVALID;
+    if (r.width > MD_CAPTURE_CROP_MAX_DIMENSION ||
+        r.height > MD_CAPTURE_CROP_MAX_DIMENSION ||
+        r.width * r.height > MD_CAPTURE_CROP_MAX_PIXELS)
+        return MD_CAPTURE_CROP_TOO_LARGE;
+
+    size_t width = (size_t)r.width, height = (size_t)r.height;
+    uint8_t *out = malloc(width * height * 3);
+    if (!out) return MD_CAPTURE_CROP_OOM;
+    uint8_t *dst = out;
+    for (size_t y = 0; y < height; y++) {
+        const uint8_t *src = frame->data +
+            ((size_t)r.y + y) * frame->stride + (size_t)r.x * 4;
+        for (size_t x = 0; x < width; x++, src += 4, dst += 3) {
+            dst[0] = src[bgr ? 2 : 0];
+            dst[1] = src[1];
+            dst[2] = src[bgr ? 0 : 2];
+        }
+    }
+    *rgb = out;
+    return MD_CAPTURE_CROP_OK;
+}
+
 /* ── Frame clock ─────────────────────────────────────────────── */
 
 uint64_t md_capture_clock_ns(void) {

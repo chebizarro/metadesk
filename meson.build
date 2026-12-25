@@ -952,6 +952,12 @@ host_sources = files('src/core/encode_openh264_fetch.c', 'src/host/main.c', 'src
   'src/host/capture_sync.c', 'src/host/capture_owner.c', 'src/host/lifecycle.c')
 host_includes = [core_inc]
 host_c_args = []
+host_deps = [dep_metadesk] + dep_oh_fetch
+dep_png = dependency('libpng', required : get_option('screenshot'))
+if dep_png.found()
+  host_sources += files('src/host/host_screenshot.c')
+  host_deps += [dep_png]
+endif
 
 # Headless host access administration (md-pss).
 host_sources += files('src/host/access_cli.c')
@@ -964,7 +970,7 @@ endif
 
 metadesk_host = executable('metadesk-host', host_sources,
   include_directories : host_includes,
-  dependencies : [dep_metadesk] + dep_oh_fetch,
+  dependencies : host_deps,
   c_args : host_c_args,
   install : true,
   install_rpath : _product_exe_rpath,
@@ -1279,6 +1285,17 @@ test_capture_owner = executable('test_capture_owner',
   dependencies : [dep_threads],
 )
 test('capture owner generations and idle cache', test_capture_owner)
+
+if dep_png.found()
+  test_screenshot = executable('test_screenshot',
+    files('tests/test_screenshot.c', 'src/host/host_screenshot.c',
+          'src/host/capture_owner.c', 'src/core/capture.c', 'src/core/md_time.c'),
+    include_directories : [core_inc, include_directories('src/host')],
+    c_args : ['-UMD_HAVE_PORTAL_INPUT'],
+    dependencies : [dep_threads, dep_png],
+  )
+  test('checked crop and bounded screenshot PNG', test_screenshot)
+endif
 
 test_stream = executable('test_stream',
   files('tests/test_stream.c'),
