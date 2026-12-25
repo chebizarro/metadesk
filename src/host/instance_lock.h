@@ -16,5 +16,9 @@ typedef struct {
  * fail-closed and diagnosed on stderr. Never unlink the file at release. */
 bool host_instance_lock(HostInstanceLock *, bool enabled);
 void host_instance_unlock(HostInstanceLock *);
+#ifdef _WIN32
+/* Exclusive per-user recovery lease, shared across desktop sessions. */
+void *host_instance_lock_files(void);
+#endif
 
 #endif
