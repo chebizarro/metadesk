@@ -4,8 +4,7 @@
 #
 #   packaging/macos/build-app.sh NOSTRC_ROOT NOSTRC_BUILD_DIR OUTPUT [MESON_OPTION...]
 #
-# OUTPUT must not exist and must be outside the source tree or Git-ignored
-# (for example under build/). NOSTRC_BUILD_DIR is
+# OUTPUT must not exist and must be outside the source tree. NOSTRC_BUILD_DIR is
 # a nostrc CMake build with the libraries metadesk links (docs/build-signers.md).
 # Signing: MD_CODESIGN_IDENTITY (default '-' = ad-hoc). Setting a Developer ID
 # identity enables the hardened runtime. MD_DMG=1 also produces a .dmg.
@@ -18,9 +17,10 @@ src=$(cd "$here/../.." && pwd)
 nostrc=$(cd "$1" && pwd)
 nostrc_build=$(cd "$2" && pwd)
 [ ! -e "$3" ] || { echo "output must not exist: $3" >&2; exit 2; }
-python3 "$here/output_dir.py" "$src" "$3"
 mkdir -p "$3"
 out=$(cd "$3" && pwd)
+# Meson refuses include directories inside its own source tree (nostrc_root).
+case "$out/" in "$src"/*) echo "output must be outside the source tree" >&2; rmdir "$out"; exit 2 ;; esac
 shift 3
 
 # A private source-built closure takes precedence over every host pkg-config

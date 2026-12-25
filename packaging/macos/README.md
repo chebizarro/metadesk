@@ -84,11 +84,10 @@ export MD_DEPS_PREFIX=/private/tmp/md-release-new/deps/prefix MD_MACOS_MIN=13.0
   /private/tmp/md-release-new/deps/build/nostrc /private/tmp/md-app-new -Dmacos_manager=true
 ```
 
-`build-deps.py`, `build-release.sh` and `build-app.sh` write only to a new
-output outside the source tree or under a Git-ignored directory of it (for
-example `build/macos-release/`), checked by `output_dir.py`. Tracked or
-unignored paths in the checkout, and every in-tree path of an exported tree
-without Git metadata, are refused before anything is created.
+`build-deps.py`, `build-release.sh` and `build-app.sh` refuse outputs inside the
+source tree, including Git-ignored directories such as `build/`: the app build
+passes the dependency tree's nostrc sources and build to Meson, which refuses
+include directories inside its own source tree.
 
 `MD_DEPS_JOBS` (default 4) and `MD_BUILD_JOBS` (default: Meson's) limit build
 parallelism on shared machines.
