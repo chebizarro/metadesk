@@ -23,7 +23,8 @@ static BOOL Request(id v) {
     if (!Dict(v)) return NO;
     NSDictionary *q = v;
     return Hex(q[@"peer"], 64) && Hex(q[@"request_id"], 32) && Uint(q[@"requested"], UINT32_MAX) &&
-        Uint(q[@"granted"], UINT32_MAX) && Uint(q[@"expires_at"], 9007199254740991.0) &&
+        Uint(q[@"granted"], UINT32_MAX) && (!q[@"features"] || Uint(q[@"features"], UINT32_MAX)) &&
+        (!q[@"requested_features"] || Uint(q[@"requested_features"], UINT32_MAX)) && Uint(q[@"expires_at"], 9007199254740991.0) &&
         [@[@"pending", @"remembering", @"approved"] containsObject:q[@"state"] ?: NSNull.null];
 }
 NSDictionary *MDParseHostFrame(NSData *data) {
@@ -36,6 +37,7 @@ NSDictionary *MDParseHostFrame(NSData *data) {
     NSDictionary *j = value;
     if (!Uint(j[@"v"], 1) || ![j[@"v"] isEqual:@1] || !Bool(j[@"ok"]) || !Hex(j[@"generation"], 32) ||
         !Uint(j[@"revision"], 9007199254740991.0) || (j[@"supported"] && !Uint(j[@"supported"], UINT32_MAX))) return nil;
+    if (j[@"supported_features"] && !Uint(j[@"supported_features"], UINT32_MAX)) return nil;
     NSArray *requests = j[@"requests"];
     if (![requests isKindOfClass:NSArray.class] || requests.count > 16) return nil;
     NSMutableSet *ids = [NSMutableSet set];
@@ -50,7 +52,9 @@ NSDictionary *MDParseHostFrame(NSData *data) {
         [ids removeAllObjects];
         for (NSDictionary *client in j[@"clients"]) {
             if (!Dict(client) || !Hex(client[@"peer"], 64) || [ids containsObject:client[@"peer"]] ||
-                !Str(client[@"caps"], 63) || !Bool(client[@"review_required"])) return nil;
+                !Str(client[@"caps"], 63) || !Bool(client[@"review_required"]) ||
+                (client[@"features"] && !Uint(client[@"features"], UINT32_MAX)) ||
+                (client[@"feature_locked"] && !Bool(client[@"feature_locked"]))) return nil;
             [ids addObject:client[@"peer"]];
         }
     }
@@ -97,6 +101,35 @@ NSDictionary *MDRequestForToken(NSDictionary *s, NSString *token, NSTimeInterval
         if ([r[@"state"] isEqual:@"pending"] && [MDRequestToken(s, r) isEqual:token]) return r;
     return nil;
 }
+static NSArray<NSString *> *FeatureVocabulary(void) {
+    const char *names[MD_FEATURE_COUNT];
+    md_features_to_strings(MD_FEATURE_ALL, names, MD_FEATURE_COUNT);
+    NSMutableArray *list = [NSMutableArray arrayWithCapacity:MD_FEATURE_COUNT];
+    for (NSUInteger i=0; i<MD_FEATURE_COUNT; ++i) [list addObject:@(names[i])];
+    return list;
+}
+BOOL MDRecognizesFeatures(NSDictionary *s) {
+    return [FeatureVocabulary() isEqual:s[@"features_v1"]];
+}
+BOOL MDPolicyFeaturesEditable(NSDictionary *s, NSDictionary *c) {
+    uint32_t bits = [c[@"features"] unsignedIntValue];
+    return ![c[@"feature_locked"] boolValue] && (!bits || (MDRecognizesFeatures(s) && !(bits & ~MD_FEATURE_ALL)));
+}
+uint32_t MDApprovalFeatures(NSDictionary *s, NSDictionary *r) {
+    return MDRecognizesFeatures(s) ?
+        [s[@"supported_features"] unsignedIntValue] & [r[@"requested_features"] unsignedIntValue] & MD_FEATURE_ALL : 0;
+}
+NSString *MDAccessFeatureName(MdFeature feature) {
+    switch (feature) {
+    case MD_FEATURE_SCREENSHOT: return @"Take screenshots";
+    case MD_FEATURE_AUDIO_LIVE: return @"Listen to live audio";
+    case MD_FEATURE_AUDIO_RECORD: return @"Record audio";
+    case MD_FEATURE_FILES_READ: return @"Read exported files";
+    case MD_FEATURE_FILES_WRITE: return @"Write files to drop folders";
+    case MD_FEATURE_SHELL: return @"Open an interactive shell";
+    }
+    return @"Unknown feature";
+}
 uint32_t MDApprovalAllowed(NSDictionary *s, NSDictionary *r) {
     return [r[@"requested"] unsignedIntValue] & [s[@"supported"] unsignedIntValue] & MD_HOST_ACCESS_CAPS;
 }
@@ -126,26 +159,44 @@ static NSMutableDictionary *Mutation(NSDictionary *s, NSString *method) {
     return [@{@"v":@1, @"method":method, @"generation":s[@"generation"], @"revision":s[@"revision"]} mutableCopy];
 }
 NSDictionary *MDApprovalCommand(NSDictionary *s, NSDictionary *r, NSString *d, uint32_t caps, BOOL remember, NSTimeInterval now) {
+    return MDApprovalWithFeatures(s,r,d,caps,0,remember,now);
+}
+NSDictionary *MDApprovalWithFeatures(NSDictionary *s, NSDictionary *r, NSString *d,
+    uint32_t caps, uint32_t features, BOOL remember, NSTimeInterval now) {
     if (!r || ![MDRequestForToken(s, MDRequestToken(s, r), now) isEqual:r]) return nil;
     BOOL approve = [d isEqual:@"approve"];
     if ((!approve && ![d isEqual:@"deny"]) || (approve && (!caps || (caps & ~MDApprovalAllowed(s, r))))) return nil;
     NSMutableDictionary *j = Mutation(s, @"requests.decide");
     j[@"decision"] = d; j[@"request_id"] = r[@"request_id"];
-    if (approve) { j[@"caps"] = @(caps); j[@"remember"] = @(remember); }
+    if (features && (!approve || (features & ~MDApprovalFeatures(s,r)))) return nil;
+    if (approve) {
+        j[@"caps"] = @(caps); j[@"remember"] = @(remember);
+        if (MDRecognizesFeatures(s)) { j[@"features_v1"] = FeatureVocabulary(); j[@"features"] = @(features); }
+    }
     return j;
 }
 NSDictionary *MDPolicyCommand(NSDictionary *s, NSDictionary *p, NSDictionary *c, uint32_t caps, BOOL remove, NSString *sessionID) {
+    return MDPolicyWithFeatures(s,p,c,caps,0,remove,sessionID);
+}
+NSDictionary *MDPolicyWithFeatures(NSDictionary *s, NSDictionary *p, NSDictionary *c,
+    uint32_t caps, uint32_t features, BOOL remove, NSString *sessionID) {
+    if (!MDPolicyFeaturesEditable(s,c) || (features & ~MD_FEATURE_ALL) ||
+        (features && (remove || !MDRecognizesFeatures(s)))) return nil;
     if (!c || ![p[@"policy_available"] boolValue] || ![p[@"generation"] isEqual:s[@"generation"]] ||
         [s[@"local_deny_unreadable"] boolValue] || (caps & ~MD_HOST_ACCESS_CAPS)) return nil;
     BOOL denied = [s[@"locally_denied"] containsObject:c];
     uint32_t old;
-    if (denied ? (remove || !caps) : (![p[@"clients"] containsObject:c] ||
+    if (denied ? (remove || !(caps || features)) : (![p[@"clients"] containsObject:c] ||
         (!remove && ([c[@"review_required"] boolValue] || !MDPolicyCaps(c[@"caps"], &old))))) return nil;
     NSDictionary *session = Dict(s[@"session"]) ? s[@"session"] : nil;
     if (sessionID && (!remove || ![session[@"session_id"] isEqual:sessionID] || ![session[@"peer"] isEqual:c[@"peer"]])) return nil;
     NSMutableDictionary *j = Mutation(s, remove ? @"access.remove" : @"access.set");
     j[@"peer"] = c[@"peer"]; j[@"policy_version"] = p[@"policy_version"];
-    if (!remove) j[@"caps"] = @(caps);
+    if (MDRecognizesFeatures(s)) j[@"features_v1"] = FeatureVocabulary();
+    if (!remove) {
+        j[@"caps"] = @(caps);
+        if (MDRecognizesFeatures(s)) j[@"features"] = @(features);
+    }
     return j;
 }
 NSDictionary *MDPublicAnnouncementCommand(NSDictionary *s, BOOL enabled) {
@@ -188,6 +239,7 @@ static NSDictionary *Query(NSString *method) { return @{@"v":@1, @"method":metho
 static uint64_t Rev(NSDictionary *j) { return [j[@"revision"] unsignedLongLongValue]; }
 static NSString *Failure(NSString *error) {
     if ([error isEqual:@"conflict"]) return @"Host or policy changed. Review current state before trying again.";
+    if ([error isEqual:@"feature_vocabulary_required"]) return @"This feature grant is read-only with this manager.";
     if ([error isEqual:@"cancelled_or_expired_after_publish"]) return @"Request cancelled or expired after publication. Refresh private policy; the remembered grant may already be durable.";
     if ([error isEqual:@"removed_here_unconfirmed"]) return @"Removed here; removal not confirmed on relays.";
     if ([error isEqual:@"removed_here_not_durable"]) return @"Removed here for now; the host couldn’t confirm it will stay removed after restart.";
@@ -368,7 +420,8 @@ static NSString *Failure(NSString *error) {
             NSString *token = [NSString stringWithFormat:@"%@/%@", command[@"generation"], command[@"request_id"]];
             NSTimeInterval now = NSDate.date.timeIntervalSince1970;
             NSDictionary *request = MDRequestForToken(self->_snapshot, token, now);
-            valid = [command isEqual:MDApprovalCommand(self->_snapshot, request, command[@"decision"], [command[@"caps"] unsignedIntValue], [command[@"remember"] boolValue], now)] &&
+            valid = [command isEqual:MDApprovalWithFeatures(self->_snapshot, request, command[@"decision"], [command[@"caps"] unsignedIntValue],
+                [command[@"features"] unsignedIntValue], [command[@"remember"] boolValue], now)] &&
                 (![command[@"remember"] boolValue] || ([self->_policy[@"policy_available"] boolValue] &&
                     [expected isEqual:self->_policy[@"policy_version"]]));
         }
@@ -376,7 +429,8 @@ static NSString *Failure(NSString *error) {
             NSDictionary *client = nil;
             for (NSDictionary *c in self->_snapshot[@"locally_denied"]) if ([c[@"peer"] isEqual:command[@"peer"]]) { client=c; break; }
             if (!client) for (NSDictionary *c in self->_policy[@"clients"]) if ([c[@"peer"] isEqual:command[@"peer"]]) { client=c; break; }
-            valid = [command isEqual:MDPolicyCommand(self->_snapshot,self->_policy,client,[command[@"caps"] unsignedIntValue],
+            valid = [command isEqual:MDPolicyWithFeatures(self->_snapshot,self->_policy,client,[command[@"caps"] unsignedIntValue],
+                [command[@"features"] unsignedIntValue],
                 [method isEqual:@"access.remove"],nil)];
         }
         if (valid && [method isEqual:@"session.kick"]) valid = [command isEqual:MDKickCommand(self->_snapshot,self->_snapshot[@"session"])];

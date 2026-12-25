@@ -97,11 +97,74 @@ bool md_session_is_timed_out(const MdSession *s, uint64_t now_ms) {
     return (now_ms - s->last_pong_ms) >= ((uint64_t)s->keepalive_ms * MD_SESSION_KEEPALIVE_TIMEOUT_MULT);
 }
 
+static const struct { const char *token; MdFeature bit; } feature_tokens[] = {
+    {"screenshot", MD_FEATURE_SCREENSHOT}, {"audio-live", MD_FEATURE_AUDIO_LIVE},
+    {"audio-record", MD_FEATURE_AUDIO_RECORD}, {"files-read", MD_FEATURE_FILES_READ},
+    {"files-write", MD_FEATURE_FILES_WRITE}, {"shell", MD_FEATURE_SHELL},
+};
+_Static_assert(sizeof(feature_tokens) / sizeof(*feature_tokens) == MD_FEATURE_COUNT, "feature count");
+
+int md_features_to_strings(uint32_t features, const char **out, size_t capacity) {
+    if (features & ~MD_FEATURE_ALL) return -1;
+    size_t count = 0;
+    for (size_t i = 0; i < MD_FEATURE_COUNT; ++i)
+        if (features & feature_tokens[i].bit) ++count;
+    if (count > capacity || (count && !out)) return -1;
+    size_t j = 0;
+    for (size_t i = 0; i < MD_FEATURE_COUNT; ++i)
+        if (features & feature_tokens[i].bit) out[j++] = feature_tokens[i].token;
+    return (int)count;
+}
+
+int md_features_from_strings(const char *const *tokens, size_t count, uint32_t *out) {
+    if (!out || count > MD_FEATURE_COUNT || (count && !tokens)) return -1;
+    uint32_t bits = 0;
+    size_t next = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (!tokens[i]) return -1;
+        while (next < MD_FEATURE_COUNT && strcmp(tokens[i], feature_tokens[next].token)) ++next;
+        if (next == MD_FEATURE_COUNT) return -1;
+        bits |= feature_tokens[next++].bit;
+    }
+    *out = bits;
+    return 0;
+}
+
+int md_features_read(const cJSON *root, uint32_t *out) {
+    if (!cJSON_IsObject(root) || !out) return -1;
+    const cJSON *array = NULL, *item;
+    cJSON_ArrayForEach(item, root) {
+        if (!item->string || strcmp(item->string, "features_v1")) continue;
+        if (array) return -1;
+        array = item;
+    }
+    if (!array) { *out = 0; return 0; }
+    const char *tokens[MD_FEATURE_COUNT];
+    size_t count = 0;
+    if (!cJSON_IsArray(array)) return -1;
+    cJSON_ArrayForEach(item, array) {
+        if (count == MD_FEATURE_COUNT || !cJSON_IsString(item)) return -1;
+        tokens[count++] = item->valuestring;
+    }
+    return count ? md_features_from_strings(tokens, count, out) : -1;
+}
+
+int md_features_write(cJSON *root, uint32_t features) {
+    if (!features) return 0;
+    const char *tokens[MD_FEATURE_COUNT];
+    int count = md_features_to_strings(features, tokens, MD_FEATURE_COUNT);
+    cJSON *array = count > 0 ? cJSON_CreateStringArray(tokens, count) : NULL;
+    if (array && cJSON_AddItemToObject(root, "features_v1", array)) return 0;
+    cJSON_Delete(array);
+    return -1;
+}
+
 /* ── One-use stream binding ─────────────────────────────────── */
 
 int md_session_prepare_binding(MdSession *s, MdSessionAccept *acc, uint64_t now_ms) {
     if (!s || !acc || s->state != MD_SESSION_NEGOTIATING ||
         !s->session_id[0] || s->stream_token[0] ||
+        (s->features && (!s->capabilities || (s->features & ~MD_FEATURE_ALL))) ||
         now_ms > UINT64_MAX - MD_SESSION_TOKEN_LIFETIME_MS)
         return -1;
     uint8_t random[32];
@@ -119,6 +182,7 @@ int md_session_prepare_binding(MdSession *s, MdSessionAccept *acc, uint64_t now_
     memcpy(acc->session_id, s->session_id, sizeof(acc->session_id));
     memcpy(acc->stream_token, s->stream_token, sizeof(acc->stream_token));
     acc->granted = s->capabilities;
+    acc->features = s->features;
     acc->tree_format = s->tree_format;
     return 0;
 }
@@ -132,7 +196,8 @@ char *md_session_bind_to_json(const MdSessionAccept *acc) {
     if (cJSON_AddStringToObject(root, "type", "session_bind") &&
         cJSON_AddNumberToObject(root, "v", 1) &&
         cJSON_AddStringToObject(root, "session_id", acc->session_id) &&
-        cJSON_AddStringToObject(root, "stream_token", acc->stream_token))
+        cJSON_AddStringToObject(root, "stream_token", acc->stream_token) &&
+        !md_features_write(root, acc->features))
         json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     return json;
@@ -151,16 +216,18 @@ int md_session_consume_binding(MdSession *s, const uint8_t *payload, size_t len,
     char json[MD_SESSION_JSON_MAX + 1];
     memcpy(json, payload, len);
     json[len] = '\0';
-    cJSON *root = cJSON_ParseWithOpts(json, NULL, true);
+    cJSON *root = md_session_json_strings_safe(json) ? cJSON_ParseWithOpts(json, NULL, true) : NULL;
     OPENSSL_cleanse(json, len);
     if (!root) return -1;
     cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
     cJSON *v = cJSON_GetObjectItemCaseSensitive(root, "v");
     cJSON *sid = cJSON_GetObjectItemCaseSensitive(root, "session_id");
     cJSON *token = cJSON_GetObjectItemCaseSensitive(root, "stream_token");
-    /* Exactly four fields rejects duplicate/ambiguous keys and client claims
-     * about capabilities. Only the reservation supplies the grant. */
-    bool valid = cJSON_IsObject(root) && cJSON_GetArraySize(root) == 4 &&
+    uint32_t features;
+    /* The proof echoes the authenticated reservation, not a new grant. */
+    bool valid = cJSON_IsObject(root) &&
+        cJSON_GetArraySize(root) == (s->features ? 5 : 4) &&
+        !md_features_read(root, &features) && features == s->features &&
         cJSON_IsString(type) && strcmp(type->valuestring, "session_bind") == 0 &&
         cJSON_IsNumber(v) && v->valuedouble == 1 &&
         cJSON_IsString(sid) && strcmp(sid->valuestring, s->session_id) == 0 &&
@@ -348,6 +415,8 @@ bool md_session_accept_matches_request(const MdSessionAccept *acc,
         strcmp(acc->request_id, req->request_id) == 0 &&
         acc->session_id[0] && strlen(acc->stream_token) == 64 &&
         (!acc->live_grants || req->live_grants) &&
+        !(acc->features & ~req->features) &&
+        (!acc->features || (req->live_grants && acc->live_grants)) &&
         (!acc->input_edges || (req->input_edges && (acc->granted & MD_CAP_INPUT))) &&
         acc->granted != 0 && (acc->granted & ~req->capabilities) == 0 &&
         (!acc->quality_present || md_quality_accepts(&req->quality,&acc->quality)) &&
@@ -399,6 +468,8 @@ char *md_session_request_to_json(const MdSessionRequest *req) {
     if (req->startup_wait && !cJSON_AddBoolToObject(root, "startup_wait", true)) goto fail;
     if (req->input_edges && !cJSON_AddBoolToObject(root, "input_edges", true)) goto fail;
     if (req->live_grants && !cJSON_AddBoolToObject(root, "live_grants", true)) goto fail;
+    if ((req->features && (!req->live_grants || !req->capabilities)) ||
+        md_features_write(root, req->features)) goto fail;
     if (req->stream_tls && !cJSON_AddStringToObject(root, "stream_tls", "tls13-sha256"))
         goto fail;
 
@@ -506,7 +577,9 @@ int md_session_request_from_json(const char *json, MdSessionRequest *out) {
 
     /* capabilities */
     cJSON *caps = cJSON_GetObjectItem(root, "capabilities");
-    if (parse_capability_array(caps, &out->capabilities) < 0) {
+    if (parse_capability_array(caps, &out->capabilities) < 0 ||
+        md_features_read(root, &out->features) ||
+        (out->features && (!out->live_grants || !out->capabilities))) {
         cJSON_Delete(root);
         return -1;
     }
@@ -554,6 +627,8 @@ char *md_session_accept_to_json(const MdSessionAccept *acc) {
     if (acc->startup_until && !cJSON_AddNumberToObject(root, "startup_until", (double)acc->startup_until)) goto fail;
     if (acc->input_edges && !cJSON_AddBoolToObject(root, "input_edges", true)) goto fail;
     if (acc->live_grants && !cJSON_AddBoolToObject(root, "live_grants", true)) goto fail;
+    if ((acc->features && (!acc->live_grants || !acc->granted)) ||
+        md_features_write(root, acc->features)) goto fail;
 
     if (acc->request_id[0] &&
         (!is_request_id(acc->request_id) ||
@@ -677,7 +752,9 @@ int md_session_accept_from_json(const char *json, MdSessionAccept *out) {
 
     /* granted */
     cJSON *granted = cJSON_GetObjectItem(root, "granted");
-    if (parse_capability_array(granted, &out->granted) < 0) {
+    if (parse_capability_array(granted, &out->granted) < 0 ||
+        md_features_read(root, &out->features) ||
+        (out->features && (!out->live_grants || !out->granted))) {
         cJSON_Delete(root);
         return -1;
     }
@@ -714,7 +791,7 @@ char *md_session_grants_json(const char *id, MdSessionGrants grants) {
         array = cJSON_CreateStringArray(names, count);
         if (array && cJSON_AddItemToObject(root, "granted", array)) {
             array = NULL;
-            json = cJSON_PrintUnformatted(root);
+            if (!md_features_write(root, grants.features)) json = cJSON_PrintUnformatted(root);
         }
     }
     cJSON_Delete(array);
@@ -743,7 +820,10 @@ MdSessionGrantResult md_session_grants_receive(const cJSON *root, bool negotiate
         return cJSON_GetArraySize(root) == 4 && cJSON_IsString(reason) &&
             !strcmp(reason->valuestring, "revoked") ? MD_GRANTS_REVOKED : MD_GRANTS_INVALID;
     }
-    if (strcmp(type->valuestring, "session_grants") || cJSON_GetArraySize(root) != 5)
+    bool feature_bind = current->features_negotiated || current->features != 0;
+    uint32_t features;
+    if (strcmp(type->valuestring, "session_grants") || md_features_read(root, &features) ||
+        (features && !feature_bind) || cJSON_GetArraySize(root) != (features ? 6 : 5))
         return MD_GRANTS_INVALID;
     int64_t revision;
     uint32_t mask;
@@ -757,10 +837,11 @@ MdSessionGrantResult md_session_grants_receive(const cJSON *root, bool negotiate
         if (strcmp(cJSON_GetArrayItem(array, i)->valuestring, names[i])) return MD_GRANTS_INVALID;
     if ((uint64_t)revision < current->revision) return MD_GRANTS_UNCHANGED;
     if ((uint64_t)revision == current->revision)
-        return mask == current->granted ? MD_GRANTS_UNCHANGED : MD_GRANTS_INVALID;
-    if (mask & ~current->granted) return MD_GRANTS_INVALID;
-    bool reduced = mask != current->granted;
-    *current = (MdSessionGrants){.revision = (uint64_t)revision, .granted = mask};
+        return mask == current->granted && features == current->features ? MD_GRANTS_UNCHANGED : MD_GRANTS_INVALID;
+    if ((mask & ~current->granted) || (features & ~current->features)) return MD_GRANTS_INVALID;
+    bool reduced = mask != current->granted || features != current->features;
+    *current = (MdSessionGrants){.revision = (uint64_t)revision, .granted = mask,
+        .features = features, .features_negotiated = feature_bind};
     return reduced ? MD_GRANTS_REDUCED : MD_GRANTS_UNCHANGED;
 }
 

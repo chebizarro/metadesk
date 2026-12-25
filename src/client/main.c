@@ -295,6 +295,8 @@ typedef struct {
     char          stream_token[65];       /* ephemeral DM-only proof    */
     atomic_uint   granted_caps;       /* initial acceptance, then receive/UI owner */
     bool live_grants;
+    uint32_t requested_features, granted_features;
+    bool features_negotiated;
     bool input_edges;
     MdViewerInput viewer_input;
     uint64_t grant_revision;
@@ -484,6 +486,8 @@ static void on_session_dm(const char *sender_pubkey_hex, const char *content,
         snprintf(ctx->accepted_session_id, sizeof(ctx->accepted_session_id),
                  "%s", acc.session_id);
         ctx->live_grants = acc.live_grants;
+        ctx->granted_features = acc.features;
+        ctx->features_negotiated = acc.features != 0;
         ctx->input_edges = acc.input_edges;
         ctx->granted_caps = acc.granted;
         ctx->accepted_tree_format = acc.tree_format;
@@ -581,6 +585,7 @@ static void usage(const char *argv0) {
     fprintf(stderr, "  --dbus-signer      Use NIP-55L D-Bus signer daemon\n");
     fprintf(stderr, "  --socket-signer [PATH]  Use NIP-5F Unix socket signer\n");
     fprintf(stderr, "  --auto-signer      Auto-detect local signer\n");
+    fprintf(stderr, "  --feature TOKEN   Explicitly request a feature (repeatable)\n");
     fprintf(stderr, "  --clipboard MODE  Opt in to granted text sync: send|receive|both (default off)\n");
     fprintf(stderr, "  --monitor-control Request monitor switching capability (off by default)\n");
     fprintf(stderr, "  --output id:N     Select host output at connect (requires monitor grant)\n");
@@ -677,7 +682,8 @@ static void reset_session_accept_state(ClientCtx *ctx) {
     ctx->accepted_session_id[0] = '\0';
     OPENSSL_cleanse(ctx->stream_token, sizeof(ctx->stream_token));
     ctx->granted_caps = 0;
-    ctx->live_grants = false;
+    ctx->live_grants = ctx->features_negotiated = false;
+    ctx->granted_features = 0;
     ctx->input_edges = false;
     ctx->grant_revision = 0;
     ctx->accepted_tree_format = MD_TREE_FORMAT_COMPACT;
@@ -701,6 +707,7 @@ static int negotiate_session(MdNostr *nostr, ClientCtx *ctx,
         .tree_format = MD_TREE_FORMAT_COMPACT,
         .clipboard_directions=ctx->clipboard_requested,
         .live_grants = true,
+        .features = ctx->requested_features,
         .input_edges = true,
         .startup_wait = true,
         .quality = ctx->requested_quality, .quality_present = true,
@@ -801,6 +808,10 @@ static int negotiate_session(MdNostr *nostr, ClientCtx *ctx,
         return -1;
     }
 
+    const char *missing[MD_FEATURE_COUNT];
+    int missing_count = md_features_to_strings(req.features & ~ctx->granted_features, missing, MD_FEATURE_COUNT);
+    for (int i = 0; i < missing_count; ++i)
+        fprintf(stderr, "client: requested feature not granted: %s\n", missing[i]);
     printf("client: session accepted (id=%s)\n", ctx->accepted_session_id);
     *out_req = req;
     return 0;
@@ -817,6 +828,7 @@ static int send_session_info(MdStream *stream, ClientCtx *ctx) {
     MdSessionAccept acc = { .tree_format = ctx->accepted_tree_format };
     strncpy(acc.session_id, ctx->accepted_session_id, sizeof(acc.session_id) - 1);
     acc.granted = ctx->granted_caps;
+    acc.features = ctx->granted_features;
 
     memcpy(acc.stream_token, ctx->stream_token, sizeof(acc.stream_token));
     char *info_json = md_session_bind_to_json(&acc);
@@ -854,7 +866,7 @@ static int send_session_info(MdStream *stream, ClientCtx *ctx) {
         MdSessionAccept ack;
         valid = md_session_accept_from_json(json, &ack) == 0 &&
             strcmp(ack.session_id, ctx->accepted_session_id) == 0 &&
-            ack.granted == ctx->granted_caps &&
+            ack.granted == ctx->granted_caps && ack.features == ctx->granted_features &&
             ack.tree_format == ctx->accepted_tree_format &&
             ack.clipboard_directions==ctx->clipboard_directions &&
             ack.quality_present==ctx->quality_supported &&
@@ -1807,6 +1819,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
     bool quality_cli = false, save_quality = false;
     bool do_display = true;
     uint8_t clipboard_requested=0;
+    uint32_t requested_features=0;
     bool monitor_control=false;
     char requested_output[32]={0};
     MdQuality requested_quality = {0};
@@ -1845,6 +1858,15 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
                 fprintf(stderr,"ERROR: --output requires a stable id:N selector (Windows also all)\n"); return 1;
             }
             strcpy(requested_output,id); monitor_control=true;
+        }
+        else if (!strcmp(argv[i], "--feature")) {
+            uint32_t bit;
+            const char *token = ++i < argc ? argv[i] : NULL;
+            if (md_features_from_strings(&token, 1, &bit) || (requested_features & bit)) {
+                fprintf(stderr, "ERROR: --feature requires a unique canonical feature token\n");
+                return 1;
+            }
+            requested_features |= bit;
         }
         else if (!strcmp(argv[i],"--clipboard") && i+1<argc) {
             int d=md_clipboard_directions_parse(argv[++i]);
@@ -2079,6 +2101,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
                       .quick_configured = configured_relays,
                       .managed_caps = launch ? launch->capabilities : 0 };
     ctx.clipboard_requested=clipboard_requested;
+    ctx.requested_features=requested_features;
     ctx.monitor_control=monitor_control;
     strcpy(ctx.requested_output,requested_output);
     /* The owner's revocation watch and each successive bridge share this
@@ -2519,7 +2542,8 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             if (cJSON_IsString(type) && (!strcmp(type->valuestring,"session_grants") ||
                                          !strcmp(type->valuestring,"session_end"))) {
                 uint32_t previous = ctx.granted_caps;
-                MdSessionGrants grants = {ctx.grant_revision, previous};
+                MdSessionGrants grants = {.revision = ctx.grant_revision, .granted = previous,
+                    .features = ctx.granted_features, .features_negotiated = ctx.features_negotiated};
                 MdSessionGrantResult result = md_session_grants_receive(root, ctx.live_grants,
                     session.session_id, &grants);
                 cJSON_Delete(root);
@@ -2534,6 +2558,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
                 } else {
                     ctx.grant_revision = grants.revision;
                     ctx.granted_caps = grants.granted;
+                    ctx.granted_features = grants.features;
                     uint32_t lost = previous & ~grants.granted;
                     if (lost) fprintf(stderr, "client: live grants reduced to 0x%x\n", grants.granted);
                     if (lost & MD_CAP_INPUT) ctx.viewer_input = (MdViewerInput){0};

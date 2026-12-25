@@ -6,6 +6,14 @@ NSArray<NSDictionary *> *MDLiveRequests(NSDictionary *snapshot, NSTimeInterval n
 NSString *MDRequestToken(NSDictionary *snapshot, NSDictionary *request);
 NSSet<NSString *> *MDRequestNotices(NSDictionary *snapshot, NSTimeInterval now);
 NSDictionary *MDRequestForToken(NSDictionary *snapshot, NSString *token, NSTimeInterval now);
+BOOL MDRecognizesFeatures(NSDictionary *snapshot);
+BOOL MDPolicyFeaturesEditable(NSDictionary *snapshot, NSDictionary *client);
+uint32_t MDApprovalFeatures(NSDictionary *snapshot, NSDictionary *request);
+NSString *MDAccessFeatureName(MdFeature feature);
+NSDictionary *MDApprovalWithFeatures(NSDictionary *snapshot, NSDictionary *request, NSString *decision,
+    uint32_t caps, uint32_t features, BOOL remember, NSTimeInterval now);
+NSDictionary *MDPolicyWithFeatures(NSDictionary *snapshot, NSDictionary *policy, NSDictionary *client,
+    uint32_t caps, uint32_t features, BOOL remove, NSString *sessionID);
 uint32_t MDApprovalAllowed(NSDictionary *snapshot, NSDictionary *request);
 uint32_t MDApprovalDefault(NSDictionary *snapshot, NSDictionary *request);
 NSString *MDAccessCaps(uint32_t caps);

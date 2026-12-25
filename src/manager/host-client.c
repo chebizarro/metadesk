@@ -32,10 +32,14 @@ static gboolean unique(const cJSON *j) {
     }
     return TRUE;
 }
+static gboolean optional_uint(const cJSON *j, const char *key) {
+    return !cJSON_GetObjectItemCaseSensitive(j,key) || uint_field(j,key,G_MAXUINT32);
+}
 static gboolean request_valid(const cJSON *j) {
     const char *state = md_manager_json_string(j,"state");
     return cJSON_IsObject(j) && hex_field(j,"peer",64) && hex_field(j,"request_id",32) &&
         uint_field(j,"requested",G_MAXUINT32) && uint_field(j,"granted",G_MAXUINT32) &&
+        optional_uint(j,"features") && optional_uint(j,"requested_features") &&
         uint_field(j,"expires_at",9007199254740991.0) &&
         (!strcmp(state,"pending") || !strcmp(state,"remembering") || !strcmp(state,"approved"));
 }
@@ -54,6 +58,7 @@ gboolean md_manager_host_validate(const cJSON *j, GError **error) {
           cJSON_IsString(cJSON_GetObjectItemCaseSensitive(session,"session_id")) &&
           strlen(md_manager_json_string(session,"session_id")) < 64))) goto invalid;
     if (cJSON_GetObjectItemCaseSensitive(j,"supported") && !uint_field(j,"supported",G_MAXUINT32)) goto invalid;
+    if (!optional_uint(j,"supported_features")) goto invalid;
     const cJSON *host = cJSON_GetObjectItemCaseSensitive(j,"host");
     if (cJSON_GetObjectItemCaseSensitive(host,"private_presence_revision") &&
         (!uint_field(host,"private_presence_revision",9007199254740991.0) ||
@@ -86,7 +91,9 @@ gboolean md_manager_host_validate(const cJSON *j, GError **error) {
             !cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(j,"policy_available"))) goto invalid;
         cJSON_ArrayForEach(q,clients) {
             if (!hex_field(q,"peer",64) || !cJSON_IsString(cJSON_GetObjectItemCaseSensitive(q,"caps")) ||
-                strlen(md_manager_json_string(q,"caps"))>63 ||
+                strlen(md_manager_json_string(q,"caps"))>63 || !optional_uint(q,"features") ||
+                (cJSON_GetObjectItemCaseSensitive(q,"feature_locked") &&
+                 !cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(q,"feature_locked"))) ||
                 !cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(q,"review_required"))) goto invalid;
         }
     }

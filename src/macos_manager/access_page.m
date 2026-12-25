@@ -24,16 +24,19 @@ static BOOL DistributionSigned(void) {
 /* Permission checkboxes for an approval or an edit. Disabled boxes can't be
  * granted: the client didn't request them or the host doesn't support them. */
 @interface MDCapChooser : NSObject
-@property(nonatomic) NSArray<NSButton *> *choices;
+@property(nonatomic) NSArray<NSButton *> *choices, *featureChoices;
 @property(nonatomic) MDStatusView *lifetime;
 @property(nonatomic) MDSheet *sheet;
 @property(nonatomic, copy) dispatch_block_t update;
-- (NSView *)viewWithAllowed:(uint32_t)allowed initial:(uint32_t)initial;
+- (NSView *)viewWithAllowed:(uint32_t)allowed initial:(uint32_t)initial
+              featureAllowed:(uint32_t)features featureInitial:(uint32_t)actual;
 - (uint32_t)selected;
+- (uint32_t)selectedFeatures;
 @end
 @implementation MDCapChooser
 static const uint32_t Caps[] = {MD_CAP_VIDEO, MD_CAP_AGENT, MD_CAP_INPUT, MD_CAP_MONITOR, MD_CAP_CLIPBOARD};
-- (NSView *)viewWithAllowed:(uint32_t)allowed initial:(uint32_t)initial {
+- (NSView *)viewWithAllowed:(uint32_t)allowed initial:(uint32_t)initial
+              featureAllowed:(uint32_t)features featureInitial:(uint32_t)actual {
     NSMutableArray *list = [NSMutableArray array];
     for (NSUInteger i=0;i<sizeof(Caps)/sizeof(*Caps);++i) {
         NSButton *b = [NSButton checkboxWithTitle:MDAccessCaps(Caps[i]) target:self action:@selector(changed:)];
@@ -41,6 +44,17 @@ static const uint32_t Caps[] = {MD_CAP_VIDEO, MD_CAP_AGENT, MD_CAP_INPUT, MD_CAP
         [list addObject:b];
     }
     self.choices = [list copy];
+    NSMutableArray *checks = [NSMutableArray array];
+    for (NSUInteger i=0; i<MD_FEATURE_COUNT; ++i) {
+        uint32_t bit = 1u<<i;
+        if (!(features & bit)) continue;
+        NSButton *b = [NSButton checkboxWithTitle:MDAccessFeatureName((MdFeature)bit) target:self action:@selector(changed:)];
+        b.tag = bit;
+        b.state = (actual & bit) ? NSControlStateValueOn : NSControlStateValueOff;
+        if (bit == MD_FEATURE_SHELL) b.toolTip = @"An interactive shell can run commands as the host user.";
+        [list addObject:b]; [checks addObject:b];
+    }
+    self.featureChoices = [checks copy];
     NSStackView *boxes = [NSStackView stackViewWithViews:list];
     boxes.orientation = NSUserInterfaceLayoutOrientationVertical; boxes.alignment = NSLayoutAttributeLeading; boxes.spacing = 6;
     return boxes;
@@ -49,6 +63,11 @@ static const uint32_t Caps[] = {MD_CAP_VIDEO, MD_CAP_AGENT, MD_CAP_INPUT, MD_CAP
 - (uint32_t)selected {
     uint32_t mask = 0;
     for (NSUInteger i=0;i<self.choices.count;++i) if (self.choices[i].state == NSControlStateValueOn) mask |= Caps[i];
+    return mask;
+}
+- (uint32_t)selectedFeatures {
+    uint32_t mask = 0;
+    for (NSButton *box in self.featureChoices) if (box.state == NSControlStateValueOn) mask |= (uint32_t)box.tag;
     return mask;
 }
 @end
@@ -620,8 +639,13 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
         if ([denied containsObject:c[@"peer"]]) continue;
         uint32_t bits;
         BOOL known = ![c[@"review_required"] boolValue] && MDPolicyCaps(c[@"caps"], &bits);
+        NSMutableArray *access = [NSMutableArray arrayWithObject:known ? MDAccessCaps(bits) : @"Unknown or legacy — review with the CLI"];
+        uint32_t features = [c[@"features"] unsignedIntValue];
+        for (NSUInteger i=0; i<MD_FEATURE_COUNT; ++i)
+            if (features & (1u<<i)) [access addObject:MDAccessFeatureName((MdFeature)(1u<<i))];
+        if (!MDPolicyFeaturesEditable(_snapshot,c)) [access addObject:@"Read-only feature grant"];
         [clients addObject:@{@"peer":c[@"peer"] ?: @"", @"fingerprint":MDHostFingerprint(c[@"peer"]) ?: @"Invalid key",
-            @"npub":MDHostNpub(c[@"peer"]) ?: @"Invalid key", @"access":known ? MDAccessCaps(bits) : @"Unknown or legacy — review with the CLI"}];
+            @"npub":MDHostNpub(c[@"peer"]) ?: @"Invalid key", @"access":[access componentsJoinedByString:@" · "]}];
     }
     _clientRows = clients;
     [_clients reloadData];
@@ -675,7 +699,8 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
     BOOL editable = reallow || (c && ![c[@"review_required"] boolValue] && MDPolicyCaps(c[@"caps"], &bits));
     BOOL ready = !_busy && ![_snapshot[@"local_deny_unreadable"] boolValue] && [_policy[@"policy_available"] boolValue];
     _edit.title = reallow ? @"Allow Again…" : @"Edit Access…";
-    _edit.enabled = editable && ready; _revoke.enabled = c && !reallow && ready;
+    BOOL writable = MDPolicyFeaturesEditable(_snapshot,c);
+    _edit.enabled = editable && ready && writable; _revoke.enabled = c && !reallow && ready && writable;
     _kickRevoke.enabled = _revoke.enabled && [self.session[@"peer"] isEqual:c[@"peer"]];
 }
 - (void)tableViewSelectionDidChange:(NSNotification *)note { (void)note; [self selection:nil]; }
@@ -719,7 +744,8 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
         message:@"Compare the fingerprint with the one the person connecting sees. Only the permissions you check are granted."
           width:540];
     MDCapChooser *chooser = [MDCapChooser new]; chooser.sheet = sheet;
-    NSView *boxes = [chooser viewWithAllowed:MDApprovalAllowed(snapshot,r) initial:MDApprovalDefault(snapshot,r)];
+    NSView *boxes = [chooser viewWithAllowed:MDApprovalAllowed(snapshot,r) initial:MDApprovalDefault(snapshot,r)
+        featureAllowed:MDApprovalFeatures(snapshot,r) featureInitial:0];
     NSTextField *fingerprint = MDKeyValue(MDHostFingerprint(r[@"peer"]) ?: @"Invalid key");
     fingerprint.font = [NSFont monospacedSystemFontOfSize:NSFont.systemFontSize + 2 weight:NSFontWeightMedium];
     fingerprint.toolTip = [@"Request " stringByAppendingString:MDHostBoundText(r[@"request_id"], 64)];
@@ -766,7 +792,8 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
         if (remember && (![self->_policy[@"policy_available"] boolValue] || ![policy[@"policy_version"] isEqual:self->_policy[@"policy_version"]])) return;
         NSTimeInterval now = Now();
         NSDictionary *current = MDRequestForToken(self->_snapshot,token,now);
-        NSDictionary *cmd = MDApprovalCommand(self->_snapshot,current,deny ? @"deny" : @"approve",chooser.selected,remember,now);
+        NSDictionary *cmd = MDApprovalWithFeatures(self->_snapshot,current,deny ? @"deny" : @"approve",chooser.selected,
+            deny ? 0 : chooser.selectedFeatures,remember,now);
         if (cmd) [self->_link command:cmd policyVersion:remember ? policy[@"policy_version"] : nil];
     }];
 }
@@ -812,7 +839,10 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
                         : @"The client’s remembered access is replaced with exactly the permissions you check."
           width:520];
     MDCapChooser *chooser=[MDCapChooser new]; chooser.sheet = sheet;
-    NSView *boxes = [chooser viewWithAllowed:MD_HOST_ACCESS_CAPS initial:mask];
+    uint32_t actual = [c[@"features"] unsignedIntValue];
+    uint32_t allowed = MDRecognizesFeatures(s) ? ([s[@"supported_features"] unsignedIntValue] | actual) & MD_FEATURE_ALL : 0;
+    NSView *boxes = [chooser viewWithAllowed:MD_HOST_ACCESS_CAPS initial:mask
+        featureAllowed:allowed featureInitial:actual];
     NSGridView *form = MDForm(@[@[@"Client", MDKeyValue(MDHostFingerprint(c[@"peer"]) ?: @"Invalid key")],
                                 @[@"Public key", MDKeyValue(MDHostNpub(c[@"peer"]) ?: @"Invalid key")], @[@"Allow", boxes]]);
     sheet.accessory = form;
@@ -821,7 +851,7 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
     if (reallow) {
         __weak MDCapChooser *form = chooser;
         chooser.update = ^{
-            [form.sheet buttonWithResponse:NSAlertSecondButtonReturn].enabled = form.selected != 0;
+            [form.sheet buttonWithResponse:NSAlertSecondButtonReturn].enabled = (form.selected || form.selectedFeatures);
         };
         chooser.update();
     }
@@ -829,7 +859,7 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
     _decision = sheet.window;
     [sheet beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
         if (self->_decision == sheet.window) self->_decision = nil;
-        if (!self->_closed && epoch == self->_linkEpoch && response == NSAlertSecondButtonReturn) [self->_link command:MDPolicyCommand(s,p,c,chooser.selected,NO,nil)];
+        if (!self->_closed && epoch == self->_linkEpoch && response == NSAlertSecondButtonReturn) [self->_link command:MDPolicyWithFeatures(s,p,c,chooser.selected,chooser.selectedFeatures,NO,nil)];
     }];
 }
 

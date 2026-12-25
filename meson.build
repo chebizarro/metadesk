@@ -773,6 +773,7 @@ core_sources = files(
   'src/core/a11y_snapshot.c',
   'src/core/input.c',
   'src/core/session.c',
+  'src/core/capability_policy.c',
   'src/core/quality.c',
   'src/core/clipboard.c',
   'src/core/host_access.c',
@@ -1565,6 +1566,11 @@ test_session = executable('test_session',
   dependencies : [dep_metadesk],
 )
 test('session JSON + state machine', test_session)
+if host_os != 'windows'
+  test_capability_policy = executable('test_capability_policy', 'tests/test_capability_policy.c',
+    dependencies : dep_metadesk)
+  test('private local capability policy', test_capability_policy)
+endif
 test_quality = executable('test_quality', 'tests/test_quality.c', dependencies : dep_metadesk)
 test('session quality policy + scaling', test_quality)
 test_outputs_deps = [dep_metadesk]

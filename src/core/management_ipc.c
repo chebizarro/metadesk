@@ -172,6 +172,7 @@ static bool schema(const cJSON *j) {
         if (strcmp(a->string,"v") && strcmp(a->string,"method") && strcmp(a->string,"generation") &&
             strcmp(a->string,"revision") && strcmp(a->string,"request_id") && strcmp(a->string,"session_id") &&
             strcmp(a->string,"decision") && strcmp(a->string,"caps") && strcmp(a->string,"remember") &&
+            strcmp(a->string,"features") && strcmp(a->string,"features_v1") &&
             strcmp(a->string,"peer") && strcmp(a->string,"policy_version") &&
             strcmp(a->string,"discovery_revision") && strcmp(a->string,"public_announcement_enabled") && strcmp(a->string,"private_presence_enabled")) return false;
     }
@@ -183,6 +184,8 @@ static cJSON *request_json(const MdHostRequest *q) {
     cJSON_AddStringToObject(j,"peer",q->peer);
     cJSON_AddNumberToObject(j,"requested",q->request.capabilities);
     cJSON_AddNumberToObject(j,"granted",q->granted);
+    cJSON_AddNumberToObject(j,"requested_features",q->request.features);
+    cJSON_AddNumberToObject(j,"features",q->features);
     cJSON_AddNumberToObject(j,"expires_at",(double)q->request.expires_at);
     cJSON_AddStringToObject(j,"state",q->state == MD_HOST_PENDING ? "pending" : q->state == MD_HOST_REMEMBERING ? "remembering" : "approved");
     return j;
@@ -198,6 +201,8 @@ static cJSON *snapshot(MdManagementIpc *s, const char *error) {
     if (error) cJSON_AddStringToObject(j,"error",error);
     cJSON_AddStringToObject(j,"generation",v.generation);
     cJSON_AddNumberToObject(j,"revision",(double)v.revision);
+    md_features_write(j, MD_FEATURE_ALL);
+    cJSON_AddNumberToObject(j,"supported_features",v.supported_features);
     cJSON *host = cJSON_AddObjectToObject(j,"host");
     cJSON_AddBoolToObject(host,"managed",v.managed);
 #ifdef _WIN32
@@ -259,6 +264,8 @@ static cJSON *policy_snapshot(MdManagementIpc *s, const char *error) {
         cJSON *entry = cJSON_CreateObject();
         cJSON_AddStringToObject(entry, "peer", entries[i].pubkey_hex);
         cJSON_AddStringToObject(entry, "caps", entries[i].caps);
+        cJSON_AddNumberToObject(entry, "features", entries[i].features);
+        cJSON_AddBoolToObject(entry, "feature_locked", entries[i].feature_locked);
         cJSON_AddBoolToObject(entry, "review_required", entries[i].review_required);
         cJSON_AddItemToArray(clients, entry);
     }
@@ -276,14 +283,37 @@ static cJSON *policy_snapshot(MdManagementIpc *s, const char *error) {
     add_local_denies(s, j);
     return j;
 }
-static void caps_text(uint32_t caps, char out[64]) {
+static bool caps_text(uint32_t caps, char *out, size_t size) {
+    const char *names[32];
+    int count = md_caps_to_strings(caps, names, 32);
+    if (md_caps_from_strings(names, count) != caps || !size) return false;
     out[0] = 0;
-    if (caps & MD_CAP_VIDEO) strcat(out,"video,");
-    if (caps & MD_CAP_AGENT) strcat(out,"agent,");
-    if (caps & MD_CAP_INPUT) strcat(out,"input,");
-    if (caps & MD_CAP_MONITOR) strcat(out,"monitor,");
-    if (caps & MD_CAP_CLIPBOARD) strcat(out,"clipboard,");
-    size_t n = strlen(out); if (n) out[n-1] = 0;
+    if (!count) {
+        int n = snprintf(out, size, "none");
+        return n >= 0 && (size_t)n < size;
+    }
+    for (int i = 0; i < count; ++i) {
+        int n = snprintf(out, size, "%s%s", i ? "," : "", names[i]);
+        if (n < 0 || (size_t)n >= size) return false;
+        out += n; size -= (size_t)n;
+    }
+    return true;
+}
+
+/* An upgraded peer echoes the complete vocabulary, not just its selection. */
+static bool edit_features(const cJSON *j, bool allow_mask, uint32_t *features, bool *vocabulary,
+                          int *extra) {
+    uint64_t bits = 0;
+    uint32_t tokens = 0;
+    bool has_mask = item(j,"features") != NULL, has_vocab = item(j,"features_v1") != NULL;
+    if (md_features_read(j, &tokens)) return false;
+    *vocabulary = tokens == MD_FEATURE_ALL;
+    if (allow_mask && has_vocab && *vocabulary && !has_mask) return false;
+    if (has_mask && (!allow_mask || !*vocabulary || !number(j,"features",&bits) ||
+        (bits & ~(uint64_t)MD_FEATURE_ALL))) return false;
+    *features = (uint32_t)bits;
+    *extra = has_mask + has_vocab;
+    return true;
 }
 typedef struct {
     MdHostAccess *access;
@@ -296,7 +326,8 @@ static void remember_committed(const MdNostrAclView *policy, void *data) {
     const MdHostRequest *q = commit->claim;
     uint32_t grant = policy->grant(policy->policy, q->peer);
     commit->result = md_host_access_remembered(commit->access, q,
-        policy->loaded && (grant & q->granted) == q->granted, (int64_t)time(NULL));
+        policy->loaded && (grant & q->granted) == q->granted &&
+        !(q->features & ~md_nostr_acl_features(policy, q->peer)), (int64_t)time(NULL));
 }
 
 typedef struct {
@@ -328,21 +359,32 @@ static const char *edit_access(MdManagementIpc *s, cJSON *j, AccessFence *f) {
     const char *method = str(j,"method"), *peer = str(j,"peer");
     bool remove = !strcmp(method,"access.remove"), offline = !strcmp(method,"access.revoke_local");
     uint64_t version = 0, bits = 0;
+    uint32_t features;
+    bool vocabulary;
+    int extra;
+    if (!edit_features(j, !offline && !remove, &features, &vocabulary, &extra) ||
+        (offline && extra)) return "invalid";
     if (!peer || strlen(peer) != 64 || strspn(peer,"0123456789abcdef") != 64 ||
-        cJSON_GetArraySize(j) != (offline ? 5 : remove ? 6 : 7) ||
+        cJSON_GetArraySize(j) != (offline ? 5 : remove ? 6 : 7) + extra ||
         (!offline && !number(j,"policy_version",&version)) ||
-        (!offline && !remove && (!number(j,"caps",&bits) || bits > MD_HOST_ACCESS_CAPS))) return "invalid";
-    if (!bits) {
+        (!offline && !remove && (!number(j,"caps",&bits) || (bits & ~(uint64_t)MD_HOST_ACCESS_CAPS)))) return "invalid";
+    if (!offline && !md_nostr_allowlist_feature_editable(s->nostr, peer, vocabulary))
+        return md_nostr_allowlist_state(s->nostr) == MD_NOSTR_ACL_LOADED ?
+            "feature_vocabulary_required" : "policy_unavailable";
+    bool positive = bits || features;
+    if (!positive) {
         MdLocalDenyResult rc = md_nostr_local_revoke(s->nostr, peer, offline ? NULL : &version, access_current, f);
         if (rc != MD_LOCAL_DENY_OK || offline) return deny_error(rc, false);
     } else {
         if (!access_current(f)) return "conflict";
         if (!s->nostr || md_nostr_allowlist_state(s->nostr) != MD_NOSTR_ACL_LOADED) return "policy_unavailable";
     }
-    char caps[64]; caps_text((uint32_t)bits,caps); if (!bits) strcpy(caps,"none");
-    int rc = md_nostr_allowlist_edit_version(s->nostr,peer,remove ? NULL : caps,version);
-    if (rc) return !bits ? "removed_here_unconfirmed" : rc == -2 ? "conflict" : "publish_failed";
-    return bits ? deny_error(md_nostr_local_reallow(s->nostr, peer), true) : NULL;
+    char caps[64];
+    if (!caps_text((uint32_t)bits, caps, sizeof(caps))) return "invalid";
+    int rc = md_nostr_allowlist_set_features(s->nostr, peer, remove ? NULL : caps, features, vocabulary, version);
+    if (rc) return !positive ? "removed_here_unconfirmed" : rc == -2 ? "conflict" :
+        rc == -3 ? "feature_vocabulary_required" : "publish_failed";
+    return positive ? deny_error(md_nostr_local_reallow(s->nostr, peer), true) : NULL;
 }
 
 static const char *dispatch(MdManagementIpc *s, cJSON *j) {
@@ -400,20 +442,30 @@ static const char *dispatch(MdManagementIpc *s, cJSON *j) {
         if (!id || !decision) return "invalid";
         bool approve = !strcmp(decision,"approve");
         if (!approve && strcmp(decision,"deny")) return "invalid";
-        if (cJSON_GetArraySize(j) != (approve ? 8 : 6)) return "invalid";
+        uint32_t features;
+        bool vocabulary;
+        int extra;
+        if (!edit_features(j, approve, &features, &vocabulary, &extra) ||
+            (!approve && extra) || cJSON_GetArraySize(j) != (approve ? 8 : 6) + extra) return "invalid";
         cJSON *remember = item(j,"remember");
-        if (approve && (!cJSON_IsBool(remember) || !number(j,"caps",&bits) || bits > MD_HOST_ACCESS_CAPS)) return "invalid";
+        if (approve && (!cJSON_IsBool(remember) || !number(j,"caps",&bits) || (bits & ~(uint64_t)MD_HOST_ACCESS_CAPS))) return "invalid";
         bool save = approve && cJSON_IsTrue(remember);
         if (save && (!s->nostr || md_nostr_allowlist_state(s->nostr) != MD_NOSTR_ACL_LOADED)) return "policy_unavailable";
         MdHostRequest q;
-        if (md_host_access_decide(s->access,g,rev,id,approve,save,(uint32_t)bits,s->supported,
+        if (md_host_access_decide_features(s->access,g,rev,id,approve,save,(uint32_t)bits,s->supported,features,
                                   (int64_t)time(NULL),&q)) return "conflict";
         if (save) {
-            char caps[64]; caps_text(q.granted,caps);
-            RememberCommit commit = { .access = s->access, .claim = &q, .result = -1 };
-            if (md_nostr_allowlist_add_committed(s->nostr,q.peer,caps,remember_committed,&commit)) {
+            char caps[64];
+            if (!caps_text(q.granted, caps, sizeof(caps))) {
                 md_host_access_remembered(s->access,&q,false,(int64_t)time(NULL));
-                return "publish_failed";
+                return "invalid";
+            }
+            RememberCommit commit = { .access = s->access, .claim = &q, .result = -1 };
+            int rc = md_nostr_allowlist_remember_features(s->nostr, q.peer, caps, q.features,
+                vocabulary, remember_committed, &commit);
+            if (rc) {
+                md_host_access_remembered(s->access,&q,false,(int64_t)time(NULL));
+                return rc == -3 ? "feature_vocabulary_required" : "publish_failed";
             }
             if (commit.result) return "cancelled_or_expired_after_publish";
         }

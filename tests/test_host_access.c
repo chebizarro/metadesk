@@ -438,7 +438,61 @@ static void startup_and_replay(void) {
     md_host_access_destroy(&host);
 }
 
+static uint32_t fixture_features(const void *data, const char *peer_hex) {
+    (void)peer_hex;
+    return ((const uint32_t *)data)[1];
+}
+
+static void feature_projection(void) {
+    MdHostAccess a;
+    MD_CHECK(!md_host_access_init(&a));
+    md_host_access_set_features(&a, MD_FEATURE_SCREENSHOT);
+    char pk[65]; peer(17, pk);
+    int64_t now = time(NULL);
+    MdSessionRequest r = req(14, now + 30);
+    r.issued_at = now;
+    r.live_grants = true;
+    r.features = MD_FEATURE_SCREENSHOT | MD_FEATURE_FILES_READ;
+    MD_CHECK(!md_host_access_enqueue(&a, pk, &r, now));
+    MdHostAccessSnapshot v = view(&a, now);
+    MD_CHECK(md_host_access_decide_features(&a, v.generation, v.revision, r.request_id, true, false,
+        MD_CAP_VIDEO, MD_HOST_ACCESS_CAPS, MD_FEATURE_FILES_READ, now, NULL) < 0);
+    MD_CHECK(md_host_access_decide_features(&a, v.generation, v.revision, r.request_id, true, false,
+        0, MD_HOST_ACCESS_CAPS, MD_FEATURE_SCREENSHOT, now, NULL) < 0);
+    md_host_access_cancel(&a, pk, r.request_id);
+    r = req(15, now + 30);
+    r.issued_at = now;
+    r.live_grants = true;
+    r.features = MD_FEATURE_SCREENSHOT;
+    uint32_t masks[] = {MD_CAP_VIDEO, MD_FEATURE_SCREENSHOT};
+    MdNostrAclView policy = {.version=1, .loaded=true, .grant=fixture_grant,
+        .policy=masks, .feature_grant=fixture_features};
+    md_host_access_project(&policy, &a);
+    MD_CHECK(md_host_access_auto_features(&a, pk, &r, MD_CAP_VIDEO, r.features, now) == MD_HOST_ADMISSION_RESERVED);
+    MdHostRequest q;
+    MD_CHECK(md_host_access_take(&a, now, &policy, &q) && q.features == r.features);
+    MdSession s;
+    md_session_init(&s);
+    MD_CHECK(!md_session_accept(&s, "session-id", MD_CAP_VIDEO));
+    s.features = q.features;
+    MdSessionAccept acc;
+    MD_CHECK(md_host_access_prepare(&a, r.request_id, &s, &acc, true) && acc.features == r.features);
+    MD_CHECK(bind(&a, &s, r.request_id, &acc, true, s.stream_deadline_ms));
+    masks[1] = 0;
+    ++policy.version;
+    md_host_access_project(&policy, &a);
+    MdHostGrantUpdate update = md_host_access_grant_update(&a, r.request_id);
+    MD_CHECK(update.grants.revision == 1 && update.grants.granted == MD_CAP_VIDEO && !update.grants.features);
+    masks[1] = MD_FEATURE_SCREENSHOT;
+    ++policy.version;
+    md_host_access_project(&policy, &a);
+    update = md_host_access_grant_update(&a, r.request_id);
+    MD_CHECK(update.grants.revision == 1 && !update.grants.features);
+    md_host_access_destroy(&a);
+}
+
 int main(void) {
+    feature_projection();
     startup_and_replay();
     successors();
     live_grant_projections();

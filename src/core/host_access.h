@@ -25,7 +25,7 @@ typedef enum { MD_HOST_GRANT_NONE, MD_HOST_GRANT_ONCE, MD_HOST_GRANT_REMEMBERED 
 typedef struct {
     char peer[65];
     MdSessionRequest request;
-    uint32_t granted;
+    uint32_t granted, features;
     MdHostGrantSource source;
     MdHostRequestState state;
     uint64_t remember_claim; /* internal; never serialized */
@@ -40,7 +40,8 @@ typedef struct {
     MdHostRequest requests[MD_HOST_ACCESS_LIMIT];
     bool occupied, revoked;
     bool legacy_reduced;
-    uint32_t ceiling;
+    uint32_t ceiling, feature_ceiling;
+    uint32_t supported_features;
     uint64_t applied_acl_version;
     MdHostRequest active;
     char session_id[64];
@@ -67,6 +68,8 @@ typedef struct {
  * Thread safe. No signer, stream, relay or blocking callback work under this
  * lock; observer hooks only signal nonblocking handles. */
 int md_host_access_init(MdHostAccess *a);
+/* Set once before publishing the access state to transport threads. */
+void md_host_access_set_features(MdHostAccess *a, uint32_t features);
 void md_host_access_lifecycle(MdHostAccess *a, bool managed, const char *state);
 void md_host_access_desktop(MdHostAccess *a, MdDesktopAccessStatus status);
 void md_host_access_destroy(MdHostAccess *a);
@@ -87,12 +90,17 @@ bool md_host_access_wait(MdHostAccess *a, uint64_t revision);
 int md_host_access_decide(MdHostAccess *a, const char *generation, uint64_t revision,
     const char *id, bool approve, bool remember, uint32_t caps, uint32_t supported,
     int64_t now, MdHostRequest *selected);
+int md_host_access_decide_features(MdHostAccess *a, const char *generation, uint64_t revision,
+    const char *id, bool approve, bool remember, uint32_t caps, uint32_t supported,
+    uint32_t features, int64_t now, MdHostRequest *selected);
 int md_host_access_remembered(MdHostAccess *a, const MdHostRequest *claim,
                               bool published, int64_t now);
 /* Only call with a positive effective remembered grant. Fresh eligible IDs
  * are recorded even if the single active slot is busy. */
 MdHostAdmission md_host_access_auto(MdHostAccess *a, const char *peer, const MdSessionRequest *r,
                                    uint32_t caps, int64_t now);
+MdHostAdmission md_host_access_auto_features(MdHostAccess *a, const char *peer,
+    const MdSessionRequest *r, uint32_t caps, uint32_t features, int64_t now);
 /* Call only for a newly recorded BUSY and with a reserved work slot. */
 bool md_host_access_allow_busy_reply(MdHostAccess *a, const char *peer, uint64_t now_ns);
 /* policy is borrowed under allowlist_mu; NULL cannot promote a successor. */

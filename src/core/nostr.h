@@ -200,10 +200,21 @@ typedef struct {
     bool local_change; /* Reproject the overlay without changing the remote version. */
     uint32_t (*grant)(const void *policy, const char *peer);
     const void *policy;
+    uint32_t (*feature_grant)(const void *policy, const char *peer);
 } MdNostrAclView;
+static inline uint32_t md_nostr_acl_features(const MdNostrAclView *view, const char *peer) {
+    return view->feature_grant ? view->feature_grant(view->policy, peer) : 0;
+}
 typedef void (*MdNostrAclVisit)(const MdNostrAclView *, void *);
 
 int md_nostr_with_host_acl(MdNostr *n, MdNostrAclVisit visit, void *data);
+
+/* A missing/incompatible vocabulary cannot replace a feature-bearing record. */
+bool md_nostr_allowlist_feature_editable(MdNostr *, const char *peer, bool vocabulary);
+int md_nostr_allowlist_set_features(MdNostr *, const char *peer, const char *caps,
+    uint32_t features, bool vocabulary, uint64_t version);
+int md_nostr_allowlist_remember_features(MdNostr *, const char *peer, const char *caps,
+    uint32_t features, bool vocabulary, MdNostrAclVisit commit, void *data);
 
 typedef struct MdLocalDeny MdLocalDeny;
 typedef enum {
@@ -454,6 +465,8 @@ int md_nostr_allowlist_remove(MdNostr *n, const char *pubkey_hex);
 typedef struct {
     char pubkey_hex[65];  /* NUL-terminated npub hex (64 chars)  */
     bool review_required; /* legacy public or mixed: never active authority */
+    uint32_t features;
+    bool feature_locked; /* unrecognized private feature record */
     char caps[64];        /* effective canonical caps, or "none" */
 } MdAllowlistEntry;
 

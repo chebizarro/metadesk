@@ -81,6 +81,49 @@ wrong-arity scope records grant **zero**, as do duplicate memberships and orphan
 grant records. Invalid records cannot combine with a valid duplicate to escalate
 privileges. No numeric masks or implicit capability dependencies are accepted.
 
+#### Optional feature grants
+
+Feature rights are not base capabilities. The canonical feature vocabulary is
+`screenshot`, `audio-live`, `audio-record`, `files-read`, `files-write`, `shell`.
+Feature rights are an optional separate private tag; the third field of a
+`p` tag remains a relay hint, never a grant:
+
+```json
+[
+  ["p", "<64 lowercase hex client pubkey>"],
+  ["metadesk-caps", "<same pubkey>", "v1:video"],
+  ["metadesk-features", "<same pubkey>", "v1:screenshot,shell"]
+]
+```
+
+The feature tag has exactly three strings and uses the canonical comma list in
+the order above. Duplicate, malformed, or unrecognized feature records lock
+that principal's feature grant read-only at zero without changing base rights.
+Old readers ignore well-formed `metadesk-features` tags and still check the
+legacy base scope. Only updated readers isolate malformed records with fields
+that would fail the old private-list decoder itself, such as non-string fields.
+An old writer may drop the feature tag, or carry it forward as opaque data
+without updating it. Use an updated host to edit or remove feature-bearing
+policy before letting a legacy host write it. Updated hosts refuse edits by
+Managers that don't recognize and echo the host's vocabulary.
+
+A host offers feature grants only when configured with
+`--capability-policy ABSOLUTE_PATH`. The policy is read once before startup
+opens a transport. On POSIX it must be a regular, single-link, current-user-owned
+file with mode `0600`; Windows uses the private-file ACL checks. For example:
+
+```json
+{"v":1,"enabled":["screenshot"],"stdio":[]}
+```
+
+Without a file, no features are offered. If `stdio` is omitted it inherits
+`enabled`; an explicit empty list offers none to stdio. Audio requires a local
+`audio_source`. File roots are optional arrays of `{"id":"drop","path":"/absolute/path"}`
+entries in `read_roots` and `write_roots`; `clipboard_drop` can name one write
+root. The viewer opts in via repeatable `--feature TOKEN`, which requests only
+the named feature and never replaces the base grant. These settings negotiate
+rights; they do not by themselves supply a backend or start an operation.
+
 Metadesk decodes public tags and decrypted private policy items with the same
 raw-tag rules (md-jqnz). Unknown private items are retained, inert and encrypted,
 when editing; unknown public event-level tags are never copied to a replacement. It does not use nostrc's

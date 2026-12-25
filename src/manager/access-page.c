@@ -102,7 +102,8 @@ static void notifications(MdManagerAccess *self,const cJSON *snapshot) {
 typedef struct {
     MdManagerHost *host;
     cJSON *command;
-    GtkCheckButton *checks[5];
+    GtkCheckButton *checks[5], *features[MD_FEATURE_COUNT];
+    gboolean feature_vocabulary;
     gboolean policy, reallow;
     GtkCheckButton *remember;
     gboolean valid;
@@ -116,17 +117,34 @@ static guint32 selected(Decision *d) {
     for (guint i=0;i<G_N_ELEMENTS(d->checks);++i) if (gtk_check_button_get_active(d->checks[i])) caps|=1u<<i;
     return caps;
 }
+static guint32 selected_features(const Decision *d) {
+    guint32 features=0;
+    for (guint i=0;i<MD_FEATURE_COUNT;++i)
+        if (d->features[i] && gtk_check_button_get_active(d->features[i])) features |= 1u<<i;
+    return features;
+}
+static gboolean feature_vocabulary(const cJSON *snapshot) {
+    uint32_t mask;
+    return !md_features_read(snapshot,&mask) && mask==MD_FEATURE_ALL;
+}
+static gboolean feature_editable(const cJSON *snapshot,const cJSON *item) {
+    uint64_t bits=md_manager_json_uint(item,"features");
+    return !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(item,"feature_locked")) &&
+        (!bits || (feature_vocabulary(snapshot) && !(bits & ~(uint64_t)MD_FEATURE_ALL)));
+}
+static const char *feature_names[]={"Take screenshots","Listen to live audio","Record audio",
+    "Read exported files","Write files to drop folders","Open an interactive shell"};
 static void selection_changed(GtkCheckButton *button,gpointer data) {
     (void)button; AdwAlertDialog *dialog=data;
     Decision *d=g_object_get_data(G_OBJECT(dialog),"decision");
-    adw_alert_dialog_set_response_enabled(dialog,d->reallow?"save":"once",d->valid && selected(d)!=0);
+    adw_alert_dialog_set_response_enabled(dialog,d->reallow?"save":"once",d->valid && (selected(d)!=0 || (d->reallow && selected_features(d))));
 
 }
 static void response(AdwAlertDialog *dialog,const char *name,gpointer data) {
     (void)dialog; Decision *d=data;
     if (!strcmp(name,"cancel") || !d->valid) return;
     if (d->policy) {
-        if (d->reallow && !selected(d)) return;
+        if (d->reallow && !selected(d) && !selected_features(d)) return;
         if (!strcmp(name,"revoke")) cJSON_SetValuestring(cJSON_GetObjectItemCaseSensitive(d->command,"method"),"access.remove");
         else cJSON_AddNumberToObject(d->command,"caps",selected(d));
     } else if (strcmp(name,"kick")) {
@@ -136,6 +154,10 @@ static void response(AdwAlertDialog *dialog,const char *name,gpointer data) {
             cJSON_AddNumberToObject(d->command,"caps",selected(d));
             cJSON_AddBoolToObject(d->command,"remember",d->remember && gtk_check_button_get_active(d->remember));
         }
+    }
+    if (d->feature_vocabulary && (d->policy || !strcmp(name,"once"))) {
+        if (md_features_write(d->command,MD_FEATURE_ALL)) return;
+        if (strcmp(name,"revoke") && !cJSON_AddNumberToObject(d->command,"features",selected_features(d))) return;
     }
     md_manager_host_command(d->host,d->command);
 }
@@ -152,6 +174,7 @@ static void review(MdManagerAccess *self,const cJSON *item,gboolean policy,gbool
     AdwDialog *dialog=adw_alert_dialog_new(kick?"End This Session?":reallow?"Allow This Client Again?":policy?"Client Access":"Review Access Request",NULL);
     AdwAlertDialog *alert=ADW_ALERT_DIALOG(dialog);
     Decision *d=g_new0(Decision,1); d->host=g_object_ref(self->host); d->policy=policy; d->reallow=reallow; d->valid=TRUE;
+    d->feature_vocabulary=feature_vocabulary(snapshot);
     d->command=md_manager_host_mutation(snapshot,kick?"session.kick":policy?"access.set":"requests.decide");
     cJSON_AddStringToObject(d->command,kick?"session_id":policy?"peer":"request_id",md_manager_json_string(item,kick?"session_id":policy?"peer":"request_id"));
     if (policy) cJSON_AddNumberToObject(d->command,"policy_version",(double)md_manager_json_uint(md_manager_host_policy(self->host),"policy_version"));
@@ -176,7 +199,8 @@ static void review(MdManagerAccess *self,const cJSON *item,gboolean policy,gbool
         static const char *names[]={"_Video","_Accessibility tree","_Input","_Monitor selection","_Clipboard"};
         guint32 current=0;
         if (policy && !reallow) {
-            editable=md_nostr_parse_caps(md_manager_json_string(item,"caps"),&current)==0;
+            editable=md_nostr_parse_caps(md_manager_json_string(item,"caps"),&current)==0 &&
+                feature_editable(snapshot,item);
             if (!editable) gtk_box_append(GTK_BOX(box),label("This manager cannot edit unknown permissions. Revoke Access is still available."));
         }
         for (guint i=0;i<G_N_ELEMENTS(d->checks);++i) {
@@ -184,6 +208,22 @@ static void review(MdManagerAccess *self,const cJSON *item,gboolean policy,gbool
             gtk_widget_set_sensitive(GTK_WIDGET(d->checks[i]),policy || (requested & supported & (1u<<i)));
             gtk_check_button_set_active(d->checks[i],policy && (current&(1u<<i)));
             gtk_box_append(GTK_BOX(box),GTK_WIDGET(d->checks[i]));
+        }
+        if (d->feature_vocabulary) {
+            guint32 actual=policy?(guint32)md_manager_json_uint(item,"features"):0;
+            guint32 offered=(guint32)md_manager_json_uint(snapshot,"supported_features");
+            guint32 allowed=policy?(offered | actual):
+                offered & (guint32)md_manager_json_uint(item,"requested_features");
+            for (guint i=0;i<MD_FEATURE_COUNT;++i) {
+                guint32 bit=1u<<i;
+                if (!(allowed & bit)) continue;
+                d->features[i]=GTK_CHECK_BUTTON(gtk_check_button_new_with_label(feature_names[i]));
+                gtk_check_button_set_active(d->features[i],(actual & bit)!=0);
+                if (bit==MD_FEATURE_SHELL) gtk_widget_set_tooltip_text(GTK_WIDGET(d->features[i]),
+                    "An interactive shell can run commands as the host user.");
+                gtk_box_append(GTK_BOX(box),GTK_WIDGET(d->features[i]));
+                g_signal_connect_object(d->features[i],"toggled",G_CALLBACK(selection_changed),alert,0);
+            }
         }
         if (!policy) {
             d->remember=GTK_CHECK_BUTTON(gtk_check_button_new_with_mnemonic("_Remember this exact grant"));
@@ -203,6 +243,7 @@ static void review(MdManagerAccess *self,const cJSON *item,gboolean policy,gbool
         adw_alert_dialog_add_responses(alert,"revoke","_Revoke Access","save","_Save",NULL);
         adw_alert_dialog_set_response_appearance(alert,"revoke",ADW_RESPONSE_DESTRUCTIVE);
         adw_alert_dialog_set_response_enabled(alert,"save",editable);
+        adw_alert_dialog_set_response_enabled(alert,"revoke",feature_editable(snapshot,item));
     } else {
         adw_alert_dialog_add_responses(alert,"deny","_Deny","once","_Approve",NULL);
         adw_alert_dialog_set_response_enabled(alert,"once",FALSE);
@@ -328,7 +369,14 @@ static void render(MdManagerAccess *self) {
         guint32 bits;
         gboolean known=md_nostr_parse_caps(md_manager_json_string(q,"caps"),&bits)==0;
         g_autofree char *detail=g_strdup_printf("%s%s",md_manager_json_string(q,"caps"),legacy?" · Legacy policy — migrate with the host CLI":!known?" · Unknown permissions — update the manager to edit":"");
-        add_item(self,self->clients,q,detail,TRUE,FALSE,enabled&&available&&!legacy&&!unreadable);
+        GString *summary=g_string_new(detail);
+        uint64_t features=md_manager_json_uint(q,"features");
+        for (guint i=0;i<MD_FEATURE_COUNT;++i)
+            if (features & (1u<<i)) g_string_append_printf(summary," · %s",feature_names[i]);
+        gboolean editable=feature_editable(snapshot,q);
+        if (!editable) g_string_append(summary," · Read-only feature grant");
+        add_item(self,self->clients,q,summary->str,TRUE,FALSE,enabled&&available&&!legacy&&!unreadable&&editable);
+        g_string_free(summary,TRUE);
     }
     if (!gtk_widget_get_first_child(GTK_WIDGET(self->clients))) {
         gtk_list_box_append(self->clients,row(available?"No Remembered Clients":"Private Policy Unavailable",available?"Use Approve and Remember for an incoming request":"The host must load its private policy before access can be edited"));

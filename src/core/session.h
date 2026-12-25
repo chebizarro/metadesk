@@ -34,6 +34,24 @@ typedef enum {
     MD_CAP_CLIPBOARD = (1 << 4),
 } MdCapability;
 
+/* Wire order is append-only. This is not a MdCapability mask. */
+typedef enum {
+    MD_FEATURE_SCREENSHOT   = 1u << 0,
+    MD_FEATURE_AUDIO_LIVE   = 1u << 1,
+    MD_FEATURE_AUDIO_RECORD = 1u << 2,
+    MD_FEATURE_FILES_READ   = 1u << 3,
+    MD_FEATURE_FILES_WRITE  = 1u << 4,
+    MD_FEATURE_SHELL        = 1u << 5,
+} MdFeature;
+#define MD_FEATURE_COUNT 6
+#define MD_FEATURE_ALL (MD_FEATURE_SCREENSHOT | MD_FEATURE_AUDIO_LIVE | MD_FEATURE_AUDIO_RECORD | \
+                        MD_FEATURE_FILES_READ | MD_FEATURE_FILES_WRITE | MD_FEATURE_SHELL)
+
+int md_features_from_strings(const char *const *tokens, size_t count, uint32_t *out);
+int md_features_to_strings(uint32_t features, const char **out, size_t capacity);
+int md_features_read(const cJSON *root, uint32_t *out);
+int md_features_write(cJSON *root, uint32_t features);
+
 /* Tree format preference */
 typedef enum {
     MD_TREE_FORMAT_JSON,
@@ -53,6 +71,7 @@ typedef struct {
     MdQuality quality;
     bool quality_present;
     MdSessionState state;
+    uint32_t features;
     uint32_t       capabilities;   /* bitwise OR of MdCapability   */
     MdTreeFormat   tree_format;
     char           session_id[64]; /* UUID string                  */
@@ -147,6 +166,7 @@ typedef struct {
     uint8_t clipboard_directions;
     MdQuality quality;
     bool quality_present;
+    uint32_t features;
     uint32_t    capabilities;      /* bitwise OR of MdCapability */
     MdTreeFormat tree_format;
     bool         input_edges;     /* optional raw input down/up */
@@ -171,6 +191,7 @@ typedef struct {
     MdQuality quality;
     bool quality_present;
     char         session_id[64];   /* UUID assigned by host      */
+    uint32_t features;
     uint32_t     granted;          /* bitwise OR of MdCapability */
     MdTreeFormat tree_format;      /* confirmed tree format       */
     char         stream_token[65]; /* DM-only 256-bit binding secret */
@@ -230,6 +251,8 @@ int md_session_accept_from_json(const char *json, MdSessionAccept *out);
 typedef struct {
     uint64_t revision;
     uint32_t granted;
+    uint32_t features;
+    bool features_negotiated; /* receiver: initial acceptance included features */
 } MdSessionGrants;
 typedef enum {
     MD_GRANTS_INVALID = -1, MD_GRANTS_UNCHANGED, MD_GRANTS_REDUCED, MD_GRANTS_REVOKED

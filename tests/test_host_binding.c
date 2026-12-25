@@ -514,7 +514,7 @@ static void test_input_grant_teardown(void) {
         }
         MD_CHECK(!md_stream_recv(p.peer, &hdr, &payload, 1000) && hdr.type == MD_PKT_SESSION_STATE);
         cJSON *state = cJSON_ParseWithLength((const char *)payload, hdr.payload_len);
-        MdSessionGrants grants = {0, MD_CAP_VIDEO | MD_CAP_INPUT};
+        MdSessionGrants grants = {.granted = MD_CAP_VIDEO | MD_CAP_INPUT};
         MD_CHECK(md_session_grants_receive(state, true, s.session_id, &grants) ==
                  (end ? MD_GRANTS_REVOKED : MD_GRANTS_REDUCED));
         cJSON_Delete(state);
