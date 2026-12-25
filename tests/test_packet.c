@@ -117,10 +117,30 @@ static void test_feature_le(void) {
         md_feature_capture_ns(&decoded) == UINT64_C(0x8899aabbccddeeff));
 }
 
+static void test_feature_envelope_table(void) {
+    static const uint8_t valid[] = {1, MD_WIRE_SCREENSHOT, MD_FEATURE_COMMAND, 0,
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, '{', '}'};
+    static const struct { size_t byte; uint8_t value; } mutations[] = {
+        {0, 0}, {0, 2}, {1, 0}, {1, 255}, {2, 0}, {2, 255},
+        {3, 1}, {4, 0}, {12, 1}, {19, 128}, {20, 1}, {23, 128},
+    };
+    MdFeatureFrame f;
+    MD_CHECK(md_feature_decode(&f, valid, sizeof(valid)));
+    for (size_t len = 0; len < sizeof(valid); len++)
+        MD_CHECK(!md_feature_decode(&f, valid, len));
+    for (size_t i = 0; i < sizeof(mutations)/sizeof(*mutations); i++) {
+        uint8_t wire[sizeof(valid)];
+        memcpy(wire, valid, sizeof(wire));
+        wire[mutations[i].byte] = mutations[i].value;
+        MD_CHECK(!md_feature_decode(&f, wire, sizeof(wire)));
+    }
+}
+
 int main(void) {
     printf("test_packet:\n");
     test_header_round_trip();
     test_feature_le();
+    test_feature_envelope_table();
     test_packet_encode_decode();
     test_packet_encode_rejects_int_overflow();
     test_bad_version();

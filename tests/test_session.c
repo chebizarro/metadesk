@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "md_test.h"
+#include "session_c7e38e2_request.inc"
 
 /* ── Session request round-trip ──────────────────────────────── */
 
@@ -780,6 +781,51 @@ static void test_live_grants(void) {
     free(json);
 }
 
+/* Canonical base-only field order from c7e38e2:src/core/session.c;
+ * the old stream ACK used the accept serializer without the token. */
+static void test_legacy_wire(void) {
+#define LEGACY_TOKEN "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+#define LEGACY_ACCEPT "{\"type\":\"session_accept\",\"v\":1,\"session_id\":\"bound\","
+#define LEGACY_TAIL "\"granted\":[\"video\"],\"tree_format\":\"json\"}"
+    static const char request[] = "{\"live_grants\":true,\"type\":\"session_request\",\"v\":1,"
+        "\"capabilities\":[\"video\"],\"tree_format\":\"json\"}";
+    static const char accept[] = LEGACY_ACCEPT "\"live_grants\":true,\"stream_token\":\""
+        LEGACY_TOKEN "\"," LEGACY_TAIL;
+    static const char bind[] = "{\"type\":\"session_bind\",\"v\":1,\"session_id\":\"bound\","
+        "\"stream_token\":\"" LEGACY_TOKEN "\"}";
+    static const char ack[] = LEGACY_ACCEPT LEGACY_TAIL;
+    MdSessionRequest req;
+    MD_CHECK(!md_session_request_from_json(request, &req));
+    MD_CHECK(req.live_grants && req.capabilities == MD_CAP_VIDEO && !req.features);
+    char *json = md_session_request_to_json(&req);
+    MD_CHECK(json && !strcmp(json, request));
+    free(json);
+
+    MdSessionAccept acc;
+    MD_CHECK(!md_session_accept_from_json(accept, &acc));
+    MD_CHECK(acc.live_grants && acc.granted == MD_CAP_VIDEO && !acc.features);
+    json = md_session_accept_to_json(&acc);
+    MD_CHECK(json && !strcmp(json, accept));
+    free(json);
+    json = md_session_bind_to_json(&acc);
+    MD_CHECK(json && !strcmp(json, bind));
+    free(json);
+    MdSession session;
+    md_session_init(&session);
+    MD_CHECK(!md_session_accept(&session, "bound", MD_CAP_VIDEO));
+    strcpy(session.stream_token, LEGACY_TOKEN);
+    session.stream_deadline_ms = 100;
+    MD_CHECK(!md_session_consume_binding(&session, (const uint8_t *)bind, sizeof(bind)-1, 99));
+    MD_CHECK(!md_session_accept_from_json(ack, &acc));
+    MD_CHECK(acc.granted == MD_CAP_VIDEO && !acc.features && !acc.stream_token[0]);
+    json = md_session_accept_to_json(&acc);
+    MD_CHECK(json && !strcmp(json, ack));
+    free(json);
+#undef LEGACY_TAIL
+#undef LEGACY_ACCEPT
+#undef LEGACY_TOKEN
+}
+
 static void test_features(void) {
     const char *names[MD_FEATURE_COUNT];
     uint32_t features;
@@ -798,7 +844,12 @@ static void test_features(void) {
     char *json = md_session_request_to_json(&req);
     MD_CHECK(json && !md_session_request_from_json(json, &req) &&
         req.features == (MD_FEATURE_SCREENSHOT | MD_FEATURE_FILES_READ) && req.capabilities == MD_CAP_VIDEO);
+    MdSessionRequest legacy;
+    MD_CHECK(!legacy_request_from_json(json, &legacy));
+    MD_CHECK(legacy.live_grants && legacy.capabilities == MD_CAP_VIDEO && !legacy.features);
     free(json);
+    MD_CHECK(legacy_request_from_json("{\"type\":\"session_request\",\"capabilities\":[\"video\","
+        "\"screenshot\"]}", &legacy) < 0);
     const char *bad[] = {"[]", "true", "[7]", "[\"video\"]",
         "[\"screenshot\",\"screenshot\"]", "[\"shell\",\"screenshot\"]", "[\"screenshot\\u0000junk\"]"};
     for (size_t i = 0; i < sizeof(bad)/sizeof(*bad); ++i) {
@@ -915,6 +966,7 @@ int main(void) {
     test_input_edge_negotiation();
     test_repeat_wire_extension();
     test_live_grants();
+    test_legacy_wire();
     test_features();
     test_tls_signaling();
     test_fips_node_field();

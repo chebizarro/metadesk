@@ -28,8 +28,11 @@ def main():
         url = f"ws://127.0.0.1:{relay.server_address[1]}"
         member = ["p", CLIENT_PK]
         grant = ["metadesk-caps", CLIENT_PK, "v1:video"]
+        feature = ["metadesk-features", CLIENT_PK, "v1:screenshot"]
         cases = [
             ("view-only input/action/tree denial", [member, grant], 1),
+            ("private feature tag preserves base scope; legacy Manager edits refused",
+             [member, grant, feature], 1),
             ("revoked on next negotiation", [member, [*grant[:2], "v1:none"]], 0),
             ("removed on next negotiation", [], 0),
             ("legacy empty", [member], 0),
@@ -60,6 +63,7 @@ def main():
                    if not k.startswith(("NOSTR_", "GNOSTR_", "MD_", "XDG_"))
                    and k not in ("DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY")}
             env.update(HOME=tmp, XDG_CONFIG_HOME=str(Path(tmp) / "config"),
+                       XDG_STATE_HOME=str(Path(tmp) / "state"),
                        DBUS_SESSION_BUS_ADDRESS="unix:path=" + tmp + "/no-bus")
             for offset, (label, tags, expected) in enumerate(cases):
                 event = {"kind": 30000, "pubkey": HOST_PK, "created_at": int(time.time()) + offset,
@@ -74,8 +78,10 @@ def main():
                 event = json.loads(signed.stdout)
                 with relay.lock:
                     relay.events = {event["id"]: event}
-                result = subprocess.run([binding, "--grant-fixture", url, str(expected)],
-                                        env=env, capture_output=True, text=True, timeout=25)
+                args = [binding, "--grant-fixture", url, str(expected)]
+                if feature in tags:
+                    args.append(str(Path(tmp).resolve() / "manager.sock"))
+                result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=25)
                 assert result.returncode == 0, (label, result.stdout, result.stderr)
                 print("PASS:", label)
         assert relay.reqs == relay.eoses and relay.reqs >= len(cases)
