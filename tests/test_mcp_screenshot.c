@@ -3,6 +3,7 @@
 #include "mcp_tools.h"
 #include "mcp_capture.h"
 #include "screenshot_service.h"
+#include "screenshot_capture_fixture.h"
 
 #include <openssl/evp.h>
 #include <png.h>
@@ -44,17 +45,24 @@ static uint32_t grant(const char *key, uint32_t caps, void *data)
 
 static int64_t clock_ms(void *data) { return atomic_load(&((Fixture *)data)->now); }
 
-static void fixture_init(Fixture *f, const char *source, bool enabled)
+typedef enum {
+    OWNER_BOUNDED, /* bounded owner armed directly; the test drives it */
+    OWNER_MCP,     /* standalone MCP: bounded owner fed by the real 5 fps pump */
+    OWNER_COHOST,  /* co-host: unbounded stream owner; the test is its worker */
+} OwnerMode;
+
+static void fixture_setup(Fixture *f, const char *source, bool enabled, OwnerMode mode)
 {
     memset(f, 0, sizeof(*f));
     atomic_init(&f->now, md_now_ms());
     atomic_init(&f->live, MD_FEATURE_SCREENSHOT);
     f->dispatcher = pthread_self();
     MdCaptureConfig cfg = { .output = source };
-    if (source && !strcmp(source, "over-pixels")) {
+    if (mode == OWNER_MCP) {
         if (host_mcp_capture_arm(&f->pump, &f->owner, true, MD_FEATURE_SCREENSHOT, &cfg)) abort();
     } else {
-        f->owner = host_capture_owner_create_bounded(&cfg);
+        f->owner = mode == OWNER_COHOST ? host_capture_owner_create(&cfg) :
+            host_capture_owner_create_bounded(&cfg);
         HostCaptureFrame frame;
         if (host_capture_owner_arm(f->owner, 0, &frame)) abort();
     }
@@ -79,6 +87,11 @@ static void fixture_init(Fixture *f, const char *source, bool enabled)
     md_test_mcp_handshake(f->server);
     f->runtime = md_mcp_server_context(f->server);
     host_services_set_mcp(&f->services, f->runtime);
+}
+
+static void fixture_init(Fixture *f, const char *source, bool enabled)
+{
+    fixture_setup(f, source, enabled, OWNER_BOUNDED);
 }
 
 static void fixture_destroy(Fixture *f)
@@ -389,27 +402,42 @@ static bool fence_before_encode(void *data)
     return false;
 }
 
-static void test_native_oversized_crop(void)
+/* Fixture geometry: over-pixels is oversized but fits the bounded pixel
+ * cache; over-cache exceeds it and needs a fresh native frame. */
+_Static_assert((uint64_t)4097 * 4096 > MD_CAPTURE_CROP_MAX_PIXELS &&
+               (uint64_t)4097 * 4096 <= HOST_CAPTURE_BOUNDED_CACHE_MAX_PIXELS &&
+               (uint64_t)8192 * 4097 > HOST_CAPTURE_BOUNDED_CACHE_MAX_PIXELS,
+               "fixture sizes straddle the bounded cache limit");
+
+static void corner_args(char *buf, size_t size, const char *geometry, int w, int h,
+                        int rw, int rh)
+{
+    snprintf(buf, size, "{\"geometry\":\"%s\",\"region\":[%d,%d,%d,%d]}",
+             geometry, w - 2, h - 3, rw, rh);
+}
+
+static void test_native_oversized_crop(const char *source, int width, int height)
 {
     Fixture f;
-    fixture_init(&f, "over-pixels", true);
+    fixture_setup(&f, source, true, OWNER_MCP);
     HostScreenshot image;
     /* The viewer's full-source path uses this same service entry point. */
     MD_CHECK(host_screenshot_service_capture(f.service, NULL, 0, NULL, NULL, &image)
         == MD_MCP_TOO_LARGE);
-    MD_CHECK(image.source_width == 4097 && image.source_height == 4096);
+    MD_CHECK(image.source_width == (unsigned)width && image.source_height == (unsigned)height);
     MD_CHECK(image.generation == 1 && !image.png);
 
-    char h[33];
-    begin(&f, stdio_caller, "{\"geometry\":\"1\",\"region\":[4095,4093,2,3]}", h);
+    char h[33], arg[96];
+    corner_args(arg, sizeof(arg), "1", width, height, 2, 3);
+    begin(&f, stdio_caller, arg, h);
     idle(&f);
-    pixel_check(handle_call(&f, stdio_caller, GET, h), 4097, 4096, 4095, 4093);
+    pixel_check(handle_call(&f, stdio_caller, GET, h), width, height, width - 2, height - 3);
 
-    const char *args[] = {
-        "{\"geometry\":\"2\",\"region\":[4095,4093,2,3]}",
-        "{\"geometry\":\"1\",\"region\":[4095,4093,3,3]}",
-        "{\"geometry\":\"1\",\"region\":[0,0,4097,4096]}",
-    };
+    char args[3][96];
+    corner_args(args[0], sizeof(args[0]), "2", width, height, 2, 3);
+    corner_args(args[1], sizeof(args[1]), "1", width, height, 3, 3);
+    snprintf(args[2], sizeof(args[2]), "{\"geometry\":\"1\",\"region\":[0,0,%d,%d]}",
+             width, height);
     const char *codes[] = {"stale_geometry", "invalid_args", "too_large"};
     for (size_t i = 0; i < sizeof(args) / sizeof(*args); ++i) {
         begin(&f, stdio_caller, args[i], h);
@@ -417,10 +445,92 @@ static void test_native_oversized_crop(void)
         expect(handle_call(&f, stdio_caller, GET, h), "code", codes[i]);
     }
     CropFence fence = { .owner = f.owner };
-    MdCaptureRegion region = {4095, 4093, 2, 3};
+    MdCaptureRegion region = {width - 2, height - 3, 2, 3};
     MD_CHECK(host_screenshot_service_capture(f.service, &region, 1,
         fence_before_encode, &fence, &image) == MD_MCP_SOURCE_LOST);
     MD_CHECK(fence.checks == 2 && !image.png && !image.png_size);
+    fixture_destroy(&f);
+}
+
+static char *capture_ns(cJSON *response)
+{
+    cJSON *meta = context_fixture_meta(response);
+    const char *ns = cJSON_GetStringValue(cJSON_GetObjectItem(meta, "capture_ns"));
+    char *copy = ns ? strdup(ns) : NULL;
+    cJSON_Delete(meta);
+    if (!copy) abort();
+    return copy;
+}
+
+/* A static screen: the source delivers one frame per start, then the backend
+ * reports only damage-idle (as ScreenCaptureKit, PipeWire and DXGI do). A
+ * region of an oversized source must come from the owner's cached frame,
+ * carry that frame's original capture time, and never outlive its capture
+ * generation. */
+static void test_static_oversized_crop(OwnerMode mode)
+{
+    Fixture f;
+    fixture_setup(&f, "over-pixels-static", true, mode);
+    const char *crop = "{\"geometry\":\"1\",\"region\":[4095,4093,2,3]}";
+    unsigned frames = screenshot_fixture_frames();
+    HostCaptureFrame view;
+    /* The co-host stream worker sees damage-idle; that keeps the cache. */
+    if (mode == OWNER_COHOST)
+        MD_CHECK(host_capture_owner_acquire(f.owner, 0, &view) == MD_CAPTURE_IDLE);
+
+    char h[33];
+    begin(&f, stdio_caller, crop, h);
+    idle(&f);
+    cJSON *response = handle_call(&f, stdio_caller, GET, h);
+    char *first_ns = capture_ns(response);
+    pixel_check(response, 4097, 4096, 4095, 4093);
+    begin(&f, stdio_caller, crop, h);
+    idle(&f);
+    response = handle_call(&f, stdio_caller, GET, h);
+    char *second_ns = capture_ns(response);
+    pixel_check(response, 4097, 4096, 4095, 4093);
+    MD_CHECK(!strcmp(first_ns, second_ns));
+    MD_CHECK(screenshot_fixture_frames() == frames);
+    free(first_ns);
+    free(second_ns);
+
+    if (mode == OWNER_COHOST) {
+        /* A restarted source is a new generation: its first frame is
+         * cropped, and the old geometry is never served from it. */
+        host_capture_owner_stop(f.owner);
+        if (host_capture_owner_arm(f.owner, 0, &view)) abort();
+        MD_CHECK(screenshot_fixture_frames() == frames + 1);
+        MD_CHECK(host_capture_owner_acquire(f.owner, 0, &view) == MD_CAPTURE_IDLE);
+        begin(&f, stdio_caller, crop, h);
+        idle(&f);
+        expect(handle_call(&f, stdio_caller, GET, h), "code", "stale_geometry");
+        begin(&f, stdio_caller, "{\"geometry\":\"2\",\"region\":[4095,4093,2,3]}", h);
+        idle(&f);
+        expect(handle_call(&f, stdio_caller, GET, h), "geometry", "2");
+    }
+    /* A fenced cache is never served, however recent its frame: MCP start
+     * is refused outright, and the service entry reports the loss. */
+    uint64_t generation = host_capture_owner_generation(f.owner);
+    host_capture_owner_fence(f.owner);
+    expect(call(&f, stdio_caller, START, crop), "code", "denied");
+    MdCaptureRegion region = {4095, 4093, 2, 3};
+    HostScreenshot image;
+    MD_CHECK(host_screenshot_service_capture(f.service, &region, generation, NULL, NULL, &image)
+        == MD_MCP_SOURCE_LOST);
+    MD_CHECK(!image.png);
+    fixture_destroy(&f);
+}
+
+/* Past the bounded pixel cache the standalone MCP owner still needs a new
+ * native frame; a static source reports unavailable after the 1 s wait. */
+static void test_static_beyond_cache(void)
+{
+    Fixture f;
+    fixture_setup(&f, "over-cache-static", true, OWNER_MCP);
+    char h[33];
+    begin(&f, stdio_caller, "{\"geometry\":\"1\",\"region\":[8190,4094,2,3]}", h);
+    idle(&f);
+    expect(handle_call(&f, stdio_caller, GET, h), "code", "unavailable");
     fixture_destroy(&f);
 }
 
@@ -474,6 +584,10 @@ int main(void)
     test_local_stop();
     test_size_limits("over-cap", 1360);
     test_size_limits("oversized", 8193);
-    test_native_oversized_crop();
+    test_native_oversized_crop("over-pixels", 4097, 4096);
+    test_native_oversized_crop("over-cache", 8192, 4097);
+    test_static_oversized_crop(OWNER_MCP);
+    test_static_oversized_crop(OWNER_COHOST);
+    test_static_beyond_cache();
     return md_test_report();
 }

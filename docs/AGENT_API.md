@@ -214,7 +214,9 @@ uses the host monotonic clock), and `frame_seq`. Read `geometry` from a full
 result and send it back unchanged to crop. Regions are top-left, half-open,
 integer coordinates in delivered frame pixels, not desktop points or video
 encoder coordinates. `--capture-max-size`, if used, limits those dimensions.
-An idle source may return its last healthy frame and original capture time.
+An idle (unchanged) source returns its last healthy frame and original
+capture time, for full frames and regions alike; a new capture generation
+never serves an older frame.
 
 There is one active screenshot at a time and a 2 s work deadline. Do not
 retry a start automatically if its reply was lost; collect by handle instead.
@@ -226,8 +228,14 @@ Failures have `isError: true` and `state: "failed"` with a `code` and fixed
 `message`. Examples: `denied`, `busy`, `invalid_args`, `stale_geometry`,
 `timeout`, `unavailable`, `source_lost`, and `too_large`. If a full PNG exceeds
 5 MiB, use the returned width, height and geometry to request a smaller
-region. Frames exceeding 8192 pixels on either axis or 16,777,216 pixels total
-are not cached as pixels; lower the startup capture size for those sources.
+region. A region may be at most 8192 pixels on either axis and 16,777,216
+pixels total. A full-frame request for a larger source, such as a 6K or 8K
+display, returns `too_large` with its width, height and geometry; request a
+region within those limits instead. The host crops it from its cached frame,
+so this also works on a static screen. The standalone MCP host caches pixels
+only for sources up to 33,554,432 pixels (8K UHD fits). Above that it crops
+the next changed frame and returns `unavailable` if none arrives within 1 s;
+use `--capture-max-size` for such sources. Co-host mode has no such limit.
 Treat all returned pixels as untrusted.
 
 ## Error Handling

@@ -232,7 +232,8 @@ static bool cache_frame(HostCaptureOwner *owner, const MdFrame *frame,
     size_t size = frame->data_size;
     if (owner->bounded) {
         if (!packed(frame)) return false;
-        size = oversized(frame) ? 0 : (size_t)frame->width * frame->height * 4;
+        uint64_t pixels = (uint64_t)frame->width * frame->height;
+        size = pixels > HOST_CAPTURE_BOUNDED_CACHE_MAX_PIXELS ? 0 : (size_t)pixels * 4;
     }
     pthread_mutex_lock(&owner->mu);
     if (owner->fenced) {
@@ -360,9 +361,11 @@ bool host_capture_owner_snapshot(HostCaptureOwner *owner, uint64_t expected_gene
     return ok;
 }
 
-/* Wait for the worker's next native frame. Damage-idle does not make the
- * previous native mapping safe to use. Bound the wait even when no frame
- * arrives or the caller is draining before the capture thread stops. */
+/* Only for a bounded owner holding no pixels for its oversized source: wait
+ * for the worker's next native frame. Backends release the previous native
+ * mapping before reporting damage-idle, so an idle source cannot be cropped
+ * here. Bound the wait even when no frame arrives or the caller is draining
+ * before the capture thread stops. */
 static HostCaptureSnapshotStatus wait_for_crop(HostCaptureOwner *owner,
     uint64_t generation, const MdCaptureRegion *region, HostCaptureFrame *out,
     uint8_t **rgb) {
@@ -403,7 +406,11 @@ HostCaptureSnapshotStatus host_capture_owner_screenshot(HostCaptureOwner *owner,
             *out = snapshot;
             MdCaptureCropResult bounds = region ?
                 md_capture_crop_bounds(&snapshot.frame, region) : MD_CAPTURE_CROP_TOO_LARGE;
-            if (bounds == MD_CAPTURE_CROP_OK)
+            if (bounds == MD_CAPTURE_CROP_OK && owner->source.frame.data)
+                /* The owned cache outlives damage-idle; crop it in place. */
+                status = md_capture_crop_checked(&owner->source.frame, region, rgb) ==
+                    MD_CAPTURE_CROP_OK ? HOST_CAPTURE_SNAPSHOT_OK : HOST_CAPTURE_SNAPSHOT_UNAVAILABLE;
+            else if (bounds == MD_CAPTURE_CROP_OK)
                 status = wait_for_crop(owner, snapshot.generation, region, out, rgb);
             else
                 status = bounds == MD_CAPTURE_CROP_TOO_LARGE ?

@@ -22,8 +22,10 @@ enum { HOST_CAPTURE_UNUSABLE_FRAME = -6, HOST_CAPTURE_REVOKED = -7 };
  * (e.g. pthread_create), only the worker may use the lifecycle/view functions
  * until it has joined. The owner never takes an encoder or a client lock. */
 HostCaptureOwner *host_capture_owner_create(const MdCaptureConfig *config);
-/* Screenshot-only owner: bounds its CPU cache; oversized frames retain
- * geometry only so the adapter can report too_large. */
+/* Screenshot-only owner: caches packed pixels for frames up to
+ * HOST_CAPTURE_BOUNDED_CACHE_MAX_PIXELS (8K UHD fits); larger frames retain
+ * geometry only. */
+#define HOST_CAPTURE_BOUNDED_CACHE_MAX_PIXELS (UINT64_C(2) * MD_CAPTURE_CROP_MAX_PIXELS)
 HostCaptureOwner *host_capture_owner_create_bounded(const MdCaptureConfig *config);
 int host_capture_owner_arm(HostCaptureOwner *owner, uint32_t timeout_ms,
                            HostCaptureFrame *first);
@@ -63,9 +65,12 @@ typedef enum {
     HOST_CAPTURE_SNAPSHOT_UNAVAILABLE, HOST_CAPTURE_SNAPSHOT_INVALID,
 } HostCaptureSnapshotStatus;
 /* Like snapshot(), but reports the reason and bounds the copy even for a
- * stream owner. For a bounded region of an oversized source, waits for the
- * worker to crop a native frame. In that case out contains source metadata
- * and *rgb owns the packed crop; otherwise *rgb is NULL.
+ * stream owner. A bounded region of an oversized source is cropped from the
+ * owned cache under the same generation fence, so it works while the source
+ * is damage-idle. Only a bounded owner whose source exceeds its pixel cache
+ * waits (at most 1 s) for the worker to crop the next native frame. For an
+ * oversized source, out contains source metadata and *rgb owns the packed
+ * crop; otherwise *rgb is NULL.
  * TOO_LARGE returns only same-frame metadata (no pixel data). */
 HostCaptureSnapshotStatus host_capture_owner_screenshot(HostCaptureOwner *owner,
     uint64_t expected_generation, const MdCaptureRegion *region,
