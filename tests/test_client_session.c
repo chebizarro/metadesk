@@ -8,8 +8,11 @@ static uint64_t test_clock_ms(void);
 #define md_nostr_client_routes_failed test_client_routes_failed
 #define md_nostr_finish_client_request test_finish_client_request
 #define md_nostr_get_npub test_client_pubkey
+#define md_stream_send_progress test_client_send_progress
 #include "../src/client/main.c"
+#undef md_stream_send_progress
 #undef main
+#include "md_socket.h"
 #include "md_test.h"
 #include "input.h"
 
@@ -328,6 +331,151 @@ static void test_input_grants(void) {
 done:
     md_stream_destroy(sender);
     md_stream_destroy(peer);
+    md_stream_server_destroy(server);
+}
+
+/* Park the real writer after it has dequeued its first packet. Release the
+ * gate before using the normal stream writer, including its real watchdog. */
+static pthread_mutex_t write_gate_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t write_gate_cv = PTHREAD_COND_INITIALIZER;
+static bool hold_write, write_entered;
+
+int md_stream_send_progress(MdStream *, uint8_t, uint32_t, const uint8_t *, uint32_t);
+int test_client_send_progress(MdStream *stream, uint8_t type, uint32_t seq,
+                              const uint8_t *data, uint32_t len) {
+    pthread_mutex_lock(&write_gate_mu);
+    if (hold_write) {
+        write_entered = true;
+        pthread_cond_broadcast(&write_gate_cv);
+        while (hold_write) pthread_cond_wait(&write_gate_cv, &write_gate_mu);
+    }
+    pthread_mutex_unlock(&write_gate_mu);
+    return md_stream_send_progress(stream, type, seq, data, len);
+}
+
+static void gate_write(bool hold) {
+    pthread_mutex_lock(&write_gate_mu);
+    hold_write = hold;
+    if (hold) write_entered = false;
+    pthread_cond_broadcast(&write_gate_cv);
+    pthread_mutex_unlock(&write_gate_mu);
+}
+
+static void wait_for_gated_writer(void) {
+    pthread_mutex_lock(&write_gate_mu);
+    while (!write_entered) pthread_cond_wait(&write_gate_cv, &write_gate_mu);
+    pthread_mutex_unlock(&write_gate_mu);
+}
+
+static bool send_motion_burst(ClientCtx *ctx, unsigned first) {
+    for (unsigned i = first; i < first + 10000; i++) {
+        /* Fail before saturation rather than parking the only thread that
+         * can release the writer gate if coalescing regresses. */
+        pthread_mutex_lock(&ctx->writer.mu);
+        bool near_full = ctx->writer.control.count >= ctx->writer.control.capacity - 1;
+        pthread_mutex_unlock(&ctx->writer.mu);
+        if (near_full) { MD_CHECK(!near_full); return false; }
+        ctx->shown = (FrameTag){640, 480, i};
+        send_input(ctx, MD_INPUT_EV_MOVE, 0, i, 20, NULL, 0);
+    }
+    return true;
+}
+
+static void test_control_backpressure(bool stall) {
+    MdStreamServer *server = md_stream_server_create("::1", 0);
+    MD_CHECK(server);
+    if (!server) return;
+    MdStream *sender = md_stream_connect("::1", md_stream_server_port(server), 1000);
+    MdStream *peer = md_stream_server_accept(server, 1000);
+    ClientCtx ctx = {.stream = sender, .granted_caps = MD_CAP_INPUT | MD_CAP_CLIPBOARD};
+    MD_CHECK(sender && peer);
+    if (!sender || !peer) goto done;
+    if (stall) {
+        int small = 4096;
+        MD_CHECK(!md_socket_setopt(md_stream_get_fd(sender), SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)));
+        MD_CHECK(!md_socket_setopt(md_stream_get_fd(peer), SOL_SOCKET, SO_RCVBUF, &small, sizeof(small)));
+    }
+    bool started = client_start_writer(&ctx, sender);
+    MD_CHECK(started);
+    if (!started) goto done;
+    gate_write(true);
+    bool queued = client_send_control(&ctx, MD_PKT_PING, 0, NULL, 0);
+    MD_CHECK(queued);
+    if (!queued) goto stop;
+    wait_for_gated_writer();
+    if (stall) {
+        static const uint8_t clipboard[MD_CLIPBOARD_MAX_UTF8] = {1};
+        for (unsigned i = 0; i < ctx.writer.control.capacity; i++)
+            MD_CHECK(client_send_control(&ctx, MD_PKT_CLIPBOARD, MD_CAP_CLIPBOARD, clipboard, sizeof(clipboard)));
+        MD_CHECK(md_stream_is_connected(sender));
+        int64_t released = md_now_ms();
+        gate_write(false);
+        /* Never read from the peer. A full queue waits on the actual TCP
+         * writer, which closes only after no socket progress for 2 seconds. */
+        unsigned sent = 0;
+        while (sent < ctx.writer.control.capacity &&
+               client_send_control(&ctx, MD_PKT_CLIPBOARD, MD_CAP_CLIPBOARD, clipboard, sizeof(clipboard))) sent++;
+        MD_CHECK(!md_stream_is_connected(sender));
+        MD_CHECK(md_now_ms() - released >= MD_STREAM_WRITE_STALL_MS);
+    } else {
+        if (!send_motion_burst(&ctx, 1)) goto stop;
+        pthread_mutex_lock(&ctx.writer.mu);
+        bool coalesced = ctx.writer.control.count == 1 && md_stream_is_connected(sender);
+        pthread_mutex_unlock(&ctx.writer.mu);
+        MD_CHECK(coalesced);
+        if (!coalesced) goto stop;
+        send_input(&ctx, MD_INPUT_EV_BUTTON_DOWN, 1, 50, 20, NULL, 0);
+        if (!send_motion_burst(&ctx, 10001)) goto stop;
+        send_input(&ctx, MD_INPUT_EV_BUTTON_UP, 1, 60, 20, NULL, 0);
+        if (!send_motion_burst(&ctx, 20001)) goto stop;
+        pthread_mutex_lock(&ctx.writer.mu);
+        coalesced = ctx.writer.control.count == 5 && md_stream_is_connected(sender);
+        pthread_mutex_unlock(&ctx.writer.mu);
+        MD_CHECK(coalesced);
+        if (!coalesced) goto stop;
+        const uint8_t clip[] = "clipboard";
+        const uint8_t control[] = "{}";
+        MD_CHECK(client_send_control(&ctx, MD_PKT_CLIPBOARD, MD_CAP_CLIPBOARD, clip, sizeof(clip) - 1));
+        MD_CHECK(client_send_control(&ctx, MD_PKT_SESSION_CONTROL, 0, control, sizeof(control) - 1));
+        gate_write(false);
+        static const uint8_t kinds[] = {MD_INPUT_EV_MOVE, MD_INPUT_EV_BUTTON_DOWN,
+            MD_INPUT_EV_MOVE, MD_INPUT_EV_BUTTON_UP, MD_INPUT_EV_MOVE};
+        static const uint32_t tags[] = {10000, 10000, 20000, 20000, 30000};
+        static const int16_t xs[] = {10000, 50, 20000, 60, 30000};
+        for (unsigned i = 0; i < 8; i++) {
+            MdPacketHeader hdr;
+            uint8_t *payload = NULL;
+            int rc = md_stream_recv(peer, &hdr, &payload, 1000);
+            MD_CHECK(!rc);
+            if (rc) break;
+            MD_CHECK(hdr.sequence == i + 1);
+            if (!i) MD_CHECK(hdr.type == MD_PKT_PING);
+            else if (i <= 5) {
+                uint8_t kind = 0, button;
+                int16_t x = 0, y;
+                uint16_t len, width, height;
+                uint32_t tag = 0;
+                const char *text;
+                MD_CHECK(hdr.type == MD_PKT_INPUT && payload &&
+                    !md_input_event_unpack(payload, hdr.payload_len, &kind, &button, &x, &y,
+                                           &text, &len, &width, &height, &tag));
+                MD_CHECK(kind == kinds[i - 1] && x == xs[i - 1] && tag == tags[i - 1]);
+            } else if (i == 6) {
+                MD_CHECK(hdr.type == MD_PKT_CLIPBOARD && hdr.payload_len == sizeof(clip) - 1 &&
+                    payload && !memcmp(payload, clip, sizeof(clip) - 1));
+            } else {
+                MD_CHECK(hdr.type == MD_PKT_SESSION_CONTROL && hdr.payload_len == sizeof(control) - 1 &&
+                    payload && !memcmp(payload, control, sizeof(control) - 1));
+            }
+            free(payload);
+        }
+    }
+stop:
+    gate_write(false);
+    client_stop_writer(&ctx);
+done:
+    md_stream_destroy(peer);
+    md_stream_destroy(sender);
     md_stream_server_destroy(server);
 }
 
@@ -678,6 +826,8 @@ int main(int argc, char **argv) {
     test_tls_acceptance_gate();
     test_attempt_policy();
     test_input_grants();
+    test_control_backpressure(false);
+    test_control_backpressure(true);
     test_feature_dispatch();
     test_viewer_input();
     test_wire_edges();

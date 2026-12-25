@@ -1262,8 +1262,10 @@ static void *client_write_packets(void *arg) {
     while (!w->stopping && md_stream_is_connected(w->stream)) {
         MdSendPacket pkt;
         uint64_t ready_ns = 0;
-        if (w->control.count) pkt = md_send_queue_pop(&w->control);
-        else {
+        if (w->control.count) {
+            pkt = md_send_queue_pop(&w->control);
+            pthread_cond_broadcast(&w->ready); /* space for an ordered control producer */
+        } else {
             /* The viewer sends no video; use idle-video round robin. Writer
              * and lane are recreated on every bind, fencing old generations. */
             md_feature_queue_prune(&w->feature, w->features, 0);
@@ -1280,12 +1282,11 @@ static void *client_write_packets(void *arg) {
         pthread_mutex_unlock(&w->mu);
         int rc = md_stream_send_progress(w->stream, pkt.type, seq++, pkt.data, (uint32_t)pkt.len);
         free(pkt.data);
-        if (rc) {
-            md_stream_close(w->stream);
-            return NULL;
-        }
+        if (rc) md_stream_close(w->stream);
         pthread_mutex_lock(&w->mu);
+        if (rc) break;
     }
+    pthread_cond_broadcast(&w->ready); /* release a producer on write failure */
     pthread_mutex_unlock(&w->mu);
     return NULL;
 }
@@ -1298,7 +1299,8 @@ static bool client_start_writer(ClientCtx *ctx, MdStream *stream) {
         return false;
     }
     w->stream = stream;
-    w->control = (MdSendQueue){.slots = w->control_slots, .capacity = 64};
+    w->control = (MdSendQueue){.slots = w->control_slots,
+        .capacity = sizeof(w->control_slots) / sizeof(*w->control_slots)};
     w->feature = (MdSendQueue){.slots = w->feature_slots, .capacity = MD_FEATURE_QUEUE_SLOTS};
     w->caps = ctx->granted_caps;
     ctx->bound_features = w->features = ctx->granted_features;
@@ -1317,7 +1319,7 @@ static void client_stop_writer(ClientCtx *ctx) {
     md_stream_close(w->stream); /* abort in-flight write before joining */
     pthread_mutex_lock(&w->mu);
     w->stopping = true;
-    pthread_cond_signal(&w->ready);
+    pthread_cond_broadcast(&w->ready);
     pthread_mutex_unlock(&w->mu);
     pthread_join(w->thread, NULL);
     md_send_queue_clear(&w->control);
@@ -1328,23 +1330,48 @@ static void client_stop_writer(ClientCtx *ctx) {
     w->stream = NULL;
 }
 
+static bool client_motion_packet(uint8_t type, const void *data, size_t len) {
+    /* Control INPUT comes from md_input_event_pack. A pure MOVE has only
+     * the fixed header and frame tag, with no button or text payload. */
+    const uint8_t *bytes = data;
+    return type == MD_PKT_INPUT && len == MD_INPUT_EVENT_HDR_LEN + MD_INPUT_EVENT_TAG_LEN &&
+        bytes && bytes[0] == MD_INPUT_EV_MOVE && !bytes[1] && !bytes[6] && !bytes[7];
+}
+
 static bool client_send_control(ClientCtx *ctx, uint8_t type, uint32_t caps,
                                 const void *data, size_t len) {
     ClientWriter *w = &ctx->writer;
-    if (type == MD_PKT_FEATURE || !md_stream_is_connected(w->stream)) return false;
-    uint8_t *copy = len ? malloc(len) : NULL;
-    if (len && !copy) { md_stream_close(w->stream); return false; }
-    if (len) memcpy(copy, data, len);
+    if (type == MD_PKT_FEATURE || len > MD_STREAM_MAX_PAYLOAD || (len && !data) ||
+        !md_stream_is_connected(w->stream)) return false;
+    MdSendQueue *q = &w->control;
+    bool motion = client_motion_packet(type, data, len);
+    bool queued = false;
     pthread_mutex_lock(&w->mu);
-    bool queued = md_send_queue_push(&w->control, (MdSendPacket){
-        .type = type, .required_caps = caps, .data = copy, .len = len,
-    }, MD_STREAM_MAX_PAYLOAD);
-    if (queued) pthread_cond_signal(&w->ready);
-    pthread_mutex_unlock(&w->mu);
-    if (!queued) {
-        free(copy);
-        md_stream_close(w->stream);
+    while (!w->stopping && md_stream_is_connected(w->stream)) {
+        if (motion && q->count) {
+            MdSendPacket *last = &q->slots[(q->head + q->count - 1) % q->capacity];
+            if (client_motion_packet(last->type, last->data, last->len)) {
+                memcpy(last->data, data, len); /* includes the newer frame tag */
+                queued = true;
+                break;
+            }
+        }
+        if (q->count < q->capacity && len <= MD_STREAM_MAX_PAYLOAD - q->bytes) {
+            uint8_t *copy = len ? malloc(len) : NULL;
+            if (len && !copy) { md_stream_close(w->stream); break; }
+            if (len) memcpy(copy, data, len);
+            queued = md_send_queue_push(q, (MdSendPacket){
+                .type = type, .required_caps = caps, .data = copy, .len = len,
+            }, MD_STREAM_MAX_PAYLOAD);
+            pthread_cond_signal(&w->ready);
+            break;
+        }
+        /* Preserve ordered control at saturation. Only the transport's
+         * progress watchdog decides a write stall, even if a feature send
+         * is the in-flight packet. Cond wait releases the writer mutex. */
+        pthread_cond_wait(&w->ready, &w->mu);
     }
+    pthread_mutex_unlock(&w->mu);
     return queued;
 }
 
