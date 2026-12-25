@@ -26,6 +26,7 @@ BuildRequires:  pkgconfig(libavutil) >= 58
 BuildRequires:  pkgconfig(libpng)
 BuildRequires:  pkgconfig(vterm) >= 0.3.3
 BuildRequires:  pkgconfig(libsystemd)
+BuildRequires:  pkgconfig(opus) pkgconfig(ogg) pkgconfig(libswresample) pkgconfig(speexdsp)
 BuildRequires:  pkgconfig(sdl2) pkgconfig(libpipewire-0.3) pkgconfig(atspi-2)
 BuildRequires:  pkgconfig(glib-2.0) pkgconfig(gio-unix-2.0) pkgconfig(libsecret-1)
 BuildRequires:  pkgconfig(xcb-xinput) >= 1.15

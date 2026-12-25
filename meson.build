@@ -1984,6 +1984,12 @@ test('private session log relay publishing', find_program('python3'),
 test('installed screenshot probe', find_program('python3', 'python'),
   args : ['-B', files('packaging/test-smoke-screenshot.py')])
 
+test('Installed audio smoke dependency checks', find_program('python3', 'python'),
+  args : ['-B', files('packaging/test-smoke-audio.py')])
+if audio_found and swr_found and dep_speexdsp.found()
+  test('Host audio capability probe', metadesk_host, args : ['--check-audio'])
+endif
+
 test('Windows MSI packaging authoring', find_program('python3', 'python'),
   args : ['-B', files('packaging/windows/test-packaging.py')])
 

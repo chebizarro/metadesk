@@ -172,7 +172,7 @@ def main():
         if a.mode == 'native':
             for path in re.findall(r'=> (/\S+)', output):
                 origin = Path(path).resolve()
-                if origin.name.startswith(('libavcodec.', 'libavutil.')) and not any(root == origin or root in origin.parents for root in (Path('/usr/lib'), Path('/usr/lib64'))):
+                if origin.name.startswith(('libavcodec.', 'libavutil.', 'libswresample.')) and not any(root == origin or root in origin.parents for root in (Path('/usr/lib'), Path('/usr/lib64'))):
                     raise ValueError('native FFmpeg must resolve to distro library directories')
         if a.mode == 'native' and re.search(r'lib(nostr|nip|go_fiber|libgo|fipsnode)', output):
             raise ValueError('nostrc and the embedded FIPS node must be static for native packages')

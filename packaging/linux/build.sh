@@ -12,6 +12,7 @@ case "$mode" in
     storage=native
     screenshot=enabled
     shell=enabled
+    audio=enabled
     # Without libei a host cannot be controlled in a Wayland session. Left on
     # auto, a producer that lacks it would drop that without a word.
     portal_input=enabled
@@ -24,6 +25,7 @@ case "$mode" in
     storage=portable
     screenshot=disabled
     shell=disabled
+    audio=disabled
     portal_input=auto
     nip55l=false
     : "${MD_FFMPEG_PREFIX:?OCI requires private minimal LGPL FFmpeg}"
@@ -67,7 +69,7 @@ fi
 meson setup "$build" "$src" --prefix="$prefix" --libdir="$libdir" \
   "-Drelease_tag=${MD_RELEASE_TAG:-}" \
   --buildtype=release -Dclient="$client" -Dmanager="$manager" -Dsigner_nip5f=true -Dsigner_nip46=true -Dsigner_nip55l="$nip55l" \
-  -Dfips_embedded="$fips" -Dfips_embedded_link=static -Dportal_input="$portal_input" -Dscreenshot="$screenshot" -Dshell="$shell" \
+  -Dfips_embedded="$fips" -Dfips_embedded_link=static -Dportal_input="$portal_input" -Dscreenshot="$screenshot" -Dshell="$shell" -Daudio="$audio" \
   -Dlinux_package_rpath="$native_rpath" -Dstorage_profile="$storage" -Dnostrc_discovery=build-tree -Dnostrc_root="$nostrc" -Dnostrc_build_dir="$nb"
 # produce.py takes the node's revision and notices from what this leaves.
 [ "$fips" = disabled ] || keep_fipsnode_provenance "$build"

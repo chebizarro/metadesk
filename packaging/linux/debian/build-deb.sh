@@ -82,6 +82,11 @@ printf '%s\n' "$deps" | grep -Eq '(^|, )libpng16-16(t64)?([ ,]|$)' || {
 printf '%s\n' "$deps" | grep -Eq '(^|, )libvterm0([ ,]|$)' || {
     echo "missing libvterm runtime dependency in metadesk control" >&2; exit 1;
 }
+for audio_dep in 'libopus0' 'libogg0' 'libswresample[0-9]+(t64)?' 'libspeexdsp1'; do
+    printf '%s\n' "$deps" | grep -Eq "(^|, )${audio_dep}([ ,]|$)" || {
+        echo "missing audio runtime dependency matching $audio_dep in metadesk control" >&2; exit 1;
+    }
+done
 pack "$root" metadesk <<EOF
 Section: net
 Depends: $deps

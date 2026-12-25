@@ -43,7 +43,7 @@ fi
 if [ -n "${MD_FFMPEG_PREFIX:-}" ]; then
     MD_FFMPEG_PREFIX=$(cd "$MD_FFMPEG_PREFIX" && pwd -P)
     export PKG_CONFIG_PATH="$MD_FFMPEG_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-    for lib in libavcodec libavutil; do
+    for lib in libavcodec libavutil libswresample; do
         selected=$(pkg-config --variable=prefix "$lib")
         [ "$selected" = "$MD_FFMPEG_PREFIX" ] || { echo "$lib not from MD_FFMPEG_PREFIX" >&2; exit 1; }
     done
@@ -61,7 +61,7 @@ fi
 
 meson setup "$out/build" "$src" --buildtype=release --prefix=/opt/metadesk \
     "-Drelease_tag=${MD_RELEASE_TAG:-}" \
-    -Dclient=true -Dscreenshot=enabled -Dshell=enabled -Dsigner_nip5f=true -Dsigner_nip46=true -Dstorage_profile=native \
+    -Dclient=true -Dscreenshot=enabled -Dshell=enabled -Daudio=enabled -Dsigner_nip5f=true -Dsigner_nip46=true -Dstorage_profile=native \
     -Dnostrc_discovery=build-tree -Dnostrc_root="$nostrc" -Dnostrc_build_dir="$nostrc_build" "$@" \
     -Dfips_embedded=enabled -Dfips_embedded_link=static
 meson compile -C "$out/build"
@@ -119,6 +119,7 @@ build_bundle() {
 
 set -- Metadesk.app
 build_bundle "$out/$1"
+python3 "$src/packaging/smoke-audio.py" "$out/$1/Contents/MacOS/metadesk-host"
 if [ -x "$manager_build/metadesk-macos-manager" ]; then
     manager_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$manager_build/Info.plist").app
     build_bundle "$out/$manager_name" --manager-plist "$manager_build/Info.plist"

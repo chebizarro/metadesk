@@ -13,9 +13,11 @@ from urllib.parse import urlencode
 
 PACKAGING = Path(__file__).resolve().parents[1]
 FFMPEG = {'libavcodec', 'libavutil'}
+HOST_FFMPEG = FFMPEG | {'libswresample'}
 LAUNCHPAD = 'https://api.launchpad.net/1.0/ubuntu/+archive/primary'
 # Reviews apply to the selected libraries, not to every file of the source tree.
 FLATPAK = {
+    'libopus': ('opus', 'BSD-3-Clause'),
     'libSDL2-2.0': ('sdl2', 'Zlib'), 'libcjson': ('cjson', 'MIT'),
     'libb2': ('libb2', 'CC0-1.0'), 'libjansson': ('jansson', 'MIT'),
     'libsecp256k1': ('secp256k1', 'MIT'), 'libnsync': ('nsync', 'Apache-2.0'),
@@ -27,6 +29,8 @@ FLATPAK = {
 }
 DMG = {
     'libvterm': ('libvterm', 'MIT'),
+    'libopus': ('opus', 'BSD-3-Clause'), 'libogg': ('libogg', 'BSD-3-Clause'),
+    'libspeexdsp': ('speexdsp', 'BSD-3-Clause'),
     'libpng16': ('libpng', 'libpng-2.0'),
     'libcurl': ('curl', 'curl'),
     'libSDL2-2.0': ('sdl2', 'Zlib'), 'libcjson': ('cjson', 'MIT'), 'libcrypto': ('openssl', 'Apache-2.0'),
@@ -215,7 +219,8 @@ def verify(receipt, offers, ffmpeg_name):
         bundles = inventory['bundles']
         if set(bundles) != {'Metadesk.app', 'Metadesk Manager.app'}:
             raise ValueError('dmg: expected measured inventories for both apps')
-        return {name: verify_libraries(receipt, bundle | {'pins': inventory['pins']}, offers, ffmpeg_name)
+        return {name: verify_libraries(receipt, bundle | {'pins': inventory['pins']},
+                                       offers, ffmpeg_name, with_host=name == 'Metadesk.app')
                 for name, bundle in bundles.items()}
     return verify_libraries(receipt, inventory, offers, ffmpeg_name)
 
@@ -249,20 +254,21 @@ def verify_dmg_source(pin, offers):
     return path.name
 
 
-def verify_libraries(receipt, inventory, offers, ffmpeg_name):
+def verify_libraries(receipt, inventory, offers, ffmpeg_name, *, with_host=False):
     platform = receipt['platform']
     if platform == 'rpm' or platform.startswith('deb-'):
         if inventory['private_origins']:
             raise ValueError(f'{platform}: unexpected redistributed private libraries')
         return {}
     libraries = inventory['private_libraries' if platform == 'dmg' else 'libraries']
-    if not FFMPEG.issubset({stem(name) for name in libraries}):
+    required = HOST_FFMPEG if with_host else FFMPEG
+    if not required.issubset({stem(name) for name in libraries}):
         raise ValueError(f'{platform}: missing private FFmpeg libraries from inventory')
     pins = json.loads((PACKAGING / 'release/reviewed-source-pins.json').read_text())
     result, checked_sources = {}, {}
     for name, info in libraries.items():
         library = stem(name)
-        if library in FFMPEG:
+        if library in required:
             result[name] = {'license': 'LGPL-2.1-or-later', 'source_asset': ffmpeg_name}
         elif library == 'libmetadesk' or (platform == 'appimage' and library == 'libnostr-json'):
             result[name] = {'license': 'MIT'}

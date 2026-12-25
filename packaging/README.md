@@ -182,3 +182,14 @@ Use the package-manager-installed executable on Linux, the host under
 on Windows. Run both the server and this proxy from the same installed
 artifact; a build-tree or fixture server is not package acceptance. The
 probe prints the PNG byte count, never the pixels or credential.
+
+
+### Installed host audio smoke
+
+Run `python3 packaging/smoke-audio.py /path/to/installed/metadesk-host`
+(`metadesk-host.exe` on Windows; use the CLANGARM64 `llvm-readobj`).
+Use a trusted artifact: the smoke inspects its dynamic dependencies and
+executes its device-free `--check-audio` command. It encodes a synthetic silent
+Ogg/Opus clip and exercises both resamplers without accessing an audio device,
+desktop, or signer. It does not qualify live audio or screenshot capture.
+Viewer-only Flatpak and AppImage payloads need Opus, not the host resamplers.

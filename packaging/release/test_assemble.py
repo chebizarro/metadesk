@@ -89,7 +89,8 @@ class AssemblyTest(unittest.TestCase):
                     (closure / recipe).write_text('fixture')
                 inventory = {'pins': self.glib, 'bundles': {
                     app: {'private_libraries': {f'{dll}.0.dylib': {'origin': '/fixture', 'sha256': 'b' * 64}
-                                                for dll in (*source_offers.FFMPEG, 'libglib-2.0')},
+                                                for dll in (*(source_offers.HOST_FFMPEG if exe == 'metadesk-client' else source_offers.FFMPEG),
+                                                            'libglib-2.0')},
                           'bundle_identifier': f'fixture.{exe}', 'main_executable': exe}
                     for app, exe in [('Metadesk.app', 'metadesk-client'),
                                      ('Metadesk Manager.app', 'metadesk-macos-manager')]

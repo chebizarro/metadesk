@@ -1,12 +1,13 @@
 # Sandbox permissions
 
 Both manifests intentionally omit a host, uinput, capture portals, host filesystem,
-system/session bus sockets, AT-SPI bus access, audio, USB and `--device=all`.
+system/session bus sockets, AT-SPI bus access, USB and `--device=all`.
 The shared core links HAL libraries, but no host frontend is installed or launched.
 
 | Argument | Reason |
 | --- | --- |
 | `--share=network` | Client remote desktop TCP, the embedded FIPS node's UDP, and Nostr relays; manager remote signer/relay setup. |
+| `--socket=pulseaudio` | SDL remote desktop audio playback. This OS permission also exposes audio input, which Metadesk never opens in these viewer-only packages. |
 | `--socket=wayland` | Native Wayland client/GTK windows. |
 | `--socket=fallback-x11` | X11 only when Wayland is unavailable. |
 | `--share=ipc` | SDL/X11 shared-memory rendering compatibility; not a bus grant. |

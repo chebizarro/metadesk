@@ -4,6 +4,26 @@
   "build-commands": [],
   "modules": [
     {
+      "name": "opus",
+      "buildsystem": "cmake-ninja",
+      "config-opts": [
+        "-DBUILD_SHARED_LIBS=ON",
+        "-DOPUS_BUILD_PROGRAMS=OFF",
+        "-DOPUS_BUILD_TESTING=OFF"
+      ],
+      "post-install": [
+        "install -Dm644 \"$FLATPAK_BUILDER_BUILDDIR/COPYING\" /app/share/licenses/opus/COPYING"
+      ],
+      "sources": [
+        {
+          "type": "archive",
+          "url": "https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz",
+          "archive-type": "tar-gzip",
+          "sha256": "6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1"
+        }
+      ]
+    },
+    {
       "name": "cjson",
       "post-install": [
         "install -Dm644 \"$FLATPAK_BUILDER_BUILDDIR/LICENSE\" /app/share/licenses/cjson/LICENSE"

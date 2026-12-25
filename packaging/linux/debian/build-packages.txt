@@ -3,4 +3,4 @@ libavcodec-dev libavutil-dev libyuv-dev libsdl2-dev libpipewire-0.3-dev libatspi
 libudev-dev libdbus-1-dev libxcb-xinput-dev libxcb1-dev libxau-dev libx11-dev
 libglib2.0-dev libsecret-1-dev uuid-dev libcurl4-openssl-dev libwebsockets-dev libssl-dev
 libsecp256k1-dev libjansson-dev libbz2-dev libcjson-dev libb2-dev libnsync-dev libsodium-dev libevent-dev
-libei-dev libxkbcommon-dev libpng-dev libvterm-dev libsystemd-dev
+libei-dev libxkbcommon-dev libpng-dev libvterm-dev libsystemd-dev libopus-dev libogg-dev libswresample-dev libspeexdsp-dev

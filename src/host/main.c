@@ -19,6 +19,8 @@
 #include "mcp_tools.h"
 #ifdef MD_HAVE_HOST_AUDIO
 #include "host_audio.h"
+#include "audio_clip.h"
+#include "audio_resampler.h"
 #include "mcp_audio.h"
 #ifdef MD_HAVE_AUDIO_PIPEWIRE
 #include "audio_pipewire.h"
@@ -4702,7 +4704,52 @@ shutdown:
     return exit_status;
 }
 
+/* Installed-package qualification: no desktop, devices, network or credentials. */
+static int check_audio(void) {
+#ifdef MD_HAVE_HOST_AUDIO
+    const float pcm[2 * HOST_AUDIO_BLOCK] = {0};
+    AudioClipWriter clip;
+    bool ok = audio_clip_init(&clip, HOST_AUDIO_OGG_OPUS, 20) &&
+              audio_clip_block(&clip, pcm) && clip.clip.size > 4 &&
+              memcmp(clip.clip.bytes, "OggS", 4) == 0;
+    audio_clip_clear(&clip);
+    if (!ok) return 1;
+
+    const AudioResampleBackend backends[] = {
+#ifdef MD_AUDIO_HAVE_SWR
+        AUDIO_RESAMPLE_SWR,
+#endif
+#ifdef MD_AUDIO_HAVE_SPEEX
+        AUDIO_RESAMPLE_SPEEX,
+#endif
+    };
+    for (size_t i = 0; i < sizeof(backends) / sizeof(backends[0]); ++i) {
+        AudioResampler resampler;
+        float out[4 * HOST_AUDIO_BLOCK];
+        const float *result;
+        if (!audio_resampler_init(&resampler, backends[i], 44100)) return 1;
+        int frames = audio_resampler_run(&resampler, pcm, HOST_AUDIO_BLOCK, out,
+                                         HOST_AUDIO_BLOCK * 2, &result);
+        audio_resampler_clear(&resampler);
+        if (frames <= 0) return 1;
+    }
+    puts("audio: ogg-opus"
+#ifdef MD_AUDIO_HAVE_SWR
+         " swresample"
+#endif
+#ifdef MD_AUDIO_HAVE_SPEEX
+         " speexdsp"
+#endif
+    );
+    return 0;
+#else
+    fputs("Host audio is not built in\n", stderr);
+    return 1;
+#endif
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--check-audio")) return check_audio();
 #ifdef HAVE_PTY_POSIX
     if (argc > 1 && !strcmp(argv[1], "--internal-pty-supervisor"))
         return host_pty_posix_helper(argc - 2, argv + 2);
