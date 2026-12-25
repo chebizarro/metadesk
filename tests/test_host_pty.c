@@ -1,0 +1,779 @@
+#include "host_pty.h"
+#include "md_mcp_fixture.h"
+#include "md_test.h"
+#include "md_time.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#define SEC UINT64_C(1000000000)
+
+typedef struct {
+    HostServices services;
+    HostPty *pty;
+    int sockets[2];
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    unsigned changes;
+    atomic_uint_fast64_t gen, time;
+    atomic_uint stop, force, released, cols, rows, budget, synthetic, drained, input;
+    atomic_bool eof, vintr_disabled;
+} Fake;
+
+static void changed(void *data)
+{
+    Fake *f = data;
+    pthread_mutex_lock(&f->mu);
+    ++f->changes;
+    pthread_cond_broadcast(&f->cv);
+    pthread_mutex_unlock(&f->mu);
+}
+
+static uint64_t now(void *data) { return atomic_load(&((Fake *)data)->time); }
+
+static bool spawn(void *data, HostPty *pty, uint64_t gen, unsigned cols, unsigned rows,
+                  const char *const *env, const char *cwd)
+{
+    Fake *f = data;
+    MD_CHECK(f->pty == pty && !env && !cwd);
+    atomic_store(&f->cols, cols);
+    atomic_store(&f->rows, rows);
+    atomic_store(&f->gen, gen);
+    changed(f);
+    return true;
+}
+
+static int read_child(void *data, HostPtyChild child, uint8_t *out, size_t len)
+{
+    Fake *f = data;
+    unsigned pending = atomic_load(&f->synthetic);
+    if (pending) {
+        if (len > pending) len = pending;
+        memset(out, 'x', len);
+        atomic_fetch_sub(&f->synthetic, (unsigned)len);
+        return (int)len;
+    }
+    if (len > 7) len = 7; /* split escapes and multibyte characters */
+    int n = (int)read((int)child.output, out, len);
+    if (!n) atomic_store(&f->eof, true);
+    if (n < 0) return errno == EAGAIN || errno == EWOULDBLOCK ? HOST_PTY_AGAIN : HOST_PTY_ERROR;
+    atomic_fetch_add(&f->drained, (unsigned)n);
+    return n;
+}
+
+static int write_child(void *data, HostPtyChild child, const uint8_t *in, size_t len)
+{
+    Fake *f = data;
+    unsigned budget = atomic_load(&f->budget);
+    if (!budget) return HOST_PTY_AGAIN;
+    if (len > budget) len = budget;
+    if (len > 2) len = 2;
+    int n = (int)write((int)child.input, in, len);
+    if (n < 0) return errno == EAGAIN || errno == EWOULDBLOCK ? HOST_PTY_AGAIN : HOST_PTY_ERROR;
+    atomic_fetch_sub(&f->budget, (unsigned)n);
+    atomic_fetch_add(&f->input, (unsigned)n);
+    return n;
+}
+
+static bool resize(void *data, HostPtyChild child, unsigned cols, unsigned rows)
+{
+    Fake *f = data;
+    MD_CHECK(child.process == atomic_load(&f->gen));
+    atomic_store(&f->cols, cols);
+    atomic_store(&f->rows, rows);
+    return true;
+}
+
+static int interrupt_byte(void *data, HostPtyChild child)
+{
+    (void)child;
+    return atomic_load(&((Fake *)data)->vintr_disabled) ? -1 : 3;
+}
+static void terminate(void *data, uint64_t gen, bool force)
+{
+    Fake *f = data;
+    MD_CHECK(gen && gen <= atomic_load(&f->gen));
+    atomic_fetch_add(force ? &f->force : &f->stop, 1);
+    changed(f);
+}
+
+static void release(void *data, uint64_t gen, HostPtyChild child)
+{
+    Fake *f = data;
+    MD_CHECK(gen == child.process);
+    atomic_fetch_add(&f->released, 1);
+    changed(f);
+}
+
+static void detach(void *data) { (void)data; }
+static const HostPtyLauncher launcher = {spawn, read_child, write_child, resize,
+    interrupt_byte, terminate, release, detach};
+
+static void notify(Fake *f, uint64_t gen, HostPtyEvent event, int code)
+{
+    uintptr_t fd = (uintptr_t)f->sockets[0];
+    host_pty_notify(f->pty, gen, event, (HostPtyChild){fd, fd, gen}, code, 0);
+}
+
+static void init(Fake *f)
+{
+    MD_CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, f->sockets) == 0);
+    MD_CHECK(fcntl(f->sockets[0], F_SETFL, O_NONBLOCK) == 0);
+    MD_CHECK(pthread_mutex_init(&f->mu, NULL) == 0);
+    MD_CHECK(md_cond_init_monotonic(&f->cv) == 0);
+    atomic_store(&f->time, SEC);
+    static const MdCapabilityPolicy policy = {.enabled = MD_FEATURE_SHELL, .stdio = MD_FEATURE_SHELL};
+    MD_CHECK(host_services_init(&f->services, &policy));
+    host_pty_attach(&f->services, &(HostPtyConfig){.changed = changed, .now_ns = now, .data = f});
+    f->pty = f->services.pty.instance;
+    MD_CHECK(f->pty && !host_pty_ready(f->pty));
+}
+
+static void clear(Fake *f)
+{
+    host_services_destroy(&f->services);
+    close(f->sockets[0]); close(f->sockets[1]);
+    pthread_cond_destroy(&f->cv);
+    pthread_mutex_destroy(&f->mu);
+}
+
+static unsigned change_count(Fake *f)
+{
+    pthread_mutex_lock(&f->mu);
+    unsigned n = f->changes;
+    pthread_mutex_unlock(&f->mu);
+    return n;
+}
+
+static void wait_change(Fake *f, unsigned old)
+{
+    uint64_t limit = md_monotonic_ns() + 3 * SEC;
+    pthread_mutex_lock(&f->mu);
+    while (old == f->changes) {
+        int rc = md_cond_timedwait_until(&f->cv, &f->mu, limit);
+        if (rc) { MD_CHECK_MSG(false, "PTY worker did not report progress"); abort(); }
+    }
+    pthread_mutex_unlock(&f->mu);
+}
+
+#define WAIT(f, cond) do { \
+    unsigned old = change_count(f); \
+    while (!(cond)) { wait_change(f, old); old = change_count(f); } \
+} while (0)
+
+static int capture(const char *wire, size_t len, void *data)
+{
+    (void)len;
+    if (data) *(char **)data = strdup(wire);
+    return 0;
+}
+
+static cJSON *dispatch(MdMcpServer *server, MdMcpCaller caller, const char *rpc)
+{
+    MdMcpReply reply = {0};
+    char *wire = NULL;
+    MD_CHECK(md_mcp_server_handle_caller(server, rpc, strlen(rpc), capture, &wire, caller, &reply) == 0);
+    if (reply.prefix) wire = md_mcp_reply_render(&reply, NULL);
+    cJSON *response = cJSON_Parse(wire);
+    free(wire);
+    md_mcp_reply_clear(&reply);
+    MD_CHECK(response != NULL);
+    return response;
+}
+
+static const cJSON *get(const cJSON *json, const char *key) { return cJSON_GetObjectItemCaseSensitive(json, key); }
+static const char *str(const cJSON *json, const char *key)
+{
+    const char *s = cJSON_GetStringValue(get(json, key));
+    return s ? s : "";
+}
+
+static cJSON *call(MdMcpServer *server, MdMcpCaller caller, const char *tool, const char *args)
+{
+    char rpc[512];
+    snprintf(rpc, sizeof(rpc), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"metadesk_shell_%s\",\"arguments\":%s}}", tool, args);
+    cJSON *res = dispatch(server, caller, rpc);
+    cJSON *meta = cJSON_Parse(str(cJSON_GetArrayItem(get(get(res, "result"), "content"), 0), "text"));
+    cJSON_Delete(res);
+    MD_CHECK(meta != NULL);
+    return meta;
+}
+
+static void check(cJSON *meta, const char *key, const char *value)
+{
+    if (strcmp(str(meta, key), value)) {
+        char *json = cJSON_PrintUnformatted(meta);
+        fprintf(stderr, "expected %s=%s, got %s\n", key, value, json);
+        cJSON_free(json);
+        abort();
+    }
+    cJSON_Delete(meta);
+}
+
+static void fixture_output(Fake *f, const char *data, unsigned total)
+{
+    MD_CHECK(write(f->sockets[1], data, strlen(data)) == (ssize_t)strlen(data));
+    notify(f, atomic_load(&f->gen), HOST_PTY_READABLE, 0);
+    WAIT(f, atomic_load(&f->drained) == total);
+}
+
+static uint32_t live_grants(const char *peer, uint32_t caps, void *data)
+{
+    return peer[0] == 'a' && caps == MD_CAP_AGENT ? atomic_load((atomic_uint *)data) : 0;
+}
+
+static void test_mcp(void)
+{
+    Fake f = {0};
+    init(&f);
+    atomic_uint live = MD_FEATURE_SHELL;
+    MdMcpContextConfig cfg = {.enabled = MD_FEATURE_SHELL, .stdio = MD_FEATURE_SHELL,
+        .providers = &host_pty_mcp_providers, .provider_context = f.pty,
+        .live_features = live_grants, .live_data = &live};
+    MdMcpServer *s = md_mcp_server_create(&(MdMcpServerConfig){.contextual = &cfg, .write_fn = capture});
+    MD_CHECK(s && !host_pty_register_tools(s, f.pty));
+    md_test_mcp_handshake(s);
+    MdMcpCaller own = {.caps = MD_CAP_AGENT, .connection = 1, .provenance = MD_MCP_STDIO};
+    const char *list = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";
+    cJSON *reply = dispatch(s, own, list);
+    MD_CHECK(cJSON_GetArraySize(get(get(reply, "result"), "tools")) == 0);
+    cJSON_Delete(reply);
+    check(call(s, own, "open", "{}"), "code", "denied");
+    MD_CHECK(host_pty_register(f.pty, &launcher, &f));
+    reply = dispatch(s, own, list);
+    MD_CHECK(cJSON_GetArraySize(get(get(reply, "result"), "tools")) == 7);
+    cJSON_Delete(reply);
+    check(call(s, own, "open", "{\"cols\":80,\"cols\":80}"), "code", "invalid_args");
+    check(call(s, own, "open", "{\"cwd\":\"/\"}"), "code", "invalid_args");
+    cJSON *opened = call(s, own, "open", "{}");
+    char handle[33], arg[256], target[80];
+    MD_CHECK(strlen(str(opened, "handle")) == 32);
+    memcpy(handle, str(opened, "handle"), sizeof(handle));
+    check(opened, "state", "pending");
+    snprintf(target, sizeof(target), "{\"handle\":\"%s\"}", handle);
+    check(call(s, own, "open", "{}"), "code", "busy");
+    MdMcpCaller foreign = own;
+    foreign.connection = 2;
+    check(call(s, foreign, "snapshot", target), "code", "not_found");
+    WAIT(&f, atomic_load(&f.gen) != 0);
+    uint64_t gen = atomic_load(&f.gen);
+    notify(&f, gen, HOST_PTY_SPAWNED, 0);
+    MD_CHECK(atomic_load(&f.cols) == 80 && atomic_load(&f.rows) == 24);
+
+    const char *main_screen = "\033[2;3Hcaf\303\251\033[?25l\033]52;c;aGVsbG8=\007\033]52;c;?\007"
+        "\033]8;;https://example.invalid\033\\!\033]8;;\033\\\033]2;not-a-window-title\007";
+    unsigned total = (unsigned)strlen(main_screen);
+    fixture_output(&f, main_screen, total);
+    reply = call(s, own, "snapshot", target);
+    MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(get(reply, "lines"), 1)), "  caf\303\251!"));
+    MD_CHECK(cJSON_GetNumberValue(get(get(reply, "cursor"), "x")) == 7);
+    MD_CHECK(cJSON_IsFalse(get(get(reply, "cursor"), "visible")));
+    MD_CHECK(cJSON_GetNumberValue(get(reply, "output_offset")) == total);
+    cJSON_Delete(reply);
+    const char *alt = "\033[?1049h\033[Halt";
+    total += (unsigned)strlen(alt);
+    fixture_output(&f, alt, total);
+    reply = call(s, own, "snapshot", target);
+    MD_CHECK(cJSON_IsTrue(get(reply, "alternate")));
+    MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(get(reply, "lines"), 0)), "alt"));
+    cJSON_Delete(reply);
+    const char *unalt = "\033[?1049l";
+    total += (unsigned)strlen(unalt);
+    fixture_output(&f, unalt, total);
+    reply = call(s, own, "snapshot", target);
+    MD_CHECK(cJSON_IsFalse(get(reply, "alternate")));
+    MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(get(reply, "lines"), 1)), "  caf\303\251!"));
+    cJSON_Delete(reply);
+
+    snprintf(arg, sizeof(arg), "{\"handle\":\"%s\",\"offset\":0,\"max_bytes\":4}", handle);
+    check(call(s, own, "read", arg), "data", "G1syOw==");
+    check(call(s, own, "read", arg), "data", "G1syOw==");
+    snprintf(arg, sizeof(arg), "{\"handle\":\"%s\",\"offset\":4,\"max_bytes\":4}", handle);
+    check(call(s, own, "read", arg), "data", "M0hjYQ==");
+    snprintf(arg, sizeof(arg), "{\"handle\":\"%s\",\"offset\":0,\"max_bytes\":4}", handle);
+    check(call(s, own, "read", arg), "code", "offset_conflict");
+
+    snprintf(arg, sizeof(arg), "{\"handle\":\"%s\",\"cols\":42,\"rows\":9}", handle);
+    check(call(s, own, "resize", arg), "state", "open");
+    WAIT(&f, atomic_load(&f.rows) == 9);
+    reply = call(s, own, "snapshot", target);
+    MD_CHECK(cJSON_GetNumberValue(get(reply, "cols")) == 42);
+    MD_CHECK(cJSON_GetArraySize(get(reply, "lines")) == 9);
+    cJSON_Delete(reply);
+    snprintf(arg, sizeof(arg), "{\"handle\":\"%s\",\"offset\":0,\"data\":\"YWJjZA==\"}", handle);
+    reply = call(s, own, "write", arg);
+    MD_CHECK(cJSON_GetNumberValue(get(reply, "next_offset")) == 4);
+    cJSON_Delete(reply);
+    check(call(s, own, "write", arg), "state", "open");
+    snprintf(arg, sizeof(arg), "{\"handle\":\"%s\",\"offset\":0,\"data\":\"YR==\"}", handle);
+    check(call(s, own, "write", arg), "code", "invalid_args");
+    check(call(s, own, "interrupt", target), "state", "open");
+    atomic_store(&f.budget, 2);
+    notify(&f, gen, HOST_PTY_WRITABLE, 0);
+    WAIT(&f, atomic_load(&f.input) == 2);
+    char input[8] = {0};
+    MD_CHECK(read(f.sockets[1], input, sizeof(input)) == 2 && !memcmp(input, "ab", 2));
+    atomic_store(&f.budget, 8);
+    notify(&f, gen, HOST_PTY_WRITABLE, 0);
+    WAIT(&f, atomic_load(&f.input) >= 5);
+    MD_CHECK(read(f.sockets[1], input, sizeof(input)) == 3 && !memcmp(input, "cd\003", 3));
+    atomic_store(&f.vintr_disabled, true);
+    check(call(s, own, "interrupt", target), "state", "open");
+    snprintf(arg, sizeof(arg), "{\"handle\":\"%s\",\"offset\":4,\"data\":\"ZQ==\"}", handle);
+    check(call(s, own, "write", arg), "state", "open");
+    WAIT(&f, atomic_load(&f.input) == 6);
+    MD_CHECK(read(f.sockets[1], input, sizeof(input)) == 1 && input[0] == 'e');
+
+    /* Status and cleanup can arrive before the last bytes and PTY EOF. */
+    notify(&f, gen, HOST_PTY_EXITED, 7);
+    notify(&f, gen, HOST_PTY_CLEANED, 0);
+    const char *tail = "tail";
+    total += (unsigned)strlen(tail);
+    fixture_output(&f, tail, total);
+    check(call(s, own, "snapshot", target), "state", "open");
+    MD_CHECK(shutdown(f.sockets[1], SHUT_WR) == 0);
+    notify(&f, gen, HOST_PTY_READABLE, 0);
+    WAIT(&f, atomic_load(&f.released) == 1);
+    snprintf(arg, sizeof(arg), "{\"handle\":\"%s\",\"offset\":8,\"max_bytes\":16384}", handle);
+    reply = call(s, own, "read", arg);
+    MD_CHECK(cJSON_IsTrue(get(reply, "eof")) && cJSON_IsNull(get(reply, "exit_signal")));
+    MD_CHECK(cJSON_GetNumberValue(get(reply, "exit_code")) == 7);
+    check(reply, "state", "closed");
+    atomic_store(&f.time, 32 * SEC);
+    check(call(s, own, "snapshot", target), "code", "not_found");
+    check(call(s, own, "close", target), "state", "closed");
+    atomic_store(&f.time, 62 * SEC);
+    check(call(s, own, "close", target), "code", "not_found");
+
+    close(f.sockets[0]); close(f.sockets[1]);
+    MD_CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, f.sockets) == 0);
+    MD_CHECK(fcntl(f.sockets[0], F_SETFL, O_NONBLOCK) == 0);
+    own.provenance = MD_MCP_LIVE_NIP98;
+    memset(own.pubkey, 'a', sizeof(own.pubkey) - 1);
+    const char *open_rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"metadesk_shell_open\",\"arguments\":{}}}";
+    MdMcpReply admission = {0};
+    MdMcpContext *ctx = md_mcp_server_context(s);
+    MD_CHECK(md_mcp_server_handle_caller(s, open_rpc, strlen(open_rpc), NULL, NULL, own, &admission) == 0);
+    /* The ACL projection changes, but this owner still has shell. The only
+     * copy of its newly admitted handle must remain deliverable. */
+    md_mcp_context_project(ctx, live_grants, &live);
+    MD_CHECK(md_mcp_reply_can_deliver(&admission));
+    MD_CHECK(strlen(admission.outcome.handle) == 32);
+    snprintf(target, sizeof(target), "{\"handle\":\"%s\"}", admission.outcome.handle);
+    md_mcp_reply_clear(&admission);
+    WAIT(&f, atomic_load(&f.gen) != gen);
+    uint64_t new_gen = atomic_load(&f.gen);
+    notify(&f, gen, HOST_PTY_CLEANUP_FAILED, 0); /* stale notification */
+    notify(&f, new_gen, HOST_PTY_SPAWNED, 0);
+    MdMcpReply queued = {0};
+    char rpc[256];
+    snprintf(rpc, sizeof(rpc), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"metadesk_shell_snapshot\",\"arguments\":%s}}", target);
+    MD_CHECK(md_mcp_server_handle_caller(s, rpc, strlen(rpc), NULL, NULL, own, &queued) == 0);
+    MD_CHECK(queued.outcome.payload && md_mcp_reply_can_deliver(&queued));
+    unsigned stop = atomic_load(&f.stop);
+    atomic_store(&live, 0);
+    md_mcp_context_project(ctx, live_grants, &live);
+    check(call(s, own, "snapshot", target), "code", "denied");
+    atomic_store(&live, MD_FEATURE_SHELL);
+    md_mcp_context_project(ctx, live_grants, &live);
+    MD_CHECK(!md_mcp_reply_can_deliver(&queued));
+    md_mcp_reply_clear(&queued);
+    check(call(s, own, "read", target), "code", "invalid_args");
+    check(call(s, own, "snapshot", target), "code", "not_found");
+    WAIT(&f, atomic_load(&f.stop) > stop);
+    check(call(s, own, "open", "{}"), "code", "busy"); /* cleanup still owns the slot */
+    atomic_store(&f.time, 64 * SEC);
+    host_pty_wake(f.pty);
+    WAIT(&f, atomic_load(&f.force) == 1);
+    notify(&f, new_gen, HOST_PTY_CLEANUP_FAILED, 0);
+    WAIT(&f, atomic_load(&f.released) == 2);
+    MD_CHECK(!host_pty_ready(f.pty));
+    check(call(s, own, "open", "{}"), "code", "denied");
+    md_mcp_server_destroy(s);
+    clear(&f);
+}
+
+typedef struct {
+    unsigned states, credits, chunks;
+    uint64_t position;
+    uint32_t window;
+    bool reject;
+    MdFeatureSendClass state_class;
+    MdSendQueue *queue;
+    char state[16], code[32];
+} Wire;
+
+static bool send_wire(void *data, const MdFeatureFrame *frame, MdFeatureSendClass kind, bool discard)
+{
+    Wire *w = data;
+    if (discard && w->queue) md_feature_queue_cancel_for_replacement(w->queue, frame->operation_id);
+    if (w->reject || (w->queue && !md_feature_queue_push(w->queue, frame, MD_FEATURE_HOST, 3, kind, 0))) return false;
+    if (frame->kind == MD_FEATURE_STATE) {
+        cJSON *json = md_feature_parse_json(frame);
+        MD_CHECK(json != NULL);
+        ++w->states;
+        w->state_class = kind;
+        snprintf(w->state, sizeof(w->state), "%s", str(json, "state"));
+        snprintf(w->code, sizeof(w->code), "%s", str(json, "code"));
+        cJSON_Delete(json);
+    } else if (frame->kind == MD_FEATURE_CREDIT) {
+        MD_CHECK(!strcmp(w->state, "open"));
+        ++w->credits;
+        w->position = frame->position;
+        w->window = frame->value;
+    } else if (frame->kind == MD_FEATURE_DATA) {
+        MD_CHECK(!strcmp(w->state, "open"));
+        MD_CHECK(frame->position == w->chunks * MD_FEATURE_DATA_MAX);
+        MD_CHECK(frame->body_len == MD_FEATURE_DATA_MAX && frame->body[0] == 'x');
+        ++w->chunks;
+    } else abort();
+    return true;
+}
+
+static MdFeatureAdmission viewer(Fake *f, MdFeatureOperations *ops, Wire *wire, MdFeatureKind kind,
+                                uint64_t id, uint64_t position, uint32_t value, const char *body)
+{
+    size_t len = body ? strlen(body) : 0;
+    MdFeatureFrame in = {.feature = MD_WIRE_SHELL, .kind = kind, .operation_id = id,
+        .position = position, .value = value, .body = (const uint8_t *)body, .body_len = len};
+    uint8_t bytes[MD_FEATURE_PAYLOAD_MAX];
+    size_t n = md_feature_encode(&in, bytes, sizeof(bytes));
+    MD_CHECK(n != 0);
+    MdFeatureFrame decoded;
+    MdFeatureOperation *op;
+    cJSON *json;
+    MdFeatureAdmission result = md_feature_receive(ops, bytes, n, MD_FEATURE_VIEWER,
+        MD_FEATURE_SHELL, MD_FEATURE_SHELL, &decoded, &op, &json);
+    if (result != MD_FEATURE_CLOSE && result != MD_FEATURE_DROP)
+        host_pty_stream_receive(f->pty, 3, "peer", &decoded, op, json, result, send_wire, wire);
+    cJSON_Delete(json);
+    return result;
+}
+
+static void test_stream(void)
+{
+    Fake f = {0};
+    init(&f);
+    MD_CHECK(host_pty_register(f.pty, &launcher, &f));
+    MdFeatureOperations ops = {0};
+    Wire w = {0};
+    MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_START, 1, 0, 0, "{\"rows\":10}") == MD_FEATURE_DISPATCH);
+    WAIT(&f, atomic_load(&f.gen) != 0);
+    uint64_t gen = atomic_load(&f.gen);
+    notify(&f, gen, HOST_PTY_SPAWNED, 0);
+    host_pty_stream_pump(f.pty, 3, &ops, send_wire, &w);
+    MD_CHECK(w.states == 1 && w.credits == 1 && w.position == 0 && w.window <= HOST_PTY_INPUT_MAX);
+    MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_DATA, 1, 0, 0, "abc") == MD_FEATURE_DISPATCH);
+    host_pty_stream_pump(f.pty, 3, &ops, send_wire, &w);
+    MD_CHECK(w.credits == 1); /* queued but not consumed by PTY */
+    atomic_store(&f.budget, 2);
+    notify(&f, gen, HOST_PTY_WRITABLE, 0);
+    WAIT(&f, atomic_load(&f.input) == 2);
+    host_pty_stream_pump(f.pty, 3, &ops, send_wire, &w);
+    MD_CHECK(w.credits == 2 && w.position == 2);
+
+    atomic_store(&f.synthetic, HOST_PTY_OUTPUT_MAX);
+    notify(&f, gen, HOST_PTY_READABLE, 0);
+    WAIT(&f, atomic_load(&f.synthetic) == 0);
+    host_pty_stream_pump(f.pty, 3, &ops, send_wire, &w);
+    MD_CHECK(w.chunks == 0);
+    MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_CREDIT, 1, 0, MD_FEATURE_DATA_MAX, NULL) == MD_FEATURE_DISPATCH);
+    host_pty_stream_pump(f.pty, 3, &ops, send_wire, &w);
+    MD_CHECK(w.chunks == 1);
+    /* Queueing to TCP without receiver consumption must not reset stall. */
+    atomic_store(&f.time, 11 * SEC);
+    host_pty_wake(f.pty);
+    WAIT(&f, atomic_load(&f.stop) == 1);
+    notify(&f, gen, HOST_PTY_EXITED, 1);
+    notify(&f, gen, HOST_PTY_CLEANED, 0);
+    WAIT(&f, atomic_load(&f.released) == 1);
+    host_pty_stream_pump(f.pty, 3, &ops, send_wire, &w);
+    MD_CHECK(!strcmp(w.state, "failed") && !strcmp(w.code, "timeout"));
+    host_pty_stream_terminal_dequeued(f.pty, 3, &ops, 1);
+    MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_CREDIT, 1, MD_FEATURE_DATA_MAX, MD_FEATURE_DATA_MAX, NULL) == MD_FEATURE_DROP);
+    MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_START, 1, 0, 0, "{}") == MD_FEATURE_CLOSE);
+    w.chunks = 0;
+    MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_START, 2, 0, 0, "{}") == MD_FEATURE_DISPATCH);
+    WAIT(&f, atomic_load(&f.gen) != gen);
+    gen = atomic_load(&f.gen);
+    notify(&f, gen, HOST_PTY_SPAWNED, 0);
+    host_pty_stream_pump(f.pty, 3, &ops, send_wire, &w);
+    MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_COMMAND, 2, 0, 0,
+                    "{\"op\":\"resize\",\"cols\":30,\"rows\":7}") == MD_FEATURE_DISPATCH);
+    WAIT(&f, atomic_load(&f.rows) == 7);
+    host_pty_stream_pump(f.pty, 3, &ops, send_wire, &w);
+    atomic_store(&f.synthetic, MD_FEATURE_DATA_MAX);
+    MD_CHECK(shutdown(f.sockets[1], SHUT_WR) == 0);
+    notify(&f, gen, HOST_PTY_READABLE, 0);
+    WAIT(&f, atomic_load(&f.eof) && atomic_load(&f.stop) == 2);
+    MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_COMMAND, 2, 0, 0,
+                    "{\"op\":\"interrupt\"}") == MD_FEATURE_DISPATCH);
+    notify(&f, gen, HOST_PTY_CLEANED, 0);
+    MD_CHECK(atomic_load(&f.released) == 1); /* EOF+cleanup is not exit status */
+    notify(&f, gen, HOST_PTY_EXITED, 0);
+    WAIT(&f, atomic_load(&f.released) == 2);
+    Wire refusal = {0};
+    MD_CHECK(viewer(&f, &ops, &refusal, MD_FEATURE_START, 3, 0, 0, "{}") == MD_FEATURE_DISPATCH);
+    MD_CHECK(!strcmp(refusal.code, "busy")); /* stream's unsent final output owns its reservation */
+    host_pty_stream_pump(f.pty, 3, &ops, send_wire, &w);
+    MD_CHECK(!strcmp(w.state, "open") && w.chunks == 0);
+    MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_CREDIT, 2, 0, MD_FEATURE_DATA_MAX, NULL) == MD_FEATURE_DISPATCH);
+    MdSendPacket packets[MD_FEATURE_QUEUE_SLOTS];
+    MdSendQueue queue = {.slots = packets, .capacity = MD_FEATURE_QUEUE_SLOTS};
+    w.queue = &queue;
+    MD_CHECK(md_feature_queue_reserve(&queue, 2));
+    uint8_t *reservation = queue.terminals[0].data;
+    host_pty_stream_pump(f.pty, 3, &ops, send_wire, &w);
+    MD_CHECK(!strcmp(w.state, "closed") && w.chunks == 1 && queue.count == 2);
+    MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_COMMAND, 2, 0, 0, "{\"op\":\"close\"}") == MD_FEATURE_DISPATCH);
+    MD_CHECK(queue.count == 1 && queue.slots[queue.head].terminal && queue.slots[queue.head].data == reservation);
+    w.queue = NULL;
+    md_send_queue_clear(&queue);
+    /* Process cleanup has finished but the writer still owns final bytes.
+     * The status ID remains usable until terminal dequeue. */
+    uint64_t status_id = 0, wire_id = 0;
+    pthread_mutex_lock(&f.services.status_mu);
+    for (size_t i = 0; i < HOST_FEATURE_ACTIVITY_LIMIT; ++i)
+        if (f.services.operations[i].feature == MD_FEATURE_SHELL) status_id = f.services.operations[i].id;
+    pthread_mutex_unlock(&f.services.status_mu);
+    MD_CHECK(status_id && f.services.pty.stop_operation(f.pty, status_id, &wire_id) && wire_id == 2);
+    for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i) if (ops.active[i].id == wire_id) {
+        ops.active[i].terminal_queued = false;
+        ops.active[i].service_error = MD_MCP_CANCELLED;
+    }
+    w.reject = true;
+    host_pty_stream_pump(f.pty, 3, &ops, send_wire, &w);
+    w.reject = false;
+    host_pty_stream_pump(f.pty, 3, &ops, send_wire, &w);
+    MD_CHECK(!strcmp(w.code, "cancelled"));
+    host_pty_stream_terminal_dequeued(f.pty, 3, &ops, wire_id);
+    MD_CHECK(!f.services.pty.stop_operation(f.pty, status_id, NULL));
+
+    Wire pressured = {.reject = true};
+    MD_CHECK(viewer(&f, &ops, &pressured, MD_FEATURE_START, 4, 0, 0,
+                    "{\"invalid\":true}") == MD_FEATURE_DISPATCH);
+    MD_CHECK(!pressured.states);
+    pressured.reject = false;
+    host_pty_stream_pump(f.pty, 3, &ops, send_wire, &pressured);
+    MD_CHECK(pressured.states == 1 && !strcmp(pressured.code, "invalid_args") &&
+        pressured.state_class == MD_SEND_TERMINAL);
+    host_pty_stream_terminal_dequeued(f.pty, 3, &ops, 4);
+    for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i)
+        ops.active[i] = (MdFeatureOperation){.id = i + 20, .feature = MD_WIRE_SCREENSHOT};
+    MD_CHECK(viewer(&f, &ops, &pressured, MD_FEATURE_START, 5, 0, 0, "{}") == MD_FEATURE_BUSY);
+    MD_CHECK(!strcmp(pressured.code, "busy") && pressured.state_class == MD_SEND_REFUSAL);
+    md_feature_operations_clear(&ops);
+    clear(&f);
+}
+
+static void test_limits(void)
+{
+    Fake f = {0};
+    init(&f);
+    MD_CHECK(host_pty_register(f.pty, &launcher, &f));
+    MdMcpContextConfig cfg = {.enabled = MD_FEATURE_SHELL, .stdio = MD_FEATURE_SHELL,
+        .providers = &host_pty_mcp_providers, .provider_context = f.pty};
+    MdMcpServer *s = md_mcp_server_create(&(MdMcpServerConfig){.contextual = &cfg, .write_fn = capture});
+    MD_CHECK(s && !host_pty_register_tools(s, f.pty));
+    md_test_mcp_handshake(s);
+    MdMcpCaller a = {.caps = MD_CAP_AGENT, .connection = 1, .provenance = MD_MCP_STDIO};
+    MdMcpCaller b = a, c = a;
+    b.connection = 2; c.connection = 3;
+    cJSON *result = call(s, a, "open", "{}");
+    char target[80];
+    snprintf(target, sizeof(target), "{\"handle\":\"%s\"}", str(result, "handle"));
+    check(result, "state", "pending");
+    WAIT(&f, atomic_load(&f.gen) == 1);
+    check(call(s, b, "open", "{}"), "state", "pending");
+    WAIT(&f, atomic_load(&f.gen) == 2);
+    check(call(s, c, "open", "{}"), "code", "busy");
+    /* Touch A just before the idle deadline. B, with no interaction, closes. */
+    atomic_store(&f.time, 300 * SEC);
+    check(call(s, a, "snapshot", target), "state", "pending");
+    atomic_store(&f.time, 301 * SEC);
+    host_pty_wake(f.pty);
+    WAIT(&f, atomic_load(&f.stop) == 1);
+    notify(&f, 2, HOST_PTY_CLEANED, 0);
+    for (uint64_t t = 599; t < 1801; t += 299) {
+        atomic_store(&f.time, t * SEC);
+        check(call(s, a, "snapshot", target), "state", "pending");
+    }
+    atomic_store(&f.time, 1801 * SEC);
+    host_pty_wake(f.pty);
+    WAIT(&f, atomic_load(&f.stop) == 2);
+    notify(&f, 1, HOST_PTY_CLEANED, 0);
+    md_mcp_server_destroy(s);
+    clear(&f);
+}
+
+static void test_cohost(void)
+{
+    Fake f = {0};
+    init(&f);
+    host_pty_attach(&f.services, NULL);
+    MD_CHECK(f.services.pty.instance == f.pty && host_pty_register(f.pty, &launcher, &f));
+    MdMcpContextConfig cfg = {.enabled = MD_FEATURE_SHELL, .stdio = MD_FEATURE_SHELL,
+        .providers = &host_pty_mcp_providers, .provider_context = f.services.pty.instance};
+    MdMcpServer *s = md_mcp_server_create(&(MdMcpServerConfig){.contextual = &cfg, .write_fn = capture});
+    MD_CHECK(s && !host_pty_register_tools(s, f.services.pty.instance));
+    md_test_mcp_handshake(s);
+    MdMcpCaller own = {.caps = MD_CAP_AGENT, .connection = 1, .provenance = MD_MCP_STDIO};
+    cJSON *meta = call(s, own, "open", "{}");
+    char target[80];
+    snprintf(target, sizeof(target), "{\"handle\":\"%s\"}", str(meta, "handle"));
+    check(meta, "state", "pending");
+    WAIT(&f, atomic_load(&f.gen) == 1);
+    notify(&f, 1, HOST_PTY_SPAWNED, 0);
+
+    MdFeatureOperations ops = {0};
+    Wire wire = {0};
+    MD_CHECK(viewer(&f, &ops, &wire, MD_FEATURE_START, 1, 0, 0, "{}") == MD_FEATURE_DISPATCH);
+    WAIT(&f, atomic_load(&f.gen) == 2);
+    MdMcpCaller third = own;
+    third.connection = 2;
+    check(call(s, third, "open", "{}"), "code", "busy"); /* one MCP + one viewer */
+
+    MdMcpReply queued = {0};
+    char rpc[256];
+    snprintf(rpc, sizeof(rpc), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"metadesk_shell_snapshot\",\"arguments\":%s}}", target);
+    MD_CHECK(md_mcp_server_handle_caller(s, rpc, strlen(rpc), NULL, NULL, own, &queued) == 0);
+    MD_CHECK(queued.outcome.payload && md_mcp_reply_can_deliver(&queued));
+    check(call(s, own, "close", target), "state", "pending");
+    /* The caller still has shell. W1.2's authority recheck alone would let
+     * the pre-close screen through; this checks the PTY payload fence. */
+    MD_CHECK(!md_mcp_reply_can_deliver(&queued));
+    md_mcp_reply_clear(&queued);
+    WAIT(&f, atomic_load(&f.stop) == 1);
+
+    md_mcp_server_fence(s);
+    host_services_fence(&f.services);
+    host_services_invalidate(&f.services);
+    MD_CHECK(!host_pty_ready(f.pty));
+    md_mcp_context_stop(md_mcp_server_context(s));
+    host_services_wake(&f.services);
+    host_services_stop(&f.services);
+    MD_CHECK(!host_pty_ready(f.pty));
+    WAIT(&f, atomic_load(&f.stop) == 2);
+    notify(&f, 1, HOST_PTY_EXITED, 0);
+    notify(&f, 1, HOST_PTY_CLEANED, 0);
+    notify(&f, 2, HOST_PTY_CLEANED, 0);
+    md_feature_operations_clear(&ops);
+    md_mcp_server_destroy(s);
+    clear(&f);
+}
+
+static const cJSON *shell_row(MdHostAccess *access, cJSON **status)
+{
+    *status = cJSON_CreateObject();
+    access->feature_snapshot(access->feature_data, *status);
+    const cJSON *row;
+    cJSON_ArrayForEach(row, get(*status, "feature_status"))
+        if (!strcmp(str(row, "feature"), "shell")) return row;
+    abort();
+}
+
+static int shell_operations(MdHostAccess *access)
+{
+    cJSON *status;
+    const cJSON *row = shell_row(access, &status);
+    int count = cJSON_GetArraySize(get(row, "operations"));
+    cJSON_Delete(status);
+    return count;
+}
+
+static void test_local_stop(void)
+{
+    Fake f = {0};
+    init(&f);
+    MdHostAccess access;
+    MD_CHECK(md_host_access_init(&access) == 0);
+    host_services_bind_status(&f.services, &access);
+    cJSON *status;
+    const cJSON *row = shell_row(&access, &status);
+    MD_CHECK(!strcmp(str(row, "state"), "disabled") && cJSON_IsFalse(get(row, "armed")));
+    cJSON_Delete(status);
+    MD_CHECK(host_pty_register(f.pty, &launcher, &f));
+    row = shell_row(&access, &status);
+    MD_CHECK(!strcmp(str(row, "state"), "ready") && cJSON_IsTrue(get(row, "armed")));
+    cJSON_Delete(status);
+
+    MdFeatureOperations ops = {0};
+    Wire wire = {0};
+    MD_CHECK(viewer(&f, &ops, &wire, MD_FEATURE_START, 1, 0, 0, "{}") == MD_FEATURE_DISPATCH);
+    WAIT(&f, atomic_load(&f.gen) == 1);
+    notify(&f, 1, HOST_PTY_SPAWNED, 0);
+    MdMcpContextConfig cfg = {.enabled = MD_FEATURE_SHELL, .stdio = MD_FEATURE_SHELL,
+        .providers = &host_pty_mcp_providers, .provider_context = f.pty};
+    MdMcpServer *s = md_mcp_server_create(&(MdMcpServerConfig){.contextual = &cfg, .write_fn = capture});
+    MD_CHECK(s && !host_pty_register_tools(s, f.pty));
+    host_services_set_mcp(&f.services, md_mcp_server_context(s));
+    md_test_mcp_handshake(s);
+    MdMcpCaller own = {.caps = MD_CAP_AGENT, .connection = 1, .provenance = MD_MCP_STDIO};
+    check(call(s, own, "open", "{}"), "state", "pending");
+    WAIT(&f, atomic_load(&f.gen) == 2);
+    notify(&f, 2, HOST_PTY_SPAWNED, 0);
+
+    row = shell_row(&access, &status);
+    MD_CHECK(!strcmp(str(row, "state"), "active"));
+    const cJSON *activity = get(row, "operations");
+    MD_CHECK(cJSON_GetArraySize(activity) == 2);
+    const cJSON *viewer_op = cJSON_GetArrayItem(activity, 0), *mcp_op = cJSON_GetArrayItem(activity, 1);
+    MD_CHECK(!strcmp(str(viewer_op, "transport"), "stream") && !strcmp(str(viewer_op, "owner_class"), "viewer"));
+    MD_CHECK(!strcmp(str(mcp_op, "transport"), "stdio") && !strcmp(str(mcp_op, "owner_class"), "local"));
+    MD_CHECK(!strcmp(str(viewer_op, "direction"), "bidirectional") &&
+             !strcmp(str(mcp_op, "direction"), "bidirectional"));
+    uint64_t id = strtoull(str(viewer_op, "operation_id"), NULL, 10);
+    MD_CHECK(id != 0);
+    cJSON_Delete(status);
+
+    MD_CHECK(!access.feature_stop(access.feature_data, MD_FEATURE_SHELL, id));
+    WAIT(&f, atomic_load(&f.stop) == 1);
+    MD_CHECK(host_pty_ready(f.pty) && shell_operations(&access) == 2);
+    notify(&f, 1, HOST_PTY_EXITED, 0);
+    notify(&f, 1, HOST_PTY_CLEANED, 0);
+    WAIT(&f, atomic_load(&f.released) == 1);
+    host_pty_stream_pump(f.pty, 3, &ops, send_wire, &wire);
+    MD_CHECK(!strcmp(wire.code, "cancelled") && shell_operations(&access) == 2);
+    host_pty_stream_terminal_dequeued(f.pty, 3, &ops, 1);
+    MD_CHECK(shell_operations(&access) == 1);
+    const char *error = access.feature_stop(access.feature_data, MD_FEATURE_SHELL, id);
+    MD_CHECK(error && !strcmp(error, "not_found"));
+
+    MD_CHECK(!access.feature_stop(access.feature_data, MD_FEATURE_SHELL, 0));
+    WAIT(&f, atomic_load(&f.stop) == 2);
+    MD_CHECK(!host_pty_ready(f.pty));
+    check(call(s, own, "open", "{}"), "code", "denied");
+    notify(&f, 2, HOST_PTY_EXITED, 0);
+    notify(&f, 2, HOST_PTY_CLEANED, 0);
+    WAIT(&f, !shell_operations(&access));
+    host_services_status_arm(&f.services, MD_FEATURE_SHELL); /* cannot re-arm locally stopped shell */
+    row = shell_row(&access, &status);
+    MD_CHECK(!strcmp(str(row, "state"), "disabled") && cJSON_IsFalse(get(row, "armed")));
+    cJSON_Delete(status);
+    host_services_set_mcp(&f.services, NULL);
+    md_mcp_server_destroy(s);
+    md_feature_operations_clear(&ops);
+    clear(&f);
+    md_host_access_destroy(&access);
+}
+
+int main(void)
+{
+    test_mcp();
+    test_stream();
+    test_limits();
+    test_cohost();
+    test_local_stop();
+    return md_test_report();
+}

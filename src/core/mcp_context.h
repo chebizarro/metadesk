@@ -31,12 +31,20 @@ typedef struct {
     uint32_t required_caps, required_feature; /* bound by contextual dispatch */
 } MdMcpCaller;
 
-/* Borrowed by the bridge. These callbacks must only read a projection,
- * never wait on a backend. Publish reductions in order via project(). */
 typedef struct MdMcpOutcome MdMcpOutcome;
+typedef uint32_t (*MdMcpLiveFeatures)(const char *pubkey, uint32_t required_caps, void *data);
 
+/* Borrowed by the bridge. Never wait on a backend from these callbacks.
+ * Readiness reads a projection; publish reductions in order via project(). */
 typedef struct {
     uint32_t (*ready)(void *host);
+    /* Ordered with contextual commits. A NULL owner selects the whole
+     * context; a non-NULL lookup selects live owners whose grant was lost.
+     * Mirrors partial revocations for service-owned handles after lease
+     * retirement. Whole-host shutdown is owned by the host lifecycle.
+     * Called with the context lock held: do not re-enter it. */
+    void (*revoke)(void *host, MdMcpContext *ctx, const MdMcpCaller *owner,
+                   uint32_t features, MdMcpLiveFeatures lookup, void *data);
     /* Optional final publication fence, called under the context lock. It
      * must not re-enter MCP or take a lock held by a context publisher. */
     uint32_t (*commit_ready)(void *host);
@@ -49,7 +57,6 @@ typedef struct {
     MdMcpOutcome (*screenshot_start)(void *host, const MdMcpCaller *caller,
                                     const uint32_t region[4], uint64_t geometry);
 } MdMcpHostProviders;
-typedef uint32_t (*MdMcpLiveFeatures)(const char *pubkey, uint32_t required_caps, void *data);
 
 typedef struct {
     uint32_t enabled, stdio; /* resolved by policy loader (absent stdio = enabled) */
@@ -76,6 +83,14 @@ struct MdMcpOutcome {
     char handle[33];
     MdMcpBlob *blob; /* held reference, released by the reply */
     uint64_t operation;
+    /* Optional bounded snapshot, encoded by the transport outside dispatch. */
+    void *payload;
+    cJSON *(*metadata)(const void *payload);
+    /* Optional nonblocking service-generation fence. When present, delivery
+     * rechecks current authority and this fence, not the original projection.
+     * The service must invalidate it at the ordered revocation boundary. */
+    bool (*payload_valid)(const void *payload);
+    void (*free_payload)(void *payload);
 };
 
 typedef struct {
@@ -83,6 +98,7 @@ typedef struct {
     MdMcpOutcome outcome;
     MdMcpCaller caller;
     unsigned dispatch_slot;
+    bool large_build; /* set before reserve for deferred large results */
 } MdMcpReply;
 
 #define MD_MCP_REPLY_MAX (8u * 1024 * 1024)
@@ -105,6 +121,13 @@ void md_mcp_caller_disconnect(const MdMcpCaller *caller);
 void md_mcp_context_project(MdMcpContext *ctx, MdMcpLiveFeatures lookup, void *data);
 /* Backend reductions and local stops. Re-arming affects new leases only. */
 void md_mcp_context_invalidate(MdMcpContext *ctx, uint32_t features);
+/* Commit a bounded service mutation against an already refreshed caller.
+ * Callback must not wait for backend events or re-enter this context. */
+MdMcpOutcome md_mcp_caller_commit(const MdMcpCaller *caller, const cJSON *args,
+    void *data, MdMcpOutcome (*commit)(const MdMcpCaller *, const cJSON *, void *));
+MdMcpCode md_mcp_base64_size(const char *text, size_t limit, size_t *raw);
+const char *md_mcp_code_name(MdMcpCode code);
+const char *md_mcp_code_message(MdMcpCode code);
 bool md_mcp_context_invalidate_operation(MdMcpContext *ctx, uint32_t feature, uint64_t id);
 
 /* Exact object validation. Optional keys may be absent. Types and operation-

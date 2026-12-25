@@ -278,6 +278,22 @@ static void test_dispatch_limits(void)
     MD_CHECK(md_mcp_reply_reserve(&extra, &caller));
     md_mcp_reply_clear(&extra);
     for (size_t i = 1; i < 16; ++i) md_mcp_reply_clear(&slots[i]);
+    for (unsigned i = 0; i < 4; ++i) {
+        caller.connection = i + 1;
+        slots[i].large_build = true;
+        MD_CHECK(md_mcp_reply_reserve(&slots[i], &caller));
+    }
+    caller.connection = 5;
+    extra.large_build = true;
+    MD_CHECK(!md_mcp_reply_reserve(&extra, &caller));
+    extra.large_build = false;
+    MD_CHECK(md_mcp_reply_reserve(&extra, &caller));
+    md_mcp_reply_clear(&extra);
+    md_mcp_reply_clear(&slots[0]);
+    extra.large_build = true;
+    MD_CHECK(md_mcp_reply_reserve(&extra, &caller));
+    md_mcp_reply_clear(&extra);
+    for (unsigned i = 1; i < 4; ++i) md_mcp_reply_clear(&slots[i]);
     md_mcp_context_destroy(ctx);
 }
 

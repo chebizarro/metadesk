@@ -77,12 +77,14 @@ static HostScreenshotStatus write_png(png_structp png, png_infop info,
 }
 
 HostScreenshotStatus host_screenshot_encode(HostCaptureFrame *snapshot,
-    const MdCaptureRegion *region, bool (*cancelled)(void *), void *cancel_data,
+    const MdCaptureRegion *region, uint8_t *rgb, bool (*cancelled)(void *), void *cancel_data,
     HostScreenshot *out) {
     if (out) *out = (HostScreenshot){0};
-    if (!snapshot) return HOST_SCREENSHOT_INVALID;
+    if (!snapshot) {
+        free(rgb);
+        return HOST_SCREENSHOT_INVALID;
+    }
     MdFrame frame = snapshot->frame;
-    uint8_t *rgb = NULL;
     MdCaptureCropResult crop = MD_CAPTURE_CROP_INVALID;
     if (out) {
         *out = (HostScreenshot){
@@ -92,8 +94,9 @@ HostScreenshotStatus host_screenshot_encode(HostCaptureFrame *snapshot,
             .capture_ns = frame.timestamp_ns, .frame_seq = frame.seq,
         };
         if (!cancelled || !cancelled(cancel_data))
-            crop = md_capture_crop_checked(&frame, &out->region, &rgb);
+            crop = rgb ? MD_CAPTURE_CROP_OK : md_capture_crop_checked(&frame, &out->region, &rgb);
         else {
+            free(rgb);
             free(frame.data);
             *snapshot = (HostCaptureFrame){0};
             return HOST_SCREENSHOT_CANCELLED;
@@ -101,6 +104,7 @@ HostScreenshotStatus host_screenshot_encode(HostCaptureFrame *snapshot,
     }
     free(frame.data);
     *snapshot = (HostCaptureFrame){0};
+    if (crop != MD_CAPTURE_CROP_OK) free(rgb);
     switch (crop) {
     case MD_CAPTURE_CROP_OK: break;
     case MD_CAPTURE_CROP_UNSUPPORTED: return HOST_SCREENSHOT_UNSUPPORTED;

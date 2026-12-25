@@ -137,9 +137,11 @@ class Proc:
         return rc, time.monotonic() - start
 
 
-def sign(crypto, env, tags, created_at):
+def sign(crypto, env, tags, created_at, *, feature_writer=False):
     event = {"kind": 30000, "pubkey": HOST_PK, "created_at": created_at,
              "tags": [["d", "metadesk-allowlist"]], "content": ""}
+    if feature_writer:
+        event["tags"].append(["metadesk-acl", "features-v1"])
     cipher = subprocess.run([crypto, "host"], input=json.dumps(
         {"method": "nip44_encrypt", "params": {"peer_pub": HOST_PK, "plaintext": json.dumps(tags)}}),
         env=env, capture_output=True, text=True, timeout=15, check=True)
@@ -301,7 +303,7 @@ def main():
             now = int(time.time())
             relay.events = {}
             initial = grants("v1:agent") + [["metadesk-features", CLIENT_PK, "v1:screenshot"]]
-            first = sign(crypto, env, initial, now)
+            first = sign(crypto, env, initial, now, feature_writer=True)
             relay.events = {first["id"]: first}
 
             url_relay = f"ws://127.0.0.1:{relay.server_address[1]}"
@@ -400,11 +402,14 @@ def main():
             agent.expect_err("notification stream ended (HTTP 200)")
             call(agent, 5, "echo", {"text": "after revoke"})
             expect_401(agent, 5)
-            publish(relay, sign(crypto, env, grants("v1:video,agent"), now + 2))
+            # Old writer re-grants the base scope but preserves the opaque feature record.
+            publish(relay, sign(crypto, env, grants("v1:video,agent") + initial[-1:], now + 2))
             hostp.expect_err("host allowlist updated (v3): 2 member(s), 1 with agent")
             call(agent, 6, "echo", {"text": "regranted"})
             reply = json.loads(agent.line())
             assert reply["id"] == 6 and reply["result"]["content"][0]["text"] == "regranted", reply
+            if screenshot:
+                assert tool_names(agent, 8) == ["echo", "notify"]
             expect_refused(agent, 7, "act")
             agent.expect_err("notification stream open")
             print("PASS: revocation closes the SSE stream at once; re-grant applies live")

@@ -72,6 +72,11 @@ void host_audio_attach_mcp(HostAudio *, struct MdMcpContext *);
  * must stop acquisition on zero demand or generation invalidation. Neither
  * remote admission nor this core opens/reopens an OS source. */
 HostAudio *host_audio_arm(HostServices *, const char *selected_endpoint, uint64_t *generation);
+/* For an independent system-audio endpoint, not tied to a display source.
+ * notify runs under the audio mutex: signal only, never wait or call back.
+ * destroy quiesces the native owner after notify has been detached. */
+HostAudio *host_audio_arm_independent(HostServices *, uint64_t *generation,
+                                     void (*notify)(void *), void (*destroy)(void *), void *);
 uint32_t host_audio_demand(HostAudio *, uint64_t generation);
 /* Copies before returning; never waits for codec, sink, or OS I/O. Deliver
  * backend silence as zero PCM. Split larger buffers with adjusted timestamps.
@@ -80,6 +85,11 @@ uint32_t host_audio_demand(HostAudio *, uint64_t generation);
 bool host_audio_push(HostAudio *, uint64_t generation, const HostAudioPcm *);
 /* Terminal source loss/revoke. This generation cannot be re-armed remotely. */
 void host_audio_source_lost(HostAudio *, uint64_t generation);
+
+#ifdef __APPLE__
+#include "capture_sck_audio.h"
+bool host_audio_prepare_sck(HostServices *, MdSckAudioSource *);
+#endif
 
 /* Pass only trusted owner and effective grants. Adapters own deadlines and
  * must cancel on loss of grant, owner eviction or disconnect; take rechecks

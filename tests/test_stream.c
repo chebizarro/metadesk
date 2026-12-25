@@ -767,6 +767,7 @@ static int test_feature_queue(void) {
     credit.position++;
     REQUIRE(md_feature_queue_push(&q, &credit, MD_FEATURE_HOST, 0, MD_SEND_PROGRESS, now));
     REQUIRE(q.count == 3);
+    REQUIRE(md_feature_queue_reserve(&q, state.operation_id));
     REQUIRE(md_feature_queue_push(&q, &state, MD_FEATURE_HOST, 0, MD_SEND_TERMINAL, now));
     REQUIRE(!md_feature_queue_push(&q, &state, MD_FEATURE_HOST, 0, MD_SEND_PROGRESS, now));
     p = md_send_queue_pop(&q); REQUIRE(p.ordered && !p.terminal); free(p.data);
@@ -792,6 +793,28 @@ static int test_feature_queue(void) {
     REQUIRE(at == now + 31250000);
     REQUIRE(md_feature_queue_take(&q, false, &files, at, &p, &at));
     REQUIRE(p.feature.operation_id == 3); free(p.data);
+    REQUIRE(!q.count && !q.bytes);
+    /* The viewer can cancel every admitted START without overtaking it,
+     * even if cancelled operations have not drained yet. */
+    for (uint64_t id = 1; id <= MD_FEATURE_ACTIVE_MAX; id++) {
+        MdFeatureFrame start = state;
+        start.operation_id = id;
+        start.kind = MD_FEATURE_START;
+        REQUIRE(md_feature_queue_reserve(&q, id));
+        REQUIRE(md_feature_queue_push(&q, &start, MD_FEATURE_VIEWER, 0, MD_SEND_ORDERED, now));
+        MdFeatureFrame cancel = {.feature = start.feature, .kind = MD_FEATURE_CANCEL,
+            .operation_id = id};
+        REQUIRE(md_feature_queue_push(&q, &cancel, MD_FEATURE_VIEWER, 0, MD_SEND_TERMINAL, now));
+    }
+    REQUIRE(!md_feature_queue_reserve(&q, MD_FEATURE_ACTIVE_MAX + 1));
+    bool started[MD_FEATURE_ACTIVE_MAX + 1] = {0};
+    for (unsigned i = 0; i < 2 * MD_FEATURE_ACTIVE_MAX; i++) {
+        REQUIRE(md_feature_queue_take(&q, false, &files, now, &p, &at));
+        REQUIRE(p.feature.operation_id && p.feature.operation_id <= MD_FEATURE_ACTIVE_MAX);
+        REQUIRE(started[p.feature.operation_id] == p.terminal);
+        started[p.feature.operation_id] = true;
+        free(p.data);
+    }
     REQUIRE(!q.count && !q.bytes);
     return 0;
 }

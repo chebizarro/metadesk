@@ -1,5 +1,6 @@
 #include "capture_owner.h"
 #include "input.h"
+#include "md_time.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -16,8 +17,19 @@ typedef struct {
     bool valid;
 } CaptureSource;
 
+typedef struct {
+    MdCaptureRegion region;
+    uint64_t generation;
+    HostCaptureFrame frame;
+    uint8_t *rgb;
+    HostCaptureSnapshotStatus status;
+    bool prepared, done;
+} NativeCrop;
+
 struct HostCaptureOwner {
     pthread_mutex_t mu; /* snapshot readers vs. the lifecycle thread */
+    pthread_cond_t crop_ready;
+    NativeCrop *crop; /* one waiter, registered under mu */
     CaptureSource source;
     uint64_t generation;
     atomic_uint_fast64_t published_generation;
@@ -41,6 +53,7 @@ static void invalidate(HostCaptureOwner *owner) {
         owner->source.valid = false;
         advance_generation(owner);
     }
+    pthread_cond_broadcast(&owner->crop_ready);
     pthread_mutex_unlock(&owner->mu);
 }
 
@@ -48,6 +61,11 @@ HostCaptureOwner *host_capture_owner_create(const MdCaptureConfig *config) {
     HostCaptureOwner *owner = calloc(1, sizeof(*owner));
     if (!owner) return NULL;
     if (pthread_mutex_init(&owner->mu, NULL) != 0) {
+        free(owner);
+        return NULL;
+    }
+    if (md_cond_init_monotonic(&owner->crop_ready) != 0) {
+        pthread_mutex_destroy(&owner->mu);
         free(owner);
         return NULL;
     }
@@ -83,6 +101,7 @@ void host_capture_owner_fence(HostCaptureOwner *owner) {
     owner->fenced = true;
     atomic_store(&owner->published_generation, 0);
     advance_generation(owner);
+    pthread_cond_broadcast(&owner->crop_ready);
     pthread_mutex_unlock(&owner->mu);
 }
 
@@ -97,6 +116,7 @@ void host_capture_owner_destroy(HostCaptureOwner *owner) {
     md_capture_destroy(owner->source.capture);
     free(owner->source.frame.data);
     free(owner->source.output);
+    pthread_cond_destroy(&owner->crop_ready);
     pthread_mutex_destroy(&owner->mu);
     free(owner);
 }
@@ -187,8 +207,26 @@ static void copy_packed(MdFrame *dst, const MdFrame *src, uint8_t *data) {
     dst->data_size = (size_t)stride * src->height;
 }
 
+/* Capture worker only, with mu held and the native mapping still borrowed. */
+static bool prepare_crop(HostCaptureOwner *owner, const MdFrame *native) {
+    NativeCrop *crop = owner->crop;
+    if (!crop || crop->done) return false;
+    if (crop->generation != owner->generation) {
+        crop->status = HOST_CAPTURE_SNAPSHOT_STALE;
+    } else {
+        crop->frame = frame_view(owner);
+        crop->frame.frame.data = NULL;
+        MdCaptureCropResult rc = md_capture_crop_checked(native, &crop->region, &crop->rgb);
+        crop->status = rc == MD_CAPTURE_CROP_OK ? HOST_CAPTURE_SNAPSHOT_OK :
+            HOST_CAPTURE_SNAPSHOT_UNAVAILABLE;
+    }
+    crop->prepared = true;
+    return true;
+}
+
 static bool cache_frame(HostCaptureOwner *owner, const MdFrame *frame,
-                        const MdCaptureRect *rect, HostCaptureFrame *out) {
+                        const MdCaptureRect *rect, HostCaptureFrame *out,
+                        bool *crop_prepared) {
     if (frame->buf_type != MD_BUF_CPU || !frame->data || !frame->data_size)
         return false;
     size_t size = frame->data_size;
@@ -230,6 +268,7 @@ static bool cache_frame(HostCaptureOwner *owner, const MdFrame *frame,
     source->valid = true;
     atomic_store(&owner->published_generation, owner->generation);
     *out = frame_view(owner);
+    *crop_prepared = prepare_crop(owner, frame);
     pthread_mutex_unlock(&owner->mu);
     return true;
 }
@@ -249,15 +288,25 @@ static int acquire_frame(HostCaptureOwner *owner, uint32_t timeout_ms,
         return rc;
     }
 
+    bool crop_prepared = false;
     MdCaptureRect rect = {0};
     md_capture_get_output_rect(cap, &rect);
     if ((first && !owner->bounded && (native.width < MD_INPUT_MIN_SCREEN_DIMENSION ||
                    native.height < MD_INPUT_MIN_SCREEN_DIMENSION)) ||
-        !cache_frame(owner, &native, &rect, out)) {
+        !cache_frame(owner, &native, &rect, out, &crop_prepared)) {
         invalidate(owner);
         rc = HOST_CAPTURE_UNUSABLE_FRAME;
     }
     md_capture_release_frame(cap, &native);
+    if (crop_prepared) {
+        pthread_mutex_lock(&owner->mu);
+        /* A timed-out waiter may have been replaced during release. */
+        if (owner->crop && owner->crop->prepared) {
+            owner->crop->done = true;
+            pthread_cond_signal(&owner->crop_ready);
+        }
+        pthread_mutex_unlock(&owner->mu);
+    }
     return rc;
 }
 
@@ -311,8 +360,37 @@ bool host_capture_owner_snapshot(HostCaptureOwner *owner, uint64_t expected_gene
     return ok;
 }
 
+/* Wait for the worker's next native frame. Damage-idle does not make the
+ * previous native mapping safe to use. Bound the wait even when no frame
+ * arrives or the caller is draining before the capture thread stops. */
+static HostCaptureSnapshotStatus wait_for_crop(HostCaptureOwner *owner,
+    uint64_t generation, const MdCaptureRegion *region, HostCaptureFrame *out,
+    uint8_t **rgb) {
+    if (owner->crop) return HOST_CAPTURE_SNAPSHOT_UNAVAILABLE;
+    NativeCrop crop = { .region = *region, .generation = generation };
+    uint64_t deadline = md_monotonic_ns() + UINT64_C(1000000000);
+    owner->crop = &crop;
+    while (!crop.done && atomic_load(&owner->published_generation) == generation) {
+        if (md_cond_timedwait_until(&owner->crop_ready, &owner->mu, deadline)) break;
+    }
+    owner->crop = NULL;
+    uint64_t current = atomic_load(&owner->published_generation);
+    HostCaptureSnapshotStatus status = !current || source_revoked(&owner->source) ?
+        HOST_CAPTURE_SNAPSHOT_LOST : current != generation ? HOST_CAPTURE_SNAPSHOT_STALE :
+        crop.done ? crop.status : HOST_CAPTURE_SNAPSHOT_UNAVAILABLE;
+    if (status == HOST_CAPTURE_SNAPSHOT_OK) {
+        *out = crop.frame;
+        *rgb = crop.rgb;
+    } else {
+        free(crop.rgb);
+    }
+    return status;
+}
+
 HostCaptureSnapshotStatus host_capture_owner_screenshot(HostCaptureOwner *owner,
-    uint64_t expected_generation, HostCaptureFrame *out) {
+    uint64_t expected_generation, const MdCaptureRegion *region,
+    HostCaptureFrame *out, uint8_t **rgb) {
+    *rgb = NULL;
     pthread_mutex_lock(&owner->mu);
     HostCaptureSnapshotStatus status = HOST_CAPTURE_SNAPSHOT_LOST;
     if (!owner->fenced && atomic_load(&owner->published_generation) &&
@@ -323,7 +401,13 @@ HostCaptureSnapshotStatus host_capture_owner_screenshot(HostCaptureOwner *owner,
         } else if (oversized(&snapshot.frame)) {
             snapshot.frame.data = NULL;
             *out = snapshot;
-            status = HOST_CAPTURE_SNAPSHOT_TOO_LARGE;
+            MdCaptureCropResult bounds = region ?
+                md_capture_crop_bounds(&snapshot.frame, region) : MD_CAPTURE_CROP_TOO_LARGE;
+            if (bounds == MD_CAPTURE_CROP_OK)
+                status = wait_for_crop(owner, snapshot.generation, region, out, rgb);
+            else
+                status = bounds == MD_CAPTURE_CROP_TOO_LARGE ?
+                    HOST_CAPTURE_SNAPSHOT_TOO_LARGE : HOST_CAPTURE_SNAPSHOT_INVALID;
         } else {
             status = HOST_CAPTURE_SNAPSHOT_UNAVAILABLE;
             if (packed(&snapshot.frame)) {
@@ -355,6 +439,7 @@ void host_capture_owner_swap_source(HostCaptureOwner *owner, HostCaptureOwner *c
     advance_generation(owner);
     atomic_store(&owner->published_generation,
         !owner->fenced && owner->source.valid ? owner->generation : 0);
+    pthread_cond_broadcast(&owner->crop_ready);
     pthread_mutex_unlock(&owner->mu);
 }
 

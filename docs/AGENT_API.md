@@ -294,3 +294,22 @@ Qt, Chromium and Electron were not runtime-tested in this release round.
 | **Full tree** | GTK4, Qt, Electron, browsers, most native apps | A11y tree only |
 | **Partial tree** | Some Java apps, legacy toolkits | Use available nodes; optionally collect a screenshot with a separate grant |
 | **No tree** | Games, custom GPU UIs | No accessibility tree; separately authorized screenshots may still work |
+
+### macOS system audio recording
+
+ScreenCaptureKit system audio requires macOS 13 or later and a build with host
+audio enabled. To opt in locally, enable `audio-record` in the capability
+policy and set `audio_source` to `"system"`. Callers still need the effective
+`audio-record` grant. Audio comes from the system mix (excluding the host's
+own process), not from a microphone; selecting a display is **not** an audio
+isolation boundary. The host does not transcribe audio.
+
+Grant Screen Recording (called **Screen & System Audio Recording** on newer
+macOS versions) to the installed host's actual TCC identity before launch.
+Check the signed executable/bundle in the launch context used in production:
+approval for a terminal, Manager, developer build or test binary does not
+establish approval for the installed host. Restart the host after assigning
+permission. The audio backend checks prior authorization without requesting
+it; MCP does not prompt or re-arm capture remotely. `--no-capture` disables
+this source. An audio-only failure withdraws audio readiness without
+requiring the video stream to restart.

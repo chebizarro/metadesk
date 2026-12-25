@@ -59,7 +59,8 @@ bool md_feature_data(MdFeatureFlow *flow, bool audio, uint64_t position, size_t 
 typedef struct {
     uint64_t id;
     MdWireFeature feature;
-    bool opened;
+    bool opened, terminal_queued;
+    unsigned service_error; /* adapter's pending terminal error, if any */
     uint64_t local_activity; /* host-local status ID, not a wire field */
     MdFeatureFlow flow[2];
 } MdFeatureOperation;

@@ -2475,12 +2475,25 @@ static void test_feature_state_flood(void) {
     }
     MD_CHECK(dropped && ctx.writer.control.count == HOST_CONTROL_PACKETS &&
         ctx.writer.video.count == HOST_VIDEO_PACKETS && md_stream_is_connected(p.host));
-    /* An admitted operation still has terminal room at feature saturation. */
-    state.operation_id = 1001;
-    MD_CHECK(host_enqueue_feature(&ctx, &state, ctx.control_epoch, MD_SEND_TERMINAL));
+    /* Reserve all admitted operations, then flood the independent refusal slot. */
+    const uint64_t first = 1001, refusal = first + MD_FEATURE_ACTIVE_MAX;
+    for (uint64_t id = first; id < refusal; id++)
+        MD_CHECK(md_feature_queue_reserve(&ctx.writer.feature, id));
+    for (uint64_t id = refusal; id < refusal + 1000; id++) {
+        state.operation_id = id;
+        MD_CHECK(host_enqueue_feature(&ctx, &state, ctx.control_epoch, MD_SEND_REFUSAL) ==
+                 (id == refusal));
+    }
+    for (uint64_t id = first; id < refusal; id++) {
+        state.operation_id = id;
+        MD_CHECK(host_enqueue_feature(&ctx, &state, ctx.control_epoch, MD_SEND_TERMINAL));
+    }
+    /* Retired operations still own their capacity until the writer drains them. */
+    MD_CHECK(!md_feature_queue_reserve(&ctx.writer.feature, refusal + 1000));
     unsigned features = ctx.writer.feature.count;
     pthread_mutex_unlock(&ctx.client_mu);
 
+    unsigned seen[MD_FEATURE_ACTIVE_MAX + 1] = {0};
     unsigned total = HOST_CONTROL_PACKETS + HOST_VIDEO_PACKETS + features;
     for (unsigned i = 0; i < total; i++) {
         MdPacketHeader h;
@@ -2494,10 +2507,22 @@ static void test_feature_state_flood(void) {
             unsigned j = i - HOST_CONTROL_PACKETS;
             if (j < 2 * HOST_VIDEO_PACKETS && j % 2) {
                 MD_CHECK(h.type == MD_PKT_VIDEO_FRAME && h.payload_len == 1 && data && *data == j / 2);
-            } else MD_CHECK(h.type == MD_PKT_FEATURE && h.payload_len == MD_FEATURE_HEADER_SIZE + sizeof(body));
+            } else {
+                MdFeatureFrame reply;
+                MD_CHECK(h.type == MD_PKT_FEATURE && h.payload_len == MD_FEATURE_HEADER_SIZE + sizeof(body));
+                if (md_feature_decode(&reply, data, h.payload_len)) {
+                    if (reply.operation_id >= first && reply.operation_id <= refusal)
+                        seen[reply.operation_id - first]++;
+                    if (!j) MD_CHECK(reply.operation_id == refusal);
+                } else MD_CHECK(false);
+            }
         }
         free(data);
     }
+    for (unsigned i = 0; i <= MD_FEATURE_ACTIVE_MAX; i++) MD_CHECK(seen[i] == 1);
+    pthread_mutex_lock(&ctx.client_mu);
+    MD_CHECK(md_feature_queue_reserve(&ctx.writer.feature, refusal + 1000));
+    pthread_mutex_unlock(&ctx.client_mu);
     MD_CHECK(md_stream_is_connected(p.host));
     host_stop_writer(&ctx, p.host);
     pthread_mutex_destroy(&ctx.client_mu);
@@ -2677,6 +2702,50 @@ static void test_feature_dispatch(void) {
     host_stop_writer(&ctx, p.host);
     pthread_mutex_destroy(&ctx.client_mu);
     destroy_pair(p);
+}
+
+static void test_shell_stop_reclaims_queued_terminal(void) {
+    const MdCapabilityPolicy policy = {.enabled = MD_FEATURE_SHELL};
+    HostServices services;
+    MdHostAccess access;
+    MD_CHECK(host_services_init(&services, &policy));
+    MD_CHECK(!md_host_access_init(&access));
+    host_services_bind_status(&services, &access);
+    HostCtx ctx = {.services = &services};
+    MD_CHECK(!pthread_mutex_init(&ctx.client_mu, NULL));
+    ctx.writer.feature = (MdSendQueue){.slots = ctx.writer.feature_slots,
+        .capacity = MD_FEATURE_QUEUE_SLOTS};
+    services.stream_data = &ctx;
+    services.stream_stop = host_stop_stream_feature;
+
+    MdSendQueue *q = &ctx.writer.feature;
+    MdFeatureOperation *op = &ctx.feature_ops.active[0];
+    *op = (MdFeatureOperation){.id = 1, .feature = MD_WIRE_SHELL, .terminal_queued = true};
+    for (uint64_t id = 1; id <= MD_FEATURE_ACTIVE_MAX; ++id)
+        MD_CHECK(md_feature_queue_reserve(q, id));
+    uint8_t *reserved = q->terminals[0].data;
+    const uint8_t data[] = {42}, eof[] = "{\"state\":\"closed\",\"eof\":true}";
+    MdFeatureFrame tail = {.feature = MD_WIRE_SHELL, .kind = MD_FEATURE_DATA, .operation_id = 1,
+        .body = data, .body_len = sizeof(data)};
+    MdFeatureFrame state = {.feature = MD_WIRE_SHELL, .kind = MD_FEATURE_STATE, .operation_id = 1,
+        .body = eof, .body_len = sizeof(eof)-1};
+    MD_CHECK(md_feature_queue_push(q, &tail, MD_FEATURE_HOST, 0, MD_SEND_ORDERED, 0));
+    MD_CHECK(md_feature_queue_push(q, &state, MD_FEATURE_HOST, 0, MD_SEND_TERMINAL, 0));
+    MD_CHECK(!md_feature_queue_reserve(q, MD_FEATURE_ACTIVE_MAX + 1));
+
+    MD_CHECK(!access.feature_stop(access.feature_data, MD_FEATURE_SHELL, 0));
+    MD_CHECK(atomic_load(&services.disarmed) & MD_FEATURE_SHELL);
+    MD_CHECK(q->count == 0 && op->id == 1 && !op->terminal_queued && op->service_error == MD_MCP_CANCELLED);
+    const uint8_t cancelled[] = "{\"state\":\"failed\",\"code\":\"cancelled\"}";
+    state.body = cancelled;
+    state.body_len = sizeof(cancelled)-1;
+    MD_CHECK(md_feature_queue_push(q, &state, MD_FEATURE_HOST, 0, MD_SEND_TERMINAL, 0));
+    MD_CHECK(q->count == 1 && q->slots[q->head].data == reserved);
+    host_clear_features(&ctx);
+    md_send_queue_clear(q);
+    pthread_mutex_destroy(&ctx.client_mu);
+    host_services_destroy(&services);
+    md_host_access_destroy(&access);
 }
 
 #ifdef MD_HAVE_SCREENSHOT
@@ -3290,6 +3359,7 @@ int main(int argc, char **argv) {
     test_feature_projection();
     test_legacy_feature_stream();
     test_feature_dispatch();
+    test_shell_stop_reclaims_queued_terminal();
 #ifdef MD_HAVE_SCREENSHOT
     test_screenshot_transfer();
     test_screenshot_local_stop();

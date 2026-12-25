@@ -18,6 +18,9 @@
 #ifdef MD_HAVE_HOST_AUDIO
 #include "host_audio.h"
 #include "mcp_audio.h"
+#ifdef MD_HAVE_AUDIO_PIPEWIRE
+#include "audio_pipewire.h"
+#endif
 #endif
 #include "instance_lock.h"
 #ifdef MD_HAVE_PORTAL_INPUT
@@ -50,6 +53,9 @@
 #include "session_log.h"
 #include "log.h"
 #include "host_mcp.h"
+#ifdef HAVE_HOST_PTY
+#include "host_pty.h"
+#endif
 #include "capture_sync.h"
 #include "md_time.h"
 #include "windows_ca.h"
@@ -288,6 +294,30 @@ static MdHostGrantUpdate host_grant_update(HostCtx *ctx) {
             .features = ctx->session->features}};
 }
 
+#ifdef HAVE_HOST_PTY
+static bool host_pty_send(void *, const MdFeatureFrame *, MdFeatureSendClass, bool);
+
+static void host_pty_changed(void *data) {
+    HostCtx *ctx = data;
+    pthread_mutex_lock(&ctx->client_mu);
+    if (ctx->writer.started) pthread_cond_signal(&ctx->writer.ready);
+    pthread_mutex_unlock(&ctx->client_mu);
+}
+
+/* client_mu held; retire stream IDs as well as terminating their processes. */
+static void host_pty_revoke_binding(HostCtx *ctx) {
+    host_pty_stream_revoke(ctx->services->pty.instance, ctx->control_epoch);
+    for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i) {
+        MdFeatureOperation *op = &ctx->feature_ops.active[i];
+        if (op->id && op->feature == MD_WIRE_SHELL) {
+            md_feature_queue_cancel(&ctx->writer.feature, op->id);
+            md_feature_queue_release(&ctx->writer.feature, op->id);
+            md_feature_retire(op);
+        }
+    }
+}
+#endif
+
 static void *host_write_packets(void *arg) {
     HostCtx *ctx = arg;
     HostWriter *w = &ctx->writer;
@@ -296,6 +326,9 @@ static void *host_write_packets(void *arg) {
     uint64_t sent_revision = 0;
     while (w->started && !w->close_pending && host_running() && md_stream_is_connected(client)) {
         MdHostGrantUpdate update = host_grant_update(ctx);
+#ifdef HAVE_HOST_PTY
+        if (!(update.grants.features & MD_FEATURE_SHELL)) host_pty_revoke_binding(ctx);
+#endif
         if (!update.grants.granted || update.grants.revision != sent_revision) {
             uint32_t seq = ctx->pkt_seq++;
             pthread_mutex_unlock(&ctx->client_mu);
@@ -319,6 +352,10 @@ static void *host_write_packets(void *arg) {
         if (w->control.count) pkt = md_send_queue_pop(&w->control);
         else {
             md_feature_queue_prune(&w->feature, update.grants.features, ctx->control_epoch);
+#ifdef HAVE_HOST_PTY
+            if (update.grants.features & MD_FEATURE_SHELL)
+                host_pty_stream_pump(ctx->services->pty.instance, ctx->control_epoch, &ctx->feature_ops, host_pty_send, ctx);
+#endif
             if (!md_feature_queue_take(&w->feature, w->video.count != 0, &w->files,
                                       md_monotonic_ns(), &pkt, &ready_ns)) {
                 if (w->video.count) pkt = md_send_queue_pop(&w->video);
@@ -329,9 +366,10 @@ static void *host_write_packets(void *arg) {
                 }
             }
         }
+        uint32_t feature = pkt.type == MD_PKT_FEATURE ? md_feature_grant(pkt.feature.feature) : 0;
         if (!host_send_permitted(ctx, pkt.required_caps, pkt.epoch) ||
-            (pkt.type == MD_PKT_FEATURE && !(host_grant_update(ctx).grants.features &
-                md_feature_grant(pkt.feature.feature)))) {
+            (feature && (!(host_grant_update(ctx).grants.features & feature) ||
+             (!pkt.terminal && ctx->services && (atomic_load(&ctx->services->disarmed) & feature))))) {
             free(pkt.data);
             continue;
         }
@@ -345,6 +383,11 @@ static void *host_write_packets(void *arg) {
             }
             ctx->screenshot.sent = pkt.feature.position + pkt.feature.body_len;
         }
+#endif
+#ifdef HAVE_HOST_PTY
+        if (feature == MD_FEATURE_SHELL && pkt.terminal)
+            host_pty_stream_terminal_dequeued(ctx->services->pty.instance, pkt.epoch,
+                                              &ctx->feature_ops, pkt.feature.operation_id);
 #endif
         uint8_t stamp[MD_FEATURE_HEADER_SIZE + 128];
         size_t stamp_len = 0;
@@ -467,6 +510,7 @@ static void host_retire_feature(HostCtx *ctx, MdFeatureOperation *op) {
     if (op->local_activity)
         host_services_op_finished(ctx->services,md_feature_grant(op->feature),op->local_activity,
                                   atomic_load(&ctx->services->generation));
+    md_feature_queue_release(&ctx->writer.feature, op->id);
     md_feature_retire(op);
 }
 
@@ -481,6 +525,9 @@ static void host_stop_writer(HostCtx *ctx, MdStream *client) {
     HostWriter *w = &ctx->writer;
     pthread_mutex_lock(&ctx->client_mu);
     if (ctx->client == client) {
+#ifdef HAVE_HOST_PTY
+        host_pty_revoke_binding(ctx);
+#endif
         ctx->client = NULL;
         ctx->control_epoch++;
         if (ctx->output_pending) {
@@ -1379,6 +1426,9 @@ static void *host_watch_connection_policy(void *data) {
             ctx->output_revision++;
             pthread_cond_broadcast(&ctx->capture_control_cv);
         }
+#ifdef HAVE_HOST_PTY
+        if (!(update.grants.features & MD_FEATURE_SHELL)) host_pty_revoke_binding(ctx);
+#endif
         if (ctx->writer.started) pthread_cond_signal(&ctx->writer.ready);
         pthread_mutex_unlock(&ctx->client_mu);
         if (!(update.grants.granted & MD_CAP_AGENT)) host_desktop_access(ctx, false);
@@ -1435,19 +1485,26 @@ static MdAgentTreeJob *host_send_initial_tree(HostCtx *ctx) {
 /* ── Handle incoming packets from client ─────────────────────── */
 
 typedef void (*HostFeatureHandler)(HostCtx *, const MdFeatureFrame *,
-                                  MdFeatureOperation *, const cJSON *);
-/* Only installed services register a handler. Authorization and availability
- * are independent: an authorized START still gets a terminal STATE. */
-/* Handlers are called with client_mu held and must not block. */
+                                  MdFeatureOperation *, const cJSON *, MdFeatureAdmission);
+/* Handlers run under client_mu and must not block. */
 #ifdef MD_HAVE_SCREENSHOT
-static void host_screenshot_feature(HostCtx *, const MdFeatureFrame *, MdFeatureOperation *, const cJSON *);
+static void host_screenshot_feature(HostCtx *, const MdFeatureFrame *, MdFeatureOperation *,
+                                    const cJSON *, MdFeatureAdmission);
+#endif
+#ifdef HAVE_HOST_PTY
+static void host_handle_pty(HostCtx *, const MdFeatureFrame *, MdFeatureOperation *,
+                            const cJSON *, MdFeatureAdmission);
 #endif
 #ifdef MD_HAVE_HOST_AUDIO
-static void host_audio_live_feature(HostCtx *, const MdFeatureFrame *, MdFeatureOperation *, const cJSON *);
+static void host_audio_live_feature(HostCtx *, const MdFeatureFrame *, MdFeatureOperation *,
+                                    const cJSON *, MdFeatureAdmission);
 #endif
 static const HostFeatureHandler host_feature_handlers[MD_WIRE_FEATURE_END] = {
 #ifdef MD_HAVE_SCREENSHOT
     [MD_WIRE_SCREENSHOT] = host_screenshot_feature,
+#endif
+#ifdef HAVE_HOST_PTY
+    [MD_WIRE_SHELL] = host_handle_pty,
 #endif
 #ifdef MD_HAVE_HOST_AUDIO
     [MD_WIRE_AUDIO_LIVE] = host_audio_live_feature,
@@ -1460,7 +1517,7 @@ static bool host_enqueue_feature(HostCtx *ctx, const MdFeatureFrame *frame, uint
                                  MdFeatureSendClass send_class) {
     HostWriter *w = &ctx->writer;
     uint32_t bit = md_feature_grant(frame->feature);
-    if (send_class != MD_SEND_TERMINAL && ctx->services &&
+    if (send_class != MD_SEND_TERMINAL && send_class != MD_SEND_REFUSAL && ctx->services &&
         (atomic_load(&ctx->services->disarmed) & bit)) return false;
     if (!w->started || w->close_pending || !ctx->client || epoch != ctx->control_epoch || !host_running() ||
         !(ctx->session->features & host_grant_update(ctx).grants.features & bit) ||
@@ -1471,13 +1528,35 @@ static bool host_enqueue_feature(HostCtx *ctx, const MdFeatureFrame *frame, uint
     return true;
 }
 
+#ifdef HAVE_HOST_PTY
+static bool host_pty_send(void *data, const MdFeatureFrame *frame, MdFeatureSendClass kind,
+                          bool discard_queued) {
+    HostCtx *ctx = data;
+    if (discard_queued) md_feature_queue_cancel_for_replacement(&ctx->writer.feature, frame->operation_id);
+    return host_enqueue_feature(ctx, frame, ctx->control_epoch, kind);
+}
+
+static void host_handle_pty(HostCtx *ctx, const MdFeatureFrame *f, MdFeatureOperation *op,
+                            const cJSON *json, MdFeatureAdmission admission) {
+    host_pty_stream_receive(ctx->services->pty.instance, ctx->control_epoch, ctx->pending_client_pk,
+        f, op, json, admission, host_pty_send, ctx);
+}
+#endif
+
+/* The admission reservation makes this independent of queue pressure.
+ * A disconnected or no-longer-authorized peer must not receive the reply. */
+static void host_finish_feature(HostCtx *ctx, const MdFeatureFrame *state,
+                                MdFeatureOperation *op) {
+    host_enqueue_feature(ctx, state, ctx->control_epoch, MD_SEND_TERMINAL);
+    host_retire_feature(ctx, op);
+}
+
 #ifdef MD_HAVE_HOST_AUDIO
 static void host_audio_live_finish(HostCtx *ctx, MdFeatureOperation *op, const char *body) {
     md_feature_queue_cancel(&ctx->writer.feature, op->id);
     MdFeatureFrame state = {.feature = MD_WIRE_AUDIO_LIVE, .kind = MD_FEATURE_STATE,
         .operation_id = op->id, .body = (const uint8_t *)body, .body_len = strlen(body)};
-    host_enqueue_feature(ctx, &state, ctx->control_epoch, MD_SEND_TERMINAL);
-    host_retire_feature(ctx, op);
+    host_finish_feature(ctx, &state, op);
 }
 
 static void host_audio_live_sink(void *data, const HostAudioPacket *packet) {
@@ -1506,8 +1585,9 @@ static void host_audio_live_sink(void *data, const HostAudioPacket *packet) {
 }
 
 static void host_audio_live_feature(HostCtx *ctx, const MdFeatureFrame *frame,
-                                   MdFeatureOperation *op, const cJSON *json) {
-    if (frame->kind == MD_FEATURE_CANCEL) {
+                                   MdFeatureOperation *op, const cJSON *json,
+                                   MdFeatureAdmission admission) {
+    if (admission == MD_FEATURE_CANCELLED) {
         if (ctx->audio_live.op && !ctx->audio_live.op->id) host_audio_live_detach(ctx);
         return;
     }
@@ -1516,7 +1596,7 @@ static void host_audio_live_feature(HostCtx *ctx, const MdFeatureFrame *frame,
             host_audio_live_finish(ctx, op, "{\"error\":\"flow_control\"}");
         return;
     }
-    HostAudio *source = ctx->services->audio.instance;
+    HostAudio *source = ctx->services ? ctx->services->audio.instance : NULL;
     const char *error = NULL;
     if (!md_feature_json_fields(json, NULL, 0)) error = "{\"error\":\"invalid_args\"}";
     else if (ctx->audio_live.op) error = "{\"error\":\"busy\"}";
@@ -1600,10 +1680,8 @@ static void host_screenshot_finish(HostCtx *ctx, const char *body, bool purge) {
     if (body) {
         MdFeatureFrame state = {.feature = MD_WIRE_SCREENSHOT, .kind = MD_FEATURE_STATE,
             .operation_id = op->id, .body = (const uint8_t *)body, .body_len = strlen(body)};
-        if (!host_enqueue_feature(ctx, &state, ctx->control_epoch, MD_SEND_TERMINAL) && !purge)
-            return; /* Retry the successful terminal state on the next turn. */
-    }
-    host_retire_feature(ctx, op);
+        host_finish_feature(ctx, &state, op);
+    } else host_retire_feature(ctx, op);
 }
 
 static const char *host_screenshot_error(MdMcpCode code) {
@@ -1628,13 +1706,16 @@ static char *host_screenshot_state(const HostScreenshot *image, bool ready) {
 }
 
 static void host_screenshot_feature(HostCtx *ctx, const MdFeatureFrame *frame,
-                                   MdFeatureOperation *op, const cJSON *json) {
-    if (frame->kind == MD_FEATURE_CANCEL) {
+                                    MdFeatureOperation *op, const cJSON *json,
+                                    MdFeatureAdmission admission) {
+    if (admission == MD_FEATURE_CANCELLED) {
         /* Admission already retired the slot; no one can reuse it under this lock. */
         if (ctx->screenshot.op && !ctx->screenshot.op->id) host_screenshot_detach(ctx);
-    } else if (frame->kind == MD_FEATURE_START) {
+    } else if (frame->kind == MD_FEATURE_START &&
+               (admission == MD_FEATURE_DISPATCH || admission == MD_FEATURE_BUSY)) {
         const char *error = NULL;
-        if (!md_feature_json_fields(json, NULL, 0)) error = "{\"error\":\"invalid_args\"}";
+        if (admission == MD_FEATURE_BUSY) error = host_screenshot_error(MD_MCP_BUSY);
+        else if (!md_feature_json_fields(json, NULL, 0)) error = "{\"error\":\"invalid_args\"}";
         else if (ctx->screenshot.op || ctx->screenshot.started) error = host_screenshot_error(MD_MCP_BUSY);
         else if (!host_screenshot_service_generation(ctx->screenshot_service))
             error = host_screenshot_error(MD_MCP_UNAVAILABLE);
@@ -1647,8 +1728,8 @@ static void host_screenshot_feature(HostCtx *ctx, const MdFeatureFrame *frame,
         if (error) {
             MdFeatureFrame state = {.feature = MD_WIRE_SCREENSHOT, .kind = MD_FEATURE_STATE,
                 .operation_id = frame->operation_id, .body = (const uint8_t *)error, .body_len = strlen(error)};
-            host_enqueue_feature(ctx, &state, ctx->control_epoch, MD_SEND_TERMINAL);
-            host_retire_feature(ctx, op);
+            if (op) host_finish_feature(ctx, &state, op);
+            else host_enqueue_feature(ctx, &state, ctx->control_epoch, MD_SEND_REFUSAL);
         }
     }
 }
@@ -1734,20 +1815,36 @@ static bool host_stop_stream_feature(void *data, uint32_t feature, uint64_t id) 
     HostCtx *ctx = data;
     bool stopped = false;
     pthread_mutex_lock(&ctx->client_mu);
+    uint64_t wire_id = 0;
+    if (feature == MD_FEATURE_SHELL && !id && (ctx->services->policy->enabled & feature))
+        atomic_fetch_or(&ctx->services->disarmed, feature);
+    if (feature == MD_FEATURE_SHELL && id) {
+        HostServiceSlot *slot = &ctx->services->pty;
+        stopped = slot->instance && slot->stop_operation && slot->stop_operation(slot->instance,id,&wire_id);
+        if (!wire_id) goto done;
+    }
     for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i) {
         MdFeatureOperation *op = &ctx->feature_ops.active[i];
         if (!op->id || md_feature_grant(op->feature) != feature ||
-            (id && op->local_activity != id)) continue;
+            (id && (feature == MD_FEATURE_SHELL ? op->id != wire_id : op->local_activity != id))) continue;
+        if (feature == MD_FEATURE_SHELL) {
+            /* Purge immediately, independent of terminal serialization or
+             * feature lane capacity. The pump retries the cancellation. */
+            md_feature_queue_cancel_for_replacement(&ctx->writer.feature, op->id);
+            op->terminal_queued = false;
+            op->service_error = MD_MCP_CANCELLED;
+            if (ctx->writer.started) pthread_cond_signal(&ctx->writer.ready);
+            stopped = true;
+            continue;
+        }
         static const uint8_t body[] = "{\"error\":\"cancelled\"}";
         MdFeatureFrame state = {.feature = op->feature, .kind = MD_FEATURE_STATE,
             .operation_id = op->id, .body = body, .body_len = sizeof(body)-1};
-        if (ctx->writer.started) {
-            md_feature_queue_cancel(&ctx->writer.feature,op->id);
-            host_enqueue_feature(ctx,&state,ctx->control_epoch,MD_SEND_TERMINAL);
-        }
-        host_retire_feature(ctx,op);
+        md_feature_queue_cancel(&ctx->writer.feature, op->id);
+        host_finish_feature(ctx, &state, op);
         stopped = true;
     }
+done:
     pthread_mutex_unlock(&ctx->client_mu);
     return stopped;
 }
@@ -1769,6 +1866,14 @@ static void host_handle_feature(HostCtx *ctx, const MdPacketHeader *hdr, const u
     if (ctx->services) current &= ~atomic_load(&ctx->services->disarmed);
     MdFeatureAdmission result = md_feature_receive(&ctx->feature_ops, payload, hdr->payload_len,
         MD_FEATURE_VIEWER, ctx->session->features, current, &frame, &op, &json);
+    if (result == MD_FEATURE_DISPATCH && frame.kind == MD_FEATURE_START &&
+        !md_feature_queue_reserve(&ctx->writer.feature, frame.operation_id)) {
+        md_feature_retire(op);
+        op = NULL;
+        result = MD_FEATURE_BUSY;
+    }
+    if (result == MD_FEATURE_CANCELLED)
+        md_feature_queue_release(&ctx->writer.feature, frame.operation_id);
     if (result == MD_FEATURE_DISPATCH && md_feature_is_file_data(&frame) &&
         !md_feature_file_take(&ctx->writer.files, frame.body_len, md_monotonic_ns(), NULL))
         result = MD_FEATURE_FLOW_ERROR;
@@ -1780,31 +1885,38 @@ static void host_handle_feature(HostCtx *ctx, const MdPacketHeader *hdr, const u
         result = MD_FEATURE_DROP;
     }
 #endif
-    if (result == MD_FEATURE_CANCELLED || result == MD_FEATURE_FLOW_ERROR)
+    if (result == MD_FEATURE_CANCELLED || (result == MD_FEATURE_FLOW_ERROR && !(op && op->terminal_queued)))
         md_feature_queue_cancel(&ctx->writer.feature, frame.operation_id);
     if (result == MD_FEATURE_CANCELLED && previous.local_activity)
         host_services_op_finished(ctx->services,md_feature_grant(previous.feature),previous.local_activity,
                                   atomic_load(&ctx->services->generation));
-    if (result != MD_FEATURE_DROP && result != MD_FEATURE_CLOSE) {
+    if (result != MD_FEATURE_CLOSE && result != MD_FEATURE_DROP) {
         HostFeatureHandler handle = host_feature_handlers[frame.feature];
-        if (handle && (result == MD_FEATURE_DISPATCH || result == MD_FEATURE_CANCELLED)) {
-            if (ctx->services && frame.kind == MD_FEATURE_START && op) {
+        if (handle && (frame.feature == MD_WIRE_SHELL ||
+                       result == MD_FEATURE_DISPATCH || result == MD_FEATURE_CANCELLED)) {
+            /* The PTY slot owns status across both transports and cleanup. */
+            if (ctx->services && frame.feature != MD_WIRE_SHELL && result == MD_FEATURE_DISPATCH &&
+                frame.kind == MD_FEATURE_START && op) {
                 uint32_t feature = md_feature_grant(frame.feature);
                 op->local_activity = ++ctx->next_feature_activity | (UINT64_C(1) << 63);
                 host_services_op_started(ctx->services,feature,op->local_activity,
                     atomic_load(&ctx->services->generation),"viewer",HOST_FEATURE_STREAM,
-                    feature == MD_FEATURE_SHELL ? HOST_FEATURE_DUPLEX :
                     feature == MD_FEATURE_FILES_WRITE ? HOST_FEATURE_IN : HOST_FEATURE_OUT);
             }
-            handle(ctx, &frame, op, json);
-        } else if (result != MD_FEATURE_CANCELLED) {
+            handle(ctx, &frame, op, json, result);
+        }
+        else if (result != MD_FEATURE_CANCELLED) {
             const char *body = result == MD_FEATURE_BUSY ? "{\"error\":\"busy\"}" :
                 result == MD_FEATURE_FLOW_ERROR ? "{\"error\":\"flow_control\"}" :
                 "{\"error\":\"unsupported\"}";
             MdFeatureFrame state = {.feature = frame.feature, .kind = MD_FEATURE_STATE,
                 .operation_id = frame.operation_id, .body = (const uint8_t *)body, .body_len = strlen(body)};
-            host_enqueue_feature(ctx, &state, epoch, MD_SEND_TERMINAL);
-            if (op) host_retire_feature(ctx,op);
+            if (op) host_finish_feature(ctx, &state, op);
+            else {
+                /* One pending refusal, serviced independently of admitted
+                 * operations. Drop excess START replies, not the connection. */
+                host_enqueue_feature(ctx, &state, epoch, MD_SEND_REFUSAL);
+            }
         }
     }
     pthread_mutex_unlock(&ctx->client_mu);
@@ -2240,12 +2352,23 @@ static uint32_t host_mcp_ready(void *data) {
 #ifdef MD_HAVE_HOST_AUDIO
     ready |= host_audio_ready(s) & MD_FEATURE_AUDIO_RECORD;
 #endif
-    return ready;
+#ifdef HAVE_HOST_PTY
+    if (host_pty_ready(s->pty.instance)) ready |= MD_FEATURE_SHELL;
+#endif
+    return ready & ~atomic_load(&s->disarmed);
 }
 
 #ifdef MD_HAVE_HOST_AUDIO
 static uint32_t host_mcp_commit_ready(void *data) {
     return (MD_FEATURE_ALL & ~MD_FEATURE_AUDIO_RECORD) | (host_audio_ready(data) & MD_FEATURE_AUDIO_RECORD);
+}
+#endif
+
+#ifdef HAVE_HOST_PTY
+static void host_mcp_revoke(void *data, MdMcpContext *ctx, const MdMcpCaller *owner,
+                            uint32_t features, MdMcpLiveFeatures lookup, void *lookup_data) {
+    HostServices *services = data;
+    host_pty_mcp_providers.revoke(services->pty.instance, ctx, owner, features, lookup, lookup_data);
 }
 #endif
 
@@ -2256,6 +2379,9 @@ static void host_mcp_configure_services(MdMcpBridgeConfig *config, HostServices 
         .operation = host_services_mcp_operation,
 #ifdef MD_HAVE_HOST_AUDIO
         .commit_ready = host_mcp_commit_ready,
+#endif
+#ifdef HAVE_HOST_PTY
+        .revoke = host_mcp_revoke,
 #endif
     };
     config->host_providers = &services->mcp_providers;
@@ -2288,6 +2414,9 @@ static MdMcpBridge *host_mcp_create_bridge(MdMcpBridgeConfig *config, HostServic
 #ifdef MD_HAVE_HOST_AUDIO
         || host_mcp_audio_register(server, services)
 #endif
+#ifdef HAVE_HOST_PTY
+        || (services->pty.instance && host_pty_register_tools(server, services->pty.instance))
+#endif
     ) {
         md_mcp_bridge_destroy(bridge);
         return NULL;
@@ -2317,7 +2446,8 @@ static void host_mcp_stop_services(MdMcpServer *server, void *userdata) {
     pthread_mutex_unlock(&mcp->mu);
 }
 
-#ifdef MD_HAVE_SCREENSHOT
+#if defined(MD_HAVE_SCREENSHOT) || (defined(__APPLE__) && defined(MD_HAVE_HOST_AUDIO))
+#define MD_HAVE_MCP_CAPTURE
 static void host_mcp_capture_request_disarm(void *data) {
     host_mcp_capture_request_stop(data);
 }
@@ -2338,6 +2468,9 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
                         const MdCaptureConfig *capture_config, const char *management_socket) {
     int rc = 1;
     HostMcpStandalone mcp = { .services = services };
+#if defined(__APPLE__) && defined(MD_HAVE_HOST_AUDIO)
+    MdSckAudioSource sck_audio;
+#endif
     MdHostAccess access;
     MdManagementIpc *management = NULL;
     bool access_ready = false;
@@ -2352,7 +2485,10 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     MdInput *input = NULL;
     MdMcpBridge *bridge = NULL;
     HostMcpAcl *acl = NULL;
-#ifndef MD_HAVE_SCREENSHOT
+#ifdef HAVE_HOST_PTY
+    host_pty_attach(services, NULL);
+#endif
+#ifndef MD_HAVE_MCP_CAPTURE
     (void)capture_allowed;
     (void)capture_config;
 #endif
@@ -2377,7 +2513,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     if (services->policy->enabled || management_socket) {
         if (md_host_access_init(&access)) goto cleanup;
         access_ready = true;
-#ifdef MD_HAVE_SCREENSHOT
+#ifdef MD_HAVE_MCP_CAPTURE
         services->capture_stop = host_mcp_capture_request_disarm;
         services->capture_stop_data = &mcp.capture;
 #endif
@@ -2391,29 +2527,45 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         md_accounts_destroy(accounts);
         if (!management && management_socket) goto cleanup;
     }
-#ifdef MD_HAVE_SCREENSHOT
+#ifdef MD_HAVE_MCP_CAPTURE
     /* Stdio is a qualified local indicator; HTTP alone does not qualify
      * for attended capture. Explicit unattended capture still needs Stop. */
     capture_allowed = capture_allowed && (stdio_mode || (management && capture_config->unattended));
     mcp.capture.failed = host_mcp_capture_failed;
     mcp.capture.failed_data = services;
+    MdCaptureConfig local_capture = *capture_config;
+    uint32_t capture_features = 0;
+#ifdef MD_HAVE_SCREENSHOT
+    capture_features = services->policy->enabled & MD_FEATURE_SCREENSHOT;
+#endif
+#if defined(__APPLE__) && defined(MD_HAVE_HOST_AUDIO)
+    if (capture_allowed && host_audio_prepare_sck(services, &sck_audio))
+        local_capture.sck_audio = &sck_audio;
+#endif
     int capture_status = host_mcp_capture_arm(&mcp.capture, &services->capture, capture_allowed,
-                                               services->policy->enabled,
-                                               capture_config);
-    if (services->capture) {
-        host_services_status_arm(services,MD_FEATURE_SCREENSHOT);
-        if (atomic_load(&services->disarmed) & MD_FEATURE_SCREENSHOT) {
-            host_capture_owner_fence(services->capture);
-            host_mcp_capture_request_stop(&mcp.capture);
-        } else if (!host_capture_owner_available(services->capture))
-            host_mcp_capture_failed(services);
-        else if (stdio_mode)
-            fprintf(stderr,"host[mcp]: screenshot armed; %s\n", management ?
-                "use access stop screenshot on this host's management endpoint or close stdio to stop" :
-                "close stdio to stop");
-    } else if (capture_status)
-        host_services_status_set(services,MD_FEATURE_SCREENSHOT,
-            capture_status == MD_CAPTURE_INTERACTION_REQUIRED ? HOST_FEATURE_NEEDS_INTERACTION : HOST_FEATURE_FAILED);
+                                               capture_features, &local_capture);
+#if defined(__APPLE__) && defined(MD_HAVE_HOST_AUDIO)
+    if (services->capture && local_capture.sck_audio) {
+        uint64_t generation;
+        host_audio_arm(services, "system", &generation);
+    }
+#endif
+    if (capture_features) {
+        if (services->capture) {
+            host_services_status_arm(services,MD_FEATURE_SCREENSHOT);
+            if (atomic_load(&services->disarmed) & MD_FEATURE_SCREENSHOT) {
+                host_capture_owner_fence(services->capture);
+                host_mcp_capture_request_stop(&mcp.capture);
+            } else if (!host_capture_owner_available(services->capture))
+                host_mcp_capture_failed(services);
+            else if (stdio_mode)
+                fprintf(stderr,"host[mcp]: screenshot armed; %s\n", management ?
+                    "use access stop screenshot on this host's management endpoint or close stdio to stop" :
+                    "close stdio to stop");
+        } else if (capture_status)
+            host_services_status_set(services,MD_FEATURE_SCREENSHOT,
+                capture_status == MD_CAPTURE_INTERACTION_REQUIRED ? HOST_FEATURE_NEEDS_INTERACTION : HOST_FEATURE_FAILED);
+    }
     if (capture_status == MD_CAPTURE_INTERACTION_REQUIRED)
         fprintf(stderr, "host[mcp]: capture needs_interaction; screenshot unavailable\n");
     else if (capture_status != 0)
@@ -2451,9 +2603,13 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
 #ifdef MD_HAVE_SCREENSHOT
     services->screenshot = host_screenshot_service_slot(services);
 #endif
+#ifdef MD_HAVE_AUDIO_PIPEWIRE
+    if (stdio_mode || management) host_audio_pipewire_start(services);
+#endif
     host_mcp_configure_services(&cfg, services, acl);
 #ifdef MD_HAVE_SCREENSHOT
-    if (services->capture && !services->screenshot.instance) {
+    if (services->capture && !services->screenshot.instance &&
+        !host_mcp_ready(services)) {
         host_capture_owner_fence(services->capture);
         host_mcp_capture_request_stop(&mcp.capture);
         host_mcp_capture_failed(services);
@@ -2743,6 +2899,8 @@ static void host_stop_services(HostCtx *ctx, HostServices *services, MdMcpBridge
     atomic_store(&ctx->capture_stopping, true);
     md_host_access_stop(ctx->access);
     host_services_wake(services);
+    /* Cancel service work after the lease/generation fences, before joining
+     * producers or quiescing the transports. */
     host_services_stop(services);
     if (worker_started) pthread_join(worker, NULL);
     host_capture_owner_stop(services->capture);
@@ -3106,6 +3264,9 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
     }
     if (!host_instance_lock(instance, capability_policy.enabled != 0)) return 1;
     HostServices services;
+#if defined(__APPLE__) && defined(MD_HAVE_HOST_AUDIO)
+    MdSckAudioSource sck_audio;
+#endif
     if (!host_services_init(&services, &capability_policy)) {
         fprintf(stderr, "ERROR: cannot initialize capability host generation\n");
         return 1;
@@ -3345,17 +3506,6 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
         return 1;
     }
     host_services_start_files(&services, instance);
-    /* MCP record is not a viewer-stream feature. */
-    uint32_t offered_features = capability_policy.enabled & ~MD_FEATURE_AUDIO_RECORD;
-#ifndef MD_HAVE_HOST_AUDIO
-    offered_features &= ~MD_FEATURE_AUDIO_LIVE;
-#endif
-    if (!do_capture) offered_features &= ~MD_FEATURE_AUDIO_LIVE;
-    if (!do_capture) offered_features &= ~MD_FEATURE_SCREENSHOT;
-#ifndef MD_HAVE_SCREENSHOT
-    offered_features &= ~MD_FEATURE_SCREENSHOT;
-#endif
-    md_host_access_set_features(&access, offered_features);
     md_host_access_lifecycle(&access, managed, "starting");
     MdManagementIpc *management = NULL;
     /* Initialize session state */
@@ -3396,6 +3546,21 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
     ctx.next_feature_activity = atomic_load(&services.generation) & UINT64_C(0x3fffffffffffffff);
     services.stream_data = &ctx;
     services.stream_stop = host_stop_stream_feature;
+    /* Audio recording is MCP-only. */
+    uint32_t offered_features = capability_policy.enabled &
+        ~(uint32_t)(MD_FEATURE_SHELL | MD_FEATURE_AUDIO_RECORD);
+#ifndef MD_HAVE_HOST_AUDIO
+    offered_features &= ~(uint32_t)MD_FEATURE_AUDIO_LIVE;
+#endif
+    if (!do_capture) offered_features &= ~(uint32_t)(MD_FEATURE_SCREENSHOT | MD_FEATURE_AUDIO_LIVE);
+#ifndef MD_HAVE_SCREENSHOT
+    offered_features &= ~(uint32_t)MD_FEATURE_SCREENSHOT;
+#endif
+#ifdef HAVE_HOST_PTY
+    host_pty_attach(&services, &(HostPtyConfig){.changed = host_pty_changed, .data = &ctx});
+    if (host_pty_ready(services.pty.instance)) offered_features |= MD_FEATURE_SHELL;
+#endif
+    md_host_access_set_features(&access, offered_features);
     pthread_mutex_init(&ctx.input_mu, NULL);
     pthread_mutex_init(&ctx.desktop_access_mu, NULL);
     if (!with_stream) md_desktop_access_init(&ctx.desktop_access, auto_accessibility);
@@ -3464,6 +3629,9 @@ arm_capture:
         .max_width = capture_max_w,
         .max_height = capture_max_h,
     };
+#if defined(__APPLE__) && defined(MD_HAVE_HOST_AUDIO)
+    if (host_audio_prepare_sck(&services, &sck_audio)) cap_cfg.sck_audio = &sck_audio;
+#endif
     services.capture = host_capture_owner_create(&cap_cfg);
     HostCaptureFrame first;
     int capture_status = host_capture_owner_arm(services.capture, HOST_CAPTURE_FIRST_FRAME_WAIT_MS, &first);
@@ -3512,6 +3680,12 @@ arm_capture:
     ctx.screenshot_service = services.screenshot.instance;
     if (!ctx.screenshot_service)
         md_host_access_set_features(&access, offered_features & ~MD_FEATURE_SCREENSHOT);
+#endif
+#if defined(__APPLE__) && defined(MD_HAVE_HOST_AUDIO)
+    if (cap_cfg.sck_audio) {
+        uint64_t generation;
+        host_audio_arm(&services, "system", &generation);
+    }
 #endif
     display_width = first.frame.width;
     display_height = first.frame.height;
@@ -3857,6 +4031,9 @@ start_listener:
             fprintf(stderr, "host[mcp]: cannot watch the stream host allowlist\n");
             goto shutdown;
         }
+#ifdef MD_HAVE_AUDIO_PIPEWIRE
+        if (mcp_stdio || management) host_audio_pipewire_start(&services);
+#endif
         host_mcp_configure_services(&http_auth, &services, borrowed_acl);
         mcp_worker.bridge = host_mcp_create_bridge(&http_auth, &services);
         MdMcpContext *context = md_mcp_server_context(md_mcp_bridge_get_server(mcp_worker.bridge));

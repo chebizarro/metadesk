@@ -185,7 +185,8 @@ int main(void) {
     MD_CHECK(host_capture_owner_generation(owner) == frame.generation);
     host_capture_owner_fence(owner);
     MD_CHECK(!host_capture_owner_generation(owner));
-    MD_CHECK(host_capture_owner_screenshot(owner, 0, &snapshot) == HOST_CAPTURE_SNAPSHOT_LOST);
+    uint8_t *rgb;
+    MD_CHECK(host_capture_owner_screenshot(owner, 0, NULL, &snapshot, &rgb) == HOST_CAPTURE_SNAPSHOT_LOST);
     MD_CHECK(host_capture_owner_acquire(owner, 0, &frame) == HOST_CAPTURE_UNUSABLE_FRAME);
     MD_CHECK(!host_capture_owner_generation(owner));
     host_capture_owner_stop(owner);

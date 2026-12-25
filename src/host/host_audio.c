@@ -50,8 +50,15 @@ struct HostAudio {
     HostServices *services;
     HostCaptureOwner *capture;
     MdMcpContext *mcp;
+    void (*source_notify)(void *), (*source_destroy)(void *);
+    void *source_data;
     uint64_t generation, next_seq, next_id, revision;
     pthread_mutex_t mu;
+#ifdef __APPLE__
+    void (*native_wake)(void *);
+    void *native_data;
+    bool native_wanted;
+#endif
     pthread_cond_t cv, record_cv;
     pthread_t worker;
     struct Worker *scratch;
@@ -175,11 +182,22 @@ static unsigned fill_block(Pipeline *p, const float **samples, unsigned remainin
     return count;
 }
 
+static uint32_t demand(const HostAudio *a);
+static bool usable(const HostAudio *a);
+
 /* mu protects publication and the ring, never codec work or sink callbacks. */
 static void changed(HostAudio *a) {
     if (!a->live.id && (!a->record.id || a->result != HOST_AUDIO_PENDING))
         a->head = a->count = 0;
+#ifdef __APPLE__
+    bool wanted = usable(a) && demand(a);
+    if (wanted != a->native_wanted) {
+        a->native_wanted = wanted;
+        if (a->native_wake) a->native_wake(a->native_data);
+    }
+#endif
     ++a->revision;
+    if (a->source_notify) a->source_notify(a->source_data);
     pthread_cond_signal(&a->cv);
     pthread_cond_broadcast(&a->record_cv);
 }
@@ -372,7 +390,9 @@ static void audio_stop(void *instance) {
     pthread_mutex_lock(&a->mu);
     a->stopping = true;
     invalidate_locked(a);
+    a->source_notify = NULL;
     pthread_mutex_unlock(&a->mu);
+    if (a->source_destroy) a->source_destroy(a->source_data);
     pthread_join(a->worker, NULL);
     a->joined = true;
 }
@@ -421,10 +441,11 @@ HostAudio *host_audio_arm(HostServices *s, const char *endpoint, uint64_t *gener
     uint64_t bound;
     if (!a || !host_capture_owner_bind_audio(s->capture, a, audio_invalidate, &bound)) return NULL;
     pthread_mutex_lock(&a->mu);
-    a->generation = bound;
-    bool ready = usable(a);
-    if (ready) a->capture = s->capture;
-    else a->generation = 0;
+    bool ready = !a->generation && !a->revoked && !a->stopping && !atomic_load(&s->fenced);
+    if (ready) {
+        a->generation = bound;
+        a->capture = s->capture;
+    }
     pthread_mutex_unlock(&a->mu);
     if (!ready) {
         host_capture_owner_unbind_audio(s->capture, a);
@@ -439,6 +460,30 @@ HostAudio *host_audio_arm(HostServices *s, const char *endpoint, uint64_t *gener
     pthread_mutex_unlock(&a->mu);
     if (lost) report_source_lost(a);
     *generation = bound;
+    return a;
+}
+
+HostAudio *host_audio_arm_independent(HostServices *s, uint64_t *generation,
+                                     void (*notify)(void *), void (*destroy)(void *), void *data) {
+    HostAudio *a = s->audio.instance;
+    if (!a) return NULL;
+    pthread_mutex_lock(&a->mu);
+    bool ready = !a->generation && !a->revoked && !a->stopping && !atomic_load(&s->fenced);
+    if (ready) {
+        *generation = a->generation = atomic_load(&s->generation);
+        a->source_notify = notify;
+        a->source_destroy = destroy;
+        a->source_data = data;
+    }
+    pthread_mutex_unlock(&a->mu);
+    if (!ready) return NULL;
+    uint32_t configured = configured_audio(a);
+    if (configured & MD_FEATURE_AUDIO_RECORD) host_services_status_arm(s, MD_FEATURE_AUDIO_RECORD);
+    if (configured & MD_FEATURE_AUDIO_LIVE) host_services_status_arm(s, MD_FEATURE_AUDIO_LIVE);
+    pthread_mutex_lock(&a->mu);
+    bool lost = a->revoked;
+    pthread_mutex_unlock(&a->mu);
+    if (lost) report_source_lost(a);
     return a;
 }
 
@@ -640,5 +685,69 @@ void host_audio_test_drain(HostAudio *a) {
     pthread_mutex_lock(&a->mu);
     while (a->working || a->count) pthread_cond_wait(&a->cv, &a->mu);
     pthread_mutex_unlock(&a->mu);
+}
+#endif
+
+#ifdef __APPLE__
+#include "capture_sck_audio.h"
+
+static void sck_watch(void *data, void (*wake)(void *), void *arg) {
+    HostAudio *a = data;
+    pthread_mutex_lock(&a->mu);
+    a->native_wake = wake;
+    a->native_data = arg;
+    if (wake && usable(a) && demand(a)) wake(arg);
+    pthread_mutex_unlock(&a->mu);
+}
+
+static uint64_t sck_generation(HostAudio *a) {
+    pthread_mutex_lock(&a->mu);
+    uint64_t generation = a->generation;
+    pthread_mutex_unlock(&a->mu);
+    return generation;
+}
+
+static bool sck_demand(void *data) {
+    return host_audio_demand(data, sck_generation(data)) != 0;
+}
+
+static void sck_pcm(void *data, unsigned rate, unsigned channels, bool planar,
+                    const float *const planes[2], unsigned frames, uint64_t ns) {
+    HostAudio *a = data;
+    uint64_t generation = sck_generation(a);
+    if (!planes) {
+        host_audio_push(a, generation, NULL);
+        return;
+    }
+    for (unsigned offset = 0; offset < frames;) {
+        unsigned n = frames - offset;
+        if (n > HOST_AUDIO_SOURCE_MAX_FRAMES) n = HOST_AUDIO_SOURCE_MAX_FRAMES;
+        HostAudioPcm pcm = {
+            .format = { rate, channels, channels == 1 ? HOST_AUDIO_MONO : HOST_AUDIO_FL_FR,
+                        HOST_AUDIO_F32, planar },
+            .planes = { planes[0] + offset * (planar ? 1 : channels),
+                        planar && channels == 2 ? planes[1] + offset : NULL },
+            .frames = n, .capture_ns = ns + (uint64_t)offset * 1000000000ULL / rate,
+        };
+        if (!host_audio_push(a, generation, &pcm)) break;
+        offset += n;
+    }
+}
+
+static void sck_lost(void *data) {
+    host_audio_source_lost(data, sck_generation(data));
+}
+
+bool host_audio_prepare_sck(HostServices *s, MdSckAudioSource *source) {
+    const uint32_t features = s->policy->enabled & MD_FEATURE_AUDIO_RECORD;
+    if (!features || !s->audio.instance || strcmp(s->policy->audio_source, "system")) return false;
+    if (__builtin_available(macOS 13.0, *)) {
+        if (md_sck_audio_available()) {
+            *source = (MdSckAudioSource){ s->audio.instance, sck_watch, sck_demand, sck_pcm, sck_lost };
+            return true;
+        }
+        host_services_status_set(s, MD_FEATURE_AUDIO_RECORD, HOST_FEATURE_NEEDS_INTERACTION);
+    }
+    return false;
 }
 #endif

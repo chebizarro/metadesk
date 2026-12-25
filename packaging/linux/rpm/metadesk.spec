@@ -22,6 +22,8 @@ Source2:        nostrc-fips-%{nostrc_fips_revision}.tar.gz
 BuildRequires:  gcc gcc-c++ cmake meson ninja-build python3 binutils patchelf
 BuildRequires:  pkgconfig(libavcodec) >= 60
 BuildRequires:  pkgconfig(libavutil) >= 58
+# The host ELF generates the libpng runtime Requires.
+BuildRequires:  pkgconfig(libpng)
 BuildRequires:  pkgconfig(sdl2) pkgconfig(libpipewire-0.3) pkgconfig(atspi-2)
 BuildRequires:  pkgconfig(glib-2.0) pkgconfig(gio-unix-2.0) pkgconfig(libsecret-1)
 BuildRequires:  pkgconfig(xcb-xinput) >= 1.15
