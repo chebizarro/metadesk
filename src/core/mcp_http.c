@@ -70,7 +70,7 @@ typedef struct {
     bool live_auth;
     bool revoked;
     bool target;    /* receives the frame being delivered */
-    uint32_t visible_tools; /* last known live tool set */
+    uint64_t visible_tools; /* last known live tool set */
     char pubkey[65];
 } SseClient;
 
@@ -750,7 +750,7 @@ static int parse_http_request(const char *buf, size_t buf_len, HttpRequest *req)
 static void sse_regrant_locked(MdMcpHttp *h, MdSocket only_fd);
 static void sse_evict_held_locked(MdMcpHttp *h);
 
-static uint32_t live_visible_tools(MdMcpHttp *h, const char *pubkey, uint32_t caps)
+static uint64_t live_visible_tools(MdMcpHttp *h, const char *pubkey, uint32_t caps)
 {
     MdMcpCaller caller = { .context = md_mcp_server_context(h->mcp_server),
         .provenance = MD_MCP_LIVE_NIP98, .caps = caps };
@@ -1186,7 +1186,7 @@ static void sse_regrant_locked(MdMcpHttp *h, MdSocket only_fd)
             revoked++;
             continue;
         }
-        uint32_t visible = live_visible_tools(h, c->pubkey, caps);
+        uint64_t visible = live_visible_tools(h, c->pubkey, caps);
         c->target = c->visible_tools != visible;
         c->visible_tools = visible;
         if (c->target) changed++;

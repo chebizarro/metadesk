@@ -49,7 +49,7 @@ typedef struct {
     HostFileResult result;
     Job job;
     MdMcpCode cancel;
-    bool running, revoked, publish_claimed;
+    bool running, revoked, publish_claimed, stat_only;
     size_t request_size;
     uint64_t request_offset;
     HostFileChunk *input;
@@ -302,7 +302,7 @@ static MdMcpCode execute(HostFiles *f, Slot *s, HostFileResult *r) {
     switch (s->job) {
     case JOB_OPEN: {
         code = file_root_open(s->root->backend, s->path, r->handle, &s->transfer, &r->size);
-        if (code) return code;
+        if (code || s->stat_only) return code;
         uint64_t limit = s->owner.kind == HOST_OWNER_VIEWER ? HOST_FILE_STREAM_MAX : MD_MCP_FILE_MAX;
         if (r->size > limit) return MD_MCP_TOO_LARGE;
         s->hash = EVP_MD_CTX_new();
@@ -362,14 +362,14 @@ static void run_job(HostFiles *f, Slot *s) {
     pthread_mutex_lock(&f->mu);
     expire_locked(f, md_monotonic_ns());
     if (!s->publish_claimed && s->cancel) code = s->cancel;
-    if (code || s->job == JOB_FINISH) {
+    if (code || s->job == JOB_FINISH || s->stat_only) {
         pthread_mutex_unlock(&f->mu);
         bool cleaned = file_root_dispose(s->transfer);
         EVP_MD_CTX_free(s->hash);
         pthread_mutex_lock(&f->mu);
         if (!cleaned) code = MD_MCP_IO_ERROR;
         r.code = code;
-        r.state = r.published ? (code ? HOST_FILE_FAILED : HOST_FILE_COMPLETE) :
+        r.state = !code && s->stat_only ? HOST_FILE_COMPLETE : r.published ? (code ? HOST_FILE_FAILED : HOST_FILE_COMPLETE) :
             (code && code != MD_MCP_CANCELLED ? HOST_FILE_FAILED : HOST_FILE_CLOSED);
         if (code == MD_MCP_CANCELLED) r.code = MD_MCP_OK;
         if (!r.published && (code || s->direction == HOST_FILE_WRITE)) r.has_receipt = false;
@@ -571,6 +571,19 @@ uint32_t host_files_ready(HostFiles *f) {
     return ready;
 }
 
+size_t host_files_root_ids(HostFiles *f, HostFileDirection d,
+                           char ids[MD_POLICY_ROOT_MAX][33]) {
+    if (!f || (d != HOST_FILE_READ && d != HOST_FILE_WRITE)) return 0;
+    pthread_mutex_lock(&f->mu);
+    size_t count = 0;
+    if (!f->stopping)
+        for (size_t i = 0; i < MD_POLICY_ROOT_MAX; ++i)
+            if (file_root_ready(f->roots[d][i].backend))
+                strcpy(ids[count++], f->roots[d][i].id);
+    pthread_mutex_unlock(&f->mu);
+    return count;
+}
+
 bool host_files_clipboard_root(HostFiles *f, char id[33]) {
     if (!f) return false;
     pthread_mutex_lock(&f->mu);
@@ -592,6 +605,7 @@ HostFileResult host_files_begin(HostFiles *f, const HostOperationOwner *owner,
                                 HostFileLease lease, const HostFileSpec *spec) {
     if (!f) return failure(MD_MCP_UNAVAILABLE);
     if (!spec || (spec->direction != HOST_FILE_READ && spec->direction != HOST_FILE_WRITE) ||
+        (spec->stat_only && spec->direction != HOST_FILE_READ) ||
         !spec->root || !valid_path(spec->path, spec->path_len)) return failure(MD_MCP_INVALID_ARGS);
     if (!owner || owner->generation != f->generation || !host_operation_owner_matches(owner, owner) ||
         !lease.valid || !lease.retain || !lease.release) return failure(MD_MCP_DENIED);
@@ -634,7 +648,8 @@ HostFileResult host_files_begin(HostFiles *f, const HostOperationOwner *owner,
         strcpy(r.handle, handle);
         lease.retain(lease.data);
         *slot = (Slot){ .owner = *owner, .lease = lease, .root = root, .direction = spec->direction,
-                        .reservation = reserve, .born = now, .progress = now, .result = r };
+                        .reservation = reserve, .born = now, .progress = now, .result = r,
+                        .stat_only = spec->stat_only };
         memcpy(slot->path, spec->path, spec->path_len);
         f->staged += reserve;
         enqueue(f, slot, JOB_OPEN);
@@ -754,24 +769,63 @@ HostFileResult host_files_cancel(HostFiles *f, const HostOperationOwner *o, Host
     return request(f, o, d, h, REQUEST_CANCEL, 0, NULL, 0);
 }
 
-void host_files_revoke(HostFiles *f, const HostOperationOwner *o, uint32_t mask) {
+typedef bool (*OwnerFilter)(const HostOperationOwner *, uint32_t, const void *);
+
+static void revoke_matching(HostFiles *f, uint32_t mask, OwnerFilter match, const void *data) {
     if (!f) return;
     pthread_mutex_lock(&f->mu);
     uint64_t now = md_monotonic_ns();
     for (size_t i = 0; i < OPEN_MAX_HOST; ++i) {
         Slot *s = &f->slots[i];
-        if (s->result.handle[0] && (mask & feature(s->direction)) && host_operation_owner_matches(o, &s->owner)) {
+        uint32_t bit = feature(s->direction);
+        if (s->result.handle[0] && (mask & bit) && match(&s->owner, bit, data)) {
             s->revoked = true;
             cancel_slot(s, MD_MCP_DENIED, now);
         }
     }
     for (size_t i = 0; i < TERMINALS; ++i) {
         Terminal *t = &f->terminals[i];
-        if (t->result.handle[0] && (mask & feature(t->direction)) && host_operation_owner_matches(o, &t->owner))
+        uint32_t bit = feature(t->direction);
+        if (t->result.handle[0] && (mask & bit) && match(&t->owner, bit, data))
             clear_terminal(t);
     }
     pthread_cond_signal(&f->cv);
     pthread_mutex_unlock(&f->mu);
+}
+
+static bool match_owner(const HostOperationOwner *owner, uint32_t bit, const void *data) {
+    (void)bit;
+    return host_operation_owner_matches(data, owner);
+}
+
+void host_files_revoke(HostFiles *f, const HostOperationOwner *o, uint32_t mask) {
+    if (o) revoke_matching(f, mask, match_owner, o);
+}
+
+typedef struct {
+    MdMcpContext *context;
+    const MdMcpCaller *caller;
+    MdMcpLiveFeatures lookup;
+    void *data;
+} McpRevoke;
+
+static bool match_mcp(const HostOperationOwner *o, uint32_t bit, const void *data) {
+    const McpRevoke *r = data;
+    if (o->mcp_context != r->context) return false;
+    if (r->caller) {
+        if (r->caller->provenance == MD_MCP_STDIO)
+            return o->kind == HOST_OWNER_STDIO && o->id.stdio_connection == r->caller->connection;
+        if (r->caller->provenance != MD_MCP_LIVE_NIP98 || o->kind != HOST_OWNER_HTTP ||
+            strcmp(o->id.http_peer, r->caller->pubkey)) return false;
+    }
+    return !r->lookup || (o->kind == HOST_OWNER_HTTP &&
+        !(r->lookup(o->id.http_peer, o->mcp_caps, r->data) & bit));
+}
+
+void host_files_mcp_revoke(HostFiles *f, MdMcpContext *ctx, const MdMcpCaller *caller,
+                           uint32_t mask, MdMcpLiveFeatures lookup, void *data) {
+    McpRevoke r = {ctx, caller, lookup, data};
+    if (ctx) revoke_matching(f, mask, match_mcp, &r);
 }
 
 #ifdef HOST_FILES_TEST

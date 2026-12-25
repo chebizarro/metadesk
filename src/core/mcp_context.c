@@ -198,6 +198,7 @@ void md_mcp_context_stop(MdMcpContext *ctx)
 {
     if (!ctx) return;
     pthread_mutex_lock(&ctx->mu);
+    if (!ctx->stopping) revoke_provider(ctx, NULL, MD_FEATURE_ALL, NULL, NULL);
     ctx->stopping = true;
     for (size_t i = 0; i < TABLE_LIMIT; ++i) retire(&ctx->ops[i]);
     pthread_cond_broadcast(&ctx->cv);

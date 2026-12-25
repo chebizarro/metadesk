@@ -168,11 +168,11 @@ static bool tool_eligible(const MdMcpTool *tool, const MdMcpCaller *caller)
          (caller->features & tool->required_feature)));
 }
 
-uint32_t md_mcp_server_visible_tools(const MdMcpServer *s, const MdMcpCaller *caller)
+uint64_t md_mcp_server_visible_tools(const MdMcpServer *s, const MdMcpCaller *caller)
 {
-    uint32_t mask = 0;
+    uint64_t mask = 0;
     for (int i = 0; i < s->tool_count; ++i)
-        if (tool_eligible(&s->tools[i], caller)) mask |= UINT32_C(1) << i;
+        if (tool_eligible(&s->tools[i], caller)) mask |= UINT64_C(1) << i;
     return mask;
 }
 

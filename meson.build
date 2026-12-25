@@ -966,7 +966,7 @@ elif host_os == 'linux' or host_os == 'darwin'
   host_files_sources = files('src/host/host_files.c', 'src/host/file_root_posix.c')
 endif
 if host_files_sources.length() > 0
-  host_sources += host_files_sources
+  host_sources += host_files_sources + files('src/host/file_mcp.c')
   test_host_files = executable('test_host_files', host_files_sources + host_files_test_sources + files('tests/test_host_files.c'),
     c_args : ['-DHOST_FILES_TEST'], dependencies : [dep_metadesk, dep_crypto, dep_threads] + host_files_deps)
   test('host files', test_host_files, timeout : 30, workdir : meson.current_build_dir())
@@ -1679,13 +1679,13 @@ host_binding_sources = files('tests/test_host_binding.c', 'src/core/encode_openh
   'src/host/mcp_nostr_acl.c', 'src/host/mcp_proxy.c', 'src/host/capture_sync.c',
   'src/host/lifecycle.c', 'src/host/capture_cli.c', 'src/host/mcp_capture.c',
   'src/host/host_services.c', 'src/host/instance_lock.c') + screenshot_host_sources
-host_binding_sources += host_files_sources
+host_binding_sources += host_files_sources + files('src/host/file_mcp.c')
 if dep_png.found()
   host_binding_sources += files('src/client/viewer_screenshot.c')
 endif
 host_binding_deps = [dep_metadesk] + dep_oh_fetch + screenshot_host_deps
 test_host_binding = executable('test_host_binding', host_binding_sources,
-  c_args : screenshot_host_args, dependencies : host_binding_deps)
+  c_args : screenshot_host_args + ['-DHOST_FILES_TEST'], dependencies : host_binding_deps)
 test('host_binding', test_host_binding, timeout : 30)
 if host_os != 'windows'
   test_host_announcement = executable('test_host_announcement', 'tests/test_host_announcement.c',
@@ -1697,7 +1697,7 @@ if host_os != 'windows'
   # Only this fixture binary can use automated literal-loopback WS routes.
   test_host_inbox = executable('test_host_inbox', host_binding_sources +
     files('src/core/nostr.c', 'src/core/relay_plan.c'),
-    c_args : ['-DMD_TEST_INBOX_LOOPBACK'] + screenshot_host_args, dependencies : host_binding_deps)
+    c_args : ['-DMD_TEST_INBOX_LOOPBACK', '-DHOST_FILES_TEST'] + screenshot_host_args, dependencies : host_binding_deps)
   test('host disjoint NIP-17 inbox reply', find_program('python3'),
     args : [files('tests/inbox_reply_fixture.py'), test_host_inbox], timeout : 50)
 endif

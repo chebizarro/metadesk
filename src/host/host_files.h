@@ -29,6 +29,7 @@ typedef struct {
     const char *path;
     size_t path_len; /* explicit length: embedded NUL is invalid */
     uint64_t size; /* declared write size */
+    bool stat_only; /* read direction: close after obtaining exact-path size */
 } HostFileSpec;
 
 typedef enum {
@@ -61,8 +62,11 @@ HostFileResult host_files_finish(HostFiles *, const HostOperationOwner *, HostFi
 HostFileResult host_files_cancel(HostFiles *, const HostOperationOwner *, HostFileDirection, const char *);
 const uint8_t *host_file_chunk_data(const HostFileChunk *, size_t *size);
 void host_file_result_clear(HostFileResult *);
+void host_files_mcp_revoke(HostFiles *, MdMcpContext *, const MdMcpCaller *,
+                           uint32_t, MdMcpLiveFeatures, void *);
 void host_files_revoke(HostFiles *, const HostOperationOwner *, uint32_t feature_mask);
 uint32_t host_files_ready(HostFiles *);
+size_t host_files_root_ids(HostFiles *, HostFileDirection, char ids[MD_POLICY_ROOT_MAX][33]);
 bool host_files_clipboard_root(HostFiles *, char id[33]);
 
 /* Single owning lifecycle thread for create/stop/destroy; fence is nonblocking.
