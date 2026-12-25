@@ -976,6 +976,13 @@ if host_files_sources.length() > 0
     c_args : ['-DHOST_FILES_TEST'], dependencies : [dep_metadesk, dep_crypto, dep_threads] + host_files_deps)
   test('file transfer security', test_file_security, timeout : 60, workdir : meson.current_build_dir())
 endif
+# Second capability-host refusal on every platform with an isolatable lock
+# directory. macOS uses the fixed per-user temp dir; test_cohost.py covers it.
+if host_os == 'windows' or host_os == 'linux'
+  test('capability host instance lock', executable('test_instance_lock',
+    files('tests/test_instance_lock.c', 'src/host/instance_lock.c'),
+    include_directories : core_inc, dependencies : host_files_deps))
+endif
 host_includes = [core_inc]
 host_c_args = []
 host_deps = [dep_metadesk] + dep_oh_fetch
