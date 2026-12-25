@@ -977,6 +977,9 @@ host_deps = [dep_metadesk] + dep_oh_fetch
 vterm_dep = dependency('vterm', version : '>=0.3.3', required : get_option('shell'))
 if vterm_dep.found()
   host_sources += files('src/host/host_pty.c')
+  if host_os == 'windows'
+    host_sources += files('src/host/pty_conpty.cpp')
+  endif
   host_deps += vterm_dep
   host_c_args += '-DHAVE_HOST_PTY'
 endif
@@ -1525,6 +1528,12 @@ if vterm_dep.found() and host_machine.system() != 'windows'
   )
   test('host PTY service', test_host_pty, timeout : 15)
 endif
+if host_os == 'windows' and vterm_dep.found()
+  # Requires a limited interactive desktop session (not a hosted CI service).
+  executable('test_pty_conpty', files('tests/test_pty_conpty.cpp', 'src/host/pty_conpty.cpp'),
+    include_directories : include_directories('src/host'))
+endif
+
 
 # ── Tools ────────────────────────────────────────────────────────────────────
 # Diagnostic utilities (capture_frame, atspi_dump are useful for manual backend

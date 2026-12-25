@@ -753,6 +753,10 @@ void host_pty_attach(HostServices *services, const HostPtyConfig *cfg)
     services->pty = (HostServiceSlot){.instance = host_pty_create(services, cfg), .invalidate = slot_invalidate,
         .wake = slot_wake, .stop = slot_stop, .destroy = slot_destroy, .stop_operation = slot_stop_operation};
     if (!services->pty.instance) host_services_status_set(services, MD_FEATURE_SHELL, HOST_FEATURE_FAILED);
+#ifdef _WIN32
+    else if (!host_pty_register_conpty(services->pty.instance))
+        host_services_status_set(services, MD_FEATURE_SHELL, HOST_FEATURE_FAILED);
+#endif
 }
 
 static MdMcpCode admit(HostPty *pty, const Owner *owner, unsigned cols, unsigned rows, Slot **out)
