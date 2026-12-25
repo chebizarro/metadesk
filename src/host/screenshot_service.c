@@ -274,7 +274,7 @@ static MdMcpOutcome screenshot_start(void *data, const MdMcpCaller *caller,
 }
 
 static void screenshot_operation(void *data, uint32_t feature, uint64_t id,
-                                 MdMcpProvenance owner, bool started)
+                                 const MdMcpCaller *owner, bool started)
 {
     HostScreenshotService *service = data;
     if (service->services)

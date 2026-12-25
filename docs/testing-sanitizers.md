@@ -41,3 +41,31 @@ Instrumented metadesk alone is not fully instrumented dependency evidence.
 For ASan use another private tree with `address` in place of `thread` and
 `-Db_sanitize=address`; do not reuse the TSan archives. Run the Nostr and MCP
 tests against each build. Delete private trees only after collecting logs.
+
+## Feature wire fuzzing
+
+`tests/fuzz/feature_fuzz.c` holds three reusable targets for `MD_PKT_FEATURE`:
+the envelope decoder/encoder, the START/STATE/COMMAND JSON parser with the
+exact-key schemas the adapters apply, and a stateful admission script
+(START/open/DATA/CREDIT/CANCEL/revoke plus raw flow and file-bucket steps).
+They abort on an invariant violation: no read past the input, canonical
+re-encoding, credit and offsets that only move forward, no operation ID reuse,
+and no state change from rejected input.
+
+Every build runs them as `feature wire fuzz (deterministic)`: each corpus seed,
+then 50000 seeded mutations per target. Replay or extend a run with
+`MD_FUZZ_SEED=N MD_FUZZ_ITERATIONS=M build/test_feature_fuzz`; set
+`MD_FUZZ_TRACE=1` to print each iteration before it runs. Run it in an
+`-Db_sanitize=address,undefined` tree to catch out-of-bounds reads.
+
+For coverage-guided fuzzing, configure a private clang tree with `-Dfuzz=true`
+(off by default; it needs libFuzzer) and seed from the same corpus:
+
+```sh
+CC=clang meson setup build-fuzz -Dfuzz=true -Db_sanitize=address,undefined -Db_lundef=false ...
+ninja -C build-fuzz test_feature_fuzz fuzz_feature_envelope fuzz_feature_json fuzz_feature_flow
+build-fuzz/test_feature_fuzz --write-corpus corpus
+build-fuzz/fuzz_feature_flow -max_total_time=600 -max_len=20000 corpus-run/flow corpus/flow
+```
+
+Add any crashing input as a seed in `tests/test_feature_fuzz.c` once fixed.

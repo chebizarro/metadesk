@@ -850,9 +850,15 @@ static MdMcpCode admit(HostPty *pty, const Owner *owner, unsigned cols, unsigned
         .activity_id = ++pty->next_activity, .host_generation = atomic_load(&pty->services->generation)};
     HostFeatureTransport transport = !owner->context ? HOST_FEATURE_STREAM :
         owner->provenance == MD_MCP_STDIO ? HOST_FEATURE_STDIO : HOST_FEATURE_HTTP;
+    /* Status identifies the owner; the audit log below stays metadata-only. */
+    HostFeatureOwner status_owner = host_feature_owner_viewer(owner->peer);
+    if (transport != HOST_FEATURE_STREAM) {
+        MdMcpCaller caller = {.provenance = owner->provenance, .connection = owner->connection};
+        memcpy(caller.pubkey, owner->peer, sizeof(caller.pubkey));
+        status_owner = host_feature_owner_mcp(&caller);
+    }
     host_services_op_started(pty->services, MD_FEATURE_SHELL, slot->activity_id, slot->host_generation,
-        transport == HOST_FEATURE_STREAM ? "viewer" : transport == HOST_FEATURE_STDIO ? "local" : "live_nip98",
-        transport, HOST_FEATURE_DUPLEX);
+        &status_owner, transport, HOST_FEATURE_DUPLEX);
     memcpy(slot->handle, handle, sizeof(handle));
     *out = slot;
     audit(pty, owner, slot->gen, "open", "admitted", slot, now);

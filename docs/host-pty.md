@@ -17,7 +17,8 @@ limit. Shutdown fences transports, invalidates leases, then cancels PTYs before
 transport quiescence. Disconnecting only the viewer does not cancel MCP PTYs.
 
 The local access status lists shell sessions as bidirectional operations, with
-transport and owner class but no identity or terminal contents. Use
+transport, owner class and owner identity (the viewer or NIP-98 pubkey, or the
+stdio connection instance) but no terminal contents. Use
 `metadesk-host access stop shell OPERATION_ID` to cancel one session by its
 status ID (not its MCP handle or wire ID). `metadesk-host access stop shell`
 cancels all terminals and disarms shell until restart. An operation remains

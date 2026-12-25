@@ -690,6 +690,21 @@ static BOOL Access(MDLocalHostPages *page, FixtureLink *link, NSWindow *window) 
         CHECK(!Button(sheet,@"Approve Once").enabled && !Button(sheet,@"Approve and Remember").enabled && !Button(sheet,@"Deny").enabled);
         CHECK(EndSheet(window,NSAlertSecondButtonReturn) && link.commands.count==1);
     }
+    /* Feature activity names its owner: a peer fingerprint with the npub as
+     * tooltip, or the local stdio connection instance. */
+    NSMutableDictionary *active=[Snapshot(11,all,now+60,NO) mutableCopy];
+    active[@"feature_status"]=@[@{@"feature":@"shell",@"state":@"active",@"armed":@YES,@"operations":@[
+        @{@"operation_id":@"3",@"owner_class":@"live_nip98",@"owner_pubkey":@KEY,@"transport":@"http",
+          @"direction":@"bidirectional"},
+        @{@"operation_id":@"4",@"owner_class":@"local",@"owner_connection":@"7",@"transport":@"stdio",
+          @"direction":@"bidirectional"}]}];
+    link.push(@"Fixture",active,policy,nil,NO);
+    NSString *peerOwner=[@"live_nip98 " stringByAppendingString:MDHostFingerprint(@KEY)];
+    CHECK(Await(^BOOL{ return LabelContains(page.computerView,peerOwner); }));
+    CHECK(LabelContains(page.computerView,@"local connection 7"));
+    NSTextField *owner=(NSTextField *)Find(page.computerView,^BOOL(NSView *v){
+        return [v isKindOfClass:NSTextField.class] && [((NSTextField *)v).stringValue containsString:peerOwner]; });
+    CHECK([owner.toolTip isEqual:MDHostNpub(@KEY)]);
     return YES;
 }
 

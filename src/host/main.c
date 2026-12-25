@@ -2201,8 +2201,9 @@ static void host_handle_feature(HostCtx *ctx, const MdPacketHeader *hdr, const u
                 frame.kind == MD_FEATURE_START && op && !host_clipboard_start_json(frame.feature, json)) {
                 uint32_t feature = md_feature_grant(frame.feature);
                 op->local_activity = ++ctx->next_feature_activity | (UINT64_C(1) << 63);
+                HostFeatureOwner owner = host_feature_owner_viewer(ctx->pending_client_pk);
                 host_services_op_started(ctx->services,feature,op->local_activity,
-                    atomic_load(&ctx->services->generation),"viewer",HOST_FEATURE_STREAM,
+                    atomic_load(&ctx->services->generation),&owner,HOST_FEATURE_STREAM,
                     feature == MD_FEATURE_FILES_WRITE ? HOST_FEATURE_IN : HOST_FEATURE_OUT);
             }
             handle(ctx, &frame, op, json, result);

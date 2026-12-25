@@ -515,7 +515,8 @@ static bool send_wire(void *data, const MdFeatureFrame *frame, MdFeatureSendClas
         w->state_class = kind;
         snprintf(w->state, sizeof(w->state), "%s", str(json, "state"));
         snprintf(w->code, sizeof(w->code), "%s", str(json, "code"));
-        w->exit_code = (int)cJSON_GetNumberValue(get(json, "exit_code"));
+        const cJSON *exit_code = get(json, "exit_code"); /* absent or null before exit */
+        w->exit_code = cJSON_IsNumber(exit_code) ? (int)exit_code->valuedouble : 0;
         cJSON_Delete(json);
     } else if (frame->kind == MD_FEATURE_CREDIT) {
         MD_CHECK(!strcmp(w->state, "open"));
@@ -980,6 +981,9 @@ static void test_local_stop(void)
     const cJSON *viewer_op = cJSON_GetArrayItem(activity, 0), *mcp_op = cJSON_GetArrayItem(activity, 1);
     MD_CHECK(!strcmp(str(viewer_op, "transport"), "stream") && !strcmp(str(viewer_op, "owner_class"), "viewer"));
     MD_CHECK(!strcmp(str(mcp_op, "transport"), "stdio") && !strcmp(str(mcp_op, "owner_class"), "local"));
+    /* The local snapshot names the owner: viewer peer or stdio connection. */
+    MD_CHECK(!strcmp(str(viewer_op, "owner_pubkey"), "peer") && !get(viewer_op, "owner_connection"));
+    MD_CHECK(!strcmp(str(mcp_op, "owner_connection"), "1") && !get(mcp_op, "owner_pubkey"));
     MD_CHECK(!strcmp(str(viewer_op, "direction"), "bidirectional") &&
              !strcmp(str(mcp_op, "direction"), "bidirectional"));
     uint64_t id = strtoull(str(viewer_op, "operation_id"), NULL, 10);

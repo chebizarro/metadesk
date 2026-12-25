@@ -304,6 +304,33 @@ def main():
                         rpc(f'screenshot-{rid}', tool_call(rid, name, args), 200)))
                     print('PASS: co-host NIP-98 screenshot contains the stream worker frame')
 
+                # Headless `metadesk-host access features|stop` against this live host.
+                def access(*args, code=0):
+                    p = run([host, 'access', '--socket', str(root/'host.sock'), *args], code)
+                    return {row['feature']: row for row in json.loads(p.stdout)} if code == 0 else p
+
+                rows = access('features')
+                assert set(rows) == {'screenshot', 'audio-live', 'audio-record', 'files-read',
+                                     'files-write', 'shell'}, rows
+                assert rows['screenshot']['armed'] == screenshot, rows
+                assert rows['screenshot']['state'] == ('ready' if screenshot else 'disabled'), rows
+                assert all(row['operations'] == [] for row in rows.values()), rows
+                refused = access('stop', 'screenshot', '424242', code=1)
+                assert 'not_found' in refused.stderr and not refused.stdout, refused
+                assert 'invalid' in access('stop', 'not-a-feature', code=1).stderr
+                access('stop', code=2)
+                access('features', 'extra', code=2)
+                assert 'endpoint unavailable' in run([host, 'access', '--socket', str(root/'absent.sock'),
+                                                      'features'], 1).stderr
+                rows = access('stop', 'screenshot')
+                assert rows['screenshot']['state'] == 'disabled' and not rows['screenshot']['armed'], rows
+                assert access('features')['screenshot']['state'] == 'disabled'
+                if screenshot:
+                    stopped = json.loads(rpc('screenshot-stopped',
+                                             tool_call(90, 'metadesk_screenshot', {}), 200))
+                    assert 'error' in stopped or stopped['result'].get('isError'), stopped
+                print('PASS: access features/stop CLI lists, refuses unknown IDs and disarms the live host')
+
                 stream_conn, stream = request('before-revoke')
                 try:
                     assert stream.status == 200, stream.status
