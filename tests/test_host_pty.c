@@ -2,6 +2,11 @@
 #include "md_mcp_fixture.h"
 #include "md_test.h"
 #include "md_time.h"
+#ifdef MD_HAVE_VIEWER_TERMINAL
+#include "terminal_view.h"
+#include "viewer_input.h"
+#include "input_event.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -460,6 +465,157 @@ static MdFeatureAdmission viewer(Fake *f, MdFeatureOperations *ops, Wire *wire, 
     return result;
 }
 
+#ifdef MD_HAVE_VIEWER_TERMINAL
+typedef struct {
+    Fake *fake;
+    MdFeatureOperations host, client;
+    MdTerminalView terminal;
+    unsigned key_ups;
+} TerminalFixture;
+
+static bool viewer_recv(void *user, const MdFeatureFrame *f, MdFeatureSendClass cls, bool discard)
+{
+    (void)cls;
+    (void)discard;
+    TerminalFixture *t = user;
+    uint8_t wire[MD_FEATURE_PAYLOAD_MAX];
+    size_t len = md_feature_encode(f, wire, sizeof(wire));
+    MdFeatureFrame decoded;
+    MdFeatureOperation *op;
+    cJSON *json;
+    MD_CHECK(md_feature_receive(&t->client, wire, len, MD_FEATURE_HOST,
+        MD_FEATURE_SHELL, MD_FEATURE_SHELL, &decoded, &op, &json) == MD_FEATURE_DISPATCH);
+    MD_CHECK(md_terminal_receive(&t->terminal, &decoded, json));
+    cJSON_Delete(json);
+    return true;
+}
+
+static bool viewer_send(void *user, const MdFeatureFrame *f, MdFeatureSendClass cls)
+{
+    (void)cls;
+    TerminalFixture *t = user;
+    uint8_t wire[MD_FEATURE_PAYLOAD_MAX];
+    size_t len = md_feature_encode(f, wire, sizeof(wire));
+    MdFeatureFrame decoded;
+    MdFeatureOperation *op;
+    cJSON *json;
+    MdFeatureAdmission result = md_feature_receive(&t->host, wire, len, MD_FEATURE_VIEWER,
+        MD_FEATURE_SHELL, MD_FEATURE_SHELL, &decoded, &op, &json);
+    MD_CHECK(result == MD_FEATURE_DISPATCH);
+    host_pty_stream_receive(t->fake->pty, 3, "peer", &decoded, op, json, result, viewer_recv, t);
+    cJSON_Delete(json);
+    return true;
+}
+
+static void fixture_key(void *user, uint8_t event, uint8_t detail, int16_t x,
+                        int16_t y, const char *name)
+{
+    (void)detail; (void)x; (void)y; (void)name;
+    TerminalFixture *t = user;
+    if (event == MD_INPUT_EV_KEY_UP) ++t->key_ups;
+}
+
+static void test_terminal_viewer(void)
+{
+    Fake f = {0};
+    init(&f);
+    MD_CHECK(host_pty_register(f.pty, &launcher, &f));
+    TerminalFixture t = {.fake = &f};
+    MdTerminalView *v = &t.terminal;
+    MD_CHECK(!md_terminal_start(v, &t.client, 1, MD_FEATURE_SHELL, 0, viewer_send, &t));
+    MD_CHECK(md_terminal_start(v, &t.client, 1, MD_FEATURE_SHELL, MD_FEATURE_SHELL, viewer_send, &t));
+    WAIT(&f, atomic_load(&f.gen) != 0);
+    uint64_t gen = atomic_load(&f.gen);
+    notify(&f, gen, HOST_PTY_SPAWNED, 0);
+    host_pty_stream_pump(f.pty, 3, &t.host, viewer_recv, &t);
+    MD_CHECK(v->op->opened && v->screen);
+    md_terminal_pump(v);
+
+    MdViewerInput desktop = {0};
+    SDL_Event key = {.key = {.type = SDL_KEYDOWN,
+        .keysym = {.sym = SDLK_c, .scancode = SDL_SCANCODE_C}}};
+    MD_CHECK(!md_terminal_event(v, &key, 1));
+    md_viewer_input_event(&desktop, &key, true, false, false, 0, 0, 0, fixture_key, &t);
+    v->w = v->h = 50;
+    SDL_Event click = {.button = {.type = SDL_MOUSEBUTTONDOWN, .button = SDL_BUTTON_LEFT, .x = 5, .y = 5}};
+    MD_CHECK(md_terminal_event(v, &click, 0) && v->focus_pending && !v->focused);
+    md_terminal_resolve_focus(v, false); /* click covered by another window */
+    MD_CHECK(!v->focused && !md_terminal_event(v, &key, 1));
+    MD_CHECK(md_terminal_event(v, &click, 0));
+    md_terminal_resolve_focus(v, true);
+    MD_CHECK(v->focused);
+    md_viewer_input_release(&desktop, true, true, fixture_key, &t);
+    MD_CHECK(t.key_ups == 1 && !desktop.keys[SDL_SCANCODE_C]);
+    MD_CHECK(md_terminal_event(v, &key, 1));
+    key.key.keysym.sym = SDLK_x;
+    MD_CHECK(md_terminal_event(v, &key, 4));
+    SDL_Event text = {.text = {.type = SDL_TEXTINPUT, .text = "é"}};
+    MD_CHECK(md_terminal_event(v, &text, 0));
+    md_terminal_pump(v);
+    atomic_store(&f.budget, 5);
+    notify(&f, gen, HOST_PTY_WRITABLE, 0);
+    WAIT(&f, atomic_load(&f.input) == 5);
+    char bytes[5];
+    MD_CHECK(read(f.sockets[1], bytes, sizeof(bytes)) == 5);
+    MD_CHECK(!memcmp(bytes, "\003\033xé", 5));
+    key.key.keysym.sym = SDLK_ESCAPE;
+    MD_CHECK(!md_terminal_event(v, &key, 0) && !v->focused);
+    MD_CHECK(!md_terminal_event(v, &text, 0));
+    md_terminal_event(v, &click, 0);
+    md_terminal_resolve_focus(v, true);
+    key.key.keysym.sym = SDLK_F1;
+    MD_CHECK(!md_terminal_event(v, &key, 0) && !v->focused);
+
+    v->want_cols = 90; v->want_rows = 30;
+    md_terminal_pump(v);
+    WAIT(&f, atomic_load(&f.cols) == 90);
+    host_pty_stream_pump(f.pty, 3, &t.host, viewer_recv, &t);
+    int rows, cols;
+    vterm_get_size(v->vt, &rows, &cols);
+    MD_CHECK(rows == 30 && cols == 90);
+
+    const char output[] = "\033[?1049hé";
+    MD_CHECK(write(f.sockets[1], output, sizeof(output) - 1) == sizeof(output) - 1);
+    notify(&f, gen, HOST_PTY_READABLE, 0);
+    WAIT(&f, atomic_load(&f.drained) == sizeof(output) - 1);
+    host_pty_stream_pump(f.pty, 3, &t.host, viewer_recv, &t);
+    VTermScreenCell cell;
+    MD_CHECK(vterm_screen_get_cell(v->screen, (VTermPos){0, 0}, &cell) && cell.chars[0] == 0xe9);
+    md_terminal_pump(v);
+    MD_CHECK(v->op->flow[MD_FEATURE_HOST].consumed == sizeof(output) - 1);
+    MD_CHECK(md_terminal_stop(v) && !v->focused && v->closing);
+    WAIT(&f, atomic_load(&f.stop) == 1);
+    notify(&f, gen, HOST_PTY_EXITED, 0);
+    notify(&f, gen, HOST_PTY_CLEANED, 0);
+    WAIT(&f, atomic_load(&f.released) == 1);
+    host_pty_stream_pump(f.pty, 3, &t.host, viewer_recv, &t);
+    MD_CHECK(!v->op && !v->screen && !strcmp(v->status, "Terminal stopped"));
+    host_pty_stream_terminal_dequeued(f.pty, 3, &t.host, 1);
+    MD_CHECK(md_terminal_start(v, &t.client, 2, MD_FEATURE_SHELL, MD_FEATURE_SHELL, viewer_send, &t));
+    WAIT(&f, atomic_load(&f.gen) != gen);
+    gen = atomic_load(&f.gen);
+    notify(&f, gen, HOST_PTY_SPAWNED, 0);
+    host_pty_stream_pump(f.pty, 3, &t.host, viewer_recv, &t);
+    md_terminal_pump(v);
+    MD_CHECK(write(f.sockets[1], "z", 1) == 1);
+    MD_CHECK(shutdown(f.sockets[1], SHUT_WR) == 0);
+    notify(&f, gen, HOST_PTY_READABLE, 0);
+    WAIT(&f, atomic_load(&f.eof));
+    notify(&f, gen, HOST_PTY_EXITED, 0);
+    notify(&f, gen, HOST_PTY_CLEANED, 0);
+    WAIT(&f, atomic_load(&f.released) == 2);
+    host_pty_stream_pump(f.pty, 3, &t.host, viewer_recv, &t);
+    MD_CHECK(!v->op && v->screen && !strcmp(v->status, "Terminal exited (EOF)"));
+    MD_CHECK(vterm_screen_get_cell(v->screen, (VTermPos){0, 0}, &cell) && cell.chars[0] == 'z');
+    host_pty_stream_terminal_dequeued(f.pty, 3, &t.host, 2);
+    md_terminal_clear(v, "Terminal disconnected");
+    MD_CHECK(!v->screen && !v->focused);
+    md_feature_operations_clear(&t.client);
+    md_feature_operations_clear(&t.host);
+    clear(&f);
+}
+#endif
+
 static void test_stream(void)
 {
     Fake f = {0};
@@ -772,6 +928,9 @@ int main(void)
 {
     test_mcp();
     test_stream();
+#ifdef MD_HAVE_VIEWER_TERMINAL
+    test_terminal_viewer();
+#endif
     test_limits();
     test_cohost();
     test_local_stop();

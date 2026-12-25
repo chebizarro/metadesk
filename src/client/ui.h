@@ -41,6 +41,7 @@ typedef enum {
     MD_OVERLAY_NONE, MD_OVERLAY_DISCONNECT, MD_OVERLAY_RETRY, MD_OVERLAY_QUIT,
     MD_OVERLAY_LOAD_HOSTS, MD_OVERLAY_CLOSE_HOSTS, MD_OVERLAY_SWITCH_HOST, MD_OVERLAY_SCREENSHOT,
     MD_OVERLAY_SAVE_SCREENSHOT,
+    MD_OVERLAY_TERMINAL_OPEN, MD_OVERLAY_TERMINAL_STOP,
 } MdOverlayAction;
 
 const char *md_client_phase_label(MdClientPhase phase);
@@ -66,6 +67,10 @@ typedef struct {
     MdClientPhase phase;
     MdClientError error;
     uint32_t granted_caps;
+#ifdef MD_HAVE_VIEWER_TERMINAL
+    struct MdTerminalView *terminal;
+    bool terminal_available;
+#endif
     bool screenshot_available;
     const char *screenshot_status;
     /* Complete PNG only, borrowed for this render call. */
