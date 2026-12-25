@@ -143,10 +143,30 @@ bool md_feature_queue_push(MdSendQueue *q, const MdFeatureFrame *f,
     return true;
 }
 
+static void cancel_queued(MdSendQueue *q, uint64_t id, bool replace_terminal) {
+    for (unsigned i = 0; i < q->count;) {
+        if (slot(q, i)->feature.operation_id != id) { i++; continue; }
+        MdSendPacket p = remove_at(q, i);
+        if (replace_terminal && p.terminal && !p.refusal) {
+            /* Every reserved terminal in the lane consumed one slot in
+             * this table; the bound on both together leaves room here. */
+            unsigned reserved = terminal_slot(q, 0);
+            if (reserved < MD_FEATURE_ACTIVE_MAX) {
+                q->terminals[reserved].id = id;
+                q->terminals[reserved].data = p.data;
+                continue;
+            }
+        }
+        free(p.data);
+    }
+}
+
 void md_feature_queue_cancel(MdSendQueue *q, uint64_t id) {
-    for (unsigned i = 0; i < q->count;)
-        if (slot(q, i)->feature.operation_id == id) free(remove_at(q, i).data);
-        else i++;
+    cancel_queued(q, id, false);
+}
+
+void md_feature_queue_cancel_for_replacement(MdSendQueue *q, uint64_t id) {
+    cancel_queued(q, id, true);
 }
 
 void md_feature_queue_prune(MdSendQueue *q, uint32_t grants, uint32_t epoch) {

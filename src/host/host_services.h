@@ -16,6 +16,8 @@ typedef struct {
     void (*wake)(void *);
     void (*stop)(void *);
     void (*destroy)(void *);
+    /* Optional service-owned status ID. Return the viewer wire ID, or zero. */
+    bool (*stop_operation)(void *, uint64_t, uint64_t *wire_id);
 } HostServiceSlot;
 
 typedef struct HostFiles HostFiles;
@@ -25,7 +27,8 @@ typedef enum {
 } HostFeatureState;
 typedef enum { HOST_FEATURE_STREAM, HOST_FEATURE_HTTP, HOST_FEATURE_STDIO } HostFeatureTransport;
 typedef enum { HOST_FEATURE_OUT, HOST_FEATURE_IN, HOST_FEATURE_DUPLEX } HostFeatureDirection;
-enum { HOST_FEATURE_ACTIVITY_LIMIT = 32 }; /* 16 MCP + 16 stream */
+enum { HOST_PTY_SESSION_LIMIT = 2, HOST_FEATURE_ACTIVITY_LIMIT = 32 + HOST_PTY_SESSION_LIMIT };
+/* 16 contextual leases + 16 stream operations + independent PTY slots. */
 typedef struct {
     uint32_t feature;
     uint64_t id, generation;
@@ -50,6 +53,7 @@ typedef struct {
     MdMcpContext *mcp;
     MdMcpHostProviders mcp_providers;
     void *stream_data;
+    /* Whole-shell Stop also publishes disarm under the viewer writer lock. */
     bool (*stream_stop)(void *, uint32_t, uint64_t);
     void *capture_stop_data;
     void (*capture_stop)(void *);

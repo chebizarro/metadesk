@@ -44,6 +44,9 @@ void md_feature_queue_release(MdSendQueue *queue, uint64_t id);
 bool md_feature_queue_push(MdSendQueue *queue, const MdFeatureFrame *frame,
     MdFeatureSender sender, uint32_t epoch, MdFeatureSendClass send_class, uint64_t now_ns);
 void md_feature_queue_cancel(MdSendQueue *queue, uint64_t operation_id);
+/* Purge queued packets for a still-admitted operation. Reclaim a queued
+ * non-refusal terminal's backing buffer for an allocation-free replacement. */
+void md_feature_queue_cancel_for_replacement(MdSendQueue *queue, uint64_t operation_id);
 void md_feature_queue_prune(MdSendQueue *queue, uint32_t grants, uint32_t epoch);
 /* Caller checks control first. With video pending, allow at most one packet
  * per feature class until the caller commits video and resets the budgets. */

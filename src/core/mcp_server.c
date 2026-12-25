@@ -272,9 +272,12 @@ static int handle_tools_call(MdMcpServer *s, const MdJsonRpcId *id,
                 } else {
                     bound.required_feature = feature;
                     md_mcp_caller_refresh(&bound);
-                    if (!(bound.features & feature)) outcome.code = MD_MCP_DENIED;
-                    else if (!md_mcp_reply_reserve(reply, &bound)) outcome.code = MD_MCP_BUSY;
-                    else outcome = tool->contextual(&bound, arguments, tool->userdata);
+                    if (!tool_eligible(tool, &bound) || !(bound.features & feature)) outcome.code = MD_MCP_DENIED;
+                    else {
+                        reply->large_build = tool->large_reply;
+                        if (!md_mcp_reply_reserve(reply, &bound)) outcome.code = MD_MCP_BUSY;
+                        else outcome = tool->contextual(&bound, arguments, tool->userdata);
+                    }
                 }
             }
         }
