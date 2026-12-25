@@ -8,6 +8,13 @@
 #define MCP_CAPTURE_INTERVAL_MS (1000u / MCP_CAPTURE_FPS)
 #define MCP_CAPTURE_FIRST_FRAME_MS 5000u
 
+static void notify_source_lost(HostMcpCapture *capture) {
+    pthread_mutex_lock(&capture->mu);
+    if (!capture->stopping && capture->on_source_lost)
+        capture->on_source_lost(capture->loss_data);
+    pthread_mutex_unlock(&capture->mu);
+}
+
 static void *capture_pump(void *userdata) {
     HostMcpCapture *capture = userdata;
     pthread_mutex_lock(&capture->mu);
@@ -18,7 +25,11 @@ static void *capture_pump(void *userdata) {
         int rc = host_capture_owner_acquire(capture->owner, MCP_CAPTURE_INTERVAL_MS, &frame);
         if (rc != 0 && rc != MD_CAPTURE_IDLE) {
             fprintf(stderr, "host[mcp]: capture stopped (%d); restart locally to rearm\n", rc);
-            goto stop;
+            /* acquire() has already fenced the cache. Retire MCP results
+             * before backend stop, which can wait for platform teardown. */
+            notify_source_lost(capture);
+            host_capture_owner_stop(capture->owner);
+            return NULL;
         }
         /* Damage-idle keeps the last healthy frame. Pace even backends that
          * return immediately, and let shutdown wake the pacing wait. */
@@ -35,6 +46,7 @@ static void *capture_pump(void *userdata) {
     pthread_mutex_unlock(&capture->mu);
 stop:
     host_capture_owner_stop(capture->owner);
+    notify_source_lost(capture);
     return NULL;
 }
 
@@ -46,7 +58,7 @@ int host_mcp_capture_arm(HostMcpCapture *capture, HostCaptureOwner **owned, bool
     cfg.target_fps = MCP_CAPTURE_FPS;
     /* The selected source is pinned while armed (owner decision 10).
      * Neither this pump nor MCP dispatch has a source-switch/rearm path. */
-    HostCaptureOwner *owner = host_capture_owner_create(&cfg);
+    HostCaptureOwner *owner = host_capture_owner_create_bounded(&cfg);
     HostCaptureFrame first;
     int rc = host_capture_owner_arm(owner, MCP_CAPTURE_FIRST_FRAME_MS, &first);
     if (rc != 0) goto fail_owner;
@@ -66,6 +78,14 @@ fail_mutex:
 fail_owner:
     host_capture_owner_destroy(owner);
     return rc;
+}
+
+void host_mcp_capture_watch_loss(HostMcpCapture *capture, void (*callback)(void *), void *data) {
+    if (!capture->owner) return;
+    pthread_mutex_lock(&capture->mu);
+    capture->on_source_lost = callback;
+    capture->loss_data = data;
+    pthread_mutex_unlock(&capture->mu);
 }
 
 void host_mcp_capture_stop(HostMcpCapture *capture) {
