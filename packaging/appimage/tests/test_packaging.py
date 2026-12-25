@@ -29,7 +29,7 @@ class Packaging(unittest.TestCase):
             self.assertEqual(manifest['app-id'],f'org.metadesk.{product}')
             self.assertEqual(manifest['runtime'],'org.gnome.Platform')
             self.assertIn('sh packaging/flatpak/wrap-runtime.sh '+product.lower(), manifest['modules'][-1]['build-commands'])
-            self.assertEqual(set(manifest['finish-args']),{'--share=network','--socket=wayland','--socket=fallback-x11','--share=ipc','--device=dri','--talk-name=org.freedesktop.secrets'})
+            self.assertEqual(set(manifest['finish-args']),{'--share=network','--socket=wayland','--socket=pulseaudio','--socket=fallback-x11','--share=ipc','--device=dri','--talk-name=org.freedesktop.secrets'})
     def test_intel_only_vpl(self):
         mods = json.loads((ROOT/'packaging/flatpak/modules.json').read_text())['modules']
         vpl = next(m for m in mods if m['name']=='onevpl')

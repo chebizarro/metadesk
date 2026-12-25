@@ -60,12 +60,14 @@ build_deb() {
     reject_codecs "$work/deb-payload"
     [[ -z $(find "$work/deb-payload" -iname 'libavcodec*' -o -iname 'libavutil*') ]]
     mkdir "$work/native-smoke"
+    cp "$src/packaging/smoke-audio.py" "$work/native-smoke/"
     cp "${deb[0]}" "$work/native-smoke/metadesk.deb"
     cp "${manager[0]}" "$work/native-smoke/metadesk-manager.deb"
     docker run --rm -v "$work/native-smoke:/packages:ro" "$image" sh -ec '
         apt-get update --error-on=any
-        apt-get install -y --no-install-recommends /packages/metadesk.deb
+        apt-get install -y --no-install-recommends python3 /packages/metadesk.deb
         metadesk-host --help
+        python3 /packages/smoke-audio.py /usr/bin/metadesk-host
         metadesk-client --help
         ldd /usr/bin/metadesk-host > /tmp/closure
         if grep "not found" /tmp/closure; then exit 1; fi
@@ -128,11 +130,13 @@ build_rpm() {
     local rpm=("$work/rpmbuild/RPMS/$arch/"metadesk-[0-9]*.rpm) name
     [[ ${#rpm[@]} == 1 && -f ${rpm[0]} ]]
     mkdir "$work/native-smoke"
+    cp "$src/packaging/smoke-audio.py" "$work/native-smoke/"
     cp "${rpm[0]}" "$work/native-smoke/metadesk.rpm"
     docker run --rm -v "$work/native-smoke:/packages:ro" "$FEDORA" bash -euc '
-        dnf -y --setopt=install_weak_deps=False install /packages/metadesk.rpm
+        dnf -y --setopt=install_weak_deps=False install python3 /packages/metadesk.rpm
         rpm -V metadesk
         metadesk-host --help
+        python3 /packages/smoke-audio.py /usr/bin/metadesk-host
         metadesk-client --help
         metadesk-host --no-capture --no-input --fips-mode embedded --fips-stun stun:192.0.2.1:3478 > /tmp/embedded 2>&1 || true
         grep -F "requires a signer" /tmp/embedded

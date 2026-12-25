@@ -1,4 +1,16 @@
 {
+  "opus": {
+    "version": "1.6.1-2",
+    "license": "BSD-3-Clause"
+  },
+  "libogg": {
+    "version": "1.3.6-1",
+    "license": "BSD-3-Clause"
+  },
+  "speexdsp": {
+    "version": "1.2.1-2",
+    "license": "BSD-3-Clause"
+  },
   "brotli": {
     "version": "1.2.1-1",
     "license": "MIT"

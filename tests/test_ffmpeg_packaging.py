@@ -33,8 +33,10 @@ for arg; do
     case "$arg" in
         --prefix=*) printf '%s\\n' "${arg#*=}" > .prefix ;;
         --enable-encoder=*) encoders=${arg#*=} ;;
+        --enable-swresample) swresample=1 ;;
     esac
 done
+printf '#define CONFIG_SWRESAMPLE %s\n' "${swresample:-0}" > config.h
 printf '#define CONFIG_H264_DECODER 1\\n#define CONFIG_H264_PARSER 1\\n' > config_components.h
 for name in $(printf '%s' "$encoders" | tr ',' ' ' | tr '[:lower:]' '[:upper:]'); do
     printf '#define CONFIG_%s_ENCODER 1\\n' "$name" >> config_components.h
@@ -69,6 +71,7 @@ echo 'License: LGPL version 2.1 or later'
                     args = (self.root / output / 'configure-args.txt').read_text().splitlines()
                     encoders = (self.root / output / 'encoders.txt').read_text().strip().split(',')
                     intel = arch in ('x86_64', 'x86', 'i686')
+                    self.assertEqual('--enable-swresample' in args, profile == 'windows')
                     self.assertEqual('--enable-libvpl' in args, intel)
                     self.assertEqual('--disable-libvpl' in args, not intel)
                     self.assertEqual('h264_qsv' in encoders, intel)
@@ -119,6 +122,13 @@ echo 'License: LGPL version 2.1 or later'
         self.assertFalse((self.root / "output/configure-args.txt").exists())
         self.assertEqual(self.encoder.read_text(), fixed)
         self.assertEqual((self.root / "output/source/libavcodec/mfenc.c").read_text(), fixed)
+
+    def test_desktop_profile_fails_when_swresample_is_missing(self):
+        configure = self.source / "configure"
+        configure.write_text(configure.read_text().replace("swresample=1", "swresample=0"))
+        result = self.run_profile("macos")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing libswresample", result.stdout)
 
     def test_macos_does_not_stage_windows_patch(self):
         result = self.run_profile("macos")

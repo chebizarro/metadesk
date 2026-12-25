@@ -1,5 +1,8 @@
 {
   "dmg": {
+    "opus": "6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1",
+    "libogg": "83e6704730683d004d20e21b8f7f55dcb3383cdf84c0daedf30bde175f774638",
+    "speexdsp": "8c777343e4a6399569c72abc38a95b24db56882c83dbdb6c6424a5f4aeb54d3d",
     "libpng": "ef1bccad2b2a58eb3c09e06ffe3b72b8604abda8b5011e4c4bb5391989040f26",
     "cjson": "c859b25da02955fef659d658b8f324b5cde87be3",
     "curl": "fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174",
@@ -19,6 +22,7 @@
     "secp256k1": "6e2c8bc4ecdc6e71dbe7a368f360d8d453ce435d"
   },
   "flatpak": {
+    "opus": "6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1",
     "cjson": "c859b25da02955fef659d658b8f324b5cde87be3",
     "jansson": "684e18c927e89615c2d501737e90018f4930d6c5",
     "libb2": "53626fddce753c454a3fea581cbbc7fe9bbcf0bc70416d48fdbbf5d87ef6c72e",

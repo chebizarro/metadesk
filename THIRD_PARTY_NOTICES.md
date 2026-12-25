@@ -70,6 +70,9 @@ client/manager (future manager dependencies apply only when it is included).
 | nostrc core/NIPs/libgo, nsync | P | P | P (system later) | P | P |
 | libnostr-json | B | B | P | B | P |
 | FFmpeg avcodec/avutil, minimal LGPL build | B | B | S (distro build) | B | B (own module) |
+| Opus (BSD-3-Clause) | B | B | S | — | B |
+| Ogg and SpeexDSP (BSD-3-Clause) | B (host) | B (host) | S | — | — |
+| FFmpeg libswresample (LGPL-2.1-or-later in the private profile) | B (host) | B (host) | S (distro build) | — | — |
 | SDL2, ImGui (+SDL3 only for sdl2-compat) | B/P | B/P | S/P | — | R or B/P |
 | libyuv (+JPEG if enabled), secp256k1, libsodium | B/P | B/P | S or P | B/P | B/P |
 | cJSON, jansson, libb2 | B/P | B/P | S or P | B/P | B/P |
@@ -204,7 +207,7 @@ the distro's copyright metadata, not inferred from this macOS snapshot.
 |---|---|
 | libopus 1.6.1 (`opt/opus/COPYING`), Debian `libopus0` | BSD-3-Clause; retain selected-source per-file notices and applicable Opus patent terms. |
 | libogg 1.3.6 (`opt/libogg/COPYING`), Debian `libogg0` | BSD-3-Clause; retain applicable additional notices. |
-| libswresample + libavutil (FFmpeg `LICENSE.md`, Debian `libswresample4` copyright) | FFmpeg LGPL-2.1-or-later baseline, subject to build configuration and per-file terms. Inventory the actual linked build, corresponding source and replacement rights before distributing. The host audio dependency is independent of the minimal H.264 recipe; discovery alone is not release qualification. |
+| libswresample + libavutil (FFmpeg `LICENSE.md`, Debian `libswresample4` copyright) | FFmpeg LGPL-2.1-or-later baseline, subject to build configuration and per-file terms. Inventory the actual linked build, corresponding source and replacement rights before distributing. The macOS and Windows minimal FFmpeg builds also enable shared libswresample; this does not change their H.264 encoder inventory. Native Linux uses the distro build. |
 | SpeexDSP 1.2.1 (`opt/speexdsp/COPYING`), Debian `libspeexdsp1` | BSD-3-Clause for the library; retain applicable selected-source notices. Optional alternative resampler, inventory it if linked even when not the default. |
 
 ### Additional closure and Linux system libraries
@@ -260,7 +263,7 @@ Release checklist, following [FFmpeg's compliance guidance](https://ffmpeg.org/l
   page; an upstream homepage alone is not a corresponding-source offer.
 - Include `COPYING.LGPLv2.1`, FFmpeg's attribution and applicable per-file
   notices in the artifact, documentation and About/license UI.
-- Dynamically link avcodec/avutil (DLL/dylib/so). Preserve users' ability to
+- Dynamically link avcodec/avutil and, for host audio, libswresample (DLL/dylib/so). Preserve users' ability to
   replace them with compatible modified versions, and document how to run a
   modified local bundle (including re-signing on macOS). If static linking is
   ever introduced, supply relinkable application objects and instructions.

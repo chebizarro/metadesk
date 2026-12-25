@@ -8,6 +8,7 @@ src=$(realpath "$1") nostrc=$(realpath "$2") build=$3 prefix=$4 product=$5
 case "$product" in client) client=true; manager=false ;; manager) client=true; manager=true ;; *) exit 2 ;; esac
 [ ! -e "$build" ] || { echo 'build must be new' >&2; exit 2; }
 export PKG_CONFIG_PATH="$nostrc/lib/pkgconfig:$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+pkg-config --exists opus || { echo "Flatpak viewer requires Opus" >&2; exit 1; }
 : "${MD_FIPSNODE_PREFIX:?the client needs the embedded FIPS node (packaging/linux/build-fipsnode.sh)}"
 # shellcheck source=packaging/linux/fipsnode-prefix.sh
 . "$src/packaging/linux/fipsnode-prefix.sh"

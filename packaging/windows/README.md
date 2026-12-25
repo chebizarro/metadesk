@@ -50,7 +50,7 @@ DPAPI-encrypted.
 Use a CLANGARM64 shell in a private tree, **never** a sibling's build/install
 paths. Prerequisites: MSYS2 clang, Python >=3.12, CMake, Meson, Ninja, pkgconf;
 MSYS git/make/patch/diffutils; installed CLANGARM64 development/runtime packages
-listed in `docs/testing/windows-build.md` plus libvpl, libsodium, libyaml, GLib and libpng. The VM qualification
+listed in `docs/testing/windows-build.md` plus libvpl, libsodium, libyaml, GLib, libpng, opus, libogg and speexdsp. The VM qualification
 extracts the three missing MSYS tools privately, without altering its package
 database. All compile commands are bounded to `-j2`. In `sources.lock.json`,
 `type: git` (FFmpeg, nv-codec-headers, nostrc and secp256k1) shallow-fetches

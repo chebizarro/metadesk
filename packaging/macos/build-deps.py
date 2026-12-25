@@ -154,6 +154,9 @@ def main():
             ('zlib', 'Apple SDK zlib (OS-owned, not redistributed)', '1.2.12', f'Libs: -lz\nCflags: -I{sdk}/usr/include')):
         (prefix / f'lib/pkgconfig/{pc}.pc').write_text(f'Name: {pc}\nDescription: {description}\nVersion: {version}\n{flags}\n')
     # The screenshot encoder is private to the host; zlib comes from the SDK.
+    cmake('opus', '-DOPUS_BUILD_PROGRAMS=OFF', '-DOPUS_BUILD_TESTING=OFF')
+    cmake('libogg', '-DBUILD_TESTING=OFF')
+    configure('speexdsp')
     cmake('libpng', '-DPNG_SHARED=ON', '-DPNG_STATIC=OFF', '-DPNG_FRAMEWORK=OFF',
           '-DPNG_TESTS=OFF', '-DPNG_TOOLS=OFF', '-DZLIB_ROOT=' + sdk + '/usr')
     configure('libb2', '--disable-native', '--disable-openmp')
@@ -196,7 +199,8 @@ Cflags: -I${{includedir}}
     run('ffmpeg', [REPO / 'packaging/ffmpeg/build-minimal-lgpl.sh', 'macos', sources['ffmpeg'], ffout])
     for sub in ('include', 'lib'):
         shutil.copytree(ffout / 'install' / sub, prefix / sub, dirs_exist_ok=True, symlinks=True)
-    for pc in (prefix / 'lib/pkgconfig').glob('libav*.pc'):
+    pc_dir = prefix / 'lib/pkgconfig'
+    for pc in [*pc_dir.glob('libav*.pc'), pc_dir / 'libswresample.pc']:
         pc.write_text(pc.read_text().replace(str(ffout / 'install'), str(prefix)))
     codec_flags = shlex.split(subprocess.check_output(
         ['pkg-config', '--cflags', '--libs', 'libavcodec', 'libavutil'], env=env, text=True))

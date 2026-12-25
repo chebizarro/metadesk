@@ -140,7 +140,7 @@ def main():
         if key in inventory:
             require(inventory[key]['sha256'] == sha(src), f'ambiguous DLL: {key}')
             continue
-        require(not re.search(r'x26[45]|openh264|avformat|avfilter|swscale|swresample', key), f'forbidden DLL {key}')
+        require(not re.search(r'x26[45]|openh264|avformat|avfilter|swscale', key), f'forbidden DLL {key}')
         headers = run(readobj, '--file-headers', '--coff-imports', src)
         require('IMAGE_FILE_MACHINE_ARM64' in headers, f'not ARM64: {src}')
         imports = sorted(set(re.findall(r'^  Name: (.+\.dll)\s*$', headers, re.M | re.I)), key=str.lower)
@@ -179,11 +179,11 @@ def main():
         shutil.copy2(src, out / src.name)
         for dll in imports:
             matches = [d / dll for d in roots if (d / dll).is_file()]
-            if dll.lower().startswith(('avcodec-', 'avutil-')):
+            if dll.lower().startswith(('avcodec-', 'avutil-', 'swresample-')):
                 require(matches and matches[0].parent == roots[0], 'FFmpeg must resolve privately')
             if matches:
                 # Ordered roots deliberately override the stock FFmpeg DLLs.
-                if not dll.lower().startswith(('avcodec-', 'avutil-')):
+                if not dll.lower().startswith(('avcodec-', 'avutil-', 'swresample-')):
                     require(all(sha(x) == sha(matches[0]) for x in matches), f'ambiguous import: {dll}')
                 queue.append(matches[0])
             elif dll.lower().startswith(('api-ms-win-', 'ext-ms-win-')) or (system / dll).is_file():

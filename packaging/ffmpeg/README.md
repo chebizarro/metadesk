@@ -15,6 +15,9 @@ encoder. libvpl and h264_qsv are requested only for x86/x86_64 targets.
 `-dumpmachine` determines the target, not the build machine's CPU.
 `profile-encoders.sh` is shared by configure and Linux runtime inventory gates.
 The three-argument build interface is unchanged. macOS remains VideoToolbox.
+The macOS and Windows profiles additionally build shared libswresample for
+host audio. This does not enable any FFmpeg audio codec or change the H.264
+inventory. The container and Flatpak FFmpeg profiles remain video-only.
 
 The Windows result below is historical, before this policy change; its four
 encoders are not the new ARM64 expected inventory. The measured MF patch result

@@ -16,6 +16,11 @@ cmp "$inputs/sources.lock.json" "$repo/packaging/windows/sources.lock.json" || {
   echo 'inputs do not match the reviewed Windows source lock' >&2; exit 2;
 }
 mkdir -p "$out"
+# The qualified private FFmpeg profile supplies swresample; these three
+# libraries come from the version-checked MSYS2 runtime policy.
+for lib in opus ogg speexdsp; do
+  pkg-config --exists "$lib" || { echo "missing CLANGARM64 dependency: $lib" >&2; exit 1; }
+done
 # Copy inputs so CMake never writes generated headers into the pinned trees.
 cp -R "$inputs/nostrc" "$out/nostrc"
 # Both the SDK and fipsnode's private NIP-11 copy use the app-local trust file.
@@ -57,7 +62,7 @@ cmake --build "$out/nostrc/build" --target nostr nostr_json go_fiber \
 # Use the isolated static node archive from this exact nostrc build.
 cmake --install "$out/nostrc/build/fipsd" --component fipsnode --prefix "$(cygpath -m "$out/fipsnode")"
 export PKG_CONFIG_PATH="$out/fipsnode/lib/pkgconfig:$PKG_CONFIG_PATH"
-meson setup "$out/product" "$repo" --buildtype=release -Dstorage_profile=native -Dsigner_nip46=true -Dscreenshot=enabled \
+meson setup "$out/product" "$repo" --buildtype=release -Dstorage_profile=native -Dsigner_nip46=true -Dscreenshot=enabled -Daudio=enabled \
   -Dfips_embedded=enabled -Dfips_embedded_link=static \
   "-Drelease_tag=${MD_RELEASE_TAG:-}" \
   -Dnostrc_discovery=build-tree -Dnostrc_root="$(cygpath -m "$out/nostrc")" \
@@ -75,6 +80,7 @@ python "$repo/packaging/windows/stage.py" --repo "$(cygpath -m "$repo")" \
   --build "$(cygpath -m "$out/product")" --nostrc "$(cygpath -m "$out/nostrc")" \
   --secp "$(cygpath -m "$out/secp256k1")" --ffmpeg "$(cygpath -m "$out/ffmpeg")" \
   --inputs "$(cygpath -m "$inputs")" --prefix "$(cygpath -m /clangarm64)" --output "$(cygpath -m "$out/stage")"
+python "$repo/packaging/smoke-audio.py" "$(cygpath -m "$out/stage/metadesk-host.exe")"
 # shellcheck disable=SC2046 # pkg-config emits individual compiler/linker arguments.
 cc "$repo/packaging/ffmpeg/verify-codecs.c" $(pkg-config --cflags --libs libavcodec libavutil) -o "$out/stage/verify-codecs.exe"
 IFS=, read -r -a encoders <<< "$(sh "$repo/packaging/ffmpeg/profile-encoders.sh" windows aarch64)"

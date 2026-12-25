@@ -71,6 +71,8 @@ def assemble(prefix, ffmpeg, output, arch):
                 shutil.copy2(dep, dest, follow_symlinks=True)
                 records[dep.name] = {'source': str(dep), 'source_sha256': sha}
                 queue.append(dep)
+    if not any(re.fullmatch(r'libopus\.so(?:\.\d+)*', name) for name in records):
+        raise ValueError('AppImage viewer is missing its Opus runtime')
     # Strip build RPATHs, relying solely on the AppDir-local launcher scope.
     for path in [*lib.iterdir(), *(output / 'usr/bin').iterdir(), *(output / 'usr/libexec/metadesk').iterdir()]:
         subprocess.run(['patchelf', '--remove-rpath', str(path)], check=True)

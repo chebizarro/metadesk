@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build only shared avcodec/avutil, native H.264 decode/parser and platform encoders.
+# Build shared avcodec/avutil, desktop host resampling, and native H.264 decode/parser and platform encoders.
 # Usage: build-minimal-lgpl.sh macos|windows|container|flatpak SOURCE OUTPUT
 # SOURCE: clean, already extracted, pinned FFmpeg source (not downloaded here).
 # OUTPUT: NEW absolute directory OUTSIDE SOURCE and the metadesk worktree.
@@ -49,8 +49,8 @@ set -- --prefix="$prefix" --disable-everything --disable-autodetect \
     --disable-swresample --disable-swscale --enable-avcodec --enable-avutil \
     --enable-decoder=h264 --enable-parser=h264 --enable-encoder="$encoders"
 case "$profile" in
-    macos) set -- "$@" --enable-videotoolbox ;;
-    windows) set -- "$@" --enable-ffnvcodec --enable-nvenc --enable-amf \
+    macos) set -- "$@" --enable-swresample --enable-videotoolbox ;;
+    windows) set -- "$@" --enable-swresample --enable-ffnvcodec --enable-nvenc --enable-amf \
         --enable-mediafoundation --enable-d3d11va ;;
     container|flatpak) set -- "$@" --enable-ffnvcodec --enable-nvenc --enable-amf \
         --enable-vaapi --enable-libdrm ;;
@@ -78,6 +78,9 @@ if ! "$build_source/configure" "$@" > "$out/configure.txt" 2>&1; then
 fi
 cat "$out/configure.txt"
 grep -qx 'License: LGPL version 2.1 or later' "$out/configure.txt" || fail "not LGPL-2.1-or-later"
+case "$profile" in
+    macos|windows) grep -qx "#define CONFIG_SWRESAMPLE 1" config.h || fail "missing libswresample" ;;
+esac
 # FFmpeg may warn and silently disable an explicitly requested codec. Fail closed.
 for feature in H264_DECODER H264_PARSER $(printf '%s' "$encoders" | tr ',' ' ' | tr '[:lower:]' '[:upper:]' | sed 's/[^ ]*/&_ENCODER/g'); do
     grep -qx "#define CONFIG_${feature} 1" config_components.h || fail "missing $feature"
