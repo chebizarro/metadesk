@@ -127,9 +127,11 @@ static void make_runtime(void) {
     const char *tmp = getenv("TMPDIR");
     snprintf(runtime, sizeof(runtime), "%s/md-lock-XXXXXX", tmp && tmp[0] == '/' ? tmp : "/tmp");
     MD_CHECK(mkdtemp(runtime) != NULL);
-    char real[1024];
-    MD_CHECK(realpath(runtime, real) != NULL);
-    snprintf(runtime, sizeof(runtime), "%s", real);
+    /* realpath(path, NULL) avoids the PATH_MAX buffer glibc's fortify checks demand. */
+    char *real = realpath(runtime, NULL);
+    MD_CHECK(real != NULL && strlen(real) < sizeof(runtime));
+    if (real) snprintf(runtime, sizeof(runtime), "%s", real);
+    free(real);
     set_env("XDG_RUNTIME_DIR", runtime);
     set_env("XDG_SESSION_ID", "md-lock-test");
 #endif
