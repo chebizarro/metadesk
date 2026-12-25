@@ -982,7 +982,8 @@ host_c_args += screenshot_host_args
 host_deps += screenshot_host_deps
 
 screenshot_fixture_sources = files('tests/screenshot_capture_fixture.c', 'src/core/capture.c',
-  'src/host/capture_owner.c') + screenshot_host_sources
+  'src/host/capture_owner.c', 'src/host/host_services.c') + screenshot_host_sources
+screenshot_fixture_sources += host_files_sources
 
 # Headless host access administration (md-pss).
 host_sources += files('src/host/access_cli.c')
@@ -1828,8 +1829,10 @@ test_host_access = executable('test_host_access', files('tests/test_host_access.
   dependencies : dep_metadesk)
 test('host attended access state machine', test_host_access, timeout : 30)
 if host_os == 'linux' or host_os == 'darwin'
-  test_management_ipc = executable('test_management_ipc', files('tests/test_management_ipc.c'),
-    dependencies : dep_metadesk)
+  test_management_ipc = executable('test_management_ipc',
+    files('tests/test_management_ipc.c', 'src/host/host_services.c', 'src/host/capture_owner.c') +
+    host_files_sources,
+    dependencies : [dep_metadesk, dep_crypto, dep_threads])
   test('management IPC peer credentials', test_management_ipc, timeout : 30)
 elif host_os == 'windows'
   test_management_win32 = executable('test_management_win32', files('tests/test_management_win32.c'),

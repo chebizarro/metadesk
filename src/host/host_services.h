@@ -4,6 +4,8 @@
 #include "capability_policy.h"
 #include "capture_owner.h"
 #include "instance_lock.h"
+#include "host_access.h"
+#include "mcp_context.h"
 
 #include <stdatomic.h>
 #include <string.h>
@@ -17,6 +19,20 @@ typedef struct {
 } HostServiceSlot;
 
 typedef struct HostFiles HostFiles;
+typedef enum {
+    HOST_FEATURE_DISABLED, HOST_FEATURE_NEEDS_INTERACTION,
+    HOST_FEATURE_READY, HOST_FEATURE_FAILED
+} HostFeatureState;
+typedef enum { HOST_FEATURE_STREAM, HOST_FEATURE_HTTP, HOST_FEATURE_STDIO } HostFeatureTransport;
+typedef enum { HOST_FEATURE_OUT, HOST_FEATURE_IN, HOST_FEATURE_DUPLEX } HostFeatureDirection;
+enum { HOST_FEATURE_ACTIVITY_LIMIT = 32 }; /* 16 MCP + 16 stream */
+typedef struct {
+    uint32_t feature;
+    uint64_t id, generation;
+    HostFeatureTransport transport;
+    const char *owner_class; /* static, authenticated class; never an identity or payload */
+    HostFeatureDirection direction;
+} HostFeatureActivity;
 
 /* Host-owned. Adapters borrow it, never attach services to a connection. */
 typedef struct {
@@ -25,6 +41,17 @@ typedef struct {
     HostServiceSlot screenshot, audio, files, pty;
     atomic_uint_fast64_t generation;
     atomic_bool fenced;
+    atomic_uint disarmed;
+    pthread_mutex_t status_mu, stop_mu;
+    HostFeatureState status[MD_FEATURE_COUNT];
+    uint32_t armed;
+    HostFeatureActivity operations[HOST_FEATURE_ACTIVITY_LIMIT];
+    MdHostAccess *access;
+    MdMcpContext *mcp;
+    void *stream_data;
+    bool (*stream_stop)(void *, uint32_t, uint64_t);
+    void *capture_stop_data;
+    void (*capture_stop)(void *);
 } HostServices;
 
 /* Form these keys from authenticated transport state, never tool arguments.
@@ -60,6 +87,14 @@ static inline bool host_operation_owner_matches(const HostOperationOwner *a,
 bool host_services_init(HostServices *, const MdCapabilityPolicy *);
 void host_services_start_files(HostServices *, const HostInstanceLock *);
 HostFiles *host_services_files(const HostServices *);
+void host_services_bind_status(HostServices *, MdHostAccess *);
+void host_services_set_mcp(HostServices *, MdMcpContext *);
+void host_services_status_set(HostServices *, uint32_t feature, HostFeatureState);
+void host_services_status_arm(HostServices *, uint32_t feature);
+void host_services_op_started(HostServices *, uint32_t feature, uint64_t id, uint64_t generation,
+                              const char *owner_class, HostFeatureTransport, HostFeatureDirection);
+void host_services_op_finished(HostServices *, uint32_t feature, uint64_t id, uint64_t generation);
+void host_services_mcp_operation(void *, uint32_t, uint64_t, MdMcpProvenance, bool);
 bool host_services_same_owner(const HostServices *, const HostOperationOwner *,
                               const HostOperationOwner *);
 bool host_services_pin_source(const HostServices *, bool capture_allowed);

@@ -14,6 +14,8 @@
 typedef struct {
     HostCaptureOwner *owner;
     HostScreenshotService *service;
+    HostServices services;
+    MdHostAccess access;
     MdMcpToolCtx tools;
     MdMcpServer *server;
     MdMcpContext *runtime;
@@ -49,7 +51,13 @@ static void fixture_init(Fixture *f, const char *source, bool enabled)
     f->owner = host_capture_owner_create_bounded(&(MdCaptureConfig){ .output = source });
     HostCaptureFrame frame;
     if (host_capture_owner_arm(f->owner, 0, &frame)) abort();
-    f->service = host_screenshot_service_create(f->owner);
+    static const MdCapabilityPolicy policy = {.enabled = MD_FEATURE_SCREENSHOT};
+    if (md_host_access_init(&f->access) || !host_services_init(&f->services, &policy)) abort();
+    f->services.capture = f->owner;
+    host_services_bind_status(&f->services, &f->access);
+    f->services.screenshot = host_screenshot_service_slot(&f->services);
+    f->service = f->services.screenshot.instance;
+    host_services_status_arm(&f->services, MD_FEATURE_SCREENSHOT);
     if (!f->service) abort();
     f->tools = (MdMcpToolCtx){ .host_providers = &host_screenshot_providers,
         .host_provider_context = f->service };
@@ -62,13 +70,14 @@ static void fixture_init(Fixture *f, const char *source, bool enabled)
     if (!f->server || md_mcp_register_screenshot_tools(f->server, &f->tools)) abort();
     md_test_mcp_handshake(f->server);
     f->runtime = md_mcp_server_context(f->server);
+    host_services_set_mcp(&f->services, f->runtime);
 }
 
 static void fixture_destroy(Fixture *f)
 {
     md_mcp_server_destroy(f->server);
-    host_screenshot_service_destroy(f->service);
-    host_capture_owner_destroy(f->owner);
+    host_services_destroy(&f->services);
+    md_host_access_destroy(&f->access);
 }
 
 static const MdMcpCaller stdio_caller = { .provenance = MD_MCP_STDIO, .caps = MD_CAP_AGENT, .connection = 1 };
@@ -359,10 +368,54 @@ static void test_size_limits(const char *source, unsigned width)
     fixture_destroy(&f);
 }
 
+static void test_local_stop(void)
+{
+    Fixture f;
+    fixture_init(&f, NULL, true);
+    char handle[33];
+    context_gate_init(&f.gate);
+    /* Park the real screenshot job after snapshot copy-out, before encoding. */
+    f.block_at = 2;
+    begin(&f, live_caller, "{}", handle);
+    context_gate_wait(&f.gate, 1);
+
+    cJSON *snapshot = cJSON_CreateObject();
+    f.access.feature_snapshot(f.access.feature_data, snapshot);
+    cJSON *rows = cJSON_GetObjectItemCaseSensitive(snapshot, "feature_status");
+    cJSON *shot = cJSON_GetArrayItem(rows, 0);
+    cJSON *ops = cJSON_GetObjectItemCaseSensitive(shot, "operations");
+    cJSON *op = cJSON_GetArrayItem(ops, 0);
+    MD_CHECK(context_meta_is(shot, "feature", "screenshot"));
+    MD_CHECK(context_meta_is(shot, "state", "active"));
+    MD_CHECK(cJSON_GetArraySize(ops) == 1 && context_meta_is(op, "transport", "http"));
+    const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(op, "operation_id"));
+    if (!id) abort();
+    MD_CHECK(!f.access.feature_stop(f.access.feature_data, MD_FEATURE_SCREENSHOT, strtoull(id, NULL, 10)));
+    cJSON_Delete(snapshot);
+
+    context_gate_release(&f.gate);
+    idle(&f);
+    f.block_at = 0;
+    expect(handle_call(&f, live_caller, GET, handle), "code", "denied");
+    MD_CHECK(listed(&f, stdio_caller) == 0);
+    /* Co-host Stop must not fence the source used by legacy video. */
+    MD_CHECK(host_capture_owner_generation(f.owner) != 0);
+    snapshot = cJSON_CreateObject();
+    f.access.feature_snapshot(f.access.feature_data, snapshot);
+    shot = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(snapshot, "feature_status"), 0);
+    MD_CHECK(context_meta_is(shot, "state", "disabled"));
+    MD_CHECK(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(shot, "armed")));
+    MD_CHECK(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(shot, "operations")) == 0);
+    cJSON_Delete(snapshot);
+    context_gate_destroy(&f.gate);
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     test_adapter();
     test_inflight();
+    test_local_stop();
     test_size_limits("over-cap", 1360);
     test_size_limits("oversized", 8193);
     return md_test_report();

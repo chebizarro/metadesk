@@ -12,6 +12,8 @@ typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t wake;
     bool stopping;
+    void (*failed)(void *);
+    void *failed_data;
     void (*on_source_lost)(void *data);
     void *loss_data;
 } HostMcpCapture;
@@ -27,6 +29,7 @@ void host_mcp_capture_watch_loss(HostMcpCapture *capture, void (*callback)(void 
 
 /* Fence MCP admission first. Stop invalidates the cache and joins the worker;
  * snapshots remain safe until the bridge is drained and the owner destroyed. */
+void host_mcp_capture_request_stop(HostMcpCapture *capture);
 void host_mcp_capture_stop(HostMcpCapture *capture);
 
 #endif

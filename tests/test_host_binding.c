@@ -206,9 +206,26 @@ static void test_mcp_capture_failure_keeps_a11y(void) {
     HostServices services;
     const MdCapabilityPolicy policy = { .enabled = MD_FEATURE_SCREENSHOT };
     MD_CHECK(host_services_init(&services, &policy));
+    char endpoint[128];
+#ifdef _WIN32
+    snprintf(endpoint,sizeof(endpoint),"\\\\.\\pipe\\md-capture-fixture-%lu",(unsigned long)GetCurrentProcessId());
+#else
+#ifdef __APPLE__
+    char dir[] = "/private/tmp/md-capture-fixture-XXXXXX";
+#else
+    char dir[] = "/tmp/md-capture-fixture-XXXXXX";
+#endif
+    MD_CHECK(mkdtemp(dir));
+    snprintf(endpoint,sizeof(endpoint),"%s/control.sock",dir);
+#endif
     MD_CHECK(host_run_mcp(false, false, 0, false, NULL, true, NULL,
                           MD_MCP_TREE_FORMAT_JSON, &(MdMcpBridgeConfig){0}, NULL, 0,
-                          true, &services, &(MdCaptureConfig){0}) == 0);
+                          true, &services, &(MdCaptureConfig){.unattended=true}, endpoint) == 0);
+#ifndef _WIN32
+    char lock[140];
+    snprintf(lock,sizeof(lock),"%s.lock",endpoint);
+    MD_CHECK(unlink(lock) == 0 && rmdir(dir) == 0);
+#endif
     mcp_capture_failure_test = fake_output_capture = fail_output_capture = false;
 }
 
@@ -2583,6 +2600,37 @@ static void test_legacy_feature_stream(void) {
     destroy_pair(p);
 }
 
+static void test_local_stream_stop(void) {
+    MdHostAccess access;
+    HostServices services;
+    const MdCapabilityPolicy policy = {.enabled=MD_FEATURE_FILES_READ};
+    MD_CHECK(!md_host_access_init(&access));
+    MD_CHECK(host_services_init(&services,&policy));
+    HostCtx ctx = {.services=&services};
+    MD_CHECK(!pthread_mutex_init(&ctx.client_mu,NULL));
+    host_services_bind_status(&services,&access);
+    services.stream_data = &ctx;
+    services.stream_stop = host_stop_stream_feature;
+    MdFeatureFrame start = {.feature=MD_WIRE_FILES_READ,.kind=MD_FEATURE_START,
+        .operation_id=33,.body=(const uint8_t *)"{}",.body_len=2};
+    MdFeatureOperation *op = NULL;
+    MD_CHECK(md_feature_admit(&ctx.feature_ops,&start,MD_FEATURE_VIEWER,MD_FEATURE_FILES_READ,
+        MD_FEATURE_FILES_READ,&op) == MD_FEATURE_DISPATCH && op);
+    uint64_t id = UINT64_C(1) << 63;
+    op->local_activity = id;
+    host_services_op_started(&services,MD_FEATURE_FILES_READ,id,atomic_load(&services.generation),
+        "viewer",HOST_FEATURE_STREAM,HOST_FEATURE_OUT);
+    MD_CHECK(!access.feature_stop(access.feature_data,MD_FEATURE_FILES_READ,id));
+    MD_CHECK(!op->id);
+    MD_CHECK(md_feature_admit(&ctx.feature_ops,&start,MD_FEATURE_VIEWER,MD_FEATURE_FILES_READ,
+        MD_FEATURE_FILES_READ,&op) == MD_FEATURE_CLOSE);
+    MD_CHECK(!strcmp(access.feature_stop(access.feature_data,MD_FEATURE_FILES_READ,id),"not_found"));
+    host_clear_features(&ctx);
+    pthread_mutex_destroy(&ctx.client_mu);
+    host_services_destroy(&services);
+    md_host_access_destroy(&access);
+}
+
 static void test_feature_dispatch(void) {
     Pair p = pair();
     MdSession s;
@@ -2942,6 +2990,7 @@ int main(int argc, char **argv) {
     test_feature_projection();
     test_legacy_feature_stream();
     test_feature_dispatch();
+    test_local_stream_stop();
     test_quality_rebind();
     test_clipboard_dispatch();
     test_monitor_switch();

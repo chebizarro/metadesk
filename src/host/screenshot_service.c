@@ -14,6 +14,7 @@ enum { SCREENSHOT_BUSY = 1u, SCREENSHOT_STOPPING = 2u };
 
 struct HostScreenshotService {
     HostCaptureOwner *owner;
+    HostServices *services; /* optional, borrowed for the host slot */
 #ifdef MD_HAVE_PORTAL_INPUT
     MdPortalSession *portal; /* retained for the final delivery fence */
 #endif
@@ -83,10 +84,12 @@ static void screenshot_slot_destroy(void *data)
     host_screenshot_service_destroy(data);
 }
 
-HostServiceSlot host_screenshot_service_slot(const HostServices *services)
+HostServiceSlot host_screenshot_service_slot(HostServices *services)
 {
     if (!(services->policy->enabled & MD_FEATURE_SCREENSHOT)) return (HostServiceSlot){0};
-    return (HostServiceSlot){ .instance = host_screenshot_service_create(services->capture),
+    HostScreenshotService *service = host_screenshot_service_create(services->capture);
+    if (service) service->services = services;
+    return (HostServiceSlot){ .instance = service,
         .stop = screenshot_slot_stop, .destroy = screenshot_slot_destroy };
 }
 
@@ -94,6 +97,9 @@ static uint64_t screenshot_geometry(void *data)
 {
     HostScreenshotService *service = data;
     if (!service || (atomic_load(&service->state) & SCREENSHOT_STOPPING)) return 0;
+    HostServices *services = service->services;
+    if (services && (atomic_load(&services->fenced) ||
+                     (atomic_load(&services->disarmed) & MD_FEATURE_SCREENSHOT))) return 0;
 #ifdef MD_HAVE_PORTAL_INPUT
     if (service->portal && md_portal_session_revoked(service->portal)) return 0;
 #endif
@@ -233,7 +239,16 @@ static MdMcpOutcome screenshot_start(void *data, const MdMcpCaller *caller,
     return out;
 }
 
+static void screenshot_operation(void *data, uint32_t feature, uint64_t id,
+                                 MdMcpProvenance owner, bool started)
+{
+    HostScreenshotService *service = data;
+    if (service->services)
+        host_services_mcp_operation(service->services, feature, id, owner, started);
+}
+
 const MdMcpHostProviders host_screenshot_providers = {
+    .operation = screenshot_operation,
     .ready = screenshot_ready,
     .screenshot_geometry = screenshot_geometry,
     .screenshot_start = screenshot_start,
