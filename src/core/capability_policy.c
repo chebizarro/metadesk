@@ -192,6 +192,10 @@ static bool parse_policy(json_t *root, const char *path, MdCapabilityPolicy *out
             const char *id = json_string_value(value);
             if (!id_valid(id)) return false;
             strcpy(out->clipboard_drop, id);
+        } else if (!strcmp(key, "shell_executable")) {
+            if (!normalize_path(json_string_value(value), out->shell_executable)) return false;
+        } else if (!strcmp(key, "shell_cwd")) {
+            if (!normalize_path(json_string_value(value), out->shell_cwd)) return false;
         } else return false;
     }
 #ifdef _WIN32

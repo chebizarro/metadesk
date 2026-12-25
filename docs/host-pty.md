@@ -1,10 +1,15 @@
 # Host terminal service
 
 The optional Meson `shell` feature (`auto`) builds the host PTY service when
-libvterm >= 0.3.3 is available. A build with the service is not a ready shell
-backend. W5.1 does not register a platform launcher; neither MCP tools/list nor
-stream negotiation advertises shell. The fake launcher is linked only into the
-PTY test executable.
+libvterm >= 0.3.3 is available. When the local policy enables `shell`, the host
+registers its platform launcher at startup: the POSIX launcher
+(`src/host/pty_launcher_posix.c`) on Linux and macOS, or ConPTY
+(`src/host/pty_conpty.cpp`) on Windows. Only then does MCP tools/list include
+the seven `metadesk_shell_*` tools and stream negotiation offer `shell`. If
+registration fails (an invalid policy override, a root/setuid host, or an
+elevated or session-0 Windows token), shell status is `failed` and neither
+transport advertises it. The fake launcher is linked only into the PTY test
+executable.
 
 Each host owns its single PTY service in `HostServices`. Under `--with-stream`,
 MCP and the viewer borrow that same service and share the two-terminal host
@@ -19,11 +24,29 @@ cancels all terminals and disarms shell until restart. An operation remains
 listed through cleanup and, for a viewer, until its terminal frame is committed
 by the writer or the connection is discarded.
 
-A platform launcher must be registered before transport admission. It selects
-the desktop user's login shell (or a local policy override), initial directory
-and sanitized environment. Nothing in an open request selects a program, argv,
-user, directory or environment. The launcher must remove inherited host handles
-and credentials and must not elevate. Only an explicit local `shell` opt-in and a shell grant
+A platform launcher must be registered before transport admission. By default
+it runs the desktop user's login shell (the passwd shell on POSIX; `ComSpec`,
+else `cmd.exe`, on Windows) in the home directory (`USERPROFILE` on Windows).
+The local capability policy can override either with `shell_executable` and
+`shell_cwd` (see [access.md](access.md)). On POSIX the override also runs as a
+login shell (`argv[0]` is `-` plus its base name) with no arguments. The
+launcher checks overrides when it registers: the executable must be an existing
+regular executable file and the directory an existing searchable directory,
+both absolute. It never searches `PATH` and never falls back to the default; an
+invalid override leaves shell `failed` and logs which key was rejected, without
+the path.
+
+The child environment is built explicitly, never copied from the host. On
+POSIX it is `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM=xterm-256color`, a fixed
+`PATH`, and on Linux `XDG_RUNTIME_DIR`, plus the host's `LANG`/`LC_*` values
+(`LANG=en_US.UTF-8` if the host sets no character set). macOS CoreFoundation
+adds `__CF_USER_TEXT_ENCODING` to every process that links it. Windows passes a
+fixed list of system and profile variables (`SystemRoot`, `PATH`, `TEMP`,
+`USERPROFILE`, `APPDATA` and similar). Host-supplied `HostPtyConfig.env` entries
+replace a default of the same name. The POSIX child holds only descriptors 0-2,
+all on the PTY slave, which is its controlling terminal; the Windows child
+inherits no handles. Nothing in an open request selects a program, argv, user,
+directory or environment. The launcher must not elevate. Only an explicit local `shell` opt-in and a shell grant
 can open a terminal; MCP also requires `agent`. Stdio uses its local policy
 projection rather than a remote grant. These controls
 authorize running commands as the desktop user, not a sandbox. Process groups,

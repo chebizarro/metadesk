@@ -135,7 +135,11 @@ to the selected default requires a host restart. Windows captures the entire
 endpoint mix, which may include other sessions, never the microphone.
 File roots are optional arrays of `{"id":"drop","path":"/absolute/path"}`
 entries in `read_roots` and `write_roots`; `clipboard_drop` can name one write
-root. The viewer opts in via repeatable `--feature TOKEN`, which requests only
+root. `shell_executable` and `shell_cwd` optionally replace the shell's login
+shell and starting directory with absolute paths (`C:/...` with `/` separators
+on Windows). The host checks at startup that they name an existing executable
+file and directory, and marks shell `failed` otherwise (see
+[host-pty.md](host-pty.md)). The viewer opts in via repeatable `--feature TOKEN`, which requests only
 the named feature and never replaces the base grant. These settings negotiate
 rights; they do not by themselves supply a backend or start an operation.
 

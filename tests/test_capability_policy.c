@@ -57,8 +57,13 @@ int main(void) {
         "{\"v\":1,\"read_roots\":[{\"id\":\"read\",\"path\":\"/export/../drop\"}]}",
         "{\"v\":1,\"read_roots\":[{\"id\":\"read\",\"path\":\"/export\",\"oops\":true}]}",
         "{\"v\":1,\"read_roots\":[{\"id\":\"read\",\"path\":\"/export\"},{\"id\":\"read\",\"path\":\"/separate\"}]}",
-        "{\"v\":1,\"read_roots\":[{\"id\":\"read\",\"path\":\"/export\"}],"
-        "\"write_roots\":[{\"id\":\"drop\",\"path\":\"/export/drop\"}]}",
+        ("{\"v\":1,\"read_roots\":[{\"id\":\"read\",\"path\":\"/export\"}],"
+         "\"write_roots\":[{\"id\":\"drop\",\"path\":\"/export/drop\"}]}"),
+        "{\"v\":1,\"shell_executable\":\"sh\"}", "{\"v\":1,\"shell_executable\":\"bin/sh\"}",
+        "{\"v\":1,\"shell_executable\":\"/bin/../bin/sh\"}", "{\"v\":1,\"shell_executable\":\"/bin/\"}",
+        "{\"v\":1,\"shell_executable\":\"\"}", "{\"v\":1,\"shell_executable\":[\"/bin/sh\"]}",
+        "{\"v\":1,\"shell_cwd\":\"./work\"}", "{\"v\":1,\"shell_cwd\":\"/work/./x\"}",
+        "{\"v\":1,\"shell_cwd\":7}",
     };
     for (size_t i = 0; i < sizeof(bad)/sizeof(*bad); ++i) {
         write_policy(path, bad[i]);
@@ -67,6 +72,12 @@ int main(void) {
     }
     write_policy(path, "{\"v\":1,\"enabled\":[\"screenshot\"],\"stdio\":[]}");
     MD_CHECK(md_capability_policy_load(path, &policy) && policy.enabled == MD_FEATURE_SCREENSHOT && !policy.stdio);
+    MD_CHECK(!policy.shell_executable[0] && !policy.shell_cwd[0]);
+    /* Shape only: existence and type are checked by the launcher at startup. */
+    write_policy(path, "{\"v\":1,\"enabled\":[\"shell\"],\"shell_executable\":\"/bin/sh\","
+        "\"shell_cwd\":\"/fixture/work\"}");
+    MD_CHECK(md_capability_policy_load(path, &policy) && policy.enabled == MD_FEATURE_SHELL);
+    MD_CHECK(!strcmp(policy.shell_executable, "/bin/sh") && !strcmp(policy.shell_cwd, "/fixture/work"));
     MD_CHECK(!unlink(path));
     MD_CHECK(!rmdir(dir));
     return md_test_report();

@@ -20,6 +20,18 @@ typedef enum { HOST_PTY_SPAWNED, HOST_PTY_SPAWN_FAILED, HOST_PTY_READABLE,
     HOST_PTY_WRITABLE, HOST_PTY_EXITED, HOST_PTY_CLEANED, HOST_PTY_CLEANUP_FAILED,
     HOST_PTY_GROUP_ONLY } HostPtyEvent;
 
+/* Trusted local launch settings, fixed before registration and borrowed for
+ * the service lifetime. shell and cwd come from the local capability policy;
+ * NULL selects the account's login shell and home directory. env holds extra
+ * NAME=value entries applied over the launcher's own minimal environment.
+ * A launcher validates these when it registers and refuses to register if an
+ * override is not an absolute existing executable file or directory. It never
+ * searches PATH and never inherits the host's environment. */
+typedef struct {
+    const char *shell, *cwd;
+    const char *const *env;
+} HostPtyLaunch;
+
 typedef struct {
     /* All methods are nonblocking submissions or bounded nonblocking I/O.
      * No inline notification. Backend reports SPAWNED or SPAWN_FAILED, then
@@ -27,8 +39,7 @@ typedef struct {
      * Re-arm readable/writable notifications after AGAIN, including the first
      * attempt. Completion events may arrive on any backend-owned thread.
      * Notify without locks acquired by these methods. */
-    bool (*spawn)(void *, HostPty *, uint64_t generation, unsigned cols, unsigned rows,
-                  const char *const *env, const char *cwd);
+    bool (*spawn)(void *, HostPty *, uint64_t generation, unsigned cols, unsigned rows);
     int (*read)(void *, HostPtyChild, uint8_t *, size_t);
     int (*write)(void *, HostPtyChild, const uint8_t *, size_t);
     bool (*resize)(void *, HostPtyChild, unsigned, unsigned);
@@ -45,6 +56,7 @@ typedef struct {
     void (*discard_io)(void *, HostPtyChild);
 } HostPtyLauncher;
 
+HostPtyLaunch host_pty_launch(const HostPty *);
 bool host_pty_register(HostPty *, const HostPtyLauncher *, void *);
 void host_pty_notify(HostPty *, uint64_t generation, HostPtyEvent,
                      HostPtyChild child, int exit_code, int exit_signal);

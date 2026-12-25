@@ -2788,9 +2788,10 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     MdMcpBridge *bridge = NULL;
     HostMcpAcl *acl = NULL;
 #ifdef HAVE_HOST_PTY
-    host_pty_attach(services, NULL);
+    host_pty_attach(services, &(HostPtyConfig){.env = host_pty_locale_env()});
 #ifdef HAVE_PTY_POSIX
-    host_pty_posix_register(services->pty.instance);
+    if (services->pty.instance && !host_pty_posix_register(services->pty.instance))
+        host_services_status_set(services, MD_FEATURE_SHELL, HOST_FEATURE_FAILED);
 #endif
 #endif
 #ifndef MD_HAVE_MCP_CAPTURE
@@ -3865,9 +3866,11 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
     offered_features &= ~(uint32_t)MD_FEATURE_SCREENSHOT;
 #endif
 #ifdef HAVE_HOST_PTY
-    host_pty_attach(&services, &(HostPtyConfig){.changed = host_pty_changed, .data = &ctx});
+    host_pty_attach(&services, &(HostPtyConfig){.changed = host_pty_changed, .data = &ctx,
+                                                .env = host_pty_locale_env()});
 #ifdef HAVE_PTY_POSIX
-    host_pty_posix_register(services.pty.instance);
+    if (services.pty.instance && !host_pty_posix_register(services.pty.instance))
+        host_services_status_set(&services, MD_FEATURE_SHELL, HOST_FEATURE_FAILED);
 #endif
     if (host_pty_ready(services.pty.instance)) offered_features |= MD_FEATURE_SHELL;
 #endif

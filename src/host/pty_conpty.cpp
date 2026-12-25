@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstdio>
 #include <cstring>
 #include <list>
 #include <memory>
@@ -151,24 +152,38 @@ std::wstring default_shell()
     return std::wstring(dir, n) + L"\\cmd.exe";
 }
 
-std::vector<wchar_t> environment(const char *const *env)
+// Local policy paths use '/' separators; the Win32 path APIs get '\'.
+std::wstring native_path(const char *path)
+{
+    auto out = wide(path);
+    std::replace(out.begin(), out.end(), L'/', L'\\');
+    return out;
+}
+
+bool same_name(const std::wstring &a, const std::wstring &b)
+{
+    auto n = a.find(L'='), m = b.find(L'=');
+    return n == m && CompareStringOrdinal(a.c_str(), int(n), b.c_str(), int(m), TRUE) == CSTR_EQUAL;
+}
+
+std::vector<wchar_t> environment(const char *const *extra)
 {
     std::vector<std::wstring> entries;
-    if (env) {
-        for (; *env; ++env) {
-            auto entry = wide(*env);
-            if (entry.empty() || entry[0] == L'=' || entry.find(L'=') == std::wstring::npos)
-                return {};
-            entries.push_back(std::move(entry));
-        }
-    } else {
-        // Do not forward arbitrary host configuration or credentials.
-        for (auto key : {L"SystemRoot", L"SystemDrive", L"ComSpec", L"PATH", L"PATHEXT",
-                         L"USERPROFILE", L"HOMEDRIVE", L"HOMEPATH", L"TEMP", L"TMP",
-                         L"APPDATA", L"LOCALAPPDATA", L"ProgramData"}) {
-            auto value = env_value(key);
-            if (!value.empty()) entries.push_back(std::wstring(key) + L"=" + value);
-        }
+    // Do not forward arbitrary host configuration or credentials.
+    for (auto key : {L"SystemRoot", L"SystemDrive", L"ComSpec", L"PATH", L"PATHEXT",
+                     L"USERPROFILE", L"HOMEDRIVE", L"HOMEPATH", L"TEMP", L"TMP",
+                     L"APPDATA", L"LOCALAPPDATA", L"ProgramData"}) {
+        auto value = env_value(key);
+        if (!value.empty()) entries.push_back(std::wstring(key) + L"=" + value);
+    }
+    // Trusted launch entries replace a baseline entry of the same name.
+    for (; extra && *extra; ++extra) {
+        auto entry = wide(*extra);
+        if (entry.empty() || entry[0] == L'=' || entry.find(L'=') == std::wstring::npos)
+            return {};
+        entries.erase(std::remove_if(entries.begin(), entries.end(),
+            [&](const std::wstring &e) { return same_name(e, entry); }), entries.end());
+        entries.push_back(std::move(entry));
     }
     std::sort(entries.begin(), entries.end(), [](const auto &a, const auto &b) {
         return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
@@ -243,8 +258,6 @@ struct Session {
     HostPty *pty;
     uint64_t gen;
     COORD size;
-    const char *const *env;
-    const char *cwd;
     std::mutex mu;
     Handle thread, change, job, port, process;
     Pipe input, output;
@@ -252,8 +265,7 @@ struct Session {
     std::shared_ptr<ConsoleControl> control;
     bool closing = false, forced = false, released = false;
 
-    Session(Backend &b, HostPty *p, uint64_t g, COORD sz, const char *const *e, const char *dir)
-        : backend(b), pty(p), gen(g), size(sz), env(e), cwd(dir) {}
+    Session(Backend &b, HostPty *p, uint64_t g, COORD sz) : backend(b), pty(p), gen(g), size(sz) {}
     ~Session() { if (console) dispose(); }
     bool launch(bool probe);
     bool kill_job();
@@ -267,16 +279,16 @@ struct Session {
 
 struct Backend {
     Api api;
-    std::wstring shell;
+    std::wstring shell, cwd;
+    std::vector<wchar_t> environment;
     std::list<std::unique_ptr<Session>> sessions;
 };
 
 bool Session::launch(bool probe)
 {
     // The child never inherits handles, and does not run until in the Job.
-    auto block = environment(env);
-    auto dir = cwd ? wide(cwd) : env_value(L"USERPROFILE");
-    if (block.empty() || (cwd && dir.empty())) return false;
+    const auto &block = backend.environment;
+    const auto &dir = backend.cwd;
     Handle in, out;
     job.reset(CreateJobObjectW(nullptr, nullptr));
     port.reset(CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1));
@@ -301,7 +313,8 @@ bool Session::launch(bool probe)
     auto command = L"\"" + backend.shell + L"\"";
     if (!CreateProcessW(backend.shell.c_str(), &command[0], nullptr, nullptr, FALSE,
                         CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-                        block.data(), dir.empty() ? nullptr : dir.c_str(), &startup.StartupInfo, &pi))
+                        const_cast<wchar_t *>(block.data()), dir.empty() ? nullptr : dir.c_str(),
+                        &startup.StartupInfo, &pi))
         return false;
     process.reset(pi.hProcess);
     Handle primary;
@@ -448,15 +461,14 @@ bool dimensions(unsigned cols, unsigned rows)
 
 Session &session(HostPtyChild child) { return *reinterpret_cast<Session *>(child.process); }
 
-bool spawn(void *data, HostPty *pty, uint64_t gen, unsigned cols, unsigned rows,
-           const char *const *env, const char *cwd)
+bool spawn(void *data, HostPty *pty, uint64_t gen, unsigned cols, unsigned rows)
 {
     if (!dimensions(cols, rows)) return false;
     auto &b = *static_cast<Backend *>(data);
     b.sessions.remove_if([](const auto &s) { return WaitForSingleObject(s->thread.h, 0) == WAIT_OBJECT_0; });
     try {
         b.sessions.push_back(std::make_unique<Session>(b, pty, gen,
-            COORD{static_cast<SHORT>(cols), static_cast<SHORT>(rows)}, env, cwd));
+            COORD{static_cast<SHORT>(cols), static_cast<SHORT>(rows)}));
     } catch (...) { return false; }
     auto &s = *b.sessions.back();
     s.change.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
@@ -560,7 +572,8 @@ bool interactive_user()
            !elevation.TokenIsElevated;
 }
 
-const HostPtyLauncher launcher{spawn, read, write, resize, interrupt_byte, terminate_tree, release, detach};
+const HostPtyLauncher launcher{spawn, read, write, resize, interrupt_byte, terminate_tree, release, detach,
+                               nullptr};
 } // namespace
 
 extern "C" bool host_pty_register_conpty(HostPty *pty)
@@ -573,9 +586,23 @@ extern "C" bool host_pty_register_conpty(HostPty *pty)
         b->api = {reinterpret_cast<CreateConsole>(GetProcAddress(kernel, "CreatePseudoConsole")),
                   reinterpret_cast<ResizeConsole>(GetProcAddress(kernel, "ResizePseudoConsole")),
                   reinterpret_cast<CloseConsole>(GetProcAddress(kernel, "ClosePseudoConsole"))};
-        b->shell = default_shell();
-        if (!b->api.create || !b->api.resize || !b->api.close || b->shell.empty()) return false;
-        Session probe(*b, nullptr, 0, {80, 24}, nullptr, nullptr);
+        // Policy overrides are used verbatim (no search); the probe launch
+        // below proves the executable starts in the directory.
+        auto launch = host_pty_launch(pty);
+        b->shell = launch.shell ? native_path(launch.shell) : default_shell();
+        b->cwd = launch.cwd ? native_path(launch.cwd) : env_value(L"USERPROFILE");
+        b->environment = environment(launch.env);
+        DWORD shell_attr = GetFileAttributesW(b->shell.c_str());
+        DWORD cwd_attr = b->cwd.empty() ? 0 : GetFileAttributesW(b->cwd.c_str());
+        if (shell_attr == INVALID_FILE_ATTRIBUTES || (shell_attr & FILE_ATTRIBUTE_DIRECTORY) ||
+            (launch.cwd && (cwd_attr == INVALID_FILE_ATTRIBUTES || !(cwd_attr & FILE_ATTRIBUTE_DIRECTORY)))) {
+            if (launch.shell || launch.cwd)
+                std::fputs("host[pty]: policy shell_executable or shell_cwd is invalid; shell unavailable\n", stderr);
+            return false;
+        }
+        if (!b->api.create || !b->api.resize || !b->api.close || b->shell.empty() ||
+            b->environment.empty()) return false;
+        Session probe(*b, nullptr, 0, {80, 24});
         bool ok = probe.launch(true);
         probe.dispose();
         if (!ok || !host_pty_register(pty, &launcher, b.get())) return false;
