@@ -25,7 +25,11 @@ HostMcpAcl *host_mcp_acl_start(const char *const *relay_urls, int relay_count);
 
 /* Watch the stream host's existing projection. No new account or REQ.
  * Caller must stop nostr before joining the borrowed watcher. */
-HostMcpAcl *host_mcp_acl_borrow(MdNostr *nostr);
+HostMcpAcl *host_mcp_acl_create_borrowed(void);
+bool host_mcp_acl_watch_borrowed(HostMcpAcl *acl, MdNostr *nostr);
+/* Ordered projection callbacks; the view is already under the Nostr lock. */
+void host_mcp_acl_project(const MdNostrAclView *, void *acl);
+void host_mcp_acl_readiness(bool loaded, void *acl);
 
 /* MdMcpHttpConfig.nip98_grant: pubkey_hex's agent/input grant from the live,
  * loaded list (md-ikr v1 format); 0 when unlisted, once the bridge has
@@ -35,6 +39,9 @@ HostMcpAcl *host_mcp_acl_borrow(MdNostr *nostr);
  * streams are held). The MCP transport
  * admits only a grant with agent and gates actions on input. */
 uint32_t host_mcp_acl_grant(const char *pubkey_hex, void *acl);
+struct MdMcpContext;
+uint32_t host_mcp_acl_features(const char *pubkey, uint32_t required_caps, void *acl);
+void host_mcp_acl_set_context(HostMcpAcl *acl, struct MdMcpContext *context);
 
 /* MdMcpHttpConfig.nip98_grant_watch: register on_change (one listener;
  * -1 if one is already registered) or, with NULL, unregister after any
@@ -43,6 +50,10 @@ uint32_t host_mcp_acl_grant(const char *pubkey_hex, void *acl);
  * is logged, and once more when the bridge stops (every grant then denies).
  * Event-driven via md_nostr_allowlist_wait_change(); never a timer. */
 int host_mcp_acl_watch(void *acl, void (*on_change)(void *), void *on_change_ud);
+
+/* After the stream owner stops Nostr, join its borrowed watcher before
+ * destroying Nostr. Free the ACL only after ordered callbacks have drained. */
+void host_mcp_acl_join(HostMcpAcl *acl);
 
 /* Stop the bridge, join the watcher and release the host role. Unregister
  * the listener first, or keep it valid until this returns. */

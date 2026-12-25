@@ -147,7 +147,7 @@ struct MdNostr {
     bool               acl_review_required, acl_decode_failed;
     bool               acl_sub_failed; /* no REQ was ever issued: FAILED for good */
     uint64_t           acl_version;
-    uint64_t           grant_revision; /* list replacements and local deny changes */
+    uint64_t           acl_local_version;
     int64_t            acl_created_at;
     char               acl_id[65];
     char               acl_unconfirmed[MD_ACL_UNCONFIRMED_MAX][65];
@@ -560,10 +560,13 @@ static void update_acl_readiness(MdNostr *n) {
         ok |= rs->history_ok;
         refused = refused && relay_refused_locked(n, rs);
     }
+    MdNostrAclState previous = n->acl_state;
     n->acl_state = n->acl_open ? MD_NOSTR_ACL_OPEN :
         n->acl_sub_failed ? MD_NOSTR_ACL_FAILED :
         pending ? MD_NOSTR_ACL_UNKNOWN : ok ? MD_NOSTR_ACL_LOADED :
         refused ? MD_NOSTR_ACL_FAILED : MD_NOSTR_ACL_UNKNOWN;
+    if (previous != n->acl_state && n->cbs.on_acl_readiness)
+        n->cbs.on_acl_readiness(n->acl_state == MD_NOSTR_ACL_LOADED, n->cbs.acl_userdata);
     /* Also wakes md_nostr_wait_history(), which open ACLs still need. */
     pthread_cond_broadcast(&n->allowlist_cv);
 }
@@ -1304,13 +1307,13 @@ static bool acl_newer(MdNostr *n, int64_t created, const char *id) {
 }
 
 static void project_local_change(MdNostr *n) {
-    n->grant_revision++;
-    pthread_cond_broadcast(&n->allowlist_cv);
     if (n->cbs.on_acl_winner) {
         MdNostrAclView view = acl_view(n);
         view.local_change = true;
         n->cbs.on_acl_winner(&view, n->cbs.acl_userdata);
     }
+    ++n->acl_local_version;
+    pthread_cond_broadcast(&n->allowlist_cv);
 }
 
 /* Compare signed winner coordinates, not a process-local version: the same
@@ -1392,7 +1395,6 @@ static void acl_apply(MdNostr *n, NostrList *list, cJSON *unknown, bool review, 
     n->acl_created_at = created;
     memcpy(n->acl_id, id, sizeof(n->acl_id));
     n->acl_version++;
-    n->grant_revision++;
     confirm_local_removals(n);
     MdNostrAclView view = acl_view(n);
     if (n->cbs.on_acl_winner) n->cbs.on_acl_winner(&view, n->cbs.acl_userdata);
@@ -3962,27 +3964,25 @@ int md_nostr_allowlist_set_features(MdNostr *n, const char *pk, const char *caps
     return ret;
 }
 
-static int wait_acl_change(MdNostr *n, MdNostrAclState *state,
-                           uint64_t *version, bool grants) {
+int md_nostr_allowlist_wait_projection(MdNostr *n, MdNostrAclState *state,
+                                       uint64_t *version, uint64_t *local_version) {
     if (!state || !version || !owns_host(n) || !operation_begin(n)) return -1;
     pthread_mutex_lock(&n->allowlist_mu);
-    const uint64_t *current = grants ? &n->grant_revision : &n->acl_version;
-    while (n->acl_state == *state && *current == *version && !is_stopped(n))
+    while (n->acl_state == *state && n->acl_version == *version &&
+           (!local_version || n->acl_local_version == *local_version) && !is_stopped(n))
         pthread_cond_wait(&n->allowlist_cv, &n->allowlist_mu);
     *state = n->acl_state;
-    *version = *current;
+    *version = n->acl_version;
+    if (local_version) *local_version = n->acl_local_version;
     pthread_mutex_unlock(&n->allowlist_mu);
     int ret = is_stopped(n) ? -1 : 0;
     operation_end(n);
     return ret;
 }
 
-int md_nostr_allowlist_wait_change(MdNostr *n, MdNostrAclState *state, uint64_t *version) {
-    return wait_acl_change(n, state, version, false);
-}
-
-int md_nostr_grants_wait_change(MdNostr *n, MdNostrAclState *state, uint64_t *revision) {
-    return wait_acl_change(n, state, revision, true);
+int md_nostr_allowlist_wait_change(MdNostr *n, MdNostrAclState *state,
+                                   uint64_t *version) {
+    return md_nostr_allowlist_wait_projection(n, state, version, NULL);
 }
 
 size_t md_nostr_allowlist_refusals(MdNostr *n, char *buf, size_t len) {

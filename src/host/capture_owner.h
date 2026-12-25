@@ -40,6 +40,8 @@ bool host_capture_owner_cached(HostCaptureOwner *owner, HostCaptureFrame *out);
 /* Thread-safe copy-out. Pass 0 for latest or a nonzero expected generation.
  * False leaves out untouched (no healthy cache, stale generation or OOM).
  * On success the caller owns out->frame.data and must free it. */
+/* Nonblocking readiness projection (no native backend calls, no frame copy). */
+bool host_capture_owner_available(HostCaptureOwner *owner);
 bool host_capture_owner_snapshot(HostCaptureOwner *owner, uint64_t expected_generation,
                                  HostCaptureFrame *out);
 

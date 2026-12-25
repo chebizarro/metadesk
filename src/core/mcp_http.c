@@ -70,7 +70,7 @@ typedef struct {
     bool live_auth;
     bool revoked;
     bool target;    /* receives the frame being delivered */
-    uint32_t caps;  /* last known live grant its tool set was checked at */
+    uint32_t visible_tools; /* last known live tool set */
     char pubkey[65];
 } SseClient;
 
@@ -78,6 +78,7 @@ typedef struct {
  * caps is that principal's effective grant for this request only. */
 typedef struct {
     bool live_auth;
+    MdMcpProvenance provenance;
     char pubkey[65];
     uint32_t caps;
 } AuthResult;
@@ -244,7 +245,7 @@ int md_mcp_http_write(const char *json, size_t len, void *userdata)
 
 static void send_http_response(MdMcpHttp *h, MdSocket fd, int status, const char *status_text,
                                const char *content_type,
-                               const char *body, size_t body_len)
+                               const char *body, size_t body_len, const MdMcpReply *guard)
 {
     char header[512];
     int hlen = snprintf(header, sizeof(header),
@@ -259,7 +260,10 @@ static void send_http_response(MdMcpHttp *h, MdSocket fd, int status, const char
     if (hlen <= 0 || (size_t)hlen >= sizeof(header) ||
         md_fd_write_deadline(fd, header, (size_t)hlen, deadline, true, NULL) < 0)
         return;
-    if (body && body_len > 0)
+    /* A blocked header must not extend authorization or outrun the host's
+     * publication fence. After headers we can only close, not change status. */
+    if (body && body_len > 0 && (!guard || md_mcp_reply_can_deliver(guard)) &&
+        (status != 200 || (!atomic_load(&h->fenced) && !atomic_load(&h->shutdown))))
         md_fd_write_deadline(fd, body, body_len, deadline, true, NULL);
     /* The handler always closes the fd, including on timeout/partial reply. */
 }
@@ -269,7 +273,7 @@ static void send_http_text(MdMcpHttp *h, MdSocket fd, int status, const char *st
                            const char *msg)
 {
     send_http_response(h, fd, status, status_text, "text/plain",
-                       msg, strlen(msg));
+                       msg, strlen(msg), NULL);
 }
 
 static int send_sse_headers(MdSocket fd, int64_t deadline)
@@ -541,6 +545,7 @@ static bool authenticate(MdMcpHttp *h, const HttpRequest *req, AuthResult *who)
     who->caps = MD_MCP_CALLER_ALL_CAPS;
     if (!h->token && !nip98_enabled(h)) return true;
     if (h->token && strncasecmp(req->authorization, "Bearer ", 7) == 0) {
+        who->provenance = MD_MCP_BEARER;
         const char *token = req->authorization + 7;
         return strlen(token) == strlen(h->token) &&
             CRYPTO_memcmp(token, h->token, strlen(h->token)) == 0;
@@ -568,13 +573,17 @@ static bool authenticate(MdMcpHttp *h, const HttpRequest *req, AuthResult *who)
     bool allowed = false;
     for (size_t i = 0; ok && pk && i < h->allowed_key_count; i++)
         if (strcmp(pk, h->allowed_keys[i]) == 0) { allowed = true; break; }
-    if (allowed) who->caps = MD_MCP_CALLER_ALL_CAPS;
+    if (allowed) {
+        who->caps = MD_MCP_CALLER_ALL_CAPS;
+        who->provenance = MD_MCP_STATIC_NPUB;
+    }
     if (ok && pk && !allowed) {
         uint32_t caps = live_grant(h, pk);
         if (caps && caps != MD_MCP_GRANT_UNKNOWN) {
             who->caps = caps;
             allowed = true;
             who->live_auth = true;
+            who->provenance = MD_MCP_LIVE_NIP98;
         }
     }
     ok = ok && allowed;
@@ -741,6 +750,15 @@ static int parse_http_request(const char *buf, size_t buf_len, HttpRequest *req)
 static void sse_regrant_locked(MdMcpHttp *h, MdSocket only_fd);
 static void sse_evict_held_locked(MdMcpHttp *h);
 
+static uint32_t live_visible_tools(MdMcpHttp *h, const char *pubkey, uint32_t caps)
+{
+    MdMcpCaller caller = { .context = md_mcp_server_context(h->mcp_server),
+        .provenance = MD_MCP_LIVE_NIP98, .caps = caps };
+    memcpy(caller.pubkey, pubkey, sizeof(caller.pubkey));
+    md_mcp_caller_refresh(&caller);
+    return md_mcp_server_visible_tools(h->mcp_server, &caller);
+}
+
 static void handle_client(MdMcpHttp *h, MdSocket client_fd)
 {
     /* Bound read waits so idle connections cannot park a handler */
@@ -896,10 +914,11 @@ static void handle_client(MdMcpHttp *h, MdSocket client_fd)
                 md_socket_close(client_fd);
                 return;
             }
-            md_mcp_server_handle_message_as(h->mcp_server,
-                                            req.body, req.body_len,
-                                            http_capture_write, &capture,
-                                            who.caps);
+            MdMcpCaller caller = { .provenance = who.provenance, .caps = who.caps };
+            memcpy(caller.pubkey, who.pubkey, sizeof(caller.pubkey));
+            MdMcpReply reply = {0};
+            md_mcp_server_handle_caller(h->mcp_server, req.body, req.body_len,
+                                        http_capture_write, &capture, caller, &reply);
             pthread_mutex_lock(&h->sse_mu);
             h->desktop_posts--;
             desktop_sync_locked(h);
@@ -908,6 +927,12 @@ static void handle_client(MdMcpHttp *h, MdSocket client_fd)
             char *resp = capture_take_body(&capture);
             bool capture_failed = capture.failed;
             capture_free(&capture);
+            bool guarded = false;
+            if (reply.prefix) {
+                free(resp);
+                resp = md_mcp_reply_render(&reply, &guarded);
+                capture_failed = !resp;
+            }
 
             if (atomic_load(&h->fenced)) {
                 free(resp);
@@ -917,11 +942,12 @@ static void handle_client(MdMcpHttp *h, MdSocket client_fd)
                                "Response capture failed\n");
             } else if (resp) {
                 send_http_response(h, client_fd, 200, "OK",
-                                   "application/json", resp, strlen(resp));
+                                   "application/json", resp, strlen(resp), guarded ? &reply : NULL);
                 free(resp);
             } else {
                 send_http_text(h, client_fd, 202, "Accepted", "");
             }
+            md_mcp_reply_clear(&reply);
         }
         free(req.body);
         md_socket_close(client_fd);
@@ -949,7 +975,9 @@ static void handle_client(MdMcpHttp *h, MdSocket client_fd)
         /* Reserve capacity, but broadcasts skip this fd until headers finish.
          * The handler owns it while unready; shutdown must not close/reuse it. */
         SseClient reserved = { .fd = client_fd, .live_auth = who.live_auth,
-                               .caps = who.caps, .active = true };
+                               .active = true };
+        if (who.live_auth)
+            reserved.visible_tools = live_visible_tools(h, who.pubkey, who.caps);
         memcpy(reserved.pubkey, who.pubkey, sizeof(reserved.pubkey));
         h->sse_clients[h->sse_count++] = reserved;
         desktop_sync_locked(h);
@@ -1158,8 +1186,9 @@ static void sse_regrant_locked(MdMcpHttp *h, MdSocket only_fd)
             revoked++;
             continue;
         }
-        c->target = !md_mcp_server_same_tools(h->mcp_server, c->caps, caps);
-        c->caps = caps;
+        uint32_t visible = live_visible_tools(h, c->pubkey, caps);
+        c->target = c->visible_tools != visible;
+        c->visible_tools = visible;
         if (c->target) changed++;
     }
     if (!changed && !revoked) {
@@ -1195,13 +1224,18 @@ static void sse_evict_held_locked(MdMcpHttp *h)
     }
 }
 
-/* The grant source's on_change: runs on its thread, never under its lock. */
-static void sse_grants_changed(void *userdata)
+void md_mcp_http_refresh_tools(MdMcpHttp *h)
 {
-    MdMcpHttp *h = userdata;
+    if (!h) return;
     pthread_mutex_lock(&h->sse_mu);
     if (!atomic_load(&h->fenced) && !atomic_load(&h->shutdown)) sse_regrant_locked(h, -1);
     pthread_mutex_unlock(&h->sse_mu);
+}
+
+/* The grant source's on_change: runs on its thread, never under its lock. */
+static void sse_grants_changed(void *userdata)
+{
+    md_mcp_http_refresh_tools(userdata);
 }
 
 int md_mcp_http_sse_client_count(MdMcpHttp *http)

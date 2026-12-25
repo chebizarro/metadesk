@@ -94,6 +94,9 @@ static cJSON *read_session_info(void *userdata)
         int count = md_caps_to_strings(effective, names, 32);
         cJSON *caps = cJSON_CreateStringArray(names, count);
         if (caps && !cJSON_AddItemToObject(info, "capabilities", caps)) cJSON_Delete(caps);
+        count = md_features_to_strings(md_mcp_server_caller_features(ctx->server), names, 32);
+        cJSON *features = cJSON_CreateStringArray(names, count);
+        if (features && !cJSON_AddItemToObject(info, "features", features)) cJSON_Delete(features);
 
         cJSON_AddStringToObject(info, "tree_format",
                                 ctx->tree_format == MD_TREE_FORMAT_COMPACT

@@ -47,6 +47,10 @@ typedef enum {
 /* Configuration for creating an MCP bridge */
 typedef struct {
     MdDesktopAccess *http_desktop; /* borrowed through bridge destruction */
+    const MdMcpHostProviders *host_providers; /* borrowed */
+    void *host_provider_context;
+    uint32_t enabled_features, stdio_features; /* resolved startup policy */
+    MdMcpLiveFeatures http_live_features;
     MdDesktopAccessStatus desktop_access; /* optional startup accessibility status */
     MdA11yCtx    *a11y;           /* shared a11y context (required)     */
     MdInput      *input;          /* shared input context (optional)    */
@@ -113,6 +117,8 @@ MdSessionState md_mcp_bridge_get_state(const MdMcpBridge *bridge);
 
 /* Get the underlying MCP server (for sending notifications). */
 MdMcpServer *md_mcp_bridge_get_server(const MdMcpBridge *bridge);
+/* After ordered backend invalidation, notify HTTP observers off its lock. */
+void md_mcp_bridge_refresh_tools(MdMcpBridge *bridge);
 
 /* Destroy the bridge and all owned resources. */
 void md_mcp_bridge_destroy(MdMcpBridge *bridge);

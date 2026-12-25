@@ -298,7 +298,8 @@ def main():
             loose.chmod(0o644)
             now = int(time.time())
             relay.events = {}
-            first = sign(crypto, env, grants("v1:agent"), now)
+            initial = grants("v1:agent") + [["metadesk-features", CLIENT_PK, "v1:screenshot"]]
+            first = sign(crypto, env, initial, now)
             relay.events = {first["id"]: first}
 
             url_relay = f"ws://127.0.0.1:{relay.server_address[1]}"
@@ -351,9 +352,24 @@ def main():
 
             # 2b. agent without input: no action tool listed; calling it anyway
             # is a tool error naming the missing grant (md-5km).
-            assert tool_names(agent, 20) == ["echo", "notify"]
+            assert tool_names(agent, 20) == ["echo", "fixture_media", "fixture_media_get", "notify"]
             expect_refused(agent, 21, "act")
             print("PASS: agent-only grant hides action tools and refuses calls naming 'input'")
+
+            started = call_result(agent, 22, "fixture_media")
+            meta = json.loads(started["content"][0]["text"])
+            assert meta["state"] == "pending" and meta["retry_after_ms"] == 100, meta
+            hostp.p.stdin.write("wait-idle\n")
+            hostp.p.stdin.flush()
+            hostp.expect_err("fixture: contextual workers idle")
+            reply = call_result(agent, 23, "fixture_media_get", {"handle": meta["handle"]})
+            assert not reply.get("isError") and len(reply["content"]) == 2
+            assert json.loads(reply["content"][0]["text"])["state"] == "ready"
+            image = reply["content"][1]
+            assert image["type"] == "image" and image["mimeType"] == "image/png"
+            assert len(image["data"]) == 4 * ((5 * 1024 * 1024 + 2) // 3)
+            assert image["data"].endswith("AA=")
+            print("PASS: max-size synthetic PNG result crosses the real proxy")
 
             # 3. Unlisted and video-only npubs get 401 (exit cleanly on EOF).
             for name in ("stranger", "video"):

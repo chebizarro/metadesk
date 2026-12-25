@@ -243,6 +243,8 @@ typedef struct {
     /* Host only; once for each applied winner, before releasing allowlist_mu. */
     MdNostrAclVisit on_acl_winner;
     void *acl_userdata;
+    /* Ordered readiness boundary under allowlist_mu; no I/O or reentry. */
+    void (*on_acl_readiness)(bool loaded, void *acl_userdata);
     /* Terminal DM inbox refusal; URL and reason are borrowed for this call. */
     void (*on_dm_relay_unavailable)(const char *url, const char *reason, void *userdata);
     /* Optional signaling diagnostics for every CLOSED, including AUTH recovery. */
@@ -439,12 +441,10 @@ size_t md_nostr_allowlist_refusals(MdNostr *n, char *buf, size_t len);
  * Wakes on EOSE/CLOSED/connection boundaries and on each accepted newer
  * replaceable list; never a timer. Returns -1 once stopped/revoked.
  * Observability only: authorize with md_nostr_granted_capabilities(). */
+int md_nostr_allowlist_wait_projection(MdNostr *n, MdNostrAclState *state,
+                                       uint64_t *version, uint64_t *local_version);
 int md_nostr_allowlist_wait_change(MdNostr *n, MdNostrAclState *state,
                                    uint64_t *version);
-
-/* Like the allowlist wait, but also signals changes to the local deny
- * projection. Its cursor is not a list edit/version token. */
-int md_nostr_grants_wait_change(MdNostr *n, MdNostrAclState *state, uint64_t *revision);
 
 /* True when history has loaded (including an empty list); not an auth check. */
 bool md_nostr_has_allowlist(const MdNostr *n);

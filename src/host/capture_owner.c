@@ -193,6 +193,14 @@ bool host_capture_owner_cached(HostCaptureOwner *owner, HostCaptureFrame *out) {
     return ok;
 }
 
+bool host_capture_owner_available(HostCaptureOwner *owner) {
+    if (!owner) return false;
+    pthread_mutex_lock(&owner->mu);
+    bool available = !owner->fenced && owner->source.valid && !source_revoked(&owner->source);
+    pthread_mutex_unlock(&owner->mu);
+    return available;
+}
+
 bool host_capture_owner_snapshot(HostCaptureOwner *owner, uint64_t expected_generation,
                                  HostCaptureFrame *out) {
     bool ok = false;

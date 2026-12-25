@@ -13,9 +13,11 @@
 #define md_stream_send_progress test_send_progress
 #define md_a11y_create test_host_a11y_create
 #define md_mcp_bridge_run_supervised test_host_mcp_run
+#define md_mcp_bridge_create test_host_mcp_bridge_create
 #include "../src/host/main.c"
 #undef md_a11y_create
 #undef md_mcp_bridge_run_supervised
+#undef md_mcp_bridge_create
 #include "../src/host/capture_owner.c" /* share the fixture's md_capture_create */
 #undef main
 #undef md_nostr_send_session_reply
@@ -135,6 +137,26 @@ MdCaptureCtx *test_capture_create(const MdCaptureConfig *cfg) {
 static unsigned mcp_tree_reads;
 MdA11yCtx *md_a11y_create(void);
 int md_mcp_bridge_run_supervised(MdMcpBridge *bridge);
+
+MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *cfg);
+
+static MdMcpOutcome fixture_screenshot_scope(const MdMcpCaller *caller,
+                                             const cJSON *args, void *data) {
+    (void)args;
+    (void)data;
+    return (MdMcpOutcome){ .code = (caller->features & MD_FEATURE_SCREENSHOT)
+        ? MD_MCP_OK : MD_MCP_DENIED, .state = "fixture" };
+}
+
+MdMcpBridge *test_host_mcp_bridge_create(const MdMcpBridgeConfig *cfg) {
+    MdMcpBridge *bridge = md_mcp_bridge_create(cfg);
+    if (bridge && cohost_fixture && cfg->enabled_features) {
+        MdMcpTool tool = { .name = "fixture_screenshot_scope",
+            .contextual = fixture_screenshot_scope, .required_feature = MD_FEATURE_SCREENSHOT };
+        if (md_mcp_server_register_tool(md_mcp_bridge_get_server(bridge), &tool)) abort();
+    }
+    return bridge;
+}
 
 static int mcp_fixture_tree(MdA11yCtx *ctx, MdA11yNode **out) {
     (void)ctx;
@@ -312,16 +334,21 @@ static Pair pair(void) {
 static void destroy_pair(Pair p) {
     md_stream_destroy(p.peer); md_stream_destroy(p.host);
 }
-static MdSessionAccept reserve(MdSession *s, uint32_t caps) {
+static MdSessionAccept reserve_features(MdSession *s, uint32_t caps, uint32_t features) {
     md_session_init(s);
     MD_CHECK(md_session_request(s, "authenticated-client", caps, MD_TREE_FORMAT_COMPACT) == 0);
     MD_CHECK(md_session_accept(s, "negotiated-id", caps) == 0);
+    s->features = features;
     MdSessionAccept acc;
     MD_CHECK(md_session_prepare_binding(s, &acc, (uint64_t)md_now_ms()) == 0);
+    acc.live_grants = features != 0;
     char *dm = md_session_accept_to_json(&acc);
     MD_CHECK(dm && md_session_accept_from_json(dm, &acc) == 0);
     free(dm);
     return acc;
+}
+static MdSessionAccept reserve(MdSession *s, uint32_t caps) {
+    return reserve_features(s, caps, 0);
 }
 static void send_proof(Pair p, const MdSessionAccept *acc) {
     char *json = md_session_bind_to_json(acc);
@@ -2341,6 +2368,105 @@ static void test_quality_rollback(void) {
     free(ctx.quality_pixels); md_encoder_destroy(e);
     pthread_cond_destroy(&ctx.capture_control_cv); pthread_mutex_destroy(&ctx.client_mu);
 }
+static void test_feature_state_flood(void) {
+    Pair p = pair();
+    MdSession s;
+    MdSessionAccept a = reserve_features(&s, MD_CAP_VIDEO, MD_FEATURE_SCREENSHOT);
+    send_proof(p, &a); MD_CHECK(!md_stream_accept_binding(p.host, &s)); ack(p, MD_CAP_VIDEO);
+    HostCtx ctx = {.session = &s};
+    MD_CHECK(!pthread_mutex_init(&ctx.client_mu, NULL));
+    host_capture_sync_init(&ctx.sync, NULL, NULL, &ctx.client_mu, &ctx.video_seq_end, 64, 64, NULL);
+    MD_CHECK(!host_start_writer(&ctx, p.host));
+
+    /* Hold the real writer at the producer boundary, not by sleeping or
+     * assuming the receiver's socket buffer fills at a particular size. */
+    pthread_mutex_lock(&ctx.client_mu);
+    for (unsigned i = 0; i < HOST_CONTROL_PACKETS; i++)
+        host_enqueue_control(&ctx, MD_PKT_PONG, 0, NULL, 0);
+    for (unsigned i = 0; i < HOST_VIDEO_PACKETS; i++) {
+        uint8_t frame = i;
+        host_enqueue(&ctx, MD_PKT_VIDEO_FRAME, MD_CAP_VIDEO, &frame, sizeof(frame),
+            host_frame_tag(ctx.control_epoch, host_capture_sync_frame_tag(&ctx.sync)), true);
+    }
+    uint8_t body[MD_FEATURE_JSON_MAX];
+    memset(body, ' ', sizeof(body)); body[0] = '{'; body[1] = '}';
+    MdFeatureFrame state = {.feature = MD_WIRE_SCREENSHOT, .kind = MD_FEATURE_STATE,
+        .body = body, .body_len = sizeof(body)};
+    unsigned dropped = 0;
+    for (unsigned i = 1; i <= 1000; i++) {
+        state.operation_id = i;
+        if (!host_enqueue_feature(&ctx, &state, ctx.control_epoch, MD_SEND_PROGRESS)) dropped++;
+    }
+    MD_CHECK(dropped && ctx.writer.control.count == HOST_CONTROL_PACKETS &&
+        ctx.writer.video.count == HOST_VIDEO_PACKETS && md_stream_is_connected(p.host));
+    /* An admitted operation still has terminal room at feature saturation. */
+    state.operation_id = 1001;
+    MD_CHECK(host_enqueue_feature(&ctx, &state, ctx.control_epoch, MD_SEND_TERMINAL));
+    unsigned features = ctx.writer.feature.count;
+    pthread_mutex_unlock(&ctx.client_mu);
+
+    unsigned total = HOST_CONTROL_PACKETS + HOST_VIDEO_PACKETS + features;
+    for (unsigned i = 0; i < total; i++) {
+        MdPacketHeader h;
+        uint8_t *data = NULL;
+        int rc = md_stream_recv(p.peer, &h, &data, 1000);
+        MD_CHECK(rc == 0);
+        if (rc) break;
+        MD_CHECK(h.sequence == i);
+        if (i < HOST_CONTROL_PACKETS) MD_CHECK(h.type == MD_PKT_PONG);
+        else {
+            unsigned j = i - HOST_CONTROL_PACKETS;
+            if (j < 2 * HOST_VIDEO_PACKETS && j % 2) {
+                MD_CHECK(h.type == MD_PKT_VIDEO_FRAME && h.payload_len == 1 && data && *data == j / 2);
+            } else MD_CHECK(h.type == MD_PKT_FEATURE && h.payload_len == MD_FEATURE_HEADER_SIZE + sizeof(body));
+        }
+        free(data);
+    }
+    MD_CHECK(md_stream_is_connected(p.host));
+    host_stop_writer(&ctx, p.host);
+    pthread_mutex_destroy(&ctx.client_mu);
+    destroy_pair(p);
+}
+
+static void test_feature_dispatch(void) {
+    Pair p = pair();
+    MdSession s;
+    MdSessionAccept a = reserve_features(&s, MD_CAP_VIDEO, MD_FEATURE_SCREENSHOT);
+    send_proof(p, &a); MD_CHECK(!md_stream_accept_binding(p.host, &s)); ack(p, MD_CAP_VIDEO);
+    HostCtx ctx = {.session = &s};
+    MD_CHECK(!pthread_mutex_init(&ctx.client_mu, NULL));
+    MD_CHECK(!host_start_writer(&ctx, p.host));
+    uint8_t wire[MD_FEATURE_HEADER_SIZE + 2];
+    MdFeatureFrame start = {.feature = MD_WIRE_SCREENSHOT, .kind = MD_FEATURE_START, .operation_id = 1,
+        .body = (const uint8_t *)"{}", .body_len = 2};
+    MD_CHECK(md_feature_encode(&start, wire, sizeof(wire)) == sizeof(wire));
+    MdPacketHeader h = {.type = MD_PKT_FEATURE, .payload_len = sizeof(wire)};
+    handle_client_packet(&ctx, &h, wire);
+    uint8_t *data = NULL;
+    if (md_stream_recv(p.peer, &h, &data, 1000) == 0) {
+        MdFeatureFrame reply;
+        if (md_feature_decode(&reply, data, h.payload_len)) {
+            MD_CHECK(h.type == MD_PKT_FEATURE && reply.feature == start.feature &&
+                reply.kind == MD_FEATURE_STATE && reply.operation_id == start.operation_id);
+            cJSON *json = md_feature_parse_json(&reply);
+            const char *error = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "error"));
+            MD_CHECK(error && !strcmp(error, "unsupported"));
+            cJSON_Delete(json);
+        } else MD_CHECK(false);
+    } else MD_CHECK(false);
+    free(data);
+    MdFeatureFrame cancel = {.feature = start.feature, .kind = MD_FEATURE_CANCEL, .operation_id = 1};
+    h.payload_len = md_feature_encode(&cancel, wire, sizeof(wire));
+    handle_client_packet(&ctx, &h, wire);
+    MD_CHECK(md_stream_is_connected(p.host));
+    h.payload_len = md_feature_encode(&start, wire, sizeof(wire));
+    handle_client_packet(&ctx, &h, wire); /* cannot reuse retired ID */
+    closed(p);
+    host_stop_writer(&ctx, p.host);
+    pthread_mutex_destroy(&ctx.client_mu);
+    destroy_pair(p);
+}
+
 static void test_encoder_epoch(void) {
     Pair p=pair(); MdSession s; MdSessionAccept a=reserve(&s,MD_CAP_VIDEO);
     send_proof(p,&a); MD_CHECK(!md_stream_accept_binding(p.host,&s)); ack(p,MD_CAP_VIDEO);
@@ -2656,6 +2782,8 @@ int main(int argc, char **argv) {
     test_quality_admission_deadline();
     test_quality_rollback();
     test_encoder_epoch();
+    test_feature_state_flood();
+    test_feature_dispatch();
     test_quality_rebind();
     test_clipboard_dispatch();
     test_monitor_switch();

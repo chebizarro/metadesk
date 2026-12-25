@@ -780,6 +780,7 @@ core_sources = files(
   'src/core/management_ipc.c',
   'src/core/jsonrpc.c',
   'src/core/mcp_server.c',
+  'src/core/mcp_context.c',
   'src/core/mcp_tools.c',
   'src/core/mcp_stdio.c',
   'src/core/mcp_resources.c',
@@ -793,6 +794,8 @@ core_sources = files(
   'src/core/relay_check.c',
   'src/core/session_log.c',
   'src/core/packet.c',
+  'src/core/feature_wire.c',
+  'src/core/send_queue.c',
   'src/core/stream.c',
   'src/core/secrets.c',
 )
@@ -1144,6 +1147,12 @@ test_packet = executable('test_packet',
 )
 test('packet round-trip', test_packet)
 
+test_feature_wire = executable('test_feature_wire',
+  files('tests/test_feature_wire.c'),
+  dependencies : [dep_metadesk],
+)
+test('feature wire validation', test_feature_wire)
+
 test_atspi = executable('test_atspi',
   files('tests/test_atspi.c'),
   dependencies : [dep_metadesk],
@@ -1372,6 +1381,11 @@ test_mcp = executable('test_mcp',
 )
 test('MCP server core', test_mcp)
 test('MCP accessibility queries', test_mcp, args : ['--a11y-queries'])
+test_mcp_context = executable('test_mcp_context',
+  files('tests/test_mcp_context.c'),
+  dependencies : [dep_metadesk],
+)
+test('MCP contextual dispatch', test_mcp_context, timeout : 15)
 
 # ── Tools ────────────────────────────────────────────────────────────────────
 # Diagnostic utilities (capture_frame, atspi_dump are useful for manual backend

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Real host lifecycle, fake desktop, isolated signer/relay and runtime paths."""
 import base64
+import hashlib
 import http.client
 import json
 import os
@@ -74,6 +75,13 @@ class Host:
             reader.join(timeout=5)
             assert not reader.is_alive()
 
+    def tools(self):
+        self.p.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
+                           '{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n')
+        self.p.stdin.flush()
+        self.wait('"id":2', self.out)
+        return next(msg["result"]["tools"] for msg in map(json.loads, self.out) if msg.get("id") == 2)
+
     def initialize(self):
         self.p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                                       "params": {"protocolVersion": "2024-11-05",
@@ -143,6 +151,7 @@ def main():
                     with Host(args, env, (read_fd,)) as combined:
                         combined.wait('co-host serving on stdio', combined.err)
                         combined.initialize()  # no viewer has requested admission
+                        assert 'fixture_screenshot_scope' in {tool['name'] for tool in combined.tools()}
                         refused = run([*standalone, *capable, '--mcp'], 1)
                         assert 'another capability-enabled host' in refused.stderr, refused.stderr
                         run([*standalone, '--mcp'], 0)  # policy-free hosts do not take the lock
@@ -183,27 +192,31 @@ def main():
                 assert data['ok'], data
                 return data
 
-            event = sign(crypto, env, grants('v1:agent'), int(time.time()))
+            event = sign(crypto, env, grants('v1:agent') +
+                         [["metadesk-features", CLIENT_PK, "v1:screenshot"]], int(time.time()))
             with relay.lock:
                 relay.events = {event['id']: event}
             http_port = free_port()
 
-            def sse(nonce):
+            def request(nonce, method='GET', body=None):
                 auth = dict(kind=27235, pubkey=CLIENT_PK, created_at=int(time.time()), content="",
-                            tags=[["u", f"http://localhost:{http_port}/mcp"], ["method", "GET"],
+                            tags=[["u", f"http://localhost:{http_port}/mcp"], ["method", method],
                                   ["test-nonce", nonce]])
+                if body is not None:
+                    auth["tags"].append(["payload", hashlib.sha256(body.encode()).hexdigest()])
                 signed = subprocess.run([crypto, 'client'], env=env, text=True, timeout=5,
                                         input=json.dumps(dict(method="sign_event", params=dict(event=auth))),
                                         capture_output=True, check=True)
                 header = "Nostr " + base64.b64encode(signed.stdout.strip().encode()).decode()
                 c = http.client.HTTPConnection('127.0.0.1', int(http_port), timeout=5)
                 try:
-                    c.request('GET', '/mcp', headers={'Authorization': header})
+                    c.request(method, '/mcp', body, {'Authorization': header, 'Content-Type': 'application/json'})
                     return c, c.getresponse()
                 except BaseException:
                     c.close()
                     raise
-            with Host([*standalone, *managed, '--with-stream', '--mcp-http', http_port,
+            with Host([fixture, '--cohost-fixture', '-1', *managed, *capable,
+                       '--with-stream', '--mcp-http', http_port,
                        '--mcp-http-bind', '127.0.0.1', '--mcp-allow-host-list'], env) as combined:
                 combined.wait('co-host serving on HTTP', combined.err)
                 combined.wait('host allowlist loaded', combined.err)
@@ -217,7 +230,22 @@ def main():
                     assert conn.getresponse().status == 200
                 finally:
                     conn.close()
-                stream_conn, stream = sse('before-revoke')
+                def rpc(nonce, msg, expected):
+                    c, response = request(nonce, 'POST', json.dumps(msg))
+                    try:
+                        assert response.status == expected, response.status
+                        return response.read()
+                    finally:
+                        c.close()
+
+                rpc('initialize', dict(jsonrpc="2.0", id=1, method="initialize",
+                    params={"protocolVersion": "2024-11-05", "capabilities": {},
+                            "clientInfo": {"name": "fixture", "version": "1"}}), 200)
+                rpc('initialized', dict(jsonrpc="2.0", method="notifications/initialized"), 202)
+                tools = json.loads(rpc('list', dict(jsonrpc="2.0", id=2, method="tools/list"), 200))
+                assert 'fixture_screenshot_scope' in {tool['name'] for tool in tools['result']['tools']}, tools
+
+                stream_conn, stream = request('before-revoke')
                 try:
                     assert stream.status == 200, stream.status
                     access = management('access.list')
@@ -226,7 +254,7 @@ def main():
                     # Local revoke must wake the existing SSE stream without a
                     # new relay winner, not merely reject the next POST.
                     assert len(stream.read()) < 4096
-                    denied_conn, denied = sse('after-revoke')
+                    denied_conn, denied = request('after-revoke')
                     try:
                         assert denied.status == 401, denied.status
                     finally:

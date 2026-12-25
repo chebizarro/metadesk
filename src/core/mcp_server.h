@@ -9,6 +9,7 @@
 #define MD_MCP_SERVER_H
 
 #include "jsonrpc.h"
+#include "mcp_context.h"
 #include <cjson/cJSON.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -53,6 +54,12 @@ typedef struct {
      * tools/call returns isError naming the missing grant. */
     uint32_t            required_caps;
     void (*result_metadata)(cJSON *result, void *userdata);
+    /* Opt-in, exactly one known feature, and exactly one handler variant.
+     * Argument keys are borrowed and ordered required-first. */
+    uint32_t required_feature;
+    const char *const *argument_keys;
+    size_t required_arguments, argument_count;
+    MdMcpOutcome (*contextual)(const MdMcpCaller *, const cJSON *, void *);
 } MdMcpTool;
 
 /* ── Caller capabilities ─────────────────────────────────────── */
@@ -86,6 +93,7 @@ typedef struct {
     const char   *server_version;  /* e.g. "0.1.0"                 */
     MdMcpWriteFn  write_fn;        /* transport write callback      */
     void         *write_userdata;
+    const MdMcpContextConfig *contextual; /* copied configuration */
 } MdMcpServerConfig;
 
 /* ── Capacity limits ───────────────────────────────────────── */
@@ -150,6 +158,13 @@ int md_mcp_server_handle_message_as(MdMcpServer *server,
 /* For handlers: the current request's caller_caps when called from the
  * thread dispatching it; 0 (no caller) otherwise. */
 uint32_t md_mcp_server_caller_caps(MdMcpServer *server);
+uint32_t md_mcp_server_caller_features(MdMcpServer *server);
+MdMcpContext *md_mcp_server_context(MdMcpServer *server);
+bool md_mcp_server_has_contextual(const MdMcpServer *server);
+uint32_t md_mcp_server_visible_tools(const MdMcpServer *server, const MdMcpCaller *caller);
+int md_mcp_server_handle_caller(MdMcpServer *server, const char *json, size_t len,
+                                MdMcpWriteFn sink, void *sink_ud,
+                                MdMcpCaller caller, MdMcpReply *reply);
 
 /* True when callers holding grants a and b see the same tools/list (each
  * registered tool's required_caps is satisfied by both or by neither). */

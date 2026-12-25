@@ -3,6 +3,7 @@
  * Wire format round-trip tests.
  */
 #include "packet.h"
+#include "feature_wire.h"
 #include <stdio.h>
 #include <string.h>
 #include <limits.h>
@@ -89,9 +90,37 @@ static void test_buffer_too_small(void) {
     printf("  PASS: buffer too small rejected\n");
 }
 
+static void test_feature_le(void) {
+    static const uint8_t le[] = {
+        1, 4, 5, 0, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,
+        0x98, 0x87, 0x76, 0x65, 0x54, 0x43, 0x32, 0x21, 0x56, 0x34, 0, 0,
+    };
+    const MdFeatureFrame frame = {.feature = MD_WIRE_FILES_READ, .kind = MD_FEATURE_CREDIT,
+        .operation_id = UINT64_C(0x0102030405060708), .position = UINT64_C(0x2132435465768798),
+        .value = 0x3456};
+    uint8_t out[MD_PACKET_HEADER_SIZE + sizeof(le)];
+    MD_CHECK(md_feature_encode(&frame, out + MD_PACKET_HEADER_SIZE, sizeof(le)) == sizeof(le));
+    MD_CHECK(!memcmp(le, out + MD_PACKET_HEADER_SIZE, sizeof(le)));
+    MdPacketHeader header = {.version = 1, .type = MD_PKT_FEATURE, .payload_len = sizeof(le)};
+    MD_CHECK(md_packet_header_write(&header, out, sizeof(out)) == MD_PACKET_HEADER_SIZE);
+    MD_CHECK(out[1] == 0x24 && out[4] == 24 && MD_PKT_SCREENSHOT == 0x05);
+    MdFeatureFrame decoded = {0};
+    MD_CHECK(md_feature_decode(&decoded, le, sizeof(le)));
+    MD_CHECK(decoded.feature == frame.feature && decoded.kind == frame.kind &&
+        decoded.operation_id == frame.operation_id && decoded.position == frame.position &&
+        decoded.value == frame.value && !decoded.body_len);
+
+    static const uint8_t audio[] = {1, 2, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+        2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88, 0xf8};
+    MD_CHECK(md_feature_decode(&decoded, audio, sizeof(audio)));
+    MD_CHECK(decoded.position == 2 && decoded.body_len == 9 &&
+        md_feature_capture_ns(&decoded) == UINT64_C(0x8899aabbccddeeff));
+}
+
 int main(void) {
     printf("test_packet:\n");
     test_header_round_trip();
+    test_feature_le();
     test_packet_encode_decode();
     test_packet_encode_rejects_int_overflow();
     test_bad_version();
