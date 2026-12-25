@@ -81,6 +81,7 @@ static void command_table(void) {
         {"{\"op\":\"close\"}{}", false, false},
         {"{\"op\":\"close\",}", false, false},
         {"[\"close\"]", false, false}, {"{}", false, false}, {"{\"op\":4}", false, false},
+        {"{\"op\":\"\"}", false, false}, {"{\"op\":\"close\",\"note\":-1.5e+2}", true, true},
     };
     MdFeatureFrame f = {.kind = MD_FEATURE_COMMAND, .feature = MD_WIRE_SHELL, .operation_id = 1};
     for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
@@ -115,8 +116,12 @@ static void offset_transitions(void) {
     }
     MdFeatureFlow flow = {.cap = 8};
     MD_CHECK(md_feature_data(&flow, true, 7, 10) && flow.next == 8);
-    flow = (MdFeatureFlow){.next = UINT64_MAX, .consumed = UINT64_MAX - 1, .cap = UINT64_MAX};
-    MD_CHECK(md_feature_credit(&flow, false, UINT64_MAX, 1) == MD_FEATURE_INVALID);
+    flow = (MdFeatureFlow){.next = UINT64_MAX - 1, .consumed = UINT64_MAX - 8, .cap = UINT64_MAX};
+    MD_CHECK(md_feature_credit(&flow, false, UINT64_MAX - 1, 2) == MD_FEATURE_INVALID);
+    MD_CHECK(flow.next == UINT64_MAX - 1 && flow.consumed == UINT64_MAX - 8 && flow.cap == UINT64_MAX);
+    MD_CHECK(!md_feature_data(&flow, false, UINT64_MAX - 1, 2));
+    MD_CHECK(md_feature_data(&flow, false, UINT64_MAX - 1, 1) && flow.next == UINT64_MAX);
+    MD_CHECK(md_feature_credit(&flow, false, UINT64_MAX, 0) == MD_FEATURE_OK);
     MD_CHECK(!md_feature_data(&flow, false, UINT64_MAX, 1));
 }
 
