@@ -1030,7 +1030,8 @@ host_deps += screenshot_host_deps
 
 screenshot_fixture_sources = files('tests/screenshot_capture_fixture.c', 'src/core/capture.c',
   'src/host/capture_owner.c', 'src/host/host_services.c') + screenshot_host_sources
-screenshot_fixture_sources += host_files_sources
+# host_files.c on Windows needs instance_lock.c's per-user recovery lease.
+screenshot_fixture_sources += host_files_sources + host_files_test_sources
 
 audio_opt = get_option('audio')
 audio_found = false
@@ -1529,7 +1530,8 @@ if audio_found
     audio_native_test_deps = [dep_audio_pipewire]
     audio_native_test_args = ['-DMD_HAVE_AUDIO_PIPEWIRE']
   endif
-  test_host_audio = executable('test_host_audio', audio_sources + host_files_sources + audio_native_test_sources +
+  test_host_audio = executable('test_host_audio', audio_sources + host_files_sources + host_files_test_sources +
+    audio_native_test_sources +
     files('tests/test_host_audio.c', 'src/host/capture_owner.c', 'src/host/host_services.c',
           'src/core/capture.c', 'src/core/md_time.c'),
     include_directories : audio_inc,
@@ -1780,10 +1782,12 @@ if dep_png.found()
   host_binding_sources += files('src/client/viewer_screenshot.c')
 endif
 host_binding_deps = [dep_metadesk] + dep_oh_fetch + screenshot_host_deps
-if host_os != 'windows'
-  host_binding_sources += files('src/client/clipboard_files.c', 'src/client/file_actions.c',
-    'src/client/viewer_files.c')
+if host_os == 'windows'
+  # The viewer's clipboard spool and file staging (CoCreateGuid, private DACLs).
+  host_binding_deps += [cc.find_library('ole32'), cc.find_library('advapi32')]
 endif
+host_binding_sources += files('src/client/clipboard_files.c', 'src/client/file_actions.c',
+  'src/client/viewer_files.c')
 host_binding_args = screenshot_host_args
 if audio_found
   host_binding_sources += audio_sources
@@ -1803,10 +1807,11 @@ if host_binding_av_route
   test('live audio and A/V playout over a shaped real route', test_host_binding,
     args : ['--audio-av-route'], timeout : 90)
 endif
-if host_os != 'windows'
-  test('clipboard files real stream loopback', test_host_binding, args : ['--clipboard-files'], timeout : 30)
-  test('viewer file transfer real stream loopback', test_host_binding, args : ['--viewer-files'], timeout : 30)
-endif
+# Both take the real per-session host instance lock on Windows: not parallel.
+test('clipboard files real stream loopback', test_host_binding, args : ['--clipboard-files'],
+  timeout : 30, is_parallel : host_os != 'windows')
+test('viewer file transfer real stream loopback', test_host_binding, args : ['--viewer-files'],
+  timeout : 30, is_parallel : host_os != 'windows')
 if host_os != 'windows'
   test_host_announcement = executable('test_host_announcement', 'tests/test_host_announcement.c',
     dependencies : [dep_metadesk])
@@ -1914,7 +1919,8 @@ test_clipboard = executable('test_clipboard', 'tests/test_clipboard.c', dependen
 test('clipboard grant + direction + UTF-8 bounds', test_clipboard)
 if host_os == 'windows'
   test_clipboard_windows = executable('test_clipboard_windows', 'tests/test_clipboard_windows.c',
-    dependencies : [dep_metadesk, cc.find_library('user32')])
+    dependencies : [dep_metadesk, cc.find_library('user32'), cc.find_library('ole32'),
+                    cc.find_library('shell32'), cc.find_library('uuid')])
   test('Windows private-station clipboard text', test_clipboard_windows)
 endif
 if host_os == 'darwin'
@@ -2134,6 +2140,8 @@ elif host_os == 'windows'
   test_management_win32 = executable('test_management_win32', files('tests/test_management_win32.c'),
     dependencies : dep_metadesk)
   test('Windows management pipe', test_management_win32, timeout : 35)
+  test('Windows mcp-proxy owner-only key file', find_program('python3'),
+    args : [files('tests/test_mcp_proxy_keyfile_win.py'), metadesk_host], timeout : 60)
   test('Windows management pipe rejects SMB', test_management_win32, args : ['remote'], timeout : 30)
   management_win32_pipe_probe = executable('management_win32_pipe_probe',
     files('tests/management_win32_pipe_probe.c'), dependencies : cc.find_library('advapi32'))
