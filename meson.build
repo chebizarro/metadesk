@@ -1348,6 +1348,32 @@ test_feature_wire = executable('test_feature_wire',
 )
 test('feature wire validation', test_feature_wire)
 
+# W1.5 fuzz targets: seeded, bounded corpus + mutation run in every build.
+feature_fuzz_sources = files('tests/fuzz/feature_fuzz.c')
+test('feature wire fuzz (deterministic)', executable('test_feature_fuzz',
+  feature_fuzz_sources + files('tests/test_feature_fuzz.c'),
+  include_directories : include_directories('tests'), dependencies : [dep_metadesk]),
+  timeout : 120)
+# libFuzzer entry points (off by default). The wire code is compiled into each
+# target so it carries coverage instrumentation. Seed with:
+#   test_feature_fuzz --write-corpus CORPUS && fuzz_feature_flow CORPUS/flow
+if get_option('fuzz')
+  fuzz_probe = '''#include <stddef.h>
+#include <stdint.h>
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) { (void)d; (void)n; return 0; }'''
+  fuzz_args = ['-fsanitize=fuzzer,address,undefined', '-fno-omit-frame-pointer']
+  if cc.get_id() != 'clang' or not cc.links(fuzz_probe, args : fuzz_args, name : 'libFuzzer with ASan/UBSan')
+    error('-Dfuzz=true needs clang with libFuzzer, ASan and UBSan runtimes')
+  endif
+  foreach target : ['envelope', 'json', 'flow']
+    executable('fuzz_feature_' + target,
+      feature_fuzz_sources + files('tests/fuzz/libfuzzer_entry.c', 'src/core/feature_wire.c'),
+      c_args : fuzz_args + ['-DMD_FUZZ_TARGET=md_fuzz_feature_' + target],
+      link_args : fuzz_args, include_directories : core_inc,
+      dependencies : [dep_cjson, cc.find_library('m', required : false)])
+  endforeach
+endif
+
 test_atspi = executable('test_atspi',
   files('tests/test_atspi.c'),
   dependencies : [dep_metadesk],

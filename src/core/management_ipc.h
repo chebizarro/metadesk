@@ -45,5 +45,8 @@ void md_management_subscription_close(MdManagementSubscription *sub);
 /* One request/reply with credential verification in both directions. */
 cJSON *md_management_call(const char *path, const cJSON *request);
 int md_management_features_cli(const char *path, int argc, char **argv);
+/* Canonical comma-separated caps text ("none" when empty). Returns false for
+ * unknown or gap bits and for a buffer that is too small; never writes past size. */
+bool md_management_caps_text(uint32_t caps, char *out, size_t size);
 int md_host_management_cli(const char *area, int argc, char **argv);
 #endif

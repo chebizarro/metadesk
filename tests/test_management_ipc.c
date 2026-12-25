@@ -87,6 +87,119 @@ static const cJSON *feature_row(const cJSON *snapshot,const char *feature) {
     abort();
 }
 
+/* Table-driven caps formatter: canonical text for every subset, exact size
+ * bound for every buffer length, no write past size, refusal of gap bits. */
+static void caps_text_test(void) {
+    static const char *const names[] = {"video","agent","input","monitor","clipboard"};
+    for (uint32_t caps = 0; caps <= MD_HOST_ACCESS_CAPS; ++caps) {
+        char expected[64] = "", out[64 + 8];
+        for (unsigned i = 0; i < 5; ++i) if (caps & (1u << i)) {
+            if (expected[0]) strcat(expected,",");
+            strcat(expected,names[i]);
+        }
+        if (!caps) strcpy(expected,"none");
+        size_t need = strlen(expected) + 1;
+        for (size_t size = 0; size <= need + 2; ++size) {
+            memset(out,'#',sizeof(out));
+            bool ok = md_management_caps_text(caps,out,size);
+            MD_CHECK(ok == (size >= need));
+            if (ok) MD_CHECK(!strcmp(out,expected));
+            for (size_t i = size; i < sizeof(out); ++i) MD_CHECK(out[i] == '#');
+        }
+        uint32_t parsed = 0;
+        MD_CHECK(md_nostr_parse_caps(expected,&parsed) == 0 && parsed == caps);
+    }
+    /* Out-of-vocabulary bits, including a gap right above the table and the
+     * sign bit, never format, whatever the buffer size. */
+    static const uint32_t bad[] = {1u << 5, 1u << 6, 1u << 31, MD_HOST_ACCESS_CAPS | (1u << 5),
+                                   MD_CAP_VIDEO | (1u << 31), UINT32_MAX};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+        char out[256];
+        memset(out,'#',sizeof(out));
+        MD_CHECK(!md_management_caps_text(bad[i],out,sizeof(out)));
+    }
+}
+
+static cJSON *decide(const char *path,const MdHostAccessSnapshot *state,const char *request_id,
+                     double caps,double features,bool vocabulary) {
+    cJSON *j = cJSON_CreateObject();
+    cJSON_AddNumberToObject(j,"v",1);
+    cJSON_AddStringToObject(j,"method","requests.decide");
+    cJSON_AddStringToObject(j,"generation",state->generation);
+    cJSON_AddNumberToObject(j,"revision",(double)state->revision);
+    cJSON_AddStringToObject(j,"request_id",request_id);
+    cJSON_AddStringToObject(j,"decision","approve");
+    cJSON_AddNumberToObject(j,"caps",caps);
+    cJSON_AddBoolToObject(j,"remember",false);
+    cJSON_AddNumberToObject(j,"features",features);
+    if (vocabulary) MD_CHECK(!md_features_write(j,MD_FEATURE_ALL));
+    cJSON *r = md_management_call(path,j);
+    cJSON_Delete(j);
+    MD_CHECK(r);
+    return r;
+}
+
+static cJSON *access_set(const char *path,const MdHostAccessSnapshot *state,double caps,double features) {
+    cJSON *j = cJSON_CreateObject();
+    cJSON_AddNumberToObject(j,"v",1);
+    cJSON_AddStringToObject(j,"method","access.set");
+    cJSON_AddStringToObject(j,"generation",state->generation);
+    cJSON_AddNumberToObject(j,"revision",(double)state->revision);
+    cJSON_AddStringToObject(j,"peer","00000000000000000000000000000000000000000000000000000000000000aa");
+    cJSON_AddNumberToObject(j,"policy_version",1);
+    cJSON_AddNumberToObject(j,"caps",caps);
+    cJSON_AddNumberToObject(j,"features",features);
+    MD_CHECK(!md_features_write(j,MD_FEATURE_ALL));
+    cJSON *r = md_management_call(path,j);
+    cJSON_Delete(j);
+    MD_CHECK(r);
+    return r;
+}
+
+static const char *reply_error(const cJSON *r) {
+    const char *e = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(r,"error"));
+    return e ? e : "";
+}
+
+/* Masks are subset-checked against the vocabulary, not compared numerically:
+ * gap, high and non-integer bits are refused and change no state. */
+static void subset_test(const char *path,MdHostAccess *a,const char *request_id) {
+    static const double bad_caps[] = {1u << 5, 1u << 6, 2147483648.0, MD_HOST_ACCESS_CAPS | (1u << 5),
+                                      MD_CAP_VIDEO | (1u << 7), 4294967296.0, 4294967297.0,
+                                      9007199254740991.0, -1, 1.5};
+    static const double bad_features[] = {1u << 6, 1u << 7, 2147483648.0, MD_FEATURE_ALL | (1u << 6),
+                                          4294967296.0 + MD_FEATURE_SCREENSHOT, -1, 0.5};
+    MdHostAccessSnapshot before, after;
+    md_host_access_snapshot(a,time(NULL),&before);
+    for (size_t i = 0; i < sizeof(bad_caps) / sizeof(*bad_caps); ++i) {
+        cJSON *r = decide(path,&before,request_id,bad_caps[i],MD_FEATURE_SCREENSHOT,true);
+        MD_CHECK(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(r,"ok")) && !strcmp(reply_error(r),"invalid"));
+        cJSON_Delete(r);
+        r = access_set(path,&before,bad_caps[i],0);
+        MD_CHECK(!strcmp(reply_error(r),"invalid"));
+        cJSON_Delete(r);
+    }
+    for (size_t i = 0; i < sizeof(bad_features) / sizeof(*bad_features); ++i) {
+        cJSON *r = decide(path,&before,request_id,MD_CAP_VIDEO,bad_features[i],true);
+        MD_CHECK(!strcmp(reply_error(r),"invalid"));
+        cJSON_Delete(r);
+        r = access_set(path,&before,MD_CAP_VIDEO,bad_features[i]);
+        MD_CHECK(!strcmp(reply_error(r),"invalid"));
+        cJSON_Delete(r);
+    }
+    /* A well-formed edit gets past the mask check (no relay policy here). */
+    cJSON *r = access_set(path,&before,MD_HOST_ACCESS_CAPS,MD_FEATURE_ALL);
+    MD_CHECK(!strcmp(reply_error(r),"policy_unavailable"));
+    cJSON_Delete(r);
+    md_host_access_snapshot(a,time(NULL),&after);
+    MD_CHECK(after.revision == before.revision && !strcmp(after.generation,before.generation));
+    cJSON *v = call(path,"requests.list");
+    const cJSON *pending = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(v,"requests"),0);
+    MD_CHECK(pending && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(pending,"state")),"pending") &&
+             cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(pending,"granted")) == 0);
+    cJSON_Delete(v);
+}
+
 static void feature_status_test(const char *path,HostServices *s) {
     const MdMcpHostProviders providers = {.ready=files_ready,.operation=host_services_mcp_operation};
     MdMcpContext *ctx = md_mcp_context_create(&(MdMcpContextConfig){
@@ -245,6 +358,7 @@ int main(void) {
     MdManagementIpc *server=md_management_start(&a,NULL,NULL,path,7,NULL,NULL);MD_CHECK(server);
     MD_CHECK(!md_management_start(&a,NULL,NULL,path,7,NULL,NULL)); // cannot replace live endpoint
     cJSON *v=call(path,"management.snapshot");MD_CHECK(v&&cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(v,"ok")));cJSON_Delete(v);
+    caps_text_test();
     feature_status_test(path,&services);
     md_host_access_lifecycle(&a,true,"waiting");
     v=call(path,"management.snapshot");
@@ -320,6 +434,7 @@ int main(void) {
     const char *peer = "0000000000000000000000000000000000000000000000000000000000000001";
     MD_CHECK(!md_session_request_prepare(&request,time(NULL),30));
     MD_CHECK(!md_host_access_enqueue(&a,peer,&request,time(NULL)));
+    subset_test(path,&a,request.request_id);
     MdHostAccessSnapshot state;
     md_host_access_snapshot(&a,time(NULL),&state);
     cJSON *command=cJSON_CreateObject();

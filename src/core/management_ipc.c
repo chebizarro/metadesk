@@ -288,7 +288,7 @@ static cJSON *policy_snapshot(MdManagementIpc *s, const char *error) {
     add_local_denies(s, j);
     return j;
 }
-static bool caps_text(uint32_t caps, char *out, size_t size) {
+bool md_management_caps_text(uint32_t caps, char *out, size_t size) {
     const char *names[32];
     int count = md_caps_to_strings(caps, names, 32);
     if (md_caps_from_strings(names, count) != caps || !size) return false;
@@ -385,7 +385,7 @@ static const char *edit_access(MdManagementIpc *s, cJSON *j, AccessFence *f) {
         if (!s->nostr || md_nostr_allowlist_state(s->nostr) != MD_NOSTR_ACL_LOADED) return "policy_unavailable";
     }
     char caps[64];
-    if (!caps_text((uint32_t)bits, caps, sizeof(caps))) return "invalid";
+    if (!md_management_caps_text((uint32_t)bits, caps, sizeof(caps))) return "invalid";
     int rc = md_nostr_allowlist_set_features(s->nostr, peer, remove ? NULL : caps, features, vocabulary, version);
     if (rc) return !positive ? "removed_here_unconfirmed" : rc == -2 ? "conflict" :
         rc == -3 ? "feature_vocabulary_required" : "publish_failed";
@@ -490,7 +490,7 @@ static const char *dispatch(MdManagementIpc *s, cJSON *j) {
                                   (int64_t)time(NULL),&q)) return "conflict";
         if (save) {
             char caps[64];
-            if (!caps_text(q.granted, caps, sizeof(caps))) {
+            if (!md_management_caps_text(q.granted, caps, sizeof(caps))) {
                 md_host_access_remembered(s->access,&q,false,(int64_t)time(NULL));
                 return "invalid";
             }

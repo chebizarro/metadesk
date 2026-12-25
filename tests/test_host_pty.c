@@ -508,7 +508,8 @@ static bool send_wire(void *data, const MdFeatureFrame *frame, MdFeatureSendClas
         w->state_class = kind;
         snprintf(w->state, sizeof(w->state), "%s", str(json, "state"));
         snprintf(w->code, sizeof(w->code), "%s", str(json, "code"));
-        w->exit_code = (int)cJSON_GetNumberValue(get(json, "exit_code"));
+        const cJSON *exit_code = get(json, "exit_code"); /* absent or null before exit */
+        w->exit_code = cJSON_IsNumber(exit_code) ? (int)exit_code->valuedouble : 0;
         cJSON_Delete(json);
     } else if (frame->kind == MD_FEATURE_CREDIT) {
         MD_CHECK(!strcmp(w->state, "open"));
