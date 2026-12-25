@@ -29,6 +29,7 @@
 #undef md_cond_timedwait_until
 #undef md_stream_send_progress
 #include "md_test.h"
+#include <openssl/evp.h>
 #include "md_mcp_fixture.h"
 #include "decode.h"
 /* nostr.h's prototype was renamed by the macro above; restore the real one. */
@@ -3287,6 +3288,124 @@ static void files_stdio_stop(FILE *in, FILE *out, HostServices *s, MdHostAccess 
     MD_CHECK(lstat(path, &st) && errno == ENOENT);
 }
 
+/* Repeat a files call while it is pending, behind the service barrier for its
+ * handle, exactly as an agent polls. Returns the settled reply. */
+static cJSON *files_settled(FILE *in, FILE *out, HostServices *s, const char *tool, const char *args,
+                            HostFileDirection d, const char *handle) {
+    for (int i = 0; i < 8; ++i) {
+        cJSON *meta = files_stdio_call(in, out, tool, args);
+        cJSON *state = cJSON_GetObjectItem(meta, "state");
+        if (!cJSON_IsString(state) || strcmp(state->valuestring, "pending")) return meta;
+        cJSON_Delete(meta);
+        host_files_test_wait(host_services_files(s), NULL, d, handle);
+    }
+    MD_CHECK(!"files call never settled");
+    return cJSON_CreateObject();
+}
+
+static void sha256_hex(const uint8_t *data, size_t length, char out[65]) {
+    uint8_t digest[32];
+    unsigned n = 0;
+    MD_CHECK(EVP_Digest(data, length, digest, &n, EVP_sha256(), NULL) == 1 && n == 32);
+    for (size_t i = 0; i < 32; ++i) snprintf(out + 2 * i, 3, "%02x", digest[i]);
+}
+
+static const char *meta_string(const cJSON *meta, const char *key) {
+    const cJSON *v = cJSON_GetObjectItem(meta, key);
+    return cJSON_IsString(v) ? v->valuestring : "";
+}
+
+/* The agent workflow documented in docs/AGENT_API.md: list roots in both
+ * directions, stat, open_read, chunked read to eof with the receipt checked
+ * against the bytes, finish_read; then open_write, chunked write, commit
+ * with its receipt, and the published file. */
+static void files_agent_workflow(FILE *in, FILE *out, HostServices *s) {
+    static const uint8_t fixture[] = {0, 1, 255};
+    char fixture_sha[65], args[160], handle[33];
+    sha256_hex(fixture, sizeof(fixture), fixture_sha);
+    cJSON *meta = files_stdio_call(in, out, "list_roots", "{\"direction\":\"write\"}");
+    MD_CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(meta, "roots")) == 1 &&
+             !strcmp(cJSON_GetArrayItem(cJSON_GetObjectItem(meta, "roots"), 0)->valuestring, "drop"));
+    cJSON_Delete(meta);
+
+    meta = files_stdio_call(in, out, "stat", "{\"root\":\"export\",\"path\":\"fixture\"}");
+    snprintf(handle, sizeof(handle), "%s", meta_string(meta, "handle"));
+    cJSON_Delete(meta);
+    snprintf(args, sizeof(args), "{\"handle\":\"%s\"}", handle);
+    meta = files_settled(in, out, s, "read_status", args, HOST_FILE_READ, handle);
+    MD_CHECK(!strcmp(meta_string(meta, "state"), "complete") &&
+             cJSON_GetObjectItem(meta, "size")->valuedouble == sizeof(fixture));
+    cJSON_Delete(meta);
+
+    meta = files_stdio_call(in, out, "open_read", "{\"root\":\"export\",\"path\":\"fixture\"}");
+    snprintf(handle, sizeof(handle), "%s", meta_string(meta, "handle"));
+    MD_CHECK(strlen(handle) == 32 && !strcmp(meta_string(meta, "state"), "pending"));
+    cJSON_Delete(meta);
+    snprintf(args, sizeof(args), "{\"handle\":\"%s\"}", handle);
+    meta = files_settled(in, out, s, "read_status", args, HOST_FILE_READ, handle);
+    MD_CHECK(!strcmp(meta_string(meta, "state"), "open") &&
+             cJSON_GetObjectItem(meta, "size")->valuedouble == sizeof(fixture));
+    cJSON_Delete(meta);
+    uint8_t got[8];
+    size_t have = 0;
+    uint64_t offset = 0;
+    bool eof = false;
+    char receipt[65] = "";
+    for (int chunk = 0; !eof && chunk < 4; ++chunk) { /* two bytes at a time */
+        snprintf(args, sizeof(args), "{\"handle\":\"%s\",\"offset\":%llu,\"max_bytes\":2}",
+                 handle, (unsigned long long)offset);
+        meta = files_settled(in, out, s, "read", args, HOST_FILE_READ, handle);
+        uint8_t decoded[8];
+        const char *data = meta_string(meta, "data");
+        int n = EVP_DecodeBlock(decoded, (const uint8_t *)data, (int)strlen(data));
+        n -= (int)(strlen(data) >= 2 && data[strlen(data) - 1] == '=') +
+             (int)(strlen(data) >= 2 && data[strlen(data) - 2] == '=');
+        MD_CHECK(n > 0 && have + (size_t)n <= sizeof(got) && !strcmp(meta_string(meta, "state"), "open") &&
+                 cJSON_GetObjectItem(meta, "offset")->valuedouble == (double)offset);
+        if (n > 0 && have + (size_t)n <= sizeof(got)) memcpy(got + have, decoded, (size_t)n);
+        have += n > 0 ? (size_t)n : 0;
+        offset = (uint64_t)cJSON_GetObjectItem(meta, "next_offset")->valuedouble;
+        eof = cJSON_IsTrue(cJSON_GetObjectItem(meta, "eof"));
+        if (eof) snprintf(receipt, sizeof(receipt), "%s", meta_string(meta, "sha256"));
+        cJSON_Delete(meta);
+    }
+    MD_CHECK(eof && have == sizeof(fixture) && !memcmp(got, fixture, sizeof(fixture)) &&
+             offset == sizeof(fixture) && !strcmp(receipt, fixture_sha));
+    snprintf(args, sizeof(args), "{\"handle\":\"%s\"}", handle);
+    meta = files_settled(in, out, s, "finish_read", args, HOST_FILE_READ, handle);
+    MD_CHECK(strcmp(meta_string(meta, "state"), "failed"));
+    cJSON_Delete(meta);
+
+    meta = files_stdio_call(in, out, "open_write",
+                            "{\"root\":\"drop\",\"path\":\"agent-upload.bin\",\"size\":3}");
+    snprintf(handle, sizeof(handle), "%s", meta_string(meta, "handle"));
+    MD_CHECK(strlen(handle) == 32);
+    cJSON_Delete(meta);
+    snprintf(args, sizeof(args), "{\"handle\":\"%s\"}", handle);
+    meta = files_settled(in, out, s, "write_status", args, HOST_FILE_WRITE, handle);
+    MD_CHECK(!strcmp(meta_string(meta, "state"), "open"));
+    cJSON_Delete(meta);
+    static const char *const chunks[] = {"AAE=", "/w=="}; /* {0,1} then {255} */
+    for (size_t i = 0; i < 2; ++i) {
+        snprintf(args, sizeof(args), "{\"handle\":\"%s\",\"offset\":%zu,\"data\":\"%s\"}",
+                 handle, i * 2, chunks[i]);
+        meta = files_settled(in, out, s, "write", args, HOST_FILE_WRITE, handle);
+        MD_CHECK(cJSON_GetObjectItem(meta, "next_offset")->valuedouble == (i ? 3 : 2));
+        cJSON_Delete(meta);
+    }
+    snprintf(args, sizeof(args), "{\"handle\":\"%s\"}", handle);
+    meta = files_settled(in, out, s, "commit_write", args, HOST_FILE_WRITE, handle);
+    MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItem(meta, "published")) &&
+             !strcmp(meta_string(meta, "sha256"), fixture_sha));
+    cJSON_Delete(meta);
+    char published[MD_POLICY_PATH_MAX + 32];
+    snprintf(published, sizeof(published), "%s/agent-upload.bin", s->policy->write_roots[0].path);
+    int fd = open(published, O_RDONLY);
+    uint8_t data[4];
+    MD_CHECK(fd >= 0 && read(fd, data, sizeof(data)) == sizeof(fixture) &&
+             !memcmp(data, fixture, sizeof(fixture)) && !close(fd) && !unlink(published));
+}
+
 static void test_files_stdio(HostServices *s) {
     uint32_t bits = s->policy->enabled;
     const MdMcpHostProviders providers = {.ready = host_mcp_ready, .revoke = host_mcp_revoke,
@@ -3392,6 +3511,8 @@ static void test_files_stdio(HostServices *s) {
     const uint8_t expected[] = {0,1,255};
     MD_CHECK(fd >= 0 && read(fd,data,sizeof(data)) == sizeof(data) &&
              !memcmp(data,expected,sizeof(data)) && !close(fd) && !unlink(published));
+    files_agent_workflow(in, out, s);
+    MD_CHECK(status_op_count(&access, "files-read") == 0 && status_op_count(&access, "files-write") == 0);
     files_stdio_malformed(in, out, s);
     /* Cancelled and failed handles above are all retired. */
     MD_CHECK(status_op_count(&access, "files-read") == 0 && status_op_count(&access, "files-write") == 0);

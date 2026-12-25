@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -334,4 +335,154 @@ MdFileResult md_file_stage_commit_to(MdFileStage *s, const char *path,
     }
     discard(s);
     return result;
+}
+
+#ifdef _WIN32
+static wchar_t *wide_path(const char *path) {
+    int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    wchar_t *wide = chars ? calloc((size_t)chars, sizeof(wchar_t)) : NULL;
+    if (wide && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, chars)) {
+        free(wide);
+        wide = NULL;
+    }
+    return wide;
+}
+#endif
+
+struct MdFileRead {
+#ifdef _WIN32
+    HANDLE file;
+#else
+    int file;
+#endif
+};
+
+MdFileResult md_file_read_open(const char *path, MdFileRead **out, uint64_t *size) {
+    *out = NULL;
+    *size = 0;
+    if (!path || !*path) return MD_FILE_IO;
+    MdFileRead *f = calloc(1, sizeof(*f));
+    if (!f) return MD_FILE_IO;
+#ifdef _WIN32
+    wchar_t *wide = wide_path(path);
+    /* POSIX-like sharing: the receipt covers the bytes actually sent. */
+    f->file = wide ? CreateFileW(wide, GENERIC_READ,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL)
+                   : INVALID_HANDLE_VALUE;
+    free(wide);
+    LARGE_INTEGER length;
+    if (f->file == INVALID_HANDLE_VALUE || GetFileType(f->file) != FILE_TYPE_DISK ||
+        !GetFileSizeEx(f->file, &length) || length.QuadPart < 0) goto fail;
+    *size = (uint64_t)length.QuadPart;
+#else
+    /* O_NONBLOCK: a FIFO named by mistake must not hang the UI thread. */
+    f->file = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+    struct stat st;
+    int flags;
+    if (f->file < 0 || fstat(f->file, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (flags = fcntl(f->file, F_GETFL)) < 0 || fcntl(f->file, F_SETFL, flags & ~O_NONBLOCK) < 0)
+        goto fail;
+    *size = (uint64_t)st.st_size;
+#endif
+    *out = f;
+    return MD_FILE_OK;
+fail:
+    md_file_read_close(f);
+    *size = 0;
+    return MD_FILE_IO;
+}
+
+bool md_file_read(MdFileRead *f, void *data, size_t length) {
+    unsigned char *p = data;
+    while (length) {
+        size_t want = length > INT_MAX ? INT_MAX : length;
+#ifdef _WIN32
+        DWORD n = 0;
+        if (!ReadFile(f->file, p, (DWORD)want, &n, NULL) || !n) return false;
+#else
+        ssize_t n;
+        do {
+            n = read(f->file, p, want);
+        } while (n < 0 && errno == EINTR);
+        if (n <= 0) return false; /* error, or the file shrank */
+#endif
+        p += n;
+        length -= (size_t)n;
+    }
+    return true;
+}
+
+void md_file_read_close(MdFileRead *f) {
+    if (!f) return;
+#ifdef _WIN32
+    if (f->file && f->file != INVALID_HANDLE_VALUE) CloseHandle(f->file);
+#else
+    if (f->file >= 0) close(f->file);
+#endif
+    free(f);
+}
+
+bool md_file_exists(const char *path) {
+#ifdef _WIN32
+    wchar_t *wide = wide_path(path);
+    bool exists = wide && GetFileAttributesW(wide) != INVALID_FILE_ATTRIBUTES;
+    free(wide);
+    return exists;
+#else
+    struct stat st;
+    return lstat(path, &st) == 0;
+#endif
+}
+
+char *md_file_absolute(const char *path) {
+    if (!path || !*path) return NULL;
+#ifdef _WIN32
+    wchar_t *wide = wide_path(path);
+    DWORD chars = wide ? GetFullPathNameW(wide, 0, NULL, NULL) : 0;
+    wchar_t *full = chars ? calloc(chars, sizeof(wchar_t)) : NULL;
+    char *utf8 = NULL;
+    if (full && GetFullPathNameW(wide, chars, full, NULL) < chars) {
+        int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, full, -1, NULL, 0, NULL, NULL);
+        utf8 = n ? malloc((size_t)n) : NULL;
+        if (utf8 && !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, full, -1, utf8, n, NULL, NULL)) {
+            free(utf8);
+            utf8 = NULL;
+        }
+    }
+    free(full);
+    free(wide);
+    return utf8;
+#else
+    if (path[0] == '/') return strdup(path);
+    char cwd[PATH_MAX];
+    if (!getcwd(cwd, sizeof(cwd))) return NULL;
+    size_t length = strlen(cwd) + strlen(path) + 2;
+    char *full = malloc(length);
+    if (full) snprintf(full, length, "%s/%s", cwd, path);
+    return full;
+#endif
+}
+
+bool md_file_suggest_name(const char *path, bool probe, char *out, size_t size) {
+    const char *leaf = path;
+    for (const char *ch = path; *ch; ++ch)
+        if (*ch == '/' || *ch == '\\') leaf = ch + 1;
+    if (!*leaf) return false;
+    const char *dot = strrchr(leaf, '.');
+    if (!dot || dot == leaf) dot = leaf + strlen(leaf);
+    int stem = (int)(dot - leaf), dir = (int)(leaf - path);
+    for (unsigned n = 1; n < 1000; ++n) {
+        int written = snprintf(out, size, "%.*s (%u)%s", stem, leaf, n, dot);
+        if (written < 0 || (size_t)written >= size) return false;
+        if (!probe) return true;
+        size_t length = (size_t)dir + (size_t)written + 1;
+        char *sibling = malloc(length);
+        if (!sibling) return false;
+        snprintf(sibling, length, "%.*s%s", dir, path, out);
+        bool taken = md_file_exists(sibling);
+        free(sibling);
+        if (!taken) return true;
+    }
+    return false;
 }

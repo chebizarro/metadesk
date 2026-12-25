@@ -4,11 +4,33 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define CHOOSER_UNAVAILABLE \
+    "File chooser unavailable; drop a file on the window or use metadesk-client --send-file"
+#define SAVE_UNAVAILABLE \
+    "Save dialog unavailable; use metadesk-client --receive-file ROOT_ID/PATH --save-as LOCAL"
+#define UNREADABLE "Cannot read this file or it exceeds 64 MiB"
+
 static const char *basename_of(const char *path) {
     const char *name = path;
     for (const char *ch = path; *ch; ++ch)
         if (*ch == '/' || *ch == '\\') name = ch + 1;
     return name;
+}
+
+static bool source_read(void *handle, void *data, size_t length) {
+    return md_file_read(handle, data, length);
+}
+static void source_close(void *handle) { md_file_read_close(handle); }
+
+bool md_viewer_file_source_open(const char *path, MdViewerFileSource *source, int64_t *size) {
+    *source = (MdViewerFileSource){0};
+    *size = -1;
+    MdFileRead *file;
+    uint64_t length;
+    if (md_file_read_open(path, &file, &length) != MD_FILE_OK) return false;
+    *source = (MdViewerFileSource){file, source_read, source_close};
+    *size = (int64_t)length;
+    return true;
 }
 
 void md_viewer_file_init(MdViewerFile *t, MdViewerFileWire wire) {
@@ -24,7 +46,7 @@ static void release(MdViewerFile *t, bool cancel) {
     t->id = 0;
 }
 
-void md_viewer_file_clear(MdViewerFile *t, const char *status, bool cancel) {
+static void reset(MdViewerFile *t, bool cancel) {
     release(t, cancel);
     if (t->source.close) t->source.close(t->source.handle);
     if (t->picker) t->wire.pick_destroy(t->wire.context, t->picker);
@@ -32,22 +54,50 @@ void md_viewer_file_clear(MdViewerFile *t, const char *status, bool cancel) {
     EVP_MD_CTX_free(t->hash);
     free(t->destination);
     md_viewer_file_init(t, t->wire);
+}
+
+static void finish(MdViewerFile *t, MdViewerFileOutcome outcome, const char *status, bool cancel) {
+    reset(t, cancel);
+    t->outcome = outcome;
     t->status = status;
+}
+
+void md_viewer_file_clear(MdViewerFile *t, const char *status, bool cancel) {
+    finish(t, status ? MD_VIEWER_FILE_CANCELLED : MD_VIEWER_FILE_NONE, status, cancel);
+}
+
+/* The no-replace explanation, with a free local name (probed) or the next
+ * host name (the viewer cannot list host roots). */
+static void exists_message(char *out, size_t size, const char *target, bool remote) {
+    char name[256], suggestion[300];
+    snprintf(name, sizeof(name), "%s", basename_of(target));
+    bool suggested = md_file_suggest_name(target, !remote, suggestion, sizeof(suggestion));
+    snprintf(out, size, remote ?
+        "The host already has \"%s\". metadesk never overwrites files; send it under a new name%s%s%s." :
+        "\"%s\" already exists. metadesk never overwrites files, even if you chose Replace; "
+        "choose a new name%s%s%s.",
+        name, suggested ? ", such as \"" : "", suggested ? suggestion : "", suggested ? "\"" : "");
+}
+
+static void finish_exists(MdViewerFile *t, const char *target, bool remote, bool cancel) {
+    char message[sizeof(t->message)];
+    exists_message(message, sizeof(message), target, remote);
+    reset(t, cancel);
+    memcpy(t->message, message, sizeof(message));
+    t->outcome = MD_VIEWER_FILE_EXISTS;
+    t->status = t->message;
 }
 
 bool md_viewer_file_busy(const MdViewerFile *t) { return t->op || t->picker; }
 bool md_viewer_file_active(const MdViewerFile *t) { return md_viewer_file_busy(t) || t->source.read; }
 
-void md_viewer_file_drop(MdViewerFile *t, MdViewerFileSource source, int64_t size,
-                         const char *name, uint32_t grants) {
-    if (md_viewer_file_busy(t) || !(grants & md_feature_grant(MD_WIRE_FILES_WRITE))) {
-        if (source.close) source.close(source.handle);
-        return;
-    }
-    md_viewer_file_clear(t, NULL, false);
+/* Hold an opened local file until the user (or the CLI) names the target. */
+static void prepare(MdViewerFile *t, MdViewerFileSource source, int64_t size, const char *name) {
+    reset(t, false);
     if (!source.read || size < 0 || (uint64_t)size > MD_VIEWER_FILE_MAX) {
         if (source.close) source.close(source.handle);
-        t->status = "Cannot read this file or it exceeds 64 MiB";
+        t->outcome = MD_VIEWER_FILE_LOCAL_IO;
+        t->status = UNREADABLE;
         return;
     }
     t->source = source;
@@ -56,9 +106,34 @@ void md_viewer_file_drop(MdViewerFile *t, MdViewerFileSource source, int64_t siz
     t->status = "Choose the host write root and destination, then Send";
 }
 
+void md_viewer_file_drop(MdViewerFile *t, MdViewerFileSource source, int64_t size,
+                         const char *name, uint32_t grants) {
+    if (md_viewer_file_busy(t) || !(grants & md_feature_grant(MD_WIRE_FILES_WRITE))) {
+        if (source.close) source.close(source.handle);
+        return;
+    }
+    prepare(t, source, size, name);
+}
+
+void md_viewer_file_choose(MdViewerFile *t, uint32_t grants) {
+    if (md_viewer_file_busy(t) || !t->wire.pick_open ||
+        !(grants & md_feature_grant(MD_WIRE_FILES_WRITE))) return;
+    reset(t, false);
+    t->direction = MD_WIRE_FILES_WRITE;
+    t->picker = t->wire.pick_open(t->wire.context);
+    if (!t->picker) finish(t, MD_VIEWER_FILE_LOCAL_IO, CHOOSER_UNAVAILABLE, false);
+    else t->status = "Choose a file to send";
+}
+
+static bool target_fits(const MdViewerFile *t, const char *root, const char *path) {
+    return *root && *path && strlen(root) < sizeof(t->root) && strlen(path) < sizeof(t->path);
+}
+
 static bool begin(MdViewerFile *t, MdWireFeature direction, const char *root, const char *path,
                   uint64_t now) {
     bool write = direction == MD_WIRE_FILES_WRITE;
+    if (root != t->root) snprintf(t->root, sizeof(t->root), "%s", root);
+    if (path != t->path) snprintf(t->path, sizeof(t->path), "%s", path);
     cJSON *args = cJSON_CreateObject();
     bool ok = args && cJSON_AddStringToObject(args, "root", root) &&
         cJSON_AddStringToObject(args, "path", path) &&
@@ -77,29 +152,54 @@ static bool begin(MdViewerFile *t, MdWireFeature direction, const char *root, co
 
 void md_viewer_file_send(MdViewerFile *t, const char *root, const char *path,
                          uint32_t grants, uint64_t now) {
-    if (md_viewer_file_busy(t) || !t->source.read || !*root || !*path ||
+    if (md_viewer_file_busy(t) || !t->source.read || !target_fits(t, root, path) ||
         !(grants & md_feature_grant(MD_WIRE_FILES_WRITE))) return;
     if (!begin(t, MD_WIRE_FILES_WRITE, root, path, now))
-        md_viewer_file_clear(t, "Could not start file transfer", false);
+        finish(t, MD_VIEWER_FILE_REFUSED, "Could not start file transfer", false);
 }
 
 void md_viewer_file_receive(MdViewerFile *t, const char *root, const char *path, uint32_t grants) {
-    if (md_viewer_file_busy(t) || !*root || !*path || strlen(root) >= sizeof(t->root) ||
-        strlen(path) >= sizeof(t->path) || !(grants & md_feature_grant(MD_WIRE_FILES_READ))) return;
-    md_viewer_file_clear(t, NULL, false);
+    if (md_viewer_file_busy(t) || !target_fits(t, root, path) ||
+        !(grants & md_feature_grant(MD_WIRE_FILES_READ))) return;
+    reset(t, false);
     memcpy(t->root, root, strlen(root) + 1);
     memcpy(t->path, path, strlen(path) + 1);
     t->direction = MD_WIRE_FILES_READ;
     const char *name = basename_of(path);
     t->picker = t->wire.pick(t->wire.context, *name ? name : "download");
-    if (!t->picker) md_viewer_file_clear(t, "Save dialog unavailable", false);
+    if (!t->picker) finish(t, MD_VIEWER_FILE_LOCAL_IO, SAVE_UNAVAILABLE, false);
     else t->status = "Choose where to save the received file";
+}
+
+/* Refuse an existing destination before asking the host for any byte; the
+ * no-replace publish still guards a name created during the transfer. */
+static void begin_download(MdViewerFile *t, uint64_t now) {
+    if (md_file_exists(t->destination)) finish_exists(t, t->destination, false, false);
+    else if (!begin(t, MD_WIRE_FILES_READ, t->root, t->path, now))
+        finish(t, MD_VIEWER_FILE_REFUSED, "Could not start file transfer", false);
+}
+
+void md_viewer_file_receive_to(MdViewerFile *t, const char *root, const char *path,
+                               const char *destination, uint32_t grants, uint64_t now) {
+    if (md_viewer_file_busy(t) || !target_fits(t, root, path) || !destination) return;
+    if (!(grants & md_feature_grant(MD_WIRE_FILES_READ))) {
+        finish(t, MD_VIEWER_FILE_REFUSED, "The host did not grant files-read to this viewer", false);
+        return;
+    }
+    reset(t, false);
+    memcpy(t->root, root, strlen(root) + 1);
+    memcpy(t->path, path, strlen(path) + 1);
+    if (!(t->destination = strdup(destination))) {
+        finish(t, MD_VIEWER_FILE_LOCAL_IO, "Could not save file at that location", false);
+        return;
+    }
+    begin_download(t, now);
 }
 
 void md_viewer_file_grants(MdViewerFile *t, uint32_t grants) {
     if ((t->direction && !(grants & md_feature_grant(t->direction))) ||
         (t->source.read && !(grants & md_feature_grant(MD_WIRE_FILES_WRITE))))
-        md_viewer_file_clear(t, "File grant removed", false);
+        finish(t, MD_VIEWER_FILE_REFUSED, "File grant removed", false);
 }
 
 static bool receipt(MdViewerFile *t, const cJSON *json) {
@@ -112,20 +212,31 @@ static bool receipt(MdViewerFile *t, const cJSON *json) {
     return !strcmp(hex, sha->valuestring);
 }
 
-static const char *save_status(MdFileResult result) {
+static void finish_save(MdViewerFile *t, MdFileResult result) {
     switch (result) {
-    case MD_FILE_OK: return "File saved";
-    case MD_FILE_CANCELLED: return "File save cancelled";
-    case MD_FILE_EXISTS: return "File already exists; choose a new name";
-    default: return "Could not save file at that location";
+    case MD_FILE_OK: finish(t, MD_VIEWER_FILE_DONE, "File saved", false); break;
+    case MD_FILE_CANCELLED: finish(t, MD_VIEWER_FILE_CANCELLED, "File save cancelled", false); break;
+    case MD_FILE_EXISTS: finish_exists(t, t->destination, false, false); break;
+    default: finish(t, MD_VIEWER_FILE_LOCAL_IO, "Could not save file at that location", false); break;
     }
+}
+
+/* The host's error code is untrusted text: show it only if it is a plain code. */
+static void finish_refused(MdViewerFile *t, const char *code) {
+    reset(t, false);
+    t->outcome = MD_VIEWER_FILE_REFUSED;
+    size_t n = strlen(code);
+    if (n && n <= 32 && strspn(code, "abcdefghijklmnopqrstuvwxyz_") == n)
+        snprintf(t->message, sizeof(t->message), "Host refused or stopped the file transfer (%s)", code);
+    else snprintf(t->message, sizeof(t->message), "Host refused or stopped the file transfer");
+    t->status = t->message;
 }
 
 void md_viewer_file_frame(MdViewerFile *t, const MdFeatureFrame *frame, MdFeatureOperation *op,
                           const cJSON *json, uint64_t now) {
     if (!t->id || frame->operation_id != t->id) return;
     if (frame->kind == MD_FEATURE_CANCEL) {
-        md_viewer_file_clear(t, "File transfer cancelled", false);
+        finish(t, MD_VIEWER_FILE_CANCELLED, "File transfer cancelled", false);
         return;
     }
     if (!op || op != t->op) return;
@@ -134,10 +245,12 @@ void md_viewer_file_frame(MdViewerFile *t, const MdFeatureFrame *frame, MdFeatur
         cJSON *error = cJSON_GetObjectItemCaseSensitive(json, "error");
         cJSON *status = cJSON_GetObjectItemCaseSensitive(json, "status");
         if (cJSON_IsString(error)) {
-            cJSON *published = cJSON_GetObjectItemCaseSensitive(json, "published");
-            md_viewer_file_clear(t, cJSON_IsTrue(published) ?
-                "Upload published; host could not confirm durability" :
-                "Host refused or stopped the file transfer", false);
+            if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(json, "published")))
+                finish(t, MD_VIEWER_FILE_UNCONFIRMED,
+                       "Upload published; host could not confirm durability", false);
+            else if (write && !strcmp(error->valuestring, "name_exists"))
+                finish_exists(t, t->path, true, false);
+            else finish_refused(t, error->valuestring);
             return;
         }
         if (!cJSON_IsString(status)) goto invalid;
@@ -151,14 +264,19 @@ void md_viewer_file_frame(MdViewerFile *t, const MdFeatureFrame *frame, MdFeatur
             op->opened = true;
         } else if (op->opened && !strcmp(status->valuestring, "complete")) {
             uint64_t length = op->flow[write ? MD_FEATURE_VIEWER : MD_FEATURE_HOST].next;
-            if (length != t->size || !receipt(t, json)) goto invalid;
+            if (length != t->size || !receipt(t, json)) {
+                finish(t, MD_VIEWER_FILE_INVALID, write ?
+                    "Upload failed verification: the host's length or SHA-256 receipt does not match the bytes sent" :
+                    "Download failed verification (length or SHA-256 mismatch); nothing was saved", true);
+                return;
+            }
             if (write) {
-                md_viewer_file_clear(t, "File sent and verified", false);
+                finish(t, MD_VIEWER_FILE_DONE, "File sent and verified", false);
                 return;
             }
             release(t, false);
-            md_viewer_file_clear(t, save_status(md_file_stage_commit_to(t->stage, t->destination,
-                t->wire.cancelled, t->wire.context)), false);
+            finish_save(t, md_file_stage_commit_to(t->stage, t->destination,
+                t->wire.cancelled, t->wire.context));
             return;
         } else goto invalid;
     } else if (frame->kind == MD_FEATURE_DATA && !write && op->opened) {
@@ -172,14 +290,16 @@ void md_viewer_file_frame(MdViewerFile *t, const MdFeatureFrame *frame, MdFeatur
     t->deadline = md_feature_stall_deadline(op->feature, now);
     return;
 invalid:
-    md_viewer_file_clear(t, "File transfer failed validation or local I/O", true);
+    finish(t, MD_VIEWER_FILE_INVALID, "File transfer failed validation or local I/O", true);
 }
 
 static void pump_picker(MdViewerFile *t, bool linked, uint64_t now) {
+    bool upload = t->direction == MD_WIRE_FILES_WRITE;
     MdFileResult result;
     char *path = NULL;
     if (!linked) {
-        md_viewer_file_clear(t, "File receive cancelled", false);
+        finish(t, MD_VIEWER_FILE_CANCELLED, upload ? "File selection cancelled" : "File receive cancelled",
+               false);
         return;
     }
     if (!t->wire.pick_poll(t->wire.context, t->picker, &result, &path)) return;
@@ -187,13 +307,23 @@ static void pump_picker(MdViewerFile *t, bool linked, uint64_t now) {
     t->picker = NULL;
     if (result != MD_FILE_OK || !path) {
         free(path);
-        md_viewer_file_clear(t, result == MD_FILE_UNAVAILABLE ? "Save dialog unavailable" :
-                             "File receive cancelled", false);
+        if (result == MD_FILE_UNAVAILABLE)
+            finish(t, MD_VIEWER_FILE_LOCAL_IO, upload ? CHOOSER_UNAVAILABLE : SAVE_UNAVAILABLE, false);
+        else finish(t, MD_VIEWER_FILE_CANCELLED, upload ? "No file chosen" : "File receive cancelled", false);
+        return;
+    }
+    if (upload) {
+        char name[256];
+        snprintf(name, sizeof(name), "%s", basename_of(path));
+        MdViewerFileSource source;
+        int64_t size = -1;
+        if (!t->wire.open_source(t->wire.context, path, &source, &size)) source = (MdViewerFileSource){0};
+        free(path);
+        prepare(t, source, size, name);
         return;
     }
     t->destination = path;
-    if (!begin(t, MD_WIRE_FILES_READ, t->root, t->path, now))
-        md_viewer_file_clear(t, "Could not start file transfer", false);
+    begin_download(t, now);
 }
 
 void md_viewer_file_pump(MdViewerFile *t, bool linked, uint64_t now) {
@@ -204,7 +334,7 @@ void md_viewer_file_pump(MdViewerFile *t, bool linked, uint64_t now) {
     MdFeatureOperation *op = t->op;
     if (!op) return;
     if (now >= t->deadline) {
-        md_viewer_file_clear(t, "File transfer timed out", true);
+        finish(t, MD_VIEWER_FILE_CANCELLED, "File transfer timed out", true);
         return;
     }
     if (!op->opened) return;
@@ -241,5 +371,108 @@ void md_viewer_file_pump(MdViewerFile *t, bool linked, uint64_t now) {
     }
     return;
 fail:
-    md_viewer_file_clear(t, "Could not read the local upload", true);
+    finish(t, MD_VIEWER_FILE_LOCAL_IO, "Could not read the local upload", true);
+}
+
+/* ── Command line ────────────────────────────────────────────── */
+
+static bool cli_fail(MdViewerFileCli *cli, char *error, size_t size, const char *message) {
+    md_viewer_file_cli_free(cli);
+    snprintf(error, size, "%s", message);
+    return false;
+}
+
+/* ROOT/PATH (path required) or ROOT[/NAME] (fallback leaf). */
+static bool cli_target(MdViewerFileCli *cli, const char *value, const char *fallback) {
+    const char *slash = strchr(value, '/');
+    size_t root = slash ? (size_t)(slash - value) : strlen(value);
+    const char *path = slash && slash[1] ? slash + 1 : fallback;
+    if (!root || root >= sizeof(cli->root) || !path || !*path || strlen(path) >= sizeof(cli->path))
+        return false;
+    memcpy(cli->root, value, root);
+    cli->root[root] = 0;
+    memcpy(cli->path, path, strlen(path) + 1);
+    return true;
+}
+
+bool md_viewer_file_cli_parse(MdViewerFileCli *cli, const char *send, const char *to,
+                              const char *receive, const char *save_as,
+                              char *error, size_t error_size) {
+    memset(cli, 0, sizeof(*cli));
+    if (!send && !to && !receive && !save_as) return true;
+    if ((send || to) && (receive || save_as))
+        return cli_fail(cli, error, error_size,
+                        "use either --send-file/--to or --receive-file/--save-as, not both");
+    if (send || to) {
+        if (!send || !to || !*send)
+            return cli_fail(cli, error, error_size, "--send-file LOCAL and --to ROOT_ID[/NAME] go together");
+        if (!cli_target(cli, to, basename_of(send)))
+            return cli_fail(cli, error, error_size,
+                            "--to needs a write root ID (1-32 characters) and an optional /NAME up to 1024");
+        cli->direction = MD_WIRE_FILES_WRITE;
+        cli->local = strdup(send);
+    } else {
+        if (!receive || !save_as || !*save_as)
+            return cli_fail(cli, error, error_size, "--receive-file ROOT_ID/PATH and --save-as LOCAL go together");
+        if (!strchr(receive, '/') || !cli_target(cli, receive, NULL))
+            return cli_fail(cli, error, error_size,
+                            "--receive-file needs ROOT_ID/PATH: a read root ID (1-32 characters) and a path");
+        cli->direction = MD_WIRE_FILES_READ;
+        cli->local = md_file_absolute(save_as);
+    }
+    if (!cli->local) return cli_fail(cli, error, error_size, "cannot resolve the local file path");
+    return true;
+}
+
+void md_viewer_file_cli_free(MdViewerFileCli *cli) {
+    free(cli->local);
+    memset(cli, 0, sizeof(*cli));
+}
+
+MdViewerFileOutcome md_viewer_file_cli_check(const MdViewerFileCli *cli, char *message, size_t size) {
+    message[0] = 0;
+    if (cli->direction == MD_WIRE_FILES_WRITE) {
+        MdFileRead *file;
+        uint64_t length = 0;
+        MdFileResult opened = md_file_read_open(cli->local, &file, &length);
+        if (opened == MD_FILE_OK) md_file_read_close(file);
+        if (opened != MD_FILE_OK || length > MD_VIEWER_FILE_MAX) {
+            snprintf(message, size, "cannot read %s as a regular file of at most 64 MiB", cli->local);
+            return MD_VIEWER_FILE_LOCAL_IO;
+        }
+    } else if (cli->direction == MD_WIRE_FILES_READ && md_file_exists(cli->local)) {
+        exists_message(message, size, cli->local, false);
+        return MD_VIEWER_FILE_EXISTS;
+    }
+    return MD_VIEWER_FILE_NONE;
+}
+
+void md_viewer_file_cli_start(MdViewerFile *t, const MdViewerFileCli *cli, uint32_t grants, uint64_t now) {
+    if (md_viewer_file_busy(t)) return;
+    if (cli->direction == MD_WIRE_FILES_READ) {
+        md_viewer_file_receive_to(t, cli->root, cli->path, cli->local, grants, now);
+        return;
+    }
+    if (cli->direction != MD_WIRE_FILES_WRITE) return;
+    if (!(grants & md_feature_grant(MD_WIRE_FILES_WRITE))) {
+        finish(t, MD_VIEWER_FILE_REFUSED, "The host did not grant files-write to this viewer", false);
+        return;
+    }
+    MdViewerFileSource source;
+    int64_t size = -1;
+    if (!t->wire.open_source(t->wire.context, cli->local, &source, &size)) source = (MdViewerFileSource){0};
+    prepare(t, source, size, cli->local);
+    if (t->source.read) md_viewer_file_send(t, cli->root, cli->path, grants, now);
+}
+
+int md_viewer_file_exit_code(MdViewerFileOutcome outcome) {
+    switch (outcome) {
+    case MD_VIEWER_FILE_DONE: return 0;
+    case MD_VIEWER_FILE_EXISTS: return 3;
+    case MD_VIEWER_FILE_REFUSED: return 4;
+    case MD_VIEWER_FILE_INVALID: return 5;
+    case MD_VIEWER_FILE_LOCAL_IO: return 6;
+    case MD_VIEWER_FILE_UNCONFIRMED: return 8;
+    default: return 7; /* cancelled, timed out, disconnected or never finished */
+    }
 }

@@ -18,6 +18,8 @@ typedef enum {
  * waiting for the OS dialog to close. Parent is an optional NSWindow/HWND. */
 typedef struct MdFilePick MdFilePick;
 MdFilePick *md_file_pick_save_async(void *parent, const char *title, const char *name);
+/* Choose one existing regular file to read (Send file…). Same handle rules. */
+MdFilePick *md_file_pick_open_async(void *parent, const char *title);
 bool md_file_pick_poll(MdFilePick *pick, MdFileResult *result, char **path);
 void md_file_pick_destroy(MdFilePick *pick);
 
@@ -39,6 +41,24 @@ MdFileResult md_file_stage_commit(MdFileStage *stage, MdFileCancelled cancelled,
 MdFileResult md_file_stage_commit_to(MdFileStage *stage, const char *path,
                                      MdFileCancelled cancelled, void *data);
 void md_file_stage_destroy(MdFileStage *stage);
+
+/* Local upload source. The file is opened once and must be a regular file;
+ * its size comes from the open handle, so a FileChooser document-portal path
+ * (/run/user/UID/doc/ID/NAME) or a file renamed after the pick reads the
+ * same object that was measured. read fills exactly length bytes or fails,
+ * including when the file shrank. UTF-8 paths on Windows. */
+typedef struct MdFileRead MdFileRead;
+MdFileResult md_file_read_open(const char *path, MdFileRead **out, uint64_t *size);
+bool md_file_read(MdFileRead *file, void *data, size_t length);
+void md_file_read_close(MdFileRead *file);
+
+/* True if anything, including a dangling link, already has this name. */
+bool md_file_exists(const char *path);
+/* malloc-owned absolute form of a command-line path (not resolved). */
+char *md_file_absolute(const char *path);
+/* Leaf of path with " (N)" before its extension: the first N >= 1 with no
+ * existing sibling when probe is set, otherwise N = 1. False if it does not fit. */
+bool md_file_suggest_name(const char *path, bool probe, char *out, size_t size);
 
 #ifdef MD_FILE_ACTIONS_TEST
 /* One-shot faults 1-3: short write, failed flush, disk truncation; 4: EXDEV. */

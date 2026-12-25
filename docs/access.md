@@ -525,6 +525,58 @@ F1 exposes session quality and granted monitor switching. `--save-quality` store
 per-host preferences in a self-encrypted NIP-78 document; it stores no grants.
 See [W15 design and verification](reviews/w15-session-features.md) for boundaries.
 
+### Viewer file transfer
+
+Drag-and-drop is never the only way to move a file. A viewer granted
+`files-write` can upload, and one granted `files-read` can download, in
+every build (native, Flatpak, Wayland, X11, macOS, Windows and headless):
+
+- **Send file…** in the F1 controls' Files panel, or Ctrl+Shift+O (Cmd+Shift+O
+  on macOS) while the controls are shown, opens the native chooser: the
+  FileChooser portal on Linux, `NSOpenPanel` on macOS, `IFileOpenDialog` on
+  Windows. The chooser never blocks the session. The chosen file (or a
+  dropped one) fills the relative path with its name; enter the write root
+  ID and press **Send**. Uploads are limited to 64 MiB.
+- **Receive file…**, or Ctrl+Shift+S while the controls are shown, takes the
+  read root ID and relative path, opens the Save As chooser and asks the host
+  for the file only after a destination is chosen.
+- The shortcuts work only while the controls are visible, so they never take
+  Ctrl+Shift+O or Ctrl+Shift+S away from the remote desktop otherwise.
+
+metadesk never overwrites a local or host file. If the chosen destination
+exists, including after you answer Replace in the chooser, the viewer
+refuses it before requesting any byte. It explains that metadesk never
+overwrites files and suggests a free name such as `report (1).pdf`. A name
+that appears during the transfer is still refused at the atomic publish.
+Uploading onto an existing host name is refused by the host the same way.
+
+For scripts and headless use, the client runs one transfer and exits:
+
+```bash
+metadesk-client --npub "$HOST_NPUB" --send-file ./report.pdf --to drop/inbox/report.pdf
+metadesk-client --npub "$HOST_NPUB" --receive-file export/results/junit.xml --save-as ./junit.xml
+```
+
+`--to ROOT_ID` alone keeps the local file name. Both options request the
+matching files feature, imply `--no-display`, run the same verified transfer
+(length and SHA-256 receipt, staged no-replace save) and do not reconnect.
+An unreadable upload or an existing `--save-as` file is refused before
+connecting.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Sent and verified, or verified and saved |
+| 1 | Usage error, or the session could not be established |
+| 3 | The destination name exists; nothing was replaced |
+| 4 | The host did not grant the files feature, removed it, or refused the request |
+| 5 | Verification failed (length or SHA-256 receipt mismatch); a download is not saved |
+| 6 | The local file is unreadable, not a regular file, over 64 MiB, or could not be saved |
+| 7 | Cancelled, timed out, disconnected or stopped before finishing |
+| 8 | The upload was published but the host could not confirm durability |
+
+Agents use the MCP file tools instead; see the
+[agent file workflow](AGENT_API.md#agent-file-workflow).
+
 ### Local feature activity and Stop
 
 The Managers show host feature status and active operations. On a headless
