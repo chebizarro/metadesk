@@ -74,6 +74,11 @@ fi
 mkdir "$root/DEBIAN" # tells dpkg-shlibdeps that libmetadesk is in this package
 shlibs -e"$root/usr/bin/metadesk-host" -e"$root/usr/bin/metadesk-client" \
     -e"$root/usr/lib/metadesk/libmetadesk.so.0.1.0"
+# Require the host ELF to contribute the distro-native PNG dependency
+# (e.g. libpng16-16 or libpng16-16t64).
+printf '%s\n' "$deps" | grep -Eq '(^|, )libpng16-16(t64)?([ ,]|$)' || {
+    echo "missing libpng runtime dependency in metadesk control" >&2; exit 1;
+}
 pack "$root" metadesk <<EOF
 Section: net
 Depends: $deps
