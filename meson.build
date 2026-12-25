@@ -1069,7 +1069,24 @@ endif
 
 # ── metadesk-client (human video client) ────────────────────────────────────
 if enable_client
+  file_action_deps = []
+  if host_os == 'darwin'
+    file_picker = 'src/client/file_picker_macos.m'
+    file_action_deps += dependency('appleframeworks', modules : ['AppKit'])
+  elif host_os == 'linux'
+    file_picker = 'src/client/file_picker_linux.c'
+    file_action_deps += dep_desktop_gio
+  else
+    file_picker = 'src/client/file_picker_windows.c'
+    file_action_deps += [
+      cc.find_library('ole32'),
+      cc.find_library('advapi32'),
+      cc.find_library('uuid'),
+    ]
+  endif
   client_sources = files(
+    'src/client/file_actions.c',
+    file_picker,
     'src/client/main.c',
     'src/client/viewer_input.c',
     'src/client/viewer_screenshot.c',
@@ -1079,7 +1096,7 @@ if enable_client
   )
   metadesk_client = executable('metadesk-client', client_sources,
     include_directories : [core_inc],
-    dependencies : [dep_metadesk, dep_sdl2, dep_imgui],
+    dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps,
     install : true,
     install_rpath : _product_exe_rpath,
   )
@@ -1100,6 +1117,14 @@ if host_os == 'linux' or host_os == 'darwin'
     args : startup_args, timeout : 120)
 endif
 
+if enable_client
+  test_file_actions = executable('test_file_actions',
+    files('tests/test_file_actions.c', 'src/client/file_actions.c'),
+    include_directories : include_directories('src/client'),
+    dependencies : file_action_deps, c_args : ['-DMD_FILE_ACTIONS_TEST'])
+  test('client staged save', test_file_actions)
+endif
+
 # Renderer selection plan: probed drivers skipped, GLES2 then software (md-rnc).
 if enable_client
   test_render_select = executable('test_render_select',
@@ -1117,10 +1142,10 @@ if enable_client
   endif
   test_client_session = executable('test_client_session',
     files('tests/test_client_session.c', 'src/client/viewer_input.c', 'src/client/rates.c',
-          'src/client/viewer_screenshot.c',
+          'src/client/viewer_screenshot.c', 'src/client/file_actions.c', file_picker,
           'src/client/render.c', 'src/client/ui.cpp'),
     include_directories : [core_inc, include_directories('src/client')],
-    dependencies : [dep_metadesk, dep_sdl2, dep_imgui])
+    dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps)
   test('client session refusal', test_client_session)
 endif
 

@@ -24,6 +24,7 @@
 #include "stream.h"
 #include "send_queue.h"
 #include "viewer_screenshot.h"
+#include "file_actions.h"
 #include "decode.h"
 #include "render.h"
 #include "video_geometry.h"
@@ -51,6 +52,9 @@
 #endif
 
 #include <SDL2/SDL.h>
+#ifdef _WIN32
+#include <SDL2/SDL_syswm.h>
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1418,6 +1422,42 @@ static void client_screenshot_abort(ClientCtx *ctx, const char *status, bool can
     ctx->screenshot_status = status;
 }
 
+static bool client_save_cancelled(void *stream) {
+    return !g_running || !md_stream_is_connected(stream);
+}
+
+static void client_save_screenshot(ClientCtx *ctx, MdStream *stream) {
+    if (!ctx->screenshot.complete || !md_stream_is_connected(stream)) return;
+    void *parent = NULL;
+#ifdef _WIN32
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (SDL_GetWindowWMInfo(md_renderer_get_sdl_window(ctx->renderer), &info) &&
+        info.subsystem == SDL_SYSWM_WINDOWS)
+        parent = info.info.win.window;
+#endif
+    char *path = NULL;
+    MdFileResult result = md_file_pick_save(parent, "Save screenshot", "screenshot.png", &path);
+    MdFileStage *stage = NULL;
+    if (result == MD_FILE_OK && client_save_cancelled(stream))
+        result = MD_FILE_CANCELLED;
+    if (result == MD_FILE_OK)
+        result = md_file_stage_open(path, ctx->screenshot.length, &stage);
+    if (result == MD_FILE_OK)
+        result = md_file_stage_append(stage, 0, ctx->screenshot.png, ctx->screenshot.length);
+    if (result == MD_FILE_OK)
+        result = md_file_stage_commit(stage, client_save_cancelled, stream);
+    md_file_stage_destroy(stage);
+    free(path);
+    switch (result) {
+    case MD_FILE_OK: ctx->screenshot_status = "Screenshot saved"; break;
+    case MD_FILE_CANCELLED: ctx->screenshot_status = "Save cancelled"; break;
+    case MD_FILE_UNAVAILABLE: ctx->screenshot_status = "Save dialog unavailable"; break;
+    case MD_FILE_EXISTS: ctx->screenshot_status = "File already exists; choose a new name"; break;
+    default: ctx->screenshot_status = "Could not save screenshot at that location"; break;
+    }
+}
+
 static void client_request_screenshot(ClientCtx *ctx) {
     if (ctx->screenshot_op || !ctx->writer.stream || ctx->screenshot_id == UINT64_MAX ||
         !(ctx->granted_features & MD_FEATURE_SCREENSHOT)) return;
@@ -1740,6 +1780,7 @@ static void pump_client_ui(ClientCtx *ctx, MdStream *stream) {
     if (ctx->screenshot_op && md_monotonic_ns() >= ctx->screenshot_deadline)
         client_screenshot_abort(ctx, "Screenshot timed out", true);
     if (action == MD_OVERLAY_SCREENSHOT && stream) client_request_screenshot(ctx);
+    if (action == MD_OVERLAY_SAVE_SCREENSHOT && stream) client_save_screenshot(ctx, stream);
     if (action == MD_OVERLAY_QUIT) g_running = 0;
     if (action == MD_OVERLAY_DISCONNECT || !g_running) {
         ctx->paused = true;
