@@ -365,9 +365,11 @@ void md_overlay_render(MdOverlay *o, const MdOverlayStats *stats) {
     }
     if (stats->connected && stats->screenshot_available && ImGui::Button("Capture screenshot"))
         o->action = MD_OVERLAY_SCREENSHOT;
-    if (stats->connected && stats->screenshot_png)
+    if (stats->connected && stats->screenshot_png) {
         ImGui::Text("Screenshot staged in memory (%zu bytes)", stats->screenshot_length);
-    else if (stats->connected && stats->screenshot_status)
+        if (ImGui::Button("Save screenshot…")) o->action = MD_OVERLAY_SAVE_SCREENSHOT;
+    }
+    if (stats->connected && stats->screenshot_status)
         ImGui::TextUnformatted(stats->screenshot_status);
     if (stats->status_message && stats->status_message[0]) {
         ImGui::TextWrapped("%s", stats->status_message);
