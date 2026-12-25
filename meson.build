@@ -2011,6 +2011,9 @@ if host_os != 'windows'
   test('Release embedded mesh packaging', find_program('python3'),
     args : ['-B', '-m', 'unittest', 'discover', '-s', meson.project_source_root() / 'packaging/release',
             '-p', 'test_mesh.py'])
+  test('Release notices inventory', find_program('python3'),
+    args : ['-B', '-m', 'unittest', 'discover', '-s', meson.project_source_root() / 'packaging/release',
+            '-p', 'test_notices.py'])
   test('Release viewer terminal packaging', find_program('python3'),
     args : ['-B', '-m', 'unittest', 'discover', '-s', meson.project_source_root() / 'packaging/release',
             '-p', 'test_terminal.py'])
