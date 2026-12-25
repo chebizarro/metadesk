@@ -2,6 +2,7 @@
 #include "fips_addr.h"
 #include "nostr.h"
 #include "session.h"
+#include "management_ipc.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +13,8 @@
 static int usage(void) {
     fprintf(stderr,
         "Usage: metadesk-host access [--config-dir ABSOLUTE_DIRECTORY] [--relay URL ...] COMMAND\n"
+        "  [--socket PATH | --host-key HEX] features\n"
+        "  [--socket PATH | --host-key HEX] stop <feature> [operation-id]\n"
         "  list\n"
         "  add <npub> [caps]\n"
         "  remove <npub>\n"
@@ -30,10 +33,15 @@ int md_host_access_cli(int argc, char **argv) {
     const char *dir = NULL;
     const char **relays = calloc((size_t)argc + 1, sizeof(*relays));
     if (!relays) return 1;
+    const char *socket = NULL, *host_key = NULL;
     int relay_count = 0, arg = 0;
     while (arg < argc && argv[arg][0] == '-') {
         if (!strcmp(argv[arg], "--config-dir") && !dir && arg + 1 < argc)
             dir = argv[++arg];
+        else if (!strcmp(argv[arg],"--socket") && !socket && !host_key && arg + 1 < argc)
+            socket = argv[++arg];
+        else if (!strcmp(argv[arg],"--host-key") && !host_key && !socket && arg + 1 < argc)
+            host_key = argv[++arg];
         else if (!strcmp(argv[arg], "--relay") && arg + 1 < argc)
             relays[relay_count++] = argv[++arg];
         else { free(relays); return usage(); }
@@ -41,6 +49,25 @@ int md_host_access_cli(int argc, char **argv) {
     }
     int remaining = argc - arg;
     const char *cmd = remaining ? argv[arg] : "";
+    if (!strcmp(cmd,"features") || !strcmp(cmd,"stop")) {
+        free(relays);
+        if (relay_count || (socket && dir)) return usage();
+        char path[512];
+        MdAccounts *accounts = NULL;
+        if (!socket) {
+            if (!host_key && !md_accounts_open_snapshot(dir,NULL,&accounts)) {
+                const MdAccount *role = md_accounts_role(accounts,MD_ACCOUNT_HOST);
+                if (role) host_key = role->pubkey;
+            }
+            int rc = md_management_path(host_key ? host_key : MD_MANAGEMENT_MCP_KEY,path,sizeof(path));
+            md_accounts_destroy(accounts);
+            if (rc) { fprintf(stderr,"access: use --socket to select a management endpoint\n"); return 1; }
+            socket = path;
+        }
+        int rc = md_management_features_cli(socket,remaining,argv+arg);
+        return rc == 2 ? usage() : rc;
+    }
+    if (socket || host_key) { free(relays); return usage(); }
     bool list = !strcmp(cmd, "list"), add = !strcmp(cmd, "add");
     bool migrate = !strcmp(cmd, "migrate");
     char pk[65] = {0};

@@ -92,6 +92,8 @@ static const uint32_t Caps[] = {MD_CAP_VIDEO, MD_CAP_AGENT, MD_CAP_INPUT, MD_CAP
     id _policyGeneration;            /* remembered clients loaded for this generation */
     MDStatusView *_status, *_accessStatus, *_screen, *_ax;
     NSTableView *_requests, *_clients;
+    NSStackView *_features;
+    NSMapTable<NSButton *,NSDictionary *> *_featureStops;
     NSArray<NSDictionary *> *_requestRows, *_clientRows;
     NSString *_selectedToken, *_selectedPeer;
     NSView *_requestsEmpty, *_clientsEmpty;
@@ -196,7 +198,12 @@ static NSTableView *AccessTable(id owner, NSString *label) {
     _presenceStatus = MDNote(@"Private availability replies only to allowed clients. Relays can see recipient keys, timing, and approximate size.");
     NSGridView *discovery = MDForm(@[@[@"Public Announcement", _announcement], @[@"Private Availability", _presence]]);
     NSStackView *stack = nil;
-    NSView *page = MDPage(@[MDHeader(@"Local Host"), host, MDSeparator(),
+    _features = [NSStackView new];
+    _features.hidden = YES;
+    _features.orientation = NSUserInterfaceLayoutOrientationVertical;
+    _features.alignment = NSLayoutAttributeLeading;
+    _featureStops = [NSMapTable strongToStrongObjectsMapTable];
+    NSView *page = MDPage(@[MDHeader(@"Local Host"), host, _features, MDSeparator(),
         MDHeader(@"Discovery"),
         MDNote(@"Shares this host’s public account and approximate uptime on configured relays. Turning it off cannot erase copies; the announcement may appear until it expires."),
         discovery, _announcementStatus,
@@ -551,6 +558,48 @@ static NSString *DefaultDiscovery(NSString **hostKey) {
     [self render];
     if (cmd) [_link command:cmd];
 }
+- (void)stopFeature:(NSButton *)sender {
+    NSDictionary *cmd = [_featureStops objectForKey:sender];
+    if (cmd && !_busy) [_link command:cmd];
+}
+- (void)addFeatureRow:(NSString *)text feature:(NSString *)feature operation:(NSString *)operation stop:(BOOL)stop {
+    NSTextField *label = MDWrappingValue(text);
+    if (!stop || ![_snapshot[@"generation"] isKindOfClass:NSString.class]) {
+        [_features addArrangedSubview:label];
+        return;
+    }
+    NSButton *button = MDButton(@"Stop",self,@selector(stopFeature:));
+    button.accessibilityLabel = [@"Stop " stringByAppendingString:text];
+    button.enabled = !_busy;
+    NSMutableDictionary *cmd = [@{@"v":@1, @"method":@"feature.stop",
+        @"generation":_snapshot[@"generation"], @"feature":feature} mutableCopy];
+    if (operation) cmd[@"operation_id"] = operation;
+    [_featureStops setObject:cmd forKey:button];
+    [_features addArrangedSubview:MDRow(@[label,button])];
+}
+- (void)renderFeatures {
+    for (NSView *view in _features.arrangedSubviews.copy) [view removeFromSuperview];
+    [_featureStops removeAllObjects];
+    id features = _snapshot[@"feature_status"];
+    _features.hidden = ![features isKindOfClass:NSArray.class];
+    if (_features.hidden) return;
+    [_features addArrangedSubview:MDHeader(@"Host Features")];
+    for (NSDictionary *f in features) {
+        if (![f isKindOfClass:NSDictionary.class] || ![f[@"feature"] isKindOfClass:NSString.class]) continue;
+        NSString *name = f[@"feature"];
+        id ops = f[@"operations"];
+        if (![ops isKindOfClass:NSArray.class]) ops = @[];
+        BOOL armed = [f[@"armed"] respondsToSelector:@selector(boolValue)] && [f[@"armed"] boolValue];
+        [self addFeatureRow:[NSString stringWithFormat:@"%@ · %@%@",name,f[@"state"] ?: @"",armed ? @" · Armed" : @""]
+            feature:name operation:nil stop:armed || [ops count] > 0];
+        for (NSDictionary *op in ops) {
+            if (![op isKindOfClass:NSDictionary.class] || ![op[@"operation_id"] isKindOfClass:NSString.class]) continue;
+            [self addFeatureRow:[NSString stringWithFormat:@"%@ · Operation %@ · %@ · %@ · %@",name,
+                op[@"operation_id"],op[@"owner_class"],op[@"transport"],op[@"direction"]]
+                feature:name operation:op[@"operation_id"] stop:YES];
+        }
+    }
+}
 - (void)permissions:(id)sender { (void)sender; [_link command:@{@"v":@1,@"method":@"host.permissions"}]; }
 - (void)refreshPolicy:(id)sender { (void)sender; [_link command:@{@"v":@1,@"method":@"access.list"}]; }
 - (void)settings:(MDPermissionKind)kind {
@@ -623,6 +672,7 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
         @"Publicly announced — this does not grant access" : @"Enabled — no relay has confirmed this announcement";
     _recheck.enabled = _snapshot && !_busy; _kick.enabled = !_busy && MDKickCommand(_snapshot,s) != nil;
     MDSetRowHidden(_kick, !s);
+    [self renderFeatures];
 
     NSDictionary *selected = self.client;
     NSString *peer = selected[@"peer"] ?: _selectedPeer;

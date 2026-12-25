@@ -166,9 +166,12 @@ static bool number(const cJSON *j, const char *key, uint64_t *out) {
 static bool schema(const cJSON *j) {
     if (!cJSON_IsObject(j)) return false;
     const cJSON *a, *b;
+    const char *method = str(j,"method");
+    bool stop = method && !strcmp(method,"feature.stop");
     cJSON_ArrayForEach(a,j) {
         if (!a->string) return false;
         for (b = a->next; b; b = b->next) if (!strcmp(a->string, b->string)) return false;
+        if (stop && (!strcmp(a->string,"feature") || !strcmp(a->string,"operation_id"))) continue;
         if (strcmp(a->string,"v") && strcmp(a->string,"method") && strcmp(a->string,"generation") &&
             strcmp(a->string,"revision") && strcmp(a->string,"request_id") && strcmp(a->string,"session_id") &&
             strcmp(a->string,"decision") && strcmp(a->string,"caps") && strcmp(a->string,"remember") &&
@@ -250,6 +253,7 @@ static void add_local_denies(MdManagementIpc *s, cJSON *j) {
 static cJSON *management_snapshot(MdManagementIpc *s, const char *error) {
     cJSON *j = snapshot(s, error);
     add_local_denies(s, j);
+    if (s->access->feature_snapshot) s->access->feature_snapshot(s->access->feature_data,j);
     return j;
 }
 static cJSON *policy_snapshot(MdManagementIpc *s, const char *error) {
@@ -387,6 +391,18 @@ static const char *edit_access(MdManagementIpc *s, cJSON *j, AccessFence *f) {
     return positive ? deny_error(md_nostr_local_reallow(s->nostr, peer), true) : NULL;
 }
 
+/* IDs are decimal strings to preserve all 64 bits across JSON clients. */
+static bool operation_id(const char *p, uint64_t *out) {
+    if (!p || *p < '1' || *p > '9') return false;
+    uint64_t id = 0;
+    for (; *p; ++p) {
+        if (*p < '0' || *p > '9' || id > (UINT64_MAX - (*p - '0')) / 10) return false;
+        id = id * 10 + (*p - '0');
+    }
+    *out = id;
+    return true;
+}
+
 static const char *dispatch(MdManagementIpc *s, cJSON *j) {
     if (!schema(j)) return "invalid";
     const char *method = str(j,"method");
@@ -398,6 +414,23 @@ static const char *dispatch(MdManagementIpc *s, cJSON *j) {
         !strcmp(method,"session.list") || !strcmp(method,"requests.list") || !strcmp(method,"access.list"))
         return cJSON_GetArraySize(j) == 2 ? NULL : "invalid";
     const char *g = str(j,"generation"); uint64_t rev;
+    if (!strcmp(method,"feature.stop")) {
+        const char *feature = str(j,"feature");
+        uint32_t bit;
+        uint64_t id = 0;
+        if (!feature || md_features_from_strings(&feature,1,&bit) ||
+            (item(j,"generation") && !g) ||
+            (item(j,"operation_id") && (!g || !operation_id(str(j,"operation_id"),&id))) ||
+            (item(j,"revision") && !number(j,"revision",&rev)) ||
+            cJSON_GetArraySize(j) != 3 + !!g + !!id + !!item(j,"revision"))
+            return "invalid";
+        MdHostAccessSnapshot current;
+        md_host_access_snapshot(s->access,(int64_t)time(NULL),&current);
+        if ((g && strcmp(g,current.generation)) ||
+            (item(j,"revision") && rev != current.revision)) return "conflict";
+        return s->access->feature_stop ?
+            s->access->feature_stop(s->access->feature_data,bit,id) : "unsupported";
+    }
     if (!g) return "invalid";
     if (!strcmp(method,"host.set_discovery")) {
         uint64_t discovery_revision;
@@ -1088,4 +1121,36 @@ int md_host_management_cli(const char *area, int argc, char **argv) {
     if (text) { puts(text); free(text); }
     int rc = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(reply,"ok")) ? 0 : 1;
     cJSON_Delete(reply); return rc;
+}
+
+int md_management_features_cli(const char *path, int argc, char **argv) {
+    bool stop = argc >= 2 && argc <= 3 && !strcmp(argv[0],"stop");
+    if (!stop && (argc != 1 || strcmp(argv[0],"features"))) return 2;
+    cJSON *j = cJSON_CreateObject();
+    cJSON_AddNumberToObject(j,"v",1);
+    cJSON_AddStringToObject(j,"method","management.snapshot");
+    cJSON *reply = md_management_call(path,j);
+    const char *generation = str(reply,"generation");
+    if (stop && generation) {
+        cJSON_SetValuestring(item(j,"method"),"feature.stop");
+        cJSON_AddStringToObject(j,"generation",generation);
+        cJSON_AddStringToObject(j,"feature",argv[1]);
+        if (argc == 3) cJSON_AddStringToObject(j,"operation_id",argv[2]);
+        cJSON_Delete(reply);
+        reply = md_management_call(path,j);
+    }
+    cJSON_Delete(j);
+    if (!reply) {
+        fprintf(stderr,"access: management endpoint unavailable\n");
+        return 1;
+    }
+    const cJSON *status = item(reply,"feature_status");
+    int rc = !cJSON_IsTrue(item(reply,"ok")) || !cJSON_IsArray(status);
+    if (rc) fprintf(stderr,"access: %s\n",str(reply,"error") ? str(reply,"error") : "feature status unavailable");
+    else {
+        char *text = cJSON_PrintUnformatted(status);
+        if (text) { puts(text); free(text); } else rc = 1;
+    }
+    cJSON_Delete(reply);
+    return rc;
 }

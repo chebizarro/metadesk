@@ -35,6 +35,9 @@ typedef struct {
  * never wait on a backend. Publish reductions in order via project(). */
 typedef struct {
     uint32_t (*ready)(void *host);
+    /* Serialized under the context lock; do not reenter the context. */
+    void (*operation)(void *host, uint32_t feature, uint64_t id,
+                      MdMcpProvenance owner, bool started);
 } MdMcpHostProviders;
 typedef uint32_t (*MdMcpLiveFeatures)(const char *pubkey, uint32_t required_caps, void *data);
 
@@ -92,6 +95,7 @@ void md_mcp_caller_disconnect(const MdMcpCaller *caller);
 void md_mcp_context_project(MdMcpContext *ctx, MdMcpLiveFeatures lookup, void *data);
 /* Backend reductions and local stops. Re-arming affects new leases only. */
 void md_mcp_context_invalidate(MdMcpContext *ctx, uint32_t features);
+bool md_mcp_context_invalidate_operation(MdMcpContext *ctx, uint32_t feature, uint64_t id);
 
 /* Exact object validation. Optional keys may be absent. Types and operation-
  * specific constraints remain the adapter's responsibility. */

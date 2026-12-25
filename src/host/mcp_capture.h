@@ -12,6 +12,8 @@ typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t wake;
     bool stopping;
+    void (*failed)(void *);
+    void *failed_data;
 } HostMcpCapture;
 
 /* Startup thread only. On success transfer an armed owner to *owned; no
@@ -21,6 +23,7 @@ int host_mcp_capture_arm(HostMcpCapture *capture, HostCaptureOwner **owned, bool
                          uint32_t features, const MdCaptureConfig *config);
 /* Fence MCP admission first. Stop invalidates the cache and joins the worker;
  * snapshots remain safe until the bridge is drained and the owner destroyed. */
+void host_mcp_capture_request_stop(HostMcpCapture *capture);
 void host_mcp_capture_stop(HostMcpCapture *capture);
 
 #endif

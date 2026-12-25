@@ -10,6 +10,7 @@
 
 static void *capture_pump(void *userdata) {
     HostMcpCapture *capture = userdata;
+    bool failed = false;
     pthread_mutex_lock(&capture->mu);
     while (!capture->stopping) {
         pthread_mutex_unlock(&capture->mu);
@@ -17,6 +18,7 @@ static void *capture_pump(void *userdata) {
         HostCaptureFrame frame;
         int rc = host_capture_owner_acquire(capture->owner, MCP_CAPTURE_INTERVAL_MS, &frame);
         if (rc != 0 && rc != MD_CAPTURE_IDLE) {
+            failed = true;
             fprintf(stderr, "host[mcp]: capture stopped (%d); restart locally to rearm\n", rc);
             goto stop;
         }
@@ -28,6 +30,7 @@ static void *capture_pump(void *userdata) {
             if (rc == ETIMEDOUT) break;
             if (rc != 0) {
                 pthread_mutex_unlock(&capture->mu);
+                failed = true;
                 goto stop;
             }
         }
@@ -35,6 +38,7 @@ static void *capture_pump(void *userdata) {
     pthread_mutex_unlock(&capture->mu);
 stop:
     host_capture_owner_stop(capture->owner);
+    if (failed && capture->failed) capture->failed(capture->failed_data);
     return NULL;
 }
 
@@ -68,12 +72,16 @@ fail_owner:
     return rc;
 }
 
-void host_mcp_capture_stop(HostMcpCapture *capture) {
-    if (!capture->owner) return;
+void host_mcp_capture_request_stop(HostMcpCapture *capture) {
     pthread_mutex_lock(&capture->mu);
     capture->stopping = true;
     pthread_cond_signal(&capture->wake);
     pthread_mutex_unlock(&capture->mu);
+}
+
+void host_mcp_capture_stop(HostMcpCapture *capture) {
+    if (!capture->owner) return;
+    host_mcp_capture_request_stop(capture);
     pthread_join(capture->thread, NULL);
     pthread_cond_destroy(&capture->wake);
     pthread_mutex_destroy(&capture->mu);

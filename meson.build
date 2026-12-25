@@ -1793,7 +1793,8 @@ test_host_access = executable('test_host_access', files('tests/test_host_access.
   dependencies : dep_metadesk)
 test('host attended access state machine', test_host_access, timeout : 30)
 if host_os == 'linux' or host_os == 'darwin'
-  test_management_ipc = executable('test_management_ipc', files('tests/test_management_ipc.c'),
+  test_management_ipc = executable('test_management_ipc',
+    files('tests/test_management_ipc.c', 'src/host/host_services.c', 'src/host/capture_owner.c'),
     dependencies : dep_metadesk)
   test('management IPC peer credentials', test_management_ipc, timeout : 30)
 elif host_os == 'windows'
