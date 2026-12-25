@@ -1029,6 +1029,17 @@ if audio_found
   host_deps += audio_deps
   host_c_args += audio_args
 
+  if host_os == 'linux'
+    # The audio adapter is optional; the Linux video HAL independently
+    # requires PipeWire.
+    dep_audio_pipewire = dependency('libpipewire-0.3', version : '>=0.3.65', required : false)
+    if dep_audio_pipewire.found()
+      host_sources += files('src/host/audio_pipewire.c')
+      host_deps += dep_audio_pipewire
+      host_c_args += '-DMD_HAVE_AUDIO_PIPEWIRE'
+    endif
+  endif
+
   audio_inc = [core_inc, include_directories('src/host')]
   audio_benchmark = executable('bench_audio_resampler',
     files('tests/bench_audio_resampler.c', 'src/host/audio_resampler.c', 'src/core/md_time.c'),
@@ -1380,12 +1391,20 @@ test_capture_owner = executable('test_capture_owner',
 test('capture owner generations and idle cache', test_capture_owner)
 
 if audio_found
-  test_host_audio = executable('test_host_audio', audio_sources + host_files_sources +
+  audio_native_test_sources = []
+  audio_native_test_deps = []
+  audio_native_test_args = []
+  if host_os == 'linux' and dep_audio_pipewire.found()
+    audio_native_test_sources = files('src/host/audio_pipewire.c')
+    audio_native_test_deps = [dep_audio_pipewire]
+    audio_native_test_args = ['-DMD_HAVE_AUDIO_PIPEWIRE']
+  endif
+  test_host_audio = executable('test_host_audio', audio_sources + host_files_sources + audio_native_test_sources +
     files('tests/test_host_audio.c', 'src/host/capture_owner.c', 'src/host/host_services.c',
           'src/core/capture.c', 'src/core/md_time.c'),
     include_directories : audio_inc,
-    c_args : audio_args + ['-UMD_HAVE_PORTAL_INPUT', '-DMD_AUDIO_TEST'],
-    dependencies : audio_deps + [dep_metadesk, dep_threads, dependency('openssl'), dep_cjson])
+    c_args : audio_args + audio_native_test_args + ['-UMD_HAVE_PORTAL_INPUT', '-DMD_AUDIO_TEST'],
+    dependencies : audio_deps + audio_native_test_deps + [dep_metadesk, dep_threads, dependency('openssl'), dep_cjson])
   test('host audio PCM, Opus and clip service', test_host_audio)
 endif
 
@@ -1938,3 +1957,6 @@ if enable_nip5f and (host_os == 'linux' or host_os == 'darwin')
     args : [files('tests/test_managed_mode.py'), metadesk_host, access_signer_fixture, test_host_lifecycle],
     timeout : 60)
 endif
+
+test('PipeWire sink capture state machine', executable('test_audio_pipewire_state',
+  'tests/test_audio_pipewire_state.c', include_directories : include_directories('src/host')))
