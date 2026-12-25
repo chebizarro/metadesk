@@ -2,6 +2,9 @@
 #include "audio_clip.h"
 #include "audio_resampler.h"
 #include "mcp_context.h"
+#ifdef MD_HAVE_WASAPI
+#include "audio_wasapi.h"
+#endif
 
 #include <math.h>
 #include <pthread.h>
@@ -62,6 +65,10 @@ struct HostAudio {
     Record record;
     HostAudioResult result;
     HostAudioClip clip;
+#ifdef MD_HAVE_WASAPI
+    AudioWasapi *wasapi;
+    uint64_t wasapi_generation;
+#endif
 #ifdef MD_AUDIO_TEST
     unsigned record_starts;
     bool working;
@@ -180,6 +187,9 @@ static void changed(HostAudio *a) {
     if (!a->live.id && (!a->record.id || a->result != HOST_AUDIO_PENDING))
         a->head = a->count = 0;
     ++a->revision;
+#ifdef MD_HAVE_WASAPI
+    audio_wasapi_wake(a->wasapi);
+#endif
     pthread_cond_signal(&a->cv);
     pthread_cond_broadcast(&a->record_cv);
 }
@@ -372,7 +382,14 @@ static void audio_stop(void *instance) {
     pthread_mutex_lock(&a->mu);
     a->stopping = true;
     invalidate_locked(a);
+#ifdef MD_HAVE_WASAPI
+    AudioWasapi *source = a->wasapi;
+    a->wasapi = NULL;
+#endif
     pthread_mutex_unlock(&a->mu);
+#ifdef MD_HAVE_WASAPI
+    audio_wasapi_stop(source);
+#endif
     pthread_join(a->worker, NULL);
     a->joined = true;
 }
@@ -414,20 +431,26 @@ fail_alloc:
     return false;
 }
 
-HostAudio *host_audio_arm(HostServices *s, const char *endpoint, uint64_t *generation) {
-    if (!s || !s->capture || !generation || !endpoint ||
+static HostAudio *arm(HostServices *s, const char *endpoint, uint64_t *generation,
+                      bool independent) {
+    if (!s || (!s->capture && !independent) || !generation || !endpoint ||
         strcmp(endpoint, s->policy->audio_source) || atomic_load(&s->fenced)) return NULL;
     HostAudio *a = s->audio.instance;
-    uint64_t bound;
-    if (!a || !host_capture_owner_bind_audio(s->capture, a, audio_invalidate, &bound)) return NULL;
+    uint64_t bound = atomic_load(&s->generation);
+    if (!a || (s->capture &&
+        !host_capture_owner_bind_audio(s->capture, a, audio_invalidate, &bound))) return NULL;
     pthread_mutex_lock(&a->mu);
+    if (a->generation) {
+        pthread_mutex_unlock(&a->mu);
+        return NULL;
+    }
     a->generation = bound;
     bool ready = usable(a);
     if (ready) a->capture = s->capture;
     else a->generation = 0;
     pthread_mutex_unlock(&a->mu);
     if (!ready) {
-        host_capture_owner_unbind_audio(s->capture, a);
+        if (s->capture) host_capture_owner_unbind_audio(s->capture, a);
         return NULL;
     }
     uint32_t configured = configured_audio(a);
@@ -441,6 +464,50 @@ HostAudio *host_audio_arm(HostServices *s, const char *endpoint, uint64_t *gener
     *generation = bound;
     return a;
 }
+
+HostAudio *host_audio_arm(HostServices *s, const char *endpoint, uint64_t *generation) {
+    return arm(s, endpoint, generation, false);
+}
+
+#ifdef MD_HAVE_WASAPI
+static bool wasapi_arm(void *data) {
+    HostAudio *a = data;
+    return arm(a->services, a->services->policy->audio_source, &a->wasapi_generation, true) != NULL;
+}
+
+static bool wasapi_demand(void *data) {
+    HostAudio *a = data;
+    return host_audio_demand(a, a->wasapi_generation) != 0;
+}
+
+static bool wasapi_push(void *data, const HostAudioPcm *pcm) {
+    HostAudio *a = data;
+    return host_audio_push(a, a->wasapi_generation, pcm);
+}
+
+static void wasapi_lost(void *data) {
+    HostAudio *a = data;
+    host_audio_source_lost(a, a->wasapi_generation);
+}
+
+void host_audio_start_wasapi(HostServices *s) {
+    HostAudio *a = s->audio.instance;
+    if (!a) return;
+    AudioWasapiSink sink = {a, wasapi_arm, wasapi_demand, wasapi_push, wasapi_lost};
+    AudioWasapi *source = audio_wasapi_start(s->policy->audio_source, sink);
+    pthread_mutex_lock(&a->mu);
+    a->wasapi = source;
+    audio_wasapi_wake(source);
+    pthread_mutex_unlock(&a->mu);
+    if (!source) {
+        uint32_t configured = configured_audio(a);
+        if (configured & MD_FEATURE_AUDIO_RECORD)
+            host_services_status_set(s, MD_FEATURE_AUDIO_RECORD, HOST_FEATURE_FAILED);
+        if (configured & MD_FEATURE_AUDIO_LIVE)
+            host_services_status_set(s, MD_FEATURE_AUDIO_LIVE, HOST_FEATURE_FAILED);
+    }
+}
+#endif
 
 uint32_t host_audio_ready(const HostServices *s) {
     HostAudio *a = s->audio.instance;

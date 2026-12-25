@@ -2316,6 +2316,10 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         host_mcp_capture_failed(services);
     }
 #endif
+#ifdef MD_HAVE_WASAPI
+    if (capture_allowed && (stdio_mode || (management && capture_config->unattended)))
+        host_audio_start_wasapi(services);
+#endif
     bridge = host_mcp_create_bridge(&cfg, services);
     if (!bridge) {
         fprintf(stderr, "host[mcp]: failed to create MCP bridge\n");
@@ -3366,6 +3370,9 @@ arm_capture:
     ctx.screenshot_service = services.screenshot.instance;
     if (!ctx.screenshot_service)
         md_host_access_set_features(&access, offered_features & ~MD_FEATURE_SCREENSHOT);
+#endif
+#ifdef MD_HAVE_WASAPI
+    if (early_capture) host_audio_start_wasapi(&services);
 #endif
     display_width = first.frame.width;
     display_height = first.frame.height;
