@@ -957,6 +957,12 @@ host_sources = files('src/core/encode_openh264_fetch.c', 'src/host/main.c', 'src
 host_includes = [core_inc]
 host_c_args = []
 host_deps = [dep_metadesk] + dep_oh_fetch
+vterm_dep = dependency('vterm', version : '>=0.3.3', required : get_option('shell'))
+if vterm_dep.found()
+  host_sources += files('src/host/host_pty.c')
+  host_deps += vterm_dep
+  host_c_args += '-DHAVE_HOST_PTY'
+endif
 dep_png = dependency('libpng', required : get_option('screenshot'))
 if dep_png.found()
   host_sources += files('src/host/host_screenshot.c')
@@ -1385,6 +1391,15 @@ test_mcp_context = executable('test_mcp_context',
   dependencies : [dep_metadesk],
 )
 test('MCP contextual dispatch', test_mcp_context, timeout : 15)
+
+if vterm_dep.found() and host_machine.system() != 'windows'
+  test_host_pty = executable('test_host_pty',
+    files('tests/test_host_pty.c', 'src/host/host_pty.c'),
+    include_directories : include_directories('src/host'),
+    dependencies : [dep_metadesk, vterm_dep],
+  )
+  test('host PTY service', test_host_pty, timeout : 15)
+endif
 
 # ── Tools ────────────────────────────────────────────────────────────────────
 # Diagnostic utilities (capture_frame, atspi_dump are useful for manual backend

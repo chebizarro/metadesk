@@ -41,6 +41,9 @@
 #include "session_log.h"
 #include "log.h"
 #include "host_mcp.h"
+#ifdef HAVE_HOST_PTY
+#include "host_pty.h"
+#endif
 #include "capture_sync.h"
 #include "md_time.h"
 #include "windows_ca.h"
@@ -109,7 +112,10 @@ typedef struct {
     pthread_mutex_t desktop_access_mu; /* never acquired under client_mu or access->mu */
     pthread_mutex_t input_mu;   /* serialize native actions with input retargeting */
     HostWriter    writer;       /* owned/joined by the serve loop */
-    MdFeatureOperations feature_ops; /* ingress owner */
+    MdFeatureOperations feature_ops; /* protected by client_mu */
+#ifdef HAVE_HOST_PTY
+    HostPty *pty;
+#endif
     MdAgent      *agent;
     MdInput      *input;        /* raw human input injection (MD_PKT_INPUT) */
 #ifdef MD_HAVE_PORTAL_INPUT
@@ -247,6 +253,29 @@ static MdHostGrantUpdate host_grant_update(HostCtx *ctx) {
             .features = ctx->session->features}};
 }
 
+#ifdef HAVE_HOST_PTY
+static bool host_pty_send(void *, const MdFeatureFrame *, MdFeatureSendClass, bool);
+
+static void host_pty_changed(void *data) {
+    HostCtx *ctx = data;
+    pthread_mutex_lock(&ctx->client_mu);
+    if (ctx->writer.started) pthread_cond_signal(&ctx->writer.ready);
+    pthread_mutex_unlock(&ctx->client_mu);
+}
+
+/* client_mu held; retire stream IDs as well as terminating their processes. */
+static void host_pty_revoke_binding(HostCtx *ctx) {
+    host_pty_stream_revoke(ctx->pty, ctx->control_epoch);
+    for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i) {
+        MdFeatureOperation *op = &ctx->feature_ops.active[i];
+        if (op->id && op->feature == MD_WIRE_SHELL) {
+            md_feature_queue_cancel(&ctx->writer.feature, op->id);
+            md_feature_retire(op);
+        }
+    }
+}
+#endif
+
 static void *host_write_packets(void *arg) {
     HostCtx *ctx = arg;
     HostWriter *w = &ctx->writer;
@@ -255,6 +284,9 @@ static void *host_write_packets(void *arg) {
     uint64_t sent_revision = 0;
     while (w->started && md_stream_is_connected(client)) {
         MdHostGrantUpdate update = host_grant_update(ctx);
+#ifdef HAVE_HOST_PTY
+        if (!(update.grants.features & MD_FEATURE_SHELL)) host_pty_revoke_binding(ctx);
+#endif
         if (!update.grants.granted || update.grants.revision != sent_revision) {
             uint32_t seq = ctx->pkt_seq++;
             pthread_mutex_unlock(&ctx->client_mu);
@@ -278,6 +310,10 @@ static void *host_write_packets(void *arg) {
         if (w->control.count) pkt = md_send_queue_pop(&w->control);
         else {
             md_feature_queue_prune(&w->feature, update.grants.features, ctx->control_epoch);
+#ifdef HAVE_HOST_PTY
+            if (update.grants.features & MD_FEATURE_SHELL)
+                host_pty_stream_pump(ctx->pty, ctx->control_epoch, &ctx->feature_ops, host_pty_send, ctx);
+#endif
             if (!md_feature_queue_take(&w->feature, w->video.count != 0, &w->files,
                                       md_monotonic_ns(), &pkt, &ready_ns)) {
                 if (w->video.count) pkt = md_send_queue_pop(&w->video);
@@ -355,6 +391,9 @@ static void host_stop_writer(HostCtx *ctx, MdStream *client) {
     HostWriter *w = &ctx->writer;
     pthread_mutex_lock(&ctx->client_mu);
     if (ctx->client == client) {
+#ifdef HAVE_HOST_PTY
+        host_pty_revoke_binding(ctx);
+#endif
         ctx->client = NULL;
         ctx->control_epoch++;
         if (ctx->output_pending) {
@@ -1217,6 +1256,9 @@ static void *host_watch_connection_policy(void *data) {
             ctx->output_revision++;
             pthread_cond_broadcast(&ctx->capture_control_cv);
         }
+#ifdef HAVE_HOST_PTY
+        if (!(update.grants.features & MD_FEATURE_SHELL)) host_pty_revoke_binding(ctx);
+#endif
         if (ctx->writer.started) pthread_cond_signal(&ctx->writer.ready);
         pthread_mutex_unlock(&ctx->client_mu);
         if (!(update.grants.granted & MD_CAP_AGENT)) host_desktop_access(ctx, false);
@@ -1273,10 +1315,7 @@ static MdAgentTreeJob *host_send_initial_tree(HostCtx *ctx) {
 /* ── Handle incoming packets from client ─────────────────────── */
 
 typedef void (*HostFeatureHandler)(HostCtx *, const MdFeatureFrame *,
-                                  MdFeatureOperation *, const cJSON *);
-/* Only installed services register a handler. Authorization and availability
- * are independent: an authorized START still gets a terminal STATE. */
-static const HostFeatureHandler host_feature_handlers[MD_WIRE_FEATURE_END] = {0};
+                                  MdFeatureOperation *, const cJSON *, MdFeatureAdmission);
 
 /* client_mu held; unlike control, pressure on this queue is local. */
 static bool host_enqueue_feature(HostCtx *ctx, const MdFeatureFrame *frame, uint32_t epoch,
@@ -1292,6 +1331,29 @@ static bool host_enqueue_feature(HostCtx *ctx, const MdFeatureFrame *frame, uint
     return true;
 }
 
+#ifdef HAVE_HOST_PTY
+static bool host_pty_send(void *data, const MdFeatureFrame *frame, MdFeatureSendClass kind,
+                          bool discard_queued) {
+    HostCtx *ctx = data;
+    if (discard_queued) md_feature_queue_cancel(&ctx->writer.feature, frame->operation_id);
+    return host_enqueue_feature(ctx, frame, ctx->control_epoch, kind);
+}
+
+static void host_handle_pty(HostCtx *ctx, const MdFeatureFrame *f, MdFeatureOperation *op,
+                            const cJSON *json, MdFeatureAdmission admission) {
+    host_pty_stream_receive(ctx->pty, ctx->control_epoch, ctx->pending_client_pk,
+        f, op, json, admission, host_pty_send, ctx);
+}
+#endif
+
+static const HostFeatureHandler host_feature_handlers[MD_WIRE_FEATURE_END] = {
+#ifdef HAVE_HOST_PTY
+    [MD_WIRE_SHELL] = host_handle_pty,
+#else
+    [0] = NULL,
+#endif
+};
+
 static void host_handle_feature(HostCtx *ctx, const MdPacketHeader *hdr, const uint8_t *payload) {
     MdFeatureFrame frame;
     MdFeatureOperation *op;
@@ -1306,25 +1368,21 @@ static void host_handle_feature(HostCtx *ctx, const MdPacketHeader *hdr, const u
         result = MD_FEATURE_FLOW_ERROR;
     if (result == MD_FEATURE_CANCELLED || result == MD_FEATURE_FLOW_ERROR)
         md_feature_queue_cancel(&ctx->writer.feature, frame.operation_id);
-    pthread_mutex_unlock(&ctx->client_mu);
-
-    if (result == MD_FEATURE_CLOSE) md_stream_close(ctx->client);
-    else if (result != MD_FEATURE_DROP) {
+    if (result != MD_FEATURE_CLOSE && result != MD_FEATURE_DROP) {
         HostFeatureHandler handle = host_feature_handlers[frame.feature];
-        if (handle && (result == MD_FEATURE_DISPATCH || result == MD_FEATURE_CANCELLED))
-            handle(ctx, &frame, op, json);
+        if (handle) handle(ctx, &frame, op, json, result);
         else if (result != MD_FEATURE_CANCELLED) {
             const char *body = result == MD_FEATURE_BUSY ? "{\"error\":\"busy\"}" :
                 result == MD_FEATURE_FLOW_ERROR ? "{\"error\":\"flow_control\"}" :
                 "{\"error\":\"unsupported\"}";
             MdFeatureFrame state = {.feature = frame.feature, .kind = MD_FEATURE_STATE,
                 .operation_id = frame.operation_id, .body = (const uint8_t *)body, .body_len = strlen(body)};
-            pthread_mutex_lock(&ctx->client_mu);
             host_enqueue_feature(ctx, &state, epoch, MD_SEND_TERMINAL);
-            pthread_mutex_unlock(&ctx->client_mu);
             md_feature_retire(op);
         }
     }
+    pthread_mutex_unlock(&ctx->client_mu);
+    if (result == MD_FEATURE_CLOSE) md_stream_close(ctx->client);
     cJSON_Delete(json);
 }
 
@@ -1745,6 +1803,9 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     MdMcpBridge *bridge = NULL;
     HostMcpAcl *acl = NULL;
     HostMcpCapture capture = {0};
+#ifdef HAVE_HOST_PTY
+    HostPty *pty = policy->enabled & MD_FEATURE_SHELL ? host_pty_create(NULL) : NULL;
+#endif
     if (!md_a11y_is_connected(a11y)) {
         fprintf(stderr, "host[mcp]: accessibility backend unavailable\n");
         goto cleanup;
@@ -1790,6 +1851,10 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         .http_allow_file = http_auth->http_allow_file,
         .enabled_features = policy->enabled,
         .stdio_features = policy->stdio,
+#ifdef HAVE_HOST_PTY
+        .host_providers = &host_pty_mcp_providers,
+        .host_provider_context = pty,
+#endif
     };
     /* Optional live NIP-98 source; outlives the bridge's HTTP handlers. */
     if (acl_relays) {
@@ -1806,6 +1871,12 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         goto cleanup;
     }
 
+#ifdef HAVE_HOST_PTY
+    if (pty && host_pty_register_tools(md_mcp_bridge_get_server(bridge), pty)) {
+        fprintf(stderr, "host[mcp]: terminal tools unavailable\n");
+        host_pty_stop(pty);
+    }
+#endif
     host_mcp_acl_set_context(acl, md_mcp_server_context(md_mcp_bridge_get_server(bridge)));
     fprintf(stderr, "host[mcp]: serving on %s\n", stdio_mode ? "stdio" : "HTTP");
     rc = md_mcp_bridge_run_supervised(bridge) < 0 ? 1 : 0;
@@ -1816,6 +1887,9 @@ cleanup:
     host_mcp_acl_set_context(acl, NULL);
     host_mcp_capture_stop(&capture);
     md_mcp_bridge_destroy(bridge);
+#ifdef HAVE_HOST_PTY
+    host_pty_destroy(pty);
+#endif
     host_capture_owner_destroy(capture.owner);
     md_desktop_access_update(&desktop, 0);
     host_mcp_acl_stop(acl);
@@ -2583,7 +2657,6 @@ static int host_run(int argc, char **argv) {
         md_account_startup_clear(&account);
         return 1;
     }
-    md_host_access_set_features(&access, capability_policy.enabled);
     md_host_access_lifecycle(&access, managed, "starting");
     MdManagementIpc *management = NULL;
     /* Initialize session state */
@@ -2617,6 +2690,14 @@ static int host_run(int argc, char **argv) {
     };
     if (!md_clipboard_backend() || !clipboard_policy) ctx.supported_caps &= ~MD_CAP_CLIPBOARD;
     pthread_mutex_init(&ctx.client_mu, NULL);
+    uint32_t supported_features = capability_policy.enabled & ~(uint32_t)MD_FEATURE_SHELL;
+#ifdef HAVE_HOST_PTY
+    if (capability_policy.enabled & MD_FEATURE_SHELL) {
+        ctx.pty = host_pty_create(&(HostPtyConfig){.changed = host_pty_changed, .data = &ctx});
+        if (host_pty_ready(ctx.pty)) supported_features |= MD_FEATURE_SHELL;
+    }
+#endif
+    md_host_access_set_features(&access, supported_features);
     pthread_mutex_init(&ctx.input_mu, NULL);
     pthread_mutex_init(&ctx.desktop_access_mu, NULL);
     md_desktop_access_init(&ctx.desktop_access, auto_accessibility);
@@ -2787,6 +2868,9 @@ signaling_failed:
     pthread_cond_destroy(&ctx.capture_control_cv);
     pthread_mutex_destroy(&ctx.desktop_access_mu);
     pthread_mutex_destroy(&ctx.input_mu);
+#ifdef HAVE_HOST_PTY
+    host_pty_destroy(ctx.pty);
+#endif
     pthread_mutex_destroy(&ctx.client_mu);
     return startup_status;
 signaling_ready:
@@ -3374,6 +3458,9 @@ signaling_ready:
     pthread_cond_destroy(&ctx.capture_control_cv);
     pthread_mutex_destroy(&ctx.desktop_access_mu);
     pthread_mutex_destroy(&ctx.input_mu);
+#ifdef HAVE_HOST_PTY
+    host_pty_destroy(ctx.pty);
+#endif
     pthread_mutex_destroy(&ctx.client_mu);
 
     printf("host: done. served %u client(s)\n", client_num);

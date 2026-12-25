@@ -58,6 +58,7 @@ typedef struct {
     uint64_t id;
     MdWireFeature feature;
     bool opened;
+    unsigned service_error; /* adapter's pending terminal error, if any */
     MdFeatureFlow flow[2];
 } MdFeatureOperation;
 

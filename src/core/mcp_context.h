@@ -31,12 +31,18 @@ typedef struct {
     uint32_t required_caps, required_feature; /* bound by contextual dispatch */
 } MdMcpCaller;
 
-/* Borrowed by the bridge. These callbacks must only read a projection,
- * never wait on a backend. Publish reductions in order via project(). */
+typedef uint32_t (*MdMcpLiveFeatures)(const char *pubkey, uint32_t required_caps, void *data);
+
+/* Borrowed by the bridge. Never wait on a backend from these callbacks.
+ * Readiness reads a projection; publish reductions in order via project(). */
 typedef struct {
     uint32_t (*ready)(void *host);
+    /* Ordered with contextual commits. A NULL owner selects the whole
+     * context; a non-NULL lookup selects live owners whose grant was lost.
+     * Called with the context lock held: do not re-enter it. */
+    void (*revoke)(void *host, MdMcpContext *ctx, const MdMcpCaller *owner,
+                   uint32_t features, MdMcpLiveFeatures lookup, void *data);
 } MdMcpHostProviders;
-typedef uint32_t (*MdMcpLiveFeatures)(const char *pubkey, uint32_t required_caps, void *data);
 
 typedef struct {
     uint32_t enabled, stdio; /* resolved by policy loader (absent stdio = enabled) */
@@ -63,6 +69,11 @@ typedef struct {
     char handle[33];
     MdMcpBlob *blob; /* held reference, released by the reply */
     uint64_t operation;
+    /* Optional bounded snapshot, encoded by the transport outside dispatch. */
+    void *payload;
+    cJSON *(*metadata)(const void *payload);
+    bool (*payload_valid)(const void *payload); /* nonblocking delivery fence */
+    void (*free_payload)(void *payload);
 } MdMcpOutcome;
 
 typedef struct {
@@ -70,6 +81,7 @@ typedef struct {
     MdMcpOutcome outcome;
     MdMcpCaller caller;
     unsigned dispatch_slot;
+    bool large_build;
 } MdMcpReply;
 
 #define MD_MCP_REPLY_MAX (8u * 1024 * 1024)
@@ -92,6 +104,13 @@ void md_mcp_caller_disconnect(const MdMcpCaller *caller);
 void md_mcp_context_project(MdMcpContext *ctx, MdMcpLiveFeatures lookup, void *data);
 /* Backend reductions and local stops. Re-arming affects new leases only. */
 void md_mcp_context_invalidate(MdMcpContext *ctx, uint32_t features);
+/* Commit a bounded service mutation against an already refreshed caller.
+ * Callback must not wait for backend events or re-enter this context. */
+MdMcpOutcome md_mcp_caller_commit(const MdMcpCaller *caller, const cJSON *args,
+    void *data, MdMcpOutcome (*commit)(const MdMcpCaller *, const cJSON *, void *));
+MdMcpCode md_mcp_base64_size(const char *text, size_t limit, size_t *raw);
+const char *md_mcp_code_name(MdMcpCode code);
+const char *md_mcp_code_message(MdMcpCode code);
 
 /* Exact object validation. Optional keys may be absent. Types and operation-
  * specific constraints remain the adapter's responsibility. */
@@ -122,7 +141,7 @@ MdMcpBlob *md_mcp_lease_result(const MdMcpLease *lease, const char *state,
 
 /* Transport-only. Join the JSON-RPC envelope to the result outside dispatch;
  * recheck authorization after assembling, just before handing off bytes. */
-bool md_mcp_reply_reserve(MdMcpReply *reply, const MdMcpCaller *caller);
+bool md_mcp_reply_reserve(MdMcpReply *reply, const MdMcpCaller *caller, bool large);
 int md_mcp_reply_init(MdMcpReply *reply, const MdJsonRpcId *id,
                       MdMcpOutcome outcome, const MdMcpCaller *caller);
 char *md_mcp_reply_render(const MdMcpReply *reply, bool *guarded);

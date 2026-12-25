@@ -266,7 +266,7 @@ static int handle_tools_call(MdMcpServer *s, const MdJsonRpcId *id,
             else if (id->type != MD_JSONRPC_ID_NONE) {
                 md_mcp_caller_refresh(&bound);
                 if (!tool_eligible(tool, &bound)) outcome.code = MD_MCP_DENIED;
-                else if (!md_mcp_reply_reserve(reply, &bound)) outcome.code = MD_MCP_BUSY;
+                else if (!md_mcp_reply_reserve(reply, &bound, tool->large_reply)) outcome.code = MD_MCP_BUSY;
                 else outcome = tool->contextual(&bound, arguments, tool->userdata);
             }
         }
