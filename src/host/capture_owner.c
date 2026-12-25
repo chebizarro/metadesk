@@ -19,6 +19,7 @@ struct HostCaptureOwner {
     pthread_mutex_t mu; /* snapshot readers vs. the lifecycle thread */
     CaptureSource source;
     uint64_t generation;
+    bool fenced;
 };
 
 static void advance_generation(HostCaptureOwner *owner) {
@@ -54,6 +55,14 @@ HostCaptureOwner *host_capture_owner_create(const MdCaptureConfig *config) {
 fail:
     host_capture_owner_destroy(owner);
     return NULL;
+}
+
+void host_capture_owner_fence(HostCaptureOwner *owner) {
+    if (!owner) return;
+    pthread_mutex_lock(&owner->mu);
+    owner->fenced = true;
+    advance_generation(owner);
+    pthread_mutex_unlock(&owner->mu);
 }
 
 void host_capture_owner_stop(HostCaptureOwner *owner) {
@@ -104,6 +113,10 @@ static bool cache_frame(HostCaptureOwner *owner, const MdFrame *frame,
     if (frame->buf_type != MD_BUF_CPU || !frame->data || !frame->data_size)
         return false;
     pthread_mutex_lock(&owner->mu);
+    if (owner->fenced) {
+        pthread_mutex_unlock(&owner->mu);
+        return false;
+    }
     CaptureSource *source = &owner->source;
     uint8_t *data = source->frame.data;
     if (frame->data_size > source->capacity) {
@@ -171,18 +184,28 @@ int host_capture_owner_arm(HostCaptureOwner *owner, uint32_t timeout_ms,
     return rc == HOST_CAPTURE_UNUSABLE_FRAME ? MD_CAPTURE_ERROR : rc;
 }
 
-bool host_capture_owner_cached(const HostCaptureOwner *owner, HostCaptureFrame *out) {
+bool host_capture_owner_cached(HostCaptureOwner *owner, HostCaptureFrame *out) {
     /* Owner thread only; snapshot readers never mutate the cache. */
-    if (!owner->source.valid || source_revoked(&owner->source)) return false;
-    *out = frame_view(owner);
-    return true;
+    pthread_mutex_lock(&owner->mu);
+    bool ok = !owner->fenced && owner->source.valid && !source_revoked(&owner->source);
+    if (ok) *out = frame_view(owner);
+    pthread_mutex_unlock(&owner->mu);
+    return ok;
+}
+
+bool host_capture_owner_available(HostCaptureOwner *owner) {
+    if (!owner) return false;
+    pthread_mutex_lock(&owner->mu);
+    bool available = !owner->fenced && owner->source.valid && !source_revoked(&owner->source);
+    pthread_mutex_unlock(&owner->mu);
+    return available;
 }
 
 bool host_capture_owner_snapshot(HostCaptureOwner *owner, uint64_t expected_generation,
                                  HostCaptureFrame *out) {
     bool ok = false;
     pthread_mutex_lock(&owner->mu);
-    if ((!expected_generation || owner->generation == expected_generation) &&
+    if (!owner->fenced && (!expected_generation || owner->generation == expected_generation) &&
         owner->source.valid && !source_revoked(&owner->source)) {
         HostCaptureFrame snapshot = frame_view(owner);
         uint8_t *data = malloc(snapshot.frame.data_size);

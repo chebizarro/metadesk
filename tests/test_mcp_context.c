@@ -269,25 +269,29 @@ static void test_dispatch_limits(void)
     MdMcpCaller caller = { .context = ctx, .provenance = MD_MCP_STDIO };
     for (unsigned i = 0; i < 16; ++i) {
         caller.connection = 1 + i / 4;
-        MD_CHECK(md_mcp_reply_reserve(&slots[i], &caller, false));
-        if (i == 3) MD_CHECK(!md_mcp_reply_reserve(&extra, &caller, false));
+        MD_CHECK(md_mcp_reply_reserve(&slots[i], &caller));
+        if (i == 3) MD_CHECK(!md_mcp_reply_reserve(&extra, &caller));
     }
     caller.connection = 5;
-    MD_CHECK(!md_mcp_reply_reserve(&extra, &caller, false));
+    MD_CHECK(!md_mcp_reply_reserve(&extra, &caller));
     md_mcp_reply_clear(&slots[0]);
-    MD_CHECK(md_mcp_reply_reserve(&extra, &caller, false));
+    MD_CHECK(md_mcp_reply_reserve(&extra, &caller));
     md_mcp_reply_clear(&extra);
     for (size_t i = 1; i < 16; ++i) md_mcp_reply_clear(&slots[i]);
     for (unsigned i = 0; i < 4; ++i) {
         caller.connection = i + 1;
-        MD_CHECK(md_mcp_reply_reserve(&slots[i], &caller, true));
+        slots[i].large_build = true;
+        MD_CHECK(md_mcp_reply_reserve(&slots[i], &caller));
     }
     caller.connection = 5;
-    MD_CHECK(!md_mcp_reply_reserve(&extra, &caller, true));
-    MD_CHECK(md_mcp_reply_reserve(&extra, &caller, false));
+    extra.large_build = true;
+    MD_CHECK(!md_mcp_reply_reserve(&extra, &caller));
+    extra.large_build = false;
+    MD_CHECK(md_mcp_reply_reserve(&extra, &caller));
     md_mcp_reply_clear(&extra);
     md_mcp_reply_clear(&slots[0]);
-    MD_CHECK(md_mcp_reply_reserve(&extra, &caller, true));
+    extra.large_build = true;
+    MD_CHECK(md_mcp_reply_reserve(&extra, &caller));
     md_mcp_reply_clear(&extra);
     for (unsigned i = 1; i < 4; ++i) md_mcp_reply_clear(&slots[i]);
     md_mcp_context_destroy(ctx);

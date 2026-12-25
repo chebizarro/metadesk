@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 
 sys.dont_write_bytecode = True
@@ -65,8 +66,12 @@ def run(binary):
     try:
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("NOSTR_", "GNOSTR_", "MD_"))}
-        result = subprocess.run([binary, "--inbox-reply-fixture", *(r.url for r in relays)],
-                                capture_output=True, text=True, env=env, timeout=45)
+        # The fixture's direct signer must not read or reuse desktop-local
+        # deny records from a developer's real or previously run host.
+        with tempfile.TemporaryDirectory(prefix="md-inbox-") as private:
+            env.update(HOME=private, XDG_STATE_HOME=os.path.join(private, "state"))
+            result = subprocess.run([binary, "--inbox-reply-fixture", *(r.url for r in relays)],
+                                    capture_output=True, text=True, env=env, timeout=45)
         sys.stdout.write(result.stdout)
         sys.stderr.write(result.stderr)
         assert "authenticated stranger reached admission and was denied" in result.stdout

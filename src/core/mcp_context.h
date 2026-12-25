@@ -39,6 +39,8 @@ typedef struct {
     uint32_t (*ready)(void *host);
     /* Ordered with contextual commits. A NULL owner selects the whole
      * context; a non-NULL lookup selects live owners whose grant was lost.
+     * Mirrors partial revocations for service-owned handles after lease
+     * retirement. Whole-host shutdown is owned by the host lifecycle.
      * Called with the context lock held: do not re-enter it. */
     void (*revoke)(void *host, MdMcpContext *ctx, const MdMcpCaller *owner,
                    uint32_t features, MdMcpLiveFeatures lookup, void *data);
@@ -72,7 +74,10 @@ typedef struct {
     /* Optional bounded snapshot, encoded by the transport outside dispatch. */
     void *payload;
     cJSON *(*metadata)(const void *payload);
-    bool (*payload_valid)(const void *payload); /* nonblocking delivery fence */
+    /* Optional nonblocking service-generation fence. When present, delivery
+     * rechecks current authority and this fence, not the original projection.
+     * The service must invalidate it at the ordered revocation boundary. */
+    bool (*payload_valid)(const void *payload);
     void (*free_payload)(void *payload);
 } MdMcpOutcome;
 
@@ -81,7 +86,7 @@ typedef struct {
     MdMcpOutcome outcome;
     MdMcpCaller caller;
     unsigned dispatch_slot;
-    bool large_build;
+    bool large_build; /* set before reserve for deferred large results */
 } MdMcpReply;
 
 #define MD_MCP_REPLY_MAX (8u * 1024 * 1024)
@@ -141,7 +146,7 @@ MdMcpBlob *md_mcp_lease_result(const MdMcpLease *lease, const char *state,
 
 /* Transport-only. Join the JSON-RPC envelope to the result outside dispatch;
  * recheck authorization after assembling, just before handing off bytes. */
-bool md_mcp_reply_reserve(MdMcpReply *reply, const MdMcpCaller *caller, bool large);
+bool md_mcp_reply_reserve(MdMcpReply *reply, const MdMcpCaller *caller);
 int md_mcp_reply_init(MdMcpReply *reply, const MdJsonRpcId *id,
                       MdMcpOutcome outcome, const MdMcpCaller *caller);
 char *md_mcp_reply_render(const MdMcpReply *reply, bool *guarded);

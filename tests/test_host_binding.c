@@ -13,9 +13,11 @@
 #define md_stream_send_progress test_send_progress
 #define md_a11y_create test_host_a11y_create
 #define md_mcp_bridge_run_supervised test_host_mcp_run
+#define md_mcp_bridge_create test_host_mcp_bridge_create
 #include "../src/host/main.c"
 #undef md_a11y_create
 #undef md_mcp_bridge_run_supervised
+#undef md_mcp_bridge_create
 #include "../src/host/capture_owner.c" /* share the fixture's md_capture_create */
 #undef main
 #undef md_nostr_send_session_reply
@@ -62,11 +64,20 @@ int test_set_quality(MdEncoder *e,uint32_t w,uint32_t h,uint32_t fps,uint32_t br
     return fail_quality ? -1 : md_encoder_set_quality(e,w,h,fps,br);
 }
 static bool fake_output_capture, fail_output_capture, consent_fixture;
+static bool cohost_fixture;
+#ifndef _WIN32
+static int capture_failure_fd = -1;
+static unsigned cohost_capture_creates;
+#endif
 static bool mcp_capture_failure_test, mcp_capture_attempted;
 static MdCaptureCtx *injected_capture; /* transferred to the owner by the next create */
 MdCaptureCtx *md_capture_create(const MdCaptureConfig *cfg);
 static int output_start(MdCaptureCtx *c) {
 #ifndef _WIN32
+    if (cohost_fixture) {
+        if (!c->config.no_interaction || !c->config.unattended) return MD_CAPTURE_INTERACTION_REQUIRED;
+        puts("fixture: locally armed without prompting");
+    }
     if (consent_fixture) {
         puts("fixture: awaiting synthetic consent");
         struct pollfd fd = {.fd = STDIN_FILENO, .events = POLLIN};
@@ -81,6 +92,16 @@ static int output_start(MdCaptureCtx *c) {
     return 0;
 }
 static int output_frame(MdCaptureCtx *c,MdFrame *f,uint32_t timeout) {
+#ifndef _WIN32
+    if (cohost_fixture && c->width) {
+        struct pollfd fd = { .fd = capture_failure_fd, .events = POLLIN };
+        int rc = poll(&fd, 1, (int)timeout);
+        if (rc <= 0) return MD_CAPTURE_IDLE;
+        /* A non-CPU native frame is unusable by the CPU capture owner. */
+        *f = (MdFrame){ .buf_type = MD_BUF_DMABUF };
+        return 0;
+    }
+#endif
     (void)timeout; static uint8_t pixels[64*64*4]; memset(pixels,123,sizeof(pixels));
     c->width=c->height=64;
     c->output_rect=(MdCaptureRect){c->config.output && !strcmp(c->config.output,"id:2") ? 640 : 0,0,640,360};
@@ -88,6 +109,14 @@ static int output_frame(MdCaptureCtx *c,MdFrame *f,uint32_t timeout) {
         .buf_type=MD_BUF_CPU,.format=MD_PIX_CAPTURE_BGRA}; return 0;
 }
 static void output_release(MdCaptureCtx *c,MdFrame *f) { (void)c; (void)f; }
+static void output_stop(MdCaptureCtx *c) {
+    if (cohost_fixture && c->active) puts("fixture: capture stopped");
+    c->active = false;
+}
+static void output_destroy(MdCaptureCtx *c) {
+    (void)c;
+    if (cohost_fixture) puts("fixture: capture destroyed");
+}
 MdCaptureCtx *test_capture_create(const MdCaptureConfig *cfg) {
     if (mcp_capture_failure_test) mcp_capture_attempted = true;
     if (injected_capture) {
@@ -98,12 +127,36 @@ MdCaptureCtx *test_capture_create(const MdCaptureConfig *cfg) {
     }
     if (!fake_output_capture) return md_capture_create(cfg);
     if (fail_output_capture) return NULL;
-    static const MdCaptureBackend b={.start=output_start,.get_frame=output_frame,.release_frame=output_release};
+#ifndef _WIN32
+    if (cohost_fixture && ++cohost_capture_creates != 1) abort();
+#endif
+    static const MdCaptureBackend b={.start=output_start,.get_frame=output_frame,
+        .release_frame=output_release,.stop=output_stop,.destroy=output_destroy};
     MdCaptureCtx *c=calloc(1,sizeof(*c)); MD_CHECK(c); c->vtable=&b; c->config=*cfg; return c;
 }
 static unsigned mcp_tree_reads;
 MdA11yCtx *md_a11y_create(void);
 int md_mcp_bridge_run_supervised(MdMcpBridge *bridge);
+
+MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *cfg);
+
+static MdMcpOutcome fixture_screenshot_scope(const MdMcpCaller *caller,
+                                             const cJSON *args, void *data) {
+    (void)args;
+    (void)data;
+    return (MdMcpOutcome){ .code = (caller->features & MD_FEATURE_SCREENSHOT)
+        ? MD_MCP_OK : MD_MCP_DENIED, .state = "fixture" };
+}
+
+MdMcpBridge *test_host_mcp_bridge_create(const MdMcpBridgeConfig *cfg) {
+    MdMcpBridge *bridge = md_mcp_bridge_create(cfg);
+    if (bridge && cohost_fixture && cfg->enabled_features) {
+        MdMcpTool tool = { .name = "fixture_screenshot_scope",
+            .contextual = fixture_screenshot_scope, .required_feature = MD_FEATURE_SCREENSHOT };
+        if (md_mcp_server_register_tool(md_mcp_bridge_get_server(bridge), &tool)) abort();
+    }
+    return bridge;
+}
 
 static int mcp_fixture_tree(MdA11yCtx *ctx, MdA11yNode **out) {
     (void)ctx;
@@ -117,7 +170,7 @@ static int mcp_fixture_tree(MdA11yCtx *ctx, MdA11yNode **out) {
 }
 
 MdA11yCtx *test_host_a11y_create(void) {
-    if (!mcp_capture_failure_test) return md_a11y_create();
+    if (!mcp_capture_failure_test && !cohost_fixture) return md_a11y_create();
     static const MdA11yBackend backend = { .get_tree = mcp_fixture_tree };
     MdA11yCtx *ctx = calloc(1, sizeof(*ctx));
     MD_CHECK(ctx);
@@ -157,11 +210,44 @@ static void test_mcp_capture_failure_keeps_a11y(void) {
     mcp_capture_failure_test = fake_output_capture = fail_output_capture = true;
     /* Drive the real bridge through a direct dispatch sink, without opening
      * a transport or touching the desktop's accessibility settings. */
+    HostServices services;
+    const MdCapabilityPolicy policy = { .enabled = MD_FEATURE_SCREENSHOT };
+    MD_CHECK(host_services_init(&services, &policy));
     MD_CHECK(host_run_mcp(false, false, 0, false, NULL, true, NULL,
-                          MD_MCP_TREE_FORMAT_JSON, &(MdMcpBridgeConfig){0},
-                          &(MdCapabilityPolicy){.enabled = MD_FEATURE_SCREENSHOT},
-                          NULL, 0, true, &(MdCaptureConfig){0}) == 0);
+                          MD_MCP_TREE_FORMAT_JSON, &(MdMcpBridgeConfig){0}, NULL, 0,
+                          true, &services, &(MdCaptureConfig){0}) == 0);
     mcp_capture_failure_test = fake_output_capture = fail_output_capture = false;
+}
+
+static void test_host_service_owners(void) {
+    HostServices services;
+    const MdCapabilityPolicy policy = { .enabled = MD_FEATURE_SCREENSHOT };
+    MD_CHECK(host_services_init(&services, &policy));
+    uint64_t generation = atomic_load(&services.generation);
+    HostOperationOwner viewer = { .kind = HOST_OWNER_VIEWER, .generation = generation,
+        .id.viewer = { .session = "binding", .peer = "caller" } };
+    HostOperationOwner http = { .kind = HOST_OWNER_HTTP, .generation = generation,
+        .id.http_peer = "caller" };
+    HostOperationOwner stdio = { .kind = HOST_OWNER_STDIO, .generation = generation,
+        .id.stdio_connection = 1 };
+    HostOperationOwner replacement = viewer;
+    strcpy(replacement.id.viewer.session, "successor");
+
+    MD_CHECK(host_services_pin_source(&services, true));
+    MD_CHECK(!host_services_pin_source(&services, false));
+    MD_CHECK(host_services_same_owner(&services, &viewer, &viewer));
+    MD_CHECK(host_services_same_owner(&services, &http, &http));
+    MD_CHECK(host_services_same_owner(&services, &stdio, &stdio));
+    MD_CHECK(!host_services_same_owner(&services, &viewer, &http));
+    MD_CHECK(!host_services_same_owner(&services, &viewer, &replacement));
+    replacement = stdio;
+    replacement.id.stdio_connection++;
+    MD_CHECK(!host_services_same_owner(&services, &stdio, &replacement));
+    host_services_fence(&services);
+    MD_CHECK(!host_services_same_owner(&services, &http, &http));
+    host_services_invalidate(&services);
+    MD_CHECK(atomic_load(&services.generation) != generation);
+    host_services_destroy(&services);
 }
 
 static bool fail_agent_create;
@@ -271,7 +357,7 @@ static void send_proof(Pair p, const MdSessionAccept *acc) {
                             (const uint8_t *)json, (uint32_t)strlen(json)) == 0);
     free(json);
 }
-static void ack(Pair p, uint32_t caps) {
+static void ack_features(Pair p, uint32_t caps, uint32_t features) {
     MdPacketHeader hdr;
     uint8_t *payload = NULL;
     MD_CHECK(md_stream_recv(p.peer, &hdr, &payload, 1000) == 0);
@@ -280,10 +366,15 @@ static void ack(Pair p, uint32_t caps) {
     memcpy(json, payload, hdr.payload_len); json[hdr.payload_len] = '\0';
     MdSessionAccept acc;
     MD_CHECK(md_session_accept_from_json(json, &acc) == 0);
-    MD_CHECK(acc.granted == caps && !acc.stream_token[0]);
+    MD_CHECK(acc.granted == caps && acc.features == features && !acc.stream_token[0]);
+    MD_CHECK((strstr(json, "\"features_v1\"") != NULL) == (features != 0));
     MD_CHECK(strcmp(acc.session_id, "negotiated-id") == 0);
     free(payload);
 }
+static void ack(Pair p, uint32_t caps) {
+    ack_features(p, caps, 0);
+}
+
 static void closed(Pair p) {
     MdPacketHeader hdr;
     uint8_t *payload = NULL;
@@ -974,18 +1065,46 @@ static void test_expiry_and_strict_json(void) {
 }
 /* Real private-relay policy -> negotiated token -> production stream gates.
  * Desktop boundaries above are instrumented; no GUI backend is started. */
-static void test_relay_grant(const char *url, uint32_t expected) {
+static cJSON *deny_call(const char *, const char *, const char *, int, const char *);
+
+static void test_relay_grant(const char *url, uint32_t expected, const char *manager_socket) {
     const char *urls[] = {url};
     MdNostrConfig cfg = {
         .sk_hex = "0000000000000000000000000000000000000000000000000000000000000001",
         .relay_urls = urls, .relay_count = 1,
     };
     const char *client = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
-    MdNostr *n = md_nostr_create(&cfg, NULL);
+    MdHostAccess access;
+    if (manager_socket) {
+        MD_CHECK(!md_host_access_init(&access));
+        md_host_access_set_features(&access, MD_FEATURE_SCREENSHOT);
+    }
+    MdNostrCallbacks callbacks = {.on_acl_winner = md_host_access_project, .acl_userdata = &access};
+    MdNostr *n = md_nostr_create(&cfg, manager_socket ? &callbacks : NULL);
     MD_CHECK(n);
     MdAllowlistEntry *entries = NULL;
     size_t count = 0;
     MD_CHECK(md_nostr_allowlist_snapshot(n, &entries, &count) == 0);
+    MdManagementIpc *ipc = NULL;
+    if (manager_socket) {
+        /* Exactly the same legacy membership and base grant as the preceding
+         * fixture, plus a separate private feature record. The base lookup
+         * still uses c7e38e2's p/metadesk-caps-only entry_grant logic. */
+        MD_CHECK(count == 1 && !strcmp(entries[0].pubkey_hex, client) &&
+            entries[0].features == MD_FEATURE_SCREENSHOT);
+        ipc = md_management_start(&access, n, NULL, manager_socket,
+            MD_HOST_ACCESS_CAPS, NULL, NULL);
+        MD_CHECK(ipc);
+        cJSON *j = deny_call(manager_socket, "access.set", client, MD_CAP_VIDEO,
+            "feature_vocabulary_required");
+        cJSON_Delete(j);
+        j = deny_call(manager_socket, "access.remove", client, -1, "feature_vocabulary_required");
+        cJSON_Delete(j);
+        free(entries);
+        entries = NULL;
+        MD_CHECK(!md_nostr_allowlist_snapshot(n, &entries, &count));
+        MD_CHECK(count == 1 && entries[0].features == MD_FEATURE_SCREENSHOT);
+    }
     free(entries);
     uint32_t granted = md_nostr_granted_capabilities(n, client, UINT32_MAX);
     MD_CHECK(granted == expected);
@@ -1021,7 +1140,7 @@ static void test_relay_grant(const char *url, uint32_t expected) {
         MD_CHECK(input_calls == moves && action_calls == actions);
         closed(p); destroy_pair(p);
     }
-    if (granted == MD_CAP_VIDEO) {
+    if (granted == MD_CAP_VIDEO && !manager_socket) {
         /* An acknowledged live edit on this same bridge must affect the next
          * production acceptance, without minting a reservation. */
         MD_CHECK(md_nostr_allowlist_add(n, client, "none") == 0);
@@ -1042,7 +1161,35 @@ static void test_relay_grant(const char *url, uint32_t expected) {
         MD_CHECK(host_accept_request(&request, n, "reloaded-session", false) < 0);
         MD_CHECK(negotiation.state == MD_SESSION_IDLE && !negotiation.stream_token[0]);
     }
+    if (manager_socket) {
+        const int64_t now = time(NULL);
+        const uint32_t bit = MD_FEATURE_SCREENSHOT;
+        MdSessionRequest req = {.capabilities = MD_CAP_VIDEO, .live_grants = true, .features = bit};
+        MD_CHECK(!md_session_request_prepare(&req, now, 30));
+        MD_CHECK(md_host_access_auto_features(&access, client, &req, MD_CAP_VIDEO, bit, now) ==
+            MD_HOST_ADMISSION_RESERVED);
+        md_session_init(&negotiation);
+        MD_CHECK(!md_session_accept(&negotiation, "negotiated-id", MD_CAP_VIDEO));
+        negotiation.features = bit;
+        MdSessionAccept acc;
+        MD_CHECK(md_host_access_prepare(&access, req.request_id, &negotiation, &acc, true));
+        char *proof = md_session_bind_to_json(&acc);
+        MD_CHECK(proof && md_host_access_bound(&access, req.request_id, &negotiation,
+            (const uint8_t *)proof, strlen(proof), true, UINT64_MAX));
+        free(proof);
+        MD_CHECK(md_host_access_grant_update(&access, req.request_id).grants.features == bit);
+        /* Stage a real same-version local deny, then reallow against the
+         * same relay winner before any worker reads the slot. */
+        MD_CHECK(md_nostr_local_revoke(n, client, NULL, NULL, NULL) == MD_LOCAL_DENY_OK);
+        MD_CHECK(!md_nostr_granted_capabilities(n, client, UINT32_MAX));
+        MD_CHECK(md_nostr_local_reallow(n, client) == MD_LOCAL_DENY_OK);
+        MD_CHECK(md_nostr_granted_capabilities(n, client, UINT32_MAX) == MD_CAP_VIDEO);
+        MdHostGrantUpdate ended = md_host_access_grant_update(&access, req.request_id);
+        MD_CHECK(ended.send_end && !ended.grants.granted && !ended.grants.features);
+        md_management_stop(ipc);
+    }
     md_nostr_destroy(n);
+    if (manager_socket) md_host_access_destroy(&access);
 }
 /* ── md-6ns: request correlation over a history-retaining private relay ──
  * Real host_handle_dm/host_accept_request/host_publish_session_accept and real
@@ -2286,7 +2433,8 @@ static void test_feature_state_flood(void) {
     Pair p = pair();
     MdSession s;
     MdSessionAccept a = reserve_features(&s, MD_CAP_VIDEO, MD_FEATURE_SCREENSHOT);
-    send_proof(p, &a); MD_CHECK(!md_stream_accept_binding(p.host, &s)); ack(p, MD_CAP_VIDEO);
+    send_proof(p, &a); MD_CHECK(!md_stream_accept_binding(p.host, &s));
+    ack_features(p, MD_CAP_VIDEO, MD_FEATURE_SCREENSHOT);
     HostCtx ctx = {.session = &s};
     MD_CHECK(!pthread_mutex_init(&ctx.client_mu, NULL));
     host_capture_sync_init(&ctx.sync, NULL, NULL, &ctx.client_mu, &ctx.video_seq_end, 64, 64, NULL);
@@ -2342,11 +2490,112 @@ static void test_feature_state_flood(void) {
     destroy_pair(p);
 }
 
+typedef struct { uint32_t caps, features; } FeaturePolicy;
+
+static uint32_t fixture_base_scope(const void *policy, const char *peer) {
+    (void)peer;
+    return ((const FeaturePolicy *)policy)->caps;
+}
+
+static uint32_t fixture_feature_scope(const void *policy, const char *peer) {
+    (void)peer;
+    return ((const FeaturePolicy *)policy)->features;
+}
+
+static void test_feature_projection(void) {
+    const char *peer = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const int64_t now = time(NULL);
+    const uint32_t bit = MD_FEATURE_SCREENSHOT;
+    MdHostAccess access;
+    MD_CHECK(!md_host_access_init(&access));
+    md_host_access_set_features(&access, bit);
+    FeaturePolicy scope = {MD_CAP_VIDEO, bit};
+    MdNostrAclView policy = {.version = 1, .loaded = true, .policy = &scope,
+        .grant = fixture_base_scope, .feature_grant = fixture_feature_scope};
+    md_host_access_project(&policy, &access);
+    for (unsigned stage = 0; stage < 3; stage++) {
+        /* Old viewer, feature reduction/regrant, then fresh feature session. */
+        MdSessionRequest req = {.capabilities = MD_CAP_VIDEO, .live_grants = true,
+            .features = stage ? bit : 0};
+        MD_CHECK(!md_session_request_prepare(&req, now, 30));
+        MD_CHECK(md_host_access_auto_features(&access, peer, &req, scope.caps,
+            scope.features & req.features, now) == MD_HOST_ADMISSION_RESERVED);
+        MdSession s;
+        md_session_init(&s);
+        MD_CHECK(!md_session_accept(&s, "negotiated-id", scope.caps));
+        s.features = req.features;
+        MdSessionAccept acc;
+        MD_CHECK(md_host_access_prepare(&access, req.request_id, &s, &acc, true));
+        MD_CHECK(acc.live_grants);
+        char *accept = md_session_accept_to_json(&acc);
+        MD_CHECK(accept && (strstr(accept, "\"features_v1\"") != NULL) == (stage != 0));
+        free(accept);
+        char *proof = md_session_bind_to_json(&acc);
+        MD_CHECK(proof && md_host_access_bound(&access, req.request_id, &s,
+            (const uint8_t *)proof, strlen(proof), true, UINT64_MAX));
+        free(proof);
+        MdHostGrantUpdate update = md_host_access_grant_update(&access, req.request_id);
+        MD_CHECK(update.grants.features == req.features);
+        if (stage == 1) {
+            /* Project successive winners before any worker observes the first. */
+            scope.features = 0;
+            policy.version++;
+            md_host_access_project(&policy, &access);
+            scope.features = bit;
+            policy.version++;
+            md_host_access_project(&policy, &access);
+            MdHostGrantUpdate reduced = md_host_access_grant_update(&access, req.request_id);
+            MD_CHECK(reduced.grants.revision > update.grants.revision &&
+                reduced.grants.granted == MD_CAP_VIDEO && !reduced.grants.features);
+        }
+        md_host_access_release(&access, req.request_id);
+    }
+    md_host_access_destroy(&access);
+}
+
+static void test_legacy_feature_stream(void) {
+    Pair p = pair();
+    MdSession s;
+    MdSessionAccept a = reserve(&s, MD_CAP_VIDEO);
+    send_proof(p, &a);
+    MD_CHECK(!md_stream_accept_binding(p.host, &s));
+    ack(p, MD_CAP_VIDEO);
+    HostCtx ctx = {.session = &s};
+    MD_CHECK(!pthread_mutex_init(&ctx.client_mu, NULL));
+    MD_CHECK(!host_start_writer(&ctx, p.host));
+    const MdFeatureFrame frame = {.feature = MD_WIRE_SCREENSHOT, .kind = MD_FEATURE_STATE,
+        .operation_id = 1, .body = (const uint8_t *)"{}", .body_len = 2};
+    pthread_mutex_lock(&ctx.client_mu);
+    MD_CHECK(!host_enqueue_feature(&ctx, &frame, ctx.control_epoch, MD_SEND_TERMINAL));
+    MD_CHECK(!ctx.writer.feature.count);
+    pthread_mutex_unlock(&ctx.client_mu);
+
+    uint8_t wire[MD_FEATURE_HEADER_SIZE + 2];
+    MdFeatureFrame start = frame;
+    start.kind = MD_FEATURE_START;
+    MD_CHECK(md_feature_encode(&start, wire, sizeof(wire)) == sizeof(wire));
+    const uint8_t types[] = {0x7f, MD_PKT_FEATURE};
+    for (size_t i = 0; i < sizeof(types); i++) {
+        MD_CHECK(!md_stream_send(p.peer, types[i], 0, wire, sizeof(wire)));
+        MdPacketHeader h;
+        uint8_t *body = NULL;
+        MD_CHECK(!md_stream_recv(p.host, &h, &body, 1000) && h.type == types[i]);
+        handle_client_packet(&ctx, &h, body);
+        free(body);
+        if (!i) MD_CHECK(md_stream_is_connected(p.host));
+    }
+    closed(p);
+    host_stop_writer(&ctx, p.host);
+    pthread_mutex_destroy(&ctx.client_mu);
+    destroy_pair(p);
+}
+
 static void test_feature_dispatch(void) {
     Pair p = pair();
     MdSession s;
     MdSessionAccept a = reserve_features(&s, MD_CAP_VIDEO, MD_FEATURE_SCREENSHOT);
-    send_proof(p, &a); MD_CHECK(!md_stream_accept_binding(p.host, &s)); ack(p, MD_CAP_VIDEO);
+    send_proof(p, &a); MD_CHECK(!md_stream_accept_binding(p.host, &s));
+    ack_features(p, MD_CAP_VIDEO, MD_FEATURE_SCREENSHOT);
     HostCtx ctx = {.session = &s};
     MD_CHECK(!pthread_mutex_init(&ctx.client_mu, NULL));
     MD_CHECK(!host_start_writer(&ctx, p.host));
@@ -2630,6 +2879,11 @@ static void test_slow_peer(uint16_t port, const char *pin, const char *token) {
 
 int main(int argc, char **argv) {
 #ifndef _WIN32
+    if (argc > 3 && !strcmp(argv[1], "--cohost-fixture")) {
+        cohost_fixture = fake_output_capture = true;
+        capture_failure_fd = atoi(argv[2]);
+        return md_host_main_not_run(argc - 2, argv + 2);
+    }
     if (argc > 2 && !strcmp(argv[1], "--consent-host-fixture")) {
         fake_output_capture = consent_fixture = true;
         return md_host_main_not_run(argc - 1, argv + 1);
@@ -2667,8 +2921,8 @@ int main(int argc, char **argv) {
         test_relay_projection(argv[2]);
         return md_test_report();
     }
-    if (argc == 4 && !strcmp(argv[1], "--grant-fixture")) {
-        test_relay_grant(argv[2], (uint32_t)strtoul(argv[3], NULL, 10));
+    if ((argc == 4 || argc == 5) && !strcmp(argv[1], "--grant-fixture")) {
+        test_relay_grant(argv[2], (uint32_t)strtoul(argv[3], NULL, 10), argc == 5 ? argv[4] : NULL);
         return md_test_report();
     }
     if (argc == 5 && !strcmp(argv[1], "--inbox-reply-fixture")) {
@@ -2686,11 +2940,14 @@ int main(int argc, char **argv) {
         test_relay_history(argv[2]);
         return md_test_report();
     }
+    test_host_service_owners();
     test_mcp_capture_failure_keeps_a11y();
     test_quality_admission_deadline();
     test_quality_rollback();
     test_encoder_epoch();
     test_feature_state_flood();
+    test_feature_projection();
+    test_legacy_feature_stream();
     test_feature_dispatch();
     test_quality_rebind();
     test_clipboard_dispatch();

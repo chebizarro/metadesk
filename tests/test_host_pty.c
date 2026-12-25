@@ -16,6 +16,7 @@
 #define SEC UINT64_C(1000000000)
 
 typedef struct {
+    HostServices services;
     HostPty *pty;
     int sockets[2];
     pthread_mutex_t mu;
@@ -128,13 +129,16 @@ static void init(Fake *f)
     MD_CHECK(pthread_mutex_init(&f->mu, NULL) == 0);
     MD_CHECK(md_cond_init_monotonic(&f->cv) == 0);
     atomic_store(&f->time, SEC);
-    f->pty = host_pty_create(&(HostPtyConfig){.changed = changed, .now_ns = now, .data = f});
+    static const MdCapabilityPolicy policy = {.enabled = MD_FEATURE_SHELL, .stdio = MD_FEATURE_SHELL};
+    MD_CHECK(host_services_init(&f->services, &policy));
+    host_pty_attach(&f->services, &(HostPtyConfig){.changed = changed, .now_ns = now, .data = f});
+    f->pty = f->services.pty.instance;
     MD_CHECK(f->pty && !host_pty_ready(f->pty));
 }
 
 static void clear(Fake *f)
 {
-    host_pty_destroy(f->pty);
+    host_services_destroy(&f->services);
     close(f->sockets[0]); close(f->sockets[1]);
     pthread_cond_destroy(&f->cv);
     pthread_mutex_destroy(&f->mu);
@@ -221,12 +225,19 @@ static void fixture_output(Fake *f, const char *data, unsigned total)
     WAIT(f, atomic_load(&f->drained) == total);
 }
 
+static uint32_t live_grants(const char *peer, uint32_t caps, void *data)
+{
+    return peer[0] == 'a' && caps == MD_CAP_AGENT ? atomic_load((atomic_uint *)data) : 0;
+}
+
 static void test_mcp(void)
 {
     Fake f = {0};
     init(&f);
+    atomic_uint live = MD_FEATURE_SHELL;
     MdMcpContextConfig cfg = {.enabled = MD_FEATURE_SHELL, .stdio = MD_FEATURE_SHELL,
-        .providers = &host_pty_mcp_providers, .provider_context = f.pty};
+        .providers = &host_pty_mcp_providers, .provider_context = f.pty,
+        .live_features = live_grants, .live_data = &live};
     MdMcpServer *s = md_mcp_server_create(&(MdMcpServerConfig){.contextual = &cfg, .write_fn = capture});
     MD_CHECK(s && !host_pty_register_tools(s, f.pty));
     md_test_mcp_handshake(s);
@@ -345,9 +356,20 @@ static void test_mcp(void)
     close(f.sockets[0]); close(f.sockets[1]);
     MD_CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, f.sockets) == 0);
     MD_CHECK(fcntl(f.sockets[0], F_SETFL, O_NONBLOCK) == 0);
-    opened = call(s, own, "open", "{}");
-    snprintf(target, sizeof(target), "{\"handle\":\"%s\"}", str(opened, "handle"));
-    check(opened, "state", "pending");
+    own.provenance = MD_MCP_LIVE_NIP98;
+    memset(own.pubkey, 'a', sizeof(own.pubkey) - 1);
+    const char *open_rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"metadesk_shell_open\",\"arguments\":{}}}";
+    MdMcpReply admission = {0};
+    MdMcpContext *ctx = md_mcp_server_context(s);
+    MD_CHECK(md_mcp_server_handle_caller(s, open_rpc, strlen(open_rpc), NULL, NULL, own, &admission) == 0);
+    /* The ACL projection changes, but this owner still has shell. The only
+     * copy of its newly admitted handle must remain deliverable. */
+    md_mcp_context_project(ctx, live_grants, &live);
+    MD_CHECK(md_mcp_reply_can_deliver(&admission));
+    MD_CHECK(strlen(admission.outcome.handle) == 32);
+    snprintf(target, sizeof(target), "{\"handle\":\"%s\"}", admission.outcome.handle);
+    md_mcp_reply_clear(&admission);
     WAIT(&f, atomic_load(&f.gen) != gen);
     uint64_t new_gen = atomic_load(&f.gen);
     notify(&f, gen, HOST_PTY_CLEANUP_FAILED, 0); /* stale notification */
@@ -359,8 +381,11 @@ static void test_mcp(void)
     MD_CHECK(md_mcp_server_handle_caller(s, rpc, strlen(rpc), NULL, NULL, own, &queued) == 0);
     MD_CHECK(queued.outcome.payload && md_mcp_reply_can_deliver(&queued));
     unsigned stop = atomic_load(&f.stop);
-    MdMcpContext *ctx = md_mcp_server_context(s);
-    md_mcp_context_invalidate(ctx, MD_FEATURE_SHELL);
+    atomic_store(&live, 0);
+    md_mcp_context_project(ctx, live_grants, &live);
+    check(call(s, own, "snapshot", target), "code", "denied");
+    atomic_store(&live, MD_FEATURE_SHELL);
+    md_mcp_context_project(ctx, live_grants, &live);
     MD_CHECK(!md_mcp_reply_can_deliver(&queued));
     md_mcp_reply_clear(&queued);
     check(call(s, own, "read", target), "code", "invalid_args");
@@ -553,10 +578,68 @@ static void test_limits(void)
     clear(&f);
 }
 
+static void test_cohost(void)
+{
+    Fake f = {0};
+    init(&f);
+    host_pty_attach(&f.services, NULL);
+    MD_CHECK(f.services.pty.instance == f.pty && host_pty_register(f.pty, &launcher, &f));
+    MdMcpContextConfig cfg = {.enabled = MD_FEATURE_SHELL, .stdio = MD_FEATURE_SHELL,
+        .providers = &host_pty_mcp_providers, .provider_context = f.services.pty.instance};
+    MdMcpServer *s = md_mcp_server_create(&(MdMcpServerConfig){.contextual = &cfg, .write_fn = capture});
+    MD_CHECK(s && !host_pty_register_tools(s, f.services.pty.instance));
+    md_test_mcp_handshake(s);
+    MdMcpCaller own = {.caps = MD_CAP_AGENT, .connection = 1, .provenance = MD_MCP_STDIO};
+    cJSON *meta = call(s, own, "open", "{}");
+    char target[80];
+    snprintf(target, sizeof(target), "{\"handle\":\"%s\"}", str(meta, "handle"));
+    check(meta, "state", "pending");
+    WAIT(&f, atomic_load(&f.gen) == 1);
+    notify(&f, 1, HOST_PTY_SPAWNED, 0);
+
+    MdFeatureOperations ops = {0};
+    Wire wire = {0};
+    MD_CHECK(viewer(&f, &ops, &wire, MD_FEATURE_START, 1, 0, 0, "{}") == MD_FEATURE_DISPATCH);
+    WAIT(&f, atomic_load(&f.gen) == 2);
+    MdMcpCaller third = own;
+    third.connection = 2;
+    check(call(s, third, "open", "{}"), "code", "busy"); /* one MCP + one viewer */
+
+    MdMcpReply queued = {0};
+    char rpc[256];
+    snprintf(rpc, sizeof(rpc), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"metadesk_shell_snapshot\",\"arguments\":%s}}", target);
+    MD_CHECK(md_mcp_server_handle_caller(s, rpc, strlen(rpc), NULL, NULL, own, &queued) == 0);
+    MD_CHECK(queued.outcome.payload && md_mcp_reply_can_deliver(&queued));
+    check(call(s, own, "close", target), "state", "pending");
+    /* The caller still has shell. W1.2's authority recheck alone would let
+     * the pre-close screen through; this checks the PTY payload fence. */
+    MD_CHECK(!md_mcp_reply_can_deliver(&queued));
+    md_mcp_reply_clear(&queued);
+    WAIT(&f, atomic_load(&f.stop) == 1);
+
+    md_mcp_server_fence(s);
+    host_services_fence(&f.services);
+    host_services_invalidate(&f.services);
+    MD_CHECK(!host_pty_ready(f.pty));
+    md_mcp_context_stop(md_mcp_server_context(s));
+    host_services_wake(&f.services);
+    host_services_stop(&f.services);
+    MD_CHECK(!host_pty_ready(f.pty));
+    WAIT(&f, atomic_load(&f.stop) == 2);
+    notify(&f, 1, HOST_PTY_EXITED, 0);
+    notify(&f, 1, HOST_PTY_CLEANED, 0);
+    notify(&f, 2, HOST_PTY_CLEANED, 0);
+    md_feature_operations_clear(&ops);
+    md_mcp_server_destroy(s);
+    clear(&f);
+}
+
 int main(void)
 {
     test_mcp();
     test_stream();
     test_limits();
+    test_cohost();
     return md_test_report();
 }

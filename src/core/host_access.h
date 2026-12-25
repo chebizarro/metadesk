@@ -50,7 +50,7 @@ typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t changed;
     MdHostAccessSnapshot view;
-    bool stopped;
+    bool stopped, stop_notified;
     bool active_taken;
     int64_t startup_until; /* armed only on a taken, still-fresh reservation */
     MdHostRequest successor;
@@ -73,6 +73,8 @@ void md_host_access_set_features(MdHostAccess *a, uint32_t features);
 void md_host_access_lifecycle(MdHostAccess *a, bool managed, const char *state);
 void md_host_access_desktop(MdHostAccess *a, MdDesktopAccessStatus status);
 void md_host_access_destroy(MdHostAccess *a);
+/* Fence new work without waking watchers; stop completes the wake phase. */
+void md_host_access_fence(MdHostAccess *a);
 void md_host_access_stop(MdHostAccess *a);
 /* Notification hooks ONLY signal nonblocking wake handles. Called under mu;
  * never reenter the state machine or do I/O that can block. Unwatch joins any

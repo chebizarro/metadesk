@@ -13,7 +13,8 @@
  *   6. Clean shutdown on SIGINT/SIGTERM
  */
 #include "md_host_version.h"
-#include "capture_owner.h"
+#include "host_services.h"
+#include "instance_lock.h"
 #ifdef MD_HAVE_PORTAL_INPUT
 #include "portal_session.h"
 #endif
@@ -56,6 +57,10 @@
 #include <signal.h>
 #include <time.h>
 #include <unistd.h>
+#include <fcntl.h>
+#ifdef _WIN32
+#include <io.h>
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <go.h>
@@ -89,7 +94,7 @@ typedef struct {
     MdStream *stream; /* writer may own a terminal-only stream, not published to producers */
     pthread_cond_t ready;
     pthread_t thread;
-    bool started, awaiting_idr;
+    bool started, awaiting_idr, close_pending;
 } HostWriter;
 
 typedef struct {
@@ -114,7 +119,7 @@ typedef struct {
     HostWriter    writer;       /* owned/joined by the serve loop */
     MdFeatureOperations feature_ops; /* protected by client_mu */
 #ifdef HAVE_HOST_PTY
-    HostPty *pty;
+    HostServices *services; /* borrowed; owns the PTY across both transports */
 #endif
     MdAgent      *agent;
     MdInput      *input;        /* raw human input injection (MD_PKT_INPUT) */
@@ -122,11 +127,13 @@ typedef struct {
     MdPortalSession *portal_session; /* borrowed from input, which outlives the encoder */
 #endif
     MdNostr      *nostr;
+    HostMcpAcl   *mcp_acl; /* fixed before creating the stream Nostr bridge */
     MdSession    *session;
     bool input_edges;            /* negotiated per session, host thread only */
     atomic_bool input_release_failed;
     MdHostAccess *access;
     bool attended;
+    bool source_pinned;
     uint32_t supported_caps;
     uint32_t approved_caps, approved_features;
     MdHostGrantSource grant_source;
@@ -212,7 +219,7 @@ static void host_enqueue(HostCtx *ctx, uint8_t type, uint32_t required_caps,
     HostWriter *w = &ctx->writer;
     bool video = type == MD_PKT_VIDEO_FRAME;
     uint32_t epoch = video ? (uint32_t)(tag >> 32) : ctx->control_epoch;
-    if (type == MD_PKT_FEATURE || !w->started || !host_send_permitted(ctx, required_caps, epoch)) return;
+    if (type == MD_PKT_FEATURE || !w->started || w->close_pending || !host_send_permitted(ctx, required_caps, epoch)) return;
     if (video && ctx->output_geometry_floor &&
         (int32_t)((uint32_t)tag - ctx->output_geometry_floor) < 0) return;
     if (len > MD_STREAM_MAX_PAYLOAD || (len && !data)) goto fail;
@@ -237,9 +244,9 @@ static void host_enqueue(HostCtx *ctx, uint8_t type, uint32_t required_caps,
     pthread_cond_signal(&w->ready);
     return;
 fail:
-    /* Shutdown is nonblocking and wakes both I/O owners; only the serve
-     * loop joins them and destroys the transport. */
-    md_stream_close(ctx->client);
+    /* The writer owns the stream until joined. Wake it to close outside client_mu. */
+    w->close_pending = true;
+    pthread_cond_signal(&w->ready);
 }
 
 static void host_enqueue_control(HostCtx *ctx, uint8_t type, uint32_t caps,
@@ -265,7 +272,7 @@ static void host_pty_changed(void *data) {
 
 /* client_mu held; retire stream IDs as well as terminating their processes. */
 static void host_pty_revoke_binding(HostCtx *ctx) {
-    host_pty_stream_revoke(ctx->pty, ctx->control_epoch);
+    host_pty_stream_revoke(ctx->services->pty.instance, ctx->control_epoch);
     for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i) {
         MdFeatureOperation *op = &ctx->feature_ops.active[i];
         if (op->id && op->feature == MD_WIRE_SHELL) {
@@ -282,7 +289,7 @@ static void *host_write_packets(void *arg) {
     pthread_mutex_lock(&ctx->client_mu);
     MdStream *client = w->stream;
     uint64_t sent_revision = 0;
-    while (w->started && md_stream_is_connected(client)) {
+    while (w->started && !w->close_pending && host_running() && md_stream_is_connected(client)) {
         MdHostGrantUpdate update = host_grant_update(ctx);
 #ifdef HAVE_HOST_PTY
         if (!(update.grants.features & MD_FEATURE_SHELL)) host_pty_revoke_binding(ctx);
@@ -312,7 +319,7 @@ static void *host_write_packets(void *arg) {
             md_feature_queue_prune(&w->feature, update.grants.features, ctx->control_epoch);
 #ifdef HAVE_HOST_PTY
             if (update.grants.features & MD_FEATURE_SHELL)
-                host_pty_stream_pump(ctx->pty, ctx->control_epoch, &ctx->feature_ops, host_pty_send, ctx);
+                host_pty_stream_pump(ctx->services->pty.instance, ctx->control_epoch, &ctx->feature_ops, host_pty_send, ctx);
 #endif
             if (!md_feature_queue_take(&w->feature, w->video.count != 0, &w->files,
                                       md_monotonic_ns(), &pkt, &ready_ns)) {
@@ -349,7 +356,9 @@ static void *host_write_packets(void *arg) {
         pthread_mutex_lock(&ctx->client_mu);
         if (pkt.type == MD_PKT_VIDEO_FRAME) ctx->frames_sent++;
     }
+    bool close_pending = w->close_pending;
     pthread_mutex_unlock(&ctx->client_mu);
+    if (close_pending) md_stream_close(client);
     return NULL;
 }
 
@@ -369,6 +378,7 @@ static int host_start_writer(HostCtx *ctx, MdStream *client) {
         return -1;
     }
     w->stream = client;
+    w->close_pending = false;
     ctx->client = update.grants.granted ? client : NULL;
     ctx->pkt_seq = ctx->video_seq_end = 0;
     host_capture_sync_reset_sequence(&ctx->sync);
@@ -406,6 +416,7 @@ static void host_stop_writer(HostCtx *ctx, MdStream *client) {
         w->started = false;
         pthread_cond_signal(&w->ready);
     }
+    md_feature_operations_clear(&ctx->feature_ops);
     pthread_mutex_unlock(&ctx->client_mu);
     md_stream_close(client);
     if (join) {
@@ -415,7 +426,6 @@ static void host_stop_writer(HostCtx *ctx, MdStream *client) {
         md_send_queue_clear(&w->feature);
         pthread_cond_destroy(&w->ready);
     }
-    md_feature_operations_clear(&ctx->feature_ops);
 }
 
 static uint64_t host_frame_tag(uint32_t epoch,uint64_t geometry) {
@@ -444,8 +454,20 @@ static void on_encoded(const MdEncodedPacket *pkt, void *userdata) {
 
 /* ── Nostr callbacks for session negotiation ──────────────── */
 
+static void host_acl_project(const MdNostrAclView *view, void *data) {
+    HostCtx *ctx = data;
+    host_mcp_acl_project(view, ctx->mcp_acl);
+    md_host_access_project(view, ctx->access);
+}
+
+static void host_acl_readiness(bool loaded, void *data) {
+    HostCtx *ctx = data;
+    host_mcp_acl_readiness(loaded, ctx->mcp_acl);
+}
+
 static void host_owner_revoked(void *data) {
     HostCtx *ctx = data;
+    host_mcp_acl_project(NULL, ctx->mcp_acl);
     g_running = 0;
     md_host_access_stop(ctx->access);
     if (ctx->session_req_ch) go_channel_close(ctx->session_req_ch);
@@ -728,6 +750,7 @@ typedef struct {
 static void host_quality_failed(HostCtx *ctx,const MdQuality *q,uint64_t revision,uint32_t epoch) {
     pthread_mutex_lock(&ctx->client_mu);
     bool current=ctx->control_epoch==epoch && ctx->quality_revision==revision;
+    bool terminal = false;
     if (current && ctx->applied_quality.fps &&
         ((ctx->applied_quality_epoch==epoch && memcmp(q,&ctx->applied_quality,sizeof(*q))) || ctx->quality_pending)) {
         bool admission=ctx->quality_pending;
@@ -745,11 +768,12 @@ static void host_quality_failed(HostCtx *ctx,const MdQuality *q,uint64_t revisio
         }
         atomic_store(&ctx->initial_frame_requested,true);
     } else if (current) {
-        fprintf(stderr,"host: capture/encoder cannot honor negotiated quality; refusing video session\n");
+        terminal = true;
         atomic_store(&ctx->capture_failed,true);
     }
     if (current && ctx->quality_pending) { ctx->quality_pending=false; pthread_cond_broadcast(&ctx->capture_control_cv); }
     pthread_mutex_unlock(&ctx->client_mu);
+    if (terminal) fprintf(stderr, "host: capture/encoder cannot honor negotiated quality; refusing video session\n");
 }
 static void host_encode_frame(CaptureThread *ct, const HostCaptureFrame *captured,
                               bool has_client, bool force) {
@@ -795,17 +819,21 @@ static void host_encode_frame(CaptureThread *ct, const HostCaptureFrame *capture
     if (!has_client) return;
     ctx->last_quality_frame_ns = start_ns;
     pthread_mutex_lock(&ctx->client_mu);
-    if (ctx->client && ctx->quality_state_pending && ctx->quality_revision==revision && ctx->control_epoch==epoch) {
+    bool report_quality = ctx->client && ctx->quality_state_pending &&
+        ctx->quality_revision==revision && ctx->control_epoch==epoch;
+    if (report_quality) {
         char *json = md_quality_control(&q);
         if (json) {
             host_enqueue_control(ctx, MD_PKT_SESSION_STATE, MD_CAP_VIDEO, json, strlen(json));
             free(json);
         }
         ctx->quality_state_pending = false;
+    }
+    pthread_mutex_unlock(&ctx->client_mu);
+    if (report_quality) {
         fprintf(stderr, "host: quality applied cap=%ux%u bitrate=%u fps=%u frame=%ux%u\n",
             q.max_width, q.max_height, q.bitrate, q.fps, frame->width, frame->height);
     }
-    pthread_mutex_unlock(&ctx->client_mu);
     int ret = md_encoder_submit_tagged(ct->encoder, frame->data,
         /* Native sequence gaps are not codec time: FPS follows paced submits.
          * The opaque tag still identifies this captured frame's geometry. */
@@ -831,7 +859,7 @@ static void host_switch_output(CaptureThread *ct) {
     HostCtx *ctx=ct->host; char id[32]; uint64_t epoch, revision;
     MdQuality quality;
     pthread_mutex_lock(&ctx->client_mu);
-    if (!ctx->output_pending || (ctx->client && !host_policy_permit(ctx, MD_CAP_MONITOR))) {
+    if (ctx->source_pinned || !ctx->output_pending || (ctx->client && !host_policy_permit(ctx, MD_CAP_MONITOR))) {
         pthread_mutex_unlock(&ctx->client_mu);
         return;
     }
@@ -901,6 +929,7 @@ static void *capture_thread_func(void *arg) {
         pthread_mutex_unlock(&ctx->client_mu);
         HostCaptureFrame frame;
         int capture_result = host_capture_owner_acquire(owner, HOST_CAPTURE_FRAME_WAIT_MS, &frame);
+        if (atomic_load(&ctx->capture_stopping) || !host_running()) break;
         if (capture_result == HOST_CAPTURE_REVOKED || capture_result == HOST_CAPTURE_UNUSABLE_FRAME) {
             fprintf(stderr, "%s\n", capture_result == HOST_CAPTURE_REVOKED
                 ? "host: paired portal session revoked; ending capture and input"
@@ -909,7 +938,7 @@ static void *capture_thread_func(void *arg) {
             break;
         }
         MdCaptureRecovery recovery = md_capture_watchdog_step(&watchdog,
-            capture_result, has_client || negotiating_quality, md_stream_now_ms(),
+            capture_result, has_client || negotiating_quality || ctx->source_pinned, md_stream_now_ms(),
             HOST_CAPTURE_STALL_MS, HOST_CAPTURE_MAX_RESTARTS);
         if (capture_result != 0) {
             pthread_mutex_lock(&ctx->client_mu);
@@ -920,7 +949,10 @@ static void *capture_thread_func(void *arg) {
                 if (has_client && atomic_exchange(&ctx->initial_frame_requested, false))
                     host_encode_frame(ct, &frame, true, true);
             }
-            if (!host_capture_owner_recover(owner, recovery, HOST_CAPTURE_STALL_MS, watchdog.restarts)) {
+            /* A locally armed capability source may only be rearmed locally.
+             * Keep the recovery watchdog, but never reopen a consent flow. */
+            if ((ctx->source_pinned && recovery != MD_CAPTURE_RECOVERY_NONE) ||
+                !host_capture_owner_recover(owner, recovery, HOST_CAPTURE_STALL_MS, watchdog.restarts)) {
                 atomic_store(&ctx->capture_failed, true);
                 break;
             }
@@ -932,10 +964,12 @@ static void *capture_thread_func(void *arg) {
         bool force = has_client && atomic_exchange(&ctx->initial_frame_requested, false);
         host_encode_frame(ct, &frame, has_client, force);
     }
+    if (atomic_load(&ctx->capture_failed)) host_capture_owner_fence(owner);
     pthread_mutex_lock(&ctx->client_mu);
     ctx->output_pending=false; ctx->quality_pending=false;
     pthread_cond_broadcast(&ctx->capture_control_cv);
     pthread_mutex_unlock(&ctx->client_mu);
+    if (ctx->session_req_ch) go_channel_try_send(ctx->session_req_ch, (void *)(uintptr_t)1);
     return NULL;
 }
 
@@ -1094,6 +1128,7 @@ static int host_publish_session_accept(HostCtx *ctx, MdAccountBinding *owner) {
         ctx->outputs=inventory;
     }
     acc.outputs=ctx->outputs;
+    acc.outputs.switch_supported &= !ctx->source_pinned;
     acc.outputs.switch_supported &= (ctx->session->capabilities & MD_CAP_MONITOR)!=0;
     acc.outputs_present=ctx->capture_required;
     bool selected_ok = !ctx->pending_req.output[0] || !strcmp(ctx->pending_req.output, ctx->outputs.selected);
@@ -1248,6 +1283,9 @@ static void *host_watch_connection_policy(void *data) {
     uint64_t revision = 0;
     while (md_host_access_wait_grants(ctx->access, ctx->pending_req.request_id, revision,
                                       &ctx->policy_wait_done, &update)) {
+        /* The serve loop drains an explicit shutdown after capture. An
+         * independent role/grant revocation must still close immediately. */
+        if (atomic_load(&ctx->capture_stopping)) break;
         if (!(update.grants.granted & MD_CAP_INPUT)) host_release_input(ctx);
         if (!update.grants.granted && !update.send_end) md_stream_close(ctx->policy_stream);
         pthread_mutex_lock(&ctx->client_mu);
@@ -1322,7 +1360,7 @@ static bool host_enqueue_feature(HostCtx *ctx, const MdFeatureFrame *frame, uint
                                  MdFeatureSendClass send_class) {
     HostWriter *w = &ctx->writer;
     uint32_t bit = md_feature_grant(frame->feature);
-    if (!w->started || !ctx->client || epoch != ctx->control_epoch || !host_running() ||
+    if (!w->started || w->close_pending || !ctx->client || epoch != ctx->control_epoch || !host_running() ||
         !(ctx->session->features & host_grant_update(ctx).grants.features & bit) ||
         !md_feature_queue_push(&w->feature, frame, MD_FEATURE_HOST, epoch,
                                send_class, md_monotonic_ns()))
@@ -1341,7 +1379,7 @@ static bool host_pty_send(void *data, const MdFeatureFrame *frame, MdFeatureSend
 
 static void host_handle_pty(HostCtx *ctx, const MdFeatureFrame *f, MdFeatureOperation *op,
                             const cJSON *json, MdFeatureAdmission admission) {
-    host_pty_stream_receive(ctx->pty, ctx->control_epoch, ctx->pending_client_pk,
+    host_pty_stream_receive(ctx->services->pty.instance, ctx->control_epoch, ctx->pending_client_pk,
         f, op, json, admission, host_pty_send, ctx);
 }
 #endif
@@ -1435,9 +1473,9 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
             bool known=false;
             for (size_t i=0;allowed && i<ctx->outputs.count;i++)
                 if (!strcmp(output->valuestring,ctx->outputs.items[i].id)) known=true;
-            if (!allowed) md_stream_close(ctx->client);
             if (!allowed || !host_policy_permit(ctx, MD_CAP_MONITOR)) {
                 pthread_mutex_unlock(&ctx->client_mu);
+                if (!allowed) md_stream_close(ctx->client);
                 cJSON_Delete(root);
                 break;
             }
@@ -1682,6 +1720,7 @@ static void usage(const char *argv0) {
     fprintf(stderr, "  --mcp-allow-npub NPUB  MCP HTTP authorized signer (repeatable)\n");
     fprintf(stderr, "  --mcp-allow-file PATH  MCP HTTP npub allowlist (one per line)\n");
     fprintf(stderr, "  --attended           Enable bounded local approval of unlisted clients\n");
+    fprintf(stderr, "  --with-stream        Serve the viewer alongside one MCP transport\n");
     fprintf(stderr, "  --managed            Session-supervised, no consent UI; provision account first\n");
     fprintf(stderr, "  --no-enable-accessibility  Detect only; never change desktop accessibility\n");
     fprintf(stderr, "  --management-socket PATH  Private same-user management endpoint\n");
@@ -1784,17 +1823,92 @@ static int host_check_fips_daemon(const char *socket_path, uint32_t timeout_ms) 
 
 /* ── MCP lifecycle ───────────────────────────────────────────── */
 
+static uint32_t host_mcp_ready(void *data) {
+    HostServices *services = data;
+    if (atomic_load(&services->fenced)) return 0;
+    uint32_t ready = host_capture_owner_available(services->capture) ? MD_FEATURE_SCREENSHOT : 0;
+#ifdef HAVE_HOST_PTY
+    if (host_pty_ready(services->pty.instance)) ready |= MD_FEATURE_SHELL;
+#endif
+    return ready;
+}
+
+#ifdef HAVE_HOST_PTY
+static void host_mcp_revoke(void *data, MdMcpContext *ctx, const MdMcpCaller *owner,
+                            uint32_t features, MdMcpLiveFeatures lookup, void *lookup_data) {
+    HostServices *services = data;
+    host_pty_mcp_providers.revoke(services->pty.instance, ctx, owner, features, lookup, lookup_data);
+}
+#endif
+
+static void host_mcp_configure_services(MdMcpBridgeConfig *config, HostServices *services,
+                                        HostMcpAcl *acl) {
+    static const MdMcpHostProviders providers = {
+        .ready = host_mcp_ready,
+#ifdef HAVE_HOST_PTY
+        .revoke = host_mcp_revoke,
+#endif
+    };
+    config->host_services = services;
+    config->host_providers = &providers;
+    config->host_provider_context = services;
+    config->enabled_features = services->policy->enabled;
+    config->stdio_features = services->policy->stdio;
+    if (acl) {
+        config->http_nip98_grant = host_mcp_acl_grant;
+        config->http_nip98_grant_userdata = acl;
+        config->http_nip98_grant_watch = host_mcp_acl_watch;
+        config->http_live_features = host_mcp_acl_features;
+    }
+}
+
+static void host_mcp_register_services(MdMcpBridge *bridge, HostServices *services) {
+#ifdef HAVE_HOST_PTY
+    if (services->pty.instance &&
+        host_pty_register_tools(md_mcp_bridge_get_server(bridge), services->pty.instance)) {
+        /* No partial MCP registration. A co-host can still offer PTY to the viewer. */
+        fprintf(stderr, "host[mcp]: terminal tools unavailable\n");
+    }
+#else
+    (void)bridge;
+    (void)services;
+#endif
+}
+
+typedef struct {
+    HostServices *services;
+    HostMcpCapture capture;
+    pthread_mutex_t mu;
+} HostMcpStandalone;
+
+static void host_mcp_stop_services(MdMcpServer *server, void *userdata) {
+    HostMcpStandalone *mcp = userdata;
+    HostServices *s = mcp->services;
+    pthread_mutex_lock(&mcp->mu);
+    if (!atomic_load(&s->fenced)) {
+        md_mcp_server_fence(server);
+        host_services_fence(s);
+        host_services_invalidate(s);
+        md_mcp_context_stop(md_mcp_server_context(server));
+        host_services_wake(s);
+        host_services_stop(s);
+        host_mcp_capture_stop(&mcp->capture);
+    }
+    pthread_mutex_unlock(&mcp->mu);
+}
+
 static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
                         bool auto_accessibility,
                         const char *bind_addr, bool no_input,
                         const MdInputConfig *input_options,
                         MdMcpTreeFormat tree_format,
                         const MdMcpBridgeConfig *http_auth,
-                        const MdCapabilityPolicy *policy,
                         const char *const *acl_relays, int acl_relay_count,
-                        bool capture_allowed,
+                        bool capture_allowed, HostServices *services,
                         const MdCaptureConfig *capture_config) {
     int rc = 1;
+    HostMcpStandalone mcp = { .services = services };
+    if (pthread_mutex_init(&mcp.mu, NULL) != 0) return 1;
     MdDesktopAccess desktop;
     md_desktop_access_init(&desktop, auto_accessibility);
     if (stdio_mode) md_desktop_access_update(&desktop, MD_CAP_AGENT);
@@ -1802,9 +1916,8 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     MdInput *input = NULL;
     MdMcpBridge *bridge = NULL;
     HostMcpAcl *acl = NULL;
-    HostMcpCapture capture = {0};
 #ifdef HAVE_HOST_PTY
-    HostPty *pty = policy->enabled & MD_FEATURE_SHELL ? host_pty_create(NULL) : NULL;
+    host_pty_attach(services, NULL);
 #endif
     if (!md_a11y_is_connected(a11y)) {
         fprintf(stderr, "host[mcp]: accessibility backend unavailable\n");
@@ -1824,7 +1937,8 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     }
     /* Local startup only, before any transport can admit a caller. Capture
      * is optional: failure never changes accessibility or input status. */
-    int capture_status = host_mcp_capture_arm(&capture, capture_allowed, policy->enabled,
+    int capture_status = host_mcp_capture_arm(&mcp.capture, &services->capture, capture_allowed,
+                                               services->policy->enabled,
                                                capture_config);
     if (capture_status == MD_CAPTURE_INTERACTION_REQUIRED)
         fprintf(stderr, "host[mcp]: capture needs_interaction; screenshot unavailable\n");
@@ -1833,7 +1947,8 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
 
     MdMcpBridgeConfig cfg = {
         .a11y = a11y,
-        .host_services = capture.owner, /* Borrowed for snapshot access only. */
+        .before_supervised_stop = host_mcp_stop_services,
+        .supervised_stop_userdata = &mcp,
         .input = input,
         .tree_format = tree_format,
         .desktop_access = desktop.status,
@@ -1849,50 +1964,34 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         .http_allow_npubs = http_auth->http_allow_npubs,
         .http_allow_npub_count = http_auth->http_allow_npub_count,
         .http_allow_file = http_auth->http_allow_file,
-        .enabled_features = policy->enabled,
-        .stdio_features = policy->stdio,
-#ifdef HAVE_HOST_PTY
-        .host_providers = &host_pty_mcp_providers,
-        .host_provider_context = pty,
-#endif
     };
     /* Optional live NIP-98 source; outlives the bridge's HTTP handlers. */
     if (acl_relays) {
         acl = host_mcp_acl_start(acl_relays, acl_relay_count);
         if (!acl) goto cleanup;
-        cfg.http_nip98_grant = host_mcp_acl_grant;
-        cfg.http_nip98_grant_userdata = acl;
-        cfg.http_nip98_grant_watch = host_mcp_acl_watch;
-        cfg.http_live_features = host_mcp_acl_features;
     }
+    host_mcp_configure_services(&cfg, services, acl);
     bridge = md_mcp_bridge_create(&cfg);
     if (!bridge) {
         fprintf(stderr, "host[mcp]: failed to create MCP bridge\n");
         goto cleanup;
     }
 
-#ifdef HAVE_HOST_PTY
-    if (pty && host_pty_register_tools(md_mcp_bridge_get_server(bridge), pty)) {
-        fprintf(stderr, "host[mcp]: terminal tools unavailable\n");
-        host_pty_stop(pty);
-    }
-#endif
+    host_mcp_register_services(bridge, services);
     host_mcp_acl_set_context(acl, md_mcp_server_context(md_mcp_bridge_get_server(bridge)));
     fprintf(stderr, "host[mcp]: serving on %s\n", stdio_mode ? "stdio" : "HTTP");
     rc = md_mcp_bridge_run_supervised(bridge) < 0 ? 1 : 0;
 
 cleanup:
+    md_mcp_bridge_fence(bridge);
+    host_mcp_stop_services(md_mcp_bridge_get_server(bridge), &mcp);
+    pthread_mutex_destroy(&mcp.mu);
     md_mcp_bridge_shutdown(bridge);
-    md_mcp_server_quiesce(md_mcp_bridge_get_server(bridge));
     host_mcp_acl_set_context(acl, NULL);
-    host_mcp_capture_stop(&capture);
     md_mcp_bridge_destroy(bridge);
-#ifdef HAVE_HOST_PTY
-    host_pty_destroy(pty);
-#endif
-    host_capture_owner_destroy(capture.owner);
-    md_desktop_access_update(&desktop, 0);
     host_mcp_acl_stop(acl);
+    host_services_destroy(services);
+    md_desktop_access_update(&desktop, 0);
     if (input) md_input_destroy(input);
     if (a11y) md_a11y_destroy(a11y);
     return rc;
@@ -1912,6 +2011,7 @@ static int host_accept_request(HostCtx *ctx, MdNostr *nostr,
         ctx->pending_client_pk, ctx->pending_req.capabilities);
     if (ctx->access && (!md_host_access_valid(ctx->access, ctx->pending_req.request_id) ||
         (int64_t)time(NULL) >= host_answer_until(ctx))) return -1;
+    granted &= ctx->source_pinned ? ~MD_CAP_MONITOR : UINT32_MAX;
     if (ctx->pending_req.output[0]) {
         if (!(granted & MD_CAP_MONITOR)) return -1;
         MdCaptureOutputs outputs;
@@ -2082,7 +2182,75 @@ static void host_management_wake(void *data) {
     if (ctx->session_req_ch) go_channel_try_send(ctx->session_req_ch, (void *)(uintptr_t)1);
 }
 
-static int host_run(int argc, char **argv) {
+/* Keep the protocol pipe private even from libraries and child processes
+ * that write to fd 1. Do this before desktop, signer or relay startup. */
+static int host_reserve_stdio(void) {
+#ifdef _WIN32
+    int out = _dup(STDOUT_FILENO);
+    if (out < 0) return -1;
+    if (!SetHandleInformation((HANDLE)_get_osfhandle(out), HANDLE_FLAG_INHERIT, 0) ||
+        _dup2(STDERR_FILENO, STDOUT_FILENO) < 0) {
+        _close(out);
+        return -1;
+    }
+    if (!SetStdHandle(STD_OUTPUT_HANDLE, (HANDLE)_get_osfhandle(STDOUT_FILENO))) {
+        _close(out);
+        return -1;
+    }
+#else
+    int out = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+    if (out < 0) return -1;
+    if (dup2(STDERR_FILENO, STDOUT_FILENO) < 0) {
+        close(out);
+        return -1;
+    }
+#endif
+    return out;
+}
+
+typedef struct {
+    MdMcpBridge *bridge;
+    HostCtx *host;
+    int result; /* read after join */
+    pthread_t thread;
+    bool started;
+} HostMcpWorker;
+
+static void *host_cohost_mcp(void *data) {
+    HostMcpWorker *worker = data;
+    worker->result = md_mcp_bridge_run(worker->bridge);
+    /* EOF or a terminal MCP transport failure ends the whole co-host. */
+    md_mcp_bridge_fence(worker->bridge);
+    g_running = 0;
+    if (worker->host->session_req_ch)
+        go_channel_try_send(worker->host->session_req_ch, (void *)(uintptr_t)1);
+    return NULL;
+}
+
+static void host_stop_services(HostCtx *ctx, HostServices *services, MdMcpBridge *bridge,
+                               pthread_t worker, bool worker_started) {
+    if (atomic_load(&services->fenced)) return;
+    g_running = 0;
+    md_host_access_fence(ctx->access);
+    md_mcp_bridge_fence(bridge);
+    host_services_fence(services);
+    host_services_invalidate(services);
+    md_mcp_context_stop(md_mcp_server_context(md_mcp_bridge_get_server(bridge)));
+    pthread_mutex_lock(&ctx->client_mu);
+    ++ctx->control_epoch;
+    md_feature_operations_clear(&ctx->feature_ops);
+    pthread_mutex_unlock(&ctx->client_mu);
+    atomic_store(&ctx->capture_stopping, true);
+    md_host_access_stop(ctx->access);
+    host_services_wake(services);
+    /* Cancel service work after the lease/generation fences, before joining
+     * producers or quiescing the transports. */
+    host_services_stop(services);
+    if (worker_started) pthread_join(worker, NULL);
+    host_capture_owner_stop(services->capture);
+}
+
+static int host_run(int argc, char **argv, HostInstanceLock *instance, int *protocol_fd) {
     if (argc > 1 && (!strcmp(argv[1], "session") || !strcmp(argv[1], "requests")))
         return md_host_management_cli(argv[1], argc - 2, argv + 2);
     /* Standalone explicit action, before capture, signer, relay or threads. */
@@ -2164,7 +2332,7 @@ static int host_run(int argc, char **argv) {
     const char *mcp_token_file = NULL, *mcp_allow_file = NULL;
     const char *mcp_public_urls[32], *mcp_allow_npubs[32];
     size_t mcp_public_url_count = 0, mcp_allow_npub_count = 0;
-    bool mcp_allow_host_list = false;
+    bool mcp_allow_host_list = false, with_stream = false;
     uint8_t clipboard_policy=MD_CLIPBOARD_BOTH;
     bool no_input = false;
     bool attended = false;
@@ -2341,6 +2509,8 @@ static int host_run(int argc, char **argv) {
             }
             mcp_http_bind = argv[++i];
         }
+        else if (strcmp(argv[i], "--with-stream") == 0)
+            with_stream = true;
         else if (strcmp(argv[i], "--mcp") == 0)
             mcp_stdio = true;
         else if (strncmp(argv[i], "--mcp-tree-format=", 18) == 0 ||
@@ -2410,15 +2580,16 @@ static int host_run(int argc, char **argv) {
         return 1;
     }
 
-    if ((mcp_stdio && mcp_http) || (mcp_http_bind && !mcp_http) ||
-        ((mcp_stdio || mcp_http) && signaling_option)) {
-        fprintf(stderr, "ERROR: MCP requires one transport; --mcp-http-bind requires HTTP; "
-                        "MCP cannot use video-session Nostr/FIPS/signer options\n");
+    bool mcp = mcp_stdio || mcp_http;
+    if ((with_stream && !mcp) || (mcp_stdio && mcp_http) || (mcp_http_bind && !mcp_http) ||
+        (mcp && !with_stream && signaling_option)) {
+        fprintf(stderr, "ERROR: --with-stream requires one MCP transport; --mcp-http-bind requires HTTP; "
+                        "standalone MCP cannot use video-session Nostr/FIPS/signer options\n");
         return 1;
     }
     /* In MCP mode a relay serves only the host-allowlist NIP-98 source. */
     if ((mcp_allow_host_list && !mcp_http) ||
-        ((mcp_stdio || mcp_http) && relay_count && !mcp_allow_host_list)) {
+        (mcp && !with_stream && relay_count && !mcp_allow_host_list)) {
         fprintf(stderr, "ERROR: --mcp-allow-host-list requires --mcp-http; in MCP mode "
                         "--relay requires --mcp-allow-host-list\n");
         return 1;
@@ -2426,20 +2597,30 @@ static int host_run(int argc, char **argv) {
 
     /* MCP does not use video session negotiation, Nostr or its session log.
      * Enter before allocating them, and reserve stdout for JSON-RPC. */
-    if (managed && (mcp_stdio || mcp_http)) {
+    if (managed && mcp && !with_stream) {
         fprintf(stderr, "ERROR: --managed is a video host mode, not an MCP transport\n");
         return MD_HOST_EXIT_CONFIG;
     }
     input_options.no_interaction = managed;
-    if (mcp_stdio || mcp_http) {
-        const MdMcpBridgeConfig http_auth = {
-            .http_token_file = mcp_token_file,
-            .http_public_urls = mcp_public_urls,
-            .http_public_url_count = mcp_public_url_count,
-            .http_allow_npubs = mcp_allow_npubs,
-            .http_allow_npub_count = mcp_allow_npub_count,
-            .http_allow_file = mcp_allow_file,
-        };
+    if (with_stream && mcp_stdio && (*protocol_fd = host_reserve_stdio()) < 0) {
+        fprintf(stderr, "ERROR: cannot reserve stdout for JSON-RPC\n");
+        return 1;
+    }
+    if (!host_instance_lock(instance, capability_policy.enabled != 0)) return 1;
+    HostServices services;
+    if (!host_services_init(&services, &capability_policy)) {
+        fprintf(stderr, "ERROR: cannot initialize capability host generation\n");
+        return 1;
+    }
+    MdMcpBridgeConfig http_auth = {
+        .http_token_file = mcp_token_file,
+        .http_public_urls = mcp_public_urls,
+        .http_public_url_count = mcp_public_url_count,
+        .http_allow_npubs = mcp_allow_npubs,
+        .http_allow_npub_count = mcp_allow_npub_count,
+        .http_allow_file = mcp_allow_file,
+    };
+    if (mcp && !with_stream) {
         if (mcp_allow_host_list && relay_count == 0)
             relay_urls[relay_count++] = MD_DEFAULT_RELAY;
         const MdCaptureConfig capture_config = {
@@ -2453,8 +2634,9 @@ static int host_run(int argc, char **argv) {
         };
         return host_run_mcp(mcp_stdio, mcp_http, mcp_http_port, auto_accessibility,
                             mcp_http_bind, no_input, &input_options, mcp_tree_format,
-                            &http_auth, &capability_policy, mcp_allow_host_list ? relay_urls : NULL,
-                            relay_count, do_capture, &capture_config);
+                            &http_auth, mcp_allow_host_list ? relay_urls : NULL,
+                            relay_count, do_capture, &services,
+                            &capture_config);
     }
 
     /* Video mode only: progress and readiness lines must reach a pipe
@@ -2481,9 +2663,9 @@ static int host_run(int argc, char **argv) {
         fprintf(stderr,"ERROR: host quality policy exceeds capture/encoder limits (bitrate 100000..100000000, fps 1..240, size <=16384)\n");
         return MD_HOST_EXIT_CONFIG;
     }
-    if (managed && (mcp_stdio || mcp_http || bunker_uri || auto_signer ||
+    if (managed && (bunker_uri || auto_signer ||
         use_dbus_signer || use_socket_signer)) {
-        fprintf(stderr, "ERROR: --managed requires a pre-bound host account, not interactive/auto signer or MCP options\n");
+        fprintf(stderr, "ERROR: --managed requires a pre-bound host account, not interactive/auto signer options\n");
         return MD_HOST_EXIT_CONFIG;
     }
     printf("metadesk-host v0.1.0\n");
@@ -2538,6 +2720,12 @@ static int host_run(int argc, char **argv) {
         return MD_HOST_EXIT_CONFIG;
     }
     /* If no signer from CLI, log that Nostr features require a signer */
+    if (with_stream && mcp_allow_host_list && !account.binding) {
+        fprintf(stderr, "ERROR: --mcp-allow-host-list needs a saved host role\n");
+        md_signer_destroy(signer);
+        md_account_startup_clear(&account);
+        return 1;
+    }
     if (signer) {
         printf("host: signer ready (%s)\n",
                md_signer_type_name(md_signer_get_type(signer)));
@@ -2650,7 +2838,7 @@ static int host_run(int argc, char **argv) {
         }
     }
 
-    int startup_status = 1;
+    int exit_status = 1;
     MdHostAccess access;
     if (md_host_access_init(&access)) {
         md_signer_destroy(signer);
@@ -2681,34 +2869,150 @@ static int host_run(int argc, char **argv) {
             .consent_timeout_ms = capture_consent_timeout_ms, .unattended = capture_unattended}),
         .quality_policy = {capture_max_w, capture_max_h, bitrate, fps},
         .access = &access,
+#ifdef HAVE_HOST_PTY
+        .services = &services,
+#endif
         .attended = attended,
+        .source_pinned = host_services_pin_source(&services, do_capture),
         .route = { .peer = fips_embedded ? NULL : fips_npub,
                    .control_socket = fips_control_socket,
                    .timeout_ms = fips_ready_timeout_ms },
         .clipboard_policy=clipboard_policy,
         .supported_caps = MD_HOST_ACCESS_CAPS & (no_input ? ~MD_CAP_INPUT : MD_HOST_ACCESS_CAPS),
     };
+    if (ctx.source_pinned) ctx.supported_caps &= ~MD_CAP_MONITOR;
     if (!md_clipboard_backend() || !clipboard_policy) ctx.supported_caps &= ~MD_CAP_CLIPBOARD;
     pthread_mutex_init(&ctx.client_mu, NULL);
     uint32_t supported_features = capability_policy.enabled & ~(uint32_t)MD_FEATURE_SHELL;
+    if (!do_capture) supported_features &= ~(uint32_t)(MD_FEATURE_SCREENSHOT | MD_FEATURE_AUDIO_LIVE | MD_FEATURE_AUDIO_RECORD);
 #ifdef HAVE_HOST_PTY
-    if (capability_policy.enabled & MD_FEATURE_SHELL) {
-        ctx.pty = host_pty_create(&(HostPtyConfig){.changed = host_pty_changed, .data = &ctx});
-        if (host_pty_ready(ctx.pty)) supported_features |= MD_FEATURE_SHELL;
-    }
+    host_pty_attach(&services, &(HostPtyConfig){.changed = host_pty_changed, .data = &ctx});
+    if (host_pty_ready(services.pty.instance)) supported_features |= MD_FEATURE_SHELL;
 #endif
     md_host_access_set_features(&access, supported_features);
     pthread_mutex_init(&ctx.input_mu, NULL);
     pthread_mutex_init(&ctx.desktop_access_mu, NULL);
-    md_desktop_access_init(&ctx.desktop_access, auto_accessibility);
+    if (!with_stream) md_desktop_access_init(&ctx.desktop_access, auto_accessibility);
     md_host_access_desktop(&access, ctx.desktop_access.status);
     md_cond_init_monotonic(&ctx.capture_control_cv);
     if (expected_client_pk[0])
         strncpy(ctx.expected_client_pk, expected_client_pk, sizeof(ctx.expected_client_pk) - 1);
 
-    /* ── Nostr bridge (if signer available) ───────────────── */
     MdNostr *nostr = NULL;
     MdFipsEmbed *fips_node = NULL;
+    MdStreamServer *srv = NULL;
+    MdEncoder *encoder = NULL;
+    MdInput *input = NULL;
+    MdA11yCtx *a11y = NULL, *mcp_a11y = NULL;
+    MdAgent *agent = NULL;
+    MdDesktopAccess mcp_desktop = {0};
+    MdDesktopAccessGroup desktop_group;
+    bool desktop_group_ready = false;
+    HostMcpWorker mcp_worker = { .host = &ctx };
+    HostMcpAcl *borrowed_acl = NULL;
+    pthread_t cap_thread = 0;
+    bool cap_thread_started = false;
+    CaptureThread cap_thr_ctx = {0};
+    uint32_t display_width = 0, display_height = 0, client_num = 0;
+    MdCaptureRect output_rect = {0};
+    bool early_capture = with_stream || ctx.source_pinned;
+    bool pair_portal = false;
+    MdInputConfig input_cfg = input_options;
+#ifdef MD_HAVE_PORTAL_INPUT
+    if (do_capture && !no_input) {
+        const char *backend = input_cfg.backend;
+        if (backend && !strcmp(backend, "portal")) {
+            pair_portal = true;
+        } else if (!backend || !strcmp(backend, "auto")) {
+            const char *session_type = getenv("XDG_SESSION_TYPE");
+            pair_portal = !managed && session_type && !strcmp(session_type, "wayland") &&
+                md_input_portal_available();
+            /* Resolve auto once before ScreenCast starts. Do not discover
+             * RemoteDesktop later and establish an independent grant. */
+            input_cfg.backend = pair_portal ? "portal" : "uinput";
+        }
+    }
+#endif
+    if (with_stream) {
+        if (md_desktop_access_group_init(&desktop_group, auto_accessibility) != 0)
+            goto shutdown;
+        desktop_group_ready = true;
+        md_desktop_access_group_attach(&desktop_group, &ctx.desktop_access);
+        md_desktop_access_group_attach(&desktop_group, &mcp_desktop);
+        md_host_access_desktop(&access, ctx.desktop_access.status);
+    }
+    if (!early_capture || !do_capture) goto start_signaling;
+
+arm_capture:
+    ;
+    strcpy(ctx.startup_output,ctx.pending_req.output);
+    MdCaptureConfig cap_cfg = {
+        .no_interaction = managed,
+        .portal_input = pair_portal,
+        .target_fps  = fps,
+        .show_cursor = true,
+        .unattended = capture_unattended || (early_capture && managed),
+        .forget_authorization_on_stall = capture_forget_on_stall,
+        .consent_timeout_ms = capture_consent_timeout_ms,
+        .output = ctx.startup_output[0] ? ctx.startup_output : capture_output,
+        .max_width = capture_max_w,
+        .max_height = capture_max_h,
+    };
+    services.capture = host_capture_owner_create(&cap_cfg);
+    HostCaptureFrame first;
+    int capture_status = host_capture_owner_arm(services.capture, HOST_CAPTURE_FIRST_FRAME_WAIT_MS, &first);
+    if (capture_status != 0) {
+        if (capture_status == MD_CAPTURE_DESKTOP_LOCKED) {
+            fprintf(stderr, "ERROR: desktop locked: unlock locally and retry screen sharing\n");
+            md_host_lifecycle_event("desktop_locked", exit_status);
+        } else if (capture_status == MD_CAPTURE_IDLE) {
+            fprintf(stderr, "ERROR: screen capture started but delivered no first frame; "
+                    "check that the host display is awake and retry\n");
+        } else if (capture_status == MD_CAPTURE_CONSENT_TIMEOUT) {
+            fprintf(stderr, "ERROR: local screen sharing approval timed out\n");
+        } else if (capture_status == MD_CAPTURE_CONSENT_REFUSED) {
+            fprintf(stderr, "ERROR: local screen sharing was cancelled or refused\n");
+        } else if (capture_status == MD_CAPTURE_INTERACTION_REQUIRED) {
+            fprintf(stderr, "ERROR: capture requires local screen sharing authorization\n");
+        } else {
+            fprintf(stderr, "ERROR: screen capture backend could not start or deliver a usable first frame\n");
+        }
+        if (managed && capture_status == MD_CAPTURE_INTERACTION_REQUIRED) {
+            exit_status = MD_HOST_EXIT_CONFIG;
+            md_host_access_lifecycle(&access, managed, "needs_interaction");
+            md_host_lifecycle_event("needs_interaction", exit_status);
+        }
+        if (ctx.session_requested)
+            host_reject_request(&ctx, host_capture_start_rejection(capture_status));
+#ifdef _WIN32
+        /* Legacy DXGI startup can be retried by a new authorized viewer. A
+         * locally armed profile must never rearm capture from a request. */
+        if (!early_capture) {
+            host_capture_owner_destroy(services.capture);
+            services.capture = NULL;
+            host_rearm_request(&ctx);
+            printf("host: capture start failed; waiting for a fresh session request\n");
+            if (host_wait_prepared_request(&ctx, nostr, no_input, account.binding))
+                goto arm_capture;
+        }
+#endif
+        goto shutdown;
+    }
+    display_width = first.frame.width;
+    display_height = first.frame.height;
+    output_rect = first.rect;
+    md_capture_outputs(&ctx.outputs);
+    if (ctx.pending_req.output[0]) strcpy(ctx.outputs.selected,ctx.pending_req.output);
+    else if (capture_output && !strcmp(capture_output,"all")) strcpy(ctx.outputs.selected,"all");
+    else if (output_rect.width) {
+        for (size_t i=0;i<ctx.outputs.count;i++) if (!memcmp(&output_rect,&ctx.outputs.items[i].rect,sizeof(output_rect)))
+            strcpy(ctx.outputs.selected,ctx.outputs.items[i].id);
+    }
+    printf("host: capture ready (%ux%u, first frame received)\n",
+           display_width, display_height);
+    if (nostr) goto start_listener;
+
+start_signaling:
     if (fips_embedded) {
         char fips_err[256];
         /* The node meets its counterparts on the relays signaling uses. */
@@ -2720,7 +3024,7 @@ static int host_run(int argc, char **argv) {
         if (!fips_node || md_fips_embed_identity(fips_node, ctx.fips_node, NULL) != 0) {
             fprintf(stderr, "ERROR: embedded FIPS node failed to start: %s\n",
                     fips_node ? "no identity" : fips_err);
-            goto signaling_failed;
+            goto shutdown;
         }
         ctx.fips_embed = fips_node;
         printf("host: embedded FIPS node %s (%s)\n", ctx.fips_node,
@@ -2766,8 +3070,14 @@ static int host_run(int argc, char **argv) {
         nostr_cbs.dm_userdata = &ctx;
         nostr_cbs.on_owner_revoked = host_owner_revoked;
         nostr_cbs.owner_userdata = &ctx;
-        nostr_cbs.on_acl_winner = md_host_access_project;
-        nostr_cbs.acl_userdata = &access;
+        if (with_stream && mcp_allow_host_list) {
+            borrowed_acl = host_mcp_acl_create_borrowed();
+            if (!borrowed_acl) goto shutdown;
+            ctx.mcp_acl = borrowed_acl;
+        }
+        nostr_cbs.on_acl_winner = host_acl_project;
+        nostr_cbs.on_acl_readiness = host_acl_readiness;
+        nostr_cbs.acl_userdata = &ctx;
         /* Callbacks may fire during create. */
         ctx.session_req_ch = go_channel_create(1);
         ctx.busy_started = pthread_create(&ctx.busy_thread, NULL, host_busy_worker, &ctx) == 0;
@@ -2806,7 +3116,7 @@ static int host_run(int argc, char **argv) {
                 fprintf(stderr, "host: management endpoint unavailable/unsafe; use --management-socket with a local named-pipe path\n");
 
 #endif
-                if (managed || attended || management_socket) goto signaling_failed;
+                if (managed || attended || management_socket) goto shutdown;
             }
             /* Subscribe to allowlist updates */
             md_nostr_refresh_allowlist(nostr);
@@ -2828,161 +3138,38 @@ static int host_run(int argc, char **argv) {
             if (history_ready && !ctx.route.embedded_unavailable)
                 printf("host: nostr bridge ready, waiting for session requests...\n");
 
-            if (!host_wait_prepared_request(&ctx, nostr, no_input, account.binding))
-                goto signaling_failed;
+            if (!with_stream && !host_wait_prepared_request(&ctx, nostr, no_input, account.binding))
+                goto shutdown;
         } else {
             if (fips_npub || account.binding) {
                 fprintf(stderr, "ERROR: nostr bridge creation failed; authorized hosting cannot fall back to direct TCP\n");
-                goto signaling_failed;
+                goto shutdown;
             }
             fprintf(stderr, "ERROR: nostr bridge creation failed\n");
         }
     }
 
-    if (!host_running() || session.state != MD_SESSION_NEGOTIATING) {
+    if (!host_running() || !nostr || (!with_stream && session.state != MD_SESSION_NEGOTIATING)) {
         fprintf(stderr, "ERROR: negotiated stream authorization required; direct TCP disabled\n");
-        goto signaling_failed;
+        goto shutdown;
     }
-    goto signaling_ready;
-signaling_failed:
-    free(ctx.quality_pixels);
-    md_host_access_stop(&access);
-    md_host_access_lifecycle(&access, managed, "stopping");
-#ifdef _WIN32
-    md_management_quiesce(management);
-#endif
-    md_nostr_stop(nostr);
-    md_session_log_set_nostr(session_log, NULL);
-    md_management_stop(management);
-    host_join_busy_replies(&ctx);
-    md_nostr_destroy(nostr);
-    md_fips_embed_stop(fips_node);
-    if (ctx.session_req_ch) {
-        go_channel_close(ctx.session_req_ch);
-        go_channel_unref(ctx.session_req_ch);
-    }
-    md_session_log_destroy(session_log);
-    md_signer_destroy(signer);
-    md_account_startup_clear(&account);
-    md_host_access_destroy(&access);
-    pthread_cond_destroy(&ctx.capture_control_cv);
-    pthread_mutex_destroy(&ctx.desktop_access_mu);
-    pthread_mutex_destroy(&ctx.input_mu);
-#ifdef HAVE_HOST_PTY
-    host_pty_destroy(ctx.pty);
-#endif
-    pthread_mutex_destroy(&ctx.client_mu);
-    return startup_status;
-signaling_ready:
+    if (do_capture && !services.capture) goto arm_capture;
+
+start_listener:
     ;
-    /* Start capture first so encoder/input dimensions match the negotiated
-     * capture size instead of assuming a fixed desktop resolution. */
-    HostCaptureOwner *capture = NULL;
-    pthread_t cap_thread = 0;
-    bool cap_thread_started = false;
-    CaptureThread cap_thr_ctx = {0};
-    uint32_t display_width = 0;
-    uint32_t display_height = 0;
-    MdCaptureRect output_rect = {0};
-
-    bool pair_portal = false;
-    MdInputConfig input_cfg = input_options;
-    while (do_capture) {
-#ifdef MD_HAVE_PORTAL_INPUT
-        if (!no_input) {
-            const char *backend = input_cfg.backend;
-            if (backend && !strcmp(backend, "portal")) {
-                pair_portal = true;
-            } else if (!backend || !strcmp(backend, "auto")) {
-                const char *session_type = getenv("XDG_SESSION_TYPE");
-                pair_portal = !managed && session_type && !strcmp(session_type, "wayland") &&
-                    md_input_portal_available();
-                /* Resolve auto once before ScreenCast starts. Do not discover
-                 * RemoteDesktop later and establish an independent grant. */
-                input_cfg.backend = pair_portal ? "portal" : "uinput";
-            }
-        }
-#endif
-        strcpy(ctx.startup_output,ctx.pending_req.output);
-        MdCaptureConfig cap_cfg = {
-            .no_interaction = managed,
-            .portal_input = pair_portal,
-            .target_fps  = fps,
-            .show_cursor = true,
-            .unattended = capture_unattended,
-            .forget_authorization_on_stall = capture_forget_on_stall,
-            .consent_timeout_ms = capture_consent_timeout_ms,
-            .output = ctx.startup_output[0] ? ctx.startup_output : capture_output,
-            .max_width = capture_max_w,
-            .max_height = capture_max_h,
-        };
-        capture = host_capture_owner_create(&cap_cfg);
-        HostCaptureFrame first;
-        int capture_status = host_capture_owner_arm(capture, HOST_CAPTURE_FIRST_FRAME_WAIT_MS, &first);
-        if (capture_status != 0) {
-            if (capture_status == MD_CAPTURE_DESKTOP_LOCKED) {
-                fprintf(stderr, "ERROR: desktop locked: unlock locally and retry screen sharing\n");
-                md_host_lifecycle_event("desktop_locked", startup_status);
-            } else if (capture_status == MD_CAPTURE_IDLE) {
-                fprintf(stderr, "ERROR: screen capture started but delivered no first frame; "
-                        "check that the host display is awake and retry\n");
-            } else if (capture_status == MD_CAPTURE_CONSENT_TIMEOUT) {
-                fprintf(stderr, "ERROR: local screen sharing approval timed out\n");
-            } else if (capture_status == MD_CAPTURE_CONSENT_REFUSED) {
-                fprintf(stderr, "ERROR: local screen sharing was cancelled or refused\n");
-            } else if (capture_status == MD_CAPTURE_INTERACTION_REQUIRED) {
-                fprintf(stderr, "ERROR: capture requires local screen sharing authorization\n");
-            } else {
-                fprintf(stderr, "ERROR: screen capture backend could not start or deliver a usable first frame\n");
-            }
-            if (managed && capture_status == MD_CAPTURE_INTERACTION_REQUIRED) {
-                startup_status = MD_HOST_EXIT_CONFIG;
-                md_host_access_lifecycle(&access, managed, "needs_interaction");
-                md_host_lifecycle_event("needs_interaction", startup_status);
-            }
-            host_reject_request(&ctx, host_capture_start_rejection(capture_status));
-            host_capture_owner_destroy(capture);
-#ifdef _WIN32
-            /* DXGI startup is per-request, not process readiness. A fresh
-             * authorized request may arrive after the display becomes usable. */
-            host_rearm_request(&ctx);
-            printf("host: capture start failed; waiting for a fresh session request\n");
-            if (host_wait_prepared_request(&ctx, nostr, no_input, account.binding))
-                continue;
-#endif
-            goto signaling_failed;
-        }
-        display_width = first.frame.width;
-        display_height = first.frame.height;
-        output_rect = first.rect;
-        md_capture_outputs(&ctx.outputs);
-        if (ctx.pending_req.output[0]) strcpy(ctx.outputs.selected,ctx.pending_req.output);
-        else if (capture_output && !strcmp(capture_output,"all")) strcpy(ctx.outputs.selected,"all");
-        else if (output_rect.width) {
-            for (size_t i=0;i<ctx.outputs.count;i++) if (!memcmp(&output_rect,&ctx.outputs.items[i].rect,sizeof(output_rect)))
-                strcpy(ctx.outputs.selected,ctx.outputs.items[i].id);
-        }
-        printf("host: capture ready (%ux%u, first frame received)\n",
-               display_width, display_height);
-        break;
-    }
-
     /* Create TCP server */
     MdStreamTlsConfig stream_tls = { .enabled = true };
-    MdStreamServer *srv = fips_node
+    srv = fips_node
         ? md_fips_embed_listen(fips_node, port, &stream_tls)
         : md_stream_server_create_tls(bind_addr, port, &stream_tls);
     if (!srv) {
         fprintf(stderr, "ERROR: failed to %s on port %u\n",
                 fips_node ? "listen on the embedded FIPS node" : "bind TCP server", port);
-        host_capture_owner_destroy(capture);
-        goto signaling_failed;
+        goto shutdown;
     }
     if (fips_node) md_stream_server_set_peer_filter(srv, host_fips_peer_filter, &ctx);
     if (md_stream_server_tls_fingerprint(srv, ctx.tls_cert_sha256) != 0) {
-        md_stream_server_destroy(srv);
-        host_capture_owner_destroy(capture);
-        goto signaling_failed;
+        goto shutdown;
     }
     md_host_access_lifecycle(&access, managed, "serving");
     printf("host: listening on %sport %u (pinned TLS 1.3 required)\n",
@@ -2998,7 +3185,7 @@ signaling_ready:
      * NV12/H.264 need even dimensions; a display with an odd edge (e.g. a
      * 1512x909 VM screen) is cropped by one row/column at encode time, while
      * input injection keeps the true display size. */
-    MdQuality baseline=do_capture ? md_quality_clamp(&(MdQuality){0},&ctx.quality_policy) : ctx.quality;
+    MdQuality baseline=(do_capture || with_stream) ? md_quality_clamp(&(MdQuality){0},&ctx.quality_policy) : ctx.quality;
     uint32_t quality_w, quality_h;
     md_capture_fit_size(display_width, display_height, baseline.max_width,
         baseline.max_height, &quality_w, &quality_h);
@@ -3014,13 +3201,11 @@ signaling_ready:
         .encoder_name = encoder_name,
     };
 
-    MdEncoder *encoder = md_encoder_create(&enc_cfg);
+    encoder = md_encoder_create(&enc_cfg);
     if (!encoder) {
         fprintf(stderr, "ERROR: failed to create encoder\n");
-        if (capture) host_capture_owner_destroy(capture);
-        md_stream_server_destroy(srv);
-        host_reject_request(&ctx, "capture_unavailable");
-        goto signaling_failed;
+        if (ctx.session_requested) host_reject_request(&ctx, "capture_unavailable");
+        goto shutdown;
     }
     printf("host: encoder ready (%s, %ux%u)\n",
            md_encoder_get_name(encoder),
@@ -3028,7 +3213,7 @@ signaling_ready:
 
     /* Initialize input injection (persistent) */
 #ifdef MD_HAVE_PORTAL_INPUT
-    if (pair_portal) input_cfg.portal_session = host_capture_owner_portal_session(capture);
+    if (pair_portal) input_cfg.portal_session = host_capture_owner_portal_session(services.capture);
 #endif
     input_cfg.screen_width = display_width;
     input_cfg.screen_height = display_height;
@@ -3038,21 +3223,17 @@ signaling_ready:
         input_cfg.output_width = output_rect.width;
         input_cfg.output_height = output_rect.height;
     }
-    MdInput *input = no_input ? NULL : md_input_create(&input_cfg);
+    input = no_input ? NULL : md_input_create(&input_cfg);
     if (!input || !md_input_is_ready(input)) {
         if ((managed && !no_input) || pair_portal) {
             fprintf(stderr, "ERROR: required input unavailable; use --no-input for a read-only host or authorize an interactive host\n");
-            startup_status = MD_HOST_EXIT_CONFIG;
+            exit_status = MD_HOST_EXIT_CONFIG;
             if (managed) {
                 md_host_access_lifecycle(&access, managed, "needs_interaction");
-                md_host_lifecycle_event("needs_interaction", startup_status);
+                md_host_lifecycle_event("needs_interaction", exit_status);
             }
-            md_input_destroy(input);
-            md_encoder_destroy(encoder);
-            if (capture) host_capture_owner_destroy(capture);
-            md_stream_server_destroy(srv);
-            host_reject_request(&ctx, "input_unavailable");
-            goto signaling_failed;
+            if (ctx.session_requested) host_reject_request(&ctx, "input_unavailable");
+            goto shutdown;
         }
         fprintf(stderr, "WARNING: input injection unavailable\n");
     } else {
@@ -3061,7 +3242,7 @@ signaling_ready:
     }
 
     /* Initialize accessibility tree walker (persistent) */
-    MdA11yCtx *a11y = md_a11y_create();
+    a11y = md_a11y_create();
     if (!md_a11y_is_connected(a11y)) {
         fprintf(stderr, "WARNING: accessibility tree unavailable at startup\n");
         md_a11y_destroy(a11y);
@@ -3077,7 +3258,7 @@ signaling_ready:
         .tree_format = session.tree_format,
         .settle_ms   = MD_AGENT_DEFAULT_SETTLE_MS,
     };
-    MdAgent *agent = md_agent_create(&agent_cfg);
+    agent = md_agent_create(&agent_cfg);
 
     /* Set persistent host context fields */
     ctx.agent   = agent;
@@ -3092,26 +3273,63 @@ signaling_ready:
 
     ctx.applied_quality=baseline;
     ctx.applied_quality_epoch=ctx.control_epoch;
-    ctx.quality_pending=do_capture && memcmp(&baseline,&ctx.quality,sizeof(baseline));
+    ctx.quality_pending=ctx.session_requested && do_capture && memcmp(&baseline,&ctx.quality,sizeof(baseline));
     if (!ctx.quality_pending) ctx.applied_quality_revision=ctx.quality_revision;
     /* Startup arms capture on this thread. A successful pthread_create
      * hands exclusive capture and encoder use to the worker until join. */
-    if (capture) {
-        cap_thr_ctx = (CaptureThread){ .host = &ctx, .owner = capture, .encoder = encoder };
+    if (services.capture) {
+        cap_thr_ctx = (CaptureThread){ .host = &ctx, .owner = services.capture, .encoder = encoder };
         if (pthread_create(&cap_thread, NULL, capture_thread_func,
                            &cap_thr_ctx) == 0) {
             cap_thread_started = true;
-            capture = NULL;
             encoder = NULL;
         } else {
             fprintf(stderr, "ERROR: failed to start capture thread\n");
+            goto shutdown;
         }
     }
 
+    if (with_stream) {
+        if (!host_running() || atomic_load(&ctx.capture_failed)) goto shutdown;
+        if (mcp_stdio) md_desktop_access_update(&mcp_desktop, MD_CAP_AGENT);
+        /* The viewer can replace its a11y context on reconnect. MCP owns a
+         * separate snapshot/change subscription, but shares native input. */
+        mcp_a11y = md_a11y_create();
+        if (!md_a11y_is_connected(mcp_a11y)) {
+            fprintf(stderr, "host[mcp]: accessibility backend unavailable\n");
+            goto shutdown;
+        }
+        http_auth.a11y = mcp_a11y;
+        http_auth.input = input;
+        http_auth.input_mu = &ctx.input_mu;
+        http_auth.tree_format = mcp_tree_format;
+        http_auth.desktop_access = mcp_desktop.status;
+        http_auth.http_desktop = mcp_http ? &mcp_desktop : NULL;
+        http_auth.stdio_in_fd = mcp_stdio ? STDIN_FILENO : -1;
+        http_auth.stdio_out_fd = *protocol_fd;
+        http_auth.http_bind_addr = mcp_http_bind;
+        http_auth.http_port = mcp_http ? (mcp_http_port ? mcp_http_port : MD_MCP_HTTP_DEFAULT_PORT) : 0;
+        if (borrowed_acl && !host_mcp_acl_watch_borrowed(borrowed_acl, nostr)) {
+            fprintf(stderr, "host[mcp]: cannot watch the stream host allowlist\n");
+            goto shutdown;
+        }
+        host_mcp_configure_services(&http_auth, &services, borrowed_acl);
+        mcp_worker.bridge = md_mcp_bridge_create(&http_auth);
+        if (mcp_worker.bridge) host_mcp_register_services(mcp_worker.bridge, &services);
+        host_mcp_acl_set_context(borrowed_acl,
+            md_mcp_server_context(md_mcp_bridge_get_server(mcp_worker.bridge)));
+        if (!mcp_worker.bridge || pthread_create(&mcp_worker.thread, NULL, host_cohost_mcp, &mcp_worker)) {
+            fprintf(stderr, "host[mcp]: failed to start co-host transport\n");
+            goto shutdown;
+        }
+        mcp_worker.started = true;
+        fprintf(stderr, "host[mcp]: co-host serving on %s\n", mcp_stdio ? "stdio" : "HTTP");
+    }
+
     /* No remote client can start its bind/ACK wait before this point. */
-    int exit_status = 0;
+    exit_status = 0;
     ctx.capture_ready = cap_thread_started;
-    if (host_publish_session_accept(&ctx, account.binding) != 0) {
+    if (ctx.session_requested && host_publish_session_accept(&ctx, account.binding) != 0) {
         host_reject_request(&ctx, ctx.accept_refusal ? ctx.accept_refusal : "request_refused");
         if (host_running() && !atomic_load(&ctx.capture_failed) &&
             (!ctx.capture_required || ctx.capture_ready) &&
@@ -3130,8 +3348,6 @@ signaling_ready:
      * loops back to accept the next connection.  Persistent resources
      * (encoder, capture, a11y, agent) stay alive across reconnections.
      * ══════════════════════════════════════════════════════════════ */
-    uint32_t client_num = 0;
-
     while (host_running() && !atomic_load(&ctx.capture_failed)) {
         /* A consumed/expired grant must never be reused. Refused negotiations
          * return to the same long-lived DM subscription, not process exit. */
@@ -3358,6 +3574,9 @@ signaling_ready:
             }
         }
 
+        if (!host_running() || atomic_load(&ctx.capture_failed))
+            host_stop_services(&ctx, &services, mcp_worker.bridge, cap_thread, cap_thread_started);
+
         if (md_stream_silence_expired(client))
             fprintf(stderr, "host: client silent for %u ms; dropping connection\n", MD_SESSION_SILENCE_MS);
         host_desktop_access(&ctx, false);
@@ -3376,7 +3595,7 @@ signaling_ready:
          * Never restore a host ceiling over a still-applied client ceiling. */
 
         /* Log disconnection */
-        if (session_log) {
+        if (host_running() && session_log) {
             char disc_detail[128];
             snprintf(disc_detail, sizeof(disc_detail),
                      "disconnected after %u frames", ctx.frames_sent);
@@ -3398,6 +3617,7 @@ signaling_ready:
 
     }
 
+shutdown:
     if (atomic_load(&ctx.capture_failed)) {
         fprintf(stderr, "ERROR: capture failed permanently; ending host session\n");
         exit_status = 1;
@@ -3405,20 +3625,36 @@ signaling_ready:
     }
 
     if (atomic_load(&ctx.input_release_failed)) exit_status = 1;
-    md_host_access_stop(&access);
     md_host_access_lifecycle(&access, managed, "stopping");
     md_host_lifecycle_event("stopping", 0);
-
-    /* ── Shutdown ────────────────────────────────────────────────── */
     printf("\nhost: shutting down...\n");
-    atomic_store(&ctx.capture_stopping, true);
+    host_stop_services(&ctx, &services, mcp_worker.bridge, cap_thread, cap_thread_started);
+    if (cap_thread_started) encoder = cap_thr_ctx.encoder;
 
-    if (cap_thread_started) {
-        pthread_join(cap_thread, NULL);
-        capture = cap_thr_ctx.owner;
-        encoder = cap_thr_ctx.encoder;
+    md_mcp_bridge_shutdown(mcp_worker.bridge);
+    if (mcp_worker.started) {
+        pthread_join(mcp_worker.thread, NULL);
+        if (mcp_worker.result < 0) exit_status = 1;
     }
-    host_capture_owner_destroy(capture);
+    host_mcp_acl_set_context(borrowed_acl, NULL);
+    md_mcp_bridge_destroy(mcp_worker.bridge);
+    md_fips_embed_stop_with_listener(fips_node, srv);
+#ifdef _WIN32
+    md_management_quiesce(management);
+#endif
+    md_nostr_stop(nostr);
+    host_mcp_acl_join(borrowed_acl);
+    md_session_log_set_nostr(session_log, NULL);
+    md_management_stop(management);
+    host_join_busy_replies(&ctx);
+    md_nostr_destroy(nostr);
+    host_mcp_acl_stop(borrowed_acl);
+
+    if (mcp_a11y) md_a11y_destroy(mcp_a11y);
+    md_desktop_access_update(&mcp_desktop, 0);
+    md_desktop_access_update(&ctx.desktop_access, 0);
+    if (desktop_group_ready) md_desktop_access_group_destroy(&desktop_group);
+    host_services_destroy(&services);
     free(ctx.quality_pixels);
     md_encoder_destroy(encoder);
 
@@ -3435,17 +3671,6 @@ signaling_ready:
         md_input_destroy(input);
     }
 
-    md_fips_embed_stop_with_listener(fips_node, srv);
-    MD_LOG_D("shutdown: signaling and management");
-
-#ifdef _WIN32
-    md_management_quiesce(management);
-#endif
-    md_nostr_stop(nostr);
-    md_session_log_set_nostr(session_log, NULL);
-    md_management_stop(management);
-    host_join_busy_replies(&ctx);
-    md_nostr_destroy(nostr);
     if (ctx.session_req_ch) {
         go_channel_close(ctx.session_req_ch);
         go_channel_unref(ctx.session_req_ch);
@@ -3458,9 +3683,6 @@ signaling_ready:
     pthread_cond_destroy(&ctx.capture_control_cv);
     pthread_mutex_destroy(&ctx.desktop_access_mu);
     pthread_mutex_destroy(&ctx.input_mu);
-#ifdef HAVE_HOST_PTY
-    host_pty_destroy(ctx.pty);
-#endif
     pthread_mutex_destroy(&ctx.client_mu);
 
     printf("host: done. served %u client(s)\n", client_num);
@@ -3476,9 +3698,14 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--managed-stop")) return md_host_lifecycle_stop();
     if (!md_windows_ca_init()) return 1;
 #endif
-    int status = host_run(argc, argv);
+    HostInstanceLock instance;
+    host_instance_lock(&instance, false);
+    int protocol_fd = -1;
+    int status = host_run(argc, argv, &instance, &protocol_fd);
     /* Drain the process-wide network runtime before ExitProcess kills its
      * threads. DLL atexit handlers run too late to join them on Windows. */
     md_nostr_shutdown();
+    if (protocol_fd >= 0) close(protocol_fd);
+    host_instance_unlock(&instance);
     return md_host_lifecycle_finish(status);
 }

@@ -169,7 +169,6 @@ void md_mcp_context_stop(MdMcpContext *ctx)
 {
     if (!ctx) return;
     pthread_mutex_lock(&ctx->mu);
-    if (!ctx->stopping) revoke_provider(ctx, NULL, MD_FEATURE_ALL, NULL, NULL);
     ctx->stopping = true;
     for (size_t i = 0; i < TABLE_LIMIT; ++i) retire(&ctx->ops[i]);
     pthread_cond_broadcast(&ctx->cv);
@@ -245,13 +244,13 @@ void md_mcp_context_project(MdMcpContext *ctx, MdMcpLiveFeatures lookup, void *d
     if (!ctx) return;
     pthread_mutex_lock(&ctx->mu);
     ++ctx->projection;
-    revoke_provider(ctx, NULL, MD_FEATURE_ALL, lookup ? lookup : no_live_features, data);
     for (size_t i = 0; i < TABLE_LIMIT; ++i) {
         MdMcpLease *op = &ctx->ops[i];
         if (!op->serial || op->retired || op->owner.provenance != MD_MCP_LIVE_NIP98) continue;
         if (!lookup || !(lookup(op->owner.pubkey, op->owner.required_caps, data) & op->owner.required_feature))
             retire(op);
     }
+    revoke_provider(ctx, NULL, MD_FEATURE_ALL, lookup ? lookup : no_live_features, data);
     pthread_cond_broadcast(&ctx->cv);
     pthread_mutex_unlock(&ctx->mu);
 }
@@ -261,10 +260,10 @@ void md_mcp_context_invalidate(MdMcpContext *ctx, uint32_t features)
     if (!ctx) return;
     pthread_mutex_lock(&ctx->mu);
     ++ctx->projection;
-    revoke_provider(ctx, NULL, features, NULL, NULL);
     for (size_t i = 0; i < TABLE_LIMIT; ++i)
         if (ctx->ops[i].serial && (ctx->ops[i].owner.required_feature & features))
             retire(&ctx->ops[i]);
+    revoke_provider(ctx, NULL, features, NULL, NULL);
     pthread_cond_broadcast(&ctx->cv);
     pthread_mutex_unlock(&ctx->mu);
 }
@@ -274,11 +273,10 @@ void md_mcp_caller_disconnect(const MdMcpCaller *caller)
     MdMcpContext *ctx = caller->context;
     if (!ctx) return;
     pthread_mutex_lock(&ctx->mu);
-    ++ctx->projection;
-    revoke_provider(ctx, caller, MD_FEATURE_ALL, NULL, NULL);
     for (size_t i = 0; i < TABLE_LIMIT; ++i)
         if (ctx->ops[i].serial && same_owner(caller, &ctx->ops[i].owner))
             retire(&ctx->ops[i]);
+    revoke_provider(ctx, caller, MD_FEATURE_ALL, NULL, NULL);
     pthread_cond_broadcast(&ctx->cv);
     pthread_mutex_unlock(&ctx->mu);
 }
@@ -718,7 +716,7 @@ MdMcpBlob *md_mcp_lease_result(const MdMcpLease *lease, const char *state,
     return blob;
 }
 
-bool md_mcp_reply_reserve(MdMcpReply *reply, const MdMcpCaller *caller, bool large)
+bool md_mcp_reply_reserve(MdMcpReply *reply, const MdMcpCaller *caller)
 {
     MdMcpContext *ctx = caller->context;
     pthread_mutex_lock(&ctx->mu);
@@ -728,10 +726,10 @@ bool md_mcp_reply_reserve(MdMcpReply *reply, const MdMcpCaller *caller, bool lar
         else if (same_owner(caller, &ctx->dispatch[i])) ++principal;
     }
     bool ok = !ctx->stopping && connected(caller) &&
-        free_slot < OP_LIMIT && principal < PRINCIPAL_LIMIT && (!large || ctx->builds < BUILD_LIMIT);
+        free_slot < OP_LIMIT && principal < PRINCIPAL_LIMIT &&
+        (!reply->large_build || ctx->builds < BUILD_LIMIT);
     if (ok) {
-        if (large) ++ctx->builds;
-        reply->large_build = large;
+        if (reply->large_build) ++ctx->builds;
         ctx->dispatch[free_slot] = *caller;
         reply->dispatch_slot = free_slot + 1;
         reply->caller = *caller;
@@ -780,7 +778,8 @@ static MdMcpCode delivery_code(const MdMcpReply *reply)
                     code = MD_MCP_CANCELLED;
                 break;
             }
-    } else if (caller.projection != reply->caller.projection) code = MD_MCP_DENIED;
+    } else if (!reply->outcome.payload_valid && caller.projection != reply->caller.projection)
+        code = MD_MCP_DENIED;
     if (!code && reply->outcome.payload_valid && !reply->outcome.payload_valid(reply->outcome.payload))
         code = MD_MCP_CANCELLED;
     pthread_mutex_unlock(&ctx->mu);

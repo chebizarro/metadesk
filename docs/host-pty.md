@@ -6,6 +6,11 @@ backend. W5.1 does not register a platform launcher; neither MCP tools/list nor
 stream negotiation advertises shell. The fake launcher is linked only into the
 PTY test executable.
 
+Each host owns its single PTY service in `HostServices`. Under `--with-stream`,
+MCP and the viewer borrow that same service and share the two-terminal host
+limit. Shutdown fences transports, invalidates leases, then cancels PTYs before
+transport quiescence. Disconnecting only the viewer does not cancel MCP PTYs.
+
 A platform launcher must be registered before transport admission. It selects
 the desktop user's login shell (or a local policy override), initial directory
 and sanitized environment. Nothing in an open request selects a program, argv,

@@ -37,6 +37,7 @@ struct HostMcpAcl {
     MdNostr *nostr;
     pthread_t watch_thread;
     bool watch_started;
+    bool borrowed;
     /* One change listener (the MCP transport). watch_mu is held while it
      * runs, so unregistering waits out an in-flight call. */
     pthread_mutex_t watch_mu;
@@ -53,15 +54,16 @@ static uint32_t view_features(const char *pubkey, uint32_t required_caps, void *
     return md_nostr_acl_features(view, pubkey);
 }
 
-static void acl_project(const MdNostrAclView *view, void *data) {
+void host_mcp_acl_project(const MdNostrAclView *view, void *data) {
     HostMcpAcl *acl = data;
+    if (!acl) return;
     pthread_mutex_lock(&acl->projection_mu);
     md_mcp_context_project(acl->context, view ? view_features : NULL, (void *)view);
     pthread_mutex_unlock(&acl->projection_mu);
 }
 
-static void acl_ready(bool loaded, void *data) {
-    if (!loaded) acl_project(NULL, data);
+void host_mcp_acl_readiness(bool loaded, void *data) {
+    if (!loaded) host_mcp_acl_project(NULL, data);
 }
 
 void host_mcp_acl_set_context(HostMcpAcl *acl, MdMcpContext *context) {
@@ -78,7 +80,7 @@ static void acl_notify(HostMcpAcl *acl) {
 }
 
 static void acl_owner_revoked(void *userdata) {
-    acl_project(NULL, userdata);
+    host_mcp_acl_project(NULL, userdata);
     /* The binding is already invalid: every live grant now denies. */
     fprintf(stderr, "host[mcp]: host role changed; host-allowlist NIP-98 grants now deny\n");
 }
@@ -145,7 +147,7 @@ HostMcpAcl *host_mcp_acl_start(const char *const *relay_urls, int relay_count) {
         return NULL;
     }
     MdNostrCallbacks cbs = { .on_owner_revoked = acl_owner_revoked, .owner_userdata = acl,
-        .on_acl_winner = acl_project, .on_acl_readiness = acl_ready, .acl_userdata = acl };
+        .on_acl_winner = host_mcp_acl_project, .on_acl_readiness = host_mcp_acl_readiness, .acl_userdata = acl };
     MdNostrConfig cfg = {
         .signer = md_account_binding_signer(acl->account.binding),
         .owner = acl->account.binding,
@@ -167,6 +169,25 @@ HostMcpAcl *host_mcp_acl_start(const char *const *relay_urls, int relay_count) {
     fprintf(stderr, "host[mcp]: NIP-98 also authorized by host allowlist "
                     "(agent grant; action tools need input) for %.*s... on %d relay(s)\n", 12, md_nostr_get_npub(acl->nostr), relay_count);
     return acl;
+}
+
+HostMcpAcl *host_mcp_acl_create_borrowed(void) {
+    HostMcpAcl *acl = calloc(1, sizeof(*acl));
+    if (!acl) return NULL;
+    if (pthread_mutex_init(&acl->watch_mu, NULL)) { free(acl); return NULL; }
+    if (pthread_mutex_init(&acl->projection_mu, NULL)) {
+        pthread_mutex_destroy(&acl->watch_mu);
+        free(acl);
+        return NULL;
+    }
+    acl->borrowed = true;
+    return acl;
+}
+
+bool host_mcp_acl_watch_borrowed(HostMcpAcl *acl, MdNostr *nostr) {
+    acl->nostr = nostr;
+    acl->watch_started = pthread_create(&acl->watch_thread, NULL, acl_watch_thread, acl) == 0;
+    return acl->watch_started;
 }
 
 uint32_t host_mcp_acl_grant(const char *pubkey_hex, void *userdata) {
@@ -213,11 +234,18 @@ int host_mcp_acl_watch(void *userdata, void (*on_change)(void *), void *on_chang
     return rc;
 }
 
+void host_mcp_acl_join(HostMcpAcl *acl) {
+    if (acl && acl->watch_started) {
+        pthread_join(acl->watch_thread, NULL);
+        acl->watch_started = false;
+    }
+}
+
 void host_mcp_acl_stop(HostMcpAcl *acl) {
     if (!acl) return;
-    md_nostr_stop(acl->nostr); /* wakes the watcher's change wait */
-    if (acl->watch_started) pthread_join(acl->watch_thread, NULL);
-    md_nostr_destroy(acl->nostr);
+    if (!acl->borrowed) md_nostr_stop(acl->nostr); /* wakes the change wait */
+    host_mcp_acl_join(acl);
+    if (!acl->borrowed) md_nostr_destroy(acl->nostr);
     md_account_startup_clear(&acl->account);
     pthread_mutex_destroy(&acl->projection_mu);
     pthread_mutex_destroy(&acl->watch_mu);

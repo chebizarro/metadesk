@@ -42,7 +42,7 @@ struct MdMcpStdio {
     int             write_timeout_ms;
     bool            write_error_logged;
     bool            output_failed; /* partial frame cannot be safely resumed */
-    atomic_bool     shutdown, input_ended;
+    atomic_bool     shutdown, input_ended, fenced;
     pthread_mutex_t write_mu;  /* serialize writes to out_fd */
     MdMcpCaller     caller;
     pthread_mutex_t queue_mu;
@@ -57,11 +57,11 @@ struct MdMcpStdio {
 
 static int write_frame(MdMcpStdio *ctx, const char *json, size_t len, const MdMcpReply *reply)
 {
-    if (!ctx || atomic_load(&ctx->shutdown)) return -1;
+    if (!ctx || atomic_load(&ctx->shutdown) || atomic_load(&ctx->fenced)) return -1;
 
     pthread_mutex_lock(&ctx->write_mu);
 
-    if (ctx->output_failed || atomic_load(&ctx->shutdown)) {
+    if (ctx->output_failed || atomic_load(&ctx->shutdown) || atomic_load(&ctx->fenced)) {
         pthread_mutex_unlock(&ctx->write_mu);
         return -1;
     }
@@ -98,7 +98,7 @@ static int write_frame(MdMcpStdio *ctx, const char *json, size_t len, const MdMc
 
 static int enqueue_locked(MdMcpStdio *ctx, StdioFrame frame)
 {
-    if (ctx->drain || atomic_load(&ctx->shutdown) || ctx->count == WRITER_DEPTH) return -1;
+    if (ctx->drain || atomic_load(&ctx->shutdown) || atomic_load(&ctx->fenced) || ctx->count == WRITER_DEPTH) return -1;
     ctx->queue[(ctx->head + ctx->count++) % WRITER_DEPTH] = frame;
     pthread_cond_signal(&ctx->queue_cv);
     return 0;
@@ -184,7 +184,7 @@ static void *stdio_writer(void *data)
 static bool stdio_connected(void *data)
 {
     const MdMcpStdio *ctx = data;
-    return !atomic_load(&ctx->shutdown) && !atomic_load(&ctx->input_ended);
+    return !atomic_load(&ctx->shutdown) && !atomic_load(&ctx->input_ended) && !atomic_load(&ctx->fenced);
 }
 
 MdMcpStdio *md_mcp_stdio_create(MdMcpServer *server, int in_fd, int out_fd)
@@ -214,6 +214,7 @@ MdMcpStdio *md_mcp_stdio_create_ex(MdMcpServer *server, int in_fd, int out_fd,
     ctx->in_fd = in_fd;
     ctx->out_fd = out_fd;
     atomic_init(&ctx->shutdown, false);
+    atomic_init(&ctx->fenced, false);
     atomic_init(&ctx->input_ended, false);
     pthread_mutex_init(&ctx->write_mu, NULL);
     pthread_mutex_init(&ctx->queue_mu, NULL);
@@ -335,6 +336,11 @@ int md_mcp_stdio_run(MdMcpStdio *ctx)
         pthread_join(ctx->writer, NULL);
     }
     return rc;
+}
+
+void md_mcp_stdio_fence(MdMcpStdio *ctx)
+{
+    if (ctx) atomic_store(&ctx->fenced, true);
 }
 
 void md_mcp_stdio_shutdown(MdMcpStdio *ctx)

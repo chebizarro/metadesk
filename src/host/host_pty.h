@@ -2,6 +2,7 @@
 #define HOST_PTY_H
 
 #include "feature_wire.h"
+#include "host_services.h"
 #include "mcp_server.h"
 #include "send_queue.h"
 
@@ -49,14 +50,13 @@ typedef struct {
     uint64_t (*now_ns)(void *); /* optional clock, tested via host_pty_wake */
 } HostPtyConfig;
 
-HostPty *host_pty_create(const HostPtyConfig *cfg);
+/* Optional at startup; HostServices owns a successfully attached instance. */
+void host_pty_attach(HostServices *, const HostPtyConfig *cfg);
 bool host_pty_register(HostPty *, const HostPtyLauncher *, void *);
 bool host_pty_ready(const HostPty *);
 void host_pty_wake(HostPty *);
 void host_pty_notify(HostPty *, uint64_t generation, HostPtyEvent,
                      HostPtyChild child, int exit_code, int exit_signal);
-void host_pty_destroy(HostPty *);
-void host_pty_stop(HostPty *); /* local lock/stop: fence all and disarm */
 
 extern const MdMcpHostProviders host_pty_mcp_providers;
 int host_pty_register_tools(MdMcpServer *, HostPty *);

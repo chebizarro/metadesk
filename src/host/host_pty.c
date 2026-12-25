@@ -38,9 +38,16 @@ typedef struct {
     atomic_bool valid;
 } PayloadFence;
 
-static void fence_release(PayloadFence *f)
+static void fence_release(void *data)
 {
+    PayloadFence *f = data;
     if (f && atomic_fetch_sub(&f->refs, 1) == 1) free(f);
+}
+
+static bool fence_valid(const void *data)
+{
+    const PayloadFence *f = data;
+    return atomic_load(&f->valid);
 }
 
 typedef struct {
@@ -442,7 +449,7 @@ static uint64_t slot_deadline(const Slot *s)
 
 static void step(HostPty *pty, Slot *s, uint64_t now, uint64_t *deadline)
 {
-    if (!s->gen) return;
+    if (!s->gen || (pty->disarmed && s->state < CLOSING)) return;
     if (s->cleanup_failed) { finish(pty, s, now); return; }
     uint64_t limit = slot_deadline(s);
     if ((s->state < CLOSING || s->drain) && now >= limit)
@@ -452,7 +459,7 @@ static void step(HostPty *pty, Slot *s, uint64_t now, uint64_t *deadline)
                                              pty->cfg.env, pty->cfg.cwd);
         if (!s->submitted) begin_close(pty, s, now, "spawn", MD_MCP_PROCESS_FAILED, false, false);
     }
-    if (s->spawned && !s->eof && s->readable && (s->state == RUNNING || s->drain))
+    if (!pty->disarmed && s->spawned && !s->eof && s->readable && (s->state == RUNNING || s->drain))
         read_pty(pty, s, now);
     if (s->state == RUNNING) {
         if (s->resize_pending) {
@@ -527,7 +534,7 @@ static void *worker(void *data)
     return NULL;
 }
 
-HostPty *host_pty_create(const HostPtyConfig *cfg)
+static HostPty *host_pty_create(const HostPtyConfig *cfg)
 {
     HostPty *pty = calloc(1, sizeof(*pty));
     if (!pty) return NULL;
@@ -624,27 +631,44 @@ void host_pty_notify(HostPty *pty, uint64_t gen, HostPtyEvent event,
     pthread_mutex_unlock(&pty->mu);
 }
 
-static void stop_locked(HostPty *pty)
+static void fence_locked(HostPty *pty)
 {
     pty->disarmed = true;
     atomic_store(&pty->ready, false);
+    for (size_t i = 0; i < ACTIVE; ++i) if (pty->active[i].term)
+        atomic_store(&pty->active[i].term->fence->valid, false);
+    for (size_t i = 0; i < TOMBS; ++i) if (pty->tomb[i].term)
+        atomic_store(&pty->tomb[i].term->fence->valid, false);
+}
+
+static void slot_invalidate(void *data)
+{
+    HostPty *pty = data;
+    pthread_mutex_lock(&pty->mu);
+    fence_locked(pty);
+    pthread_mutex_unlock(&pty->mu);
+}
+
+static void stop_locked(HostPty *pty)
+{
+    fence_locked(pty);
     for (size_t i = 0; i < ACTIVE; ++i) if (pty->active[i].gen)
         begin_close(pty, &pty->active[i], now_ns(pty), "local_stop", MD_MCP_CANCELLED, false, true);
     for (size_t i = 0; i < TOMBS; ++i) retire_slot(&pty->tomb[i]);
     wake(pty);
 }
 
-void host_pty_stop(HostPty *pty)
+static void slot_stop(void *data)
 {
-    if (!pty) return;
+    HostPty *pty = data;
     pthread_mutex_lock(&pty->mu);
     stop_locked(pty);
     pthread_mutex_unlock(&pty->mu);
 }
 
-void host_pty_destroy(HostPty *pty)
+static void slot_destroy(void *data)
 {
-    if (!pty) return;
+    HostPty *pty = data;
     pthread_mutex_lock(&pty->mu);
     pty->stopping = true;
     stop_locked(pty);
@@ -655,6 +679,16 @@ void host_pty_destroy(HostPty *pty)
     pthread_cond_destroy(&pty->cv);
     pthread_mutex_destroy(&pty->mu);
     free(pty);
+}
+
+static void slot_wake(void *pty) { host_pty_wake(pty); }
+
+void host_pty_attach(HostServices *services, const HostPtyConfig *cfg)
+{
+    if (services->pty.instance || atomic_load(&services->fenced) ||
+        !(services->policy->enabled & MD_FEATURE_SHELL)) return;
+    services->pty = (HostServiceSlot){.instance = host_pty_create(cfg), .invalidate = slot_invalidate,
+        .wake = slot_wake, .stop = slot_stop, .destroy = slot_destroy};
 }
 
 static MdMcpCode admit(HostPty *pty, const Owner *owner, unsigned cols, unsigned rows, Slot **out)
@@ -873,7 +907,7 @@ static cJSON *reply_metadata(const void *payload)
 static bool reply_valid(const void *payload)
 {
     const Reply *r = payload;
-    return !r->fence || atomic_load(&r->fence->valid);
+    return fence_valid(r->fence);
 }
 
 static void reply_free(void *payload)
@@ -890,9 +924,9 @@ static Reply *new_reply(MdMcpOutcome *out, Tool tool, size_t size, Terminal *ter
     r->tool = tool;
     out->payload = r;
     out->metadata = reply_metadata;
-    out->payload_valid = reply_valid;
     out->free_payload = reply_free;
     if (term) {
+        out->payload_valid = reply_valid;
         r->fence = term->fence;
         atomic_fetch_add(&r->fence->refs, 1);
     }
@@ -977,6 +1011,14 @@ static MdMcpOutcome mcp_commit(const MdMcpCaller *caller, const cJSON *args, voi
     if (!s) goto done;
     memcpy(out.handle, s->handle, sizeof(out.handle));
     out.state = state_name(s->state);
+    if (r->tool == TOOL_OPEN) {
+        /* The handle exists now. Fence its only admission receipt against
+         * this terminal, not against unrelated changes to the ACL view. */
+        atomic_fetch_add(&s->term->fence->refs, 1);
+        out.payload = s->term->fence;
+        out.payload_valid = fence_valid;
+        out.free_payload = fence_release;
+    }
     if (s->state == FAILED) { out.code = s->error; goto done; }
     if (s->state < CLOSED && (s->state < CLOSING || s->drain) && now >= slot_deadline(s)) {
         begin_close(pty, s, now, "deadline", MD_MCP_TIMEOUT, false, false);
@@ -993,10 +1035,10 @@ static MdMcpOutcome mcp_commit(const MdMcpCaller *caller, const cJSON *args, voi
         if (r->tool == TOOL_READ) mcp_read(s, &out, r->offset, r->len);
         else if (r->tool == TOOL_SNAPSHOT) mcp_snapshot(s, &out);
         else if (s->state == RUNNING && r->tool == TOOL_WRITE) {
-            Reply *reply = new_reply(&out, TOOL_WRITE, 0, NULL);
+            Reply *reply = new_reply(&out, TOOL_WRITE, 0, s->term);
             if (reply && write_input(s, r->bytes, r->len, r->offset, &out.code)) reply->next = s->term->accepted;
         } else if (s->state == RUNNING && r->tool == TOOL_RESIZE) {
-            Reply *reply = new_reply(&out, TOOL_RESIZE, 0, NULL);
+            Reply *reply = new_reply(&out, TOOL_RESIZE, 0, s->term);
             if (reply) {
                 reply->cols = (int)(s->cols = r->cols); reply->rows = (int)(s->rows = r->rows);
                 s->resize_pending = true;
