@@ -105,6 +105,36 @@ class OutputDirTests(unittest.TestCase):
         (exported / '.gitignore').write_text('build/\n')
         self.assertFalse(output_allowed(exported, exported / 'build/out'))
 
+    def test_ffmpeg_output_guard(self):
+        # A copy of the shared script in the fixture tree, so its own tree is the Git repository.
+        ffmpeg = Path(__file__).resolve().parents[1] / 'ffmpeg'
+        scripts = self.tree / 'packaging/ffmpeg'
+        scripts.mkdir()
+        for name in ('build-minimal-lgpl.sh', 'profile-encoders.sh'):
+            (scripts / name).write_bytes((ffmpeg / name).read_bytes())
+            (scripts / name).chmod(0o755)
+        source = self.root / 'ffmpeg-source'
+        source.mkdir()
+        (source / 'configure').write_text('#!/bin/sh\nexit 3\n')
+        (source / 'configure').chmod(0o755)
+        (self.tree / 'build').mkdir()
+
+        def run(out):
+            return subprocess.run(['sh', str(scripts / 'build-minimal-lgpl.sh'), 'macos', str(source), str(out)],
+                                  capture_output=True, text=True)
+        for refused in (self.tree / 'qual-out', self.tree / 'packaging/out', source / 'out'):
+            with self.subTest(out=refused):
+                result = run(refused)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertRegex(result.stderr, 'Git-ignored|outside SOURCE')
+                self.assertFalse(refused.exists())
+        accepted = self.tree / 'build/ffmpeg'
+        result = run(accepted)
+        # Past the guard: the fixture's configure then fails the build.
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('must be outside', result.stderr)
+        self.assertTrue((accepted / 'build').is_dir())
+
     def test_build_app_refuses_before_creating_output(self):
         here = Path(__file__).resolve().parent
         out = here / 'never-created-by-test'

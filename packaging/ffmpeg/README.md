@@ -1,8 +1,9 @@
 # Minimal LGPL FFmpeg profiles
 
 Build with `build-minimal-lgpl.sh PROFILE SOURCE OUTPUT`. SOURCE must be a clean,
-extracted, pinned FFmpeg tree. OUTPUT must be a new absolute path outside both
-SOURCE and the metadesk worktree. The script interface is unchanged; see its
+extracted, pinned FFmpeg tree. OUTPUT must be a new absolute path outside
+SOURCE, and outside the metadesk worktree or in a Git-ignored directory of it
+(for example `build/`). The script interface is unchanged; see its
 header for toolchain/header overrides. Windows patches a private source copy,
 retains `patches/`, `patches.txt`, `configure-args.txt` and build logs in OUTPUT,
 and fails closed if the carried patch no longer applies.
