@@ -25,6 +25,7 @@
 #include "stream.h"
 #include "send_queue.h"
 #include "viewer_screenshot.h"
+#include "viewer_files.h"
 #ifdef MD_HAVE_CLIENT_AUDIO
 #include "audio_playback.h"
 #endif
@@ -325,20 +326,7 @@ typedef struct {
     const char *screenshot_status;
     MdFilePick *screenshot_picker;
     MdFileStage *screenshot_stage;
-    struct {
-        MdFeatureOperation *op;
-        MdWireFeature direction;
-        SDL_RWops *source;
-        char *source_path;
-        char name[1025];
-        MdFileStage *stage;
-        MdFilePick *picker;
-        EVP_MD_CTX *hash;
-        uint64_t size, progress, deadline;
-        const char *status;
-        size_t buffered;
-        uint8_t buffer[MD_FEATURE_DATA_MAX];
-    } file;
+    MdViewerFile file;
     MdFeatureOperations feature_ops;   /* receive/UI owner */
     uint32_t      bound_features;      /* immutable for this writer lifetime */
     uint8_t       held_at_connect[SDL_NUM_SCANCODES];
@@ -1412,8 +1400,6 @@ static bool client_start_writer(ClientCtx *ctx, MdStream *stream) {
     return false;
 }
 
-static void client_file_clear(ClientCtx *, const char *, bool);
-
 static void client_stop_writer(ClientCtx *ctx) {
     ClientWriter *w = &ctx->writer;
     if (!w->stream) return;
@@ -1423,7 +1409,7 @@ static void client_stop_writer(ClientCtx *ctx) {
     pthread_cond_broadcast(&w->ready);
     pthread_mutex_unlock(&w->mu);
     pthread_join(w->thread, NULL);
-    client_file_clear(ctx, NULL, false);
+    md_viewer_file_clear(&ctx->file, NULL, false);
     client_clipboard_files_destroy(ctx->clipboard_files);
     ctx->clipboard_files = NULL;
     md_send_queue_clear(&w->control);
@@ -1843,220 +1829,81 @@ static void client_terminal_end(ClientCtx *ctx, uint64_t id, const char *status,
 }
 #endif
 
-#define CLIENT_FILE_MAX (64u * 1024u * 1024u)
+static MdFeatureOperation *client_file_start(void *data, MdWireFeature feature, const cJSON *args) {
+    ClientCtx *ctx = data;
+    if (ctx->next_feature_id == UINT64_MAX) return NULL;
+    char *json = cJSON_PrintUnformatted(args);
+    if (!json) return NULL;
+    MdFeatureFrame f = {.feature = feature, .kind = MD_FEATURE_START, .operation_id = ++ctx->next_feature_id,
+        .body = (const uint8_t *)json, .body_len = strlen(json)};
+    MdFeatureOperation *op = NULL;
+    bool ok = md_feature_admit(&ctx->feature_ops, &f, MD_FEATURE_VIEWER, ctx->bound_features,
+                               ctx->granted_features, &op) == MD_FEATURE_DISPATCH &&
+        client_queue_feature(ctx, &f, MD_SEND_PROGRESS);
+    if (!ok && op) md_feature_retire(op);
+    cJSON_free(json);
+    return ok ? op : NULL;
+}
 
-static void client_file_release(ClientCtx *ctx, bool cancel) {
-    MdFeatureOperation *op = ctx->file.op;
-    if (!op || !op->id) { ctx->file.op = NULL; return; }
-    uint64_t id = op->id;
+static bool client_file_send(void *data, const MdFeatureFrame *f, MdFeatureSendClass cls) {
+    return client_queue_feature(data, f, cls);
+}
+
+static void client_file_retire(void *data, uint64_t id, MdWireFeature feature, bool cancel) {
+    ClientCtx *ctx = data;
     if (cancel) {
         /* Keep a queued START ahead of CANCEL, as for screenshots. */
-        MdFeatureFrame f = {.feature = op->feature, .kind = MD_FEATURE_CANCEL, .operation_id = id};
+        MdFeatureFrame f = {.feature = feature, .kind = MD_FEATURE_CANCEL, .operation_id = id};
         client_queue_feature(ctx, &f, MD_SEND_TERMINAL);
     }
     pthread_mutex_lock(&ctx->writer.mu);
     if (!cancel) md_feature_queue_cancel(&ctx->writer.feature, id);
     md_feature_queue_release(&ctx->writer.feature, id);
     pthread_mutex_unlock(&ctx->writer.mu);
-    md_feature_retire(op);
-    ctx->file.op = NULL;
+    for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i)
+        if (ctx->feature_ops.active[i].id == id) { md_feature_retire(&ctx->feature_ops.active[i]); break; }
 }
 
-static void client_file_clear(ClientCtx *ctx, const char *status, bool cancel) {
-    client_file_release(ctx, cancel);
-    if (ctx->file.source) SDL_RWclose(ctx->file.source);
-    SDL_free(ctx->file.source_path);
-    md_file_pick_destroy(ctx->file.picker);
-    md_file_stage_destroy(ctx->file.stage);
-    EVP_MD_CTX_free(ctx->file.hash);
-    memset(&ctx->file, 0, sizeof(ctx->file));
-    ctx->file.status = status;
+static MdFilePick *client_file_pick(void *data, const char *name) {
+    return md_file_pick_save_async(client_picker_parent(data), "Save received file", name);
 }
-
-static const char *client_file_basename(const char *path) {
-    const char *name = path;
-    for (const char *ch = path; *ch; ++ch)
-        if (*ch == '/' || *ch == '\\') name = ch + 1;
-    return name;
+static bool client_file_pick_poll(void *data, MdFilePick *pick, MdFileResult *result, char **path) {
+    (void)data;
+    return md_file_pick_poll(pick, result, path);
 }
+static void client_file_pick_destroy(void *data, MdFilePick *pick) {
+    (void)data;
+    md_file_pick_destroy(pick);
+}
+static bool client_file_cancelled(void *data) {
+    ClientCtx *ctx = data;
+    return !ctx->stream || client_save_cancelled(ctx->stream);
+}
+static bool client_file_read(void *rw, void *data, size_t length) {
+    return SDL_RWread(rw, data, 1, length) == length;
+}
+static void client_file_close(void *rw) { SDL_RWclose(rw); }
 
 /* Takes ownership of the SDL drop string, even on rejection. */
 static void client_file_drop(ClientCtx *ctx, char *path) {
-    if (!path || !ctx->stream || !(ctx->granted_features & MD_FEATURE_FILES_WRITE) ||
-        ctx->file.op || ctx->file.picker) { SDL_free(path); return; }
-    client_file_clear(ctx, NULL, false);
-    SDL_RWops *source = SDL_RWFromFile(path, "rb");
-    Sint64 size = source ? SDL_RWsize(source) : -1;
-    if (size < 0 || size > CLIENT_FILE_MAX) {
-        if (source) SDL_RWclose(source);
-        SDL_free(path);
-        ctx->file.status = "Cannot read this file or it exceeds 64 MiB";
-        return;
+    if (path && ctx->stream && !md_viewer_file_busy(&ctx->file) &&
+        (ctx->granted_features & MD_FEATURE_FILES_WRITE)) {
+        SDL_RWops *rw = SDL_RWFromFile(path, "rb");
+        MdViewerFileSource source = {rw, rw ? client_file_read : NULL, rw ? client_file_close : NULL};
+        md_viewer_file_drop(&ctx->file, source, rw ? SDL_RWsize(rw) : -1, path, ctx->granted_features);
     }
-    ctx->file.source = source;
-    ctx->file.source_path = path;
-    ctx->file.size = (uint64_t)size;
-    ctx->file.status = "Choose the host write root and destination, then Send";
+    SDL_free(path);
 }
 
-static void client_file_start(ClientCtx *ctx, bool write) {
-    MdWireFeature direction = write ? MD_WIRE_FILES_WRITE : MD_WIRE_FILES_READ;
-    if (ctx->file.op || ctx->file.picker || ctx->next_feature_id == UINT64_MAX ||
-        !(ctx->granted_features & md_feature_grant(direction)) || (write && !ctx->file.source))
-        return;
-    char root[33], path[1025];
-    md_overlay_file_target(ctx->overlay, root, path);
-    if (!*root || !*path) return;
-    if (!write) client_file_clear(ctx, NULL, false);
-    cJSON *args = cJSON_CreateObject();
-    bool ok = args && cJSON_AddStringToObject(args, "root", root) &&
-        cJSON_AddStringToObject(args, "path", path) &&
-        (!write || cJSON_AddNumberToObject(args, "size", (double)ctx->file.size));
-    char *json = ok ? cJSON_PrintUnformatted(args) : NULL;
-    cJSON_Delete(args);
-    MdFeatureFrame start = {.feature = direction, .kind = MD_FEATURE_START,
-        .operation_id = ++ctx->next_feature_id, .body = (const uint8_t *)json,
-        .body_len = json ? strlen(json) : 0};
-    ctx->file.hash = EVP_MD_CTX_new();
-    ok = json && ctx->file.hash && EVP_DigestInit_ex(ctx->file.hash, EVP_sha256(), NULL) == 1 &&
-        md_feature_admit(&ctx->feature_ops, &start, MD_FEATURE_VIEWER, ctx->bound_features,
-                         ctx->granted_features, &ctx->file.op) == MD_FEATURE_DISPATCH &&
-        client_queue_feature(ctx, &start, MD_SEND_PROGRESS);
-    cJSON_free(json);
-    if (!ok) { client_file_clear(ctx, "Could not start file transfer", false); return; }
-    snprintf(ctx->file.name, sizeof(ctx->file.name), "%s", client_file_basename(path));
-    ctx->file.direction = direction;
-    ctx->file.status = write ? "Sending file…" : "Receiving file…";
-    ctx->file.deadline = md_feature_stall_deadline(direction, md_monotonic_ns());
-}
-
-static bool client_file_receipt(ClientCtx *ctx, const cJSON *json) {
-    cJSON *sha = cJSON_GetObjectItemCaseSensitive(json, "sha256");
-    if (!cJSON_IsString(sha) || strlen(sha->valuestring) != 64) return false;
-    uint8_t digest[32];
-    char hex[65];
-    if (EVP_DigestFinal_ex(ctx->file.hash, digest, NULL) != 1) return false;
-    for (size_t i = 0; i < sizeof(digest); ++i) snprintf(hex + i*2, 3, "%02x", digest[i]);
-    return !strcmp(hex, sha->valuestring);
-}
-
-static void client_file_receive(ClientCtx *ctx, const MdFeatureFrame *frame,
+static void client_file_feature(ClientCtx *ctx, const MdFeatureFrame *frame,
                                 MdFeatureOperation *op, const cJSON *json) {
-    if (frame->kind == MD_FEATURE_CANCEL) {
-        client_file_clear(ctx, "File transfer cancelled", false);
-        return;
-    }
-    if (!op || op != ctx->file.op) return;
-    bool write = op->feature == MD_WIRE_FILES_WRITE;
-    if (frame->kind == MD_FEATURE_STATE) {
-        cJSON *error = cJSON_GetObjectItemCaseSensitive(json, "error");
-        cJSON *status = cJSON_GetObjectItemCaseSensitive(json, "status");
-        if (cJSON_IsString(error)) {
-            cJSON *published = cJSON_GetObjectItemCaseSensitive(json, "published");
-            client_file_clear(ctx, cJSON_IsTrue(published) ?
-                "Upload published; host could not confirm durability" : "Host refused or stopped the file transfer", false);
-            return;
-        }
-        if (!cJSON_IsString(status)) goto invalid;
-        if (!op->opened && !strcmp(status->valuestring, "open")) {
-            cJSON *size = cJSON_GetObjectItemCaseSensitive(json, "size");
-            if (!cJSON_IsNumber(size) || !(size->valuedouble >= 0 && size->valuedouble <= CLIENT_FILE_MAX) ||
-                size->valuedouble != (uint64_t)size->valuedouble) goto invalid;
-            if (write && ctx->file.size != (uint64_t)size->valuedouble) goto invalid;
-            ctx->file.size = (uint64_t)size->valuedouble;
-            if (!write && md_file_stage_open_private(ctx->file.size, &ctx->file.stage) != MD_FILE_OK)
-                goto invalid;
-            op->opened = true;
-        } else if (op->opened && !strcmp(status->valuestring, "complete")) {
-            uint64_t length = op->flow[write ? MD_FEATURE_VIEWER : MD_FEATURE_HOST].next;
-            if (length != ctx->file.size || !client_file_receipt(ctx, json)) goto invalid;
-            if (write) client_file_clear(ctx, "File sent and verified", false);
-            else {
-                client_file_release(ctx, false);
-                ctx->file.picker = md_file_pick_save_async(client_picker_parent(ctx), "Save received file",
-                                                           ctx->file.name[0] ? ctx->file.name : "download");
-                if (!ctx->file.picker) client_file_clear(ctx, "Save dialog unavailable", false);
-                else ctx->file.status = "File verified; choose where to save it";
-            }
-            return;
-        } else goto invalid;
-    } else if (frame->kind == MD_FEATURE_DATA && !write && op->opened) {
-        if (md_file_stage_append(ctx->file.stage, frame->position, frame->body, frame->body_len) != MD_FILE_OK ||
-            EVP_DigestUpdate(ctx->file.hash, frame->body, frame->body_len) != 1) goto invalid;
-        ctx->file.progress = op->flow[MD_FEATURE_HOST].next;
-    } else if (frame->kind == MD_FEATURE_CREDIT && write && op->opened) {
-        if (op->flow[MD_FEATURE_VIEWER].cap > ctx->file.size) goto invalid;
-        ctx->file.progress = frame->position;
-    } else goto invalid;
-    ctx->file.deadline = md_feature_stall_deadline(op->feature, md_monotonic_ns());
-    return;
-invalid:
-    client_file_clear(ctx, "File transfer failed validation or local I/O", true);
-}
-
-static void client_file_pump(ClientCtx *ctx, MdStream *stream) {
-    if (ctx->file.picker) {
-        MdFileResult result;
-        char *path = NULL;
-        if (!stream || client_save_cancelled(stream)) {
-            client_file_clear(ctx, "File save cancelled", false);
-            return;
-        }
-        if (!md_file_pick_poll(ctx->file.picker, &result, &path)) return;
-        if (result == MD_FILE_OK)
-            result = md_file_stage_commit_to(ctx->file.stage, path, client_save_cancelled, stream);
-        free(path);
-        client_file_clear(ctx, result == MD_FILE_OK ? "File saved" :
-            result == MD_FILE_CANCELLED ? "File save cancelled" : "Could not save file at that location", false);
-        return;
-    }
-    MdFeatureOperation *op = ctx->file.op;
-    if (!op) return;
-    if (md_monotonic_ns() >= ctx->file.deadline) {
-        client_file_clear(ctx, "File transfer timed out", true);
-        return;
-    }
-    if (!op->opened) return;
-    MdFeatureFrame f = {.feature = op->feature, .operation_id = op->id};
-    if (op->feature == MD_WIRE_FILES_WRITE) {
-        MdFeatureFlow *flow = &op->flow[MD_FEATURE_VIEWER];
-        if (flow->next == flow->cap) return;
-        size_t n = (size_t)(flow->cap - flow->next);
-        if (n > sizeof(ctx->file.buffer)) goto fail;
-        if (!ctx->file.buffered) {
-            if (SDL_RWread(ctx->file.source, ctx->file.buffer, 1, n) != n) goto fail;
-            if (EVP_DigestUpdate(ctx->file.hash, ctx->file.buffer, n) != 1) goto fail;
-            ctx->file.buffered = n;
-        }
-        f.kind = MD_FEATURE_DATA;
-        f.position = flow->next;
-        f.body = ctx->file.buffer;
-        f.body_len = ctx->file.buffered;
-        if (client_queue_feature(ctx, &f, MD_SEND_PROGRESS)) {
-            flow->next += f.body_len;
-            ctx->file.buffered = 0;
-        }
-    } else {
-        MdFeatureFlow *flow = &op->flow[MD_FEATURE_HOST];
-        if (flow->next != flow->cap) return;
-        uint64_t remaining = ctx->file.size - flow->next;
-        uint32_t n = remaining < MD_FEATURE_DATA_MAX ? (uint32_t)remaining : MD_FEATURE_DATA_MAX;
-        if (!n && flow->next == flow->consumed) return;
-        f.kind = MD_FEATURE_CREDIT;
-        f.position = flow->next;
-        f.value = n;
-        if (client_queue_feature(ctx, &f, MD_SEND_PROGRESS))
-            md_feature_credit(flow, false, f.position, n);
-    }
-    return;
-fail:
-    client_file_clear(ctx, "Could not read the local upload", true);
+    md_viewer_file_frame(&ctx->file, frame, op, json, md_monotonic_ns());
 }
 
 static const ClientFeatureHandler client_feature_handlers[MD_WIRE_FEATURE_END] = {
     [MD_WIRE_SCREENSHOT] = client_screenshot_feature,
-    [MD_WIRE_FILES_READ] = client_file_receive,
-    [MD_WIRE_FILES_WRITE] = client_file_receive,
+    [MD_WIRE_FILES_READ] = client_file_feature,
+    [MD_WIRE_FILES_WRITE] = client_file_feature,
 #ifdef MD_HAVE_CLIENT_AUDIO
     [MD_WIRE_AUDIO_LIVE] = client_audio_feature,
 #endif
@@ -2086,7 +1933,7 @@ static void client_handle_feature(ClientCtx *ctx, const MdPacketHeader *hdr, con
 #endif
     else if (result == MD_FEATURE_FLOW_ERROR &&
              (frame.feature == MD_WIRE_FILES_READ || frame.feature == MD_WIRE_FILES_WRITE))
-        client_file_clear(ctx, "File transfer flow-control failure", true);
+        md_viewer_file_clear(&ctx->file, "File transfer flow-control failure", true);
     else if (result == MD_FEATURE_FLOW_ERROR && frame.feature == MD_WIRE_SCREENSHOT)
         client_screenshot_abort(ctx, "Screenshot transfer failed", true);
 #ifdef MD_HAVE_CLIENT_AUDIO
@@ -2318,9 +2165,9 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
 #endif
         .file_read = stream && (ctx->granted_features & MD_FEATURE_FILES_READ),
         .file_write = stream && (ctx->granted_features & MD_FEATURE_FILES_WRITE),
-        .file_busy = ctx->file.op || ctx->file.picker || client_clipboard_files_busy(ctx->clipboard_files),
-        .file_source = ctx->file.source_path ? client_file_basename(ctx->file.source_path) : NULL,
-        .file_status = ctx->file.op || ctx->file.picker || ctx->file.source ? ctx->file.status :
+        .file_busy = md_viewer_file_busy(&ctx->file) || client_clipboard_files_busy(ctx->clipboard_files),
+        .file_source = ctx->file.source.read ? ctx->file.source_name : NULL,
+        .file_status = md_viewer_file_active(&ctx->file) ? ctx->file.status :
             client_clipboard_files_notice(ctx->clipboard_files) ? client_clipboard_files_notice(ctx->clipboard_files) : ctx->file.status, .file_done = ctx->file.progress, .file_size = ctx->file.size,
         .screenshot_available = stream && (ctx->granted_features & MD_FEATURE_SCREENSHOT) && !ctx->screenshot_op,
         .screenshot_status = stream ? ctx->screenshot_status : NULL,
@@ -2440,14 +2287,19 @@ static void pump_client_ui(ClientCtx *ctx, MdStream *stream) {
     if (!ctx->terminal.visible && !ctx->terminal.op) md_terminal_clear(&ctx->terminal, NULL);
     md_terminal_pump(&ctx->terminal);
 #endif
-    if (action == MD_OVERLAY_FILE_SEND && stream) client_file_start(ctx, true);
-    if (action == MD_OVERLAY_FILE_RECEIVE && stream) client_file_start(ctx, false);
+    if ((action == MD_OVERLAY_FILE_SEND || action == MD_OVERLAY_FILE_RECEIVE) && stream) {
+        char root[33], path[1025];
+        md_overlay_file_target(ctx->overlay, root, path);
+        if (action == MD_OVERLAY_FILE_SEND)
+            md_viewer_file_send(&ctx->file, root, path, ctx->granted_features, md_monotonic_ns());
+        else md_viewer_file_receive(&ctx->file, root, path, ctx->granted_features);
+    }
     if (action == MD_OVERLAY_FILE_CANCEL) {
-        if (ctx->file.op || ctx->file.picker || ctx->file.source)
-            client_file_clear(ctx, "File transfer cancelled", true);
+        if (md_viewer_file_active(&ctx->file))
+            md_viewer_file_clear(&ctx->file, "File transfer cancelled", true);
         else client_clipboard_files_cancel(ctx->clipboard_files);
     }
-    client_file_pump(ctx, stream);
+    md_viewer_file_pump(&ctx->file, stream && !client_save_cancelled(stream), md_monotonic_ns());
     if (action == MD_OVERLAY_SCREENSHOT && stream) client_request_screenshot(ctx);
     if (action == MD_OVERLAY_SAVE_SCREENSHOT && stream) client_save_screenshot(ctx, stream);
     if (action == MD_OVERLAY_QUIT) g_running = 0;
@@ -3088,6 +2940,9 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
 #endif
     ctx.monitor_control=monitor_control;
     strcpy(ctx.requested_output,requested_output);
+    md_viewer_file_init(&ctx.file, (MdViewerFileWire){&ctx, client_file_start, client_file_send,
+        client_file_retire, client_file_pick, client_file_pick_poll, client_file_pick_destroy,
+        client_file_cancelled});
     /* The owner's revocation watch and each successive bridge share this
      * process-lifetime wake channel. The request ID still gates every reply. */
     ctx.session_ch = go_channel_create(1);
@@ -3579,9 +3434,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
                     ctx.writer.features = grants.features;
                     pthread_cond_signal(&ctx.writer.ready);
                     pthread_mutex_unlock(&ctx.writer.mu);
-                    if ((ctx.file.direction && !(grants.features & md_feature_grant(ctx.file.direction))) ||
-                        (ctx.file.source && !(grants.features & MD_FEATURE_FILES_WRITE)))
-                        client_file_clear(&ctx, "File grant removed", false);
+                    md_viewer_file_grants(&ctx.file, grants.features);
 #ifdef MD_HAVE_CLIENT_AUDIO
                     if (!(grants.features & MD_FEATURE_AUDIO_LIVE))
                         client_audio_stop(&ctx, NULL, false);
