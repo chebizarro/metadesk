@@ -105,3 +105,17 @@ may initialize the native accessibility backend (this is not a video test).
 retaining private relay` cover malformed/expired proofs, history/decoy answers
 and duplicate delivery. The startup gate checks identity-free client refusal
 and invisible GUI failure before any connection.
+
+
+## Host terminal
+
+Request `--feature shell` and connect to a host that separately grants and
+provides shell access. In the F1 overlay, choose **Open terminal…** and confirm
+command execution as the host desktop user. Click the terminal screen to type;
+Escape releases terminal focus and opens the controls. **Stop terminal** or
+closing the pane stops the shell. Resizing the pane updates the host PTY size.
+
+The libvterm viewer renders the host VT stream as a UTF-8 screen, including the
+alternate screen. It has no scrollback, clipboard bridge, active hyperlinks or
+remote control of the window title. Builds without libvterm do not offer a pane:
+the W5.1 viewer stream does not carry screen snapshots.

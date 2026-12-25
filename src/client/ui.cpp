@@ -1,3 +1,6 @@
+#ifdef MD_HAVE_VIEWER_TERMINAL
+#include "terminal_view.h"
+#endif
 /*
  * metadesk — ui.cpp
  * Dear ImGui overlay for the human client.
@@ -284,6 +287,9 @@ void md_overlay_render(MdOverlay *o, const MdOverlayStats *stats) {
         ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.7f, 0.6f), "F1: stats");
         ImGui::End();
 
+#ifdef MD_HAVE_VIEWER_TERMINAL
+        if (stats->terminal) md_terminal_draw(stats->terminal);
+#endif
         render_draw_data(o);
         return;
     }
@@ -363,6 +369,25 @@ void md_overlay_render(MdOverlay *o, const MdOverlayStats *stats) {
                     stats->granted_caps & MD_CAP_AGENT ? "yes" : "no",
                     stats->granted_caps & MD_CAP_INPUT ? "yes" : "no");
     }
+#ifdef MD_HAVE_VIEWER_TERMINAL
+    if (stats->terminal_available) {
+        if (stats->terminal->op) {
+            if (ImGui::Button("Stop terminal")) o->action = MD_OVERLAY_TERMINAL_STOP;
+        } else if (ImGui::Button("Open terminal…")) {
+            ImGui::OpenPopup("Open host terminal?");
+        }
+        if (ImGui::BeginPopupModal("Open host terminal?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("This shell grants command execution as the host desktop user.");
+            if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+            ImGui::SameLine();
+            if (ImGui::Button("Open terminal")) {
+                o->action = MD_OVERLAY_TERMINAL_OPEN;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+    }
+#endif
     if (stats->connected && stats->screenshot_available && ImGui::Button("Capture screenshot"))
         o->action = MD_OVERLAY_SCREENSHOT;
     if (stats->connected && stats->screenshot_png) {
@@ -435,6 +460,9 @@ void md_overlay_render(MdOverlay *o, const MdOverlayStats *stats) {
 
     ImGui::End();
 
+#ifdef MD_HAVE_VIEWER_TERMINAL
+    if (stats->terminal) md_terminal_draw(stats->terminal);
+#endif
     render_draw_data(o);
 }
 

@@ -977,6 +977,9 @@ host_deps = [dep_metadesk] + dep_oh_fetch
 vterm_dep = dependency('vterm', version : '>=0.3.3', required : get_option('shell'))
 if vterm_dep.found()
   host_sources += files('src/host/host_pty.c')
+  if host_os == 'windows'
+    host_sources += files('src/host/pty_conpty.cpp')
+  endif
   host_deps += vterm_dep
   host_c_args += '-DHAVE_HOST_PTY'
 endif
@@ -1167,9 +1170,18 @@ if enable_client
     'src/client/render.c',
     'src/client/ui.cpp',
   )
-  metadesk_client = executable('metadesk-client', client_sources,
+  terminal_sources = []
+  terminal_deps = []
+  terminal_args = []
+  if vterm_dep.found()
+    terminal_sources = files('src/client/terminal_protocol.c', 'src/client/terminal_view.cpp')
+    terminal_deps = [vterm_dep]
+    terminal_args = ['-DMD_HAVE_VIEWER_TERMINAL']
+  endif
+  metadesk_client = executable('metadesk-client', client_sources + terminal_sources,
+    c_args : terminal_args, cpp_args : terminal_args,
     include_directories : [core_inc],
-    dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps,
+    dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps + terminal_deps,
     install : true,
     install_rpath : _product_exe_rpath,
   )
@@ -1217,9 +1229,10 @@ if enable_client
     files('tests/test_client_session.c', 'src/client/viewer_input.c', 'src/client/rates.c',
           'src/client/viewer_screenshot.c', 'src/client/file_actions.c',
           'src/client/file_picker.c', file_picker,
-          'src/client/render.c', 'src/client/ui.cpp'),
+          'src/client/render.c', 'src/client/ui.cpp') + terminal_sources,
+    c_args : terminal_args, cpp_args : terminal_args,
     include_directories : [core_inc, include_directories('src/client')],
-    dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps)
+    dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps + terminal_deps)
   test('client session refusal', test_client_session)
 endif
 
@@ -1549,14 +1562,30 @@ test_mcp_context = executable('test_mcp_context',
 test('MCP contextual dispatch', test_mcp_context, timeout : 15)
 
 if vterm_dep.found() and host_machine.system() != 'windows'
+  pty_viewer_sources = []
+  pty_viewer_deps = []
+  pty_viewer_args = []
+  if enable_client
+    pty_viewer_sources = files('src/client/terminal_protocol.c', 'src/client/viewer_input.c')
+    pty_viewer_deps = [dep_sdl2]
+    pty_viewer_args = ['-DMD_HAVE_VIEWER_TERMINAL']
+  endif
   test_host_pty = executable('test_host_pty',
     files('tests/test_host_pty.c', 'src/host/host_pty.c', 'src/host/host_services.c',
           'src/host/capture_owner.c', 'src/host/instance_lock.c') + host_files_sources,
-    include_directories : include_directories('src/host'),
-    dependencies : [dep_metadesk, vterm_dep],
+    sources : pty_viewer_sources,
+    include_directories : include_directories('src/host', 'src/client'),
+    dependencies : [dep_metadesk, vterm_dep] + pty_viewer_deps,
+    c_args : pty_viewer_args,
   )
   test('host PTY service', test_host_pty, timeout : 15)
 endif
+if host_os == 'windows' and vterm_dep.found()
+  # Requires a limited interactive desktop session (not a hosted CI service).
+  executable('test_pty_conpty', files('tests/test_pty_conpty.cpp', 'src/host/pty_conpty.cpp'),
+    include_directories : include_directories('src/host'))
+endif
+
 
 # ── Tools ────────────────────────────────────────────────────────────────────
 # Diagnostic utilities (capture_frame, atspi_dump are useful for manual backend
