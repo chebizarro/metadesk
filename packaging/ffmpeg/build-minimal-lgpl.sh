@@ -2,8 +2,7 @@
 # Build shared avcodec/avutil, desktop host resampling, and native H.264 decode/parser and platform encoders.
 # Usage: build-minimal-lgpl.sh macos|windows|container|flatpak SOURCE OUTPUT
 # SOURCE: clean, already extracted, pinned FFmpeg source (not downloaded here).
-# OUTPUT: NEW absolute directory OUTSIDE SOURCE, and outside the metadesk worktree
-#         or in a Git-ignored directory of it.
+# OUTPUT: NEW absolute directory OUTSIDE SOURCE and the metadesk worktree.
 # Installed libraries: OUTPUT/install; logs/config: OUTPUT/build, OUTPUT/*.txt.
 # Native builds by default. Cross builds: MD_FFMPEG_TARGET_OS, MD_FFMPEG_ARCH,
 # MD_FFMPEG_CROSS_PREFIX; CC/AR/PKG_CONFIG select the toolchain. Header/library
@@ -25,13 +24,7 @@ encoders=$("$script_dir/profile-encoders.sh" "$profile")
 parent=$(cd "$(dirname "$3")" && pwd -P)
 out=$parent/$(basename "$3")
 repo=$(cd "$(dirname "$0")/../.." && pwd -P)
-case "$out/" in "$source/"*) fail "OUTPUT must be outside SOURCE" ;; esac
-# Inside the metadesk tree only a Git-ignored path (for example under build/);
-# tracked paths and trees without Git metadata are refused.
-case "$out/" in "$repo/"*)
-    git -C "$repo" check-ignore -q -- "$out" 2>/dev/null ||
-        fail "OUTPUT must be outside the metadesk tree or in a Git-ignored directory of it" ;;
-esac
+case "$out/" in "$source/"*|"$repo/"*) fail "OUTPUT must be outside both source trees" ;; esac
 mkdir "$out"
 mkdir "$out/build"
 # Patch a private source copy, never the caller's pristine pinned source tree.
