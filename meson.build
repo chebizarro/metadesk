@@ -1052,6 +1052,17 @@ if audio_found
     audio_deps += [dep_speexdsp]
     audio_args += ['-DMD_AUDIO_HAVE_SPEEX']
   endif
+  if host_os == 'windows'
+    host_sources += files('src/host/audio_wasapi.cpp', 'src/host/audio_wasapi_host.c')
+    wasapi_deps = [cc.find_library('ole32'), cc.find_library('uuid'),
+      cc.find_library('ksuser'), cc.find_library('wtsapi32'), cc.find_library('user32')]
+    host_deps += wasapi_deps
+    host_c_args += '-DMD_HAVE_WASAPI'
+    test_wasapi = executable('test_audio_wasapi',
+      files('tests/test_audio_wasapi.cpp', 'src/host/audio_wasapi.cpp'),
+      include_directories : include_directories('src/host'), dependencies : wasapi_deps)
+    test('WASAPI packet PCM', test_wasapi)
+  endif
   host_sources += audio_sources
   host_deps += audio_deps
   host_c_args += audio_args

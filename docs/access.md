@@ -122,8 +122,12 @@ file with mode `0600`; Windows uses the private-file ACL checks. For example:
 ```
 
 Without a file, no features are offered. If `stdio` is omitted it inherits
-`enabled`; an explicit empty list offers none to stdio. Audio requires a local
-`audio_source`. File roots are optional arrays of `{"id":"drop","path":"/absolute/path"}`
+`enabled`; an explicit empty list offers none to stdio. Audio uses the local
+`audio_source`. On Windows, use a WASAPI render endpoint ID or `"default"`
+(also used when omitted). The selected endpoint is pinned at startup; a change
+to the selected default requires a host restart. Windows captures the entire
+endpoint mix, which may include other sessions, never the microphone.
+File roots are optional arrays of `{"id":"drop","path":"/absolute/path"}`
 entries in `read_roots` and `write_roots`; `clipboard_drop` can name one write
 root. The viewer opts in via repeatable `--feature TOKEN`, which requests only
 the named feature and never replaces the base grant. These settings negotiate
