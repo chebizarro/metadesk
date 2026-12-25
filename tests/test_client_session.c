@@ -479,14 +479,14 @@ done:
     md_stream_server_destroy(server);
 }
 
-static void test_feature_dispatch(void) {
+static void test_feature_dispatch(bool negotiated) {
     MdStreamServer *server = md_stream_server_create("::1", 0);
     MD_CHECK(server);
     if (!server) return;
     MdStream *stream = md_stream_connect("::1", md_stream_server_port(server), 1000);
     MdStream *peer = md_stream_server_accept(server, 1000);
     ClientCtx ctx = {.stream = stream, .granted_caps = MD_CAP_VIDEO,
-        .granted_features = MD_FEATURE_SCREENSHOT | MD_FEATURE_SHELL};
+        .granted_features = negotiated ? MD_FEATURE_SCREENSHOT | MD_FEATURE_SHELL : 0};
     bool started = stream && peer && client_start_writer(&ctx, stream);
     MD_CHECK(started);
     if (started) {
@@ -494,14 +494,22 @@ static void test_feature_dispatch(void) {
             .operation_id = 1, .body = (const uint8_t *)"{}", .body_len = 2};
         uint8_t wire[MD_FEATURE_HEADER_SIZE + 2];
         MdPacketHeader hdr = {.type = MD_PKT_FEATURE, .payload_len = md_feature_encode(&frame, wire, sizeof(wire))};
-        pthread_mutex_lock(&ctx.writer.mu);
-        ctx.writer.features = ctx.granted_features = MD_FEATURE_SHELL;
-        pthread_mutex_unlock(&ctx.writer.mu);
-        client_handle_feature(&ctx, &hdr, wire);
-        MD_CHECK(md_stream_is_connected(stream));
-        frame.feature = MD_WIRE_SHELL;
-        MD_CHECK(md_feature_encode(&frame, wire, sizeof(wire)) == sizeof(wire));
-        client_handle_feature(&ctx, &hdr, wire); /* never solicited this operation */
+        if (negotiated) {
+            pthread_mutex_lock(&ctx.writer.mu);
+            ctx.writer.features = ctx.granted_features = MD_FEATURE_SHELL;
+            pthread_mutex_unlock(&ctx.writer.mu);
+            client_handle_feature(&ctx, &hdr, wire);
+            MD_CHECK(md_stream_is_connected(stream));
+            frame.feature = MD_WIRE_SHELL;
+            MD_CHECK(md_feature_encode(&frame, wire, sizeof(wire)) == sizeof(wire));
+            client_handle_feature(&ctx, &hdr, wire); /* never solicited this operation */
+        } else {
+            MD_CHECK(!md_stream_send(peer, hdr.type, 1, wire, hdr.payload_len));
+            uint8_t *body = NULL;
+            MD_CHECK(!md_stream_recv(stream, &hdr, &body, 1000) && hdr.type == MD_PKT_FEATURE);
+            client_handle_feature(&ctx, &hdr, body); /* base-only/old host */
+            free(body);
+        }
         MD_CHECK(!md_stream_is_connected(stream));
         client_stop_writer(&ctx);
     }
@@ -828,7 +836,8 @@ int main(int argc, char **argv) {
     test_input_grants();
     test_control_backpressure(false);
     test_control_backpressure(true);
-    test_feature_dispatch();
+    test_feature_dispatch(true);
+    test_feature_dispatch(false);
     test_viewer_input();
     test_wire_edges();
     const char *reasons[] = {"capture_unavailable", "capture_no_frame", "desktop_locked",
