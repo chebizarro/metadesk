@@ -190,6 +190,9 @@ const char *md_mcp_server_tools_list_changed(MdMcpServer *server);
 /* Permanently reject new notifications; does not drain an already copied
  * sink. Drain callback producers before destroying their transport. */
 void md_mcp_server_quiesce(MdMcpServer *server);
+/* Terminal admission/publication fence; does not wait for in-flight dispatch
+ * or a sink already copied by a producer. The transport owner drains those. */
+void md_mcp_server_fence(MdMcpServer *server);
 
 /* ── State query ─────────────────────────────────────────────── */
 

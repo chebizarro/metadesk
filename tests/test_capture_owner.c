@@ -76,19 +76,20 @@ const MdCaptureBackend *md_capture_backend_create(void) {
 
 static void test_mcp_capture(void) {
     HostMcpCapture capture = {0};
+    HostCaptureOwner *owned = NULL;
     MdCaptureConfig cfg = { .output = "id:1", .no_interaction = true };
     pump_test = true;
     creates = starts = 0;
-    MD_CHECK(host_mcp_capture_arm(&capture, false, MD_FEATURE_SCREENSHOT, &cfg) == 0);
-    MD_CHECK(host_mcp_capture_arm(&capture, true, MD_FEATURE_AUDIO_LIVE, &cfg) == 0);
+    MD_CHECK(host_mcp_capture_arm(&capture, &owned, false, MD_FEATURE_SCREENSHOT, &cfg) == 0);
+    MD_CHECK(host_mcp_capture_arm(&capture, &owned, true, MD_FEATURE_AUDIO_LIVE, &cfg) == 0);
     MD_CHECK(!capture.owner && creates == 0);
-    MD_CHECK(host_mcp_capture_arm(&capture, true, MD_FEATURE_SCREENSHOT, &cfg) ==
+    MD_CHECK(host_mcp_capture_arm(&capture, &owned, true, MD_FEATURE_SCREENSHOT, &cfg) ==
              MD_CAPTURE_INTERACTION_REQUIRED);
     MD_CHECK(!capture.owner && starts == 1 && frames == 0);
 
     prior_consent = true;
     stopped = false;
-    MD_CHECK(host_mcp_capture_arm(&capture, true, MD_FEATURE_SCREENSHOT, &cfg) == 0);
+    MD_CHECK(host_mcp_capture_arm(&capture, &owned, true, MD_FEATURE_SCREENSHOT, &cfg) == 0);
     MD_CHECK(capture.owner && starts == 2);
     if (!capture.owner) return;
     pthread_mutex_lock(&fixture_mu);
@@ -103,20 +104,20 @@ static void test_mcp_capture(void) {
     pthread_cond_signal(&fixture_cv);
     while (!stopped) pthread_cond_wait(&fixture_cv, &fixture_mu);
     pthread_mutex_unlock(&fixture_mu);
-    MD_CHECK(!host_capture_owner_snapshot(capture.owner, 0, &snapshot));
+    MD_CHECK(!host_capture_owner_snapshot(owned, 0, &snapshot));
     host_mcp_capture_stop(&capture);
     MD_CHECK(starts == 2 && frames == 4);
-    host_capture_owner_destroy(capture.owner);
+    host_capture_owner_destroy(owned);
 
     /* Operator shutdown of a healthy source invalidates the cache too. */
     pump_test = false;
     capture = (HostMcpCapture){0};
     cfg.no_interaction = false;
-    MD_CHECK(host_mcp_capture_arm(&capture, true, MD_FEATURE_SCREENSHOT, &cfg) == 0);
+    MD_CHECK(host_mcp_capture_arm(&capture, &owned, true, MD_FEATURE_SCREENSHOT, &cfg) == 0);
     if (!capture.owner) return;
     host_mcp_capture_stop(&capture);
-    MD_CHECK(!host_capture_owner_snapshot(capture.owner, 0, &snapshot));
-    host_capture_owner_destroy(capture.owner);
+    MD_CHECK(!host_capture_owner_snapshot(owned, 0, &snapshot));
+    host_capture_owner_destroy(owned);
 }
 
 int main(void) {

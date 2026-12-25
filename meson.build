@@ -953,7 +953,8 @@ if host_os == 'windows'
 endif
 host_sources = files('src/core/encode_openh264_fetch.c', 'src/host/main.c', 'src/host/capture_cli.c', 'src/host/account_cli.c',
   'src/host/mcp_nostr_acl.c', 'src/host/mcp_proxy.c',
-  'src/host/capture_sync.c', 'src/host/capture_owner.c', 'src/host/mcp_capture.c', 'src/host/lifecycle.c')
+  'src/host/capture_sync.c', 'src/host/capture_owner.c', 'src/host/mcp_capture.c', 'src/host/lifecycle.c',
+  'src/host/host_services.c', 'src/host/instance_lock.c')
 host_includes = [core_inc]
 host_c_args = []
 host_deps = [dep_metadesk] + dep_oh_fetch
@@ -1487,7 +1488,8 @@ endif
 
 host_binding_sources = files('tests/test_host_binding.c', 'src/core/encode_openh264_fetch.c',
   'src/host/mcp_nostr_acl.c', 'src/host/mcp_proxy.c', 'src/host/capture_sync.c',
-  'src/host/lifecycle.c', 'src/host/capture_cli.c', 'src/host/mcp_capture.c')
+  'src/host/lifecycle.c', 'src/host/capture_cli.c', 'src/host/mcp_capture.c',
+  'src/host/host_services.c', 'src/host/instance_lock.c')
 test_host_binding = executable('test_host_binding', host_binding_sources,
   dependencies : [dep_metadesk] + dep_oh_fetch)
 test('host_binding', test_host_binding, timeout : 30)
@@ -1824,6 +1826,9 @@ test_host_lifecycle = executable('test_host_lifecycle',
   files('tests/test_host_lifecycle.c', 'src/host/lifecycle.c'),
   dependencies : dep_metadesk, include_directories : core_inc)
 if enable_nip5f and (host_os == 'linux' or host_os == 'darwin')
+  test('managed co-host lifecycle and instance lock', accounts_python,
+    args : [files('tests/test_cohost.py'), metadesk_host, test_host_binding, access_signer_fixture],
+    timeout : 90)
   test('managed host signals exits and IPC', accounts_python,
     args : [files('tests/test_managed_mode.py'), metadesk_host, access_signer_fixture, test_host_lifecycle],
     timeout : 60)

@@ -134,14 +134,24 @@ void md_host_access_destroy(MdHostAccess *a) {
     pthread_cond_destroy(&a->changed);
     pthread_mutex_destroy(&a->mu);
 }
+static void fence_locked(MdHostAccess *a) {
+    if (a->stopped) return;
+    a->stopped = true;
+    a->successor = (MdHostRequest){0};
+    a->view.count = 0;
+    a->view.revoked = true;
+    a->view.active.granted = a->view.active.features = 0;
+}
+void md_host_access_fence(MdHostAccess *a) {
+    pthread_mutex_lock(&a->mu);
+    fence_locked(a);
+    pthread_mutex_unlock(&a->mu);
+}
 void md_host_access_stop(MdHostAccess *a) {
     pthread_mutex_lock(&a->mu);
-    if (!a->stopped) {
-        a->stopped = true;
-        a->successor = (MdHostRequest){0};
-        a->view.count = 0;
-        a->view.revoked = true;
-        a->view.active.granted = a->view.active.features = 0;
+    fence_locked(a);
+    if (!a->stop_notified) {
+        a->stop_notified = true;
         changed(a);
     }
     pthread_mutex_unlock(&a->mu);

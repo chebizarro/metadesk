@@ -13,9 +13,11 @@
 #define md_stream_send_progress test_send_progress
 #define md_a11y_create test_host_a11y_create
 #define md_mcp_bridge_run_supervised test_host_mcp_run
+#define md_mcp_bridge_create test_host_mcp_bridge_create
 #include "../src/host/main.c"
 #undef md_a11y_create
 #undef md_mcp_bridge_run_supervised
+#undef md_mcp_bridge_create
 #include "../src/host/capture_owner.c" /* share the fixture's md_capture_create */
 #undef main
 #undef md_nostr_send_session_reply
@@ -62,11 +64,20 @@ int test_set_quality(MdEncoder *e,uint32_t w,uint32_t h,uint32_t fps,uint32_t br
     return fail_quality ? -1 : md_encoder_set_quality(e,w,h,fps,br);
 }
 static bool fake_output_capture, fail_output_capture, consent_fixture;
+static bool cohost_fixture;
+#ifndef _WIN32
+static int capture_failure_fd = -1;
+static unsigned cohost_capture_creates;
+#endif
 static bool mcp_capture_failure_test, mcp_capture_attempted;
 static MdCaptureCtx *injected_capture; /* transferred to the owner by the next create */
 MdCaptureCtx *md_capture_create(const MdCaptureConfig *cfg);
 static int output_start(MdCaptureCtx *c) {
 #ifndef _WIN32
+    if (cohost_fixture) {
+        if (!c->config.no_interaction || !c->config.unattended) return MD_CAPTURE_INTERACTION_REQUIRED;
+        puts("fixture: locally armed without prompting");
+    }
     if (consent_fixture) {
         puts("fixture: awaiting synthetic consent");
         struct pollfd fd = {.fd = STDIN_FILENO, .events = POLLIN};
@@ -81,6 +92,16 @@ static int output_start(MdCaptureCtx *c) {
     return 0;
 }
 static int output_frame(MdCaptureCtx *c,MdFrame *f,uint32_t timeout) {
+#ifndef _WIN32
+    if (cohost_fixture && c->width) {
+        struct pollfd fd = { .fd = capture_failure_fd, .events = POLLIN };
+        int rc = poll(&fd, 1, (int)timeout);
+        if (rc <= 0) return MD_CAPTURE_IDLE;
+        /* A non-CPU native frame is unusable by the CPU capture owner. */
+        *f = (MdFrame){ .buf_type = MD_BUF_DMABUF };
+        return 0;
+    }
+#endif
     (void)timeout; static uint8_t pixels[64*64*4]; memset(pixels,123,sizeof(pixels));
     c->width=c->height=64;
     c->output_rect=(MdCaptureRect){c->config.output && !strcmp(c->config.output,"id:2") ? 640 : 0,0,640,360};
@@ -88,6 +109,14 @@ static int output_frame(MdCaptureCtx *c,MdFrame *f,uint32_t timeout) {
         .buf_type=MD_BUF_CPU,.format=MD_PIX_CAPTURE_BGRA}; return 0;
 }
 static void output_release(MdCaptureCtx *c,MdFrame *f) { (void)c; (void)f; }
+static void output_stop(MdCaptureCtx *c) {
+    if (cohost_fixture && c->active) puts("fixture: capture stopped");
+    c->active = false;
+}
+static void output_destroy(MdCaptureCtx *c) {
+    (void)c;
+    if (cohost_fixture) puts("fixture: capture destroyed");
+}
 MdCaptureCtx *test_capture_create(const MdCaptureConfig *cfg) {
     if (mcp_capture_failure_test) mcp_capture_attempted = true;
     if (injected_capture) {
@@ -98,12 +127,36 @@ MdCaptureCtx *test_capture_create(const MdCaptureConfig *cfg) {
     }
     if (!fake_output_capture) return md_capture_create(cfg);
     if (fail_output_capture) return NULL;
-    static const MdCaptureBackend b={.start=output_start,.get_frame=output_frame,.release_frame=output_release};
+#ifndef _WIN32
+    if (cohost_fixture && ++cohost_capture_creates != 1) abort();
+#endif
+    static const MdCaptureBackend b={.start=output_start,.get_frame=output_frame,
+        .release_frame=output_release,.stop=output_stop,.destroy=output_destroy};
     MdCaptureCtx *c=calloc(1,sizeof(*c)); MD_CHECK(c); c->vtable=&b; c->config=*cfg; return c;
 }
 static unsigned mcp_tree_reads;
 MdA11yCtx *md_a11y_create(void);
 int md_mcp_bridge_run_supervised(MdMcpBridge *bridge);
+
+MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *cfg);
+
+static MdMcpOutcome fixture_screenshot_scope(const MdMcpCaller *caller,
+                                             const cJSON *args, void *data) {
+    (void)args;
+    (void)data;
+    return (MdMcpOutcome){ .code = (caller->features & MD_FEATURE_SCREENSHOT)
+        ? MD_MCP_OK : MD_MCP_DENIED, .state = "fixture" };
+}
+
+MdMcpBridge *test_host_mcp_bridge_create(const MdMcpBridgeConfig *cfg) {
+    MdMcpBridge *bridge = md_mcp_bridge_create(cfg);
+    if (bridge && cohost_fixture && cfg->enabled_features) {
+        MdMcpTool tool = { .name = "fixture_screenshot_scope",
+            .contextual = fixture_screenshot_scope, .required_feature = MD_FEATURE_SCREENSHOT };
+        if (md_mcp_server_register_tool(md_mcp_bridge_get_server(bridge), &tool)) abort();
+    }
+    return bridge;
+}
 
 static int mcp_fixture_tree(MdA11yCtx *ctx, MdA11yNode **out) {
     (void)ctx;
@@ -117,7 +170,7 @@ static int mcp_fixture_tree(MdA11yCtx *ctx, MdA11yNode **out) {
 }
 
 MdA11yCtx *test_host_a11y_create(void) {
-    if (!mcp_capture_failure_test) return md_a11y_create();
+    if (!mcp_capture_failure_test && !cohost_fixture) return md_a11y_create();
     static const MdA11yBackend backend = { .get_tree = mcp_fixture_tree };
     MdA11yCtx *ctx = calloc(1, sizeof(*ctx));
     MD_CHECK(ctx);
@@ -157,11 +210,44 @@ static void test_mcp_capture_failure_keeps_a11y(void) {
     mcp_capture_failure_test = fake_output_capture = fail_output_capture = true;
     /* Drive the real bridge through a direct dispatch sink, without opening
      * a transport or touching the desktop's accessibility settings. */
+    HostServices services;
+    const MdCapabilityPolicy policy = { .enabled = MD_FEATURE_SCREENSHOT };
+    MD_CHECK(host_services_init(&services, &policy));
     MD_CHECK(host_run_mcp(false, false, 0, false, NULL, true, NULL,
-                          MD_MCP_TREE_FORMAT_JSON, &(MdMcpBridgeConfig){0},
-                          &(MdCapabilityPolicy){.enabled = MD_FEATURE_SCREENSHOT},
-                          NULL, 0, true, &(MdCaptureConfig){0}) == 0);
+                          MD_MCP_TREE_FORMAT_JSON, &(MdMcpBridgeConfig){0}, NULL, 0,
+                          true, &services, &(MdCaptureConfig){0}) == 0);
     mcp_capture_failure_test = fake_output_capture = fail_output_capture = false;
+}
+
+static void test_host_service_owners(void) {
+    HostServices services;
+    const MdCapabilityPolicy policy = { .enabled = MD_FEATURE_SCREENSHOT };
+    MD_CHECK(host_services_init(&services, &policy));
+    uint64_t generation = atomic_load(&services.generation);
+    HostOperationOwner viewer = { .kind = HOST_OWNER_VIEWER, .generation = generation,
+        .id.viewer = { .session = "binding", .peer = "caller" } };
+    HostOperationOwner http = { .kind = HOST_OWNER_HTTP, .generation = generation,
+        .id.http_peer = "caller" };
+    HostOperationOwner stdio = { .kind = HOST_OWNER_STDIO, .generation = generation,
+        .id.stdio_connection = 1 };
+    HostOperationOwner replacement = viewer;
+    strcpy(replacement.id.viewer.session, "successor");
+
+    MD_CHECK(host_services_pin_source(&services, true));
+    MD_CHECK(!host_services_pin_source(&services, false));
+    MD_CHECK(host_services_same_owner(&services, &viewer, &viewer));
+    MD_CHECK(host_services_same_owner(&services, &http, &http));
+    MD_CHECK(host_services_same_owner(&services, &stdio, &stdio));
+    MD_CHECK(!host_services_same_owner(&services, &viewer, &http));
+    MD_CHECK(!host_services_same_owner(&services, &viewer, &replacement));
+    replacement = stdio;
+    replacement.id.stdio_connection++;
+    MD_CHECK(!host_services_same_owner(&services, &stdio, &replacement));
+    host_services_fence(&services);
+    MD_CHECK(!host_services_same_owner(&services, &http, &http));
+    host_services_invalidate(&services);
+    MD_CHECK(atomic_load(&services.generation) != generation);
+    host_services_destroy(&services);
 }
 
 static bool fail_agent_create;
@@ -2630,6 +2716,11 @@ static void test_slow_peer(uint16_t port, const char *pin, const char *token) {
 
 int main(int argc, char **argv) {
 #ifndef _WIN32
+    if (argc > 3 && !strcmp(argv[1], "--cohost-fixture")) {
+        cohost_fixture = fake_output_capture = true;
+        capture_failure_fd = atoi(argv[2]);
+        return md_host_main_not_run(argc - 2, argv + 2);
+    }
     if (argc > 2 && !strcmp(argv[1], "--consent-host-fixture")) {
         fake_output_capture = consent_fixture = true;
         return md_host_main_not_run(argc - 1, argv + 1);
@@ -2686,6 +2777,7 @@ int main(int argc, char **argv) {
         test_relay_history(argv[2]);
         return md_test_report();
     }
+    test_host_service_owners();
     test_mcp_capture_failure_keeps_a11y();
     test_quality_admission_deadline();
     test_quality_rollback();

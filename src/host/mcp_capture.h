@@ -5,7 +5,7 @@
 #include "capture_owner.h"
 #include <pthread.h>
 
-/* Zero-initialize before arming. The host owns this until bridge teardown. */
+/* Zero-initialize before arming. The worker borrows the host-owned capture. */
 typedef struct {
     HostCaptureOwner *owner;
     pthread_t thread;
@@ -14,9 +14,10 @@ typedef struct {
     bool stopping;
 } HostMcpCapture;
 
-/* Startup thread only. Success with no owner means disabled by flag or policy.
+/* Startup thread only. On success transfer an armed owner to *owned; no
+ * owner means disabled by flag or policy.
  * config->no_interaction must be set for managed startup. */
-int host_mcp_capture_arm(HostMcpCapture *capture, bool capture_allowed,
+int host_mcp_capture_arm(HostMcpCapture *capture, HostCaptureOwner **owned, bool capture_allowed,
                          uint32_t features, const MdCaptureConfig *config);
 /* Fence MCP admission first. Stop invalidates the cache and joins the worker;
  * snapshots remain safe until the bridge is drained and the owner destroyed. */

@@ -12,6 +12,25 @@ metadesk exposes a standard MCP server that lets AI agents interact with remote 
   NIP-98 auth, the live host-allowlist source and the `metadesk-host mcp-proxy`
   stdio signing shim are described in [MCP HTTP authentication](mcp-auth.md).
 
+### Run MCP alongside the viewer stream
+
+Add `--with-stream` to either `--mcp` (stdio) or `--mcp-http [PORT]`. The
+host uses the normal viewer account and negotiation options; no viewer has
+to connect before MCP can serve. In stdio mode, stdout carries only JSON-RPC.
+EOF on stdin stops the combined host. Either transport can still run on its own.
+
+For HTTP, `--mcp-allow-host-list` uses the stream host's saved host role,
+live allowlist and local denies, without a second relay subscription.
+`--managed --with-stream` requires a pre-bound account and noninteractive
+capture and input backends. It does not enable managed MCP-only mode.
+
+If a capability policy enables any feature, stop older hosts on this desktop
+before starting the new host. Older binaries do not take the per-desktop
+instance lock. Capture is armed locally; a screenshot or audio-enabled
+capture profile pins the selected display while retaining video quality
+controls. Use `--no-capture` to disable pixels and system audio.
+
+
 ## Quick Start
 
 ```bash

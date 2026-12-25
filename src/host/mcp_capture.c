@@ -38,7 +38,7 @@ stop:
     return NULL;
 }
 
-int host_mcp_capture_arm(HostMcpCapture *capture, bool capture_allowed,
+int host_mcp_capture_arm(HostMcpCapture *capture, HostCaptureOwner **owned, bool capture_allowed,
                          uint32_t features, const MdCaptureConfig *config) {
     if (!capture_allowed || !(features & MD_FEATURE_SCREENSHOT)) return 0;
 
@@ -55,7 +55,10 @@ int host_mcp_capture_arm(HostMcpCapture *capture, bool capture_allowed,
     if (pthread_mutex_init(&capture->mu, NULL) != 0) goto fail_owner;
     if (md_cond_init_monotonic(&capture->wake) != 0) goto fail_mutex;
     capture->owner = owner;
-    if (pthread_create(&capture->thread, NULL, capture_pump, capture) == 0) return 0;
+    if (pthread_create(&capture->thread, NULL, capture_pump, capture) == 0) {
+        *owned = owner;
+        return 0;
+    }
     capture->owner = NULL;
     pthread_cond_destroy(&capture->wake);
 fail_mutex:
@@ -74,4 +77,5 @@ void host_mcp_capture_stop(HostMcpCapture *capture) {
     pthread_join(capture->thread, NULL);
     pthread_cond_destroy(&capture->wake);
     pthread_mutex_destroy(&capture->mu);
+    capture->owner = NULL;
 }
