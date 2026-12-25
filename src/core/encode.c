@@ -37,7 +37,7 @@ struct MdEncoder {
 
     /* Frames the codec may still hold, oldest first, by codec pts: the tag
      * each was submitted with, for its packet (md-f7uc). */
-    struct { int64_t pts; uint64_t tag; } inflight[MD_ENCODER_INFLIGHT];
+    struct { int64_t pts; uint64_t tag, capture_ns; } inflight[MD_ENCODER_INFLIGHT];
     uint32_t             inflight_head, inflight_count;
 
     /* Encode callback — set during submit, used in receive loop */
@@ -115,7 +115,7 @@ static int convert_to_nv12(const uint8_t *src, uint32_t stride,
 
 /* ── Per-frame tags across the codec ─────────────────────────── */
 
-static void inflight_push(MdEncoder *enc, int64_t pts, uint64_t tag) {
+static void inflight_push(MdEncoder *enc, int64_t pts, uint64_t tag, uint64_t capture_ns) {
     if (enc->inflight_count == MD_ENCODER_INFLIGHT) {
         enc->inflight_head = (enc->inflight_head + 1u) % MD_ENCODER_INFLIGHT;
         enc->inflight_count--;
@@ -124,13 +124,14 @@ static void inflight_push(MdEncoder *enc, int64_t pts, uint64_t tag) {
                        MD_ENCODER_INFLIGHT;
     enc->inflight[i].pts = pts;
     enc->inflight[i].tag = tag;
+    enc->inflight[i].capture_ns = capture_ns;
     enc->inflight_count++;
 }
 
 /* The tag of the frame with codec timestamp pts. Codec timestamps strictly
  * increase, so frames held before it were dropped by the codec and are
  * forgotten with it. */
-static uint64_t inflight_take(MdEncoder *enc, int64_t pts) {
+static uint64_t inflight_take(MdEncoder *enc, int64_t pts, uint64_t *capture_ns) {
     for (uint32_t n = 0; n < enc->inflight_count; n++) {
         const uint32_t i = (enc->inflight_head + n) % MD_ENCODER_INFLIGHT;
         if (enc->inflight[i].pts > pts)
@@ -138,6 +139,7 @@ static uint64_t inflight_take(MdEncoder *enc, int64_t pts) {
         if (enc->inflight[i].pts == pts) {
             enc->inflight_head = (i + 1u) % MD_ENCODER_INFLIGHT;
             enc->inflight_count -= n + 1u;
+            if (capture_ns) *capture_ns = enc->inflight[i].capture_ns;
             return enc->inflight[i].tag;
         }
     }
@@ -164,11 +166,11 @@ static int receive_packets(MdEncoder *enc) {
                 .pts    = enc->pkt->pts,
                 .dts    = enc->pkt->dts,
                 .is_key = (enc->pkt->flags & AV_PKT_FLAG_KEY) != 0,
-                .tag    = inflight_take(enc, enc->pkt->pts),
             };
+            out.tag = inflight_take(enc, enc->pkt->pts, &out.capture_ns);
             enc->cb(&out, enc->cb_userdata);
         } else {
-            (void)inflight_take(enc, enc->pkt->pts);
+            (void)inflight_take(enc, enc->pkt->pts, NULL);
         }
         count++;
         av_packet_unref(enc->pkt);
@@ -385,6 +387,13 @@ int md_encoder_submit_tagged(MdEncoder *enc, const uint8_t *data,
                              uint32_t stride, MdPixFmt input_fmt,
                              int64_t pts, uint64_t tag,
                              MdEncodeCallback cb, void *userdata) {
+    return md_encoder_submit_stamped(enc, data, stride, input_fmt, pts, tag, 0, cb, userdata);
+}
+
+int md_encoder_submit_stamped(MdEncoder *enc, const uint8_t *data,
+                              uint32_t stride, MdPixFmt input_fmt, int64_t pts,
+                              uint64_t tag, uint64_t capture_ns,
+                              MdEncodeCallback cb, void *userdata) {
     if (!enc || !data || (!enc->ctx && !enc->openh264))
         return -1;
 
@@ -422,9 +431,10 @@ int md_encoder_submit_tagged(MdEncoder *enc, const uint8_t *data,
         ret = md_openh264_encode(enc->openh264, enc->frame->data[0], enc->frame->linesize[0],
                                  enc->frame->data[1], enc->frame->linesize[1], codec_pts, force, &out);
         if (ret == 0) {
-            inflight_push(enc, codec_pts, tag);
+            inflight_push(enc, codec_pts, tag, capture_ns);
             if (out.size) {
-                out.tag = inflight_take(enc, out.pts);
+                out.capture_ns = 0;
+                out.tag = inflight_take(enc, out.pts, &out.capture_ns);
                 if (cb) cb(&out, userdata);
             }
         }
@@ -456,7 +466,7 @@ int md_encoder_submit_tagged(MdEncoder *enc, const uint8_t *data,
         enc->cb = NULL; enc->cb_userdata = NULL;
         return -1;
     }
-    inflight_push(enc, codec_pts, tag);
+    inflight_push(enc, codec_pts, tag, capture_ns);
 
     /* Receive any available encoded packets */
     ret = receive_packets(enc);

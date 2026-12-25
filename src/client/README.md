@@ -105,3 +105,17 @@ may initialize the native accessibility backend (this is not a video test).
 retaining private relay` cover malformed/expired proofs, history/decoy answers
 and duplicate delivery. The startup gate checks identity-free client refusal
 and invisible GUI failure before any connection.
+
+### Live host audio
+
+Request `--feature audio-live` when connecting. The host must locally arm a
+system-audio source and grant the feature. Open the F1 overlay and select
+**Unmute host audio** to start; **Mute host audio** stops the subscription and
+closes the SDL device. Playback starts muted on each connection.
+
+On the feature stream, audio DATA starts with the little-endian host capture
+timestamp; bit 63 marks an Opus discontinuity and the low 63 bits hold
+nanoseconds. While playback is subscribed, the host reserves a `video_clock`
+STATE immediately before each stamped video packet. Its sequence names the
+following video packet and its capture time is a decimal string on the same
+clock as audio. Video remains available independently of live audio.

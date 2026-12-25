@@ -2462,7 +2462,7 @@ static void test_feature_state_flood(void) {
     for (unsigned i = 0; i < HOST_VIDEO_PACKETS; i++) {
         uint8_t frame = i;
         host_enqueue(&ctx, MD_PKT_VIDEO_FRAME, MD_CAP_VIDEO, &frame, sizeof(frame),
-            host_frame_tag(ctx.control_epoch, host_capture_sync_frame_tag(&ctx.sync)), true);
+            host_frame_tag(ctx.control_epoch, host_capture_sync_frame_tag(&ctx.sync)), 0, true);
     }
     uint8_t body[MD_FEATURE_JSON_MAX];
     memset(body, ' ', sizeof(body)); body[0] = '{'; body[1] = '}';
@@ -2880,6 +2880,97 @@ done:
 }
 #endif
 
+#ifdef MD_HAVE_HOST_AUDIO
+static void audio_dispatch(HostCtx *ctx, MdFeatureFrame frame) {
+    uint8_t wire[MD_FEATURE_HEADER_SIZE + 2];
+    size_t len = md_feature_encode(&frame, wire, sizeof(wire));
+    MD_CHECK(len > 0);
+    host_handle_feature(ctx, &(MdPacketHeader){.payload_len = (uint32_t)len}, wire);
+}
+
+static bool audio_receive(Pair p, MdPacketHeader *h, MdFeatureFrame *f, uint8_t **body) {
+    *body = NULL;
+    return !md_stream_recv(p.peer, h, body, 1000) && h->type == MD_PKT_FEATURE &&
+           md_feature_decode(f, *body, h->payload_len) && f->feature == MD_WIRE_AUDIO_LIVE;
+}
+
+static void test_audio_live_stream(void) {
+    const MdCapabilityPolicy policy = {.enabled = MD_FEATURE_AUDIO_LIVE, .audio_source = "fixture:audio"};
+    HostServices services;
+    if (!host_services_init(&services, &policy)) abort();
+    fake_output_capture = true;
+    services.capture = host_capture_owner_create(&(MdCaptureConfig){0});
+    HostCaptureFrame first;
+    MD_CHECK(!host_capture_owner_arm(services.capture, 0, &first));
+    fake_output_capture = false;
+    uint64_t gen;
+    HostAudio *audio = host_audio_arm(&services, policy.audio_source, &gen);
+    if (!audio) abort();
+
+    Pair p = pair();
+    MdSession s;
+    MdSessionAccept a = reserve_features(&s, MD_CAP_VIDEO, MD_FEATURE_AUDIO_LIVE);
+    send_proof(p, &a); MD_CHECK(!md_stream_accept_binding(p.host, &s));
+    ack_features(p, MD_CAP_VIDEO, MD_FEATURE_AUDIO_LIVE);
+    HostCtx ctx = {.session = &s, .services = &services};
+    MD_CHECK(!pthread_mutex_init(&ctx.client_mu, NULL));
+    MD_CHECK(!host_start_writer(&ctx, p.host));
+
+    audio_dispatch(&ctx, (MdFeatureFrame){.feature = MD_WIRE_AUDIO_LIVE, .kind = MD_FEATURE_START,
+        .operation_id = 1, .body = (const uint8_t *)"{}", .body_len = 2});
+    MD_CHECK(host_audio_demand(audio, gen) == MD_FEATURE_AUDIO_LIVE);
+    MdPacketHeader h;
+    MdFeatureFrame f;
+    uint8_t *body;
+    MD_CHECK(audio_receive(p, &h, &f, &body) && f.kind == MD_FEATURE_STATE);
+    free(body);
+    audio_dispatch(&ctx, (MdFeatureFrame){.feature = MD_WIRE_AUDIO_LIVE, .kind = MD_FEATURE_CREDIT,
+        .operation_id = 1, .value = 4});
+    float pcm[2 * HOST_AUDIO_BLOCK] = {0};
+    uint64_t stamp = md_capture_clock_ns();
+    HostAudioPcm raw = {.format = {.rate = HOST_AUDIO_RATE, .channels = 2,
+        .layout = HOST_AUDIO_FL_FR, .sample = HOST_AUDIO_F32}, .planes = {pcm},
+        .frames = HOST_AUDIO_BLOCK, .capture_ns = stamp};
+    MD_CHECK(host_audio_push(audio, gen, &raw));
+    MD_CHECK(audio_receive(p, &h, &f, &body) && f.kind == MD_FEATURE_DATA &&
+             f.position == 0 && (md_feature_capture_ns(&f) & ~MD_FEATURE_AUDIO_RESET) == stamp);
+    free(body);
+
+    pthread_mutex_lock(&ctx.client_mu);
+    uint8_t image = 0;
+    host_enqueue(&ctx, MD_PKT_VIDEO_FRAME, MD_CAP_VIDEO, &image, 1,
+        host_frame_tag(ctx.control_epoch, 0), stamp, true);
+    pthread_mutex_unlock(&ctx.client_mu);
+    bool clock = audio_receive(p, &h, &f, &body) && f.kind == MD_FEATURE_STATE;
+    MD_CHECK(clock);
+    cJSON *json = clock ? md_feature_parse_json(&f) : NULL;
+    const cJSON *meta = cJSON_GetObjectItemCaseSensitive(json, "video_clock");
+    const cJSON *sequence = cJSON_GetObjectItemCaseSensitive(meta, "sequence");
+    uint32_t expected = h.sequence + 1u;
+    MD_CHECK(cJSON_IsNumber(sequence) && sequence->valuedouble == expected);
+    cJSON_Delete(json);
+    free(body);
+    MD_CHECK(!md_stream_recv(p.peer, &h, &body, 1000) && h.type == MD_PKT_VIDEO_FRAME &&
+             h.sequence == expected);
+    free(body);
+
+    MdHostAccess access;
+    MD_CHECK(!md_host_access_init(&access));
+    host_services_bind_status(&services, &access);
+    services.stream_data = &ctx;
+    services.stream_stop = host_stop_stream_feature;
+    MD_CHECK(!access.feature_stop(access.feature_data, MD_FEATURE_AUDIO_LIVE, 0));
+    MD_CHECK(!host_audio_demand(audio, gen));
+    MD_CHECK(audio_receive(p, &h, &f, &body) && f.kind == MD_FEATURE_STATE);
+    free(body);
+    host_stop_writer(&ctx, p.host);
+    destroy_pair(p);
+    host_services_destroy(&services);
+    md_host_access_destroy(&access);
+    pthread_mutex_destroy(&ctx.client_mu);
+}
+#endif
+
 static void test_encoder_epoch(void) {
     Pair p=pair(); MdSession s; MdSessionAccept a=reserve(&s,MD_CAP_VIDEO);
     send_proof(p,&a); MD_CHECK(!md_stream_accept_binding(p.host,&s)); ack(p,MD_CAP_VIDEO);
@@ -3204,6 +3295,9 @@ int main(int argc, char **argv) {
     test_screenshot_local_stop();
 #endif
     test_local_stream_stop();
+#ifdef MD_HAVE_HOST_AUDIO
+    test_audio_live_stream();
+#endif
     test_quality_rebind();
     test_clipboard_dispatch();
     test_monitor_switch();
