@@ -1,5 +1,8 @@
 #include "audio_resampler.h"
 #include "host_audio.h"
+#ifdef MD_HAVE_AUDIO_PIPEWIRE
+#include "audio_pipewire.h"
+#endif
 #include "md_test.h"
 #include "mcp_context.h"
 #include "mcp_audio.h"
@@ -39,7 +42,10 @@ void host_mcp_audio_test_after_collect(void) { pause_at(&collect_gate); }
 #define RECORD MD_FEATURE_AUDIO_RECORD
 #define BLOCK_NS UINT64_C(20000000)
 
-uint64_t host_audio_test_clock_ns(void) { return UINT64_C(10000000000); }
+static bool use_native_clock;
+uint64_t host_audio_test_clock_ns(void) {
+    return use_native_clock ? md_capture_clock_ns() : UINT64_C(10000000000);
+}
 
 /* Real capture owner with an inert video backend and caller-driven PCM. */
 static int video_start(MdCaptureCtx *ctx) { (void)ctx; return 0; }
@@ -790,7 +796,97 @@ static void test_local_stop(void) {
     md_host_access_destroy(&access);
 }
 
-int main(void) {
+typedef struct { unsigned notifications, destroys; } SourceEvents;
+
+static void notify_source(void *p) { ++((SourceEvents *)p)->notifications; }
+static void destroy_source(void *p) { ++((SourceEvents *)p)->destroys; }
+
+static void test_independent_source(void) {
+    HostServices services;
+    if (!host_services_init(&services, &policy)) abort();
+    SourceEvents events = {0};
+    uint64_t gen, id;
+    HostAudio *audio = host_audio_arm_independent(&services, &gen, notify_source, destroy_source, &events);
+    if (!audio) abort();
+    MD_CHECK(!services.capture && host_audio_ready(&services) == (LIVE | RECORD));
+    MD_CHECK(!host_audio_arm_independent(&services, &gen, notify_source, destroy_source, &events));
+    HostOperationOwner owner = { .kind = HOST_OWNER_STDIO, .generation = atomic_load(&services.generation),
+                                 .id.stdio_connection = 1 };
+    MD_CHECK(!host_audio_demand(audio, gen));
+    MD_CHECK(host_audio_record_begin(audio, &owner, RECORD, HOST_AUDIO_WAV, 100, &id) == HOST_AUDIO_OK);
+    MD_CHECK(host_audio_demand(audio, gen) == RECORD && events.notifications == 1);
+    host_audio_cancel(audio, &owner, id);
+    MD_CHECK(!host_audio_demand(audio, gen) && events.notifications == 2);
+    MD_CHECK(host_audio_record_begin(audio, &owner, RECORD, HOST_AUDIO_WAV, 100, &id) == HOST_AUDIO_OK);
+    host_audio_source_lost(audio, gen);
+    MD_CHECK(!host_audio_ready(&services) && !host_audio_demand(audio, gen));
+    HostAudioClip clip = {0};
+    MD_CHECK(host_audio_record_take(audio, &owner, RECORD, id, &clip) == HOST_AUDIO_INTERRUPTED);
+    MD_CHECK(!clip.bytes);
+    host_services_stop(&services);
+    MD_CHECK(events.destroys == 1);
+    host_services_destroy(&services);
+    MD_CHECK(events.destroys == 1);
+}
+
+#ifdef MD_HAVE_AUDIO_PIPEWIRE
+/* Opt-in against a separately driven test sink. The driver starts playback
+ * before invoking this test and removes the sink after the removal barrier. */
+static int live_pipewire(const char *sink, const char *wav) {
+    MdCapabilityPolicy policy = { .enabled = RECORD };
+    if (strlen(sink) >= sizeof(policy.audio_source)) return 1;
+    strcpy(policy.audio_source, sink);
+    HostServices services;
+    use_native_clock = true;
+    if (!host_services_init(&services, &policy)) return 1;
+    if (!host_audio_pipewire_start(&services)) {
+        host_services_destroy(&services);
+        return 1;
+    }
+    HostAudio *audio = services.audio.instance;
+    HostOperationOwner owner = { .kind = HOST_OWNER_STDIO,
+        .generation = atomic_load(&services.generation), .id.stdio_connection = 1 };
+    uint64_t id;
+    HostAudioClip clip = {0};
+    int rc = 1;
+    if (host_audio_ready(&services) != RECORD ||
+        host_audio_record_begin(audio, &owner, RECORD, HOST_AUDIO_WAV, 200, &id) != HOST_AUDIO_OK)
+        goto done;
+    HostAudioResult result = host_audio_record_wait(audio, &owner, RECORD, id, &clip);
+    if (result != HOST_AUDIO_OK || clip.size != 38444) {
+        fprintf(stderr, "PipeWire record result=%d size=%zu\n", result, clip.size);
+        goto done;
+    }
+    FILE *file = fopen(wav, "wb");
+    if (!file) goto done;
+    bool written = fwrite(clip.bytes, 1, clip.size, file) == clip.size;
+    if (fclose(file) || !written) goto done;
+    if (host_audio_record_begin(audio, &owner, RECORD, HOST_AUDIO_WAV, 10000, &id) != HOST_AUDIO_OK)
+        goto done;
+    puts("remove sink now");
+    fflush(stdout);
+    HostAudioClip interrupted = {0};
+    result = host_audio_record_wait(audio, &owner, RECORD, id, &interrupted);
+    free(interrupted.bytes);
+    if (result != HOST_AUDIO_INTERRUPTED || host_audio_ready(&services) ||
+        host_audio_record_begin(audio, &owner, RECORD, HOST_AUDIO_WAV, 100, &id) != HOST_AUDIO_UNAVAILABLE)
+        goto done;
+    puts("sink loss interrupted recording; source unavailable");
+    rc = 0;
+done:
+    free(clip.bytes);
+    host_services_destroy(&services);
+    return rc;
+}
+#endif
+
+int main(int argc, char **argv) {
+#ifdef MD_HAVE_AUDIO_PIPEWIRE
+    if (argc == 4 && !strcmp(argv[1], "--live-pipewire")) return live_pipewire(argv[2], argv[3]);
+#else
+    (void)argc;
+    (void)argv;
+#endif
 #ifdef MD_AUDIO_HAVE_SWR
     resample(AUDIO_RESAMPLE_SWR);
 #endif
@@ -806,5 +902,6 @@ int main(void) {
     test_interrupt();
     test_mcp_record();
     test_local_stop();
+    test_independent_source();
     return md_test_report();
 }

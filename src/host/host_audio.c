@@ -50,6 +50,8 @@ struct HostAudio {
     HostServices *services;
     HostCaptureOwner *capture;
     MdMcpContext *mcp;
+    void (*source_notify)(void *), (*source_destroy)(void *);
+    void *source_data;
     uint64_t generation, next_seq, next_id, revision;
     pthread_mutex_t mu;
     pthread_cond_t cv, record_cv;
@@ -180,6 +182,7 @@ static void changed(HostAudio *a) {
     if (!a->live.id && (!a->record.id || a->result != HOST_AUDIO_PENDING))
         a->head = a->count = 0;
     ++a->revision;
+    if (a->source_notify) a->source_notify(a->source_data);
     pthread_cond_signal(&a->cv);
     pthread_cond_broadcast(&a->record_cv);
 }
@@ -372,7 +375,9 @@ static void audio_stop(void *instance) {
     pthread_mutex_lock(&a->mu);
     a->stopping = true;
     invalidate_locked(a);
+    a->source_notify = NULL;
     pthread_mutex_unlock(&a->mu);
+    if (a->source_destroy) a->source_destroy(a->source_data);
     pthread_join(a->worker, NULL);
     a->joined = true;
 }
@@ -421,10 +426,11 @@ HostAudio *host_audio_arm(HostServices *s, const char *endpoint, uint64_t *gener
     uint64_t bound;
     if (!a || !host_capture_owner_bind_audio(s->capture, a, audio_invalidate, &bound)) return NULL;
     pthread_mutex_lock(&a->mu);
-    a->generation = bound;
-    bool ready = usable(a);
-    if (ready) a->capture = s->capture;
-    else a->generation = 0;
+    bool ready = !a->generation && !a->revoked && !a->stopping && !atomic_load(&s->fenced);
+    if (ready) {
+        a->generation = bound;
+        a->capture = s->capture;
+    }
     pthread_mutex_unlock(&a->mu);
     if (!ready) {
         host_capture_owner_unbind_audio(s->capture, a);
@@ -439,6 +445,30 @@ HostAudio *host_audio_arm(HostServices *s, const char *endpoint, uint64_t *gener
     pthread_mutex_unlock(&a->mu);
     if (lost) report_source_lost(a);
     *generation = bound;
+    return a;
+}
+
+HostAudio *host_audio_arm_independent(HostServices *s, uint64_t *generation,
+                                     void (*notify)(void *), void (*destroy)(void *), void *data) {
+    HostAudio *a = s->audio.instance;
+    if (!a) return NULL;
+    pthread_mutex_lock(&a->mu);
+    bool ready = !a->generation && !a->revoked && !a->stopping && !atomic_load(&s->fenced);
+    if (ready) {
+        *generation = a->generation = atomic_load(&s->generation);
+        a->source_notify = notify;
+        a->source_destroy = destroy;
+        a->source_data = data;
+    }
+    pthread_mutex_unlock(&a->mu);
+    if (!ready) return NULL;
+    uint32_t configured = configured_audio(a);
+    if (configured & MD_FEATURE_AUDIO_RECORD) host_services_status_arm(s, MD_FEATURE_AUDIO_RECORD);
+    if (configured & MD_FEATURE_AUDIO_LIVE) host_services_status_arm(s, MD_FEATURE_AUDIO_LIVE);
+    pthread_mutex_lock(&a->mu);
+    bool lost = a->revoked;
+    pthread_mutex_unlock(&a->mu);
+    if (lost) report_source_lost(a);
     return a;
 }
 

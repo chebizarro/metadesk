@@ -18,6 +18,9 @@
 #ifdef MD_HAVE_HOST_AUDIO
 #include "host_audio.h"
 #include "mcp_audio.h"
+#ifdef MD_HAVE_AUDIO_PIPEWIRE
+#include "audio_pipewire.h"
+#endif
 #endif
 #include "instance_lock.h"
 #ifdef MD_HAVE_PORTAL_INPUT
@@ -2436,6 +2439,9 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
 #ifdef MD_HAVE_SCREENSHOT
     services->screenshot = host_screenshot_service_slot(services);
 #endif
+#ifdef MD_HAVE_AUDIO_PIPEWIRE
+    if (stdio_mode || management) host_audio_pipewire_start(services);
+#endif
     host_mcp_configure_services(&cfg, services, acl);
 #ifdef MD_HAVE_SCREENSHOT
     if (services->capture && !services->screenshot.instance) {
@@ -3841,6 +3847,9 @@ start_listener:
             fprintf(stderr, "host[mcp]: cannot watch the stream host allowlist\n");
             goto shutdown;
         }
+#ifdef MD_HAVE_AUDIO_PIPEWIRE
+        if (mcp_stdio || management) host_audio_pipewire_start(&services);
+#endif
         host_mcp_configure_services(&http_auth, &services, borrowed_acl);
         mcp_worker.bridge = host_mcp_create_bridge(&http_auth, &services);
         MdMcpContext *context = md_mcp_server_context(md_mcp_bridge_get_server(mcp_worker.bridge));
