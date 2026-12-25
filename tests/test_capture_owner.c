@@ -130,6 +130,7 @@ int main(void) {
     MD_CHECK(host_capture_owner_arm(owner, 0, &frame) == 0);
     uint64_t first = frame.generation;
     MD_CHECK(first && frame.rect.x == -80);
+    MD_CHECK(host_capture_owner_generation(owner) == first);
     MD_CHECK(native_pixels[0] == 0xff && frame.frame.data[0] == pixel);
 
     /* Neither damage-idle nor further frames with unchanged geometry move
@@ -173,6 +174,7 @@ int main(void) {
 
     next_result = MD_CAPTURE_ERROR;
     MD_CHECK(host_capture_owner_acquire(owner, 0, &frame) == MD_CAPTURE_ERROR);
+    MD_CHECK(!host_capture_owner_generation(owner));
     next_result = MD_CAPTURE_IDLE;
     MD_CHECK(host_capture_owner_acquire(owner, 0, &frame) == MD_CAPTURE_IDLE);
     MD_CHECK(!host_capture_owner_cached(owner, &frame));
@@ -180,6 +182,12 @@ int main(void) {
     next_result = 0;
     MD_CHECK(host_capture_owner_acquire(owner, 0, &frame) == 0);
     MD_CHECK(!host_capture_owner_snapshot(owner, switched, &snapshot));
+    MD_CHECK(host_capture_owner_generation(owner) == frame.generation);
+    host_capture_owner_fence(owner);
+    MD_CHECK(!host_capture_owner_generation(owner));
+    MD_CHECK(host_capture_owner_screenshot(owner, 0, &snapshot) == HOST_CAPTURE_SNAPSHOT_LOST);
+    MD_CHECK(host_capture_owner_acquire(owner, 0, &frame) == HOST_CAPTURE_UNUSABLE_FRAME);
+    MD_CHECK(!host_capture_owner_generation(owner));
     host_capture_owner_stop(owner);
     MD_CHECK(!host_capture_owner_snapshot(owner, 0, &snapshot));
     host_capture_owner_destroy(owner);

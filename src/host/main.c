@@ -37,6 +37,9 @@
 #include "signer.h"
 #include "mcp_bridge.h"
 #include "mcp_capture.h"
+#ifdef MD_HAVE_SCREENSHOT
+#include "screenshot_service.h"
+#endif
 #include "mcp_http.h"
 #include "bitrate_ctrl.h"
 #include "session_log.h"
@@ -1828,20 +1831,24 @@ static int host_check_fips_daemon(const char *socket_path, uint32_t timeout_ms) 
 
 /* ── MCP lifecycle ───────────────────────────────────────────── */
 
-static uint32_t host_mcp_ready(void *data) {
-    HostServices *services = data;
-    return !atomic_load(&services->fenced) &&
-        !(atomic_load(&services->disarmed) & MD_FEATURE_SCREENSHOT) &&
-        host_capture_owner_available(services->capture)
-        ? MD_FEATURE_SCREENSHOT : 0;
+#ifdef MD_HAVE_SCREENSHOT
+static void screenshot_source_lost(void *data)
+{
+    md_mcp_context_invalidate(data, MD_FEATURE_SCREENSHOT);
 }
+#endif
 
 static void host_mcp_configure_services(MdMcpBridgeConfig *config, HostServices *services,
                                         HostMcpAcl *acl) {
-    static const MdMcpHostProviders providers = { .ready = host_mcp_ready, .operation = host_services_mcp_operation };
-    config->host_services = services;
-    config->host_providers = &providers;
-    config->host_provider_context = services;
+#ifdef MD_HAVE_SCREENSHOT
+    services->screenshot = host_screenshot_service_slot(services);
+    if (services->screenshot.instance) {
+        config->host_providers = &host_screenshot_providers;
+        config->host_provider_context = services->screenshot.instance;
+    } else if (services->capture && (services->policy->enabled & MD_FEATURE_SCREENSHOT)) {
+        fprintf(stderr, "host[mcp]: screenshot service unavailable\n");
+    }
+#endif
     config->enabled_features = services->policy->enabled;
     config->stdio_features = services->policy->stdio;
     if (acl) {
@@ -1868,12 +1875,13 @@ static void host_mcp_stop_services(MdMcpServer *server, void *userdata) {
         host_services_invalidate(s);
         md_mcp_context_stop(md_mcp_server_context(server));
         host_services_wake(s);
-        host_mcp_capture_stop(&mcp->capture);
         host_services_stop(s);
+        host_mcp_capture_stop(&mcp->capture);
     }
     pthread_mutex_unlock(&mcp->mu);
 }
 
+#ifdef MD_HAVE_SCREENSHOT
 static void host_mcp_capture_request_disarm(void *data) {
     host_mcp_capture_request_stop(data);
 }
@@ -1881,6 +1889,7 @@ static void host_mcp_capture_request_disarm(void *data) {
 static void host_mcp_capture_failed(void *data) {
     host_services_status_set(data,MD_FEATURE_SCREENSHOT,HOST_FEATURE_FAILED);
 }
+#endif
 
 static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
                         bool auto_accessibility,
@@ -1904,6 +1913,10 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     MdInput *input = NULL;
     MdMcpBridge *bridge = NULL;
     HostMcpAcl *acl = NULL;
+#ifndef MD_HAVE_SCREENSHOT
+    (void)capture_allowed;
+    (void)capture_config;
+#endif
     if (!md_a11y_is_connected(a11y)) {
         fprintf(stderr, "host[mcp]: accessibility backend unavailable\n");
         goto cleanup;
@@ -1925,8 +1938,10 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     if (services->policy->enabled || management_socket) {
         if (md_host_access_init(&access)) goto cleanup;
         access_ready = true;
+#ifdef MD_HAVE_SCREENSHOT
         services->capture_stop = host_mcp_capture_request_disarm;
         services->capture_stop_data = &mcp.capture;
+#endif
         host_services_bind_status(services,&access);
         MdAccounts *accounts = NULL;
         const MdAccount *role = NULL;
@@ -1937,6 +1952,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         md_accounts_destroy(accounts);
         if (!management && management_socket) goto cleanup;
     }
+#ifdef MD_HAVE_SCREENSHOT
     /* Stdio is a qualified local indicator; HTTP alone does not qualify
      * for attended capture. Explicit unattended capture still needs Stop. */
     capture_allowed = capture_allowed && (stdio_mode || (management && capture_config->unattended));
@@ -1963,6 +1979,10 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         fprintf(stderr, "host[mcp]: capture needs_interaction; screenshot unavailable\n");
     else if (capture_status != 0)
         fprintf(stderr, "host[mcp]: optional capture unavailable (%d)\n", capture_status);
+#else
+    (void)capture_allowed;
+    (void)capture_config;
+#endif
 
     MdMcpBridgeConfig cfg = {
         .a11y = a11y,
@@ -1990,6 +2010,13 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         if (!acl) goto cleanup;
     }
     host_mcp_configure_services(&cfg, services, acl);
+#ifdef MD_HAVE_SCREENSHOT
+    if (services->capture && !services->screenshot.instance) {
+        host_capture_owner_fence(services->capture);
+        host_mcp_capture_request_stop(&mcp.capture);
+        host_mcp_capture_failed(services);
+    }
+#endif
     bridge = md_mcp_bridge_create(&cfg);
     if (!bridge) {
         fprintf(stderr, "host[mcp]: failed to create MCP bridge\n");
@@ -2000,6 +2027,9 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     host_services_set_mcp(services,context);
     host_mcp_acl_set_context(acl,context);
     if (access_ready) md_host_access_lifecycle(&access,false,"ready");
+#ifdef MD_HAVE_SCREENSHOT
+    host_mcp_capture_watch_loss(&mcp.capture, screenshot_source_lost, context);
+#endif
     fprintf(stderr, "host[mcp]: serving on %s\n", stdio_mode ? "stdio" : "HTTP");
     rc = md_mcp_bridge_run_supervised(bridge) < 0 ? 1 : 0;
 
@@ -2263,12 +2293,14 @@ static void host_stop_services(HostCtx *ctx, HostServices *services, MdMcpBridge
     ++ctx->control_epoch;
     host_clear_features(ctx);
     pthread_mutex_unlock(&ctx->client_mu);
+    /* The policy watcher must distinguish orderly drain from grant loss.
+     * Native capture stop remains after the service drain. */
     atomic_store(&ctx->capture_stopping, true);
     md_host_access_stop(ctx->access);
     host_services_wake(services);
+    host_services_stop(services);
     if (worker_started) pthread_join(worker, NULL);
     host_capture_owner_stop(services->capture);
-    host_services_stop(services);
 }
 
 static int host_run(int argc, char **argv, HostInstanceLock *instance, int *protocol_fd) {
@@ -3310,9 +3342,6 @@ start_listener:
         }
     }
 
-    if (!with_stream && management && services.capture &&
-        (services.policy->enabled & MD_FEATURE_SCREENSHOT))
-        host_services_status_arm(&services,MD_FEATURE_SCREENSHOT);
     if (with_stream) {
         if (!host_running() || atomic_load(&ctx.capture_failed)) goto shutdown;
         if (!management && (services.policy->enabled || management_socket)) {
@@ -3327,9 +3356,6 @@ start_listener:
                  * capture remains independent of feature arming. */
                 atomic_fetch_or(&services.disarmed,MD_FEATURE_SCREENSHOT);
                 host_services_status_set(&services,MD_FEATURE_SCREENSHOT,HOST_FEATURE_DISABLED);
-            } else if (services.capture && host_capture_owner_available(services.capture)) {
-                host_services_status_arm(&services,MD_FEATURE_SCREENSHOT);
-                if (!host_capture_owner_available(services.capture)) host_mcp_capture_failed(&services);
             }
         }
         if (mcp_stdio) md_desktop_access_update(&mcp_desktop, MD_CAP_AGENT);
@@ -3355,6 +3381,14 @@ start_listener:
             goto shutdown;
         }
         host_mcp_configure_services(&http_auth, &services, borrowed_acl);
+#ifdef MD_HAVE_SCREENSHOT
+        if (services.screenshot.instance && host_capture_owner_available(services.capture)) {
+            host_services_status_arm(&services,MD_FEATURE_SCREENSHOT);
+            if (!host_capture_owner_available(services.capture)) host_mcp_capture_failed(&services);
+        } else if (services.capture && (services.policy->enabled & MD_FEATURE_SCREENSHOT)) {
+            host_mcp_capture_failed(&services);
+        }
+#endif
         mcp_worker.bridge = md_mcp_bridge_create(&http_auth);
         MdMcpContext *context = md_mcp_server_context(md_mcp_bridge_get_server(mcp_worker.bridge));
         host_services_set_mcp(&services,context);
