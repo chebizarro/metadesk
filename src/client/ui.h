@@ -42,11 +42,13 @@ typedef enum {
     MD_OVERLAY_LOAD_HOSTS, MD_OVERLAY_CLOSE_HOSTS, MD_OVERLAY_SWITCH_HOST, MD_OVERLAY_SCREENSHOT,
     MD_OVERLAY_SAVE_SCREENSHOT,
     MD_OVERLAY_TERMINAL_OPEN, MD_OVERLAY_TERMINAL_STOP, MD_OVERLAY_AUDIO,
+    MD_OVERLAY_FILE_SEND, MD_OVERLAY_FILE_RECEIVE, MD_OVERLAY_FILE_CANCEL,
 } MdOverlayAction;
 
 const char *md_client_phase_label(MdClientPhase phase);
 const char *md_client_error_label(MdClientError error);
 MdOverlayAction md_overlay_take_action(MdOverlay *o);
+void md_overlay_file_target(MdOverlay *, char root[33], char path[1025]);
 void md_overlay_take_host(MdOverlay *o, char pin[65]);
 void md_overlay_reset_session(MdOverlay *o);
 
@@ -74,6 +76,9 @@ typedef struct {
     struct MdTerminalView *terminal;
     bool terminal_available;
 #endif
+    bool file_read, file_write, file_busy;
+    const char *file_source, *file_status;
+    uint64_t file_done, file_size;
     bool screenshot_available;
     const char *screenshot_status;
     /* Complete PNG only, borrowed for this render call. */

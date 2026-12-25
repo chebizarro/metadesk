@@ -66,6 +66,10 @@ typedef struct {
     uint64_t busy_sent_ns[MD_HOST_BUSY_PER_SECOND];
     size_t busy_next, busy_count;
     struct { void (*notify)(void *); void *data; } observers[8];
+    /* One bound viewer. Publishes grant reductions under mu at commit. */
+    void (*binding_features)(void *, uint32_t);
+    void *binding_features_data;
+    char binding_features_id[MD_SESSION_REQUEST_ID_LEN + 1];
 } MdHostAccess;
 /* All times are Unix seconds. The authenticated request window is checked by
  * the caller; local approval has a strict expires_at boundary (no skew grace).
@@ -88,6 +92,11 @@ void md_host_access_stop(MdHostAccess *a);
  * notification before its handle is closed. */
 int md_host_access_watch(MdHostAccess *a, void (*notify)(void *), void *data);
 void md_host_access_unwatch(MdHostAccess *a, void *data);
+/* Hook may only narrow a nonblocking projection; no access reentry.
+ * Detach with the same data before releasing the binding reference. */
+bool md_host_access_watch_binding_features(MdHostAccess *, const char *request_id,
+                                           void (*project)(void *, uint32_t), void *);
+void md_host_access_unwatch_binding_features(MdHostAccess *, void *);
 int md_host_access_enqueue(MdHostAccess *a, const char *peer, const MdSessionRequest *r, int64_t now);
 void md_host_access_snapshot(MdHostAccess *a, int64_t now, MdHostAccessSnapshot *out);
 /* Wait for a revision change or nearest request deadline, not relay polling.

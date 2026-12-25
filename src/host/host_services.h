@@ -67,6 +67,8 @@ typedef enum { HOST_OWNER_VIEWER, HOST_OWNER_HTTP, HOST_OWNER_STDIO } HostOwnerK
 typedef struct {
     HostOwnerKind kind;
     uint64_t generation;
+    MdMcpContext *mcp_context; /* identity only; never dereferenced */
+    uint32_t mcp_caps;
     union {
         struct { char session[64], peer[65]; } viewer;
         char http_peer[65];

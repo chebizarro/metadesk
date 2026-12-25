@@ -70,12 +70,45 @@ static bool attended_seen(MdHostAccess *a, const char *peer, const char *id,
     return false;
 }
 
+static bool slot_valid(MdHostAccess *, const char *);
+
+static void project_binding_features(MdHostAccess *a) {
+    if (a->binding_features)
+        a->binding_features(a->binding_features_data,
+            slot_valid(a, a->binding_features_id) ? a->view.active.features : 0);
+}
+
 static void changed(MdHostAccess *a) {
+    project_binding_features(a);
     ++a->view.revision;
     pthread_cond_broadcast(&a->changed);
     for (size_t i=0; i<8; ++i) if (a->observers[i].notify)
         a->observers[i].notify(a->observers[i].data);
 }
+bool md_host_access_watch_binding_features(MdHostAccess *a, const char *id,
+                                            void (*project)(void *, uint32_t), void *data) {
+    pthread_mutex_lock(&a->mu);
+    bool ok = !a->binding_features && a->view.session_id[0] && slot_valid(a,id);
+    if (ok) {
+        a->binding_features = project;
+        a->binding_features_data = data;
+        snprintf(a->binding_features_id,sizeof(a->binding_features_id),"%s",id);
+        project_binding_features(a);
+    }
+    pthread_mutex_unlock(&a->mu);
+    return ok;
+}
+
+void md_host_access_unwatch_binding_features(MdHostAccess *a, void *data) {
+    pthread_mutex_lock(&a->mu);
+    if (a->binding_features && a->binding_features_data == data) {
+        a->binding_features(data,0);
+        a->binding_features = NULL;
+        a->binding_features_data = NULL;
+    }
+    pthread_mutex_unlock(&a->mu);
+}
+
 void md_host_access_feature_changed(MdHostAccess *a) {
     if (!a) return;
     pthread_mutex_lock(&a->mu);
@@ -147,6 +180,7 @@ static void fence_locked(MdHostAccess *a) {
     a->view.count = 0;
     a->view.revoked = true;
     a->view.active.granted = a->view.active.features = 0;
+    project_binding_features(a);
 }
 void md_host_access_fence(MdHostAccess *a) {
     pthread_mutex_lock(&a->mu);

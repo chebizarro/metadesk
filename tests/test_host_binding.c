@@ -2951,6 +2951,303 @@ done:
 }
 #endif
 
+#ifndef _WIN32
+#include "mcp_stdio.h"
+#include <sys/file.h>
+#include <sys/stat.h>
+
+HostFileResult host_files_test_wait(HostFiles *, const HostOperationOwner *, HostFileDirection, const char *);
+
+static void send_file_frame(Pair p, HostCtx *ctx, MdFeatureFrame f) {
+    uint8_t encoded[MD_FEATURE_PAYLOAD_MAX];
+    size_t n = md_feature_encode(&f, encoded, sizeof(encoded));
+    MD_CHECK(n && !md_stream_send(p.peer, MD_PKT_FEATURE, 0, encoded, (uint32_t)n));
+    MdPacketHeader hdr;
+    uint8_t *payload = NULL;
+    MD_CHECK(!md_stream_recv(p.host, &hdr, &payload, 1000));
+    handle_client_packet(ctx, &hdr, payload);
+    free(payload);
+}
+
+static MdFeatureFrame get_file_frame(Pair p, uint8_t **payload, unsigned *lanes) {
+    for (;;) {
+        MdPacketHeader h;
+        MD_CHECK(!md_stream_recv(p.peer, &h, payload, 1500));
+        if (h.type == MD_PKT_FEATURE) {
+            MdFeatureFrame f;
+            MD_CHECK(md_feature_decode(&f, *payload, h.payload_len));
+            return f;
+        }
+        if (h.type == MD_PKT_VIDEO_FRAME) *lanes |= 1;
+        if (h.type == MD_PKT_CLIPBOARD) *lanes |= 2;
+        free(*payload);
+        *payload = NULL;
+    }
+}
+
+static void file_wait(HostCtx *ctx, HostFileDirection d) {
+    HostOperationOwner owner = host_file_owner(ctx);
+    HostFileResult r = host_files_test_wait(host_services_files(ctx->services), &owner, d,
+                                            ctx->file_ops[0].handle);
+    MD_CHECK(r.code == MD_MCP_OK);
+    host_file_result_clear(&r);
+}
+
+static void *files_stdio_thread(void *stdio_ctx) {
+    MD_CHECK(md_mcp_stdio_run(stdio_ctx) == 0);
+    return NULL;
+}
+
+static cJSON *files_stdio_call(FILE *in, FILE *out, const char *tool, const char *args) {
+    MD_CHECK(fprintf(in, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":"
+                     "{\"name\":\"metadesk_files_%s\",\"arguments\":%s}}\n", tool, args) > 0);
+    MD_CHECK(fflush(in) == 0);
+    char line[4096];
+    MD_CHECK(fgets(line, sizeof(line), out));
+    cJSON *response = cJSON_Parse(line);
+    cJSON *result = cJSON_GetObjectItem(response, "result");
+    cJSON *text = cJSON_GetObjectItem(cJSON_GetArrayItem(cJSON_GetObjectItem(result,"content"),0),"text");
+    if (!cJSON_IsString(text)) {
+        fprintf(stderr, "files stdio unexpected reply: %s", line);
+        abort();
+    }
+    cJSON *meta = cJSON_Parse(text->valuestring);
+    MD_CHECK(meta);
+    cJSON_Delete(response);
+    return meta;
+}
+
+static void test_files_stdio(HostServices *s) {
+    uint32_t bits = s->policy->enabled;
+    const MdMcpHostProviders providers = {.ready = host_mcp_ready, .revoke = host_mcp_revoke};
+    MdMcpContextConfig config = {.enabled = bits, .stdio = bits, .providers = &providers,
+                                  .provider_context = s};
+    MdMcpServer *mcp = md_mcp_server_create(&(MdMcpServerConfig){.contextual = &config});
+    MD_CHECK(mcp && !host_files_register_tools(mcp, s));
+    int requests[2], replies[2];
+    MD_CHECK(!pipe(requests) && !pipe(replies));
+    MdMcpStdio *transport = md_mcp_stdio_create(mcp, requests[0], replies[1]);
+    MD_CHECK(transport);
+    pthread_t thread;
+    MD_CHECK(!pthread_create(&thread, NULL, files_stdio_thread, transport));
+    FILE *in = fdopen(requests[1], "w"), *out = fdopen(replies[0], "r");
+    MD_CHECK(in && out);
+    fputs("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\","
+          "\"params\":{\"protocolVersion\":\"" MD_TEST_MCP_PROTOCOL "\","
+          "\"clientInfo\":{\"name\":\"files-test\",\"version\":\"1\"}}}\n"
+          "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n", in);
+    MD_CHECK(!fflush(in));
+    char init_reply[4096];
+    MD_CHECK(fgets(init_reply, sizeof(init_reply), out) && strstr(init_reply,"protocolVersion"));
+    cJSON *meta = files_stdio_call(in, out, "list_roots", "{\"direction\":\"read\"}");
+    MD_CHECK(!strcmp(cJSON_GetArrayItem(cJSON_GetObjectItem(meta, "roots"),0)->valuestring,"export"));
+    cJSON_Delete(meta);
+    meta = files_stdio_call(in, out, "write", "{\"handle\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+                            "\"offset\":0,\"data\":\"AB==\"}");
+    MD_CHECK(!strcmp(cJSON_GetObjectItem(meta,"code")->valuestring,"invalid_args"));
+    cJSON_Delete(meta);
+    meta = files_stdio_call(in, out, "stat", "{\"root\":\"export\",\"path\":\"fixture\"}");
+    cJSON *handle = cJSON_GetObjectItem(meta, "handle");
+    MD_CHECK(cJSON_IsString(handle));
+    /* The stdio transport assigns its own connection ID. Use a service
+     * barrier keyed by handle; it does not need to collect the result. */
+    host_files_test_wait(host_services_files(s), NULL, HOST_FILE_READ, handle->valuestring);
+    char args[128];
+    snprintf(args, sizeof(args), "{\"handle\":\"%s\"}", handle->valuestring);
+    cJSON_Delete(meta);
+    meta = files_stdio_call(in, out, "read_status", args);
+    MD_CHECK(!strcmp(cJSON_GetObjectItem(meta,"state")->valuestring,"complete"));
+    MD_CHECK(cJSON_GetObjectItem(meta,"size")->valuedouble == 3);
+    cJSON_Delete(meta);
+    meta = files_stdio_call(in, out, "write_status", args);
+    MD_CHECK(!strcmp(cJSON_GetObjectItem(meta,"code")->valuestring,"not_found"));
+    cJSON_Delete(meta);
+    meta = files_stdio_call(in, out, "open_read","{\"root\":\"export\",\"path\":\"fixture\"}");
+    char download[33];
+    snprintf(download,sizeof(download),"%s",cJSON_GetObjectItem(meta,"handle")->valuestring);
+    cJSON_Delete(meta);
+    host_files_test_wait(host_services_files(s),NULL,HOST_FILE_READ,download);
+    char chunk_args[160];
+    snprintf(chunk_args,sizeof(chunk_args),"{\"handle\":\"%s\",\"offset\":0,\"max_bytes\":3}",download);
+    meta = files_stdio_call(in,out,"read",chunk_args);
+    MD_CHECK(!strcmp(cJSON_GetObjectItem(meta,"state")->valuestring,"pending"));
+    cJSON_Delete(meta);
+    host_files_test_wait(host_services_files(s),NULL,HOST_FILE_READ,download);
+    for (int replay = 0; replay < 2; ++replay) {
+        meta = files_stdio_call(in,out,"read",chunk_args);
+        MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItem(meta,"eof")) &&
+                 !strcmp(cJSON_GetObjectItem(meta,"data")->valuestring,"AAH/") &&
+                 cJSON_IsString(cJSON_GetObjectItem(meta,"sha256")));
+        cJSON_Delete(meta);
+    }
+    char upload[33];
+    meta = files_stdio_call(in,out,"open_write","{\"root\":\"drop\",\"path\":\"mcp-upload\",\"size\":3}");
+    snprintf(upload,sizeof(upload),"%s",cJSON_GetObjectItem(meta,"handle")->valuestring);
+    cJSON_Delete(meta);
+    host_files_test_wait(host_services_files(s),NULL,HOST_FILE_WRITE,upload);
+    snprintf(chunk_args,sizeof(chunk_args),"{\"handle\":\"%s\",\"offset\":0,\"data\":\"AAH/\"}",upload);
+    meta = files_stdio_call(in,out,"write",chunk_args);
+    MD_CHECK(!strcmp(cJSON_GetObjectItem(meta,"state")->valuestring,"pending"));
+    cJSON_Delete(meta);
+    host_files_test_wait(host_services_files(s),NULL,HOST_FILE_WRITE,upload);
+    meta = files_stdio_call(in,out,"write",chunk_args);
+    MD_CHECK(cJSON_GetObjectItem(meta,"next_offset")->valuedouble == 3);
+    cJSON_Delete(meta);
+    snprintf(chunk_args,sizeof(chunk_args),"{\"handle\":\"%s\"}",upload);
+    meta = files_stdio_call(in,out,"commit_write",chunk_args);
+    MD_CHECK(!strcmp(cJSON_GetObjectItem(meta,"state")->valuestring,"pending"));
+    cJSON_Delete(meta);
+    host_files_test_wait(host_services_files(s),NULL,HOST_FILE_WRITE,upload);
+    meta = files_stdio_call(in,out,"commit_write",chunk_args);
+    MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItem(meta,"published")) &&
+             cJSON_IsString(cJSON_GetObjectItem(meta,"sha256")));
+    cJSON_Delete(meta);
+    char published[MD_POLICY_PATH_MAX + 32];
+    snprintf(published,sizeof(published),"%s/mcp-upload",s->policy->write_roots[0].path);
+    int fd = open(published,O_RDONLY);
+    uint8_t data[3];
+    const uint8_t expected[] = {0,1,255};
+    MD_CHECK(fd >= 0 && read(fd,data,sizeof(data)) == sizeof(data) &&
+             !memcmp(data,expected,sizeof(data)) && !close(fd) && !unlink(published));
+    md_mcp_context_invalidate(md_mcp_server_context(mcp), MD_FEATURE_FILES_READ);
+    meta = files_stdio_call(in, out, "read_status", args);
+    MD_CHECK(!strcmp(cJSON_GetObjectItem(meta,"code")->valuestring,"not_found"));
+    cJSON_Delete(meta);
+    fclose(in);
+    pthread_join(thread, NULL);
+    md_mcp_stdio_destroy(transport);
+    fclose(out);
+    close(requests[0]); close(replies[1]);
+    md_mcp_server_destroy(mcp);
+}
+
+static void test_file_adapters(void) {
+    char cwd[MD_POLICY_PATH_MAX], dir[MD_POLICY_PATH_MAX], path[MD_POLICY_PATH_MAX];
+    MD_CHECK(getcwd(cwd, sizeof(cwd)));
+    MD_CHECK(snprintf(dir,sizeof(dir),"%s/file-adapter-XXXXXX",cwd) < (int)sizeof(dir));
+    MD_CHECK(mkdtemp(dir));
+    MdCapabilityPolicy policy = {.enabled = MD_FEATURE_FILES_READ | MD_FEATURE_FILES_WRITE,
+        .stdio = MD_FEATURE_FILES_READ | MD_FEATURE_FILES_WRITE, .read_count = 1, .write_count = 1,
+        .read_roots = {{.id = "export"}}, .write_roots = {{.id = "drop"}}};
+    snprintf(policy.read_roots[0].path, MD_POLICY_PATH_MAX, "%s/export",dir);
+    snprintf(policy.write_roots[0].path, MD_POLICY_PATH_MAX, "%s/drop",dir);
+    MD_CHECK(!mkdir(policy.read_roots[0].path,0700) && !mkdir(policy.write_roots[0].path,0700));
+    snprintf(path,sizeof(path),"%s/export/fixture",dir);
+    const uint8_t original[] = {0, 1, 255};
+    int fd = open(path,O_CREAT|O_EXCL|O_WRONLY,0600);
+    MD_CHECK(fd >= 0 && write(fd, original, sizeof(original)) == sizeof(original) && !close(fd));
+    HostInstanceLock lock = {.dir_fd = open(dir,O_RDONLY|O_DIRECTORY)};
+    snprintf(path,sizeof(path),"%s/lock",dir);
+    lock.fd = open(path,O_CREAT|O_EXCL|O_RDWR,0600);
+    MD_CHECK(lock.dir_fd >= 0 && lock.fd >= 0 && !flock(lock.fd,LOCK_EX|LOCK_NB));
+    HostServices services;
+    MD_CHECK(host_services_init(&services,&policy));
+    host_services_start_files(&services,&lock);
+    MD_CHECK(host_files_ready(host_services_files(&services)) == policy.enabled);
+    test_files_stdio(&services);
+
+    Pair p = pair();
+    MdSession s;
+    const uint32_t caps = MD_CAP_VIDEO | MD_CAP_CLIPBOARD;
+    MdSessionAccept a = reserve_features(&s,caps,policy.enabled);
+    send_proof(p,&a); MD_CHECK(!md_stream_accept_binding(p.host,&s));
+    ack_features(p,caps,policy.enabled);
+    HostCtx ctx = {.session = &s,.services = &services,.pending_client_pk = "authenticated-client"};
+    MD_CHECK(!pthread_mutex_init(&ctx.client_mu,NULL));
+    host_capture_sync_init(&ctx.sync, NULL, NULL, &ctx.client_mu, &ctx.video_seq_end, 64, 64, NULL);
+    MD_CHECK(!host_start_writer(&ctx,p.host));
+
+    const char *read_args = "{\"root\":\"export\",\"path\":\"fixture\"}";
+    MdFeatureFrame start = {.feature = MD_WIRE_FILES_READ,.kind = MD_FEATURE_START,.operation_id = 1,
+        .body = (const uint8_t *)read_args,.body_len = strlen(read_args)};
+    send_file_frame(p,&ctx,start);
+    file_wait(&ctx,HOST_FILE_READ);
+    host_file_pump(&ctx);
+    unsigned lanes = 0;
+    uint8_t *payload = NULL;
+    MdFeatureFrame f = get_file_frame(p,&payload,&lanes);
+    MD_CHECK(f.kind == MD_FEATURE_STATE && f.operation_id == 1);
+    free(payload);
+    MdFeatureFrame credit = {.feature = start.feature,.kind = MD_FEATURE_CREDIT,
+        .operation_id = 1,.value = sizeof(original)};
+    send_file_frame(p,&ctx,credit);
+    host_file_pump(&ctx);
+    file_wait(&ctx,HOST_FILE_READ);
+    pthread_mutex_lock(&ctx.client_mu);
+    host_enqueue_control(&ctx,MD_PKT_CLIPBOARD,MD_CAP_CLIPBOARD,"clipboard",9);
+    host_enqueue(&ctx,MD_PKT_VIDEO_FRAME,MD_CAP_VIDEO,original,sizeof(original),
+        host_frame_tag(ctx.control_epoch,host_capture_sync_frame_tag(&ctx.sync)),0,true);
+    pthread_mutex_unlock(&ctx.client_mu);
+    host_file_pump(&ctx);
+    f = get_file_frame(p,&payload,&lanes);
+    MD_CHECK(f.kind == MD_FEATURE_DATA && f.body_len == sizeof(original) &&
+             !memcmp(f.body,original,sizeof(original)));
+    free(payload);
+    credit.position = sizeof(original); credit.value = 0;
+    send_file_frame(p,&ctx,credit);
+    host_file_pump(&ctx);
+    f = get_file_frame(p,&payload,&lanes);
+    MD_CHECK(f.kind == MD_FEATURE_STATE && lanes == 3);
+    cJSON *state = md_feature_parse_json(&f);
+    MD_CHECK(cJSON_IsString(cJSON_GetObjectItem(state,"sha256")));
+    cJSON_Delete(state);
+    free(payload);
+
+    const char *write_args = "{\"root\":\"drop\",\"path\":\"upload\",\"size\":3}";
+    start.feature = MD_WIRE_FILES_WRITE; start.operation_id = 2;
+    start.body = (const uint8_t *)write_args; start.body_len = strlen(write_args);
+    send_file_frame(p,&ctx,start);
+    file_wait(&ctx,HOST_FILE_WRITE);
+    host_file_pump(&ctx); host_file_pump(&ctx);
+    f = get_file_frame(p,&payload,&lanes);
+    MD_CHECK(f.kind == MD_FEATURE_STATE && f.operation_id == 2);
+    free(payload);
+    f = get_file_frame(p,&payload,&lanes);
+    MD_CHECK(f.kind == MD_FEATURE_CREDIT && f.value == sizeof(original));
+    free(payload);
+    MdFeatureFrame data = {.feature = start.feature,.kind = MD_FEATURE_DATA,
+        .operation_id = 2,.body = original,.body_len = sizeof(original)};
+    send_file_frame(p,&ctx,data);
+    file_wait(&ctx,HOST_FILE_WRITE);
+    host_file_pump(&ctx);
+    file_wait(&ctx,HOST_FILE_WRITE);
+    host_file_pump(&ctx);
+    f = get_file_frame(p,&payload,&lanes);
+    state = md_feature_parse_json(&f);
+    MD_CHECK(f.kind == MD_FEATURE_STATE && cJSON_IsString(cJSON_GetObjectItem(state,"sha256")));
+    cJSON_Delete(state);
+    free(payload);
+    snprintf(path,sizeof(path),"%s/drop/upload",dir);
+    fd = open(path,O_RDONLY);
+    uint8_t received[sizeof(original)];
+    MD_CHECK(fd >= 0 && read(fd,received,sizeof(received)) == sizeof(received) &&
+             !memcmp(received,original,sizeof(received)) && !close(fd));
+    MD_CHECK(!unlink(path));
+    start.operation_id = 3;
+    send_file_frame(p,&ctx,start);
+    file_wait(&ctx,HOST_FILE_WRITE);
+    uint64_t activity = ctx.feature_ops.active[0].local_activity;
+    MD_CHECK(activity && host_stop_stream_feature(&ctx, MD_FEATURE_FILES_WRITE,activity));
+    file_wait(&ctx,HOST_FILE_WRITE);
+    host_file_pump(&ctx);
+    f = get_file_frame(p,&payload,&lanes);
+    state = md_feature_parse_json(&f);
+    MD_CHECK(f.operation_id == 3 && f.kind == MD_FEATURE_STATE &&
+             !strcmp(cJSON_GetObjectItem(state,"error")->valuestring,"cancelled"));
+    cJSON_Delete(state);
+    free(payload);
+    MD_CHECK(access(path,F_OK) == -1 && errno == ENOENT);
+    host_stop_writer(&ctx,p.host);
+    pthread_mutex_destroy(&ctx.client_mu);
+    destroy_pair(p);
+    host_services_destroy(&services);
+    close(lock.fd); close(lock.dir_fd);
+    snprintf(path,sizeof(path),"%s/export/fixture",dir); MD_CHECK(!unlink(path));
+    snprintf(path,sizeof(path),"%s/lock",dir); MD_CHECK(!unlink(path));
+    MD_CHECK(!rmdir(policy.read_roots[0].path) && !rmdir(policy.write_roots[0].path) && !rmdir(dir));
+}
+#endif
+
 #ifdef MD_HAVE_HOST_AUDIO
 static void audio_dispatch(HostCtx *ctx, MdFeatureFrame frame) {
     uint8_t wire[MD_FEATURE_HEADER_SIZE + 2];
@@ -3356,6 +3653,9 @@ int main(int argc, char **argv) {
     test_mcp_capture_failure_keeps_a11y();
     test_quality_admission_deadline();
     test_quality_rollback();
+#ifndef _WIN32
+    test_file_adapters();
+#endif
     test_encoder_epoch();
     test_feature_state_flood();
     test_feature_projection();

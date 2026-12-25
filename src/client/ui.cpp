@@ -40,6 +40,7 @@ struct MdOverlay {
     MdOverlayAction action;
     bool quick_open;
     char quick_pin[65];
+    char file_root[33], file_path[1025];
     char output[32];
     bool output_changed;
     MdQuality quality;
@@ -186,6 +187,11 @@ MdOverlayAction md_overlay_take_action(MdOverlay *o) {
 void md_overlay_take_host(MdOverlay *o, char pin[65]) {
     std::memcpy(pin, o->quick_pin, sizeof(o->quick_pin));
     std::memset(o->quick_pin, 0, sizeof(o->quick_pin));
+}
+
+void md_overlay_file_target(MdOverlay *o, char root[33], char path[1025]) {
+    std::memcpy(root, o->file_root, sizeof(o->file_root));
+    std::memcpy(path, o->file_path, sizeof(o->file_path));
 }
 
 void md_overlay_reset_session(MdOverlay *o) {
@@ -395,6 +401,26 @@ void md_overlay_render(MdOverlay *o, const MdOverlayStats *stats) {
         }
     }
 #endif
+    if (stats->connected && (stats->file_read || stats->file_write || stats->file_busy)) {
+        if (stats->file_status) ImGui::TextUnformatted(stats->file_status);
+        if (stats->file_busy) {
+            ImGui::ProgressBar(stats->file_size ? (float)stats->file_done / stats->file_size : 0.0f);
+            if (ImGui::Button("Cancel file transfer")) o->action = MD_OVERLAY_FILE_CANCEL;
+        } else if (ImGui::CollapsingHeader("Files", ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::InputText("Root ID", o->file_root, sizeof(o->file_root));
+            ImGui::InputText("Relative path", o->file_path, sizeof(o->file_path));
+            bool target = o->file_root[0] && o->file_path[0];
+            if (stats->file_read && target && ImGui::Button("Receive file…"))
+                o->action = MD_OVERLAY_FILE_RECEIVE;
+            if (stats->file_write) {
+                if (stats->file_source) {
+                    ImGui::TextWrapped("%s (%llu bytes)", stats->file_source,
+                                       (unsigned long long)stats->file_size);
+                    if (target && ImGui::Button("Send file")) o->action = MD_OVERLAY_FILE_SEND;
+                } else ImGui::TextUnformatted("Drop a local file here to prepare an upload.");
+            }
+        }
+    }
     if (stats->connected && stats->screenshot_available && ImGui::Button("Capture screenshot"))
         o->action = MD_OVERLAY_SCREENSHOT;
     if (stats->connected && stats->screenshot_png) {

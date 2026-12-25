@@ -95,7 +95,7 @@ static void resume(bool success) {
 
 static HostFileResult start_as(HostFiles *f, const HostOperationOwner *o, Lease *l,
                               HostFileDirection d, const char *path, uint64_t size) {
-    HostFileSpec spec = {d, d == HOST_FILE_READ ? "export" : "drop", path, strlen(path), size};
+    HostFileSpec spec = {d, d == HOST_FILE_READ ? "export" : "drop", path, strlen(path), size, false};
     return host_files_begin(f, o, lease(l), &spec);
 }
 
@@ -181,7 +181,7 @@ static void traversal(HostFiles *f, FixtureDir root, FixtureDir rd) {
         "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a"};
     for (size_t i = 0; i < sizeof(bad)/sizeof(*bad); ++i)
         MD_CHECK(start(f, HOST_FILE_READ, bad[i], 0).code == MD_MCP_INVALID_ARGS);
-    HostFileSpec nul = { HOST_FILE_READ, "export", "a\0b", 3, 0 };
+    HostFileSpec nul = { HOST_FILE_READ, "export", "a\0b", 3, 0, false };
     MD_CHECK(host_files_begin(f, &owner, lease(&auth), &nul).code == MD_MCP_INVALID_ARGS);
     MD_CHECK(opened(f, HOST_FILE_READ, "link/secret", 0).code == MD_MCP_DENIED);
     MD_CHECK(opened(f, HOST_FILE_READ, "symlink", 0).code == MD_MCP_DENIED);

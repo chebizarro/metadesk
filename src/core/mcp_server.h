@@ -102,7 +102,7 @@ typedef struct {
 
 /* ── Capacity limits ───────────────────────────────────────── */
 
-#define MD_MCP_MAX_TOOLS       32
+#define MD_MCP_MAX_TOOLS       64
 #define MD_MCP_MAX_RESOURCES   16
 #define MD_MCP_MAX_SUBSCRIPTIONS 16
 
@@ -165,7 +165,7 @@ uint32_t md_mcp_server_caller_caps(MdMcpServer *server);
 uint32_t md_mcp_server_caller_features(MdMcpServer *server);
 MdMcpContext *md_mcp_server_context(MdMcpServer *server);
 bool md_mcp_server_has_contextual(const MdMcpServer *server);
-uint32_t md_mcp_server_visible_tools(const MdMcpServer *server, const MdMcpCaller *caller);
+uint64_t md_mcp_server_visible_tools(const MdMcpServer *server, const MdMcpCaller *caller);
 int md_mcp_server_handle_caller(MdMcpServer *server, const char *json, size_t len,
                                 MdMcpWriteFn sink, void *sink_ud,
                                 MdMcpCaller caller, MdMcpReply *reply);

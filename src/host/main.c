@@ -14,6 +14,8 @@
  */
 #include "md_host_version.h"
 #include "host_services.h"
+#include "host_files.h"
+#include "file_mcp.h"
 #include "mcp_tools.h"
 #ifdef MD_HAVE_HOST_AUDIO
 #include "host_audio.h"
@@ -115,6 +117,10 @@ typedef struct {
 } HostWriter;
 
 typedef struct {
+    atomic_uint refs, features;
+} HostFileBinding;
+
+typedef struct {
     const char *peer;
     const char *control_socket;
     uint32_t timeout_ms;
@@ -148,6 +154,12 @@ typedef struct {
     } screenshot;
 #endif
     MdFeatureOperations feature_ops; /* client_mu */
+    HostFileBinding *file_binding;
+    struct {
+        uint64_t id;
+        char handle[33];
+        size_t read_request;
+    } file_ops[MD_FEATURE_ACTIVE_MAX];
 #ifdef MD_HAVE_HOST_AUDIO
     struct {
         MdFeatureOperation *op;
@@ -498,6 +510,54 @@ static void host_screenshot_detach(HostCtx *ctx) {
 }
 #endif
 
+static void host_file_binding_project(void *data, uint32_t features) {
+    HostFileBinding *b = data;
+    atomic_fetch_and(&b->features, features);
+}
+
+static void host_file_binding_retain(void *data) {
+    HostFileBinding *b = data;
+    atomic_fetch_add(&b->refs,1);
+}
+
+static void host_file_binding_release(void *data) {
+    HostFileBinding *b = data;
+    if (atomic_fetch_sub(&b->refs,1) == 1) free(b);
+}
+
+static void host_file_binding_clear(HostCtx *ctx) {
+    HostFileBinding *b = ctx->file_binding;
+    if (!b) return;
+    if (ctx->access) md_host_access_unwatch_binding_features(ctx->access,b);
+    host_file_binding_project(b,0);
+    host_file_binding_release(b);
+    ctx->file_binding = NULL;
+}
+
+static bool host_file_feature_kind(MdWireFeature feature) {
+    return feature == MD_WIRE_FILES_READ || feature == MD_WIRE_FILES_WRITE;
+}
+
+static HostOperationOwner host_file_owner(HostCtx *ctx) {
+    HostOperationOwner owner = {.kind = HOST_OWNER_VIEWER,
+        .generation = atomic_load(&ctx->services->generation)};
+    snprintf(owner.id.viewer.session, sizeof(owner.id.viewer.session), "%s", ctx->session->session_id);
+    snprintf(owner.id.viewer.peer, sizeof(owner.id.viewer.peer), "%s", ctx->pending_client_pk);
+    return owner;
+}
+
+static void host_file_detach(HostCtx *ctx, uint64_t id, MdWireFeature feature) {
+    for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i) {
+        if (!id || ctx->file_ops[i].id != id) continue;
+        HostOperationOwner owner = host_file_owner(ctx);
+        HostFileResult r = host_files_cancel(host_services_files(ctx->services), &owner,
+            feature == MD_WIRE_FILES_WRITE ? HOST_FILE_WRITE : HOST_FILE_READ,
+            ctx->file_ops[i].handle);
+        host_file_result_clear(&r);
+        memset(&ctx->file_ops[i], 0, sizeof(ctx->file_ops[i]));
+        break;
+    }
+}
 #ifdef MD_HAVE_HOST_AUDIO
 static void host_audio_live_detach(HostCtx *ctx) {
     host_audio_cancel(ctx->services->audio.instance, &ctx->audio_live.owner, ctx->audio_live.id);
@@ -507,6 +567,7 @@ static void host_audio_live_detach(HostCtx *ctx) {
 
 /* client_mu held. Stop drops queued bytes before publishing terminal state. */
 static void host_retire_feature(HostCtx *ctx, MdFeatureOperation *op) {
+    if (host_file_feature_kind(op->feature)) host_file_detach(ctx, op->id, op->feature);
 #ifdef MD_HAVE_SCREENSHOT
     if (ctx->screenshot.op == op) host_screenshot_detach(ctx);
 #endif
@@ -521,6 +582,7 @@ static void host_retire_feature(HostCtx *ctx, MdFeatureOperation *op) {
 }
 
 static void host_clear_features(HostCtx *ctx) {
+    host_file_binding_clear(ctx);
     for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i)
         if (ctx->feature_ops.active[i].id) host_retire_feature(ctx,&ctx->feature_ops.active[i]);
     md_feature_operations_clear(&ctx->feature_ops);
@@ -1415,6 +1477,8 @@ static MdDesktopAccessStatus host_desktop_access(HostCtx *ctx, bool bound) {
 /* Projection broadcasts the access condition without touching the socket.
  * The watcher interrupts legacy/invalid candidates, including during proof
  * or ACK I/O. A bound opt-in removal instead lets the writer send after ACK. */
+static void host_file_revoke_binding(HostCtx *, uint32_t);
+
 static void *host_watch_connection_policy(void *data) {
     HostCtx *ctx = data;
     MdHostGrantUpdate update;
@@ -1427,6 +1491,7 @@ static void *host_watch_connection_policy(void *data) {
         if (!(update.grants.granted & MD_CAP_INPUT)) host_release_input(ctx);
         if (!update.grants.granted && !update.send_end) md_stream_close(ctx->policy_stream);
         pthread_mutex_lock(&ctx->client_mu);
+        host_file_revoke_binding(ctx, update.grants.features);
         if (!(update.grants.granted & MD_CAP_MONITOR) && ctx->output_pending) {
             ctx->output_pending = false;
             ctx->output_revision++;
@@ -1501,11 +1566,15 @@ static void host_screenshot_feature(HostCtx *, const MdFeatureFrame *, MdFeature
 static void host_handle_pty(HostCtx *, const MdFeatureFrame *, MdFeatureOperation *,
                             const cJSON *, MdFeatureAdmission);
 #endif
+static void host_file_receive(HostCtx *, const MdFeatureFrame *, MdFeatureOperation *,
+                              const cJSON *, MdFeatureAdmission);
 #ifdef MD_HAVE_HOST_AUDIO
 static void host_audio_live_feature(HostCtx *, const MdFeatureFrame *, MdFeatureOperation *,
                                     const cJSON *, MdFeatureAdmission);
 #endif
 static const HostFeatureHandler host_feature_handlers[MD_WIRE_FEATURE_END] = {
+    [MD_WIRE_FILES_READ] = host_file_receive,
+    [MD_WIRE_FILES_WRITE] = host_file_receive,
 #ifdef MD_HAVE_SCREENSHOT
     [MD_WIRE_SCREENSHOT] = host_screenshot_feature,
 #endif
@@ -1817,6 +1886,189 @@ done:
 }
 #endif
 
+/* The worker owns a reference to this grant projection, never HostCtx. */
+static bool host_file_read_valid(void *data) {
+    return atomic_load(&((HostFileBinding *)data)->features) & MD_FEATURE_FILES_READ;
+}
+
+static bool host_file_write_valid(void *data) {
+    return atomic_load(&((HostFileBinding *)data)->features) & MD_FEATURE_FILES_WRITE;
+}
+
+static HostFileBinding *host_file_binding(HostCtx *ctx) {
+    if (ctx->file_binding) return ctx->file_binding;
+    HostFileBinding *b = malloc(sizeof(*b));
+    if (!b) return NULL;
+    atomic_init(&b->refs,1);
+    atomic_init(&b->features, ctx->session->features & ~atomic_load(&ctx->services->disarmed));
+    if (ctx->access && !md_host_access_watch_binding_features(ctx->access,ctx->pending_req.request_id,
+            host_file_binding_project,b)) {
+        free(b);
+        return NULL;
+    }
+    ctx->file_binding = b;
+    return b;
+}
+
+static void host_file_terminal(HostCtx *ctx, MdFeatureOperation *op, MdMcpCode code,
+                               const HostFileResult *r) {
+    char body[160], hash[65] = "";
+    if (r && r->has_receipt)
+        for (size_t i = 0; i < 32; ++i) snprintf(hash + i*2, 3, "%02x", r->sha256[i]);
+    if (code) {
+        snprintf(body, sizeof(body), "{\"error\":\"%s\",\"published\":%s}",
+                 md_mcp_code_name(code), r && r->published ? "true" : "false");
+        md_feature_queue_cancel(&ctx->writer.feature, op->id);
+    } else {
+        snprintf(body, sizeof(body), "{\"status\":\"complete\",\"sha256\":\"%s\"}", hash);
+    }
+    MdFeatureFrame state = {.feature = op->feature, .kind = MD_FEATURE_STATE,
+        .operation_id = op->id, .body = (const uint8_t *)body, .body_len = strlen(body)};
+    host_finish_feature(ctx, &state, op);
+}
+
+static void host_file_receive(HostCtx *ctx, const MdFeatureFrame *frame, MdFeatureOperation *op,
+                              const cJSON *json, MdFeatureAdmission admission) {
+    if (admission == MD_FEATURE_CANCELLED) {
+        host_file_detach(ctx, frame->operation_id, frame->feature);
+        return;
+    }
+    if (!op) {
+        static const uint8_t busy[] = "{\"error\":\"busy\"}";
+        MdFeatureFrame state = {.feature = frame->feature, .kind = MD_FEATURE_STATE,
+            .operation_id = frame->operation_id, .body = busy, .body_len = sizeof(busy)-1};
+        host_enqueue_feature(ctx, &state, ctx->control_epoch, MD_SEND_REFUSAL);
+        return;
+    }
+    if (admission == MD_FEATURE_FLOW_ERROR || frame->kind == MD_FEATURE_COMMAND) {
+        host_file_terminal(ctx, op, MD_MCP_OFFSET_CONFLICT, NULL);
+        return;
+    }
+    if (op->service_error || frame->kind == MD_FEATURE_CREDIT) return;
+    HostFiles *files = ctx->services ? host_services_files(ctx->services) : NULL;
+    if (!files) { host_file_terminal(ctx, op, MD_MCP_UNAVAILABLE, NULL); return; }
+    HostOperationOwner owner = host_file_owner(ctx);
+    bool write = frame->feature == MD_WIRE_FILES_WRITE;
+    size_t index = (size_t)(op - ctx->feature_ops.active);
+    HostFileResult r;
+    if (frame->kind == MD_FEATURE_START) {
+        const char *const keys[] = {"root", "path", "size"};
+        cJSON *root = cJSON_GetObjectItemCaseSensitive(json, "root");
+        cJSON *path = cJSON_GetObjectItemCaseSensitive(json, "path");
+        cJSON *n = cJSON_GetObjectItemCaseSensitive(json, "size");
+        if (!md_mcp_args_exact(json, keys, write ? 3 : 2, write ? 3 : 2) ||
+            !cJSON_IsString(root) || !cJSON_IsString(path) ||
+            (write && (!cJSON_IsNumber(n) || !(n->valuedouble >= 0 &&
+                n->valuedouble <= HOST_FILE_STREAM_MAX) || n->valuedouble != (uint64_t)n->valuedouble))) {
+            host_file_terminal(ctx, op, MD_MCP_INVALID_ARGS, NULL);
+            return;
+        }
+        HostFileSpec spec = {.direction = write ? HOST_FILE_WRITE : HOST_FILE_READ,
+            .root = root->valuestring, .path = path->valuestring, .path_len = strlen(path->valuestring),
+            .size = write ? (uint64_t)n->valuedouble : 0};
+        HostFileBinding *binding = host_file_binding(ctx);
+        if (!binding) { host_file_terminal(ctx, op, MD_MCP_UNAVAILABLE, NULL); return; }
+        HostFileLease lease = {binding, write ? host_file_write_valid : host_file_read_valid,
+            host_file_binding_retain, host_file_binding_release};
+        r = host_files_begin(files, &owner, lease, &spec);
+        if (!r.code) {
+            ctx->file_ops[index].id = op->id;
+            memcpy(ctx->file_ops[index].handle, r.handle, sizeof(r.handle));
+        }
+    } else if (write && frame->kind == MD_FEATURE_DATA &&
+               op->flow[MD_FEATURE_VIEWER].next == op->flow[MD_FEATURE_VIEWER].cap) {
+        r = host_files_write(files, &owner, ctx->file_ops[index].handle, frame->position,
+                             frame->body, frame->body_len);
+    } else {
+        host_file_terminal(ctx, op, MD_MCP_OFFSET_CONFLICT, NULL);
+        return;
+    }
+    if (r.code) host_file_terminal(ctx, op, r.code, &r);
+    host_file_result_clear(&r);
+}
+
+static void host_file_revoke_binding(HostCtx *ctx, uint32_t current) {
+    for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i) {
+        MdFeatureOperation *op = &ctx->feature_ops.active[i];
+        if (op->id && host_file_feature_kind(op->feature) && !(md_feature_grant(op->feature) & current)) {
+            md_feature_queue_cancel(&ctx->writer.feature, op->id);
+            host_retire_feature(ctx, op);
+        }
+    }
+}
+
+static void host_file_pump(HostCtx *ctx) {
+    pthread_mutex_lock(&ctx->client_mu);
+    uint32_t current = host_grant_update(ctx).grants.features;
+    host_file_revoke_binding(ctx, current);
+    for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i) {
+        MdFeatureOperation *op = &ctx->feature_ops.active[i];
+        if (!ctx->file_ops[i].id || op->id != ctx->file_ops[i].id) continue;
+        bool write = op->feature == MD_WIRE_FILES_WRITE;
+        HostFiles *files = host_services_files(ctx->services);
+        HostOperationOwner owner = host_file_owner(ctx);
+        const char *handle = ctx->file_ops[i].handle;
+        HostFileResult r = host_files_take(files, &owner, write ? HOST_FILE_WRITE : HOST_FILE_READ, handle);
+        if (r.code || r.state == HOST_FILE_COMPLETE || r.state == HOST_FILE_CLOSED) {
+            host_file_terminal(ctx, op, r.code ? r.code :
+                (r.state == HOST_FILE_CLOSED ? MD_MCP_CANCELLED : MD_MCP_OK), &r);
+        } else if (r.state == HOST_FILE_OPEN && !op->opened) {
+            char body[80];
+            snprintf(body, sizeof(body), "{\"status\":\"open\",\"size\":%llu}", (unsigned long long)r.size);
+            MdFeatureFrame state = {.feature = op->feature, .kind = MD_FEATURE_STATE,
+                .operation_id = op->id, .body = (const uint8_t *)body, .body_len = strlen(body)};
+            op->opened = host_enqueue_feature(ctx, &state, ctx->control_epoch, MD_SEND_ORDERED);
+        } else if (r.state == HOST_FILE_OPEN && write) {
+            MdFeatureFlow *flow = &op->flow[MD_FEATURE_VIEWER];
+            if (r.next_offset == r.size) {
+                HostFileResult end = host_files_finish(files, &owner, HOST_FILE_WRITE, handle);
+                if (end.code) host_file_terminal(ctx, op, end.code, &end);
+                host_file_result_clear(&end);
+            } else if (flow->cap == r.next_offset) {
+                uint64_t left = r.size - r.next_offset;
+                uint32_t len = left < MD_FEATURE_DATA_MAX ? (uint32_t)left : MD_FEATURE_DATA_MAX;
+                MdFeatureFrame credit = {.feature = op->feature, .kind = MD_FEATURE_CREDIT,
+                    .operation_id = op->id, .position = r.next_offset, .value = len};
+                /* Reserve the shared bandwidth before granting upload credit.
+                 * A credited peer cannot be spuriously rejected by concurrent downloads. */
+                MdFeatureFileBucket budget = ctx->writer.files;
+                if (md_feature_file_take(&budget, len, md_monotonic_ns(), NULL) &&
+                    host_enqueue_feature(ctx, &credit, ctx->control_epoch, MD_SEND_PROGRESS)) {
+                    ctx->writer.files = budget;
+                    md_feature_credit(flow, false, r.next_offset, len);
+                }
+            }
+        } else if (!write && op->opened) {
+            MdFeatureFlow *flow = &op->flow[MD_FEATURE_HOST];
+            size_t *want = &ctx->file_ops[i].read_request;
+            if (r.eof && flow->consumed == r.size && !*want) {
+                host_file_terminal(ctx, op, MD_MCP_OK, &r);
+            } else if (*want || (r.state == HOST_FILE_OPEN && !r.eof &&
+                        (flow->next < flow->cap || r.size == 0))) {
+                if (!*want) {
+                    uint64_t window = flow->cap - flow->next;
+                    *want = r.size == 0 ? 1 : window < MD_FEATURE_DATA_MAX ? (size_t)window : MD_FEATURE_DATA_MAX;
+                }
+                HostFileResult chunk = host_files_read(files, &owner, handle, flow->next, *want);
+                if (chunk.code) host_file_terminal(ctx, op, chunk.code, &chunk);
+                else if (chunk.chunk) {
+                    size_t len;
+                    const uint8_t *bytes = host_file_chunk_data(chunk.chunk, &len);
+                    MdFeatureFrame data = {.feature = op->feature, .kind = MD_FEATURE_DATA,
+                        .operation_id = op->id, .position = flow->next, .body = bytes, .body_len = len};
+                    if (!len || host_enqueue_feature(ctx, &data, ctx->control_epoch, MD_SEND_PROGRESS)) {
+                        flow->next += len;
+                        *want = 0;
+                    }
+                }
+                host_file_result_clear(&chunk);
+            }
+        }
+        host_file_result_clear(&r);
+    }
+    pthread_mutex_unlock(&ctx->client_mu);
+}
+
 static bool host_stop_stream_feature(void *data, uint32_t feature, uint64_t id) {
     HostCtx *ctx = data;
     bool stopped = false;
@@ -1842,6 +2094,17 @@ static bool host_stop_stream_feature(void *data, uint32_t feature, uint64_t id) 
             op->terminal_queued = false;
             op->service_error = MD_MCP_CANCELLED;
             if (ctx->writer.started) pthread_cond_signal(&ctx->writer.ready);
+            stopped = true;
+            continue;
+        }
+        if (host_file_feature_kind(op->feature) && ctx->file_ops[i].id == op->id) {
+            md_feature_queue_cancel(&ctx->writer.feature, op->id);
+            op->service_error = MD_MCP_CANCELLED;
+            HostOperationOwner owner = host_file_owner(ctx);
+            HostFileResult r = host_files_cancel(host_services_files(ctx->services), &owner,
+                op->feature == MD_WIRE_FILES_WRITE ? HOST_FILE_WRITE : HOST_FILE_READ,
+                ctx->file_ops[i].handle);
+            host_file_result_clear(&r);
             stopped = true;
             continue;
         }
@@ -1882,9 +2145,6 @@ static void host_handle_feature(HostCtx *ctx, const MdPacketHeader *hdr, const u
     }
     if (result == MD_FEATURE_CANCELLED)
         md_feature_queue_release(&ctx->writer.feature, frame.operation_id);
-    if (result == MD_FEATURE_DISPATCH && md_feature_is_file_data(&frame) &&
-        !md_feature_file_take(&ctx->writer.files, frame.body_len, md_monotonic_ns(), NULL))
-        result = MD_FEATURE_FLOW_ERROR;
 #ifdef MD_HAVE_SCREENSHOT
     if (op && ctx->screenshot.op == op && (result == MD_FEATURE_FLOW_ERROR ||
         (result == MD_FEATURE_DISPATCH && (frame.kind == MD_FEATURE_COMMAND ||
@@ -1900,7 +2160,7 @@ static void host_handle_feature(HostCtx *ctx, const MdPacketHeader *hdr, const u
                                   atomic_load(&ctx->services->generation));
     if (result != MD_FEATURE_CLOSE && result != MD_FEATURE_DROP) {
         HostFeatureHandler handle = host_feature_handlers[frame.feature];
-        if (handle && (frame.feature == MD_WIRE_SHELL ||
+        if (handle && (frame.feature == MD_WIRE_SHELL || host_file_feature_kind(frame.feature) ||
                        result == MD_FEATURE_DISPATCH || result == MD_FEATURE_CANCELLED)) {
             /* The PTY slot owns status across both transports and cleanup. */
             if (ctx->services && frame.feature != MD_WIRE_SHELL && result == MD_FEATURE_DISPATCH &&
@@ -2353,7 +2613,7 @@ static MdMcpOutcome host_mcp_screenshot_start(void *data, const MdMcpCaller *cal
 static uint32_t host_mcp_ready(void *data) {
     HostServices *s = data;
     if (atomic_load(&s->fenced)) return 0;
-    uint32_t ready = 0;
+    uint32_t ready = host_files_ready(host_services_files(s));
 #ifdef MD_HAVE_SCREENSHOT
     if (s->screenshot.instance) ready |= host_screenshot_providers.ready(s->screenshot.instance);
 #endif
@@ -2372,13 +2632,14 @@ static uint32_t host_mcp_commit_ready(void *data) {
 }
 #endif
 
-#ifdef HAVE_HOST_PTY
 static void host_mcp_revoke(void *data, MdMcpContext *ctx, const MdMcpCaller *owner,
                             uint32_t features, MdMcpLiveFeatures lookup, void *lookup_data) {
     HostServices *services = data;
+    host_files_mcp_revoke(host_services_files(services), ctx, owner, features, lookup, lookup_data);
+#ifdef HAVE_HOST_PTY
     host_pty_mcp_providers.revoke(services->pty.instance, ctx, owner, features, lookup, lookup_data);
-}
 #endif
+}
 
 static void host_mcp_configure_services(MdMcpBridgeConfig *config, HostServices *services,
                                         HostMcpAcl *acl) {
@@ -2388,9 +2649,7 @@ static void host_mcp_configure_services(MdMcpBridgeConfig *config, HostServices 
 #ifdef MD_HAVE_HOST_AUDIO
         .commit_ready = host_mcp_commit_ready,
 #endif
-#ifdef HAVE_HOST_PTY
         .revoke = host_mcp_revoke,
-#endif
     };
     config->host_providers = &services->mcp_providers;
     config->host_provider_context = services;
@@ -2418,7 +2677,8 @@ static MdMcpBridge *host_mcp_create_bridge(MdMcpBridgeConfig *config, HostServic
     MdMcpServer *server = md_mcp_bridge_get_server(bridge);
     uint32_t media = (services->screenshot.instance ? MD_FEATURE_SCREENSHOT : 0) |
                      (services->audio.instance ? MD_FEATURE_AUDIO_RECORD : 0);
-    if (md_mcp_register_media_cancel(server, media & services->policy->enabled)
+    if (host_files_register_tools(server, services) ||
+        md_mcp_register_media_cancel(server, media & services->policy->enabled)
 #ifdef MD_HAVE_HOST_AUDIO
         || host_mcp_audio_register(server, services)
 #endif
@@ -3577,6 +3837,10 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
 #endif
     if (host_pty_ready(services.pty.instance)) offered_features |= MD_FEATURE_SHELL;
 #endif
+    const uint32_t file_bits = MD_FEATURE_FILES_READ | MD_FEATURE_FILES_WRITE;
+    offered_features = (offered_features & ~file_bits) | host_files_ready(host_services_files(&services));
+    for (uint32_t bit = MD_FEATURE_FILES_READ; bit <= MD_FEATURE_FILES_WRITE; bit <<= 1)
+        if (offered_features & bit) host_services_status_arm(&services, bit);
     md_host_access_set_features(&access, offered_features);
     pthread_mutex_init(&ctx.input_mu, NULL);
     pthread_mutex_init(&ctx.desktop_access_mu, NULL);
@@ -4207,6 +4471,7 @@ start_listener:
 #ifdef MD_HAVE_SCREENSHOT
             host_screenshot_pump(&ctx);
 #endif
+            host_file_pump(&ctx);
 #ifdef MD_HAVE_HOST_AUDIO
             host_audio_live_pump(&ctx);
 #endif
