@@ -1,21 +1,32 @@
-#include "file_actions.h"
+#include "file_picker_internal.h"
 
 #import <AppKit/AppKit.h>
 #include <string.h>
 
-MdFileResult md_file_pick_save(void *native_window, const char *title,
-                              const char *suggested_name, char **path) {
-    (void)native_window;
-    *path = NULL;
+void md_file_picker_start(MdFilePick *pick, void *parent, const char *title,
+                          const char *name) {
     @autoreleasepool {
         NSSavePanel *panel = [NSSavePanel savePanel];
+        if (!panel) {
+            md_file_picker_complete(pick, MD_FILE_UNAVAILABLE, NULL);
+            return;
+        }
         panel.title = [NSString stringWithUTF8String:title];
-        panel.nameFieldStringValue = [NSString stringWithUTF8String:suggested_name];
+        panel.nameFieldStringValue = [NSString stringWithUTF8String:name];
         panel.message = @"Choose a new file name. Existing files are not replaced.";
-        if ([panel runModal] != NSModalResponseOK) return MD_FILE_CANCELLED;
-        NSURL *url = panel.URL;
-        const char *local = url.isFileURL ? url.fileSystemRepresentation : NULL;
-        if (local) *path = strdup(local);
-        return *path ? MD_FILE_OK : MD_FILE_IO;
+        void (^completion)(NSModalResponse) = ^(NSModalResponse response) {
+            char *path = NULL;
+            MdFileResult result = MD_FILE_CANCELLED;
+            if (response == NSModalResponseOK) {
+                NSURL *url = panel.URL;
+                const char *local = url.isFileURL ? url.fileSystemRepresentation : NULL;
+                if (local) path = strdup(local);
+                result = path ? MD_FILE_OK : MD_FILE_IO;
+            }
+            md_file_picker_complete(pick, result, path);
+        };
+        if (parent) [panel beginSheetModalForWindow:(__bridge NSWindow *)parent
+                                completionHandler:completion];
+        else [panel beginWithCompletionHandler:completion];
     }
 }

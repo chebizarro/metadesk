@@ -52,7 +52,7 @@
 #endif
 
 #include <SDL2/SDL.h>
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
 #include <SDL2/SDL_syswm.h>
 #endif
 
@@ -299,6 +299,8 @@ typedef struct {
     MdFeatureOperation *screenshot_op;
     uint64_t screenshot_id, screenshot_deadline;
     const char *screenshot_status;
+    MdFilePick *screenshot_picker;
+    MdFileStage *screenshot_stage;
     MdFeatureOperations feature_ops;   /* receive/UI owner */
     uint32_t      bound_features;      /* immutable for this writer lifetime */
     uint8_t       held_at_connect[SDL_NUM_SCANCODES];
@@ -1335,6 +1337,8 @@ static void client_stop_writer(ClientCtx *ctx) {
     md_send_queue_clear(&w->feature);
     md_feature_operations_clear(&ctx->feature_ops);
     md_viewer_screenshot_clear(&ctx->screenshot);
+    md_file_stage_destroy(ctx->screenshot_stage);
+    ctx->screenshot_stage = NULL;
     ctx->screenshot_id = 0;
     ctx->screenshot_op = NULL;
     ctx->screenshot_status = NULL;
@@ -1435,29 +1439,7 @@ static bool client_save_cancelled(void *stream) {
     return !g_running || !md_stream_is_connected(stream);
 }
 
-static void client_save_screenshot(ClientCtx *ctx, MdStream *stream) {
-    if (!ctx->screenshot.complete || !md_stream_is_connected(stream)) return;
-    void *parent = NULL;
-#ifdef _WIN32
-    SDL_SysWMinfo info;
-    SDL_VERSION(&info.version);
-    if (SDL_GetWindowWMInfo(md_renderer_get_sdl_window(ctx->renderer), &info) &&
-        info.subsystem == SDL_SYSWM_WINDOWS)
-        parent = info.info.win.window;
-#endif
-    char *path = NULL;
-    MdFileResult result = md_file_pick_save(parent, "Save screenshot", "screenshot.png", &path);
-    MdFileStage *stage = NULL;
-    if (result == MD_FILE_OK && client_save_cancelled(stream))
-        result = MD_FILE_CANCELLED;
-    if (result == MD_FILE_OK)
-        result = md_file_stage_open(path, ctx->screenshot.length, &stage);
-    if (result == MD_FILE_OK)
-        result = md_file_stage_append(stage, 0, ctx->screenshot.png, ctx->screenshot.length);
-    if (result == MD_FILE_OK)
-        result = md_file_stage_commit(stage, client_save_cancelled, stream);
-    md_file_stage_destroy(stage);
-    free(path);
+static void client_save_status(ClientCtx *ctx, MdFileResult result) {
     switch (result) {
     case MD_FILE_OK: ctx->screenshot_status = "Screenshot saved"; break;
     case MD_FILE_CANCELLED: ctx->screenshot_status = "Save cancelled"; break;
@@ -1465,6 +1447,62 @@ static void client_save_screenshot(ClientCtx *ctx, MdStream *stream) {
     case MD_FILE_EXISTS: ctx->screenshot_status = "File already exists; choose a new name"; break;
     default: ctx->screenshot_status = "Could not save screenshot at that location"; break;
     }
+}
+
+static void client_save_screenshot(ClientCtx *ctx, MdStream *stream) {
+    if (ctx->screenshot_picker || !ctx->screenshot.complete || client_save_cancelled(stream))
+        return;
+    void *parent = NULL;
+#if defined(_WIN32) || defined(__APPLE__)
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (SDL_GetWindowWMInfo(md_renderer_get_sdl_window(ctx->renderer), &info)) {
+#ifdef _WIN32
+        if (info.subsystem == SDL_SYSWM_WINDOWS) parent = info.info.win.window;
+#else
+        if (info.subsystem == SDL_SYSWM_COCOA) parent = info.info.cocoa.window;
+#endif
+    }
+#endif
+    MdFileStage *stage = NULL;
+    MdFileResult result = md_file_stage_open_private(ctx->screenshot.length, &stage);
+    if (result == MD_FILE_OK)
+        result = md_file_stage_append(stage, 0, ctx->screenshot.png, ctx->screenshot.length);
+    if (result == MD_FILE_OK) {
+        ctx->screenshot_picker = md_file_pick_save_async(parent, "Save screenshot", "screenshot.png");
+        if (ctx->screenshot_picker) {
+            ctx->screenshot_stage = stage;
+            return;
+        }
+        result = MD_FILE_UNAVAILABLE;
+    }
+    md_file_stage_destroy(stage);
+    client_save_status(ctx, result);
+}
+
+static void client_poll_screenshot_save(ClientCtx *ctx, MdStream *stream) {
+    if (!ctx->screenshot_picker) return;
+    if (ctx->screenshot_stage && (!stream || client_save_cancelled(stream))) {
+        md_file_stage_destroy(ctx->screenshot_stage);
+        ctx->screenshot_stage = NULL;
+        client_save_status(ctx, MD_FILE_CANCELLED);
+    }
+    /* Keep at most one native dialog alive, even across reconnects. A late
+     * result from a disconnected session can only be freed, never published. */
+    char *path;
+    MdFileResult result;
+    if (!md_file_pick_poll(ctx->screenshot_picker, &result, &path)) return;
+    md_file_pick_destroy(ctx->screenshot_picker);
+    ctx->screenshot_picker = NULL;
+    if (ctx->screenshot_stage) {
+        if (result == MD_FILE_OK)
+            result = md_file_stage_commit_to(ctx->screenshot_stage, path,
+                                             client_save_cancelled, stream);
+        md_file_stage_destroy(ctx->screenshot_stage);
+        ctx->screenshot_stage = NULL;
+        client_save_status(ctx, result);
+    }
+    free(path);
 }
 
 static void client_request_screenshot(ClientCtx *ctx) {
@@ -1823,6 +1861,7 @@ static void pump_client_ui(ClientCtx *ctx, MdStream *stream) {
         client_select_host(ctx, pin);
         close_quick_hosts(ctx);
     }
+    client_poll_screenshot_save(ctx, ctx->stream == stream ? stream : NULL);
 }
 
 static bool switched_peer_cancelled(void *data) { return !client_owner_current(data); }
@@ -3008,6 +3047,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
         pump_client_ui(&ctx, NULL);
         if (ctx.quick_loading) SDL_Delay(16); /* UI cadence only */
     }
+    md_file_pick_destroy(ctx.screenshot_picker);
     cleanup_session_nostr(&nostr, &ctx);
     md_signer_destroy(signer);
     md_account_startup_clear(&account);

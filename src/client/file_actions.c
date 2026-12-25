@@ -65,26 +65,48 @@ void md_file_stage_destroy(MdFileStage *s) {
     free(s);
 }
 
-MdFileResult md_file_stage_open(const char *path, uint64_t length, MdFileStage **out) {
+#ifdef _WIN32
+static wchar_t *destination(const char *path) {
+    int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    wchar_t *wide = chars ? calloc((size_t)chars, sizeof(wchar_t)) : NULL;
+    if (wide && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, chars)) {
+        wchar_t *slash = wcsrchr(wide, L'\\');
+        if (slash && slash[1] && !wcschr(wide, L'/') &&
+            ((chars >= 4 && wide[1] == L':' && wide[2] == L'\\') ||
+             (wide[0] == L'\\' && wide[1] == L'\\'))) return wide;
+    }
+    free(wide);
+    return NULL;
+}
+#else
+static char *destination(const char *path) {
+    return path[0] == '/' && strrchr(path, '/')[1] ? strdup(path) : NULL;
+}
+#endif
+
+static MdFileResult stage_open(const char *path, uint64_t length, MdFileStage **out) {
     *out = NULL;
-    if (!path || length > INT64_MAX) return MD_FILE_IO;
+    if (length > INT64_MAX) return MD_FILE_IO;
     MdFileStage *s = calloc(1, sizeof(*s));
     if (!s) return MD_FILE_IO;
     s->expected = length;
+    if (path && !(s->final = destination(path))) goto fail;
 #ifdef _WIN32
-    int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
-    s->final = chars ? calloc((size_t)chars, sizeof(wchar_t)) : NULL;
-    if (!s->final || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, s->final, chars))
-        goto fail;
-    wchar_t *slash = wcsrchr(s->final, L'\\');
-    if (!slash || !slash[1] || wcschr(s->final, L'/') ||
-        !((s->final[0] && s->final[1] == L':' && s->final[2] == L'\\') ||
-          (s->final[0] == L'\\' && s->final[1] == L'\\')))
-        goto fail;
-    size_t parent = (size_t)(slash - s->final) + 1;
+    wchar_t spool[MAX_PATH];
+    size_t parent;
+    const wchar_t *dir;
+    if (s->final) {
+        dir = s->final;
+        parent = (size_t)(wcsrchr(dir, L'\\') - dir) + 1;
+    } else {
+        DWORD n = GetTempPathW(MAX_PATH, spool);
+        if (!n || n >= MAX_PATH) goto fail;
+        dir = spool;
+        parent = n;
+    }
     wchar_t *temp = calloc(parent + 52, sizeof(*temp));
     if (!temp) goto fail;
-    memcpy(temp, s->final, parent * sizeof(*temp));
+    memcpy(temp, dir, parent * sizeof(*temp));
     GUID id;
     PSECURITY_DESCRIPTOR sd = NULL;
     if (FAILED(CoCreateGuid(&id)) ||
@@ -100,7 +122,8 @@ MdFileResult md_file_stage_open(const char *path, uint64_t length, MdFileStage *
         goto fail;
     }
     SECURITY_ATTRIBUTES security = {sizeof(security), sd, FALSE};
-    s->file = CreateFileW(temp, GENERIC_WRITE | GENERIC_READ, 0, &security,
+    s->file = CreateFileW(temp, GENERIC_WRITE | GENERIC_READ,
+                          path ? 0 : FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &security,
                           CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
     LocalFree(sd);
     if (s->file == INVALID_HANDLE_VALUE) {
@@ -108,18 +131,15 @@ MdFileResult md_file_stage_open(const char *path, uint64_t length, MdFileStage *
         goto fail;
     }
 #else
-    const char *slash = strrchr(path, '/');
-    if (path[0] != '/' || !slash[1]) goto fail;
-    size_t parent = (size_t)(slash - path) + 1;
-    const char suffix[] = ".metadesk-XXXXXX";
+    const char *dir = s->final ? s->final : getenv("TMPDIR");
+    if (!dir || dir[0] != '/') dir = "/tmp";
+    size_t parent = s->final ? (size_t)(strrchr(dir, '/') - dir) + 1 : strlen(dir);
+    const char suffix[] = "/.metadesk-XXXXXX";
     char *temp = malloc(parent + sizeof(suffix));
-    s->final = strdup(path);
-    if (!temp || !s->final) {
-        free(temp);
-        goto fail;
-    }
-    memcpy(temp, path, parent);
-    memcpy(temp + parent, suffix, sizeof(suffix));
+    if (!temp) goto fail;
+    memcpy(temp, dir, parent);
+    const char *tail = dir[parent - 1] == '/' ? suffix + 1 : suffix;
+    strcpy(temp + parent, tail);
     s->file = mkstemp(temp);
     if (s->file < 0) {
         free(temp);
@@ -137,6 +157,18 @@ MdFileResult md_file_stage_open(const char *path, uint64_t length, MdFileStage *
 fail:
     md_file_stage_destroy(s);
     return MD_FILE_IO;
+}
+
+MdFileResult md_file_stage_open(const char *path, uint64_t length, MdFileStage **out) {
+    if (!path) {
+        *out = NULL;
+        return MD_FILE_IO;
+    }
+    return stage_open(path, length, out);
+}
+
+MdFileResult md_file_stage_open_private(uint64_t length, MdFileStage **out) {
+    return stage_open(NULL, length, out);
 }
 
 MdFileResult md_file_stage_append(MdFileStage *s, uint64_t offset,
@@ -174,50 +206,50 @@ MdFileResult md_file_stage_append(MdFileStage *s, uint64_t offset,
 
 uint64_t md_file_stage_written(const MdFileStage *s) { return s->written; }
 
-MdFileResult md_file_stage_commit(MdFileStage *s, MdFileCancelled cancelled, void *data) {
+static MdFileResult verify(MdFileStage *s) {
     if (!s->temp) return MD_FILE_IO;
-    MdFileResult result = MD_FILE_IO;
-    if (s->written != s->expected) {
-        result = MD_FILE_INCOMPLETE;
-        goto done;
-    }
+    if (s->written != s->expected) return MD_FILE_INCOMPLETE;
 #ifdef _WIN32
     LARGE_INTEGER size;
     if (fault(3)) {
         LARGE_INTEGER zero = {0};
         if (!SetFilePointerEx(s->file, zero, NULL, FILE_BEGIN) ||
-            !SetEndOfFile(s->file)) goto done;
+            !SetEndOfFile(s->file)) return MD_FILE_IO;
     }
     if (fault(2) || !FlushFileBuffers(s->file) || !GetFileSizeEx(s->file, &size))
-        goto done;
+        return MD_FILE_IO;
     if ((uint64_t)size.QuadPart != s->expected) {
 #else
     struct stat st;
-    if (fault(3) && ftruncate(s->file, 0) < 0) goto done;
-    if (fault(2) || fsync(s->file) < 0 || fstat(s->file, &st) < 0) goto done;
+    if (fault(3) && ftruncate(s->file, 0) < 0) return MD_FILE_IO;
+    if (fault(2) || fsync(s->file) < 0 || fstat(s->file, &st) < 0) return MD_FILE_IO;
     if ((uint64_t)st.st_size != s->expected) {
 #endif
-        result = MD_FILE_INCOMPLETE;
-        goto done;
+        return MD_FILE_INCOMPLETE;
     }
+    return MD_FILE_OK;
+}
+
+static bool close_stage(MdFileStage *s) {
 #ifdef _WIN32
-    if (!CloseHandle(s->file)) goto done;
+    if (!CloseHandle(s->file)) return false;
     s->file = INVALID_HANDLE_VALUE;
+    return true;
 #else
     int closed = close(s->file);
     s->file = -1;
-    if (closed < 0) goto done;
+    return closed == 0;
 #endif
-    if (cancelled && cancelled(data)) {
-        result = MD_FILE_CANCELLED;
-        goto done;
-    }
+}
+
+static MdFileResult publish(MdFileStage *s, bool *cross_device) {
 #ifdef _WIN32
     if (!MoveFileExW(s->temp, s->final, MOVEFILE_WRITE_THROUGH)) {
         DWORD error = GetLastError();
+        *cross_device = error == ERROR_NOT_SAME_DEVICE;
         if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS)
-            result = MD_FILE_EXISTS;
-        goto done;
+            return MD_FILE_EXISTS;
+        return MD_FILE_IO;
     }
 #else
 #ifdef __APPLE__
@@ -226,15 +258,80 @@ MdFileResult md_file_stage_commit(MdFileStage *s, MdFileCancelled cancelled, voi
     int renamed = renameat2(AT_FDCWD, s->temp, AT_FDCWD, s->final, RENAME_NOREPLACE);
 #endif
     if (renamed < 0) {
-        if (errno == EEXIST) result = MD_FILE_EXISTS;
-        goto done;
+        *cross_device = errno == EXDEV;
+        return errno == EEXIST ? MD_FILE_EXISTS : MD_FILE_IO;
     }
 #endif
     free(s->temp);
     s->temp = NULL;
     return MD_FILE_OK;
+}
 
-done:
+MdFileResult md_file_stage_commit(MdFileStage *s, MdFileCancelled cancelled, void *data) {
+    MdFileResult result = s->final ? verify(s) : MD_FILE_IO;
+    if (result == MD_FILE_OK) {
+        bool cross_device = false;
+        if (!close_stage(s)) result = MD_FILE_IO;
+        else if (cancelled && cancelled(data)) result = MD_FILE_CANCELLED;
+        else result = publish(s, &cross_device);
+    }
+    discard(s);
+    return result;
+}
+
+static MdFileResult copy_to_sibling(MdFileStage *s, const char *path,
+                                    MdFileCancelled cancelled, void *data) {
+    MdFileStage *copy = NULL;
+    MdFileResult result = md_file_stage_open(path, s->expected, &copy);
+    if (result != MD_FILE_OK) return result;
+#ifdef _WIN32
+    LARGE_INTEGER zero = {0};
+    if (!SetFilePointerEx(s->file, zero, NULL, FILE_BEGIN)) result = MD_FILE_IO;
+#else
+    if (lseek(s->file, 0, SEEK_SET) < 0) result = MD_FILE_IO;
+#endif
+    unsigned char buf[64 * 1024];
+    while (result == MD_FILE_OK && copy->written < s->expected) {
+        if (cancelled && cancelled(data)) {
+            result = MD_FILE_CANCELLED;
+            break;
+        }
+        uint64_t remaining = s->expected - copy->written;
+        size_t want = remaining > sizeof(buf) ? sizeof(buf) : (size_t)remaining;
+#ifdef _WIN32
+        DWORD n = 0;
+        if (!ReadFile(s->file, buf, (DWORD)want, &n, NULL)) {
+#else
+        ssize_t n;
+        do {
+            n = read(s->file, buf, want);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) {
+#endif
+            result = MD_FILE_IO;
+            break;
+        }
+        result = n ? md_file_stage_append(copy, copy->written, buf, (size_t)n)
+                   : MD_FILE_INCOMPLETE;
+    }
+    if (result == MD_FILE_OK) result = md_file_stage_commit(copy, cancelled, data);
+    md_file_stage_destroy(copy);
+    return result;
+}
+
+MdFileResult md_file_stage_commit_to(MdFileStage *s, const char *path,
+                                     MdFileCancelled cancelled, void *data) {
+    MdFileResult result = !s->final && path ? verify(s) : MD_FILE_IO;
+    if (result == MD_FILE_OK) {
+        bool cross_device = false;
+        s->final = destination(path);
+        if (!s->final) result = MD_FILE_IO;
+        else if (cancelled && cancelled(data)) result = MD_FILE_CANCELLED;
+        else if (fault(4)) cross_device = true;
+        else result = publish(s, &cross_device);
+        if (cross_device) result = copy_to_sibling(s, path, cancelled, data);
+        if (!s->temp) close_stage(s); /* Published: handle still open. */
+    }
     discard(s);
     return result;
 }

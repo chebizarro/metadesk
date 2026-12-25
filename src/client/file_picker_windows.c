@@ -1,5 +1,5 @@
 #define COBJMACROS
-#include "file_actions.h"
+#include "file_picker_internal.h"
 
 #include <windows.h>
 #include <shobjidl.h>
@@ -15,7 +15,7 @@ static wchar_t *wide(const char *s) {
     return p;
 }
 
-MdFileResult md_file_pick_save(void *native_window, const char *title,
+MdFileResult md_file_picker_native(void *native_window, const char *title,
                               const char *suggested_name, char **path) {
     *path = NULL;
     HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);

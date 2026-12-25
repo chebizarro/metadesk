@@ -1,4 +1,4 @@
-#include "file_actions.h"
+#include "file_picker_internal.h"
 
 #include <gio/gio.h>
 #include <string.h>
@@ -47,7 +47,7 @@ static void owner_changed(GObject *object, GParamSpec *property, gpointer data) 
     reply->done = TRUE;
 }
 
-MdFileResult md_file_pick_save(void *native_window, const char *title,
+MdFileResult md_file_picker_native(void *native_window, const char *title,
                               const char *suggested_name, char **path) {
     (void)native_window;
     *path = NULL;
@@ -62,8 +62,8 @@ MdFileResult md_file_pick_save(void *native_window, const char *title,
         GDBusConnection *bus = g_dbus_proxy_get_connection(portal);
         char *sender = g_strdup(g_dbus_connection_get_unique_name(bus) + 1);
         g_strdelimit(sender, ".", '_');
-        static guint serial;
-        char *token = g_strdup_printf("metadesk_%u", ++serial);
+        static gint serial;
+        char *token = g_strdup_printf("metadesk_%u", (guint)g_atomic_int_add(&serial, 1));
         char *request = g_strdup_printf(DESKTOP "/request/%s/%s", sender, token);
         guint sub = g_dbus_connection_signal_subscribe(bus, owner, REQUEST, "Response",
             request, NULL, G_DBUS_SIGNAL_FLAGS_NONE, response, &reply, NULL);
