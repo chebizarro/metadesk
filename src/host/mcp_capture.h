@@ -1,0 +1,25 @@
+/* Standalone MCP capture: local startup and one frame-cache worker. */
+#ifndef HOST_MCP_CAPTURE_H
+#define HOST_MCP_CAPTURE_H
+
+#include "capture_owner.h"
+#include <pthread.h>
+
+/* Zero-initialize before arming. The host owns this until bridge teardown. */
+typedef struct {
+    HostCaptureOwner *owner;
+    pthread_t thread;
+    pthread_mutex_t mu;
+    pthread_cond_t wake;
+    bool stopping;
+} HostMcpCapture;
+
+/* Startup thread only. Success with no owner means disabled by flag or policy.
+ * config->no_interaction must be set for managed startup. */
+int host_mcp_capture_arm(HostMcpCapture *capture, bool capture_allowed,
+                         uint32_t features, const MdCaptureConfig *config);
+/* Fence MCP admission first. Stop invalidates the cache and joins the worker;
+ * snapshots remain safe until the bridge is drained and the owner destroyed. */
+void host_mcp_capture_stop(HostMcpCapture *capture);
+
+#endif

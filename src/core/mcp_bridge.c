@@ -37,6 +37,7 @@ struct MdMcpBridge {
     /* Borrowed references */
     MdA11yCtx         *a11y;
     MdInput           *input;
+    void              *host_services;
 
     /* True while bridge_a11y_change_cb is registered on a11y with
      * this bridge as userdata; destroy must detach it first. */
@@ -77,6 +78,7 @@ MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *config)
 
     b->a11y = config->a11y;
     b->input = config->input;
+    b->host_services = config->host_services;
     b->snapshot = md_a11y_snapshot_create(config->a11y);
     if (!b->snapshot) goto fail;
 
