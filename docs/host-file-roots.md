@@ -60,3 +60,93 @@ service does not itself expose MCP, viewer, picker, or clipboard tools.
   transport lock; an API call that observes an expired I/O deadline disables
   admission, as does a shutdown drain timeout. Neither starts a replacement
   worker. A worker still unwinding owns its pinned roots and locks until exit.
+
+## Retrieving test artifacts from launched apps
+
+This answers the research spike `md-186e`: should an authorised agent be able
+to fetch files written by an app under test (logs, JUnit XML, screenshots,
+crash dumps), and how does that relate to app launch (`md-uf86`,
+[launch design](designs/agent-app-launch-2026-12-22.md))?
+
+**Recommendation.** Use the `files-read` feature over an export root. There is
+no separate artifact channel, and launching never implies file access. The app
+under test writes its outputs into a dedicated export root, and the agent reads
+them by exact path with the `metadesk_files_*` read tools
+([AGENT_API.md](AGENT_API.md#host-files)). Keep VM tooling (shared folders,
+SSH, copying from a snapshot) for anything those limits don't fit: files over
+16 MiB, whole-directory sync, deleting outputs, or a host without Metadesk.
+
+### Grants: `files-read` is separate from `launch` and `shell`
+
+- An agent that starts the app and collects its results needs both rights:
+  `launch` (once md-uf86 ships) or `shell` to start it, and `files-read` to read
+  the outputs. Neither implies the other. Each is revoked on its own, and
+  `metadesk-host access stop files-read OPERATION_ID` ends one read.
+- The local capability policy must list `files-read` in `enabled` (and in
+  `stdio` for a stdio agent) and configure the export root in `read_roots`.
+- Grant `files-read` to a remote principal from a Manager's Access page. The
+  `metadesk-host access` CLI edits base capabilities only. A host without a
+  Manager, such as a Windows test VM, can serve `files-read` to a stdio MCP
+  agent on the VM itself through the policy's `stdio` list.
+- Don't grant `shell` just to collect files. A shell can read anything the
+  desktop user can, unbounded and unaudited per file. `files-read` is limited
+  to the export roots and appears in the Managers' activity view and
+  `access features`.
+
+### The launch catalogue names the output location; the agent doesn't
+
+The catalogue ([design §4.4](designs/agent-app-launch-2026-12-22.md#44-catalogue-format))
+is owner-written. Put the output location there, not in an agent argument:
+
+- Fix the results directory in the entry's literal `args`, `env` or `cwd`. Let
+  the agent choose at most a run ID through a `text` slot, for example
+  `{"type": "text", "max_len": 64, "pattern": "^[A-Za-z0-9-]+$"}`. The app or a
+  fixed wrapper then writes `RUN_ID/junit.xml` under that directory.
+- Don't expose an export root as a `file` slot's `roots`. File slots pass
+  *inputs* to the app; they don't grant reads.
+- Export roots aren't enumerated over the wire, so the agent must know each
+  exact relative path (up to 16 components). A deterministic naming scheme
+  keyed by the run ID is what makes retrieval possible.
+- Finish each file outside the export root, then rename it in on the same
+  filesystem: for example, write to `C:/Users/tester/md-stage/RUN_ID/` and
+  rename into `C:/Users/tester/md-results/RUN_ID/`. Reads refuse files that
+  change while open, and only singly linked regular files are exported.
+- Start reading after the run's completion signal: `launch_exit` with its
+  `exit_code` once launch ships, the shell's exit status, or a state visible in
+  the accessibility tree. Don't poll the root for a file to appear. A missing
+  file fails the open.
+
+### Retrieval sequence
+
+1. `metadesk_files_list_roots {"direction": "read"}` returns the root IDs this
+   principal can read.
+2. `metadesk_files_open_read {"root": "results", "path": "RUN_ID/junit.xml"}`
+   returns `pending` with a handle. Collect the result with
+   `metadesk_files_read_status {"handle": ...}`. It reports `open` with `size`,
+   or the open failure.
+3. Repeat `metadesk_files_read {"handle", "offset", "max_bytes"}` (at most
+   262144 bytes per chunk), advancing `offset` to `next_offset` until
+   `eof: true`. Repeat the same request to collect a pending chunk or replay
+   the most recent one.
+4. `metadesk_files_finish_read {"handle"}` closes the handle. Use
+   `metadesk_files_cancel_read` to abandon it.
+
+### Threat model and limits
+
+- **Disclosure.** The agent can read only regular files under an owner-chosen
+  root, by exact path, without symlink, hard-link, mount or reparse-point
+  escapes. The app under test, like any same-user process, is inside the
+  trust boundary: it can copy anything the user can read into the root.
+  Use a dedicated, initially empty root on a disposable test VM, and revert the
+  snapshot between runs. Metadesk has no delete tool and doesn't clean roots.
+- **Clipboard bypass.** `files-read` with clipboard receive and `input` lets
+  an agent copy any file the user can read from a native file manager (see
+  [access](access.md)). Withhold `clipboard` if you rely on root scoping.
+- **Size and transport.** MCP reads are chunked tool calls, each a signed
+  NIP-98 POST or a stdio request: 16 MiB per file, 256 KiB per chunk, four
+  handles per authority and eight per host, with the idle and lifetime
+  timeouts above. Compress or split larger outputs in the app, or use VM
+  tooling. There is no out-of-band download endpoint.
+- **Bounded logs.** The launch design's optional per-entry stdout and stderr
+  tail capture (phase 3) is meant for short diagnostics. Write full logs to
+  files and collect them as above.

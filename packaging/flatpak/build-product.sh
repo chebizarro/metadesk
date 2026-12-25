@@ -9,6 +9,9 @@ case "$product" in client) client=true; manager=false ;; manager) client=true; m
 [ ! -e "$build" ] || { echo 'build must be new' >&2; exit 2; }
 export PKG_CONFIG_PATH="$nostrc/lib/pkgconfig:$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 pkg-config --exists opus || { echo "Flatpak viewer requires Opus" >&2; exit 1; }
+# -Dshell=enabled makes a missing libvterm a configure error, not a client
+# that silently lacks the terminal pane. Only metadesk-client is compiled, so
+# the host PTY service and its launcher are never staged.
 : "${MD_FIPSNODE_PREFIX:?the client needs the embedded FIPS node (packaging/linux/build-fipsnode.sh)}"
 # shellcheck source=packaging/linux/fipsnode-prefix.sh
 . "$src/packaging/linux/fipsnode-prefix.sh"
@@ -16,7 +19,7 @@ use_fipsnode_prefix "$MD_FIPSNODE_PREFIX" || exit 2
 meson setup "$build" "$src" --prefix="$prefix" --libdir=lib --buildtype=release \
   -Dclient="$client" -Dmanager="$manager" -Dmanager_qr=disabled -Dsigner_nip5f=true -Dsigner_nip46=true \
   -Dfips_embedded=enabled -Dfips_embedded_link=static -Dstorage_profile=portable \
-  -Dportal_input=disabled -Dnostrc_discovery=installed
+  -Dportal_input=disabled -Dshell=enabled -Dnostrc_discovery=installed
 keep_fipsnode_provenance "$build"
 if [ "$manager" = true ]; then
   meson compile -C "$build" -j2 metadesk-manager metadesk-client

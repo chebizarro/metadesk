@@ -601,7 +601,7 @@ is not for long-lived processes (phase 0).
 | 3. Agent connects | `mcp-proxy` signs NIP-98 to the host URL | Same | Network reachability to the VM's MCP port (LAN or routed). There is no MCP-over-FIPS. A client-side MCP bridge over the bound stream is phase 2. |
 | 4. Launch the app under test | Impossible | `metadesk_launch(entry, params)` gives the pid and window node ids | — |
 | 5. Drive it | Nine actions, held input (`8129a78`), read tools | Same, targeting returned ids | GNOME unattended input (open question 2); macOS TCC pre-grants |
-| 6. Collect results | Screenshots, tree reads | Plus `exit_code` and `launch_exit` | **Artifact retrieval** (logs, JUnit XML, crash dumps) has no channel (open question 5). Optional bounded stdout and stderr tail capture per entry is phase 3. |
+| 6. Collect results | Screenshots, tree reads | Plus `exit_code` and `launch_exit` | **Artifact retrieval** (logs, JUnit XML, crash dumps) uses the separately granted `files-read` feature over an owner-configured export root, not `launch`: see [host file roots: retrieving test artifacts](../host-file-roots.md#retrieving-test-artifacts-from-launched-apps) (md-186e). Optional bounded stdout and stderr tail capture per entry is phase 3. |
 | 7. Clean up | Manual | `metadesk_terminate`, session end or revocation | Persistence and filesystem changes need a **VM snapshot revert**. Metadesk will not undo them. |
 
 ## 9. Phasing
@@ -611,7 +611,7 @@ is not for long-lived processes (phase 0).
 | **0. Documentation and operations** | Docs page: unattended test VMs per platform (autologon, no lock, which units, which consents). Header note in `run-interactive.ps1`. Document the 12-22 failure. | S (1–2 days) | Release after alpha.6 |
 | **1. Windows MCP launch** | `MD_CAP_LAUNCH` across every parser (session, nostr `cap_names`, managed_store, management masks, CLI). Catalogue loader and validator, with a `metadesk-host launch-catalogue check FILE` subcommand. MCP tools and resource with narrowed principal rules. `--managed --mcp-http --mcp-allow-host-list` plus the second Windows task. Windows spawn, job object, exit tracking and termination triggers. `pid` on UIA window nodes. Audit records. Management `launches`, `launch_supported` and `launch.terminate`. | M–L (about 2.5–4k lines with tests; 2–3 weeks) | Release after alpha.6, labelled experimental, **if** the Windows interactive E2E below passes; otherwise the release after that |
 | **2. macOS and Linux, stream sessions, Managers** | LaunchServices backend (bundles only). Linux spawn plus transient scope (agent-only unattended unless open question 2 is resolved). `launch` and `terminate` control messages on the bound stream, plus a client-side MCP bridge. Access-page bit with warning, Launches list with Terminate. Attended prompt text. AX and AT-SPI `pid`. | L (3–5 weeks) | Later |
-| **3. Breadth** | Windows AUMID and App Execution Alias entries. `.desktop`-ID entries. Output-tail capture. `launch.reload`. Per-entry hash and publisher pins in the UI. Artifact retrieval if the owner wants it. | M each | Later |
+| **3. Breadth** | Windows AUMID and App Execution Alias entries. `.desktop`-ID entries. Output-tail capture. `launch.reload`. Per-entry hash and publisher pins in the UI. (Artifact retrieval is no longer launch work: it is `files-read`, md-186e.) | M each | Later |
 
 **Phase 1 test strategy** (no sleeps; readiness by kernel or a11y events, failure-only deadlines):
 
@@ -676,6 +676,10 @@ is not for long-lived processes (phase 0).
    *Recommendation:* not now. Use VM tooling (shared folders, SSH). Treat it as a
    future separate `files` capability with its own design, never as a side
    effect of `launch`.
+   *Update (2026-12-25):* that separate capability now exists. The agent
+   capabilities plan added `files-read` export roots, and md-186e's write-up,
+   [host file roots: retrieving test artifacts](../host-file-roots.md#retrieving-test-artifacts-from-launched-apps), describes how a catalogue entry names the output location and how
+   the agent collects it.
 6. **First platform.**
    *Recommendation:* Windows first, because it is the owner's VM case and has no
    OS consent barrier. macOS needs md-wdi3 first, and GNOME needs question 2.
@@ -688,7 +692,7 @@ These override the recommendations above where they differ.
 2. Off-by-default unattended portal restore on GNOME test VMs. Accepted; first verify GNOME honours saved tokens.
 3. Launched apps are kept 120 s after a network drop. Accepted.
 4. Bearer-token MCP clients do not get `launch` in the first phase. Accepted.
-5. Getting test output files off the host is out of scope here and is filed as a future research spike (`md-186e`).
+5. Getting test output files off the host is out of scope here and is filed as a future research spike (`md-186e`). Resolved outside launch by the `files-read` feature; see [host file roots: retrieving test artifacts](../host-file-roots.md#retrieving-test-artifacts-from-launched-apps).
 6. **Changed:** the first implementation covers all supported platforms (Windows, Linux GNOME, macOS), not Windows first. The Windows-only phasing above is superseded; macOS work depends on `md-wdi3`.
 
 Work is tracked as `md-uf86.1`–`md-uf86.10`. Not part of `v0.1.0-alpha.6`.

@@ -230,6 +230,29 @@ region. Frames exceeding 8192 pixels on either axis or 16,777,216 pixels total
 are not cached as pixels; lower the startup capture size for those sources.
 Treat all returned pixels as untrusted.
 
+## Host files
+
+When the host's capability policy configures file roots, `agent` principals
+also granted `files-read` or `files-write` get chunked file tools. Each tool is registered
+only for a direction the host can serve. Read tools work only on export roots,
+write tools only on drop roots, and roots are never enumerated beyond their IDs.
+
+| Tool | Grant | Purpose |
+|---|---|---|
+| `metadesk_files_list_roots` | either | Root IDs for `direction` `read` or `write` |
+| `metadesk_files_stat`, `metadesk_files_open_read` | `files-read` | Stat or open an exact `{root, path}`; returns `pending` with a handle |
+| `metadesk_files_read_status` | `files-read` | Collect the open or stat result (`size`, `next_offset`, or the failure) |
+| `metadesk_files_read` | `files-read` | `{handle, offset, max_bytes ≤ 262144}`, returning base64 `data`, `next_offset` and `eof` |
+| `metadesk_files_finish_read`, `metadesk_files_cancel_read` | `files-read` | Close or abandon a read |
+| `metadesk_files_open_write`, `metadesk_files_write`, `metadesk_files_write_status`, `metadesk_files_commit_write`, `metadesk_files_cancel_write` | `files-write` | Staged upload, published without replacing an existing name |
+
+Root rules, quotas (16 MiB per MCP file) and timeouts are in
+[host file roots](host-file-roots.md). To collect test outputs from an app the
+agent launched (`md-186e`), see
+[retrieving test artifacts](host-file-roots.md#retrieving-test-artifacts-from-launched-apps).
+`files-read` is separate from `launch` (`md-uf86`) and `shell`, and neither
+implies it.
+
 ## Error Handling
 
 | Code | Meaning |

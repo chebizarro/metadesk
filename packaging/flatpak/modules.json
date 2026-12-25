@@ -24,6 +24,25 @@
       ]
     },
     {
+      "name": "libvterm",
+      "buildsystem": "simple",
+      "build-commands": [
+        "make PREFIX=/app libvterm.la",
+        "make PREFIX=/app install-inc install-lib"
+      ],
+      "post-install": [
+        "install -Dm644 \"$FLATPAK_BUILDER_BUILDDIR/LICENSE\" /app/share/licenses/libvterm/LICENSE"
+      ],
+      "sources": [
+        {
+          "type": "archive",
+          "url": "https://www.leonerd.org.uk/code/libvterm/libvterm-0.3.3.tar.gz",
+          "archive-type": "tar-gzip",
+          "sha256": "09156f43dd2128bd347cbeebe50d9a571d32c64e0cf18d211197946aff7226e0"
+        }
+      ]
+    },
+    {
       "name": "cjson",
       "post-install": [
         "install -Dm644 \"$FLATPAK_BUILDER_BUILDDIR/LICENSE\" /app/share/licenses/cjson/LICENSE"

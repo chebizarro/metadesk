@@ -29,6 +29,18 @@ def dependencies(path, env):
         if match:
             yield Path(match[1])
 
+# Libraries the viewer links only when its feature is built: their absence
+# means the client was configured without that feature.
+VIEWER_RUNTIMES = {
+    'libopus': 'Opus runtime (audio playback)',
+    'libvterm': 'libvterm runtime (terminal pane)',
+}
+
+def require_viewer_runtimes(records):
+    for stem, what in VIEWER_RUNTIMES.items():
+        if not any(re.fullmatch(re.escape(stem) + r'\.so(?:\.\d+)*', name) for name in records):
+            raise ValueError(f'AppImage viewer is missing its {what}')
+
 def assemble(prefix, ffmpeg, output, arch):
     if output.exists():
         raise ValueError('output must be new')
@@ -71,8 +83,7 @@ def assemble(prefix, ffmpeg, output, arch):
                 shutil.copy2(dep, dest, follow_symlinks=True)
                 records[dep.name] = {'source': str(dep), 'source_sha256': sha}
                 queue.append(dep)
-    if not any(re.fullmatch(r'libopus\.so(?:\.\d+)*', name) for name in records):
-        raise ValueError('AppImage viewer is missing its Opus runtime')
+    require_viewer_runtimes(records)
     # Strip build RPATHs, relying solely on the AppDir-local launcher scope.
     for path in [*lib.iterdir(), *(output / 'usr/bin').iterdir(), *(output / 'usr/libexec/metadesk').iterdir()]:
         subprocess.run(['patchelf', '--remove-rpath', str(path)], check=True)

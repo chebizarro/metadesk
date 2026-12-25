@@ -24,6 +24,7 @@
   },
   "flatpak": {
     "opus": "6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1",
+    "libvterm": "09156f43dd2128bd347cbeebe50d9a571d32c64e0cf18d211197946aff7226e0",
     "cjson": "c859b25da02955fef659d658b8f324b5cde87be3",
     "jansson": "684e18c927e89615c2d501737e90018f4930d6c5",
     "libb2": "53626fddce753c454a3fea581cbbc7fe9bbcf0bc70416d48fdbbf5d87ef6c72e",

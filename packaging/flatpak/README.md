@@ -16,8 +16,14 @@ Dependencies are pinned in `modules.json`. nostrc
 `e61df5198abef58f079a22ff1e1b5b9971879eee` is installed to a private SDK
 prefix during the build. The runtime SDK supplies GNOME/GLib, PipeWire,
 AT-SPI headers, OpenSSL and system integration libraries. Own modules supply
-SDL2, libyuv, cJSON, libb2, Jansson, secp256k1, nsync, libwebsockets, libsodium,
-libyaml and nostrc.
+Opus, libvterm, SDL2, libyuv, cJSON, libb2, Jansson, secp256k1, nsync,
+libwebsockets, libsodium, libyaml and nostrc.
+
+Both apps' client has audio playback (Opus) and the viewer terminal pane.
+libvterm 0.3.3 uses the same reviewed release archive as the macOS build, and
+`build-product.sh` passes `-Dshell=enabled`, so a missing libvterm fails
+configuration instead of producing a client without the pane. Only the client
+is compiled: no host PTY service or launcher is staged.
 
 Both apps' client carries the embedded FIPS node (`--fips-mode embedded`): the
 `nostrc-fips` module builds it from its own nostrc revision into a private

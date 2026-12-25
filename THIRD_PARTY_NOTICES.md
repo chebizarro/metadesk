@@ -32,8 +32,9 @@ dependencies are system libraries on native Linux packages: libsodium, libyaml,
 libsecp256k1, libwebsockets, OpenSSL, jansson, libcurl, GLib/GIO and nsync.
 The AppImage and both Flatpaks link the same archive. The AppImage bundles the
 Ubuntu libraries it needs, and names the revision in `bundle.json`. The
-Flatpaks add one private library, libsodium (ISC); libyaml, GLib, libcurl and
-OpenSSL are the GNOME runtime's. Both keep the notices in
+Flatpaks add two private libraries, libsodium (ISC) and libyaml (MIT; the
+GNOME 51 runtime has none); GLib, libcurl and OpenSSL are the GNOME
+runtime's. Both keep the notices in
 `share/licenses/metadesk/` and the revision in
 `share/metadesk/fipsnode-nostrc-revision`.
 The macOS DMG builds the same archive from the `nostrc-fips` pin in
@@ -48,7 +49,12 @@ and the revisions in `Contents/Resources/deps.lock.json`.
 The Windows MSI builds the node from its locked nostrc SDK tree and statically
 links it into `libmetadesk-0.dll`. Its private DLL closure includes libyaml
 (MIT), libsodium (ISC), GLib (LGPL-2.1-or-later) and PCRE2 (BSD-3-Clause).
-The matching GLib archive and recipe inputs are in `sources/glib2/`; see
+The feature libraries are private DLLs too: Opus, Ogg and SpeexDSP
+(BSD-3-Clause) for audio, libpng (libpng-2.0) for the host screenshot encoder
+and libvterm (MIT) for the host PTY service and the viewer terminal pane. The
+[per-artifact source inventory](#per-artifact-source-inventory) lists every
+MSYS2 package with its version and license. The matching GLib archive and
+recipe inputs are in `sources/glib2/`; see
 [Windows source and replacement](packaging/windows/LGPL-SOURCE-OFFER.md).
 
 The [macOS prototype](packaging/macos/bundle_app.py) writes
@@ -73,6 +79,9 @@ client/manager (future manager dependencies apply only when it is included).
 | Opus (BSD-3-Clause) | B | B | S | — | B |
 | Ogg and SpeexDSP (BSD-3-Clause) | B (host) | B (host) | S | — | — |
 | FFmpeg libswresample (LGPL-2.1-or-later in the private profile) | B (host) | B (host) | S (distro build) | — | — |
+| libpng (libpng-2.0; host screenshot encoder) | B (host) | B (host) | S | — | — |
+| libvterm (MIT; host PTY service and viewer terminal pane) | B | B | S | — | B |
+| oneVPL dispatcher libvpl (MIT; QSV) | — | B | S (distro FFmpeg) | base (x86_64) | B (x86_64) |
 | SDL2, ImGui (+SDL3 only for sdl2-compat) | B/P | B/P | S/P | — | R or B/P |
 | libyuv (+JPEG if enabled), secp256k1, libsodium | B/P | B/P | S or P | B/P | B/P |
 | cJSON, jansson, libb2 | B/P | B/P | S or P | B/P | B/P |
@@ -84,7 +93,7 @@ client/manager (future manager dependencies apply only when it is included).
 | libqrencode; ZBar (Linux Manager) | — | — | S if built | — | — |
 | OpenH264 binary | **—** | **—** | **—** | **—** | **—** |
 | Embedded FIPS node (nostrc `libfipsnode`, static; with lwIP) | P | P | P | — (sidecar profile) | P |
-| libyaml (the embedded node's configuration) | B | B | S | — | R |
+| libyaml (the embedded node's configuration) | B | B | S | — | B |
 | FIPS daemon (nostrc `fipsd`), GPU driver runtimes | **—** | **—** | separate packages (optional: only for `--fips-mode daemon`) | host integration | host integration |
 
 For each actual release, expand all B/P/base rows into an **exact version/hash,
@@ -144,7 +153,11 @@ with a macOS 13.0 deployment target.
 
 | Component | Pin | License / selected configuration |
 |---|---|---|
-| FFmpeg | 8.1.2 | LGPL-2.1-or-later; shared avcodec/avutil, native H.264 decode/parser and VideoToolbox encode only |
+| FFmpeg | 8.1.2 | LGPL-2.1-or-later; shared avcodec/avutil, native H.264 decode/parser and VideoToolbox encode only; shared libswresample for host audio |
+| Opus | 1.6.1 | BSD-3-Clause; shared, viewer playback and host audio |
+| libogg, SpeexDSP | 1.3.6, 1.2.1 | BSD-3-Clause; shared, host audio |
+| libpng | 1.6.59 | libpng-2.0; shared, host screenshot encoder only; zlib is the SDK's |
+| libvterm | 0.3.3 | MIT; shared, host PTY service and viewer terminal pane |
 | SDL2 | 2.32.10 | Zlib; real SDL2, no sdl2-compat/SDL3 dlopen |
 | libyuv | `0ec9f68d82634f6f3414aaaf780e03f9edf002b3` (header 1985) | BSD-3-Clause + PATENTS; JPEG disabled |
 | OpenSSL | 3.5.9 | Apache-2.0; shared libssl/libcrypto, no loadable modules |
@@ -157,10 +170,14 @@ with a macOS 13.0 deployment target.
 | secp256k1 | 0.8.0 | MIT; recovery enabled |
 | nsync | 1.30.0 | Apache-2.0; shared |
 | nostrc | `e61df5198abef58f079a22ff1e1b5b9971879eee` | MIT; static core/NIPs + shared nostr-json, GLib-free, NIP-46/NIP-5F enabled |
+| libyaml | 0.2.5 | MIT; embedded FIPS node configuration |
+| GLib | 2.90.2 | LGPL-2.1-or-later; shared libglib only, for the embedded FIPS node, with proxy-libintl 0.5 (LGPL) linked into it |
+| PCRE2 | 10.49 | BSD-3-Clause WITH PCRE2-exception; GLib's regex dependency |
 | Dear ImGui | 1.90.4 (vendored) | MIT; embedded stb notices retained in source |
 
-Apple uuid, zlib and platform frameworks are OS-owned. No GLib,
-gettext, PCRE2, JPEG, SDL3, GPL codec or OpenH264 is part of this profile.
+Apple uuid, zlib and platform frameworks are OS-owned. No GNU gettext
+(GLib uses the proxy-libintl stub), JPEG, SDL3, GPL codec or OpenH264 is part
+of this profile.
 libb2 is built as an explicit dependency but may be dropped from the final
 load closure when unused; consult the actual bundle manifest, not this input
 list. The builder retains source archives, build/config logs, toolchain and
@@ -173,6 +190,116 @@ source offers for each (including the shared FFmpeg source attachment).
 The manager does not introduce a GLib runtime dependency.
 Corresponding-source release publication, attribution UI, Developer ID and
 notarization are still publisher gates; shipping this table is not sufficient.
+
+<!-- BEGIN GENERATED by packaging/release/notices.py: edit the pins or source_offers.py, then run it with --write -->
+
+## Per-artifact source inventory
+
+Every private component each artifact builds or redistributes, as pinned.
+The macOS and Flatpak licenses are the reviewed routes the release gate
+(`packaging/release/source_offers.py`) checks measured libraries against;
+the Windows rows are the MSYS2 package policy that `packaging/windows/stage.py`
+enforces. The producers stage each component's own license texts. The
+AppImage closure is measured at build time from Ubuntu packages and recorded,
+with source packages and copyright files, in its `bundle.json` and source
+attachment (see "Portable Linux release offers").
+
+### macOS DMG (`packaging/macos/deps.lock.json`)
+
+| Component | Pin | License |
+|---|---|---|
+| opus | 1.6.1 | BSD-3-Clause |
+| libogg | 1.3.6 | BSD-3-Clause |
+| speexdsp | 1.2.1 | BSD-3-Clause |
+| ffmpeg | 8.1.2 | LGPL-2.1-or-later; see the FFmpeg compliance section (avcodec, avutil; swresample in Metadesk.app) |
+| sdl2 | 2.32.10 | Zlib |
+| libvterm | 0.3.3 | MIT |
+| libpng | 1.6.59 | libpng-2.0 |
+| libyuv | 0ec9f68d8263 | BSD-3-Clause |
+| openssl | 3.5.9 | Apache-2.0 |
+| curl | 8.24.0 | curl |
+| libsodium | 1.0.22 | ISC |
+| cjson | 1.7.19 | MIT |
+| libwebsockets | 5.1.0 | MIT |
+| jansson | 2.15.1 | MIT |
+| libb2 | 0.98.1 | CC0-1.0; dropped from the load closure when unused |
+| secp256k1 | 0.8.0 | MIT |
+| nsync | 1.30.0 | Apache-2.0 |
+| libyaml | 0.2.5 | MIT |
+| pcre2 | 10.49 | BSD-3-Clause |
+| proxy-libintl | 0.5 | LGPL-2.0-or-later |
+| glib | 2.90.2 | LGPL-2.1-or-later |
+| nostrc | e61df5198abe | MIT |
+| nostrc-fips | e61df5198abe | MIT; static embedded FIPS node, with lwIP (BSD-3-Clause) and the fips port (MIT) |
+
+### Windows MSI (`packaging/windows/runtime-licenses.json`, MSYS2 CLANGARM64)
+
+| Package | Pin | License |
+|---|---|---|
+| opus | 1.6.1-2 | BSD-3-Clause |
+| libogg | 1.3.6-1 | BSD-3-Clause |
+| speexdsp | 1.2.1-2 | BSD-3-Clause |
+| brotli | 1.2.1-1 | MIT |
+| bzip2 | 1.0.8-4 | bzip2-1.0.6 |
+| cjson | 1.7.19-1 | MIT |
+| curl | 8.23.0-3 | curl |
+| gettext-runtime | 1.0-1 | LGPL-2.1-or-later |
+| jansson | 2.15.1-1 | MIT and Lucent dtoa notice |
+| glib2 | 2.90.1-1 | LGPL-2.1-or-later |
+| libsodium | 1.0.22-3 | ISC |
+| libyaml | 0.2.5-2 | MIT |
+| pcre2 | 10.49-2 | BSD-3-Clause |
+| libc++ | 23.1.5-1 | Apache-2.0 WITH LLVM-exception |
+| libiconv | 1.19.1-1 | LGPL-2.1-or-later (library only) |
+| libidn2 | 2.3.8-5 | LGPL-3.0-or-later (library only) |
+| libjpeg-turbo | 3.2.1-1 | BSD-3-Clause, IJG and Zlib |
+| libvterm | 0.3.3-1 | MIT |
+| libpng | 1.6.59-2 | libpng-2.0 |
+| libpsl | 0.21.5-3 | MIT |
+| libssh2 | 1.11.1-4 | BSD-3-Clause |
+| libsystre | 1.0.2-3 | BSD-2-Clause |
+| libtre | 0.9.0-2 | BSD |
+| libunistring | 1.4.2-1 | LGPL-3.0-or-later (non-GPL alternative) |
+| libuv | 1.53.0-1 | MIT |
+| libvpl | 2.17.0-1 | MIT |
+| libwebsockets | 4.5.8-2 | MIT and upstream per-file notices |
+| libwinpthread | 14.0.0.r598.ge3d18511f-1 | MIT AND BSD-3-Clause |
+| libyuv | 1924.r2921.644251f25-2 | BSD-3-Clause and PATENTS |
+| nghttp2 | 1.71.0-1 | MIT |
+| nghttp3 | 1.19.0-1 | MIT |
+| ngtcp2 | 1.26.0-3 | MIT |
+| nsync | 1.30.0-3 | Apache-2.0 |
+| openssl | 4.1.0-1 | Apache-2.0 |
+| sdl2-compat | 2.32.74-5 | Zlib |
+| sdl3 | 3.4.20-1 | Zlib |
+| zlib | 1.4-2 | Zlib |
+| zstd | 1.5.7-2 | BSD-3-Clause (non-GPL alternative) |
+
+### Flatpak Client and Manager (`packaging/flatpak/modules.json`)
+
+| Module | Pin | License |
+|---|---|---|
+| opus | 1.6.1 | BSD-3-Clause |
+| libvterm | 0.3.3 | MIT |
+| cjson | v1.7.19 | MIT |
+| libb2 | 0.98.1 | CC0-1.0 |
+| jansson | v2.14 | MIT |
+| secp256k1 | v0.6.0 | MIT |
+| nsync | 1.30.0 | Apache-2.0 |
+| libwebsockets | v4.3.3 | MIT |
+| libsodium | 1.0.22 | ISC |
+| libyaml | 2c891fc7a770 | MIT |
+| libyuv | 0ec9f68d8263 | BSD-3-Clause |
+| sdl2 | 2.32.10 | Zlib |
+| nv-codec-headers | n13.0.19.0 | MIT; build headers only, not shipped |
+| amf-headers | 16f7d73e0b45 | MIT; build headers only, not shipped |
+| onevpl | v2.15.0 | MIT; x86_64 only |
+| ffmpeg-lgpl | 8.1.2 | LGPL-2.1-or-later; see the FFmpeg compliance section (avcodec, avutil) |
+| nostrc | e61df5198abe | MIT |
+| nostrc-fips | e61df5198abe | MIT; static embedded FIPS node, with lwIP (BSD-3-Clause) and the fips port (MIT) |
+| patchelf | 0.18.0 | GPL-3.0-or-later; build tool, removed by manifest cleanup |
+
+<!-- END GENERATED by packaging/release/notices.py -->
 
 ## Component licenses (not guessed from package names)
 
@@ -210,6 +337,13 @@ the distro's copyright metadata, not inferred from this macOS snapshot.
 | libswresample + libavutil (FFmpeg `LICENSE.md`, Debian `libswresample4` copyright) | FFmpeg LGPL-2.1-or-later baseline, subject to build configuration and per-file terms. Inventory the actual linked build, corresponding source and replacement rights before distributing. The macOS and Windows minimal FFmpeg builds also enable shared libswresample; this does not change their H.264 encoder inventory. Native Linux uses the distro build. |
 | SpeexDSP 1.2.1 (`opt/speexdsp/COPYING`), Debian `libspeexdsp1` | BSD-3-Clause for the library; retain applicable selected-source notices. Optional alternative resampler, inventory it if linked even when not the default. |
 
+### Optional screenshot and shell libraries
+
+| Component / inspected evidence | License and distribution notes |
+|---|---|
+| libpng 1.6.59 (`LICENSE`), Debian `libpng16-16t64` | libpng-2.0 (PNG Reference Library License version 2). Its `LICENSE` also carries the version 1 terms that cover libpng 0.5 to 1.6.35; retain the whole file. Used only by the host screenshot encoder (`-Dscreenshot`), so it is private in DMG `Metadesk.app` and the MSI, a system package for native Linux, and absent from client-only Flatpak and AppImage payloads. Links zlib. |
+| libvterm 0.3.3 (`LICENSE`), Debian `libvterm0` | MIT, Copyright (c) 2008 Paul Evans. Used by the host PTY service and the viewer terminal pane (`-Dshell`). Private in the DMG, MSI and both Flatpaks (own module); the AppImage copies Ubuntu's `libvterm0` with its copyright file; native Linux packages depend on the system library. |
+
 ### Additional closure and Linux system libraries
 
 | Component | License / distribution boundary |
@@ -233,6 +367,7 @@ the distro's copyright metadata, not inferred from this macOS snapshot.
 | D-Bus libdbus | AFL-2.1 OR GPL-2.0-or-later (dual licensed), not LGPL. |
 | PipeWire/libspa | MIT generally; `libspa-alsa.so` includes LGPL code, `libjackserver.so` has GPL-2.0 code. Do not bundle the latter into the minimal codec payload. [Upstream LICENSE](https://github.com/PipeWire/pipewire/blob/master/LICENSE). |
 | Wayland, libei, portals and graphics/window-system libraries | Generally MIT-style for Wayland/libei; portals and their backends have their own licenses. Treat as system/runtime services; enumerate exact redistributed runtime packages, not guessed blanket licenses. |
+| bzip2; libc++; libiconv; libsystre and libtre; libuv; libwinpthread (Windows MSI closure) | bzip2: bzip2-1.0.6. libc++: Apache-2.0 WITH LLVM-exception (LLVM's C++ runtime, an app-local DLL). libiconv: LGPL-2.1-or-later (library only; replacement rights apply). libsystre: BSD-2-Clause; libtre: BSD (TRE regex). libuv: MIT. libwinpthread: MIT AND BSD-3-Clause. MSYS2 CLANGARM64 packages; versions in the generated inventory. |
 | Apple frameworks/libSystem; Windows SDK/system DLLs | Platform-owned, not redistributed by metadesk. Any app-local MSVC redistributable needs Microsoft's distribution terms and exact package inventory. |
 
 ### Historical prototype: excluded codec closure
@@ -284,11 +419,16 @@ versions, not the historical prototype tables above. The embedded AppImage
 type-2 runtime additionally links libfuse 3.15.0 statically (LGPL-2.1); its
 complete runtime program source, patched libfuse inputs and build recipe are
 in the same attachment, separately from the shared FFmpeg offer.
+The viewer's Opus (`libopus0`) and libvterm (`libvterm0`, MIT) are copied the
+same way; the assembler refuses a closure that lacks either, because their
+absence means the client was built without audio playback or the terminal
+pane.
 
 Flatpak app bundles redistribute the private modules listed in the asset
 manifest, not the independently installed GNOME Platform. The release checks
 the measured private DSO paths against reviewed licenses and records the
-module source pins. The only private copyleft libraries in the measured
+module source pins; the [per-artifact source inventory](#per-artifact-source-inventory)
+lists each module. The only private copyleft libraries in the measured
 Flatpak payload are the two shared FFmpeg libraries.
 
 See [release instructions](packaging/README.md#lgpl-library-replacement) for
