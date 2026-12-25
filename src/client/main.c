@@ -2146,6 +2146,17 @@ static void *load_quick_hosts(void *data) {
     return NULL;
 }
 
+/* Typed paths under Flatpak reach only the sandbox's files; the hint says so. */
+static bool client_in_flatpak(void) {
+#ifdef __linux__
+    static int cached = -1;
+    if (cached < 0) cached = getenv("FLATPAK_ID") || access("/.flatpak-info", F_OK) == 0;
+    return cached;
+#else
+    return false;
+#endif
+}
+
 static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
 #ifdef MD_HAVE_CLIENT_AUDIO
     if (ctx && ctx->audio) {
@@ -2201,6 +2212,8 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
         .file_write = stream && (ctx->granted_features & MD_FEATURE_FILES_WRITE),
         .file_busy = md_viewer_file_busy(&ctx->file) || client_clipboard_files_busy(ctx->clipboard_files),
         .file_source = ctx->file.source.read ? ctx->file.source_name : NULL,
+        .file_chooser_unavailable = ctx->file.chooser_unavailable,
+        .file_typed_hint = md_viewer_file_typed_hint(ctx->file.chooser_unavailable, client_in_flatpak()),
         .file_status = md_viewer_file_active(&ctx->file) ? ctx->file.status :
             client_clipboard_files_notice(ctx->clipboard_files) ? client_clipboard_files_notice(ctx->clipboard_files) : ctx->file.status, .file_done = ctx->file.progress, .file_size = ctx->file.size,
         .screenshot_available = stream && (ctx->granted_features & MD_FEATURE_SCREENSHOT) && !ctx->screenshot_op,
@@ -2330,6 +2343,17 @@ static void pump_client_ui(ClientCtx *ctx, MdStream *stream) {
     }
     if (action == MD_OVERLAY_FILE_CHOOSE && stream)
         md_viewer_file_choose(&ctx->file, ctx->granted_features);
+    if ((action == MD_OVERLAY_FILE_SEND_LOCAL || action == MD_OVERLAY_FILE_RECEIVE_LOCAL) && stream) {
+        char root[33], path[1025], local[1025], save_to[1025];
+        md_overlay_file_target(ctx->overlay, root, path);
+        md_overlay_file_local(ctx->overlay, local, save_to);
+        if (action == MD_OVERLAY_FILE_SEND_LOCAL)
+            md_viewer_file_send_local(&ctx->file, local, md_viewer_file_home(), root, path,
+                                      ctx->granted_features, md_monotonic_ns());
+        else
+            md_viewer_file_receive_local(&ctx->file, root, path, save_to, md_viewer_file_home(),
+                                         ctx->granted_features, md_monotonic_ns());
+    }
     if (action == MD_OVERLAY_FILE_CANCEL) {
         if (md_viewer_file_active(&ctx->file))
             md_viewer_file_clear(&ctx->file, "File transfer cancelled", true);

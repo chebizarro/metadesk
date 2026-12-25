@@ -308,6 +308,22 @@ static void test_overlay_file_shortcuts(MdOverlay *overlay) {
     MD_CHECK(!md_overlay_local_key(NULL, &key));
     MD_CHECK(md_overlay_handle_sdl_event(overlay, &f1));          /* show the controls again */
     MD_CHECK(overlay_frame(overlay, &stats) == MD_OVERLAY_NONE);
+
+    /* Typed local paths are always offered, and lead with the hint once a
+     * chooser is unavailable; typed values are kept across frames. */
+    stats.file_typed_hint = "Or type an absolute local path (a leading ~ is expanded).";
+    MD_CHECK(overlay_frame(overlay, &stats) == MD_OVERLAY_NONE);
+    stats.file_chooser_unavailable = true;
+    stats.file_typed_hint = "No file chooser is available. Type an absolute local path "
+                            "(a leading ~ is expanded).";
+    md_overlay_file_local_prefill(overlay, "~/upload.bin", "/tmp/saved.bin");
+    MD_CHECK(overlay_frame(overlay, &stats) == MD_OVERLAY_NONE);
+    md_overlay_file_local_prefill(overlay, "/other", "/other");
+    char local[1025], save_to[1025];
+    md_overlay_file_local(overlay, local, save_to);
+    MD_CHECK(!strcmp(local, "~/upload.bin") && !strcmp(save_to, "/tmp/saved.bin"));
+    stats.file_read = stats.file_write = false;                  /* no grants: no fields */
+    MD_CHECK(overlay_frame(overlay, &stats) == MD_OVERLAY_NONE);
 }
 
 static void test_overlay_controls(void) {

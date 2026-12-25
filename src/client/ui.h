@@ -43,7 +43,7 @@ typedef enum {
     MD_OVERLAY_SAVE_SCREENSHOT,
     MD_OVERLAY_TERMINAL_OPEN, MD_OVERLAY_TERMINAL_STOP, MD_OVERLAY_AUDIO,
     MD_OVERLAY_FILE_SEND, MD_OVERLAY_FILE_RECEIVE, MD_OVERLAY_FILE_CANCEL,
-    MD_OVERLAY_FILE_CHOOSE,
+    MD_OVERLAY_FILE_CHOOSE, MD_OVERLAY_FILE_SEND_LOCAL, MD_OVERLAY_FILE_RECEIVE_LOCAL,
 } MdOverlayAction;
 
 const char *md_client_phase_label(MdClientPhase phase);
@@ -52,6 +52,10 @@ MdOverlayAction md_overlay_take_action(MdOverlay *o);
 void md_overlay_file_target(MdOverlay *, char root[33], char path[1025]);
 /* Fill the Files fields that are still empty (either argument may be NULL). */
 void md_overlay_file_prefill(MdOverlay *, const char *root, const char *path);
+/* Typed local paths: "Local file" (send) and "Save to" (receive). */
+void md_overlay_file_local(MdOverlay *, char local[1025], char save_to[1025]);
+/* Fill the typed-path fields that are still empty (either may be NULL). */
+void md_overlay_file_local_prefill(MdOverlay *, const char *local, const char *save_to);
 /* Keys the viewer keeps local instead of sending to the host: F1 and Escape,
  * and while the controls are shown the file shortcuts Ctrl+Shift+O (Send
  * file…) and Ctrl+Shift+S (Receive file…), Cmd+Shift on macOS. o may be NULL. */
@@ -85,6 +89,9 @@ typedef struct {
 #endif
     bool file_read, file_write, file_busy;
     const char *file_source, *file_status;
+    /* A native chooser reported unavailable: lead with the typed paths. */
+    bool file_chooser_unavailable;
+    const char *file_typed_hint;
     uint64_t file_done, file_size;
     bool screenshot_available;
     const char *screenshot_status;

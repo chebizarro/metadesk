@@ -70,6 +70,7 @@ typedef struct {
     uint64_t size, progress, deadline;
     const char *status;
     MdViewerFileOutcome outcome;
+    bool chooser_unavailable;         /* a picker reported unavailable; kept across resets */
     char message[1024];               /* status storage for formatted messages */
     size_t buffered;
     uint8_t buffer[MD_FEATURE_DATA_MAX];
@@ -92,6 +93,24 @@ void md_viewer_file_receive(MdViewerFile *, const char *root, const char *path, 
 /* As receive, with an absolute destination instead of the picker. */
 void md_viewer_file_receive_to(MdViewerFile *, const char *root, const char *path,
                                const char *destination, uint32_t grants, uint64_t now);
+/* Typed local paths, the always-available fallback for a missing or failing
+ * native picker. Only a leading "~" (alone or before a separator) becomes
+ * home; there is no other expansion. The result must be absolute: "/..." on
+ * POSIX, "X:\..." or "\\server\..." on Windows. False on a relative,
+ * empty, "~user", homeless or oversized path. */
+bool md_viewer_file_expand_path(const char *typed, const char *home, char *out, size_t size);
+/* Home for "~": HOME, or USERPROFILE on Windows. May be NULL. */
+const char *md_viewer_file_home(void);
+/* Send: expand, open with the upload reader (regular file, at most 64 MiB),
+ * then send to root/path; an empty path uses the local file name. */
+void md_viewer_file_send_local(MdViewerFile *, const char *typed, const char *home,
+                               const char *root, const char *path, uint32_t grants, uint64_t now);
+/* Receive: expand, then md_viewer_file_receive_to (existing names refused
+ * before START, with a suggested free name). */
+void md_viewer_file_receive_local(MdViewerFile *, const char *root, const char *path,
+                                  const char *typed, const char *home, uint32_t grants, uint64_t now);
+/* Hint above the typed-path fields; prominent once a chooser is unavailable. */
+const char *md_viewer_file_typed_hint(bool chooser_unavailable, bool flatpak);
 /* After feature-wire admission (DISPATCH or CANCELLED) of a files frame. */
 void md_viewer_file_frame(MdViewerFile *, const MdFeatureFrame *, MdFeatureOperation *,
                           const cJSON *, uint64_t now);

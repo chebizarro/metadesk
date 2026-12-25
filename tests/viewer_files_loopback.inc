@@ -269,6 +269,100 @@ static void vf_reset_bucket(ViewerFileLoop *l) {
     md_feature_file_bucket_init(&l->host->writer.files, md_monotonic_ns());
 }
 
+/* Typed local paths: the Files panel fallback for a desktop without a
+ * portal or a failing chooser, through the same reader and state machine. */
+static void vf_typed(ViewerFileLoop *l, const char *local, const char *drop, const char *upload,
+                     const uint8_t *original) {
+    char out[64], path[MD_POLICY_PATH_MAX], typed[MD_POLICY_PATH_MAX], fifo[MD_POLICY_PATH_MAX];
+    MD_CHECK(md_viewer_file_expand_path("~/up.bin", "/home/fixture", out, sizeof(out)) &&
+             !strcmp(out, "/home/fixture/up.bin"));
+    MD_CHECK(md_viewer_file_expand_path("~", "/home/fixture", out, sizeof(out)) &&
+             !strcmp(out, "/home/fixture"));
+    MD_CHECK(md_viewer_file_expand_path("/srv/$HOME/*.bin", "/home/fixture", out, sizeof(out)) &&
+             !strcmp(out, "/srv/$HOME/*.bin")); /* no shell expansion */
+    MD_CHECK(!md_viewer_file_expand_path("~fixture/up.bin", "/home/fixture", out, sizeof(out)));
+    MD_CHECK(!md_viewer_file_expand_path("up.bin", "/home/fixture", out, sizeof(out)));
+    MD_CHECK(!md_viewer_file_expand_path("./up.bin", "/home/fixture", out, sizeof(out)));
+    MD_CHECK(!md_viewer_file_expand_path("$HOME/up.bin", "/home/fixture", out, sizeof(out)));
+    MD_CHECK(!md_viewer_file_expand_path("~\\up.bin", "/home/fixture", out, sizeof(out)));
+    MD_CHECK(!md_viewer_file_expand_path("", "/home/fixture", out, sizeof(out)));
+    MD_CHECK(!md_viewer_file_expand_path("~/up.bin", NULL, out, sizeof(out)));
+    MD_CHECK(!md_viewer_file_expand_path("~/up.bin", "relative-home", out, sizeof(out)));
+    MD_CHECK(!md_viewer_file_expand_path("~/a-name-longer-than-the-buffer.bin", "/home/fixture", out, 16));
+    MD_CHECK(strstr(md_viewer_file_typed_hint(true, false), "No file chooser is available") &&
+             !strstr(md_viewer_file_typed_hint(true, false), "Flatpak"));
+    MD_CHECK(strstr(md_viewer_file_typed_hint(true, true), "No file chooser is available") &&
+             strstr(md_viewer_file_typed_hint(true, true), "reach only the sandbox's own files") &&
+             strstr(md_viewer_file_typed_hint(true, true), "~/.var/app/org.metadesk.Client"));
+    MD_CHECK(!strncmp(md_viewer_file_typed_hint(false, false), "Or type an absolute local path", 30) &&
+             strstr(md_viewer_file_typed_hint(false, true), "sandbox's own files"));
+
+    /* Send an absolute path; an empty destination keeps the local name. */
+    vf_reset_bucket(l);
+    unsigned opens = l->opens, closes = l->closes;
+    md_viewer_file_send_local(&l->file, upload, NULL, "drop", "", l->grants, l->now);
+    MD_CHECK(md_viewer_file_busy(&l->file) && l->opens == opens + 1);
+    vf_run(l, 0);
+    vf_status(l, "File sent and verified");
+    vf_outcome(l, MD_VIEWER_FILE_DONE, 0);
+    vf_join(path, drop, "upload.bin");
+    MD_CHECK(vf_same(path, original, VF_BYTES) && !unlink(path) && l->closes == closes + 1 && vf_host_idle(l));
+    /* A leading ~ is home; the typed destination name is used. */
+    vf_reset_bucket(l);
+    md_viewer_file_send_local(&l->file, "~/upload.bin", local, "drop", "typed.bin", l->grants, l->now);
+    vf_run(l, 0);
+    vf_status(l, "File sent and verified");
+    vf_join(path, drop, "typed.bin");
+    MD_CHECK(vf_same(path, original, VF_BYTES) && !unlink(path) && vf_host_idle(l));
+
+    /* Refused locally, before anything reaches the host. */
+    unsigned sent = l->sent;
+    static const char *const relative[] = {"upload.bin", "./upload.bin", "~fixture/upload.bin", ""};
+    for (size_t i = 0; i < sizeof(relative) / sizeof(*relative); ++i) {
+        md_viewer_file_send_local(&l->file, relative[i], local, "drop", "x.bin", l->grants, l->now);
+        vf_status(l, "Type an absolute local path; only a leading ~ is expanded");
+        vf_outcome(l, MD_VIEWER_FILE_LOCAL_IO, 6);
+    }
+    vf_join(typed, local, "missing.bin");
+    vf_join(fifo, local, "pipe");
+    MD_CHECK(!mkfifo(fifo, 0600));
+    const char *unreadable[] = {typed, local, fifo}; /* nonexistent, directory, FIFO (not blocked) */
+    for (size_t i = 0; i < 3; ++i) {
+        md_viewer_file_send_local(&l->file, unreadable[i], local, "drop", "x.bin", l->grants, l->now);
+        vf_status(l, "Cannot read this file or it exceeds 64 MiB");
+        vf_outcome(l, MD_VIEWER_FILE_LOCAL_IO, 6);
+        MD_CHECK(!md_viewer_file_active(&l->file));
+    }
+    MD_CHECK(!unlink(fifo));
+    md_viewer_file_send_local(&l->file, upload, local, "drop", "x.bin", MD_FEATURE_FILES_READ, l->now);
+    MD_CHECK(l->sent == sent && !md_viewer_file_active(&l->file) && vf_host_idle(l));
+
+    /* Receive into a typed path (with ~), verified and published. */
+    vf_reset_bucket(l);
+    vf_join(typed, local, "typed-saved.bin");
+    md_viewer_file_receive_local(&l->file, "export", "report.bin", "~/typed-saved.bin", local,
+                                 l->grants, l->now);
+    MD_CHECK(md_viewer_file_busy(&l->file) && l->sent > sent);
+    vf_run(l, 0);
+    vf_status(l, "File saved");
+    MD_CHECK(vf_same(typed, original, VF_BYTES) && vf_host_idle(l));
+    /* Existing typed destination: refused before START, with a free name. */
+    sent = l->sent;
+    md_viewer_file_receive_local(&l->file, "export", "report.bin", typed, local, l->grants, l->now);
+    vf_status_has(l, "\"typed-saved.bin\" already exists. metadesk never overwrites files",
+                  "\"typed-saved (1).bin\"");
+    vf_outcome(l, MD_VIEWER_FILE_EXISTS, 3);
+    MD_CHECK(l->sent == sent && !md_viewer_file_busy(&l->file) && vf_host_idle(l));
+    MD_CHECK(vf_same(typed, original, VF_BYTES) && !unlink(typed));
+    /* Relative or ~user destinations are refused, nothing sent. */
+    md_viewer_file_receive_local(&l->file, "export", "report.bin", "typed.bin", local, l->grants, l->now);
+    vf_status(l, "Type an absolute local path; only a leading ~ is expanded");
+    md_viewer_file_receive_local(&l->file, "export", "report.bin", "~fixture/t.bin", local, l->grants, l->now);
+    vf_outcome(l, MD_VIEWER_FILE_LOCAL_IO, 6);
+    MD_CHECK(l->sent == sent && access(typed, F_OK) == -1);
+    MD_CHECK(l->file.chooser_unavailable); /* still leading with typed paths */
+}
+
 static void vf_cli_parse(const char *upload, const char *local) {
     MdViewerFileCli cli;
     char error[256];
@@ -460,6 +554,7 @@ static void test_viewer_files_loopback(void) {
         .now = md_monotonic_ns(), .linked = true};
     md_viewer_file_init(&l->file, (MdViewerFileWire){l, vf_start, vf_send, vf_retire,
         vf_pick, vf_pick_poll, vf_pick_destroy, vf_cancelled, vf_pick_open, vf_open_source});
+    MD_CHECK(!l->file.chooser_unavailable);
 
     /* Drop admission: over-cap and ungranted sources are closed, not held. */
     vf_drop(l, upload, (int64_t)MD_VIEWER_FILE_MAX + 1);
@@ -532,12 +627,13 @@ static void test_viewer_files_loopback(void) {
     MD_CHECK(!md_viewer_file_active(&l->file) && !l->pick_open);
     l->pick_refuse = true;
     md_viewer_file_choose(&l->file, l->grants);
-    vf_status(l, "File chooser unavailable; drop a file on the window or use metadesk-client --send-file");
+    vf_status(l, "File chooser unavailable; type the local file path under Local file, or drop the file");
     l->pick_refuse = false;
+    MD_CHECK(l->file.chooser_unavailable); /* sticky: the typed paths now lead */
     md_viewer_file_choose(&l->file, l->grants);
     vf_choose(l, MD_FILE_UNAVAILABLE, NULL);
     vf_step(l);
-    vf_status(l, "File chooser unavailable; drop a file on the window or use metadesk-client --send-file");
+    vf_status(l, "File chooser unavailable; type the local file path under Local file, or drop the file");
     md_viewer_file_choose(&l->file, l->grants);
     vf_choose(l, MD_FILE_OK, local); /* a directory */
     vf_step(l);
@@ -725,6 +821,7 @@ static void test_viewer_files_loopback(void) {
     vf_settle(l, HOST_FILE_READ, handle);
     MD_CHECK(access(saved, F_OK) == -1 && vf_host_idle(l));
 
+    vf_typed(l, local, drop, upload, original);
     vf_cli(l, &session, local, drop, upload, original);
 
     md_viewer_file_clear(&l->file, NULL, false);

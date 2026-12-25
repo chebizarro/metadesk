@@ -5,9 +5,10 @@
 #include <string.h>
 
 #define CHOOSER_UNAVAILABLE \
-    "File chooser unavailable; drop a file on the window or use metadesk-client --send-file"
+    "File chooser unavailable; type the local file path under Local file, or drop the file"
 #define SAVE_UNAVAILABLE \
-    "Save dialog unavailable; use metadesk-client --receive-file ROOT_ID/PATH --save-as LOCAL"
+    "Save dialog unavailable; type an absolute local path under Save to"
+#define TYPED_RELATIVE "Type an absolute local path; only a leading ~ is expanded"
 #define UNREADABLE "Cannot read this file or it exceeds 64 MiB"
 
 static const char *basename_of(const char *path) {
@@ -53,7 +54,9 @@ static void reset(MdViewerFile *t, bool cancel) {
     md_file_stage_destroy(t->stage);
     EVP_MD_CTX_free(t->hash);
     free(t->destination);
+    bool unavailable = t->chooser_unavailable;
     md_viewer_file_init(t, t->wire);
+    t->chooser_unavailable = unavailable;
 }
 
 static void finish(MdViewerFile *t, MdViewerFileOutcome outcome, const char *status, bool cancel) {
@@ -121,7 +124,10 @@ void md_viewer_file_choose(MdViewerFile *t, uint32_t grants) {
     reset(t, false);
     t->direction = MD_WIRE_FILES_WRITE;
     t->picker = t->wire.pick_open(t->wire.context);
-    if (!t->picker) finish(t, MD_VIEWER_FILE_LOCAL_IO, CHOOSER_UNAVAILABLE, false);
+    if (!t->picker) {
+        t->chooser_unavailable = true;
+        finish(t, MD_VIEWER_FILE_LOCAL_IO, CHOOSER_UNAVAILABLE, false);
+    }
     else t->status = "Choose a file to send";
 }
 
@@ -167,7 +173,10 @@ void md_viewer_file_receive(MdViewerFile *t, const char *root, const char *path,
     t->direction = MD_WIRE_FILES_READ;
     const char *name = basename_of(path);
     t->picker = t->wire.pick(t->wire.context, *name ? name : "download");
-    if (!t->picker) finish(t, MD_VIEWER_FILE_LOCAL_IO, SAVE_UNAVAILABLE, false);
+    if (!t->picker) {
+        t->chooser_unavailable = true;
+        finish(t, MD_VIEWER_FILE_LOCAL_IO, SAVE_UNAVAILABLE, false);
+    }
     else t->status = "Choose where to save the received file";
 }
 
@@ -307,8 +316,10 @@ static void pump_picker(MdViewerFile *t, bool linked, uint64_t now) {
     t->picker = NULL;
     if (result != MD_FILE_OK || !path) {
         free(path);
-        if (result == MD_FILE_UNAVAILABLE)
+        if (result == MD_FILE_UNAVAILABLE) {
+            t->chooser_unavailable = true;
             finish(t, MD_VIEWER_FILE_LOCAL_IO, upload ? CHOOSER_UNAVAILABLE : SAVE_UNAVAILABLE, false);
+        }
         else finish(t, MD_VIEWER_FILE_CANCELLED, upload ? "No file chosen" : "File receive cancelled", false);
         return;
     }
@@ -372,6 +383,88 @@ void md_viewer_file_pump(MdViewerFile *t, bool linked, uint64_t now) {
     return;
 fail:
     finish(t, MD_VIEWER_FILE_LOCAL_IO, "Could not read the local upload", true);
+}
+
+/* ── Typed local paths ───────────────────────────────────────── */
+
+static bool is_separator(char ch) {
+#ifdef _WIN32
+    return ch == '/' || ch == '\\';
+#else
+    return ch == '/';
+#endif
+}
+
+static bool is_absolute(const char *path) {
+#ifdef _WIN32
+    return (((path[0] | 0x20) >= 'a' && (path[0] | 0x20) <= 'z') && path[1] == ':' &&
+            is_separator(path[2])) || (path[0] == '\\' && path[1] == '\\');
+#else
+    return path[0] == '/';
+#endif
+}
+
+bool md_viewer_file_expand_path(const char *typed, const char *home, char *out, size_t size) {
+    if (!typed || !*typed || !size) return false;
+    int written;
+    if (typed[0] == '~' && (!typed[1] || is_separator(typed[1]))) {
+        if (!home || !*home) return false;
+        written = snprintf(out, size, "%s%s", home, typed + 1);
+    } else {
+        written = snprintf(out, size, "%s", typed); /* "~user" stays literal: refused below */
+    }
+    return written > 0 && (size_t)written < size && is_absolute(out);
+}
+
+const char *md_viewer_file_home(void) {
+#ifdef _WIN32
+    return getenv("USERPROFILE");
+#else
+    return getenv("HOME");
+#endif
+}
+
+void md_viewer_file_send_local(MdViewerFile *t, const char *typed, const char *home,
+                               const char *root, const char *path, uint32_t grants, uint64_t now) {
+    if (md_viewer_file_busy(t) || !(grants & md_feature_grant(MD_WIRE_FILES_WRITE))) return;
+    char local[4096];
+    if (!md_viewer_file_expand_path(typed, home, local, sizeof(local))) {
+        finish(t, MD_VIEWER_FILE_LOCAL_IO, TYPED_RELATIVE, false);
+        return;
+    }
+    MdViewerFileSource source;
+    int64_t size = -1;
+    if (!t->wire.open_source(t->wire.context, local, &source, &size)) source = (MdViewerFileSource){0};
+    prepare(t, source, size, local);
+    if (!t->source.read) return;
+    /* An empty destination keeps the local name, as for a drop or a pick. */
+    char name[sizeof(t->source_name)];
+    memcpy(name, t->source_name, sizeof(name));
+    md_viewer_file_send(t, root, path && *path ? path : name, grants, now);
+}
+
+void md_viewer_file_receive_local(MdViewerFile *t, const char *root, const char *path,
+                                  const char *typed, const char *home, uint32_t grants, uint64_t now) {
+    if (md_viewer_file_busy(t) || !(grants & md_feature_grant(MD_WIRE_FILES_READ))) return;
+    char local[4096];
+    if (!md_viewer_file_expand_path(typed, home, local, sizeof(local))) {
+        finish(t, MD_VIEWER_FILE_LOCAL_IO, TYPED_RELATIVE, false);
+        return;
+    }
+    md_viewer_file_receive_to(t, root, path, local, grants, now);
+}
+
+const char *md_viewer_file_typed_hint(bool chooser_unavailable, bool flatpak) {
+    if (flatpak)
+        return chooser_unavailable ?
+            "No file chooser is available. Type an absolute local path (a leading ~ is expanded). "
+            "In the Flatpak, typed paths reach only the sandbox's own files, such as "
+            "~/.var/app/org.metadesk.Client." :
+            "Or type an absolute local path (a leading ~ is expanded). In the Flatpak, typed paths "
+            "reach only the sandbox's own files, such as ~/.var/app/org.metadesk.Client.";
+    return chooser_unavailable ?
+        "No file chooser is available. Type an absolute local path (a leading ~ is expanded)." :
+        "Or type an absolute local path (a leading ~ is expanded).";
 }
 
 /* ── Command line ────────────────────────────────────────────── */

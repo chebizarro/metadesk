@@ -542,6 +542,19 @@ every build (native, Flatpak, Wayland, X11, macOS, Windows and headless):
   for the file only after a destination is chosen.
 - The shortcuts work only while the controls are visible, so they never take
   Ctrl+Shift+O or Ctrl+Shift+S away from the remote desktop otherwise.
+- Typed paths are always available below the chooser buttons, for desktops
+  without a chooser (for example a bare X11 window manager without
+  xdg-desktop-portal) or wherever a native chooser fails. **Local file** plus
+  **Send** uploads that file into the write root (an empty relative path keeps
+  the local name). **Save to** plus **Receive** downloads into that local
+  path. Only a leading `~` is expanded to your home directory; there is no
+  other shell expansion, and the result must be an absolute path. The same
+  checks apply as for the chooser: a regular file of at most 64 MiB, and an
+  existing destination refused before any byte is requested. Once a chooser
+  reports that it is unavailable, the typed fields move to the top of the
+  Files panel with a hint. In the Flatpak, typed paths reach only the
+  sandbox's own files, such as `~/.var/app/org.metadesk.Client`, and the hint
+  says so.
 
 metadesk never overwrites a local or host file. If the chosen destination
 exists, including after you answer Replace in the chooser, the viewer

@@ -42,6 +42,7 @@ struct MdOverlay {
     char quick_pin[65];
     char file_root[33], file_path[1025];
     char file_source[256];          /* last prepared upload, for prefill */
+    char file_local[1025], file_save_to[1025]; /* typed local paths */
     MdOverlayAction shortcut;       /* file shortcut, resolved against stats */
     char output[32];
     bool output_changed;
@@ -229,6 +230,43 @@ void md_overlay_file_prefill(MdOverlay *o, const char *root, const char *path) {
     if (!o) return;
     if (root && !o->file_root[0]) std::snprintf(o->file_root, sizeof(o->file_root), "%s", root);
     if (path && !o->file_path[0]) std::snprintf(o->file_path, sizeof(o->file_path), "%s", path);
+}
+
+void md_overlay_file_local(MdOverlay *o, char local[1025], char save_to[1025]) {
+    std::memcpy(local, o->file_local, sizeof(o->file_local));
+    std::memcpy(save_to, o->file_save_to, sizeof(o->file_save_to));
+}
+
+void md_overlay_file_local_prefill(MdOverlay *o, const char *local, const char *save_to) {
+    if (!o) return;
+    if (local && !o->file_local[0]) std::snprintf(o->file_local, sizeof(o->file_local), "%s", local);
+    if (save_to && !o->file_save_to[0])
+        std::snprintf(o->file_save_to, sizeof(o->file_save_to), "%s", save_to);
+}
+
+/* The typed-path fallback: always present, so a desktop without a portal or
+ * a failing native chooser still has a non-drag way in both directions. */
+static void render_typed_paths(MdOverlay *o, const MdOverlayStats *stats, bool target) {
+    if (stats->file_typed_hint) {
+        ImGui::PushStyleColor(ImGuiCol_Text, stats->file_chooser_unavailable ?
+            ImVec4(1.0f, 0.8f, 0.3f, 1.0f) : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + 360.0f);
+        ImGui::TextUnformatted(stats->file_typed_hint);
+        ImGui::PopTextWrapPos();
+        ImGui::PopStyleColor();
+    }
+    if (stats->file_write) {
+        ImGui::InputText("Local file", o->file_local, sizeof(o->file_local));
+        ImGui::BeginDisabled(!o->file_root[0] || !o->file_local[0]);
+        if (ImGui::Button("Send##typed")) o->action = MD_OVERLAY_FILE_SEND_LOCAL;
+        ImGui::EndDisabled();
+    }
+    if (stats->file_read) {
+        ImGui::InputText("Save to", o->file_save_to, sizeof(o->file_save_to));
+        ImGui::BeginDisabled(!target || !o->file_save_to[0]);
+        if (ImGui::Button("Receive##typed")) o->action = MD_OVERLAY_FILE_RECEIVE_LOCAL;
+        ImGui::EndDisabled();
+    }
 }
 
 void md_overlay_reset_session(MdOverlay *o) {
@@ -462,6 +500,10 @@ void md_overlay_render(MdOverlay *o, const MdOverlayStats *stats) {
         } else if (ImGui::CollapsingHeader("Files", ImGuiTreeNodeFlags_DefaultOpen)) {
             ImGui::InputText("Root ID", o->file_root, sizeof(o->file_root));
             ImGui::InputText("Relative path", o->file_path, sizeof(o->file_path));
+            if (stats->file_chooser_unavailable) {
+                render_typed_paths(o, stats, file_target);
+                ImGui::Separator();
+            }
             if (stats->file_read) {
                 ImGui::BeginDisabled(!file_target);
                 if (ImGui::Button("Receive file…")) o->action = MD_OVERLAY_FILE_RECEIVE;
@@ -480,6 +522,10 @@ void md_overlay_render(MdOverlay *o, const MdOverlayStats *stats) {
                     if (ImGui::Button("Send")) o->action = MD_OVERLAY_FILE_SEND;
                     ImGui::EndDisabled();
                 } else ImGui::TextUnformatted("Or drop a local file on the window.");
+            }
+            if (!stats->file_chooser_unavailable) {
+                ImGui::Separator();
+                render_typed_paths(o, stats, file_target);
             }
         }
     }
