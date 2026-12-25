@@ -479,6 +479,60 @@ done:
     md_stream_server_destroy(server);
 }
 
+static void test_screenshot_early_terminal(void) {
+    MdStreamServer *server = md_stream_server_create("::1", 0);
+    MD_CHECK(server);
+    if (!server) return;
+    MdStream *stream = md_stream_connect("::1", md_stream_server_port(server), 1000);
+    MdStream *peer = md_stream_server_accept(server, 1000);
+    ClientCtx ctx = {.stream = stream, .granted_caps = MD_CAP_VIDEO,
+        .granted_features = MD_FEATURE_SCREENSHOT};
+    if (!stream || !peer || !client_start_writer(&ctx, stream)) {
+        MD_CHECK(false);
+        goto done;
+    }
+
+    client_request_screenshot(&ctx);
+    MdPacketHeader header;
+    uint8_t *body = NULL;
+    MdFeatureFrame frame;
+    bool started = !md_stream_recv(peer, &header, &body, 1000) && header.type == MD_PKT_FEATURE &&
+        md_feature_decode(&frame, body, header.payload_len);
+    free(body); body = NULL;
+    MD_CHECK(started);
+    if (!started) goto stop;
+    MD_CHECK(frame.kind == MD_FEATURE_START && frame.feature == MD_WIRE_SCREENSHOT);
+
+    uint8_t wire[MD_FEATURE_PAYLOAD_MAX];
+    const char *ready = "{\"status\":\"ready\",\"length\":70000}";
+    MdFeatureFrame state = {.feature = frame.feature, .kind = MD_FEATURE_STATE,
+        .operation_id = frame.operation_id, .body = (const uint8_t *)ready, .body_len = strlen(ready)};
+    header = (MdPacketHeader){.type = MD_PKT_FEATURE,
+        .payload_len = md_feature_encode(&state, wire, sizeof(wire))};
+    client_handle_feature(&ctx, &header, wire);
+    bool credited = !md_stream_recv(peer, &header, &body, 1000) &&
+        md_feature_decode(&frame, body, header.payload_len);
+    free(body); body = NULL;
+    MD_CHECK(credited && frame.kind == MD_FEATURE_CREDIT && frame.value == MD_FEATURE_BYTE_WINDOW);
+
+    const char *closed = "{\"status\":\"closed\"}";
+    state.body = (const uint8_t *)closed;
+    state.body_len = strlen(closed);
+    header.payload_len = md_feature_encode(&state, wire, sizeof(wire));
+    client_handle_feature(&ctx, &header, wire);
+    MD_CHECK(!ctx.screenshot_op && !ctx.screenshot.png && md_stream_is_connected(stream));
+    bool cancelled = !md_stream_recv(peer, &header, &body, 1000) &&
+        md_feature_decode(&frame, body, header.payload_len);
+    free(body);
+    MD_CHECK(cancelled && frame.kind == MD_FEATURE_CANCEL && frame.operation_id == state.operation_id);
+stop:
+    client_stop_writer(&ctx);
+done:
+    md_stream_destroy(peer);
+    md_stream_destroy(stream);
+    md_stream_server_destroy(server);
+}
+
 static void test_feature_dispatch(bool negotiated) {
     MdStreamServer *server = md_stream_server_create("::1", 0);
     MD_CHECK(server);
@@ -836,6 +890,7 @@ int main(int argc, char **argv) {
     test_input_grants();
     test_control_backpressure(false);
     test_control_backpressure(true);
+    test_screenshot_early_terminal();
     test_feature_dispatch(true);
     test_feature_dispatch(false);
     test_viewer_input();
