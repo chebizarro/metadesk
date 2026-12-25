@@ -54,7 +54,10 @@ close, revocation or local stop discards payloads rather than draining them.
 Normal exit retains final output and the screen for up to 30 seconds (two
 retained screens host-wide); only bounded metadata survives in the 60-second
 tombstones. Unsent reliable stream output keeps its capacity reservation until
-queued, cancelled or expired. Audit logs record admission/refusal, owner and
-transport, stop reason, exit, byte counts and cleanup status. A bounded audit
+queued, cancelled or expired. The host's local stderr log records shell
+open/refusal, stop, exit and close (cleanup outcome), with operation
+generation, owner class, transport, elapsed milliseconds and byte counts.
+It excludes peer identities, terminal input/output, commands and environment
+values. A bounded audit
 queue keeps a blocked stderr sink off the process cleanup path and reports any
 dropped metadata records once the sink recovers. There are no transcripts.

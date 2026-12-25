@@ -221,7 +221,7 @@ static void review(MdManagerAccess *self,const cJSON *item,gboolean policy,gbool
                 d->features[i]=GTK_CHECK_BUTTON(gtk_check_button_new_with_label(feature_names[i]));
                 gtk_check_button_set_active(d->features[i],(actual & bit)!=0);
                 if (bit==MD_FEATURE_SHELL) gtk_widget_set_tooltip_text(GTK_WIDGET(d->features[i]),
-                    "An interactive shell can run commands as the host user.");
+                    "This grant runs arbitrary commands as you. Cleanup is not isolation; deliberately detached processes can outlive the terminal on macOS or when Linux falls back to process-group cleanup.");
                 gtk_box_append(GTK_BOX(box),GTK_WIDGET(d->features[i]));
                 g_signal_connect_object(d->features[i],"toggled",G_CALLBACK(selection_changed),alert,0);
             }
@@ -423,6 +423,7 @@ static void render(MdManagerAccess *self) {
         uint64_t features=md_manager_json_uint(q,"features");
         for (guint i=0;i<MD_FEATURE_COUNT;++i)
             if (features & (1u<<i)) g_string_append_printf(summary," · %s",feature_names[i]);
+        if (features & MD_FEATURE_SHELL) g_string_append(summary," · This grant runs arbitrary commands as you.");
         gboolean editable=feature_editable(snapshot,q);
         if (!editable) g_string_append(summary," · Read-only feature grant");
         add_item(self,self->clients,q,summary->str,TRUE,FALSE,enabled&&available&&!legacy&&!unreadable&&editable);
@@ -436,7 +437,9 @@ static void render(MdManagerAccess *self) {
         gboolean revoked=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(session,"revoked"));
         g_autofree char *caps=md_manager_caps((guint32)md_manager_json_uint(session,"granted"));
         g_autofree char *detail=g_strdup_printf("%s · %s",revoked?"Ending — waiting for host cleanup":*md_manager_json_string(session,"session_id")?"Reserved or active":"Reserved — awaiting binding",caps);
-        add_item(self,self->sessions,session,detail,FALSE,TRUE,enabled&&!revoked&&*md_manager_json_string(session,"session_id"));
+        g_autofree char *warning=(md_manager_json_uint(session,"features") & MD_FEATURE_SHELL) ?
+            g_strconcat(detail," · This grant runs arbitrary commands as you.",NULL) : NULL;
+        add_item(self,self->sessions,session,warning?warning:detail,FALSE,TRUE,enabled&&!revoked&&*md_manager_json_string(session,"session_id"));
     } else gtk_list_box_append(self->sessions,row(snapshot?"No Active Session":"Sessions Unavailable",snapshot?"A reservation appears here before binding; this is not a connection history":"Connect to the local host in Access"));
 }
 void md_manager_access_review(MdManagerAccess *self,const char *generation,const char *id) {

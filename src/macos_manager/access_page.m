@@ -51,7 +51,7 @@ static const uint32_t Caps[] = {MD_CAP_VIDEO, MD_CAP_AGENT, MD_CAP_INPUT, MD_CAP
         NSButton *b = [NSButton checkboxWithTitle:MDAccessFeatureName((MdFeature)bit) target:self action:@selector(changed:)];
         b.tag = bit;
         b.state = (actual & bit) ? NSControlStateValueOn : NSControlStateValueOff;
-        if (bit == MD_FEATURE_SHELL) b.toolTip = @"An interactive shell can run commands as the host user.";
+        if (bit == MD_FEATURE_SHELL) b.toolTip = @"This grant runs arbitrary commands as you. Cleanup is not isolation; deliberately detached processes can outlive the terminal on macOS or when Linux falls back to process-group cleanup.";
         [list addObject:b]; [checks addObject:b];
     }
     self.featureChoices = [checks copy];
@@ -647,6 +647,8 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
     _session.stringValue = !s ? (_snapshot ? @"No one is connected." : @"Unknown until connected.") :
         [s[@"revoked"] boolValue] ? @"A client is being disconnected." :
         [NSString stringWithFormat:@"A client is connected or about to connect, allowed to: %@.", MDAccessCaps([s[@"granted"] unsignedIntValue]).lowercaseString];
+    if ([s[@"features"] unsignedIntValue] & MD_FEATURE_SHELL)
+        _session.stringValue = [_session.stringValue stringByAppendingString:@" This grant runs arbitrary commands as you."];
     _sessionKey.stringValue = s ? MDHostFingerprint(s[@"peer"]) ?: @"Unknown client" : @"";
     _sessionKey.toolTip = s ? MDHostNpub(s[@"peer"]) : nil;
     MDSetRowHidden(_sessionKey, !s);
@@ -693,6 +695,7 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
         uint32_t features = [c[@"features"] unsignedIntValue];
         for (NSUInteger i=0; i<MD_FEATURE_COUNT; ++i)
             if (features & (1u<<i)) [access addObject:MDAccessFeatureName((MdFeature)(1u<<i))];
+        if (features & MD_FEATURE_SHELL) [access addObject:@"This grant runs arbitrary commands as you."];
         if (!MDPolicyFeaturesEditable(_snapshot,c)) [access addObject:@"Read-only feature grant"];
         [clients addObject:@{@"peer":c[@"peer"] ?: @"", @"fingerprint":MDHostFingerprint(c[@"peer"]) ?: @"Invalid key",
             @"npub":MDHostNpub(c[@"peer"]) ?: @"Invalid key", @"access":[access componentsJoinedByString:@" · "]}];

@@ -375,6 +375,13 @@ void md_overlay_render(MdOverlay *o, const MdOverlayStats *stats) {
                     stats->granted_caps & MD_CAP_AGENT ? "yes" : "no",
                     stats->granted_caps & MD_CAP_INPUT ? "yes" : "no");
     }
+    if (stats->audio_available) {
+        if (ImGui::Button(stats->audio_playing ? "Mute host audio" : "Unmute host audio"))
+            o->action = MD_OVERLAY_AUDIO;
+        if (stats->audio_playing && stats->audio_volume)
+            ImGui::SliderFloat("Audio volume", stats->audio_volume, 0.f, 1.f, "%.2f");
+        if (stats->audio_status) ImGui::TextUnformatted(stats->audio_status);
+    }
 #ifdef MD_HAVE_VIEWER_TERMINAL
     if (stats->terminal_available) {
         if (stats->terminal->op) {

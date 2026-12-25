@@ -48,6 +48,7 @@ typedef struct {
     pthread_mutex_t status_mu, stop_mu;
     HostFeatureState status[MD_FEATURE_COUNT];
     uint32_t armed;
+    bool shell_group_only;
     HostFeatureActivity operations[HOST_FEATURE_ACTIVITY_LIMIT];
     MdHostAccess *access;
     MdMcpContext *mcp;
@@ -94,6 +95,7 @@ static inline bool host_operation_owner_matches(const HostOperationOwner *a,
 bool host_services_init(HostServices *, const MdCapabilityPolicy *);
 void host_services_start_files(HostServices *, const HostInstanceLock *);
 HostFiles *host_services_files(const HostServices *);
+void host_services_shell_group_only(HostServices *);
 void host_services_bind_status(HostServices *, MdHostAccess *);
 void host_services_set_mcp(HostServices *, MdMcpContext *);
 void host_services_status_set(HostServices *, uint32_t feature, HostFeatureState);

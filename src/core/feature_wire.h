@@ -14,6 +14,8 @@
 #define MD_FEATURE_BYTE_WINDOW 65536u
 #define MD_FEATURE_AUDIO_WINDOW 8u
 #define MD_FEATURE_AUDIO_HEADER 8u
+/* High bit in the little-endian capture timestamp signals a codec reset. */
+#define MD_FEATURE_AUDIO_RESET (UINT64_C(1) << 63)
 #define MD_FEATURE_OPUS_MAX 1275u
 #define MD_FEATURE_ACTIVE_MAX 16u
 

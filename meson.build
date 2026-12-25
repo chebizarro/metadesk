@@ -975,6 +975,24 @@ host_includes = [core_inc]
 host_c_args = []
 host_deps = [dep_metadesk] + dep_oh_fetch
 vterm_dep = dependency('vterm', version : '>=0.3.3', required : get_option('shell'))
+pty_posix_sources = []
+pty_posix_args = []
+pty_posix_deps = []
+if vterm_dep.found() and (host_os == 'linux' or host_os == 'darwin')
+  pty_posix_sources = files('src/host/pty_launcher_posix.c')
+  pty_posix_args = ['-DHAVE_PTY_POSIX']
+  if host_os == 'linux'
+    pty_posix_deps += cc.find_library('util')
+    pty_systemd = dependency('libsystemd', required : false)
+    if pty_systemd.found()
+      pty_posix_args += '-DHAVE_PTY_SYSTEMD'
+      pty_posix_deps += pty_systemd
+    endif
+  endif
+endif
+host_sources += pty_posix_sources
+host_c_args += pty_posix_args
+host_deps += pty_posix_deps
 if vterm_dep.found()
   host_sources += files('src/host/host_pty.c')
   if host_os == 'windows'
@@ -1033,6 +1051,17 @@ if audio_found
   if dep_speexdsp.found()
     audio_deps += [dep_speexdsp]
     audio_args += ['-DMD_AUDIO_HAVE_SPEEX']
+  endif
+  if host_os == 'windows'
+    host_sources += files('src/host/audio_wasapi.cpp', 'src/host/audio_wasapi_host.c')
+    wasapi_deps = [cc.find_library('ole32'), cc.find_library('uuid'),
+      cc.find_library('ksuser'), cc.find_library('wtsapi32'), cc.find_library('user32')]
+    host_deps += wasapi_deps
+    host_c_args += '-DMD_HAVE_WASAPI'
+    test_wasapi = executable('test_audio_wasapi',
+      files('tests/test_audio_wasapi.cpp', 'src/host/audio_wasapi.cpp'),
+      include_directories : include_directories('src/host'), dependencies : wasapi_deps)
+    test('WASAPI packet PCM', test_wasapi)
   endif
   host_sources += audio_sources
   host_deps += audio_deps
@@ -1131,6 +1160,20 @@ if enable_nip46 and (host_os == 'linux' or host_os == 'windows')
     'tests/access_bunker_fixture.c', dependencies : [dep_metadesk])
 endif
 
+client_audio_sources = []
+client_audio_deps = []
+client_audio_args = []
+if enable_client and not audio_opt.disabled() and dep_opus.found()
+  client_audio_sources = files('src/client/audio_playback.c')
+  client_audio_deps = [dep_opus]
+  client_audio_args = ['-DMD_HAVE_CLIENT_AUDIO']
+  test_audio_playback = executable('test_audio_playback',
+    files('tests/test_audio_playback.c') + client_audio_sources,
+    include_directories : [core_inc, include_directories('src/client'), include_directories('tests')],
+    dependencies : [dep_metadesk, dep_sdl2] + client_audio_deps)
+  test('client deterministic audio and A/V playout', test_audio_playback)
+endif
+
 # ── metadesk-client (human video client) ────────────────────────────────────
 if enable_client
   file_action_deps = []
@@ -1167,10 +1210,10 @@ if enable_client
     terminal_deps = [vterm_dep]
     terminal_args = ['-DMD_HAVE_VIEWER_TERMINAL']
   endif
-  metadesk_client = executable('metadesk-client', client_sources + terminal_sources,
-    c_args : terminal_args, cpp_args : terminal_args,
+  metadesk_client = executable('metadesk-client', client_sources + client_audio_sources + terminal_sources,
+    c_args : client_audio_args + terminal_args, cpp_args : terminal_args,
     include_directories : [core_inc],
-    dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps + terminal_deps,
+    dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps + client_audio_deps + terminal_deps,
     install : true,
     install_rpath : _product_exe_rpath,
   )
@@ -1218,10 +1261,10 @@ if enable_client
     files('tests/test_client_session.c', 'src/client/viewer_input.c', 'src/client/rates.c',
           'src/client/viewer_screenshot.c', 'src/client/file_actions.c',
           'src/client/file_picker.c', file_picker,
-          'src/client/render.c', 'src/client/ui.cpp') + terminal_sources,
-    c_args : terminal_args, cpp_args : terminal_args,
+          'src/client/render.c', 'src/client/ui.cpp') + client_audio_sources + terminal_sources,
+    c_args : client_audio_args + terminal_args, cpp_args : terminal_args,
     include_directories : [core_inc, include_directories('src/client')],
-    dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps + terminal_deps)
+    dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps + client_audio_deps + terminal_deps)
   test('client session refusal', test_client_session)
 endif
 
@@ -1561,13 +1604,19 @@ if vterm_dep.found() and host_machine.system() != 'windows'
   endif
   test_host_pty = executable('test_host_pty',
     files('tests/test_host_pty.c', 'src/host/host_pty.c', 'src/host/host_services.c',
-          'src/host/capture_owner.c', 'src/host/instance_lock.c') + host_files_sources,
+          'src/host/capture_owner.c', 'src/host/instance_lock.c') + host_files_sources + pty_posix_sources,
     sources : pty_viewer_sources,
     include_directories : include_directories('src/host', 'src/client'),
-    dependencies : [dep_metadesk, vterm_dep] + pty_viewer_deps,
-    c_args : pty_viewer_args,
+    dependencies : [dep_metadesk, vterm_dep] + pty_viewer_deps + pty_posix_deps,
+    c_args : pty_viewer_args + pty_posix_args,
   )
   test('host PTY service', test_host_pty, timeout : 15)
+  test('host PTY metadata-only audit', test_host_pty, args : ['audit'], timeout : 15)
+  if pty_posix_sources.length() > 0
+    foreach scenario : ['eof', 'stop', 'close', 'revoke', 'host-loss', 'backpressure']
+      test('host PTY POSIX ' + scenario, test_host_pty, args : [scenario], timeout : 20)
+    endforeach
+  endif
 endif
 if host_os == 'windows' and vterm_dep.found()
   # Requires a limited interactive desktop session (not a hosted CI service).
@@ -1684,8 +1733,14 @@ if dep_png.found()
   host_binding_sources += files('src/client/viewer_screenshot.c')
 endif
 host_binding_deps = [dep_metadesk] + dep_oh_fetch + screenshot_host_deps
+host_binding_args = screenshot_host_args
+if audio_found
+  host_binding_sources += audio_sources
+  host_binding_deps += audio_deps
+  host_binding_args += audio_args
+endif
 test_host_binding = executable('test_host_binding', host_binding_sources,
-  c_args : screenshot_host_args + ['-DHOST_FILES_TEST'], dependencies : host_binding_deps)
+  c_args : host_binding_args + ['-DHOST_FILES_TEST'], dependencies : host_binding_deps)
 test('host_binding', test_host_binding, timeout : 30)
 if host_os != 'windows'
   test_host_announcement = executable('test_host_announcement', 'tests/test_host_announcement.c',
@@ -1697,7 +1752,7 @@ if host_os != 'windows'
   # Only this fixture binary can use automated literal-loopback WS routes.
   test_host_inbox = executable('test_host_inbox', host_binding_sources +
     files('src/core/nostr.c', 'src/core/relay_plan.c'),
-    c_args : ['-DMD_TEST_INBOX_LOOPBACK', '-DHOST_FILES_TEST'] + screenshot_host_args, dependencies : host_binding_deps)
+    c_args : ['-DMD_TEST_INBOX_LOOPBACK', '-DHOST_FILES_TEST'] + host_binding_args, dependencies : host_binding_deps)
   test('host disjoint NIP-17 inbox reply', find_program('python3'),
     args : [files('tests/inbox_reply_fixture.py'), test_host_inbox], timeout : 50)
 endif

@@ -25,6 +25,9 @@
 #include "stream.h"
 #include "send_queue.h"
 #include "viewer_screenshot.h"
+#ifdef MD_HAVE_CLIENT_AUDIO
+#include "audio_playback.h"
+#endif
 #ifdef MD_HAVE_VIEWER_TERMINAL
 #include "terminal_view.h"
 #endif
@@ -299,6 +302,17 @@ typedef struct {
                                          * onto and tagged with it            */
     MdStream     *stream;               /* active stream, for input forwarding    */
     ClientWriter  writer;
+#ifdef MD_HAVE_CLIENT_AUDIO
+    MdAudioPlayback *audio;
+    MdFeatureOperation *audio_op;
+    float audio_volume;
+    const char *audio_status;
+    uint64_t audio_deadline, incoming_stamp;
+    uint32_t incoming_sequence, feature_sequence;
+    struct { uint32_t sequence; uint64_t stamp; } video_clock[64];
+    MdDecodedFrame held_video;
+    uint64_t held_stamp, held_since;
+#endif
     uint64_t next_feature_id;
 #ifdef MD_HAVE_VIEWER_TERMINAL
     MdTerminalView terminal;
@@ -386,9 +400,7 @@ typedef struct {
 
 /* ── Decode callback: display frame ──────────────────────────── */
 
-static void on_decoded(const MdDecodedFrame *frame, void *userdata) {
-    ClientCtx *ctx = userdata;
-    ctx->frames_decoded++;
+static void upload_decoded(ClientCtx *ctx, const MdDecodedFrame *frame) {
     if (frame->width != ctx->frame_w || frame->height != ctx->frame_h) {
         ctx->frame_w = frame->width;
         ctx->frame_h = frame->height;
@@ -408,6 +420,58 @@ static void on_decoded(const MdDecodedFrame *frame, void *userdata) {
     }
 
     /* Overlay stats/rendering are driven from the main loop. */
+}
+
+#ifdef MD_HAVE_CLIENT_AUDIO
+static void clear_video_clock(ClientCtx *ctx) {
+    free((void *)ctx->held_video.data);
+    ctx->held_video = (MdDecodedFrame){0};
+    ctx->incoming_stamp = 0;
+    memset(ctx->video_clock, 0, sizeof(ctx->video_clock));
+}
+
+static void present_held_video(ClientCtx *ctx, uint64_t now) {
+    if (!ctx->held_video.data) return;
+    MdAudioVideo action = md_audio_video_schedule(md_audio_playback_clock(ctx->audio, now),
+        ctx->held_stamp, now - ctx->held_since);
+    if (action == MD_AUDIO_VIDEO_HOLD) return;
+    if (action == MD_AUDIO_VIDEO_SHOW) upload_decoded(ctx, &ctx->held_video);
+    free((void *)ctx->held_video.data);
+    ctx->held_video = (MdDecodedFrame){0};
+}
+#endif
+
+static void on_decoded(const MdDecodedFrame *frame, void *userdata) {
+    ClientCtx *ctx = userdata;
+    ctx->frames_decoded++;
+#ifdef MD_HAVE_CLIENT_AUDIO
+    uint32_t seq = (uint32_t)frame->pts;
+    size_t slot = seq % 64;
+    uint64_t stamp = ctx->video_clock[slot].sequence == seq ? ctx->video_clock[slot].stamp : 0;
+    if (stamp) ctx->video_clock[slot].stamp = 0;
+    uint64_t now = md_monotonic_ns();
+    present_held_video(ctx, now);
+    MdAudioVideo action = md_audio_video_schedule(md_audio_playback_clock(ctx->audio, now), stamp, 0);
+    if (action == MD_AUDIO_VIDEO_DROP) return;
+    if (action == MD_AUDIO_VIDEO_HOLD && ctx->renderer) {
+        if (ctx->held_video.data) return;
+        if (!frame->height || frame->stride > SIZE_MAX / frame->height) return;
+        size_t len = (size_t)frame->stride * frame->height;
+        uint8_t *pixels = malloc(len);
+        if (!pixels) return;
+        memcpy(pixels, frame->data, len);
+        ctx->held_video = *frame;
+        ctx->held_video.data = pixels;
+        ctx->held_since = now;
+        ctx->held_stamp = stamp;
+        return;
+    }
+    if (ctx->held_video.data) {
+        free((void *)ctx->held_video.data);
+        ctx->held_video = (MdDecodedFrame){0};
+    }
+#endif
+    upload_decoded(ctx, frame);
 }
 
 /* ── Nostr callbacks for --npub session negotiation ──────────── */
@@ -1360,6 +1424,13 @@ static void client_stop_writer(ClientCtx *ctx) {
     client_file_clear(ctx, NULL, false);
     md_send_queue_clear(&w->control);
     md_send_queue_clear(&w->feature);
+#ifdef MD_HAVE_CLIENT_AUDIO
+    md_audio_playback_destroy(ctx->audio);
+    ctx->audio = NULL;
+    ctx->audio_op = NULL;
+    ctx->audio_status = NULL;
+    clear_video_clock(ctx);
+#endif
 #ifdef MD_HAVE_VIEWER_TERMINAL
     md_terminal_clear(&ctx->terminal, "Terminal disconnected");
 #endif
@@ -1443,7 +1514,7 @@ static bool client_queue_feature(ClientCtx *ctx, const MdFeatureFrame *frame,
 
 static void client_screenshot_abort(ClientCtx *ctx, const char *status, bool cancel) {
     if (ctx->screenshot_op) {
-        uint64_t id = ctx->screenshot_id;
+        uint64_t id = ctx->screenshot_op->id;
         if (!cancel) {
             pthread_mutex_lock(&ctx->writer.mu);
             md_feature_queue_cancel(&ctx->writer.feature, id);
@@ -1589,6 +1660,105 @@ static void client_screenshot_feature(ClientCtx *ctx, const MdFeatureFrame *fram
         break;
     }
 }
+
+#ifdef MD_HAVE_CLIENT_AUDIO
+static void client_audio_stop(ClientCtx *ctx, const char *status, bool cancel) {
+    if (ctx->audio_op && ctx->audio_op->id) {
+        MdFeatureFrame frame = {.feature = MD_WIRE_AUDIO_LIVE, .kind = MD_FEATURE_CANCEL,
+            .operation_id = ctx->audio_op->id};
+        ClientWriter *w = &ctx->writer;
+        if (cancel) {
+            /* Preserve an unsent START ahead of CANCEL; the host rejects
+             * cancellation of an ID it has never seen. */
+            client_queue_feature(ctx, &frame, MD_SEND_TERMINAL);
+        } else {
+            pthread_mutex_lock(&w->mu);
+            md_feature_queue_cancel(&w->feature, frame.operation_id);
+            pthread_mutex_unlock(&w->mu);
+        }
+        pthread_mutex_lock(&w->mu);
+        md_feature_queue_release(&w->feature, frame.operation_id);
+        pthread_mutex_unlock(&w->mu);
+        md_feature_retire(ctx->audio_op);
+    }
+    ctx->audio_op = NULL;
+    md_audio_playback_destroy(ctx->audio);
+    ctx->audio = NULL;
+    ctx->audio_status = status;
+    clear_video_clock(ctx);
+}
+
+static void client_audio_start(ClientCtx *ctx) {
+    if (!(ctx->granted_features & MD_FEATURE_AUDIO_LIVE) || ctx->next_feature_id == UINT64_MAX)
+        return;
+    ctx->audio = md_audio_playback_create(true);
+    if (!ctx->audio) {
+        ctx->audio_status = "Could not open audio output";
+        return;
+    }
+    md_audio_playback_volume(ctx->audio, ctx->audio_volume);
+    MdFeatureFrame frame = {.feature = MD_WIRE_AUDIO_LIVE, .kind = MD_FEATURE_START,
+        .operation_id = ++ctx->next_feature_id, .body = (const uint8_t *)"{}", .body_len = 2};
+    if (md_feature_admit(&ctx->feature_ops, &frame, MD_FEATURE_VIEWER, ctx->bound_features,
+                         ctx->granted_features, &ctx->audio_op) != MD_FEATURE_DISPATCH ||
+        !client_queue_feature(ctx, &frame, MD_SEND_ORDERED)) {
+        client_audio_stop(ctx, "Could not request audio", false);
+        return;
+    }
+    ctx->audio_status = "Starting audio…";
+    ctx->audio_deadline = md_monotonic_ns() + UINT64_C(3000000000);
+}
+
+static bool client_audio_credit(ClientCtx *ctx, MdFeatureOperation *op, uint64_t pos) {
+    MdFeatureFrame credit = {.feature = MD_WIRE_AUDIO_LIVE, .kind = MD_FEATURE_CREDIT,
+        .operation_id = op->id, .position = pos, .value = MD_AUDIO_JITTER_SLOTS};
+    return md_feature_credit(&op->flow[MD_FEATURE_HOST], true, pos, credit.value) == MD_FEATURE_OK &&
+           client_queue_feature(ctx, &credit, MD_SEND_PROGRESS);
+}
+
+static void client_audio_feature(ClientCtx *ctx, const MdFeatureFrame *frame,
+                                 MdFeatureOperation *op, const cJSON *json) {
+    if (!op || !ctx->audio) {
+        client_audio_stop(ctx, "Audio stopped", false);
+        return;
+    }
+    if (frame->kind == MD_FEATURE_STATE) {
+        const cJSON *clock = cJSON_GetObjectItemCaseSensitive(json, "video_clock");
+        const cJSON *status = cJSON_GetObjectItemCaseSensitive(json, "status");
+        if (op->opened && cJSON_IsObject(clock)) {
+            const cJSON *seq = cJSON_GetObjectItemCaseSensitive(clock, "sequence");
+            const cJSON *stamp = cJSON_GetObjectItemCaseSensitive(clock, "capture_ns");
+            uint32_t expected = ctx->feature_sequence + 1u;
+            if (!cJSON_IsNumber(seq) || seq->valuedouble != expected || !cJSON_IsString(stamp))
+                return;
+            const char *digits = stamp->valuestring;
+            size_t n = strlen(digits);
+            if (!n || n > 19 || strspn(digits, "0123456789") != n) return;
+            uint64_t ns = strtoull(digits, NULL, 10);
+            if (!ns || ns >= MD_FEATURE_AUDIO_RESET) return;
+            ctx->incoming_stamp = ns;
+            ctx->incoming_sequence = expected;
+        } else if (!op->opened && cJSON_IsString(status) && !strcmp(status->valuestring, "ready")) {
+            op->opened = true;
+            if (!client_audio_credit(ctx, op, 0)) client_audio_stop(ctx, "Audio flow failed", true);
+        } else client_audio_stop(ctx, "Host stopped audio or audio is unavailable", false);
+    } else if (frame->kind == MD_FEATURE_DATA) {
+        uint64_t stamp = md_feature_capture_ns(frame);
+        uint64_t now = md_monotonic_ns();
+        unsigned revision = md_audio_playback_revision(ctx->audio);
+        if (!md_audio_playback_push(ctx->audio, frame->position, stamp & ~MD_FEATURE_AUDIO_RESET,
+                !!(stamp & MD_FEATURE_AUDIO_RESET), frame->body + MD_FEATURE_AUDIO_HEADER,
+                frame->body_len - MD_FEATURE_AUDIO_HEADER, now) ||
+            !client_audio_credit(ctx, op, frame->position + 1)) {
+            client_audio_stop(ctx, "Audio packet failed", true);
+            return;
+        }
+        if (revision != md_audio_playback_revision(ctx->audio)) clear_video_clock(ctx);
+        ctx->audio_deadline = now + UINT64_C(3000000000);
+        ctx->audio_status = NULL;
+    }
+}
+#endif
 
 #ifdef MD_HAVE_VIEWER_TERMINAL
 static bool client_terminal_send(void *user, const MdFeatureFrame *f, MdFeatureSendClass cls) {
@@ -1831,6 +2001,9 @@ static const ClientFeatureHandler client_feature_handlers[MD_WIRE_FEATURE_END] =
     [MD_WIRE_SCREENSHOT] = client_screenshot_feature,
     [MD_WIRE_FILES_READ] = client_file_receive,
     [MD_WIRE_FILES_WRITE] = client_file_receive,
+#ifdef MD_HAVE_CLIENT_AUDIO
+    [MD_WIRE_AUDIO_LIVE] = client_audio_feature,
+#endif
 };
 
 static void client_handle_feature(ClientCtx *ctx, const MdPacketHeader *hdr, const uint8_t *payload) {
@@ -1858,7 +2031,14 @@ static void client_handle_feature(ClientCtx *ctx, const MdPacketHeader *hdr, con
         client_file_clear(ctx, "File transfer flow-control failure", true);
     else if (result == MD_FEATURE_FLOW_ERROR && frame.feature == MD_WIRE_SCREENSHOT)
         client_screenshot_abort(ctx, "Screenshot transfer failed", true);
+#ifdef MD_HAVE_CLIENT_AUDIO
+    else if (result == MD_FEATURE_FLOW_ERROR && frame.feature == MD_WIRE_AUDIO_LIVE)
+        client_audio_stop(ctx, "Audio flow failed", true);
+#endif
     else if (result != MD_FEATURE_DROP) {
+#ifdef MD_HAVE_CLIENT_AUDIO
+        ctx->feature_sequence = hdr->sequence;
+#endif
         ClientFeatureHandler handle = client_feature_handlers[frame.feature];
         if (result == MD_FEATURE_CANCELLED || result == MD_FEATURE_FLOW_ERROR ||
             (result == MD_FEATURE_DISPATCH && !handle)) {
@@ -2028,6 +2208,16 @@ static void *load_quick_hosts(void *data) {
 }
 
 static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
+#ifdef MD_HAVE_CLIENT_AUDIO
+    if (ctx && ctx->audio) {
+        uint64_t now = md_monotonic_ns();
+        unsigned revision = md_audio_playback_revision(ctx->audio);
+        if (!md_audio_playback_pump(ctx->audio, now) || now >= ctx->audio_deadline)
+            client_audio_stop(ctx, "Audio output unavailable or timed out", true);
+        else if (revision != md_audio_playback_revision(ctx->audio)) clear_video_clock(ctx);
+        present_held_video(ctx, now);
+    }
+#endif
     if (!ctx || !ctx->overlay)
         return;
 
@@ -2058,6 +2248,12 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
         .phase = ctx->phase,
         .error = ctx->error,
         .granted_caps = ctx->granted_caps,
+#ifdef MD_HAVE_CLIENT_AUDIO
+        .audio_available = stream && (ctx->granted_features & MD_FEATURE_AUDIO_LIVE),
+        .audio_playing = ctx->audio != NULL,
+        .audio_status = stream ? ctx->audio_status : NULL,
+        .audio_volume = &ctx->audio_volume,
+#endif
 #ifdef MD_HAVE_VIEWER_TERMINAL
         .terminal = stream ? &ctx->terminal : NULL,
         .terminal_available = stream && (ctx->granted_features & MD_FEATURE_SHELL),
@@ -2167,6 +2363,13 @@ static void pump_client_ui(ClientCtx *ctx, MdStream *stream) {
     MdOverlayAction action = md_overlay_take_action(ctx->overlay);
     if (ctx->screenshot_op && md_monotonic_ns() >= ctx->screenshot_deadline)
         client_screenshot_abort(ctx, "Screenshot timed out", true);
+#ifdef MD_HAVE_CLIENT_AUDIO
+    if (action == MD_OVERLAY_AUDIO && stream) {
+        if (ctx->audio) client_audio_stop(ctx, NULL, true);
+        else client_audio_start(ctx);
+    }
+    md_audio_playback_volume(ctx->audio, ctx->audio_volume);
+#endif
 #ifdef MD_HAVE_VIEWER_TERMINAL
     if (action == MD_OVERLAY_TERMINAL_OPEN && stream && ctx->next_feature_id != UINT64_MAX)
         md_terminal_start(&ctx->terminal, &ctx->feature_ops, ++ctx->next_feature_id,
@@ -2186,6 +2389,9 @@ static void pump_client_ui(ClientCtx *ctx, MdStream *stream) {
     if (action == MD_OVERLAY_SAVE_SCREENSHOT && stream) client_save_screenshot(ctx, stream);
     if (action == MD_OVERLAY_QUIT) g_running = 0;
     if (action == MD_OVERLAY_DISCONNECT || !g_running) {
+#ifdef MD_HAVE_CLIENT_AUDIO
+        client_audio_stop(ctx, NULL, true);
+#endif
         ctx->paused = true;
         ctx->error = MD_CLIENT_ERROR_NONE;
         ctx->connection_status = "Disconnected by you";
@@ -2814,6 +3020,9 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
                       .managed_caps = launch ? launch->capabilities : 0 };
     ctx.clipboard_requested=clipboard_requested;
     ctx.requested_features=requested_features;
+#ifdef MD_HAVE_CLIENT_AUDIO
+    ctx.audio_volume = 1.f;
+#endif
     ctx.monitor_control=monitor_control;
     strcpy(ctx.requested_output,requested_output);
     /* The owner's revocation watch and each successive bridge share this
@@ -3138,7 +3347,12 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
         /* Receive next packet */
         MdPacketHeader hdr;
         uint8_t *payload = NULL;
-        int ret = md_stream_recv(stream, &hdr, &payload, 16 /* ~1 frame at 60fps */);
+        int receive_ms = 16; /* ~1 frame at 60fps */
+#ifdef MD_HAVE_CLIENT_AUDIO
+        /* Service the software audio queue more often than a video refresh. */
+        if (ctx.audio) receive_ms = 5;
+#endif
+        int ret = md_stream_recv(stream, &hdr, &payload, receive_ms);
 
         if (ret == 1) {
             render_client_overlay(&ctx, stream);
@@ -3151,6 +3365,14 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             continue;
         }
 
+#ifdef MD_HAVE_CLIENT_AUDIO
+        if (hdr.type == MD_PKT_VIDEO_FRAME) {
+            size_t slot = hdr.sequence % 64;
+            ctx.video_clock[slot].sequence = hdr.sequence;
+            ctx.video_clock[slot].stamp = ctx.incoming_sequence == hdr.sequence ? ctx.incoming_stamp : 0;
+        }
+        ctx.incoming_stamp = 0;
+#endif
         /* Handle packet by type */
         switch (hdr.type) {
         case MD_PKT_VIDEO_FRAME: {
@@ -3174,6 +3396,9 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             if (ret == 0) {
                 md_decoder_poll(decoder, on_decoded, &ctx);
             }
+#ifdef MD_HAVE_CLIENT_AUDIO
+            else ctx.video_clock[hdr.sequence % 64].stamp = 0;
+#endif
 
             int64_t dec_elapsed = now_us() - dec_start;
             ctx.total_decode_us += dec_elapsed;
@@ -3288,6 +3513,10 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
                     if ((ctx.file.direction && !(grants.features & md_feature_grant(ctx.file.direction))) ||
                         (ctx.file.source && !(grants.features & MD_FEATURE_FILES_WRITE)))
                         client_file_clear(&ctx, "File grant removed", false);
+#ifdef MD_HAVE_CLIENT_AUDIO
+                    if (!(grants.features & MD_FEATURE_AUDIO_LIVE))
+                        client_audio_stop(&ctx, NULL, false);
+#endif
                     if (!(grants.features & MD_FEATURE_SCREENSHOT) &&
                         (ctx.screenshot_op || ctx.screenshot.complete))
                         client_screenshot_abort(&ctx, "Screenshot grant removed", false);

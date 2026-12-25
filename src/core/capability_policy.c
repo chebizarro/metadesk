@@ -194,6 +194,10 @@ static bool parse_policy(json_t *root, const char *path, MdCapabilityPolicy *out
             strcpy(out->clipboard_drop, id);
         } else return false;
     }
+#ifdef _WIN32
+    if ((out->enabled & (MD_FEATURE_AUDIO_LIVE | MD_FEATURE_AUDIO_RECORD)) && !out->audio_source[0])
+        strcpy(out->audio_source, "default");
+#endif
     if (!stdio_set) out->stdio = out->enabled;
     if ((out->stdio & ~out->enabled) ||
         ((out->enabled & (MD_FEATURE_AUDIO_LIVE | MD_FEATURE_AUDIO_RECORD)) && !out->audio_source[0]))

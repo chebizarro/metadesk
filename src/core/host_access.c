@@ -245,7 +245,25 @@ bool md_host_access_wait(MdHostAccess *a, uint64_t rev) {
     pthread_mutex_unlock(&a->mu); return live;
 }
 void md_host_access_set_features(MdHostAccess *a, uint32_t features) {
+    pthread_mutex_lock(&a->mu);
     a->view.supported_features = features & MD_FEATURE_ALL;
+    pthread_mutex_unlock(&a->mu);
+}
+
+uint32_t md_host_access_features(MdHostAccess *a) {
+    pthread_mutex_lock(&a->mu);
+    uint32_t features = a->view.supported_features;
+    pthread_mutex_unlock(&a->mu);
+    return features;
+}
+
+void md_host_access_remove_features(MdHostAccess *a, uint32_t features) {
+    pthread_mutex_lock(&a->mu);
+    if (a->view.supported_features & features) {
+        a->view.supported_features &= ~features;
+        changed(a);
+    }
+    pthread_mutex_unlock(&a->mu);
 }
 
 int md_host_access_decide(MdHostAccess *a, const char *g, uint64_t rev,
