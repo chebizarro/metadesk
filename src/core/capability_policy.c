@@ -81,8 +81,44 @@ static bool contains(const char *a, const char *b) {
 #endif
 }
 
+#ifndef _WIN32
+/* Path spelling alone misses aliases (including case/normalization aliases
+ * on APFS). Compare existing ancestors by identity. A nonexistent suffix is
+ * allowed in policy: startup, not parsing, decides whether a root can arm. */
+static bool physical_contains(const char *a, const char *b) {
+    struct stat needle, st;
+    if (stat(a, &needle) != 0) return false;
+    char candidate[MD_POLICY_PATH_MAX];
+    strcpy(candidate, b);
+    char *resolved = NULL;
+    while (!(resolved = realpath(candidate, NULL))) {
+        char *slash = strrchr(candidate, '/');
+        if (!slash || slash == candidate) return false;
+        *slash = 0;
+    }
+    bool found = false;
+    for (;;) {
+        if (stat(resolved, &st) == 0 && st.st_dev == needle.st_dev && st.st_ino == needle.st_ino) {
+            found = true;
+            break;
+        }
+        char *slash = strrchr(resolved, '/');
+        if (!slash || (slash == resolved && !slash[1])) break;
+        if (slash == resolved) slash[1] = 0;
+        else *slash = 0;
+    }
+    free(resolved);
+    return found;
+}
+#endif
+
 static bool overlap(const char *a, const char *b) {
-    return contains(a, b) || contains(b, a);
+    if (contains(a, b) || contains(b, a)) return true;
+#ifdef _WIN32
+    return false;
+#else
+    return physical_contains(a, b) || physical_contains(b, a);
+#endif
 }
 
 static bool overlaps_config(const char *path) {

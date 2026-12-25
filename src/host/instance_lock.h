@@ -8,6 +8,7 @@ typedef struct {
     void *handle;
 #else
     int fd;
+    int dir_fd; /* pinned private per-user lock directory */
 #endif
 } HostInstanceLock;
 

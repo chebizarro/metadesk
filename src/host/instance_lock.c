@@ -135,7 +135,8 @@ static bool lock_acquire(HostInstanceLock *lock, bool *busy) {
     if (fd < 0 || !private_entry(fd, false)) goto done;
     if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
         lock->fd = fd;
-        fd = -1;
+        lock->dir_fd = child;
+        fd = child = -1;
     } else {
         *busy = errno == EWOULDBLOCK || errno == EAGAIN;
     }
@@ -148,7 +149,8 @@ done:
 
 void host_instance_unlock(HostInstanceLock *lock) {
     if (lock->fd >= 0) close(lock->fd);
-    lock->fd = -1;
+    if (lock->dir_fd >= 0) close(lock->dir_fd);
+    lock->fd = lock->dir_fd = -1;
 }
 #endif
 
@@ -156,7 +158,7 @@ bool host_instance_lock(HostInstanceLock *lock, bool enabled) {
 #ifdef _WIN32
     lock->handle = NULL;
 #else
-    lock->fd = -1;
+    lock->fd = lock->dir_fd = -1;
 #endif
     bool busy = false;
     if (!enabled || lock_acquire(lock, &busy)) return true;
