@@ -36,6 +36,7 @@
 #include <pthread.h>
 #include <json.h>
 #include <cjson/cJSON.h>
+#include <jansson.h>
 #include "platform.h"
 #include <go.h>
 #include <nostr-kinds.h>
@@ -1141,18 +1142,50 @@ static bool list_append_copy(NostrList *list, const char *tag,
 
 /* Both public tags and decrypted NIP-51 items use the md-jqnz raw-tag
  * policy. Wrong-arity grants stay invalid across unrelated edits. */
-#define FEATURE_RECORD_PREFIX "features_v1:"
+#define FEATURE_TAG "metadesk-features"
+#define FEATURE_WIRE_MAX 128
 static bool allowlist_item(NostrList *list, const char *name, const char *value,
                            const char *third, size_t arity) {
     if (!name || !value) return true;
-    if (!strcmp(name, "p")) {
-        if (arity != 3 && third && !strncmp(third, FEATURE_RECORD_PREFIX, sizeof(FEATURE_RECORD_PREFIX)-1))
-            third = FEATURE_RECORD_PREFIX; /* keep malformed feature records read-only */
-        return list_append_copy(list, name, value, third);
-    }
+    if (!strcmp(name, "p")) return list_append_copy(list, name, value, third);
     if (!strcmp(name, "metadesk-caps"))
         return list_append_copy(list, name, value, arity == 3 && third ? third : "");
     return true;
+}
+
+static const char *acl_string(const json_t *value) {
+    const char *s = json_string_value(value);
+    return s && strlen(s) == json_string_length(value) ? s : NULL;
+}
+
+/* A private feature record with a recognizable principal can fail closed
+ * independently of legacy policy, including on wrong type, arity or NUL.
+ * Keep an invalid sentinel so an unrelated edit cannot repair the record. */
+static bool private_acl_item(NostrList *list, cJSON *unknown, json_t *item) {
+    if (!json_is_array(item)) return false;
+    size_t arity = json_array_size(item);
+    const char *name = acl_string(json_array_get(item, 0));
+    const char *value = acl_string(json_array_get(item, 1));
+    const char *third = acl_string(json_array_get(item, 2));
+    if (name && !strcmp(name, FEATURE_TAG))
+        return !value || list_append_copy(list, name, value, arity == 3 && third ? third : "");
+
+    size_t i;
+    json_t *field;
+    json_array_foreach(item, i, field) if (!acl_string(field)) return false;
+    if (name && (!strcmp(name, "p") || !strcmp(name, "metadesk-caps")))
+        return allowlist_item(list, name, value, third, arity);
+    cJSON *copy = cJSON_CreateArray();
+    if (!copy) return false;
+    json_array_foreach(item, i, field) {
+        cJSON *text = cJSON_CreateString(json_string_value(field));
+        if (!text || !cJSON_AddItemToArray(copy, text)) {
+            cJSON_Delete(text); cJSON_Delete(copy); return false;
+        }
+    }
+    if (cJSON_AddItemToArray(unknown, copy)) return true;
+    cJSON_Delete(copy);
+    return false;
 }
 
 /* cJSON exposes NUL-terminated values, so a JSON U+0000 escape could turn
@@ -1204,39 +1237,27 @@ static bool allowlist_from_event(MdNostr *n, NostrEvent *ev, NostrList **out,
     }
     const char *content = nostr_event_get_content(ev);
     char *plain = NULL;
-    cJSON *items = NULL, *unknown = NULL;
+    json_t *items = NULL;
+    cJSON *unknown = NULL;
     if (ok && content && *content) {
         ok = strlen(content) <= MD_ALLOWLIST_MAX_CONTENT &&
             md_signer_nip44_decrypt_cancellable(n->signer, n->pk_hex, content,
                                                &plain, n->signer_cancel) == 0 && plain;
         if (ok) {
-            ok = strlen(plain) <= MD_ALLOWLIST_MAX_CONTENT && allowlist_json_strings_safe(plain);
-            if (ok) items = cJSON_ParseWithOpts(plain, NULL, true);
+            if (strlen(plain) <= MD_ALLOWLIST_MAX_CONTENT)
+                items = json_loads(plain, JSON_ALLOW_NUL, NULL);
             unknown = cJSON_CreateArray();
-            ok = cJSON_IsArray(items) && unknown;
+            ok = json_is_array(items) && unknown;
         }
-        cJSON *item;
-        cJSON_ArrayForEach(item, items) {
+        size_t i;
+        json_t *item;
+        json_array_foreach(items, i, item) {
             if (!ok) break;
-            ok = cJSON_IsArray(item);
-            cJSON *field;
-            cJSON_ArrayForEach(field, item) if (!cJSON_IsString(field)) ok = false;
-            if (!ok) break;
-            size_t arity = (size_t)cJSON_GetArraySize(item);
-            const char *name = cJSON_GetStringValue(cJSON_GetArrayItem(item, 0));
-            const char *value = cJSON_GetStringValue(cJSON_GetArrayItem(item, 1));
-            const char *third = cJSON_GetStringValue(cJSON_GetArrayItem(item, 2));
-            ok = allowlist_item(list, name, value, third, arity);
-            if (ok && (!name || (strcmp(name, "p") && strcmp(name, "metadesk-caps")))) {
-                cJSON *copy = cJSON_Duplicate(item, true);
-                if (!copy || !cJSON_AddItemToArray(unknown, copy)) {
-                    cJSON_Delete(copy); ok = false;
-                }
-            }
+            ok = private_acl_item(list, unknown, item);
         }
     }
     if (plain) { md_secure_zero(plain, strlen(plain)); free(plain); }
-    cJSON_Delete(items);
+    json_decref(items);
     if (!ok) {
         MD_LOG_W("allowlist private content unavailable/invalid; denying access");
         nostr_nip51_list_free(list);
@@ -3472,28 +3493,58 @@ static uint32_t entry_grant(const NostrList *list, const char *pk) {
     return entry_grant_checked(list, pk, &valid);
 }
 
-/* Optional private membership metadata. A legacy reader preserves the third
- * p field but entry_grant ignores it. Never append to the arity-3 scope tag. */
+static bool feature_scope_parse(const char *wire, uint32_t *features) {
+    char text[FEATURE_WIRE_MAX];
+    if (!wire || strncmp(wire, "v1:", 3) || strlen(wire) >= sizeof(text)) return false;
+    strcpy(text, wire + 3);
+    const char *names[MD_FEATURE_COUNT];
+    size_t count = 0;
+    for (char *token = text; token;) {
+        if (count == MD_FEATURE_COUNT) return false;
+        char *comma = strchr(token, ',');
+        if (comma) *comma = '\0';
+        names[count++] = token;
+        token = comma ? comma + 1 : NULL;
+    }
+    return md_features_from_strings(names, count, features) == 0;
+}
+
+static bool feature_scope_format(uint32_t features, char wire[FEATURE_WIRE_MAX]) {
+    const char *names[MD_FEATURE_COUNT];
+    int count = md_features_to_strings(features, names, MD_FEATURE_COUNT);
+    if (count <= 0) return false;
+    memcpy(wire, "v1:", 4);
+    size_t used = 3;
+    for (int i = 0; i < count; ++i) {
+        int len = snprintf(wire + used, FEATURE_WIRE_MAX - used, "%s%s", i ? "," : "", names[i]);
+        if (len < 0 || (size_t)len >= FEATURE_WIRE_MAX - used) return false;
+        used += (size_t)len;
+    }
+    return true;
+}
+
+/* Old allowlist readers ignore this separate tag and continue checking
+ * membership and the arity-3 base scope exactly as before. */
 static uint32_t entry_features(const NostrList *list, const char *pk, bool *present, bool *known) {
     *present = false;
     *known = true;
     uint32_t features = 0;
     if (!list) return 0;
+    unsigned members = 0;
     for (size_t i = 0; i < list->count; ++i) {
         NostrListEntry *e = list->entries[i];
-        if (!e || !e->tag_name || strcmp(e->tag_name, "p") || !e->value || strcmp(e->value, pk) ||
-            !e->extra || strncmp(e->extra, FEATURE_RECORD_PREFIX, sizeof(FEATURE_RECORD_PREFIX) - 1))
-            continue;
-        if (*present) { *known = false; return 0; }
+        if (!e || !e->tag_name || !e->value || strcmp(e->value, pk)) continue;
+        if (!strcmp(e->tag_name, "p")) ++members;
+        if (strcmp(e->tag_name, FEATURE_TAG)) continue;
+        if (*present || !feature_scope_parse(e->extra, &features)) {
+            *present = true; *known = false; return 0;
+        }
         *present = true;
-        const char *json = e->extra + sizeof(FEATURE_RECORD_PREFIX) - 1;
-        cJSON *root = strlen(json) <= 256 && md_session_json_strings_safe(json) ?
-            cJSON_ParseWithOpts(json, NULL, true) : NULL;
-        *known = cJSON_IsObject(root) && cJSON_GetArraySize(root) == 1 &&
-            !md_features_read(root, &features) && features != 0;
-        cJSON_Delete(root);
-        if (!*known) return 0;
     }
+    /* Orphaned records confer no rights; a known-vocabulary editor may
+     * explicitly remove or replace one without inheriting its old mask. */
+    if (!members) return 0;
+    if (*present && members != 1) { *known = false; return 0; }
     return features;
 }
 
@@ -3618,17 +3669,8 @@ static int allowlist_edit(MdNostr *n, const char *pk, const char *caps, bool add
     if (add && caps && md_nostr_parse_caps(caps, &parsed)) return -1;
     char wire[64];
     snprintf(wire, sizeof(wire), "v1:%s", cap_names[parsed]);
-    char feature_wire[sizeof(FEATURE_RECORD_PREFIX) + 256] = "";
-    if (features) {
-        cJSON *root = cJSON_CreateObject();
-        char *json = vocabulary && root && !md_features_write(root, features) ?
-            cJSON_PrintUnformatted(root) : NULL;
-        cJSON_Delete(root);
-        if (!json) return -1;
-        int len = snprintf(feature_wire, sizeof(feature_wire), "%s%s", FEATURE_RECORD_PREFIX, json);
-        free(json);
-        if (len < 0 || (size_t)len >= sizeof(feature_wire)) return -1;
-    }
+    char feature_wire[FEATURE_WIRE_MAX];
+    if (features && (!vocabulary || !feature_scope_format(features, feature_wire))) return -1;
     int ret = -1;
     NostrList *candidate = NULL;
     cJSON *private_items = NULL;
@@ -3698,7 +3740,7 @@ static int allowlist_edit(MdNostr *n, const char *pk, const char *caps, bool add
             same = e->extra && !strcmp(e->extra, wire);
         }
     }
-    if (!migrate && ((!add && !members && !scopes) || (add && members &&
+    if (!migrate && ((!add && !members && !scopes && !present) || (add && members &&
         (!caps || (members == 1 && scopes == 1 && same && old_features == features))))) {
         /* No EVENT is needed, but a Remember claim still completes against
          * this exact already-winning policy. */
@@ -3718,9 +3760,18 @@ static int allowlist_edit(MdNostr *n, const char *pk, const char *caps, bool add
     if (built && !migrate && n->allowlist) for (size_t i = 0; i < n->allowlist->count; i++) {
         NostrListEntry *e = n->allowlist->entries[i];
         if (!e || !e->tag_name || !e->value) continue;
-        if ((!strcmp(e->tag_name, "p") || !strcmp(e->tag_name, "metadesk-caps")) &&
-            !strcmp(e->value, pk)) continue;
+        if ((!strcmp(e->tag_name, "p") || !strcmp(e->tag_name, "metadesk-caps") ||
+             !strcmp(e->tag_name, FEATURE_TAG)) && !strcmp(e->value, pk)) continue;
         if (!list_append_copy(candidate, e->tag_name, e->value, e->extra)) {
+            built = false; break;
+        }
+    }
+    /* Migration refuses members with feature records above. Preserve any
+     * orphaned records without adding membership or discarding their locks. */
+    if (built && migrate && n->allowlist) for (size_t i = 0; i < n->allowlist->count; ++i) {
+        NostrListEntry *e = n->allowlist->entries[i];
+        if (e && e->tag_name && e->value && !strcmp(e->tag_name, FEATURE_TAG) &&
+            !list_append_copy(candidate, e->tag_name, e->value, e->extra)) {
             built = false; break;
         }
     }
@@ -3729,8 +3780,9 @@ static int allowlist_edit(MdNostr *n, const char *pk, const char *caps, bool add
         built = list_append_copy(candidate, "p", confirmed[i].pubkey_hex, NULL) &&
                 list_append_copy(candidate, "metadesk-caps", confirmed[i].pubkey_hex, wire);
     }
-    if (built && !migrate && add) built = list_append_copy(candidate, "p", pk, features ? feature_wire : NULL) &&
-                             list_append_copy(candidate, "metadesk-caps", pk, wire);
+    if (built && !migrate && add) built = list_append_copy(candidate, "p", pk, NULL) &&
+                             list_append_copy(candidate, "metadesk-caps", pk, wire) &&
+                             (!features || list_append_copy(candidate, FEATURE_TAG, pk, feature_wire));
     uint64_t version = n->acl_version;
     int64_t created = (int64_t)time(NULL);
     /* Successive local edits within a second must actually replace the base,

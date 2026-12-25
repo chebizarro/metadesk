@@ -1780,27 +1780,71 @@ static void test_acl_private(const char **urls, const char *a, const char *b) {
         MD_CHECK(md_nostr_granted_capabilities(s.bridge, a, UINT32_MAX) == 0);
         MD_CHECK(md_nostr_allowlist_snapshot(s.bridge, &snapshot, &count) == -1);
     }
-    /* Old allowlist_item preserved p[2], and old entry_grant read only
-     * membership plus the exact arity-3 v1 scope. Pin the base grant here. */
-    char feature_record[512];
+    /* The base reader recognizes only p/metadesk-caps, even when a
+     * feature record is present for the same principal. */
+    char feature_record[768];
     snprintf(feature_record, sizeof(feature_record),
-        "[[\"p\",\"%s\",\"features_v1:{\\\"features_v1\\\":[\\\"screenshot\\\"]}\"],"
-        "[\"metadesk-caps\",\"%s\",\"v1:video\"]]", a, a);
+        "[[\"p\",\"%s\"],[\"metadesk-caps\",\"%s\",\"v1:video\"],"
+        "[\"metadesk-features\",\"%s\",\"v1:screenshot,shell\"]]", a, a, a);
     char *feature_event = acl_plain_event(&s, time(NULL) + 39, feature_record);
     acl_deliver(&s, 0, feature_event); free(feature_event);
     MD_CHECK(md_nostr_granted_capabilities(s.bridge, a, UINT32_MAX) == MD_CAP_VIDEO);
     uint64_t version;
     MD_CHECK(!md_nostr_allowlist_snapshot_version(s.bridge, &snapshot, &count, &version) && count == 1);
-    MD_CHECK(snapshot && snapshot[0].features == MD_FEATURE_SCREENSHOT && !snapshot[0].feature_locked);
+    MD_CHECK(snapshot && snapshot[0].features == (MD_FEATURE_SCREENSHOT | MD_FEATURE_SHELL) && !snapshot[0].feature_locked);
     free(snapshot);
     MD_CHECK(!md_nostr_allowlist_feature_editable(s.bridge, a, false));
     MD_CHECK(md_nostr_allowlist_feature_editable(s.bridge, a, true));
     MD_CHECK(md_nostr_allowlist_edit_version(s.bridge, a, "video,agent", version) == -3);
     MD_CHECK(md_nostr_allowlist_add_committed(s.bridge, a, "video", NULL, NULL) == -3);
 
+    const char *malformed[] = {
+        "\"v1:screenshot,screenshot\"]",
+        "\"v1:shell,screenshot\"]",
+        "\"v1:screenshot,\"]",
+        "\"v1:\"]",
+        "\"v2:screenshot\"]",
+        "\"v1:future\"]",
+        "\"v1:screenshot\",\"extra\"]",
+        "null]",
+        "\"v1:screenshot\"],[\"metadesk-features\",\"@A\",\"v1:shell\"]",
+        "\"v1:screenshot\\u0000junk\"]"
+    };
+    for (size_t i = 0; i < sizeof(malformed) / sizeof(*malformed); ++i) {
+        snprintf(feature_record, sizeof(feature_record),
+            "[[\"p\",\"%s\"],[\"metadesk-caps\",\"%s\",\"v1:video\"],"
+            "[\"metadesk-features\",\"%s\",%s]", a, a, a, malformed[i]);
+        char *marker = strstr(feature_record, "@A");
+        if (marker) snprintf(marker, sizeof(feature_record) - (size_t)(marker - feature_record),
+                             "%s\",\"v1:shell\"]]", a);
+        char *bad = acl_plain_event(&s, time(NULL) + 40 + (int64_t)i, feature_record);
+        acl_deliver(&s, 0, bad); free(bad);
+        MD_CHECK(md_nostr_granted_capabilities(s.bridge, a, UINT32_MAX) == MD_CAP_VIDEO);
+        MD_CHECK(!md_nostr_allowlist_snapshot_version(s.bridge, &snapshot, &count, &version) && count == 1);
+        MD_CHECK(snapshot && !snapshot[0].features && snapshot[0].feature_locked);
+        free(snapshot);
+        MD_CHECK(md_nostr_allowlist_set_features(s.bridge, a, "video", 0, true, version) == -3);
+    }
+
+    /* A write to another principal must retain the invalid feature record.
+     * Decode the replacement from its actual published private content. */
+    acl_mode("accept");
+    MD_CHECK(md_nostr_allowlist_add(s.bridge, b, "agent") == 0);
+    acl_control("{\"op\":\"published\"}");
+    cJSON *unrelated = cJSON_Parse(acl_reply);
+    const char *cipher = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(unrelated, "content"));
+    char *private = NULL;
+    MD_CHECK(cipher && !md_signer_nip44_decrypt(s.direct, md_nostr_get_npub(s.bridge), cipher, &private));
+    char *after_write = acl_plain_event(&s, time(NULL) + 60, private);
+    acl_deliver(&s, 0, after_write);
+    free(after_write); free(private); cJSON_Delete(unrelated);
+    MD_CHECK(md_nostr_granted_capabilities(s.bridge, a, UINT32_MAX) == MD_CAP_VIDEO);
+    MD_CHECK(md_nostr_granted_capabilities(s.bridge, b, UINT32_MAX) == MD_CAP_AGENT);
+    MD_CHECK(!md_nostr_allowlist_feature_editable(s.bridge, a, true));
+
     char escaped[512];
     snprintf(escaped, sizeof(escaped), "[[\"p\",\"%s\"],[\"metadesk-caps\",\"%s\",\"v1:video\"],[\"x\",\"\\\\u0000\"]]", a, a);
-    char *literal = acl_plain_event(&s, time(NULL) + 40, escaped);
+    char *literal = acl_plain_event(&s, time(NULL) + 70, escaped);
     acl_deliver(&s, 0, literal); free(literal);
     MD_CHECK(md_nostr_granted_capabilities(s.bridge, a, UINT32_MAX) == MD_CAP_VIDEO);
     MD_CHECK(!md_nostr_allowlist_snapshot_version(s.bridge, &snapshot, &count, &version) && count == 1);
@@ -1810,6 +1854,32 @@ static void test_acl_private(const char **urls, const char *a, const char *b) {
     MD_CHECK(!md_nostr_allowlist_snapshot_version(s.bridge, &snapshot, &count, &version) && count == 1);
     MD_CHECK(snapshot && snapshot[0].features == MD_FEATURE_FILES_READ);
     free(snapshot);
+    acl_control("{\"op\":\"published\"}");
+    acl_reply[strcspn(acl_reply, "\n")] = '\0';
+    NostrEvent *written = nostr_event_new();
+    MD_CHECK(nostr_event_deserialize(written, acl_reply) == 0);
+    MD_CHECK(nostr_tags_size(nostr_event_get_tags(written)) == 1); /* only d is public */
+    char *decoded = NULL;
+    MD_CHECK(md_signer_nip44_decrypt(s.direct, md_nostr_get_npub(s.bridge),
+                                    nostr_event_get_content(written), &decoded) == 0);
+    cJSON *records = cJSON_Parse(decoded);
+    MD_CHECK(cJSON_IsArray(records));
+    bool saw_member = false, saw_features = false;
+    cJSON *record;
+    cJSON_ArrayForEach(record, records) {
+        const char *name = cJSON_GetStringValue(cJSON_GetArrayItem(record, 0));
+        if (name && !strcmp(name, "p")) {
+            saw_member = true;
+            MD_CHECK(cJSON_GetArraySize(record) == 2);
+        }
+        if (name && !strcmp(name, "metadesk-features")) {
+            saw_features = true;
+            const char *scope = cJSON_GetStringValue(cJSON_GetArrayItem(record, 2));
+            MD_CHECK(cJSON_GetArraySize(record) == 3 && scope && !strcmp(scope, "v1:files-read"));
+        }
+    }
+    MD_CHECK(saw_member && saw_features);
+    cJSON_Delete(records); free(decoded); nostr_event_free(written);
     MD_CHECK(md_nostr_allowlist_set_features(s.bridge, a, "video", 0, true, version) == 0);
     MD_CHECK(md_nostr_allowlist_feature_editable(s.bridge, a, false));
     acl_finish(&s);

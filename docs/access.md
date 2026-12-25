@@ -85,20 +85,27 @@ privileges. No numeric masks or implicit capability dependencies are accepted.
 
 Feature rights are not base capabilities. The canonical feature vocabulary is
 `screenshot`, `audio-live`, `audio-record`, `files-read`, `files-write`, `shell`.
-A private membership can carry a third string containing the feature record:
+Feature rights are an optional separate private tag; the third field of a
+`p` tag remains a relay hint, never a grant:
 
 ```json
 [
-  ["p", "<64 lowercase hex client pubkey>", "features_v1:{\"features_v1\":[\"screenshot\"]}"],
-  ["metadesk-caps", "<same pubkey>", "v1:video"]
+  ["p", "<64 lowercase hex client pubkey>"],
+  ["metadesk-caps", "<same pubkey>", "v1:video"],
+  ["metadesk-features", "<same pubkey>", "v1:screenshot,shell"]
 ]
 ```
 
-Old hosts ignore the membership metadata when reading base grants. An old host
-that replaces that principal's membership can drop the feature record; use an
-updated host to edit feature-bearing policy. Updated hosts refuse remembered
-edits by Managers that don't recognize and echo the host's vocabulary. The
-base-only v1 document and wire grant formats are unchanged.
+The feature tag has exactly three strings and uses the canonical comma list in
+the order above. Duplicate, malformed, or unrecognized feature records lock
+that principal's feature grant read-only at zero without changing base rights.
+Old readers ignore well-formed `metadesk-features` tags and still check the
+legacy base scope. Only updated readers isolate malformed records with fields
+that would fail the old private-list decoder itself, such as non-string fields.
+An old writer may drop the feature tag, or carry it forward as opaque data
+without updating it. Use an updated host to edit or remove feature-bearing
+policy before letting a legacy host write it. Updated hosts refuse edits by
+Managers that don't recognize and echo the host's vocabulary.
 
 A host offers feature grants only when configured with
 `--capability-policy ABSOLUTE_PATH`. The policy is read once before startup
