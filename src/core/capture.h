@@ -80,6 +80,10 @@ typedef enum {
     MD_CAPTURE_CROP_OOM,
 } MdCaptureCropResult;
 
+/* Check region geometry and output limits without accessing pixels. */
+MdCaptureCropResult md_capture_crop_bounds(const MdFrame *frame,
+    const MdCaptureRegion *region);
+
 /* NULL region selects the full frame. On success *rgb owns a tightly packed
  * RGB8 crop (free with free()); on failure *rgb is unchanged. */
 MdCaptureCropResult md_capture_crop_checked(const MdFrame *frame,
@@ -117,6 +121,9 @@ typedef struct {
      * GPU before the staging copy, Linux (PipeWire) on the CPU in get_frame
      * (md_capture_scale_frame: xdpw/mutter offer one fixed stream size). */
     uint32_t max_width, max_height;
+#ifdef __APPLE__
+    const struct MdSckAudioSource *sck_audio;
+#endif
 } MdCaptureConfig;
 
 /* Bounds of the captured output in the platform's global desktop space

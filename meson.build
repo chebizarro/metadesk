@@ -974,6 +974,12 @@ endif
 host_includes = [core_inc]
 host_c_args = []
 host_deps = [dep_metadesk] + dep_oh_fetch
+vterm_dep = dependency('vterm', version : '>=0.3.3', required : get_option('shell'))
+if vterm_dep.found()
+  host_sources += files('src/host/host_pty.c')
+  host_deps += vterm_dep
+  host_c_args += '-DHAVE_HOST_PTY'
+endif
 dep_png = dependency('libpng', required : get_option('screenshot'))
 screenshot_host_sources = []
 screenshot_host_args = []
@@ -1026,11 +1032,11 @@ if audio_found
     audio_args += ['-DMD_AUDIO_HAVE_SPEEX']
   endif
   if host_os == 'windows'
-    audio_sources += files('src/host/audio_wasapi.cpp')
+    host_sources += files('src/host/audio_wasapi.cpp', 'src/host/audio_wasapi_host.c')
     wasapi_deps = [cc.find_library('ole32'), cc.find_library('uuid'),
       cc.find_library('ksuser'), cc.find_library('wtsapi32'), cc.find_library('user32')]
-    audio_deps += wasapi_deps
-    audio_args += ['-DMD_HAVE_WASAPI']
+    host_deps += wasapi_deps
+    host_c_args += '-DMD_HAVE_WASAPI'
     test_wasapi = executable('test_audio_wasapi',
       files('tests/test_audio_wasapi.cpp', 'src/host/audio_wasapi.cpp'),
       include_directories : include_directories('src/host'), dependencies : wasapi_deps)
@@ -1039,6 +1045,17 @@ if audio_found
   host_sources += audio_sources
   host_deps += audio_deps
   host_c_args += audio_args
+
+  if host_os == 'linux'
+    # The audio adapter is optional; the Linux video HAL independently
+    # requires PipeWire.
+    dep_audio_pipewire = dependency('libpipewire-0.3', version : '>=0.3.65', required : false)
+    if dep_audio_pipewire.found()
+      host_sources += files('src/host/audio_pipewire.c')
+      host_deps += dep_audio_pipewire
+      host_c_args += '-DMD_HAVE_AUDIO_PIPEWIRE'
+    endif
+  endif
 
   audio_inc = [core_inc, include_directories('src/host')]
   audio_benchmark = executable('bench_audio_resampler',
@@ -1124,7 +1141,25 @@ endif
 
 # ── metadesk-client (human video client) ────────────────────────────────────
 if enable_client
+  file_action_deps = []
+  if host_os == 'darwin'
+    file_picker = 'src/client/file_picker_macos.m'
+    file_action_deps += dependency('appleframeworks', modules : ['AppKit'])
+  elif host_os == 'linux'
+    file_picker = 'src/client/file_picker_linux.c'
+    file_action_deps += dep_desktop_gio
+  else
+    file_picker = 'src/client/file_picker_windows.c'
+    file_action_deps += [
+      cc.find_library('ole32'),
+      cc.find_library('advapi32'),
+      cc.find_library('uuid'),
+    ]
+  endif
   client_sources = files(
+    'src/client/file_actions.c',
+    'src/client/file_picker.c',
+    file_picker,
     'src/client/main.c',
     'src/client/viewer_input.c',
     'src/client/viewer_screenshot.c',
@@ -1134,7 +1169,7 @@ if enable_client
   )
   metadesk_client = executable('metadesk-client', client_sources,
     include_directories : [core_inc],
-    dependencies : [dep_metadesk, dep_sdl2, dep_imgui],
+    dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps,
     install : true,
     install_rpath : _product_exe_rpath,
   )
@@ -1155,6 +1190,14 @@ if host_os == 'linux' or host_os == 'darwin'
     args : startup_args, timeout : 120)
 endif
 
+if enable_client
+  test_file_actions = executable('test_file_actions',
+    files('tests/test_file_actions.c', 'src/client/file_actions.c', 'src/client/file_picker.c'),
+    include_directories : include_directories('src/client'),
+    dependencies : file_action_deps, c_args : ['-DMD_FILE_ACTIONS_TEST'])
+  test('client staged save', test_file_actions)
+endif
+
 # Renderer selection plan: probed drivers skipped, GLES2 then software (md-rnc).
 if enable_client
   test_render_select = executable('test_render_select',
@@ -1172,10 +1215,11 @@ if enable_client
   endif
   test_client_session = executable('test_client_session',
     files('tests/test_client_session.c', 'src/client/viewer_input.c', 'src/client/rates.c',
-          'src/client/viewer_screenshot.c',
+          'src/client/viewer_screenshot.c', 'src/client/file_actions.c',
+          'src/client/file_picker.c', file_picker,
           'src/client/render.c', 'src/client/ui.cpp'),
     include_directories : [core_inc, include_directories('src/client')],
-    dependencies : [dep_metadesk, dep_sdl2, dep_imgui])
+    dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps)
   test('client session refusal', test_client_session)
 endif
 
@@ -1391,12 +1435,20 @@ test_capture_owner = executable('test_capture_owner',
 test('capture owner generations and idle cache', test_capture_owner)
 
 if audio_found
-  test_host_audio = executable('test_host_audio', audio_sources + host_files_sources +
+  audio_native_test_sources = []
+  audio_native_test_deps = []
+  audio_native_test_args = []
+  if host_os == 'linux' and dep_audio_pipewire.found()
+    audio_native_test_sources = files('src/host/audio_pipewire.c')
+    audio_native_test_deps = [dep_audio_pipewire]
+    audio_native_test_args = ['-DMD_HAVE_AUDIO_PIPEWIRE']
+  endif
+  test_host_audio = executable('test_host_audio', audio_sources + host_files_sources + audio_native_test_sources +
     files('tests/test_host_audio.c', 'src/host/capture_owner.c', 'src/host/host_services.c',
           'src/core/capture.c', 'src/core/md_time.c'),
     include_directories : audio_inc,
-    c_args : audio_args + ['-UMD_HAVE_PORTAL_INPUT', '-DMD_AUDIO_TEST'],
-    dependencies : audio_deps + [dep_metadesk, dep_threads, dependency('openssl'), dep_cjson])
+    c_args : audio_args + audio_native_test_args + ['-UMD_HAVE_PORTAL_INPUT', '-DMD_AUDIO_TEST'],
+    dependencies : audio_deps + audio_native_test_deps + [dep_metadesk, dep_threads, dependency('openssl'), dep_cjson])
   test('host audio PCM, Opus and clip service', test_host_audio)
 endif
 
@@ -1410,7 +1462,7 @@ if dep_png.found()
   )
   test('checked crop and bounded screenshot PNG', test_screenshot)
   test_mcp_screenshot = executable('test_mcp_screenshot',
-    files('tests/test_mcp_screenshot.c') + screenshot_fixture_sources,
+    files('tests/test_mcp_screenshot.c', 'src/host/mcp_capture.c') + screenshot_fixture_sources,
     include_directories : [core_inc, include_directories('src/host')],
     c_args : ['-UMD_HAVE_PORTAL_INPUT'],
     dependencies : [dep_metadesk, dep_png])
@@ -1495,6 +1547,16 @@ test_mcp_context = executable('test_mcp_context',
   dependencies : [dep_metadesk],
 )
 test('MCP contextual dispatch', test_mcp_context, timeout : 15)
+
+if vterm_dep.found() and host_machine.system() != 'windows'
+  test_host_pty = executable('test_host_pty',
+    files('tests/test_host_pty.c', 'src/host/host_pty.c', 'src/host/host_services.c',
+          'src/host/capture_owner.c', 'src/host/instance_lock.c') + host_files_sources,
+    include_directories : include_directories('src/host'),
+    dependencies : [dep_metadesk, vterm_dep],
+  )
+  test('host PTY service', test_host_pty, timeout : 15)
+endif
 
 # ── Tools ────────────────────────────────────────────────────────────────────
 # Diagnostic utilities (capture_frame, atspi_dump are useful for manual backend
@@ -1768,7 +1830,8 @@ if host_os == 'darwin'
     files('tests/test_capture_sck.m'),
     dependencies : [dep_metadesk] + core_private_deps,
   )
-  test('ScreenCaptureKit system stop', test_capture_sck, timeout : 30)
+  test('ScreenCaptureKit PCM and lifecycle', test_capture_sck, timeout : 30)
+  test('ScreenCaptureKit live audio (TCC preflight)', test_capture_sck, args : ['--live'], timeout : 30)
   test_axui_hit = executable('test_axui_hit', files('tests/test_axui_hit.m'),
     dependencies : [dep_metadesk] + core_private_deps)
   test('AX native hit adapter', test_axui_hit)
@@ -1844,6 +1907,9 @@ test('private session log relay publishing', find_program('python3'),
   args : [files('tests/nostr_acl_fixture.py'), test_session_log],
   env : nostr_test_env, timeout : 20,
 )
+
+test('installed screenshot probe', find_program('python3', 'python'),
+  args : ['-B', files('packaging/test-smoke-screenshot.py')])
 
 test('Windows MSI packaging authoring', find_program('python3', 'python'),
   args : ['-B', files('packaging/windows/test-packaging.py')])
@@ -1949,3 +2015,6 @@ if enable_nip5f and (host_os == 'linux' or host_os == 'darwin')
     args : [files('tests/test_managed_mode.py'), metadesk_host, access_signer_fixture, test_host_lifecycle],
     timeout : 60)
 endif
+
+test('PipeWire sink capture state machine', executable('test_audio_pipewire_state',
+  'tests/test_audio_pipewire_state.c', include_directories : include_directories('src/host')))

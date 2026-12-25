@@ -204,7 +204,7 @@ def run_contracts(host, crypto, root, env, relay, migration_only=False):
         assert set(access("list").stdout.splitlines()) == {CLIENT_PK + "\tvideo,agent", HOST_PK + "\tnone"}
         with relay.lock:
             private_event = max(relay.events.values(), key=lambda e: e["created_at"])
-        assert private_event["tags"] == [["d", "metadesk-allowlist"]]
+        assert private_event["tags"] == [["d", "metadesk-allowlist"], ["metadesk-acl", "features-v1"]]
         assert CLIENT_PK not in private_event["content"] and "v1:" not in private_event["content"]
         # Mixed policy never silently unions public and private authorization.
         policy([["p", HOST_PK]], [["p", CLIENT_PK], ["metadesk-caps", CLIENT_PK, "v1:agent"]])

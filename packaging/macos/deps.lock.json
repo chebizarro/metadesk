@@ -16,6 +16,14 @@
     "sha256": "5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165"
   },
   {
+    "name": "libpng",
+    "version": "1.6.59",
+    "type": "archive",
+    "url": "https://codeload.github.com/pnggroup/libpng/tar.gz/cd952f49f95bb27154ae77dbb103032d95f6e580",
+    "archive": "libpng.tar.gz",
+    "sha256": "ef1bccad2b2a58eb3c09e06ffe3b72b8604abda8b5011e4c4bb5391989040f26"
+  },
+  {
     "name": "libyuv",
     "type": "git",
     "url": "https://chromium.googlesource.com/libyuv/libyuv",

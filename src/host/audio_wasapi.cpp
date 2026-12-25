@@ -265,7 +265,7 @@ static HRESULT run(AudioWasapi &s) {
     pump_messages();
     if (SUCCEEDED(hr) && WaitForSingleObject(notice->lost, 0) == WAIT_OBJECT_0)
         hr = AUDCLNT_E_DEVICE_INVALIDATED;
-    if (SUCCEEDED(hr) && s.sink.arm(s.sink.data)) {
+    if (SUCCEEDED(hr) && s.sink.arm(s.sink.data, &s)) {
         s.armed = true;
         SetEvent(s.ready.h);
         hr = capture_loop(s, device.p, notice->lost);

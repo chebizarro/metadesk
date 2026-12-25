@@ -10,7 +10,7 @@ extern "C" {
 typedef struct AudioWasapi AudioWasapi;
 typedef struct {
     void *data;
-    bool (*arm)(void *);
+    bool (*arm)(void *, AudioWasapi *);
     bool (*demand)(void *);
     bool (*push)(void *, const HostAudioPcm *);
     void (*lost)(void *);
@@ -22,7 +22,12 @@ AudioWasapi *audio_wasapi_start(const char *endpoint, AudioWasapiSink);
 void audio_wasapi_wake(AudioWasapi *);
 void audio_wasapi_stop(AudioWasapi *);
 
-#ifdef __cplusplus
+#ifndef __cplusplus
+#include "host_services.h"
+
+/* Startup only, once a local indicator is available. */
+bool host_audio_wasapi_start(HostServices *);
+#else
 }
 
 /* Shared by the capture worker and injected-packet tests. */

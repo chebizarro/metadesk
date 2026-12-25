@@ -96,16 +96,21 @@ Feature rights are an optional separate private tag; the third field of a
 ]
 ```
 
-The feature tag has exactly three strings and uses the canonical comma list in
-the order above. Duplicate, malformed, or unrecognized feature records lock
+Feature records are honored only when the winning event has the exact public
+writer marker `["metadesk-acl", "features-v1"]`. The feature tag has exactly
+three strings and uses the canonical comma list in the order above. Duplicate,
+malformed, or unrecognized feature records in a marked event lock
 that principal's feature grant read-only at zero without changing base rights.
 Old readers ignore well-formed `metadesk-features` tags and still check the
 legacy base scope. Only updated readers isolate malformed records with fields
 that would fail the old private-list decoder itself, such as non-string fields.
-An old writer may drop the feature tag, or carry it forward as opaque data
-without updating it. Use an updated host to edit or remove feature-bearing
-policy before letting a legacy host write it. Updated hosts refuse edits by
-Managers that don't recognize and echo the host's vocabulary.
+Old readers ignore the public marker. When an older host writes an unmarked
+event, updated hosts keep base rights but suspend all feature grants. They
+discard even malformed feature records and never carry them into a replacement.
+This prevents an old host from reviving a stale feature grant by removing and
+re-adding a member. Re-grant features explicitly from an updated host. Updated
+hosts refuse edits by Managers that don't recognize and echo the host's
+vocabulary.
 
 A host offers feature grants only when configured with
 `--capability-policy ABSOLUTE_PATH`. The policy is read once before startup
@@ -149,9 +154,10 @@ Metadesk's rules are fixed:
   is an invalid grant for its principal, so that principal gets zero. The record
   is kept rather than dropped, so a valid duplicate cannot override it.
 - **Other public tags.** No other tag affects access, and edits do not republish
-  them. Unknown private arrays of strings are preserved inside content only. Edits publish only the public `d` tag, with `p` and `metadesk-caps`
-  encrypted in content. This keeps event-level
-  tags from a stale event, such as NIP-40 `expiration` or NIP-70 `-`, out of
+  them. Unknown private arrays of strings are preserved inside content only.
+  Edits publish only the public `d` tag and the feature-writer marker, with
+  membership and grants encrypted in content. This keeps event-level tags
+  from a stale event, such as NIP-40 `expiration` or NIP-70 `-`, out of
   the replacement. Older metadesk builds carried forward `e`, `t`, `word`, `a`
   and `r` tags.
 

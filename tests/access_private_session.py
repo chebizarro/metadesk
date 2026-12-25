@@ -70,7 +70,7 @@ def main():
             assert listed.stdout.strip() == CLIENT_PK + ("\tvideo,clipboard" if clipboard_native else "\tvideo,monitor" if live_monitor else "\tvideo"), listed.stdout
             with relay.lock:
                 policy = next(e for e in relay.events.values() if e["kind"] == 30000)
-                assert policy["tags"] == [["d", "metadesk-allowlist"]] and policy["content"]
+                assert policy["tags"] == [["d", "metadesk-allowlist"], ["metadesk-acl", "features-v1"]] and policy["content"]
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
                 port = str(sock.getsockname()[1])

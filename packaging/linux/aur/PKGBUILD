@@ -12,7 +12,7 @@ provides=('metadesk')
 conflicts=('metadesk')
 depends=('bzip2' 'ffmpeg' 'sdl2' 'pipewire' 'at-spi2-core' 'glib2' 'libsecret' 'systemd-libs'
          'dbus' 'libxcb>=1.15' 'libxau' 'util-linux-libs' 'curl' 'libwebsockets' 'openssl' 'libsecp256k1'
-         'jansson' 'cjson' 'libb2' 'libyuv')
+         'jansson' 'cjson' 'libb2' 'libyuv' 'libpng')
 # Match the signed archive selected for this release. Never ship a Manager
 # ELF without its runtime dependency list (or add GUI deps to a CLI tree).
 _with_manager=false

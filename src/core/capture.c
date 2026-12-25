@@ -14,6 +14,22 @@
 #include <stdlib.h>
 #include <string.h>
 
+MdCaptureCropResult md_capture_crop_bounds(const MdFrame *frame,
+    const MdCaptureRegion *region) {
+    if (!frame || !region) return MD_CAPTURE_CROP_INVALID;
+    MdCaptureRegion r = *region;
+    if (r.x < 0 || r.y < 0 || r.width <= 0 || r.height <= 0 ||
+        r.x >= frame->width || r.y >= frame->height ||
+        r.width > frame->width - r.x || r.height > frame->height - r.y)
+        return MD_CAPTURE_CROP_INVALID;
+    if (r.width > MD_CAPTURE_CROP_MAX_DIMENSION ||
+        r.height > MD_CAPTURE_CROP_MAX_DIMENSION ||
+        r.width * r.height > MD_CAPTURE_CROP_MAX_PIXELS)
+        return MD_CAPTURE_CROP_TOO_LARGE;
+
+    return MD_CAPTURE_CROP_OK;
+}
+
 MdCaptureCropResult md_capture_crop_checked(const MdFrame *frame,
     const MdCaptureRegion *region, uint8_t **rgb) {
     if (!frame || !rgb || !frame->width || !frame->height)
@@ -41,14 +57,8 @@ MdCaptureCropResult md_capture_crop_checked(const MdFrame *frame,
 
     MdCaptureRegion r = region ? *region :
         (MdCaptureRegion){0, 0, frame->width, frame->height};
-    if (r.x < 0 || r.y < 0 || r.width <= 0 || r.height <= 0 ||
-        r.x >= frame->width || r.y >= frame->height ||
-        r.width > frame->width - r.x || r.height > frame->height - r.y)
-        return MD_CAPTURE_CROP_INVALID;
-    if (r.width > MD_CAPTURE_CROP_MAX_DIMENSION ||
-        r.height > MD_CAPTURE_CROP_MAX_DIMENSION ||
-        r.width * r.height > MD_CAPTURE_CROP_MAX_PIXELS)
-        return MD_CAPTURE_CROP_TOO_LARGE;
+    MdCaptureCropResult bounds = md_capture_crop_bounds(frame, &r);
+    if (bounds != MD_CAPTURE_CROP_OK) return bounds;
 
     size_t width = (size_t)r.width, height = (size_t)r.height;
     uint8_t *out = malloc(width * height * 3);

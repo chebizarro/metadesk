@@ -23,6 +23,7 @@ static void *capture_pump(void *userdata) {
         pthread_mutex_unlock(&capture->mu);
         uint64_t next = md_monotonic_ns() + MCP_CAPTURE_INTERVAL_MS * 1000000ULL;
         HostCaptureFrame frame;
+        /* This worker also completes pending crops before releasing native pixels. */
         int rc = host_capture_owner_acquire(capture->owner, MCP_CAPTURE_INTERVAL_MS, &frame);
         if (rc != 0 && rc != MD_CAPTURE_IDLE) {
             failed = true;
@@ -57,7 +58,11 @@ stop:
 
 int host_mcp_capture_arm(HostMcpCapture *capture, HostCaptureOwner **owned, bool capture_allowed,
                          uint32_t features, const MdCaptureConfig *config) {
-    if (!capture_allowed || !(features & MD_FEATURE_SCREENSHOT)) return 0;
+    bool requested = features & MD_FEATURE_SCREENSHOT;
+#ifdef __APPLE__
+    requested |= config->sck_audio != NULL;
+#endif
+    if (!capture_allowed || !requested) return 0;
 
     MdCaptureConfig cfg = *config;
     cfg.target_fps = MCP_CAPTURE_FPS;
