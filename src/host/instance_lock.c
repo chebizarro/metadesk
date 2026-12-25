@@ -28,12 +28,12 @@ static bool private_file(HANDLE file, PSID user) {
     return ok;
 }
 
-static bool lock_acquire(HostInstanceLock *lock, bool *busy) {
+static bool lock_acquire(HostInstanceLock *lock, bool *busy, bool recovery) {
     wchar_t path[32768], suffix[64];
     DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", path, 32768);
     if (len < 3 || len > 32680 || path[1] != L':' || path[2] != L'\\') return false;
     DWORD session;
-    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) return false;
+    if (!recovery && !ProcessIdToSessionId(GetCurrentProcessId(), &session)) return false;
 
     HANDLE token;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
@@ -57,10 +57,18 @@ static bool lock_acquire(HostInstanceLock *lock, bool *busy) {
 
     wcscat(path, L"\\metadesk");
     if (CreateDirectoryW(path, &sa) || GetLastError() == ERROR_ALREADY_EXISTS) {
+        HANDLE dir = INVALID_HANDLE_VALUE;
+        if (recovery) {
+            dir = CreateFileW(path, FILE_READ_ATTRIBUTES | READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        }
         DWORD attrs = GetFileAttributesW(path);
         if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) &&
-            !(attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
-            swprintf(suffix, 64, L"\\host-%lu.lock", (unsigned long)session);
+            !(attrs & FILE_ATTRIBUTE_REPARSE_POINT) &&
+            (!recovery || (dir != INVALID_HANDLE_VALUE && private_file(dir, user->User.Sid)))) {
+            if (recovery) wcscpy(suffix, L"\\host-files.lock");
+            else swprintf(suffix, 64, L"\\host-%lu.lock", (unsigned long)session);
             wcscat(path, suffix);
             HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, &sa,
                 OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
@@ -76,10 +84,17 @@ static bool lock_acquire(HostInstanceLock *lock, bool *busy) {
                     CloseHandle(file);
             }
         }
+        if (dir != INVALID_HANDLE_VALUE) CloseHandle(dir);
     }
     LocalFree(sd);
     free(user);
     return lock->handle != NULL;
+}
+
+void *host_instance_lock_files(void) {
+    HostInstanceLock lock = {0};
+    bool busy = false;
+    return lock_acquire(&lock, &busy, true) ? lock.handle : NULL;
 }
 
 void host_instance_unlock(HostInstanceLock *lock) {
@@ -161,7 +176,11 @@ bool host_instance_lock(HostInstanceLock *lock, bool enabled) {
     lock->fd = lock->dir_fd = -1;
 #endif
     bool busy = false;
+    #ifdef _WIN32
+    if (!enabled || lock_acquire(lock, &busy, false)) return true;
+#else
     if (!enabled || lock_acquire(lock, &busy)) return true;
+#endif
     fprintf(stderr, "ERROR: %s\n", busy
         ? "another capability-enabled host is running in this desktop session"
         : "cannot acquire a private capability host lock in the per-user runtime directory");

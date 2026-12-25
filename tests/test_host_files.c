@@ -2,15 +2,20 @@
 #include "md_test.h"
 #include "md_time.h"
 
-#include <dirent.h>
-#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include "host_files_win_fixture.h"
+#else
+#include <dirent.h>
+#include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+typedef int FixtureDir;
+#endif
 
 HostFileResult host_files_test_wait(HostFiles *, const HostOperationOwner *, HostFileDirection,
                                     const char *);
@@ -104,6 +109,7 @@ static HostFileResult opened(HostFiles *f, HostFileDirection d, const char *path
     return host_files_test_wait(f, &owner, d, r.handle);
 }
 
+#ifndef _WIN32
 static void make_file(int parent, const char *name, const char *value, mode_t mode) {
     int fd = openat(parent, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
     MD_CHECK(fd >= 0 && fchmod(fd, mode) == 0);
@@ -158,6 +164,8 @@ static void clear_directory(int dir) {
     MD_CHECK(closedir(scan) == 0);
 }
 
+#endif
+
 static void expect_sha(HostFileResult r) {
     static const uint8_t expected[32] = {
         0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
@@ -166,7 +174,7 @@ static void expect_sha(HostFileResult r) {
     MD_CHECK(r.has_receipt && !memcmp(r.sha256, expected, sizeof(expected)));
 }
 
-static void traversal(HostFiles *f, int root, int rd) {
+static void traversal(HostFiles *f, FixtureDir root, FixtureDir rd) {
     const char *bad[] = {"../escape", "a/../escape", ".", "", "/absolute", "x//y", "x/",
         "a\\b", "a:b", "foo/Con.txt", "AUX", "LPT\xc2\xb2.txt", "end.", "end ",
         "a\t", "\xc0\x80", "\xc2\x85", ".METADESK-STAGE-reserved",
@@ -179,10 +187,14 @@ static void traversal(HostFiles *f, int root, int rd) {
     MD_CHECK(opened(f, HOST_FILE_READ, "symlink", 0).code == MD_MCP_DENIED);
     MD_CHECK(opened(f, HOST_FILE_READ, "hard", 0).code == MD_MCP_DENIED);
     MD_CHECK(opened(f, HOST_FILE_READ, "original", 0).code == MD_MCP_DENIED);
+#ifdef _WIN32
+    MD_CHECK(opened(f, HOST_FILE_READ, "sub", 0).code == MD_MCP_DENIED);
+#else
     MD_CHECK(opened(f, HOST_FILE_READ, "pipe", 0).code == MD_MCP_DENIED);
     MD_CHECK(fchmodat(rd, "sub", 0777, 0) == 0);
     MD_CHECK(opened(f, HOST_FILE_READ, "sub/secret", 0).code == MD_MCP_DENIED);
     MD_CHECK(fchmodat(rd, "sub", 0700, 0) == 0);
+#endif
     MD_CHECK(opened(f, HOST_FILE_WRITE, "shared/no", 0).code == MD_MCP_DENIED);
     MD_CHECK(opened(f, HOST_FILE_WRITE, "symlink", 0).code == MD_MCP_NAME_EXISTS);
     MD_CHECK(opened(f, HOST_FILE_WRITE, "alias/no", 0).code == MD_MCP_DENIED);
@@ -191,13 +203,21 @@ static void traversal(HostFiles *f, int root, int rd) {
     HostFileResult r = start(f, HOST_FILE_READ, "sub/secret", 0);
     MD_CHECK(r.state == HOST_FILE_PENDING);
     entered();
+#ifdef _WIN32
+    MD_CHECK(!move_dir(rd, "sub", root, "moved"));
+    resume(true);
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, r.handle).state == HOST_FILE_OPEN);
+    host_files_cancel(f, &owner, HOST_FILE_READ, r.handle);
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, r.handle).state == HOST_FILE_CLOSED);
+#else
     MD_CHECK(renameat(rd, "sub", root, "moved") == 0 && symlinkat("../outside", rd, "sub") == 0);
     resume(true);
     MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, r.handle).code == MD_MCP_DENIED);
     MD_CHECK(unlinkat(rd, "sub", 0) == 0 && renameat(root, "moved", rd, "sub") == 0);
+#endif
 }
 
-static void reads(HostFiles *f, int rd) {
+static void reads(HostFiles *f, FixtureDir rd) {
     HostFileResult h = opened(f, HOST_FILE_READ, "abc", 0);
     MD_CHECK(h.state == HOST_FILE_OPEN && h.size == 3);
     MD_CHECK(host_files_take(f, &viewer, HOST_FILE_READ, h.handle).code == MD_MCP_NOT_FOUND);
@@ -233,8 +253,12 @@ static void reads(HostFiles *f, int rd) {
     h = opened(f, HOST_FILE_READ, "change", 0);
     MD_CHECK(host_files_read(f, &owner, h.handle, 0, 1).state == HOST_FILE_PENDING);
     MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle).next_offset == 1);
+#ifdef _WIN32
+    resize_file(rd, "change", 1);
+#else
     int fd = openat(rd, "change", O_WRONLY | O_CLOEXEC);
     MD_CHECK(fd >= 0 && ftruncate(fd, 1) == 0 && close(fd) == 0);
+#endif
     MD_CHECK(host_files_read(f, &owner, h.handle, 1, 1).state == HOST_FILE_PENDING);
     MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle).code == MD_MCP_SOURCE_LOST);
 
@@ -242,9 +266,13 @@ static void reads(HostFiles *f, int rd) {
     arm(FILE_TEST_READ_CHECKED);
     MD_CHECK(host_files_read(f, &owner, h.handle, 0, 1).state == HOST_FILE_PENDING);
     entered();
+#ifdef _WIN32
+    change_mtime(rd);
+#else
     fd = openat(rd, "change", O_WRONLY | O_CLOEXEC);
     const struct timespec replacement[] = {{.tv_nsec = UTIME_OMIT}, {.tv_sec = 1}};
     MD_CHECK(fd >= 0 && pwrite(fd, "z", 1, 0) == 1 && futimens(fd, replacement) == 0 && close(fd) == 0);
+#endif
     resume(true);
     MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle).code == MD_MCP_SOURCE_LOST);
 
@@ -255,7 +283,7 @@ static void reads(HostFiles *f, int rd) {
     MD_CHECK(host_files_test_wait(f, &viewer, HOST_FILE_READ, h.handle).state == HOST_FILE_CLOSED);
 }
 
-static void writes(HostFiles *f, int wr, int nested) {
+static void writes(HostFiles *f, FixtureDir wr, FixtureDir nested) {
     HostFileResult h = opened(f, HOST_FILE_WRITE, "nested/received", 3);
     MD_CHECK(h.state == HOST_FILE_OPEN && h.size == 3 && stages(nested) == 1);
     MD_CHECK(host_files_finish(f, &owner, HOST_FILE_WRITE, h.handle).code == MD_MCP_OFFSET_CONFLICT);
@@ -270,6 +298,13 @@ static void writes(HostFiles *f, int wr, int nested) {
     HostFileResult r = host_files_test_wait(f, &owner, HOST_FILE_WRITE, h.handle);
     MD_CHECK(r.state == HOST_FILE_COMPLETE && r.published && stages(nested) == 0);
     expect_text(nested, "received", "abc");
+#ifdef _WIN32
+    expect_private(nested, "received");
+    HostFileResult single = opened(f, HOST_FILE_WRITE, "x", 0);
+    MD_CHECK(single.state == HOST_FILE_OPEN);
+    MD_CHECK(host_files_finish(f, &owner, HOST_FILE_WRITE, single.handle).state == HOST_FILE_PENDING);
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_WRITE, single.handle).published);
+#endif
     expect_sha(r);
     MD_CHECK(host_files_finish(f, &owner, HOST_FILE_WRITE, h.handle).published);
     MD_CHECK(host_files_cancel(f, &owner, HOST_FILE_WRITE, h.handle).published);
@@ -299,11 +334,18 @@ static void writes(HostFiles *f, int wr, int nested) {
     arm(FILE_TEST_PUBLISHING);
     host_files_finish(f, &owner, HOST_FILE_WRITE, h.handle);
     entered();
+#ifdef _WIN32
+    MD_CHECK(!move_dir(wr, "nested", wr, "old-nested"));
+    resume(true);
+    r = host_files_test_wait(f, &owner, HOST_FILE_WRITE, h.handle);
+    MD_CHECK(r.published && exists(nested, "moved-parent") && !stages(nested));
+#else
     MD_CHECK(renameat(wr, "nested", wr, "old-nested") == 0 && mkdirat(wr, "nested", 0700) == 0);
     resume(true);
     r = host_files_test_wait(f, &owner, HOST_FILE_WRITE, h.handle);
     MD_CHECK(r.code == MD_MCP_SOURCE_LOST && !exists(nested, "moved-parent") && !stages(nested));
     MD_CHECK(unlinkat(wr, "nested", AT_REMOVEDIR) == 0 && renameat(wr, "old-nested", wr, "nested") == 0);
+#endif
 
     size_t before = stages(wr);
     arm(FILE_TEST_STAGED);
@@ -398,6 +440,48 @@ static void quota(HostFiles *f) {
 }
 
 int main(void) {
+#ifdef _WIN32
+    char root[MAX_PATH], cwd[MAX_PATH], rd[MAX_PATH], wr[MAX_PATH], outside[MAX_PATH];
+    char nested[MAX_PATH], sub[MAX_PATH], shared[MAX_PATH], a[MAX_PATH], b[MAX_PATH];
+    const char *path = root;
+    DWORD cwd_len = GetCurrentDirectoryA(MAX_PATH, cwd);
+    if (!cwd_len || cwd_len >= MAX_PATH || !GetTempFileNameA(cwd, "mdf", 0, root) ||
+        !DeleteFileA(root)) return 1;
+    make_dir(root, true);
+    make_dir(fixture_path(root, "export", rd), true);
+    make_dir(fixture_path(root, "drop", wr), true);
+    make_dir(fixture_path(root, "outside", outside), true);
+    make_dir(fixture_path(rd, "sub", sub), true);
+    make_dir(fixture_path(wr, "nested", nested), true);
+    make_dir(fixture_path(wr, "shared", shared), false);
+
+    make_file(rd, "abc", "abc", 0600);
+    make_file(rd, "change", "abc", 0600);
+    make_file(rd, "original", "hardlinked", 0600);
+    make_file(sub, "secret", "allowed", 0600);
+    make_file(outside, "secret", "outside", 0600);
+    make_file(rd, "large", "", 0600);
+    resize_file(rd, "large", 17*MIB);
+    junction(fixture_path(rd, "link", a), outside);
+    junction(fixture_path(rd, "symlink", a), outside);
+    junction(fixture_path(wr, "alias", a), outside);
+    junction(fixture_path(wr, "symlink", a), rd);
+    MD_CHECK(CreateHardLinkA(fixture_path(rd, "hard", a), fixture_path(rd, "original", b), NULL));
+    make_file(rd, STALE, "not a write root", 0600);
+    make_file(wr, STALE, "", 0600);
+    make_file(nested, STALE, "", 0600);
+    make_file(outside, STALE, "outside", 0600);
+    make_file(shared, STALE, "not private", 0600);
+    make_file(wr, FAKE, "invalid ACL", 0644);
+    junction(fixture_path(wr, LINK, a), outside);
+    MD_CHECK(CreateHardLinkA(fixture_path(wr, ".metadesk-stage-00112233445566778899aabbccddeefc", a),
+                            fixture_path(rd, STALE, b), NULL));
+    make_dir(fixture_path(wr, ".metadesk-stage-00112233445566778899aabbccddeefd", a), true);
+    make_file(wr, ".metadesk-stage-wrong", "not ours", 0600);
+    make_dir(fixture_path(root, "runtime", a), true);
+    MD_CHECK(SetEnvironmentVariableA("LOCALAPPDATA", a));
+    for (char *p = root; *p; ++p) if (*p == '\\') *p = '/';
+#else
     char temp[] = "host-files.XXXXXX";
     MD_CHECK(mkdtemp(temp));
     char *path = realpath(temp, NULL);
@@ -439,12 +523,25 @@ int main(void) {
     MD_CHECK(mkdirat(wr, ".metadesk-stage-00112233445566778899aabbccddeefd", 0700) == 0);
     make_file(wr, ".metadesk-stage-wrong", "not ours", 0600);
 
+#endif
+
     MdCapabilityPolicy policy = {
         .enabled = MD_FEATURE_FILES_READ | MD_FEATURE_FILES_WRITE, .read_count = 1, .write_count = 1,
         .read_roots = {{.id = "export"}}, .write_roots = {{.id = "drop"}}, .clipboard_drop = "drop",
     };
     MD_CHECK(snprintf(policy.read_roots[0].path, MD_POLICY_PATH_MAX, "%s/export", path) < MD_POLICY_PATH_MAX);
     MD_CHECK(snprintf(policy.write_roots[0].path, MD_POLICY_PATH_MAX, "%s/drop", path) < MD_POLICY_PATH_MAX);
+#ifdef _WIN32
+    junction(fixture_path(root, "drop-alias", a), wr);
+    char alias[MD_POLICY_PATH_MAX];
+    snprintf(alias, sizeof(alias), "%s/drop-alias", path);
+    FileRoot *alias_root = file_root_pin(alias, HOST_FILE_WRITE);
+    MD_CHECK(!alias_root);
+    file_root_close(alias_root);
+    HostInstanceLock lock = {0};
+    MD_CHECK(!host_files_create(&policy, 123, &lock) && exists(wr, STALE));
+    if (!host_instance_lock(&lock, true)) return 1;
+#else
     /* Existing aliases also fail policy separation, not just the root pin. */
     MD_CHECK(symlinkat("drop", root, "drop-alias") == 0);
     char config[MD_POLICY_PATH_MAX], json[2 * MD_POLICY_PATH_MAX + 128];
@@ -458,10 +555,12 @@ int main(void) {
     MD_CHECK(!host_files_create(&policy, 123, &lock) && exists(wr, STALE));
     lock.fd = openat(root, "instance.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     MD_CHECK(lock.fd >= 0 && flock(lock.fd, LOCK_EX | LOCK_NB) == 0);
+#endif
     MD_CHECK(md_cond_init_monotonic(&barrier.cv) == 0);
     host_files_test_hook = hook;
     HostFiles *f = host_files_create(&policy, 123, &lock);
     MD_CHECK(f && host_files_ready(f) == policy.enabled);
+    if (!f || host_files_ready(f) != policy.enabled) return md_test_report();
     MD_CHECK(!exists(wr, STALE) && !exists(nested, STALE));
     MD_CHECK(exists(wr, FAKE) && exists(wr, LINK) && exists(rd, STALE) && exists(shared, STALE) &&
              exists(wr, ".metadesk-stage-00112233445566778899aabbccddeefc") &&
@@ -471,14 +570,22 @@ int main(void) {
     MD_CHECK(host_files_clipboard_root(f, id) && !strcmp(id, "drop"));
     HostFileResult live = opened(f, HOST_FILE_WRITE, "nested/live", 0);
     MD_CHECK(live.state == HOST_FILE_OPEN && stages(nested) == 1);
+#ifdef _WIN32
+    /* Reuse the held instance lease: the independent recovery lease must
+     * still exclude a second service aimed at an overlapping nested root. */
+    HostInstanceLock second = lock;
+#else
     HostInstanceLock second = { .dir_fd = root,
         .fd = openat(root, "second-instance.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0600) };
     MD_CHECK(second.fd >= 0 && flock(second.fd, LOCK_EX | LOCK_NB) == 0);
+#endif
     MdCapabilityPolicy competing = policy;
     competing.enabled = MD_FEATURE_FILES_WRITE;
     MD_CHECK(snprintf(competing.write_roots[0].path, MD_POLICY_PATH_MAX, "%s/drop/nested", path) < MD_POLICY_PATH_MAX);
     MD_CHECK(!host_files_create(&competing, 456, &second) && stages(nested) == 1);
+#ifndef _WIN32
     MD_CHECK(close(second.fd) == 0);
+#endif
     host_files_cancel(f, &owner, HOST_FILE_WRITE, live.handle);
     MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_WRITE, live.handle).state == HOST_FILE_CLOSED);
     traversal(f, root, rd);
@@ -489,12 +596,21 @@ int main(void) {
     arm(FILE_TEST_PARENT);
     HostFileResult h = start(f, HOST_FILE_READ, "abc", 0);
     entered();
+#ifdef _WIN32
+    MD_CHECK(!move_dir(root, "export", root, "export-old"));
+    resume(true);
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle).state == HOST_FILE_OPEN);
+    host_files_cancel(f, &owner, HOST_FILE_READ, h.handle);
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle).state == HOST_FILE_CLOSED);
+#else
     MD_CHECK(renameat(root, "export", root, "export-old") == 0 && mkdirat(root, "export", 0700) == 0);
     resume(true);
     MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle).code == MD_MCP_DENIED);
     MD_CHECK(!(host_files_ready(f) & MD_FEATURE_FILES_READ));
     MD_CHECK(unlinkat(root, "export", AT_REMOVEDIR) == 0 && renameat(root, "export-old", root, "export") == 0);
     MD_CHECK(start(f, HOST_FILE_READ, "abc", 0).code == MD_MCP_UNAVAILABLE);
+
+#endif
 
     h = opened(f, HOST_FILE_WRITE, "shutdown", 0);
     MD_CHECK(h.state == HOST_FILE_OPEN);
@@ -509,12 +625,21 @@ int main(void) {
     MD_CHECK(stages(wr) == before-1 && !exists(wr, "shutdown") && !exists(wr, "stalled") &&
              exists(wr, "published"));
     MD_CHECK(!atomic_load(&auth.refs));
+#ifdef _WIN32
+    host_instance_unlock(&lock);
+#else
     MD_CHECK(close(lock.fd) == 0);
+#endif
     MD_CHECK(pthread_cond_destroy(&barrier.cv) == 0 && pthread_mutex_destroy(&barrier.mu) == 0);
+#ifdef _WIN32
+    clear_directory(root);
+    MD_CHECK(RemoveDirectoryA(root));
+#else
     MD_CHECK(close(rd) == 0 && close(wr) == 0 && close(outside) == 0 && close(nested) == 0 &&
              close(sub) == 0 && close(shared) == 0);
     clear_directory(root);
     MD_CHECK(close(root) == 0 && rmdir(path) == 0);
     free(path);
-    return 0;
+#endif
+    return md_test_report();
 }

@@ -17,6 +17,12 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <signal.h>
+#endif
 
 /* ── Initial line buffer size ────────────────────────────────── */
 
@@ -49,13 +55,35 @@ struct MdMcpStdio {
     pthread_cond_t  queue_cv;
     pthread_t       writer;
     bool            queued, drain;
+#ifdef _WIN32
+    HANDLE          stopped;
+#else
+    int             wake[2];
+#endif
     size_t          head, count;
     StdioFrame      queue[WRITER_DEPTH];
 };
 
+/* Stop both the blocked input read and queue backpressure. The POSIX
+ * pipe is a one-shot wakeup: closing its write end produces persistent HUP. */
+static void stop_io(MdMcpStdio *ctx)
+{
+    pthread_mutex_lock(&ctx->queue_mu);
+    if (!atomic_exchange(&ctx->shutdown, true)) {
+#ifdef _WIN32
+        SetEvent(ctx->stopped);
+#else
+        close(ctx->wake[1]);
+#endif
+    }
+    pthread_cond_broadcast(&ctx->queue_cv);
+    pthread_mutex_unlock(&ctx->queue_mu);
+}
+
 /* ── Write callback (called by MCP server to send responses) ── */
 
-static int write_frame(MdMcpStdio *ctx, const char *json, size_t len, const MdMcpReply *reply)
+static int write_frame(MdMcpStdio *ctx, const char *json, size_t len, const MdMcpReply *reply,
+                       bool detached)
 {
     if (!ctx || atomic_load(&ctx->shutdown) || atomic_load(&ctx->fenced)) return -1;
 
@@ -79,13 +107,13 @@ static int write_frame(MdMcpStdio *ctx, const char *json, size_t len, const MdMc
         rc = md_fd_write_deadline(ctx->out_fd, "\n", 1, deadline,
                                   ctx->out_is_socket, &total);
     if (rc < 0) {
-        /* Do not append another JSON message to a truncated frame. Input
-         * dispatch remains live, but this output channel is no longer usable. */
+        /* Do not append another JSON message to a truncated frame. */
         if (total > 0
 #ifdef _WIN32
             || errno == ETIMEDOUT /* CancelSynchronousIo may have committed unknown bytes. */
 #endif
         ) ctx->output_failed = true;
+        if (detached) stop_io(ctx);
         if (!ctx->write_error_logged) {
             MD_LOG_W("dropping stdio message after failed or timed-out write");
             ctx->write_error_logged = true;
@@ -111,7 +139,7 @@ static int stdio_send(const char *json, size_t len, void *userdata, bool respons
     pthread_mutex_lock(&ctx->queue_mu);
     if (!ctx->queued) {
         pthread_mutex_unlock(&ctx->queue_mu);
-        return write_frame(ctx, json, len, NULL);
+        return write_frame(ctx, json, len, NULL, false);
     }
     /* Reserve one slot for the reader's current response. Notifications
      * are best-effort, like the existing deadline-bounded writer. */
@@ -156,6 +184,17 @@ static int stdio_response(const char *json, size_t len, void *userdata)
 static void *stdio_writer(void *data)
 {
     MdMcpStdio *ctx = data;
+#ifndef _WIN32
+    /* A reader can disappear between POLLOUT and write. Keep SIGPIPE
+     * blocked for this dedicated thread's lifetime, not process-wide. */
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGPIPE);
+    if (pthread_sigmask(SIG_BLOCK, &signals, NULL) != 0) {
+        stop_io(ctx);
+        return NULL;
+    }
+#endif
     pthread_mutex_lock(&ctx->queue_mu);
     while (!atomic_load(&ctx->shutdown)) {
         if (!ctx->count) {
@@ -169,8 +208,8 @@ static void *stdio_writer(void *data)
         --ctx->count;
         pthread_cond_broadcast(&ctx->queue_cv);
         pthread_mutex_unlock(&ctx->queue_mu);
-        if (frame.json) write_frame(ctx, frame.json, strlen(frame.json), NULL);
-        else write_frame(ctx, NULL, 0, &frame.reply);
+        if (frame.json) write_frame(ctx, frame.json, strlen(frame.json), NULL, true);
+        else write_frame(ctx, NULL, 0, &frame.reply, true);
         free(frame.json);
         md_mcp_reply_clear(&frame.reply);
         pthread_mutex_lock(&ctx->queue_mu);
@@ -206,6 +245,19 @@ MdMcpStdio *md_mcp_stdio_create_ex(MdMcpServer *server, int in_fd, int out_fd,
     ctx->out_is_socket = false;
 #else
     ctx->out_is_socket = S_ISSOCK(st.st_mode);
+#endif
+#ifdef _WIN32
+    ctx->stopped = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ctx->stopped) { free(ctx); return NULL; }
+#else
+    if (pipe(ctx->wake) < 0) { free(ctx); return NULL; }
+    if (fcntl(ctx->wake[0], F_SETFD, FD_CLOEXEC) < 0 ||
+        fcntl(ctx->wake[1], F_SETFD, FD_CLOEXEC) < 0) {
+        close(ctx->wake[0]);
+        close(ctx->wake[1]);
+        free(ctx);
+        return NULL;
+    }
 #endif
     ctx->write_timeout_ms = write_timeout_ms > 0
         ? write_timeout_ms : MD_MCP_STDIO_WRITE_TIMEOUT_MS;
@@ -253,11 +305,13 @@ static int run_input(MdMcpStdio *ctx)
             buf = new_buf;
         }
 
-        /* Blocking stdin must not strand a shutdown request. Do not change
-         * descriptor flags: dup'd stdin may share its open-file description
-         * with the launcher. This transport is the sole reader. */
-        ssize_t n = md_fd_read_timeout(ctx->in_fd, buf + buf_len,
-                                       buf_cap - buf_len - 1, 100);
+        ssize_t n = md_fd_read_until_stop(ctx->in_fd, buf + buf_len,
+                                          buf_cap - buf_len - 1,
+#ifdef _WIN32
+                                          (intptr_t)ctx->stopped);
+#else
+                                          ctx->wake[0]);
+#endif
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             /* Nonblocking launchers can race readiness; retry the poll. */
             continue;
@@ -346,10 +400,7 @@ void md_mcp_stdio_fence(MdMcpStdio *ctx)
 void md_mcp_stdio_shutdown(MdMcpStdio *ctx)
 {
     if (!ctx) return;
-    pthread_mutex_lock(&ctx->queue_mu);
-    atomic_store(&ctx->shutdown, true);
-    pthread_cond_broadcast(&ctx->queue_cv);
-    pthread_mutex_unlock(&ctx->queue_mu);
+    stop_io(ctx);
     md_mcp_caller_disconnect(&ctx->caller);
 }
 
@@ -360,6 +411,12 @@ void md_mcp_stdio_destroy(MdMcpStdio *ctx)
         free(ctx->queue[i].json);
         md_mcp_reply_clear(&ctx->queue[i].reply);
     }
+#ifdef _WIN32
+    CloseHandle(ctx->stopped);
+#else
+    close(ctx->wake[0]);
+    if (!atomic_load(&ctx->shutdown)) close(ctx->wake[1]);
+#endif
     pthread_cond_destroy(&ctx->queue_cv);
     pthread_mutex_destroy(&ctx->queue_mu);
     pthread_mutex_destroy(&ctx->write_mu);

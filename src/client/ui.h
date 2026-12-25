@@ -16,6 +16,7 @@
 #define MD_UI_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "quality.h"
 
@@ -38,7 +39,7 @@ typedef enum {
 } MdClientError;
 typedef enum {
     MD_OVERLAY_NONE, MD_OVERLAY_DISCONNECT, MD_OVERLAY_RETRY, MD_OVERLAY_QUIT,
-    MD_OVERLAY_LOAD_HOSTS, MD_OVERLAY_CLOSE_HOSTS, MD_OVERLAY_SWITCH_HOST,
+    MD_OVERLAY_LOAD_HOSTS, MD_OVERLAY_CLOSE_HOSTS, MD_OVERLAY_SWITCH_HOST, MD_OVERLAY_SCREENSHOT,
 } MdOverlayAction;
 
 const char *md_client_phase_label(MdClientPhase phase);
@@ -64,6 +65,11 @@ typedef struct {
     MdClientPhase phase;
     MdClientError error;
     uint32_t granted_caps;
+    bool screenshot_available;
+    const char *screenshot_status;
+    /* Complete PNG only, borrowed for this render call. */
+    const uint8_t *screenshot_png;
+    size_t screenshot_length;
     bool   paused;
     bool   connected;        /* true if stream is active           */
     bool   reconnecting;     /* true while client is retrying      */

@@ -32,7 +32,7 @@ static void *win_fd_worker(void *userdata) {
     op->error = ok ? ERROR_SUCCESS : GetLastError();
     return 0;
 }
-static ssize_t win_fd_io(int fd, void *buf, size_t len, int timeout_ms, bool writing) {
+static ssize_t win_fd_io(int fd, void *buf, size_t len, int timeout_ms, bool writing, HANDLE stop) {
     intptr_t raw = _get_osfhandle(fd);
     if (raw == -1) { errno = EBADF; return -1; }
     WinFdIo op = { .handle = (HANDLE)raw, .buffer = buf, .writing = writing,
@@ -43,7 +43,10 @@ static ssize_t win_fd_io(int fd, void *buf, size_t len, int timeout_ms, bool wri
     int created = pthread_create(&worker, NULL, win_fd_worker, &op);
     if (created) { errno = created; return -1; }
     HANDLE thread = (HANDLE)pthread_gethandle(worker);
-    DWORD result = WaitForSingleObject(thread, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
+    HANDLE handles[] = {thread, stop};
+    DWORD result = WaitForMultipleObjects(stop ? 2 : 1, handles, FALSE,
+                                          timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
+    bool stopped = result == WAIT_OBJECT_0 + 1;
     if (result != WAIT_OBJECT_0) {
         InterlockedExchange(&op.cancelled, 1);
         do {
@@ -54,6 +57,7 @@ static ssize_t win_fd_io(int fd, void *buf, size_t len, int timeout_ms, bool wri
         } while (result == WAIT_TIMEOUT);
     }
     pthread_join(worker, NULL);
+    if (stopped) return 0;
     if (op.transferred) return (ssize_t)op.transferred;
     if (op.error == ERROR_SUCCESS || (!writing && op.error == ERROR_BROKEN_PIPE)) return 0;
     errno = op.error == ERROR_OPERATION_ABORTED ? EAGAIN :
@@ -67,7 +71,7 @@ static int md_win_fd_write_deadline(int fd, const void *buf, size_t len,
         int64_t remaining = deadline_ms - md_now_ms();
         if (remaining <= 0) { errno = ETIMEDOUT; return -1; }
         ssize_t n = win_fd_io(fd, (void *)p, len,
-            remaining > INT_MAX ? INT_MAX : (int)remaining, true);
+            remaining > INT_MAX ? INT_MAX : (int)remaining, true, NULL);
         if (n <= 0) {
             if (errno == EAGAIN) errno = ETIMEDOUT;
             return -1;
@@ -133,9 +137,24 @@ int md_fd_write_deadline(MdSocket fd, const void *buf, size_t len,
     return 0;
 }
 
+ssize_t md_fd_read_until_stop(int fd, void *buf, size_t len, intptr_t stop)
+{
+#ifdef _WIN32
+    return win_fd_io(fd, buf, len, -1, false, (HANDLE)stop);
+#else
+    struct pollfd fds[] = {
+        { .fd = fd, .events = POLLIN },
+        { .fd = (int)stop, .events = POLLIN },
+    };
+    if (poll(fds, 2, -1) < 0) return -1;
+    if (fds[1].revents) return 0;
+    if (fds[0].revents & POLLNVAL) { errno = EBADF; return -1; }
+    return read(fd, buf, len);
+#endif
+}
 ssize_t md_fd_read_timeout(int fd, void *buf, size_t len, int timeout_ms) {
 #ifdef _WIN32
-    return win_fd_io(fd, buf, len, timeout_ms, false);
+    return win_fd_io(fd, buf, len, timeout_ms, false, NULL);
 #else
     struct pollfd pfd = { .fd = fd, .events = POLLIN };
     int ready = poll(&pfd, 1, timeout_ms);

@@ -1,4 +1,4 @@
-# Host file roots (POSIX service)
+# Host file roots
 
 File transfers are off unless locally configured. Configure separate `read_roots`
 (export) and `write_roots` (drop) arrays in the capability policy. Each entry is
@@ -16,14 +16,14 @@ service does not itself expose MCP, viewer, picker, or clipboard tools.
   root. Reads check opened-file metadata around I/O; this is not a snapshot
   against concurrent same-user writers. Only regular, singly linked files are
   accepted. Export directories must be controlled by the host user or root,
-  with no group/other write access or extended macOS ACLs. Roots and paths are
+  with no group/other write access or extended macOS ACLs on POSIX. Roots and paths are
   not enumerated over the wire.
 - Drop roots and their traversed directories must be owned by the host user with
-  no group/other permissions, and no extended ACL on macOS. Same-user processes
+  no group/other permissions on POSIX, and no extended ACL on macOS. Same-user processes
   with full access to the directory are outside the file boundary. Destination
   directories must already exist. Uploads never replace a name, even when it
   appears after staging. Once published, a final is never removed by cancellation.
-- The backend accepts local APFS/HFS or Linux ext-family, XFS, Btrfs and tmpfs
+- The POSIX backend accepts local APFS/HFS or Linux ext-family, XFS, Btrfs and tmpfs
   roots. Linux requires `openat2` with no-cross-mount traversal. Write roots must
   pass the native exclusive-rename check (`renameat2`/`renameatx_np`); there is no
   replacing fallback. Crash recovery runs during startup under the host instance
@@ -32,6 +32,16 @@ service does not itself expose MCP, viewer, picker, or clipboard tools.
   directory cannot arm uploads while the writer is active. Recovery only unlinks matching owner-private
   regular staging entries in the configured private drop tree, not directories,
   symlinks, hard links, export files or arbitrary user filenames.
+- On Windows, use local fixed NTFS paths such as `C:/Users/me/Drop`; junctions,
+  other reparse points, network drives and SUBST directories are not supported.
+  The backend keeps every traversed directory open without delete sharing.
+  Export directories must be owned by the host user, SYSTEM or Administrators
+  and grant mutation only to those principals. Drop directories must be owned
+  by and grant access only to the host user. Staging uses a protected user-only
+  DACL, retained on publication. Windows qualifies native no-replace rename
+  during startup, recovers under both the instance lock and a per-user recovery
+  lock, and flushes staged bytes before rename. It does not claim a separate
+  directory-metadata flush.
 - MCP files are limited to 16 MiB, viewer files to 64 MiB, and a chunk to 256 KiB.
   There are at most four live handles per authority, eight per host, 256 MiB of
   staged reservations and 512 MiB of published bytes per running host per UTC
