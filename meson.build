@@ -970,6 +970,10 @@ if host_files_sources.length() > 0
   test_host_files = executable('test_host_files', host_files_sources + host_files_test_sources + files('tests/test_host_files.c'),
     c_args : ['-DHOST_FILES_TEST'], dependencies : [dep_metadesk, dep_crypto, dep_threads] + host_files_deps)
   test('host files', test_host_files, timeout : 30, workdir : meson.current_build_dir())
+  test_file_security = executable('test_file_security',
+    host_files_sources + host_files_test_sources + files('tests/test_file_security.c'),
+    c_args : ['-DHOST_FILES_TEST'], dependencies : [dep_metadesk, dep_crypto, dep_threads] + host_files_deps)
+  test('file transfer security', test_file_security, timeout : 60, workdir : meson.current_build_dir())
 endif
 host_includes = [core_inc]
 host_c_args = []
@@ -1458,6 +1462,8 @@ test('OpenH264 rejects missing explicit library', test_encoder_loader)
 if host_os != 'windows'
   test('FFmpeg Windows patch wiring (fixtures)', find_program('python3'),
     args : [files('tests/test_ffmpeg_packaging.py')], timeout : 30)
+  test('Flatpak file-transfer sandbox', find_program('python3'),
+    args : [files('tests/test_flatpak_files.py')], timeout : 30)
 endif
 
 

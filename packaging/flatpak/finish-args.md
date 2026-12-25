@@ -14,6 +14,7 @@ The shared core links HAL libraries, but no host frontend is installed or launch
 | `--talk-name=org.freedesktop.secrets` | Existing libsecret account credential storage. |
 
 App configuration is private under `~/.var/app/APP_ID`; no home-wide access.
+File transfer and screenshot saves use the FileChooser/Documents/FileTransfer portals only; see [FILES.md](FILES.md).
 The manager's application ID matches its existing GtkApplication ID.
 NIP-5F arbitrary host socket paths and the native manager host-control IPC are
 **not granted by default**. A user can opt in to a specific runtime directory
