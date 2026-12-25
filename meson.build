@@ -1757,9 +1757,19 @@ if audio_found
   host_binding_deps += audio_deps
   host_binding_args += audio_args
 endif
+host_binding_av_route = audio_found and client_audio_sources.length() > 0 and host_os != 'windows'
+if host_binding_av_route
+  host_binding_sources += client_audio_sources
+  host_binding_deps += [dep_sdl2] + client_audio_deps
+  host_binding_args += client_audio_args
+endif
 test_host_binding = executable('test_host_binding', host_binding_sources,
   c_args : host_binding_args + ['-DHOST_FILES_TEST'], dependencies : host_binding_deps)
 test('host_binding', test_host_binding, timeout : 30)
+if host_binding_av_route
+  test('live audio and A/V playout over a shaped real route', test_host_binding,
+    args : ['--audio-av-route'], timeout : 90)
+endif
 if host_os != 'windows'
   test('clipboard files real stream loopback', test_host_binding, args : ['--clipboard-files'], timeout : 30)
 endif

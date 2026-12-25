@@ -78,6 +78,34 @@ int main(void) {
     MD_CHECK(md_audio_video_schedule(1000 * MS, 800 * MS, 0) == MD_AUDIO_VIDEO_DROP);
     MD_CHECK(md_audio_video_schedule(1000 * MS, 1200 * MS, 60 * MS) == MD_AUDIO_VIDEO_SHOW);
     md_audio_playback_destroy(a);
+
+    /* A startup stall: blocks 0-6 arrive together 150 ms late and anchor the
+     * playout, then blocks arrive 30 ms after capture. The early blocks shed
+     * the oldest audio, so playout returns to the target without a rebuffer;
+     * dropping the newest instead used to run out the PLC budget and
+     * rebuffer repeatedly. */
+    a = md_audio_playback_create(false);
+    if (!a) return 1;
+    unsigned anchor = 0, pulled = 0, tail_plc = 0;
+    uint64_t first = 0, tail_max = 0;
+    for (uint64_t n = 0, t = 2000; t < 2000 + 200 * 20; ++t) {
+        for (; t >= 2000 + (n * 20 + 30 > 150 ? n * 20 + 30 : 150); ++n) {
+            MD_CHECK(md_audio_playback_push(a, n, (2000 + n * 20) * MS, false, opus, (size_t)bytes, t * MS));
+            if (!n) anchor = md_audio_playback_revision(a);
+        }
+        uint64_t host = md_audio_playback_pull(a, t * MS, pcm, &plc);
+        if (!host) continue;
+        if (!pulled++) first = host;
+        if (t >= 2000 + 150 * 20) {
+            tail_plc += plc;
+            if (t * MS - host > tail_max) tail_max = t * MS - host;
+        }
+    }
+    printf("Startup stall: first block played captured at +%.0f ms, settled latency at most %.0f ms\n",
+           (double)first / MS - 2000, (double)tail_max / MS);
+    MD_CHECK(first > 2000 * MS && tail_max && tail_max <= 110 * MS && !tail_plc);
+    MD_CHECK(md_audio_playback_revision(a) == anchor);
+    md_audio_playback_destroy(a);
     opus_encoder_destroy(encoder);
     return md_test_report();
 }
