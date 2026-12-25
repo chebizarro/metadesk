@@ -2,6 +2,7 @@
 """Build the pinned native arm64 macOS 13 dependency closure, without Homebrew libraries.
 
 Usage: build-deps.py NEW_ABSOLUTE_OUTPUT [--downloads CACHE]
+OUTPUT is outside the source tree or in a Git-ignored directory of it.
 Build tools (CMake, Meson, Ninja, pkg-config, make, Perl) must already be installed.
 Archives, exact commands, logs, license texts and build trees are retained in OUTPUT.
 No system-wide installs. This is a source-pinned recipe, not a bit-identical-build claim.
@@ -25,6 +26,7 @@ REPO = HERE.parent.parent
 
 sys.path.insert(0, str(HERE.parent))
 from git_source import export_git_source
+from output_dir import output_allowed
 
 
 def main():
@@ -36,8 +38,8 @@ def main():
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         ap.error('this profile is native arm64 macOS only; x86_64/universal2 is follow-up work')
     out = a.output.resolve()
-    if not a.output.is_absolute() or out.exists() or out.is_relative_to(REPO):
-        ap.error('OUTPUT must be new, absolute and outside the source tree')
+    if not a.output.is_absolute() or out.exists() or not output_allowed(REPO, out):
+        ap.error('OUTPUT must be new, absolute and outside the source tree or Git-ignored')
     out.mkdir(parents=True)
     prefix = out / 'prefix'
     downloads = a.downloads.resolve() if a.downloads else out / 'downloads'

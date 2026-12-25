@@ -12,6 +12,7 @@ import macho as m
 from bundle_app import bundle_product, sign
 
 import measure_dmg
+from output_dir import output_allowed
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from git_source import export_git_source, verify_git_source
@@ -65,6 +66,53 @@ class GitSourceTests(unittest.TestCase):
                     verify_git_source(self.repo, 'HEAD', pin)
                 with self.assertRaisesRegex(ValueError, field):
                     verify_git_source(self.repo, 'HEAD', self.pin | {field: '0123456'})
+
+
+class OutputDirTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.tree = self.root / 'tree'
+        (self.tree / 'packaging').mkdir(parents=True)
+        (self.tree / '.gitignore').write_text('build/\n')
+        (self.tree / 'packaging/tracked').write_text('tracked')
+        subprocess.run(['git', '-C', str(self.tree), 'init', '--quiet', '--template='], check=True)
+        subprocess.run(['git', '-C', str(self.tree), 'add', '.gitignore', 'packaging/tracked'], check=True)
+
+    def test_outside_tree(self):
+        self.assertTrue(output_allowed(self.tree, self.root / 'out'))
+
+    def test_ignored_directory_in_tree(self):
+        self.assertTrue(output_allowed(self.tree, self.tree / 'build/release/deps'))
+
+    def test_unignored_or_tracked_paths_in_tree(self):
+        for path in (self.tree, self.tree / 'qual-out', self.tree / 'packaging/new',
+                     self.tree / 'packaging/tracked'):
+            with self.subTest(path=path):
+                self.assertFalse(output_allowed(self.tree, path))
+
+    def test_tracked_file_matching_an_ignore_pattern(self):
+        (self.tree / 'build').mkdir()
+        (self.tree / 'build/kept').write_text('tracked')
+        subprocess.run(['git', '-C', str(self.tree), 'add', '--force', 'build/kept'], check=True)
+        self.assertFalse(output_allowed(self.tree, self.tree / 'build/kept'))
+        self.assertTrue(output_allowed(self.tree, self.tree / 'build/other'))
+
+    def test_exported_tree_without_git(self):
+        exported = self.root / 'exported'
+        (exported / 'build').mkdir(parents=True)
+        (exported / '.gitignore').write_text('build/\n')
+        self.assertFalse(output_allowed(exported, exported / 'build/out'))
+
+    def test_build_app_refuses_before_creating_output(self):
+        here = Path(__file__).resolve().parent
+        out = here / 'never-created-by-test'
+        result = subprocess.run(['sh', str(here / 'build-app.sh'), str(self.root), str(self.root), str(out)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('Git-ignored', result.stderr)
+        self.assertFalse(out.exists())
 
 
 class ManagerBundleTests(unittest.TestCase):

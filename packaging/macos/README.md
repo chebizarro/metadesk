@@ -84,6 +84,12 @@ export MD_DEPS_PREFIX=/private/tmp/md-release-new/deps/prefix MD_MACOS_MIN=13.0
   /private/tmp/md-release-new/deps/build/nostrc /private/tmp/md-app-new -Dmacos_manager=true
 ```
 
+`build-deps.py`, `build-release.sh` and `build-app.sh` write only to a new
+output outside the source tree or under a Git-ignored directory of it (for
+example `build/macos-release/`), checked by `output_dir.py`. Tracked or
+unignored paths in the checkout, and every in-tree path of an exported tree
+without Git metadata, are refused before anything is created.
+
 No target libraries are installed system-wide. Tools may be Homebrew
 executables, but target pkg-config discovery is isolated, CMake ignores host
 package prefixes, and Meson receives `macos_deps_prefix`. Apple SDK uuid,
