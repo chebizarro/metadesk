@@ -1780,11 +1780,38 @@ static void test_acl_private(const char **urls, const char *a, const char *b) {
         MD_CHECK(md_nostr_granted_capabilities(s.bridge, a, UINT32_MAX) == 0);
         MD_CHECK(md_nostr_allowlist_snapshot(s.bridge, &snapshot, &count) == -1);
     }
+    /* Old allowlist_item preserved p[2], and old entry_grant read only
+     * membership plus the exact arity-3 v1 scope. Pin the base grant here. */
+    char feature_record[512];
+    snprintf(feature_record, sizeof(feature_record),
+        "[[\"p\",\"%s\",\"features_v1:{\\\"features_v1\\\":[\\\"screenshot\\\"]}\"],"
+        "[\"metadesk-caps\",\"%s\",\"v1:video\"]]", a, a);
+    char *feature_event = acl_plain_event(&s, time(NULL) + 39, feature_record);
+    acl_deliver(&s, 0, feature_event); free(feature_event);
+    MD_CHECK(md_nostr_granted_capabilities(s.bridge, a, UINT32_MAX) == MD_CAP_VIDEO);
+    uint64_t version;
+    MD_CHECK(!md_nostr_allowlist_snapshot_version(s.bridge, &snapshot, &count, &version) && count == 1);
+    MD_CHECK(snapshot && snapshot[0].features == MD_FEATURE_SCREENSHOT && !snapshot[0].feature_locked);
+    free(snapshot);
+    MD_CHECK(!md_nostr_allowlist_feature_editable(s.bridge, a, false));
+    MD_CHECK(md_nostr_allowlist_feature_editable(s.bridge, a, true));
+    MD_CHECK(md_nostr_allowlist_edit_version(s.bridge, a, "video,agent", version) == -3);
+    MD_CHECK(md_nostr_allowlist_add_committed(s.bridge, a, "video", NULL, NULL) == -3);
+
     char escaped[512];
     snprintf(escaped, sizeof(escaped), "[[\"p\",\"%s\"],[\"metadesk-caps\",\"%s\",\"v1:video\"],[\"x\",\"\\\\u0000\"]]", a, a);
     char *literal = acl_plain_event(&s, time(NULL) + 40, escaped);
     acl_deliver(&s, 0, literal); free(literal);
     MD_CHECK(md_nostr_granted_capabilities(s.bridge, a, UINT32_MAX) == MD_CAP_VIDEO);
+    MD_CHECK(!md_nostr_allowlist_snapshot_version(s.bridge, &snapshot, &count, &version) && count == 1);
+    free(snapshot);
+    acl_mode("accept");
+    MD_CHECK(md_nostr_allowlist_set_features(s.bridge, a, "video", MD_FEATURE_FILES_READ, true, version) == 0);
+    MD_CHECK(!md_nostr_allowlist_snapshot_version(s.bridge, &snapshot, &count, &version) && count == 1);
+    MD_CHECK(snapshot && snapshot[0].features == MD_FEATURE_FILES_READ);
+    free(snapshot);
+    MD_CHECK(md_nostr_allowlist_set_features(s.bridge, a, "video", 0, true, version) == 0);
+    MD_CHECK(md_nostr_allowlist_feature_editable(s.bridge, a, false));
     acl_finish(&s);
     printf("  PASS: private NIP-51, public/mixed review-only, complete migration, pre-OK echo/rejection, MAC tamper, foreign-key denial, no stale fallback\n");
 }

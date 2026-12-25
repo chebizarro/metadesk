@@ -3,6 +3,7 @@
 #include "quality.h"
 #include <nostr-kinds.h>
 #include <nostr-utils.h>
+#include "private_posix.h"
 #include <nostr/nip51/nip51.h>
 #include <nostr/nip78/nip78.h>
 #include <jansson.h>
@@ -129,9 +130,9 @@ static bool current(MdManagedStore *s) {
 #ifndef _WIN32
 static bool owned(int fd, bool directory) {
     struct stat st;
-    return fd >= 0 && !fstat(fd, &st) && st.st_uid == geteuid() &&
-        (st.st_mode & 07777) == (directory ? 0700 : 0600) &&
-        (directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode) && st.st_nlink == 1);
+    return fd >= 0 && !fstat(fd, &st) &&
+        (directory ? S_ISDIR(st.st_mode) && st.st_uid == geteuid() && (st.st_mode & 07777) == 0700
+                   : md_private_regular_file(&st, geteuid()));
 }
 #endif
 

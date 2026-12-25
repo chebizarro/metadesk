@@ -1,4 +1,5 @@
 #include "accounts.h"
+#include "private_posix.h"
 #include <stdatomic.h>
 #include <pthread.h>
 #include <cjson/cJSON.h>
@@ -273,8 +274,7 @@ static int private_directory(const char *path) {
 }
 static bool private_file(int fd) {
     struct stat st;
-    return !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() &&
-           st.st_nlink == 1 && (st.st_mode & 07777) == 0600;
+    return !fstat(fd, &st) && md_private_regular_file(&st, getuid());
 }
 static char *default_directory(void) {
     const char *home = getenv("HOME");

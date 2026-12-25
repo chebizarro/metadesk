@@ -90,14 +90,10 @@ static cJSON *read_session_info(void *userdata)
          * requesting principal's grant (md-5km). */
         uint32_t effective = ctx->session->capabilities &
                              md_mcp_server_caller_caps(ctx->server);
-        cJSON *caps = cJSON_CreateArray();
-        if (effective & MD_CAP_VIDEO)
-            cJSON_AddItemToArray(caps, cJSON_CreateString("video"));
-        if (effective & MD_CAP_AGENT)
-            cJSON_AddItemToArray(caps, cJSON_CreateString("agent"));
-        if (effective & MD_CAP_INPUT)
-            cJSON_AddItemToArray(caps, cJSON_CreateString("input"));
-        cJSON_AddItemToObject(info, "capabilities", caps);
+        const char *names[32];
+        int count = md_caps_to_strings(effective, names, 32);
+        cJSON *caps = cJSON_CreateStringArray(names, count);
+        if (caps && !cJSON_AddItemToObject(info, "capabilities", caps)) cJSON_Delete(caps);
 
         cJSON_AddStringToObject(info, "tree_format",
                                 ctx->tree_format == MD_TREE_FORMAT_COMPACT

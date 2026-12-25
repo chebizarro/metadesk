@@ -36,6 +36,7 @@ int main(void) {
 #endif
     MD_CHECK(mkdtemp(dir));char path[108];snprintf(path,sizeof(path),"%s/host.sock",dir);
     MdHostAccess a;MD_CHECK(!md_host_access_init(&a));
+    md_host_access_set_features(&a, MD_FEATURE_SCREENSHOT);
     MdManagementIpc *server=md_management_start(&a,NULL,NULL,path,7,NULL,NULL);MD_CHECK(server);
     MD_CHECK(!md_management_start(&a,NULL,NULL,path,7,NULL,NULL)); // cannot replace live endpoint
     cJSON *v=call(path,"management.snapshot");MD_CHECK(v&&cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(v,"ok")));cJSON_Delete(v);
@@ -47,6 +48,9 @@ int main(void) {
     MD_CHECK(!cJSON_GetObjectItemCaseSensitive(v,"permissions"));
     double revision=cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(v,"revision"));
     MD_CHECK(revision > 0);
+    uint32_t vocabulary;
+    MD_CHECK(!md_features_read(v,&vocabulary) && vocabulary==MD_FEATURE_ALL);
+    MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(v,"supported_features"))==MD_FEATURE_SCREENSHOT);
     cJSON_Delete(v);
     cJSON *extra=cJSON_Parse("{\"v\":1,\"method\":\"host.permissions\",\"x\":1}");
     MD_CHECK(extra);
@@ -106,6 +110,31 @@ int main(void) {
         cJSON_Delete(v);
         MD_CHECK(!shutdown(fd,SHUT_WR));MD_CHECK(recv(fd,&ch,1,0)==0);close(fd);
     }
+    MdSessionRequest request = {.capabilities=MD_CAP_VIDEO, .live_grants=true, .features=MD_FEATURE_SCREENSHOT};
+    const char *peer = "0000000000000000000000000000000000000000000000000000000000000001";
+    MD_CHECK(!md_session_request_prepare(&request,time(NULL),30));
+    MD_CHECK(!md_host_access_enqueue(&a,peer,&request,time(NULL)));
+    MdHostAccessSnapshot state;
+    md_host_access_snapshot(&a,time(NULL),&state);
+    cJSON *command=cJSON_CreateObject();
+    cJSON_AddNumberToObject(command,"v",1);
+    cJSON_AddStringToObject(command,"method","requests.decide");
+    cJSON_AddStringToObject(command,"generation",state.generation);
+    cJSON_AddNumberToObject(command,"revision",(double)state.revision);
+    cJSON_AddStringToObject(command,"request_id",request.request_id);
+    cJSON_AddStringToObject(command,"decision","approve");
+    cJSON_AddNumberToObject(command,"caps",MD_CAP_VIDEO);
+    cJSON_AddBoolToObject(command,"remember",false);
+    cJSON_AddNumberToObject(command,"features",MD_FEATURE_SCREENSHOT);
+    v=md_management_call(path,command);
+    MD_CHECK(v && !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(v,"ok")));
+    cJSON_Delete(v);
+    MD_CHECK(!md_features_write(command,MD_FEATURE_ALL));
+    v=md_management_call(path,command); cJSON_Delete(command);
+    MD_CHECK(v && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(v,"ok")));
+    cJSON *approved=cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(v,"requests"),0);
+    MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(approved,"features"))==MD_FEATURE_SCREENSHOT);
+    cJSON_Delete(v);
     // Symlink and unsafe parent rejection, also on client.
     char link[108];snprintf(link,sizeof(link),"%s/link",dir);MD_CHECK(!symlink(path,link));
     MD_CHECK(!call(link,"management.snapshot"));unlink(link);

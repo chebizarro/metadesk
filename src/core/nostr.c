@@ -1141,10 +1141,15 @@ static bool list_append_copy(NostrList *list, const char *tag,
 
 /* Both public tags and decrypted NIP-51 items use the md-jqnz raw-tag
  * policy. Wrong-arity grants stay invalid across unrelated edits. */
+#define FEATURE_RECORD_PREFIX "features_v1:"
 static bool allowlist_item(NostrList *list, const char *name, const char *value,
                            const char *third, size_t arity) {
     if (!name || !value) return true;
-    if (!strcmp(name, "p")) return list_append_copy(list, name, value, third);
+    if (!strcmp(name, "p")) {
+        if (arity != 3 && third && !strncmp(third, FEATURE_RECORD_PREFIX, sizeof(FEATURE_RECORD_PREFIX)-1))
+            third = FEATURE_RECORD_PREFIX; /* keep malformed feature records read-only */
+        return list_append_copy(list, name, value, third);
+    }
     if (!strcmp(name, "metadesk-caps"))
         return list_append_copy(list, name, value, arity == 3 && third ? third : "");
     return true;
@@ -1245,6 +1250,7 @@ static bool allowlist_from_event(MdNostr *n, NostrEvent *ev, NostrList **out,
 }
 
 static uint32_t entry_grant(const NostrList *list, const char *pk);
+static uint32_t projected_features(const void *policy, const char *peer);
 
 static size_t deny_index(const MdLocalDeny *denies, const char *peer) {
     size_t i = 0;
@@ -1266,7 +1272,7 @@ static uint32_t projected_grant(const void *policy, const char *peer) {
 static MdNostrAclView acl_view(MdNostr *n) {
     return (MdNostrAclView){ .version = n->acl_version,
         .loaded = n->acl_state == MD_NOSTR_ACL_LOADED,
-        .grant = projected_grant,
+        .grant = projected_grant, .feature_grant = projected_features,
         .policy = n };
 }
 
@@ -3442,7 +3448,8 @@ int md_nostr_parse_caps(const char *text, uint32_t *out) {
 
 /* Caller holds allowlist_mu. Membership and scope are read atomically from
  * the same winning event. Never infer policy from a p tag's extra field. */
-static uint32_t entry_grant(const NostrList *list, const char *pk) {
+static uint32_t entry_grant_checked(const NostrList *list, const char *pk, bool *valid) {
+    *valid = false;
     if (!pk || strlen(pk) != 64 || strspn(pk, "0123456789abcdef") != 64) return 0;
     unsigned members = 0, grants = 0;
     uint32_t caps = 0;
@@ -3456,7 +3463,61 @@ static uint32_t entry_grant(const NostrList *list, const char *pk) {
                 md_nostr_parse_caps(e->extra + 3, &caps)) return 0;
         }
     }
-    return members == 1 && grants == 1 ? caps : 0;
+    *valid = members == 1 && grants == 1;
+    return *valid ? caps : 0;
+}
+
+static uint32_t entry_grant(const NostrList *list, const char *pk) {
+    bool valid;
+    return entry_grant_checked(list, pk, &valid);
+}
+
+/* Optional private membership metadata. A legacy reader preserves the third
+ * p field but entry_grant ignores it. Never append to the arity-3 scope tag. */
+static uint32_t entry_features(const NostrList *list, const char *pk, bool *present, bool *known) {
+    *present = false;
+    *known = true;
+    uint32_t features = 0;
+    if (!list) return 0;
+    for (size_t i = 0; i < list->count; ++i) {
+        NostrListEntry *e = list->entries[i];
+        if (!e || !e->tag_name || strcmp(e->tag_name, "p") || !e->value || strcmp(e->value, pk) ||
+            !e->extra || strncmp(e->extra, FEATURE_RECORD_PREFIX, sizeof(FEATURE_RECORD_PREFIX) - 1))
+            continue;
+        if (*present) { *known = false; return 0; }
+        *present = true;
+        const char *json = e->extra + sizeof(FEATURE_RECORD_PREFIX) - 1;
+        cJSON *root = strlen(json) <= 256 && md_session_json_strings_safe(json) ?
+            cJSON_ParseWithOpts(json, NULL, true) : NULL;
+        *known = cJSON_IsObject(root) && cJSON_GetArraySize(root) == 1 &&
+            !md_features_read(root, &features) && features != 0;
+        cJSON_Delete(root);
+        if (!*known) return 0;
+    }
+    return features;
+}
+
+static uint32_t projected_features(const void *policy, const char *peer) {
+    const MdNostr *n = policy;
+    if (locally_denied(n, peer) || n->acl_decode_failed || n->acl_review_required) return 0;
+    bool valid, present, known;
+    entry_grant_checked(n->allowlist, peer, &valid);
+    return valid ? entry_features(n->allowlist, peer, &present, &known) : 0;
+}
+
+static bool feature_editable(const NostrList *list, const char *pk, bool vocabulary) {
+    bool present, known;
+    entry_features(list, pk, &present, &known);
+    return !present || (known && vocabulary);
+}
+
+bool md_nostr_allowlist_feature_editable(MdNostr *n, const char *pk, bool vocabulary) {
+    if (!pk || !owns_host(n) || !operation_begin(n)) return false;
+    pthread_mutex_lock(&n->allowlist_mu);
+    bool ok = n->acl_state == MD_NOSTR_ACL_LOADED && feature_editable(n->allowlist, pk, vocabulary);
+    pthread_mutex_unlock(&n->allowlist_mu);
+    operation_end(n);
+    return ok;
 }
 
 uint32_t md_nostr_granted_capabilities_known(MdNostr *n, const char *pk,
@@ -3548,7 +3609,7 @@ static NostrEvent *build_allowlist_event(MdNostr *n, const NostrList *list,
 }
 
 static int allowlist_edit(MdNostr *n, const char *pk, const char *caps, bool add,
-                           const MdAllowlistEntry *confirmed, size_t count, bool migrate, const uint64_t *expected,
+                           uint32_t features, bool vocabulary, const MdAllowlistEntry *confirmed, size_t count, bool migrate, const uint64_t *expected,
                            MdNostrAclVisit commit, void *data) {
     if (!n || !n->signer || (!migrate && (!pk || strlen(pk) != 64 ||
         strspn(pk, "0123456789abcdef") != 64))) return -1;
@@ -3557,6 +3618,17 @@ static int allowlist_edit(MdNostr *n, const char *pk, const char *caps, bool add
     if (add && caps && md_nostr_parse_caps(caps, &parsed)) return -1;
     char wire[64];
     snprintf(wire, sizeof(wire), "v1:%s", cap_names[parsed]);
+    char feature_wire[sizeof(FEATURE_RECORD_PREFIX) + 256] = "";
+    if (features) {
+        cJSON *root = cJSON_CreateObject();
+        char *json = vocabulary && root && !md_features_write(root, features) ?
+            cJSON_PrintUnformatted(root) : NULL;
+        cJSON_Delete(root);
+        if (!json) return -1;
+        int len = snprintf(feature_wire, sizeof(feature_wire), "%s%s", FEATURE_RECORD_PREFIX, json);
+        free(json);
+        if (len < 0 || (size_t)len >= sizeof(feature_wire)) return -1;
+    }
     int ret = -1;
     NostrList *candidate = NULL;
     cJSON *private_items = NULL;
@@ -3578,6 +3650,10 @@ static int allowlist_edit(MdNostr *n, const char *pk, const char *caps, bool add
         (!migrate && n->acl_review_required)) {
         pthread_mutex_unlock(&n->allowlist_mu);
         return -1;
+    }
+    if (!migrate && !feature_editable(n->allowlist, pk, vocabulary)) {
+        pthread_mutex_unlock(&n->allowlist_mu);
+        return -3;
     }
     /* Migration confirms the complete membership, not a partial union. Duplicate
      * source records normalize only through this explicit per-principal review. */
@@ -3601,6 +3677,7 @@ static int allowlist_edit(MdNostr *n, const char *pk, const char *caps, bool add
         if (n->allowlist) for (size_t i = 0; valid && i < n->allowlist->count; i++) {
             NostrListEntry *e = n->allowlist->entries[i];
             if (!e || !e->tag_name || !e->value || strcmp(e->tag_name, "p")) continue;
+            if (!feature_editable(n->allowlist, e->value, false)) { valid = false; break; }
             bool found = false;
             for (size_t j = 0; j < count; j++)
                 if (!strcmp(e->value, confirmed[j].pubkey_hex)) found = true;
@@ -3609,6 +3686,8 @@ static int allowlist_edit(MdNostr *n, const char *pk, const char *caps, bool add
         if (!valid) { pthread_mutex_unlock(&n->allowlist_mu); return -1; }
     }
     unsigned members = 0, scopes = 0;
+    bool present = false, known = true;
+    uint32_t old_features = migrate ? 0 : entry_features(n->allowlist, pk, &present, &known);
     bool same = false;
     if (!migrate && n->allowlist) for (size_t i = 0; i < n->allowlist->count; i++) {
         NostrListEntry *e = n->allowlist->entries[i];
@@ -3620,7 +3699,7 @@ static int allowlist_edit(MdNostr *n, const char *pk, const char *caps, bool add
         }
     }
     if (!migrate && ((!add && !members && !scopes) || (add && members &&
-        (!caps || (members == 1 && scopes == 1 && same))))) {
+        (!caps || (members == 1 && scopes == 1 && same && old_features == features))))) {
         /* No EVENT is needed, but a Remember claim still completes against
          * this exact already-winning policy. */
         if (commit) {
@@ -3650,7 +3729,7 @@ static int allowlist_edit(MdNostr *n, const char *pk, const char *caps, bool add
         built = list_append_copy(candidate, "p", confirmed[i].pubkey_hex, NULL) &&
                 list_append_copy(candidate, "metadesk-caps", confirmed[i].pubkey_hex, wire);
     }
-    if (built && !migrate && add) built = list_append_copy(candidate, "p", pk, NULL) &&
+    if (built && !migrate && add) built = list_append_copy(candidate, "p", pk, features ? feature_wire : NULL) &&
                              list_append_copy(candidate, "metadesk-caps", pk, wire);
     uint64_t version = n->acl_version;
     int64_t created = (int64_t)time(NULL);
@@ -3722,7 +3801,7 @@ static int allowlist_edit(MdNostr *n, const char *pk, const char *caps, bool add
 }
 
 static int allowlist_remove(MdNostr *n, const char *pk) {
-    return allowlist_edit(n, pk, NULL, false, NULL, 0, false, NULL, NULL, NULL);
+    return allowlist_edit(n, pk, NULL, false, 0, false, NULL, 0, false, NULL, NULL, NULL);
 }
 
 static int allowlist_count(const MdNostr *n) {
@@ -3754,6 +3833,9 @@ static int allowlist_get_entry(const MdNostr *n, int index,
                      entry->value ? entry->value : "");
             snprintf(out->caps, sizeof(out->caps), "%s",
                      cap_names[n->acl_review_required ? 0 : entry_grant(n->allowlist, entry->value)]);
+            bool present, known;
+            out->features = entry_features(n->allowlist, entry->value, &present, &known);
+            out->feature_locked = !known;
             out->review_required = n->acl_review_required;
             ret = 0;
             break;
@@ -3765,7 +3847,7 @@ static int allowlist_get_entry(const MdNostr *n, int index,
 
 int md_nostr_allowlist_migrate(MdNostr *n, const MdAllowlistEntry *confirmed, size_t count) {
     if (!owns_host(n) || !operation_begin(n)) return -1;
-    int ret = allowlist_edit(n, NULL, NULL, false, confirmed, count, true, NULL, NULL, NULL);
+    int ret = allowlist_edit(n, NULL, NULL, false, 0, false, confirmed, count, true, NULL, NULL, NULL);
     if (is_stopped(n)) ret = -1;
     operation_end(n);
     return ret;
@@ -3791,6 +3873,9 @@ int md_nostr_allowlist_snapshot_version(MdNostr *n, MdAllowlistEntry **entries, 
                 snprintf(copy[used].pubkey_hex, sizeof(copy[used].pubkey_hex), "%s", e->value);
                 snprintf(copy[used].caps, sizeof(copy[used].caps), "%s",
                          cap_names[n->acl_review_required ? 0 : entry_grant(n->allowlist, e->value)]);
+                bool present, known;
+                copy[used].features = entry_features(n->allowlist, e->value, &present, &known);
+                copy[used].feature_locked = !known;
                 copy[used].review_required = n->acl_review_required;
                 ++used;
             }
@@ -3810,8 +3895,12 @@ int md_nostr_allowlist_snapshot(MdNostr *n, MdAllowlistEntry **entries, size_t *
     return md_nostr_allowlist_snapshot_version(n, entries, count, NULL);
 }
 int md_nostr_allowlist_edit_version(MdNostr *n, const char *pk, const char *caps, uint64_t version) {
+    return md_nostr_allowlist_set_features(n, pk, caps, 0, false, version);
+}
+int md_nostr_allowlist_set_features(MdNostr *n, const char *pk, const char *caps,
+    uint32_t features, bool vocabulary, uint64_t version) {
     if (!owns_host(n) || !operation_begin(n)) return -1;
-    int ret = allowlist_edit(n, pk, caps, caps != NULL, NULL, 0, false, &version, NULL, NULL);
+    int ret = allowlist_edit(n, pk, caps, caps != NULL, features, vocabulary, NULL, 0, false, &version, NULL, NULL);
     if (is_stopped(n)) ret = -1;
     operation_end(n);
     return ret;
@@ -3912,8 +4001,12 @@ int md_nostr_publish_signed_json(MdNostr *n, const char *json) {
 
 int md_nostr_allowlist_add_committed(MdNostr *n, const char *pk, const char *caps,
                                      MdNostrAclVisit commit, void *data) {
+    return md_nostr_allowlist_remember_features(n, pk, caps, 0, false, commit, data);
+}
+int md_nostr_allowlist_remember_features(MdNostr *n, const char *pk, const char *caps,
+    uint32_t features, bool vocabulary, MdNostrAclVisit commit, void *data) {
     if (!owns_host(n) || !operation_begin(n)) return -1;
-    int ret = allowlist_edit(n, pk, caps, true, NULL, 0, false, NULL, commit, data);
+    int ret = allowlist_edit(n, pk, caps, true, features, vocabulary, NULL, 0, false, NULL, commit, data);
     if (is_stopped(n)) ret = -1;
     operation_end(n);
     return ret;

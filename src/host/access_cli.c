@@ -1,6 +1,7 @@
 #include "accounts.h"
 #include "fips_addr.h"
 #include "nostr.h"
+#include "session.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -96,9 +97,15 @@ int md_host_access_cli(int argc, char **argv) {
         MdAllowlistEntry *entries = NULL;
         size_t count = 0;
         rc = md_nostr_allowlist_snapshot(nostr, &entries, &count);
-        if (!rc) for (size_t i = 0; i < count; ++i)
-            printf("%s\t%s%s\n", entries[i].pubkey_hex, entries[i].caps,
+        if (!rc) for (size_t i = 0; i < count; ++i) {
+            printf("%s\t%s%s", entries[i].pubkey_hex, entries[i].caps,
                    entries[i].review_required ? "\tlegacy-public-review-required" : "");
+            const char *names[MD_FEATURE_COUNT];
+            int n = md_features_to_strings(entries[i].features, names, MD_FEATURE_COUNT);
+            for (int j = 0; j < n; ++j) printf("%s%s", j ? "," : "\tfeatures_v1:", names[j]);
+            if (entries[i].feature_locked) printf("\tunknown-feature-vocabulary");
+            putchar('\n');
+        }
         free(entries);
         if (!rc && fflush(stdout)) rc = -1;
     } else if (migrate) {

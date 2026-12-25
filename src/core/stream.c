@@ -1436,7 +1436,8 @@ int md_stream_accept_binding_commit(MdStream *s, MdSession *session,
     MdSessionAccept ack = {
         .clipboard_directions = session->clipboard_directions,
         .quality = session->quality, .quality_present = session->quality_present,
-        .granted = session->capabilities,
+        .granted = session->capabilities, .features = session->features,
+        .live_grants = session->features != 0,
         .tree_format = session->tree_format,
     };
     memcpy(ack.session_id, session->session_id, sizeof(ack.session_id));

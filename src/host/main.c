@@ -23,6 +23,7 @@
 #include "input.h"
 #include "input_event.h"
 #include "session.h"
+#include "capability_policy.h"
 #include "packet.h"
 #include "stream.h"
 #include "agent.h"
@@ -126,7 +127,7 @@ typedef struct {
     MdHostAccess *access;
     bool attended;
     uint32_t supported_caps;
-    uint32_t approved_caps;
+    uint32_t approved_caps, approved_features;
     MdHostGrantSource grant_source;
     /* Candidate/connection owner joins this watcher before stream destruction. */
     pthread_t policy_thread;
@@ -444,6 +445,7 @@ static void host_take_under_acl(const MdNostrAclView *policy, void *data) {
     ctx->pending_req = q.request;
     strcpy(ctx->pending_client_pk, q.peer);
     ctx->approved_caps = q.granted;
+    ctx->approved_features = q.features;
     ctx->grant_source = q.source;
     ctx->session_requested = 1;
 }
@@ -477,7 +479,7 @@ static void host_rearm_request(HostCtx *ctx) {
                           strerror(released));
     if (ctx->access) md_host_access_release(ctx->access, ctx->pending_req.request_id);
     ctx->input_edges = false;
-    ctx->approved_caps = 0;
+    ctx->approved_caps = ctx->approved_features = 0;
     ctx->grant_source = MD_HOST_GRANT_NONE;
     memset(&ctx->pending_req, 0, sizeof(ctx->pending_req));
     ctx->pending_client_pk[0] = '\0';
@@ -557,8 +559,10 @@ static void host_auto_under_acl(const MdNostrAclView *policy, void *data) {
     work->grant = policy->grant(policy->policy, work->peer) &
         work->request->capabilities & work->ctx->supported_caps;
     if (work->grant)
-        work->admission = md_host_access_auto(work->ctx->access, work->peer, work->request,
-            work->grant, (int64_t)time(NULL));
+        work->admission = md_host_access_auto_features(work->ctx->access, work->peer, work->request,
+            work->grant, work->request->live_grants ?
+                work->request->features & md_nostr_acl_features(policy, work->peer) &
+                    work->ctx->access->view.supported_features : 0, (int64_t)time(NULL));
 }
 
 /* Private presence does not touch the session slot or admission replay ledger. */
@@ -1637,6 +1641,7 @@ static void usage(const char *argv0) {
                     "                   action tools also need their 'input' grant\n");
     fprintf(stderr, "  --mcp-http [PORT] Start MCP HTTP+SSE server (default: 7710)\n");
     fprintf(stderr, "  --mcp-http-bind ADDR  HTTP listen address (default: ::1)\n");
+    fprintf(stderr, "  --capability-policy ABSOLUTE_PATH  Load a private feature policy once at startup\n");
     fprintf(stderr, "  --clipboard MODE Restrict granted clipboard: off|send|receive|both (default both; grant required)\n");
     fprintf(stderr, "  --no-input       Disable input injection and omit MCP action tools\n");
     fprintf(stderr, "  --input-backend auto|portal|uinput|wayland  Input backend (default: auto)\n");
@@ -1837,6 +1842,7 @@ static int host_accept_request(HostCtx *ctx, MdNostr *nostr,
     int rc = md_session_accept(ctx->session, session_id, granted);
     if (!rc) {
         pthread_mutex_lock(&ctx->client_mu);
+        ctx->session->features = ctx->access ? ctx->approved_features : 0;
         ctx->session->clipboard_directions=clipboard_directions;
         ctx->control_epoch++;
         if (ctx->capture_ready && ctx->pending_req.output[0] &&
@@ -2075,6 +2081,7 @@ static int host_run(int argc, char **argv) {
     bool no_input = false;
     bool attended = false;
     const char *management_socket = NULL;
+    const char *capability_policy_path = NULL;
     MdInputConfig input_options = {0};
     bool signaling_option = false;
     const char *mcp_http_bind = NULL;
@@ -2225,6 +2232,13 @@ static int host_run(int argc, char **argv) {
             if (backend) input_options.backend = argv[++i];
             else input_options.wayland_display = argv[++i];
         }
+        else if (!strcmp(argv[i], "--capability-policy")) {
+            if (capability_policy_path || i + 1 == argc) {
+                fprintf(stderr, "ERROR: --capability-policy requires one absolute path\n");
+                return 1;
+            }
+            capability_policy_path = argv[++i];
+        }
         else if (!strcmp(argv[i],"--clipboard") && i+1<argc) {
             int d=md_clipboard_directions_parse(argv[++i]);
             if (d<0) { fprintf(stderr,"ERROR: --clipboard requires off|send|receive|both\n"); return 1; }
@@ -2283,6 +2297,12 @@ static int host_run(int argc, char **argv) {
             usage(argv[0]);
             return 0;
         }
+    }
+
+    MdCapabilityPolicy capability_policy;
+    if (!md_capability_policy_load(capability_policy_path, &capability_policy)) {
+        fprintf(stderr, "ERROR: invalid or non-private capability policy\n");
+        return 1;
     }
 
 #ifndef MD_HAVE_PORTAL_INPUT
@@ -2540,6 +2560,7 @@ static int host_run(int argc, char **argv) {
         md_account_startup_clear(&account);
         return 1;
     }
+    md_host_access_set_features(&access, capability_policy.enabled);
     md_host_access_lifecycle(&access, managed, "starting");
     MdManagementIpc *management = NULL;
     /* Initialize session state */

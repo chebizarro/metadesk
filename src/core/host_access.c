@@ -141,7 +141,7 @@ void md_host_access_stop(MdHostAccess *a) {
         a->successor = (MdHostRequest){0};
         a->view.count = 0;
         a->view.revoked = true;
-        a->view.active.granted = 0;
+        a->view.active.granted = a->view.active.features = 0;
         changed(a);
     }
     pthread_mutex_unlock(&a->mu);
@@ -194,9 +194,19 @@ bool md_host_access_wait(MdHostAccess *a, uint64_t rev) {
     bool live = !a->stopped;
     pthread_mutex_unlock(&a->mu); return live;
 }
+void md_host_access_set_features(MdHostAccess *a, uint32_t features) {
+    a->view.supported_features = features & MD_FEATURE_ALL;
+}
+
 int md_host_access_decide(MdHostAccess *a, const char *g, uint64_t rev,
     const char *id, bool approve, bool remember, uint32_t caps, uint32_t supported,
     int64_t now, MdHostRequest *selected) {
+    return md_host_access_decide_features(a, g, rev, id, approve, remember, caps, supported,
+                                          0, now, selected);
+}
+int md_host_access_decide_features(MdHostAccess *a, const char *g, uint64_t rev,
+    const char *id, bool approve, bool remember, uint32_t caps, uint32_t supported,
+    uint32_t features, int64_t now, MdHostRequest *selected) {
     pthread_mutex_lock(&a->mu);
     expire(a, now);
     int i = find(a, id), rc = -1;
@@ -204,7 +214,10 @@ int md_host_access_decide(MdHostAccess *a, const char *g, uint64_t rev,
     MdHostRequest *q = &a->view.requests[i];
     if (!approve) { if (selected) *selected = *q; remove_at(a, (size_t)i); rc = 0; goto done; }
     if (busy(a) || !caps || (caps & ~(q->request.capabilities & supported & MD_HOST_ACCESS_CAPS))) goto done;
+    if (features && (!q->request.live_grants ||
+        (features & ~(q->request.features & a->view.supported_features)))) goto done;
     q->granted = caps;
+    q->features = features;
     q->source = remember ? MD_HOST_GRANT_NONE : MD_HOST_GRANT_ONCE;
     q->state = remember ? MD_HOST_REMEMBERING : MD_HOST_APPROVED;
     q->remember_claim = remember ? a->view.revision + 1 : 0;
@@ -224,7 +237,7 @@ int md_host_access_remembered(MdHostAccess *a, const MdHostRequest *claim,
         a->view.requests[i].remember_claim = 0;
         a->view.requests[i].state = published ? MD_HOST_APPROVED : MD_HOST_PENDING;
         a->view.requests[i].source = published ? MD_HOST_GRANT_REMEMBERED : MD_HOST_GRANT_NONE;
-        if (!published) a->view.requests[i].granted = 0;
+        if (!published) a->view.requests[i].granted = a->view.requests[i].features = 0;
         changed(a); if (published) rc = 0;
     }
     pthread_mutex_unlock(&a->mu); return rc;
@@ -239,7 +252,7 @@ static void clear_active(MdHostAccess *a) {
     a->active_taken = false;
     a->startup_until = 0;
     a->view.occupied = a->view.revoked = a->view.legacy_reduced = false;
-    a->view.ceiling = 0;
+    a->view.ceiling = a->view.feature_ceiling = 0;
     a->view.applied_acl_version = a->grant_revision = 0;
     a->live_grants = a->policy_removed = false;
     a->view.active = (MdHostRequest){0};
@@ -249,7 +262,12 @@ static void clear_active(MdHostAccess *a) {
 
 MdHostAdmission md_host_access_auto(MdHostAccess *a, const char *peer, const MdSessionRequest *r,
                                    uint32_t caps, int64_t now) {
-    if (!request_ok(peer, r, now) || !caps || (caps & ~(r->capabilities & MD_HOST_ACCESS_CAPS)))
+    return md_host_access_auto_features(a, peer, r, caps, 0, now);
+}
+MdHostAdmission md_host_access_auto_features(MdHostAccess *a, const char *peer,
+    const MdSessionRequest *r, uint32_t caps, uint32_t features, int64_t now) {
+    if (!request_ok(peer, r, now) || !caps || (caps & ~(r->capabilities & MD_HOST_ACCESS_CAPS)) ||
+        (features && (!r->live_grants || (features & ~(r->features & a->view.supported_features)))))
         return MD_HOST_ADMISSION_DROP;
     pthread_mutex_lock(&a->mu);
     MdHostAdmission rc = MD_HOST_ADMISSION_DROP;
@@ -264,7 +282,7 @@ MdHostAdmission md_host_access_auto(MdHostAccess *a, const char *peer, const MdS
     if (p->retain_until < slot->retain_until) p->retain_until = slot->retain_until;
 
     expire(a, now);
-    MdHostRequest q = { .request = *r, .granted = caps,
+    MdHostRequest q = { .request = *r, .granted = caps, .features = features,
         .state = MD_HOST_APPROVED, .source = MD_HOST_GRANT_REMEMBERED };
     memcpy(q.peer, peer, 65);
     if (busy(a)) {
@@ -315,6 +333,11 @@ bool md_host_access_expire_successor(MdHostAccess *a, int64_t now, MdHostRequest
     return expired;
 }
 
+static bool covered(const MdNostrAclView *policy, const MdHostRequest *q) {
+    return !(q->granted & ~policy->grant(policy->policy, q->peer)) &&
+           !(q->features & ~md_nostr_acl_features(policy, q->peer));
+}
+
 bool md_host_access_take(MdHostAccess *a, int64_t now, const MdNostrAclView *policy,
                          MdHostRequest *out) {
     pthread_mutex_lock(&a->mu);
@@ -325,7 +348,7 @@ bool md_host_access_take(MdHostAccess *a, int64_t now, const MdNostrAclView *pol
         now < a->successor.request.expires_at) {
         MdHostRequest q = a->successor;
         a->successor = (MdHostRequest){0};
-        if (policy->loaded && (policy->grant(policy->policy, q.peer) & q.granted) == q.granted &&
+        if (policy->loaded && covered(policy, &q) &&
             md_session_request_freshness(&q.request, now, q.request.issued_at) == MD_SESSION_REQUEST_FRESH)
             reserve(a, &q);
         changed(a);
@@ -348,7 +371,7 @@ static bool slot_valid(MdHostAccess *a, const char *id) {
 
 static void revoke(MdHostAccess *a) {
     a->view.revoked = true;
-    a->view.active.granted = 0;
+    a->view.active.granted = a->view.active.features = 0;
     changed(a);
 }
 
@@ -362,12 +385,12 @@ void md_host_access_project(const MdNostrAclView *policy, void *access) {
     for (size_t i = 0; i < a->view.count;) {
         MdHostRequest *q = &a->view.requests[i];
         if (q->source == MD_HOST_GRANT_REMEMBERED &&
-            (q->granted & policy->grant(policy->policy, q->peer)) != q->granted)
+            !covered(policy, q))
             remove_at(a, i);
         else ++i;
     }
     if (a->successor.peer[0] &&
-        (a->successor.granted & policy->grant(policy->policy, a->successor.peer)) != a->successor.granted) {
+        !covered(policy, &a->successor)) {
         a->successor = (MdHostRequest){0};
         changed(a);
     }
@@ -375,12 +398,14 @@ void md_host_access_project(const MdNostrAclView *policy, void *access) {
     if (a->view.occupied && q->source == MD_HOST_GRANT_REMEMBERED) {
         a->view.applied_acl_version = policy->version;
         uint32_t reduced = q->granted & policy->grant(policy->policy, q->peer);
-        if (!a->view.revoked && reduced != q->granted) {
+        uint32_t features = q->features & md_nostr_acl_features(policy, q->peer);
+        if (!a->view.revoked && (reduced != q->granted || features != q->features)) {
             if (!reduced || !a->view.session_id[0]) {
                 a->policy_removed = !reduced;
                 revoke(a);
             } else {
                 q->granted = reduced;
+                q->features = features;
                 if (a->live_grants) a->grant_revision++;
                 else a->view.legacy_reduced = true;
                 changed(a);
@@ -427,10 +452,12 @@ bool md_host_access_prepare(MdHostAccess *a, const char *id, MdSession *session,
     uint32_t caps = session->capabilities;
     bool ok = negotiating(a, id, loaded, now) && !a->view.ceiling && caps &&
         (a->view.active.granted & caps) == caps &&
+        session->features == a->view.active.features &&
         md_session_prepare_binding(session, accept, now_ms) == 0;
     if (ok) {
         accept->live_grants = a->live_grants = a->view.active.request.live_grants;
         a->view.ceiling = a->view.active.granted = caps;
+        a->view.feature_ceiling = session->features;
         changed(a);
     }
     pthread_mutex_unlock(&a->mu);
@@ -444,6 +471,7 @@ bool md_host_access_bound(MdHostAccess *a, const char *id, MdSession *session,
     uint64_t now_ms = (uint64_t)md_now_ms();
     bool ok = now_ms < deadline_ms && negotiating(a, id, loaded, now) && a->view.ceiling &&
         a->view.active.granted == a->view.ceiling && session->capabilities == a->view.ceiling &&
+        a->view.active.features == a->view.feature_ceiling && session->features == a->view.feature_ceiling &&
         md_session_consume_binding(session, proof, len, now_ms) == 0;
     if (ok) {
         snprintf(a->view.session_id, sizeof(a->view.session_id), "%s", session->session_id);
@@ -456,7 +484,8 @@ bool md_host_access_bound(MdHostAccess *a, const char *id, MdSession *session,
 static MdHostGrantUpdate grant_update(MdHostAccess *a, const char *id) {
     MdHostGrantUpdate update = {0};
     if (slot_valid(a, id)) {
-        update.grants = (MdSessionGrants){a->grant_revision, a->view.active.granted};
+        update.grants = (MdSessionGrants){.revision = a->grant_revision,
+            .granted = a->view.active.granted, .features = a->view.active.features};
     } else {
         update.send_end = !a->stopped && a->view.occupied && a->view.session_id[0] &&
             a->live_grants && a->policy_removed && !strcmp(a->view.active.request.request_id, id);
