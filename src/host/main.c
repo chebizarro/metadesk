@@ -14,6 +14,11 @@
  */
 #include "md_host_version.h"
 #include "host_services.h"
+#include "mcp_tools.h"
+#ifdef MD_HAVE_HOST_AUDIO
+#include "host_audio.h"
+#include "mcp_audio.h"
+#endif
 #include "instance_lock.h"
 #ifdef MD_HAVE_PORTAL_INPUT
 #include "portal_session.h"
@@ -2068,14 +2073,54 @@ static void screenshot_source_lost(void *data)
 {
     md_mcp_context_invalidate(data, MD_FEATURE_SCREENSHOT);
 }
+
+static uint64_t host_mcp_screenshot_geometry(void *data) {
+    HostServices *s = data;
+    return s->screenshot.instance ? host_screenshot_providers.screenshot_geometry(s->screenshot.instance) : 0;
+}
+
+static MdMcpOutcome host_mcp_screenshot_start(void *data, const MdMcpCaller *caller,
+                                              const uint32_t region[4], uint64_t geometry) {
+    HostServices *s = data;
+    if (!s->screenshot.instance) return (MdMcpOutcome){ .code = MD_MCP_UNAVAILABLE };
+    return host_screenshot_providers.screenshot_start(s->screenshot.instance, caller, region, geometry);
+}
+#endif
+
+static uint32_t host_mcp_ready(void *data) {
+    HostServices *s = data;
+    if (atomic_load(&s->fenced)) return 0;
+    uint32_t ready = 0;
+#ifdef MD_HAVE_SCREENSHOT
+    if (s->screenshot.instance) ready |= host_screenshot_providers.ready(s->screenshot.instance);
+#endif
+#ifdef MD_HAVE_HOST_AUDIO
+    ready |= host_audio_ready(s) & MD_FEATURE_AUDIO_RECORD;
+#endif
+    return ready;
+}
+
+#ifdef MD_HAVE_HOST_AUDIO
+static uint32_t host_mcp_commit_ready(void *data) {
+    return (MD_FEATURE_ALL & ~MD_FEATURE_AUDIO_RECORD) | (host_audio_ready(data) & MD_FEATURE_AUDIO_RECORD);
+}
 #endif
 
 static void host_mcp_configure_services(MdMcpBridgeConfig *config, HostServices *services,
                                         HostMcpAcl *acl) {
+    services->mcp_providers = (MdMcpHostProviders){
+        .ready = host_mcp_ready,
+        .operation = host_services_mcp_operation,
+#ifdef MD_HAVE_HOST_AUDIO
+        .commit_ready = host_mcp_commit_ready,
+#endif
+    };
+    config->host_providers = &services->mcp_providers;
+    config->host_provider_context = services;
 #ifdef MD_HAVE_SCREENSHOT
     if (services->screenshot.instance) {
-        config->host_providers = &host_screenshot_providers;
-        config->host_provider_context = services->screenshot.instance;
+        services->mcp_providers.screenshot_geometry = host_mcp_screenshot_geometry;
+        services->mcp_providers.screenshot_start = host_mcp_screenshot_start;
     } else if (services->capture && (services->policy->enabled & MD_FEATURE_SCREENSHOT)) {
         fprintf(stderr, "host[mcp]: screenshot service unavailable\n");
     }
@@ -2088,6 +2133,23 @@ static void host_mcp_configure_services(MdMcpBridgeConfig *config, HostServices 
         config->http_nip98_grant_watch = host_mcp_acl_watch;
         config->http_live_features = host_mcp_acl_features;
     }
+}
+
+static MdMcpBridge *host_mcp_create_bridge(MdMcpBridgeConfig *config, HostServices *services) {
+    MdMcpBridge *bridge = md_mcp_bridge_create(config);
+    if (!bridge) return NULL;
+    MdMcpServer *server = md_mcp_bridge_get_server(bridge);
+    uint32_t media = (services->screenshot.instance ? MD_FEATURE_SCREENSHOT : 0) |
+                     (services->audio.instance ? MD_FEATURE_AUDIO_RECORD : 0);
+    if (md_mcp_register_media_cancel(server, media & services->policy->enabled)
+#ifdef MD_HAVE_HOST_AUDIO
+        || host_mcp_audio_register(server, services)
+#endif
+    ) {
+        md_mcp_bridge_destroy(bridge);
+        return NULL;
+    }
+    return bridge;
 }
 
 typedef struct {
@@ -2254,7 +2316,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         host_mcp_capture_failed(services);
     }
 #endif
-    bridge = md_mcp_bridge_create(&cfg);
+    bridge = host_mcp_create_bridge(&cfg, services);
     if (!bridge) {
         fprintf(stderr, "host[mcp]: failed to create MCP bridge\n");
         goto cleanup;
@@ -3140,8 +3202,10 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
         return 1;
     }
     host_services_start_files(&services, instance);
-    uint32_t offered_features = capability_policy.enabled &
-        (do_capture ? UINT32_MAX : ~(MD_FEATURE_SCREENSHOT | MD_FEATURE_AUDIO_LIVE | MD_FEATURE_AUDIO_RECORD));
+    /* Audio policy opt-in alone is not stream support. MCP record is
+     * projected by the registered source; viewer audio is not wired yet. */
+    uint32_t offered_features = capability_policy.enabled & ~(MD_FEATURE_AUDIO_LIVE | MD_FEATURE_AUDIO_RECORD);
+    if (!do_capture) offered_features &= ~MD_FEATURE_SCREENSHOT;
 #ifndef MD_HAVE_SCREENSHOT
     offered_features &= ~MD_FEATURE_SCREENSHOT;
 #endif
@@ -3644,7 +3708,7 @@ start_listener:
             goto shutdown;
         }
         host_mcp_configure_services(&http_auth, &services, borrowed_acl);
-        mcp_worker.bridge = md_mcp_bridge_create(&http_auth);
+        mcp_worker.bridge = host_mcp_create_bridge(&http_auth, &services);
         MdMcpContext *context = md_mcp_server_context(md_mcp_bridge_get_server(mcp_worker.bridge));
         host_services_set_mcp(&services,context);
         host_mcp_acl_set_context(borrowed_acl,context);

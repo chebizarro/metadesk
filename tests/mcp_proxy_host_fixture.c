@@ -141,6 +141,7 @@ int main(int argc, char **argv) {
         md_mcp_server_register_tool(server, &act) ||
 #ifdef MD_HAVE_SCREENSHOT
         md_mcp_register_screenshot_tools(server, &tools) ||
+        md_mcp_register_media_cancel(server, MD_FEATURE_SCREENSHOT) ||
 #endif
         !(g_http = md_mcp_http_create(&hcfg)) ||
         md_mcp_server_set_write_fn(server, md_mcp_http_write, g_http)) {

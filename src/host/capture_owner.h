@@ -29,6 +29,12 @@ int host_capture_owner_arm(HostCaptureOwner *owner, uint32_t timeout_ms,
                            HostCaptureFrame *first);
 /* Thread-safe terminal cache fence; performs no native capture calls. */
 void host_capture_owner_fence(HostCaptureOwner *owner);
+/* One locally armed sibling source. The invalidator runs under the owner lock
+ * on generation change and must do memory-only work, never call the owner.
+ * Stop/quiesce native callbacks and unbind before destroying either object. */
+bool host_capture_owner_bind_audio(HostCaptureOwner *, void *audio,
+                                   void (*invalidate_audio)(void *), uint64_t *generation);
+void host_capture_owner_unbind_audio(HostCaptureOwner *, void *audio);
 void host_capture_owner_stop(HostCaptureOwner *owner);
 /* All users (including concurrent snapshot callers) must be quiesced. */
 void host_capture_owner_destroy(HostCaptureOwner *owner);

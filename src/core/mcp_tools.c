@@ -583,14 +583,49 @@ static MdMcpOutcome screenshot_get(const MdMcpCaller *caller, const cJSON *args,
         cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, "handle")));
 }
 
-static MdMcpOutcome capability_cancel(const MdMcpCaller *caller, const cJSON *args, void *data)
+static uint32_t cancel_feature(const cJSON *args, void *data)
 {
     (void)data;
     const char *feature = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, "feature"));
-    if (!feature || strcmp(feature, "screenshot"))
-        return (MdMcpOutcome){ .code = MD_MCP_INVALID_ARGS };
+    if (!feature) return 0;
+    if (!strcmp(feature, "screenshot")) return MD_FEATURE_SCREENSHOT;
+    return !strcmp(feature, "audio-record") ? MD_FEATURE_AUDIO_RECORD : 0;
+}
+
+static MdMcpOutcome capability_cancel(const MdMcpCaller *caller, const cJSON *args, void *data)
+{
+    (void)data;
     return md_mcp_operation_cancel(caller,
         cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, "handle")));
+}
+
+int md_mcp_register_media_cancel(MdMcpServer *server, uint32_t features)
+{
+    features &= MD_FEATURE_SCREENSHOT | MD_FEATURE_AUDIO_RECORD;
+    if (!features || !md_mcp_server_context(server)) return 0;
+    static const char *const keys[] = { "handle", "feature" };
+    cJSON *schema = cJSON_Parse("{\"type\":\"object\",\"additionalProperties\":false,"
+        "\"required\":[\"handle\",\"feature\"],\"properties\":{"
+        "\"handle\":{\"type\":\"string\",\"pattern\":\"^[0-9a-f]{32}$\"},\"feature\":{\"enum\":[]}}}");
+    cJSON *properties = cJSON_GetObjectItemCaseSensitive(schema, "properties");
+    cJSON *allowed = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(properties, "feature"), "enum");
+    const char *names[2];
+    int count = md_features_to_strings(features, names, 2);
+    for (int i = 0; allowed && i < count; ++i) {
+        cJSON *name = cJSON_CreateString(names[i]);
+        if (!cJSON_AddItemToArray(allowed, name)) { cJSON_Delete(name); break; }
+    }
+    MdMcpTool tool = {
+        .name = "metadesk_capability_cancel", .description = "Cancel a media operation or discard its retained result.",
+        .input_schema = schema, .contextual = capability_cancel, .select_feature = cancel_feature,
+        .required_caps = MD_CAP_AGENT, .required_feature = features,
+        .argument_keys = keys, .required_arguments = 2, .argument_count = 2,
+    };
+    if (!allowed || cJSON_GetArraySize(allowed) != count || md_mcp_server_register_tool(server, &tool)) {
+        cJSON_Delete(schema);
+        return -1;
+    }
+    return 0;
 }
 
 int md_mcp_register_screenshot_tools(MdMcpServer *server, MdMcpToolCtx *ctx)
@@ -599,7 +634,6 @@ int md_mcp_register_screenshot_tools(MdMcpServer *server, MdMcpToolCtx *ctx)
         !ctx->host_providers->screenshot_start) return 0;
     static const char *const start_keys[] = { "region", "geometry" };
     static const char *const get_keys[] = { "handle" };
-    static const char *const cancel_keys[] = { "handle", "feature" };
 #define HANDLE_SCHEMA "\"handle\":{\"type\":\"string\",\"pattern\":\"^[0-9a-f]{32}$\"}"
     static const struct {
         const char *name, *description, *schema;
@@ -620,10 +654,6 @@ int md_mcp_register_screenshot_tools(MdMcpServer *server, MdMcpToolCtx *ctx)
         { "metadesk_screenshot_get", "Collect a screenshot as image/png.",
           "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"handle\"],"
           "\"properties\":{" HANDLE_SCHEMA "}}", screenshot_get, get_keys, 1, 1 },
-        { "metadesk_capability_cancel", "Cancel a screenshot or discard its retained result.",
-          "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"handle\",\"feature\"],"
-          "\"properties\":{" HANDLE_SCHEMA ",\"feature\":{\"const\":\"screenshot\"}}}",
-          capability_cancel, cancel_keys, 2, 2 },
     };
 #undef HANDLE_SCHEMA
     for (size_t i = 0; i < sizeof(tools) / sizeof(*tools); ++i) {

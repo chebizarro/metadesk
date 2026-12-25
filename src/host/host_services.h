@@ -48,6 +48,7 @@ typedef struct {
     HostFeatureActivity operations[HOST_FEATURE_ACTIVITY_LIMIT];
     MdHostAccess *access;
     MdMcpContext *mcp;
+    MdMcpHostProviders mcp_providers;
     void *stream_data;
     bool (*stream_stop)(void *, uint32_t, uint64_t);
     void *capture_stop_data;

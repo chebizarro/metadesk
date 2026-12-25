@@ -265,10 +265,17 @@ static int handle_tools_call(MdMcpServer *s, const MdJsonRpcId *id,
                                    tool->required_arguments, tool->argument_count))
                 outcome.code = MD_MCP_INVALID_ARGS;
             else if (id->type != MD_JSONRPC_ID_NONE) {
-                md_mcp_caller_refresh(&bound);
-                if (!tool_eligible(tool, &bound)) outcome.code = MD_MCP_DENIED;
-                else if (!md_mcp_reply_reserve(reply, &bound)) outcome.code = MD_MCP_BUSY;
-                else outcome = tool->contextual(&bound, arguments, tool->userdata);
+                uint32_t feature = tool->select_feature ? tool->select_feature(arguments, tool->userdata)
+                                                        : tool->required_feature;
+                if (!feature || (feature & (feature - 1)) || !(feature & tool->required_feature)) {
+                    outcome.code = MD_MCP_INVALID_ARGS;
+                } else {
+                    bound.required_feature = feature;
+                    md_mcp_caller_refresh(&bound);
+                    if (!(bound.features & feature)) outcome.code = MD_MCP_DENIED;
+                    else if (!md_mcp_reply_reserve(reply, &bound)) outcome.code = MD_MCP_BUSY;
+                    else outcome = tool->contextual(&bound, arguments, tool->userdata);
+                }
             }
         }
         if (id->type == MD_JSONRPC_ID_NONE) return 0;
@@ -797,7 +804,7 @@ int md_mcp_server_register_tool(MdMcpServer *server, const MdMcpTool *tool)
         return -1;
     if (tool->contextual && (!server->context || !tool->required_feature ||
         (tool->required_feature & ~MD_FEATURE_ALL) ||
-        (tool->required_feature & (tool->required_feature - 1)) ||
+        (!tool->select_feature && (tool->required_feature & (tool->required_feature - 1))) ||
         tool->required_arguments > tool->argument_count || tool->argument_count > 64 ||
         (tool->argument_count && !tool->argument_keys))) return -1;
     if (server->tool_count >= MD_MCP_MAX_TOOLS)

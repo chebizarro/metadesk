@@ -1,4 +1,7 @@
 #include "host_services.h"
+#ifdef MD_HAVE_HOST_AUDIO
+#include "host_audio.h"
+#endif
 #if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 #include "host_files.h"
 
@@ -25,6 +28,10 @@ bool host_services_init(HostServices *s, const MdCapabilityPolicy *policy) {
         pthread_mutex_destroy(&s->status_mu);
         return false;
     }
+#ifdef MD_HAVE_HOST_AUDIO
+    /* Optional, initially not ready; failure must not disable accessibility. */
+    host_audio_init_slot(s);
+#endif
     return true;
 }
 
@@ -203,7 +210,10 @@ static const char *feature_stop(void *data, uint32_t feature, uint64_t id) {
         if (s->operations[i].feature == feature && s->operations[i].id == id &&
             s->operations[i].generation == atomic_load(&s->generation)) { found = true; break; }
     bool was_armed = !!(s->armed & feature);
-    bool disarm = found && (s->policy->enabled & feature & CAPTURE_FEATURES);
+    /* An audio operation ID stops only that recording. Feature-wide Stop
+     * disables new recordings without affecting the live/video source. */
+    bool disarm = found && (!id || feature != MD_FEATURE_AUDIO_RECORD) &&
+                  (s->policy->enabled & feature & CAPTURE_FEATURES);
     if (disarm) {
         atomic_fetch_or(&s->disarmed,feature);
         for (unsigned i = 0; i < MD_FEATURE_COUNT; ++i)

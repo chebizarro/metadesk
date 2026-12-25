@@ -67,7 +67,8 @@ static void fixture_init(Fixture *f, const char *source, bool enabled)
         .now_ms = clock_ms, .clock_data = f };
     f->server = md_mcp_server_create(&(MdMcpServerConfig){ .contextual = &config,
         .write_fn = context_fixture_discard });
-    if (!f->server || md_mcp_register_screenshot_tools(f->server, &f->tools)) abort();
+    if (!f->server || md_mcp_register_screenshot_tools(f->server, &f->tools) ||
+        md_mcp_register_media_cancel(f->server, MD_FEATURE_SCREENSHOT)) abort();
     md_test_mcp_handshake(f->server);
     f->runtime = md_mcp_server_context(f->server);
     host_services_set_mcp(&f->services, f->runtime);
