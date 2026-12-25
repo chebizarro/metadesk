@@ -1080,8 +1080,14 @@ static void test_expiry_and_strict_json(void) {
 /* Real private-relay policy -> negotiated token -> production stream gates.
  * Desktop boundaries above are instrumented; no GUI backend is started. */
 static cJSON *deny_call(const char *, const char *, const char *, int, const char *);
+#ifndef _WIN32
+static void test_cli_feature_grants(const char *socket, MdNostr *n, MdHostAccess *access,
+                                    const char *client);
+static void test_cli_feature_locked(const char *socket, MdNostr *n, const char *client);
+#endif
 
-static void test_relay_grant(const char *url, uint32_t expected, const char *manager_socket) {
+static void test_relay_grant(const char *url, uint32_t expected, const char *manager_socket,
+                             bool locked) {
     const char *urls[] = {url};
     MdNostrConfig cfg = {
         .sk_hex = "0000000000000000000000000000000000000000000000000000000000000001",
@@ -1100,6 +1106,21 @@ static void test_relay_grant(const char *url, uint32_t expected, const char *man
     size_t count = 0;
     MD_CHECK(md_nostr_allowlist_snapshot(n, &entries, &count) == 0);
     MdManagementIpc *ipc = NULL;
+#ifndef _WIN32
+    if (manager_socket && locked) {
+        /* A newer writer's feature vocabulary: readable, never rewritable here. */
+        MD_CHECK(count == 1 && !strcmp(entries[0].pubkey_hex, client) && entries[0].feature_locked);
+        MD_CHECK(md_nostr_granted_capabilities(n, client, UINT32_MAX) == expected);
+        free(entries);
+        ipc = md_management_start(&access, n, NULL, manager_socket, MD_HOST_ACCESS_CAPS, NULL, NULL);
+        MD_CHECK(ipc);
+        test_cli_feature_locked(manager_socket, n, client);
+        md_management_stop(ipc);
+        md_nostr_destroy(n);
+        md_host_access_destroy(&access);
+        return;
+    }
+#endif
     if (manager_socket) {
         /* Exactly the same legacy membership and base grant as the preceding
          * fixture, plus a separate private feature record. The base lookup
@@ -1200,6 +1221,9 @@ static void test_relay_grant(const char *url, uint32_t expected, const char *man
         MD_CHECK(md_nostr_granted_capabilities(n, client, UINT32_MAX) == MD_CAP_VIDEO);
         MdHostGrantUpdate ended = md_host_access_grant_update(&access, req.request_id);
         MD_CHECK(ended.send_end && !ended.grants.granted && !ended.grants.features);
+#ifndef _WIN32
+        test_cli_feature_grants(manager_socket, n, &access, client);
+#endif
         md_management_stop(ipc);
     }
     md_nostr_destroy(n);
@@ -1559,6 +1583,136 @@ static cJSON *deny_call(const char *socket, const char *method, const char *peer
     }
     return reply;
 }
+
+#ifndef _WIN32
+/* Run the headless `access *-features` path in-process; returns its stdout. */
+static char *grants_cli(const char *socket, MdGrantsOp op, const char *peer, uint32_t features,
+                        bool confirm, int *rc) {
+    char name[] = "/tmp/md-grants-cli-XXXXXX";
+    int fd = mkstemp(name);
+    MD_CHECK(fd >= 0 && !unlink(name));
+    fflush(stdout);
+    int saved = dup(STDOUT_FILENO);
+    MD_CHECK(saved >= 0 && dup2(fd, STDOUT_FILENO) == STDOUT_FILENO);
+    *rc = md_management_grants_cli(socket, op, peer, features, confirm);
+    fflush(stdout);
+    MD_CHECK(dup2(saved, STDOUT_FILENO) == STDOUT_FILENO);
+    close(saved);
+    char *text = calloc(1, 4096);
+    MD_CHECK(text && lseek(fd, 0, SEEK_SET) == 0);
+    MD_CHECK(read(fd, text, 4095) >= 0);
+    close(fd);
+    return text;
+}
+
+static void expect_grants(const char *socket, MdGrantsOp op, const char *peer, uint32_t features,
+                          bool confirm, int rc, const char *row) {
+    int got = -1;
+    char *text = grants_cli(socket, op, peer, features, confirm, &got);
+    if (got != rc || strcmp(text, row ? row : ""))
+        fprintf(stderr, "grants op %d: rc %d (want %d), stdout '%s' (want '%s')\n",
+                (int)op, got, rc, text, row ? row : "");
+    MD_CHECK(got == rc && !strcmp(text, row ? row : ""));
+    free(text);
+}
+
+static uint32_t stored_features(MdNostr *n, const char *client, uint64_t *version) {
+    MdAllowlistEntry *entries = NULL;
+    size_t count = 0;
+    MD_CHECK(!md_nostr_allowlist_snapshot_version(n, &entries, &count, version));
+    uint32_t features = UINT32_MAX;
+    for (size_t i = 0; i < count; ++i)
+        if (!strcmp(entries[i].pubkey_hex, client)) features = entries[i].features;
+    free(entries);
+    return features;
+}
+
+/* A raw Manager access.set with the full vocabulary and an explicit mask. */
+static const char *raw_feature_set(const char *socket, const char *peer, uint32_t features) {
+    cJSON *policy = deny_call(socket, "access.list", NULL, -1, NULL);
+    cJSON *cmd = cJSON_CreateObject();
+    cJSON_AddNumberToObject(cmd, "v", 1);
+    cJSON_AddStringToObject(cmd, "method", "access.set");
+    cJSON_AddItemToObject(cmd, "generation", cJSON_Duplicate(cJSON_GetObjectItemCaseSensitive(policy, "generation"), true));
+    cJSON_AddItemToObject(cmd, "revision", cJSON_Duplicate(cJSON_GetObjectItemCaseSensitive(policy, "revision"), true));
+    cJSON_AddItemToObject(cmd, "policy_version", cJSON_Duplicate(cJSON_GetObjectItemCaseSensitive(policy, "policy_version"), true));
+    cJSON_AddStringToObject(cmd, "peer", peer);
+    cJSON_AddNumberToObject(cmd, "caps", MD_CAP_VIDEO);
+    cJSON_AddNumberToObject(cmd, "features", features);
+    MD_CHECK(!md_features_write(cmd, MD_FEATURE_ALL));
+    cJSON_Delete(policy);
+    cJSON *reply = md_management_call(socket, cmd);
+    cJSON_Delete(cmd);
+    MD_CHECK(reply);
+    static char error[64];
+    const char *e = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(reply, "error"));
+    snprintf(error, sizeof(error), "%s", e ? e : "");
+    cJSON_Delete(reply);
+    return error;
+}
+
+/* md-lyku: Manager-less feature grants through access.list/access.set on a
+ * real private relay. Screenshot is granted but no longer policy-enabled. */
+static void test_cli_feature_grants(const char *socket, MdNostr *n, MdHostAccess *access,
+                                    const char *client) {
+    char row[256];
+    uint64_t version = 0, before = 0;
+    md_host_access_set_features(access, MD_FEATURE_FILES_READ | MD_FEATURE_SHELL);
+    MD_CHECK(stored_features(n, client, &before) == MD_FEATURE_SCREENSHOT);
+#define ROW(features) (snprintf(row, sizeof(row), "%s\tvideo\tfeatures_v1:%s\tenabled:files-read,shell\n", \
+                                client, features), row)
+    expect_grants(socket, MD_GRANTS_SHOW, client, 0, false, 0, ROW("screenshot"));
+    /* Subset refusal: neither the CLI nor a raw Manager edit adds a disabled feature. */
+    expect_grants(socket, MD_GRANTS_GRANT, client, MD_FEATURE_AUDIO_LIVE, false, 1, NULL);
+    MD_CHECK(!strcmp(raw_feature_set(socket, client, MD_FEATURE_SCREENSHOT | MD_FEATURE_AUDIO_LIVE),
+                     "feature_not_enabled"));
+    /* Shell needs the explicit acknowledgement; refusal publishes nothing. */
+    expect_grants(socket, MD_GRANTS_GRANT, client, MD_FEATURE_SHELL, false, 2, NULL);
+    MD_CHECK(stored_features(n, client, &version) == MD_FEATURE_SCREENSHOT && version == before);
+    /* Positive OK -> exact policy, retained screenshot preserved. */
+    expect_grants(socket, MD_GRANTS_GRANT, client, MD_FEATURE_FILES_READ, false, 0,
+                  ROW("screenshot,files-read"));
+    MD_CHECK(stored_features(n, client, &version) == (MD_FEATURE_SCREENSHOT | MD_FEATURE_FILES_READ) &&
+             version > before);
+    MD_CHECK(md_nostr_granted_capabilities(n, client, UINT32_MAX) == MD_CAP_VIDEO);
+    /* A no-op edit does not publish. */
+    before = version;
+    expect_grants(socket, MD_GRANTS_GRANT, client, MD_FEATURE_FILES_READ, false, 0,
+                  ROW("screenshot,files-read"));
+    MD_CHECK(stored_features(n, client, &version) && version == before);
+    expect_grants(socket, MD_GRANTS_REVOKE, client, MD_FEATURE_SCREENSHOT, false, 0, ROW("files-read"));
+    /* Once dropped, a feature outside the policy cannot come back. */
+    expect_grants(socket, MD_GRANTS_GRANT, client, MD_FEATURE_SCREENSHOT, false, 1, NULL);
+    MD_CHECK(!strcmp(raw_feature_set(socket, client, MD_FEATURE_FILES_READ | MD_FEATURE_SCREENSHOT),
+                     "feature_not_enabled"));
+    expect_grants(socket, MD_GRANTS_SET, client, MD_FEATURE_FILES_READ | MD_FEATURE_SHELL, true, 0,
+                  ROW("files-read,shell"));
+    /* Already granted: replacing the set without adding shell needs no flag. */
+    expect_grants(socket, MD_GRANTS_SET, client, MD_FEATURE_SHELL, false, 0, ROW("shell"));
+    expect_grants(socket, MD_GRANTS_SET, client, 0, false, 0, ROW("none"));
+    MD_CHECK(stored_features(n, client, &version) == 0);
+    MD_CHECK(md_nostr_granted_capabilities(n, client, UINT32_MAX) == MD_CAP_VIDEO);
+    /* Only existing principals; malformed peers are usage errors. */
+    expect_grants(socket, MD_GRANTS_GRANT,
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        MD_FEATURE_FILES_READ, false, 1, NULL);
+    expect_grants(socket, MD_GRANTS_SHOW, "C6047F", 0, false, 2, NULL);
+#undef ROW
+}
+
+static void test_cli_feature_locked(const char *socket, MdNostr *n, const char *client) {
+    uint64_t before = 0, after = 0;
+    MD_CHECK(stored_features(n, client, &before) == 0);
+    expect_grants(socket, MD_GRANTS_SHOW, client, 0, false, 1, NULL);
+    expect_grants(socket, MD_GRANTS_GRANT, client, MD_FEATURE_SCREENSHOT, false, 1, NULL);
+    expect_grants(socket, MD_GRANTS_SET, client, 0, false, 1, NULL);
+    /* The host refuses the same edit even from a client that skips the check. */
+    MD_CHECK(!strcmp(raw_feature_set(socket, client, MD_FEATURE_SCREENSHOT),
+                     "feature_vocabulary_required"));
+    stored_features(n, client, &after);
+    MD_CHECK(after == before);
+}
+#endif
 
 static void check_deny(const cJSON *reply, const char *peer, bool unreadable) {
     const cJSON *rows = cJSON_GetObjectItemCaseSensitive(reply,"locally_denied");
@@ -4118,8 +4272,10 @@ int main(int argc, char **argv) {
         test_relay_projection(argv[2]);
         return md_test_report();
     }
-    if ((argc == 4 || argc == 5) && !strcmp(argv[1], "--grant-fixture")) {
-        test_relay_grant(argv[2], (uint32_t)strtoul(argv[3], NULL, 10), argc == 5 ? argv[4] : NULL);
+    if ((argc == 4 || argc == 5 || (argc == 6 && !strcmp(argv[5], "locked"))) &&
+        !strcmp(argv[1], "--grant-fixture")) {
+        test_relay_grant(argv[2], (uint32_t)strtoul(argv[3], NULL, 10), argc >= 5 ? argv[4] : NULL,
+                         argc == 6);
         return md_test_report();
     }
     if (argc == 5 && !strcmp(argv[1], "--inbox-reply-fixture")) {

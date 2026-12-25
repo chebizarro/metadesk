@@ -15,6 +15,10 @@ static int usage(void) {
         "Usage: metadesk-host access [--config-dir ABSOLUTE_DIRECTORY] [--relay URL ...] COMMAND\n"
         "  [--socket PATH | --host-key HEX] features\n"
         "  [--socket PATH | --host-key HEX] stop <feature> [operation-id]\n"
+        "  [--socket PATH | --host-key HEX] show-features <npub|hex>\n"
+        "  [--socket PATH | --host-key HEX] grant-features <npub|hex> <feature>... [--i-understand-shell-runs-commands]\n"
+        "  [--socket PATH | --host-key HEX] revoke-features <npub|hex> <feature>...\n"
+        "  [--socket PATH | --host-key HEX] set-features <npub|hex> none|<feature>... [--i-understand-shell-runs-commands]\n"
         "  list\n"
         "  add <npub> [caps]\n"
         "  remove <npub>\n"
@@ -25,8 +29,50 @@ static int usage(void) {
         "Legacy/mixed lists deny access and require explicit migration.\n"
         "Migration cannot erase historical public copies on relays or observers.\n"
         "list prints lowercase hex public keys and effective caps, tab-separated.\n"
-        "Waits for relay history and, on edits, a positive publish acknowledgement.\n");
+        "Waits for relay history and, on edits, a positive publish acknowledgement.\n"
+        "features: screenshot,audio-live,audio-record,files-read,files-write,shell (spaces or commas).\n"
+        "Feature edits go through the running host (like the Manager) for an existing allowlisted\n"
+        "principal: new features must be enabled by the host capability policy, and granting\n"
+        "shell requires --i-understand-shell-runs-commands (it runs arbitrary commands as you).\n");
     return 2;
+}
+
+/* Feature names in any order, as separate words or comma lists. */
+static int parse_feature_args(int argc, char **argv, bool allow_none, uint32_t *out,
+                              bool *confirm_shell) {
+    uint32_t bits = 0;
+    bool none = false, any = false;
+    for (int i = 0; i < argc; ++i) {
+        if (!strcmp(argv[i], "--i-understand-shell-runs-commands")) { *confirm_shell = true; continue; }
+        char word[256];
+        if (snprintf(word, sizeof(word), "%s", argv[i]) >= (int)sizeof(word)) return -1;
+        for (char *tok = word, *end; tok; tok = end) {
+            end = strchr(tok, ',');
+            if (end) *end++ = 0;
+            if (!*tok) return -1;
+            uint32_t bit;
+            const char *name = tok;
+            any = true;
+            if (allow_none && !strcmp(tok, "none")) { none = true; continue; }
+            if (md_features_from_strings(&name, 1, &bit)) {
+                fprintf(stderr, "access: unknown feature '%s' (known: screenshot, audio-live, "
+                        "audio-record, files-read, files-write, shell)\n", tok);
+                return -1;
+            }
+            bits |= bit;
+        }
+    }
+    if (!any || (none && bits)) return -1;
+    *out = bits;
+    return 0;
+}
+
+static int peer_hex(const char *arg, char out[65]) {
+    if (strlen(arg) == 64 && strspn(arg, "0123456789abcdef") == 64) {
+        memcpy(out, arg, 65);
+        return 0;
+    }
+    return md_fips_npub_to_pubkey_hex(arg, out, 65);
 }
 
 int md_host_access_cli(int argc, char **argv) {
@@ -49,9 +95,20 @@ int md_host_access_cli(int argc, char **argv) {
     }
     int remaining = argc - arg;
     const char *cmd = remaining ? argv[arg] : "";
-    if (!strcmp(cmd,"features") || !strcmp(cmd,"stop")) {
+    static const char *const grant_cmds[] = {"show-features","grant-features","revoke-features","set-features"};
+    int grant_op = -1;
+    for (int i = 0; i < 4; ++i) if (!strcmp(cmd, grant_cmds[i])) grant_op = i;
+    if (!strcmp(cmd,"features") || !strcmp(cmd,"stop") || grant_op >= 0) {
         free(relays);
         if (relay_count || (socket && dir)) return usage();
+        char peer[65];
+        uint32_t features = 0;
+        bool confirm_shell = false;
+        if (grant_op >= 0 && (remaining < 2 || peer_hex(argv[arg + 1], peer) ||
+            (grant_op == MD_GRANTS_SHOW ? remaining != 2 :
+             parse_feature_args(remaining - 2, argv + arg + 2, grant_op == MD_GRANTS_SET,
+                                &features, &confirm_shell))))
+            return usage();
         char path[512];
         MdAccounts *accounts = NULL;
         if (!socket) {
@@ -64,6 +121,8 @@ int md_host_access_cli(int argc, char **argv) {
             if (rc) { fprintf(stderr,"access: use --socket to select a management endpoint\n"); return 1; }
             socket = path;
         }
+        if (grant_op >= 0)
+            return md_management_grants_cli(socket, (MdGrantsOp)grant_op, peer, features, confirm_shell);
         int rc = md_management_features_cli(socket,remaining,argv+arg);
         return rc == 2 ? usage() : rc;
     }

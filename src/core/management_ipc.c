@@ -257,8 +257,16 @@ static cJSON *management_snapshot(MdManagementIpc *s, const char *error) {
     if (s->access->feature_snapshot) s->access->feature_snapshot(s->access->feature_data,j);
     return j;
 }
+/* New feature grants stay within the host capability policy. Hosts without
+ * a services projection fall back to the features they currently offer. */
+static uint32_t grantable_features(MdManagementIpc *s) {
+    MdHostAccess *a = s->access;
+    return (a->feature_policy ? a->feature_policy(a->feature_data) : md_host_access_features(a)) &
+        MD_FEATURE_ALL;
+}
 static cJSON *policy_snapshot(MdManagementIpc *s, const char *error) {
     cJSON *j = snapshot(s, error);
+    cJSON_AddNumberToObject(j, "grantable_features", grantable_features(s));
     MdAllowlistEntry *entries = NULL; size_t count = 0; uint64_t version = 0;
     bool available = s->nostr && md_nostr_allowlist_state(s->nostr) == MD_NOSTR_ACL_LOADED &&
         !md_nostr_allowlist_snapshot_version(s->nostr, &entries, &count, &version);
@@ -360,6 +368,23 @@ static const char *deny_error(MdLocalDenyResult rc, bool reallow) {
     return "invalid";
 }
 
+/* Retained features may outlive a policy change; additions may not. The
+ * version fence in the publish path rejects a policy that moved after this read. */
+static const char *feature_grant_error(MdManagementIpc *s, const char *peer, uint32_t features,
+                                       uint64_t version) {
+    MdAllowlistEntry *entries = NULL;
+    size_t count = 0;
+    uint64_t current_version = 0;
+    if (md_nostr_allowlist_snapshot_version(s->nostr, &entries, &count, &current_version))
+        return "policy_unavailable";
+    uint32_t current = 0;
+    for (size_t i = 0; i < count; ++i)
+        if (!strcmp(entries[i].pubkey_hex, peer)) current = entries[i].features;
+    free(entries);
+    if (current_version != version) return "conflict";
+    return features & ~(grantable_features(s) | current) ? "feature_not_enabled" : NULL;
+}
+
 static const char *edit_access(MdManagementIpc *s, cJSON *j, AccessFence *f) {
     const char *method = str(j,"method"), *peer = str(j,"peer");
     bool remove = !strcmp(method,"access.remove"), offline = !strcmp(method,"access.revoke_local");
@@ -383,6 +408,8 @@ static const char *edit_access(MdManagementIpc *s, cJSON *j, AccessFence *f) {
     } else {
         if (!access_current(f)) return "conflict";
         if (!s->nostr || md_nostr_allowlist_state(s->nostr) != MD_NOSTR_ACL_LOADED) return "policy_unavailable";
+        const char *error = features ? feature_grant_error(s, peer, features, version) : NULL;
+        if (error) return error;
     }
     char caps[64];
     if (!md_management_caps_text((uint32_t)bits, caps, sizeof(caps))) return "invalid";
@@ -1171,6 +1198,176 @@ int md_management_features_cli(const char *path, int argc, char **argv) {
         char *text = cJSON_PrintUnformatted(status);
         if (text) { puts(text); free(text); } else rc = 1;
     }
+    cJSON_Delete(reply);
+    return rc;
+}
+
+static void feature_text(uint32_t features, char *out, size_t size) {
+    const char *names[MD_FEATURE_COUNT];
+    int n = md_features_to_strings(features & MD_FEATURE_ALL, names, MD_FEATURE_COUNT);
+    size_t used = 0;
+    out[0] = 0;
+    for (int i = 0; i < n && used < size; ++i) {
+        int w = snprintf(out + used, size - used, "%s%s", i ? "," : "", names[i]);
+        if (w < 0) break;
+        used += (size_t)w;
+    }
+    if (n <= 0) snprintf(out, size, "none");
+}
+
+static const cJSON *grant_client(const cJSON *reply, const char *peer) {
+    const cJSON *client;
+    cJSON_ArrayForEach(client, item(reply,"clients"))
+        if (str(client,"peer") && !strcmp(str(client,"peer"), peer)) return client;
+    return NULL;
+}
+
+static bool grant_features(const cJSON *client, uint32_t *out) {
+    uint64_t bits;
+    if (!number(client,"features",&bits) || (bits & ~(uint64_t)MD_FEATURE_ALL)) return false;
+    *out = (uint32_t)bits;
+    return true;
+}
+
+/* Canonical row: hex, caps, granted features, and the policy ceiling. */
+static void grant_row(const cJSON *client, uint32_t features, uint32_t grantable) {
+    char granted[96], enabled[96];
+    feature_text(features, granted, sizeof(granted));
+    feature_text(grantable, enabled, sizeof(enabled));
+    const char *caps = str(client,"caps");
+    printf("%s\t%s\tfeatures_v1:%s\tenabled:%s\n", str(client,"peer"), caps ? caps : "",
+           granted, enabled);
+}
+
+static const char *grant_error_text(const char *error) {
+    static const struct { const char *code, *text; } map[] = {
+        {"conflict", "the host policy or access state changed concurrently; reread and retry"},
+        {"access_busy", "another access edit is in progress; retry"},
+        {"policy_unavailable", "the host allowlist is not loaded from relay history yet"},
+        {"feature_vocabulary_required", "this principal's feature record was written by a writer "
+            "this host cannot edit safely (older or newer vocabulary); use access remove, or "
+            "edit it from a Manager that recognizes it"},
+        {"feature_not_enabled", "the host capability policy does not enable a requested feature"},
+        {"publish_failed", "no relay acknowledged the updated allowlist (OK false, CLOSED, "
+            "AUTH or signer failure); the grant did not change"},
+        {"invalid", "the host refused the request as malformed"},
+    };
+    for (size_t i = 0; i < sizeof(map) / sizeof(*map); ++i)
+        if (!strcmp(map[i].code, error)) return map[i].text;
+    return error;
+}
+
+int md_management_grants_cli(const char *path, MdGrantsOp op, const char *peer,
+                             uint32_t features, bool confirm_shell) {
+    if (!peer || strlen(peer) != 64 || strspn(peer,"0123456789abcdef") != 64 ||
+        (features & ~(uint32_t)MD_FEATURE_ALL) || op < MD_GRANTS_SHOW || op > MD_GRANTS_SET) return 2;
+    cJSON *j = cJSON_CreateObject();
+    cJSON_AddNumberToObject(j,"v",1);
+    cJSON_AddStringToObject(j,"method","access.list");
+    cJSON *reply = md_management_call(path,j);
+    cJSON_Delete(j);
+    if (!reply) {
+        fprintf(stderr,"access: management endpoint unavailable\n");
+        return 1;
+    }
+    int rc = 1;
+    uint32_t vocabulary = 0, current = 0, caps = 0;
+    uint64_t grantable = 0, policy_version = 0, revision = 0;
+    const cJSON *client = grant_client(reply, peer);
+    const char *generation = str(reply,"generation");
+    /* An older host has no feature vocabulary or policy ceiling to check against. */
+    if (md_features_read(reply,&vocabulary) || vocabulary != MD_FEATURE_ALL ||
+        !number(reply,"grantable_features",&grantable) || (grantable & ~(uint64_t)MD_FEATURE_ALL)) {
+        fprintf(stderr,"access: this host does not support feature grants over management IPC; upgrade the host\n");
+        goto done;
+    }
+    if (!cJSON_IsTrue(item(reply,"policy_available")) || !generation ||
+        !number(reply,"policy_version",&policy_version) || !number(reply,"revision",&revision)) {
+        fprintf(stderr,"access: %s\n", grant_error_text("policy_unavailable"));
+        goto done;
+    }
+    if (!client) {
+        fprintf(stderr,"access: %s is not in the host allowlist; add it first with `access add`\n", peer);
+        goto done;
+    }
+    if (cJSON_IsTrue(item(client,"review_required"))) {
+        fprintf(stderr,"access: %s needs legacy public review; run `access migrate` first\n", peer);
+        goto done;
+    }
+    if (cJSON_IsTrue(item(client,"feature_locked")) || !grant_features(client,&current)) {
+        fprintf(stderr,"access: %s carries an unknown feature vocabulary; this CLI cannot edit it "
+                "(use access remove to revoke it entirely)\n", peer);
+        goto done;
+    }
+    if (!str(client,"caps") || md_nostr_parse_caps(str(client,"caps"),&caps)) {
+        fprintf(stderr,"access: %s has non-canonical caps; run `access migrate` first\n", peer);
+        goto done;
+    }
+    if (op == MD_GRANTS_SHOW) {
+        grant_row(client, current, (uint32_t)grantable);
+        rc = fflush(stdout) ? 1 : 0;
+        goto done;
+    }
+    uint32_t next = op == MD_GRANTS_GRANT ? current | features :
+                    op == MD_GRANTS_REVOKE ? current & ~features : features;
+    uint32_t added = next & ~current, refused = added & ~(uint32_t)grantable;
+    if (refused) {
+        char names[96], enabled[96];
+        feature_text(refused, names, sizeof(names));
+        feature_text((uint32_t)grantable, enabled, sizeof(enabled));
+        fprintf(stderr,"access: not enabled by the host capability policy: %s (enabled: %s)\n",
+                names, enabled);
+        goto done;
+    }
+    if ((added & MD_FEATURE_SHELL) && !confirm_shell) {
+        fprintf(stderr,"access: granting shell requires --i-understand-shell-runs-commands. "
+                "This grant runs arbitrary commands as you.\n");
+        rc = 2;
+        goto done;
+    }
+    if (!caps && !next) {
+        fprintf(stderr,"access: %s would keep no caps and no features; use `access remove` to revoke it\n",
+                peer);
+        goto done;
+    }
+    if (next == current) {
+        grant_row(client, current, (uint32_t)grantable);
+        rc = fflush(stdout) ? 1 : 0;
+        goto done;
+    }
+    if (added & MD_FEATURE_SHELL)
+        fprintf(stderr,"access: warning: This grant runs arbitrary commands as you. Cleanup is not "
+                "isolation; deliberately detached processes can outlive the terminal.\n");
+    j = cJSON_CreateObject();
+    cJSON_AddNumberToObject(j,"v",1);
+    cJSON_AddStringToObject(j,"method","access.set");
+    cJSON_AddStringToObject(j,"generation",generation);
+    cJSON_AddNumberToObject(j,"revision",(double)revision);
+    cJSON_AddStringToObject(j,"peer",peer);
+    cJSON_AddNumberToObject(j,"policy_version",(double)policy_version);
+    cJSON_AddNumberToObject(j,"caps",caps);
+    cJSON_AddNumberToObject(j,"features",next);
+    cJSON *edited = md_features_write(j,MD_FEATURE_ALL) ? NULL : md_management_call(path,j);
+    cJSON_Delete(j);
+    cJSON_Delete(reply);
+    reply = edited;
+    if (!reply) {
+        fprintf(stderr,"access: management endpoint unavailable; reread the grant before retrying\n");
+        return 1;
+    }
+    if (!cJSON_IsTrue(item(reply,"ok"))) {
+        const char *error = str(reply,"error") ? str(reply,"error") : "invalid";
+        fprintf(stderr,"access: %s (%s)\n", grant_error_text(error), error);
+        goto done;
+    }
+    client = grant_client(reply, peer);
+    if (!client || !grant_features(client,&current) || current != next) {
+        fprintf(stderr,"access: the host accepted the edit but its policy does not show it; reread\n");
+        goto done;
+    }
+    grant_row(client, current, (uint32_t)grantable);
+    rc = fflush(stdout) ? 1 : 0;
+done:
     cJSON_Delete(reply);
     return rc;
 }

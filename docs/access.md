@@ -127,6 +127,11 @@ file with mode `0600`; Windows uses the private-file ACL checks. For example:
 {"v":1,"enabled":["screenshot"],"stdio":[]}
 ```
 
+The policy's `enabled` list is also the ceiling for new remembered feature
+grants: Managers and `access grant-features` can add only enabled features
+(host error `feature_not_enabled`). A grant that a later policy no longer
+enables is kept until you remove it; it cannot be re-added while disabled.
+
 Without a file, no features are offered. If `stdio` is omitted it inherits
 `enabled`; an explicit empty list offers none to stdio. Audio uses the local
 `audio_source`. On Windows, use a WASAPI render endpoint ID or `"default"`
@@ -561,3 +566,49 @@ generation; without an ID it stops the entire named feature. Stopping armed
 capture disarms the feature for this host run, including its other capture
 operations. Restart locally to rearm. This does not stop legacy desktop video
 from a shared capture source or recall bytes already delivered.
+
+### Grant features without a Manager
+
+On a headless host, on Windows, or on any host without a Manager, give feature
+rights to an existing allowlisted principal over the same owner-only management
+endpoint. The CLI sends the Manager's `access.list` and `access.set` commands,
+so the host applies the same checks:
+
+```sh
+metadesk-host access show-features npub1...
+metadesk-host access grant-features npub1... files-read
+metadesk-host access revoke-features npub1... files-read
+metadesk-host access set-features npub1... screenshot,files-read
+metadesk-host access set-features npub1... none
+metadesk-host access grant-features npub1... shell --i-understand-shell-runs-commands
+```
+
+The principal is an npub or the lowercase hex key that `access list` prints.
+Features can be separate words or a comma list, in any order. The commands
+print one tab-separated row: the hex key, the base caps,
+`features_v1:<granted or none>` and `enabled:<policy-enabled features>`.
+Endpoint selection matches `access features`: `--socket PATH` or `--host-key HEX`.
+
+- **Running host:** the host must be running with its relay history loaded.
+  The host signs the replacement allowlist, publishes it, and reports success
+  only after a relay accepts it with a positive `OK`. `OK false`, `CLOSED`,
+  `AUTH` or a signer failure leaves the grant unchanged (`publish_failed`).
+- **Live effect:** live viewer sessions and MCP contexts see the change at once.
+  Revoking a feature ends that principal's current operations that use it,
+  such as open file handles. New operations are then refused.
+- **Policy ceiling:** a new feature must be enabled by the host capability
+  policy. Otherwise the host refuses it and names the enabled set.
+- **Shell:** granting `shell` requires `--i-understand-shell-runs-commands`.
+  This grant runs arbitrary commands as you.
+- **Existing principals only:** add a principal first with `access add`. A
+  change that would leave no caps and no features is refused; use
+  `access remove` for that.
+- **Locked records:** a principal whose feature record uses an unknown
+  vocabulary from a newer writer, or that needs legacy review, cannot be
+  edited here. The host refuses the same edit from any client
+  (`feature_vocabulary_required`).
+- **Older hosts:** the CLI refuses to edit through a host that does not report
+  the feature vocabulary and the `grantable_features` ceiling.
+- **Concurrent edits:** an edit that races another policy change fails with
+  `conflict`. Reread with `show-features` and retry.
+

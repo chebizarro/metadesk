@@ -45,6 +45,13 @@ void md_management_subscription_close(MdManagementSubscription *sub);
 /* One request/reply with credential verification in both directions. */
 cJSON *md_management_call(const char *path, const cJSON *request);
 int md_management_features_cli(const char *path, int argc, char **argv);
+/* Headless feature-grant editing through the Manager's access.list/access.set
+ * path: the host applies the same vocabulary, policy-ceiling, version and
+ * relay-OK checks. peer is lowercase hex; features is a feature bitmask.
+ * Returns 0 on success, 1 on refusal/failure, 2 for missing confirmation. */
+typedef enum { MD_GRANTS_SHOW, MD_GRANTS_GRANT, MD_GRANTS_REVOKE, MD_GRANTS_SET } MdGrantsOp;
+int md_management_grants_cli(const char *path, MdGrantsOp op, const char *peer,
+                             uint32_t features, bool confirm_shell);
 /* Canonical comma-separated caps text ("none" when empty). Returns false for
  * unknown or gap bits and for a buffer that is too small; never writes past size. */
 bool md_management_caps_text(uint32_t caps, char *out, size_t size);
