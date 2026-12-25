@@ -86,6 +86,11 @@ bool host_audio_push(HostAudio *, uint64_t generation, const HostAudioPcm *);
 /* Terminal source loss/revoke. This generation cannot be re-armed remotely. */
 void host_audio_source_lost(HostAudio *, uint64_t generation);
 
+#ifdef __APPLE__
+#include "capture_sck_audio.h"
+bool host_audio_prepare_sck(HostServices *, MdSckAudioSource *);
+#endif
+
 /* Pass only trusted owner and effective grants. Adapters own deadlines and
  * must cancel on loss of grant, owner eviction or disconnect; take rechecks
  * grants. IDs are local, scoped to the authenticated owner and host generation. */

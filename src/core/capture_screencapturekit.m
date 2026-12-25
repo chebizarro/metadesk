@@ -50,6 +50,7 @@
  * Built as Objective-C (.m) — see meson.build darwin block.
  */
 #include "capture.h"
+#include "capture_sck_audio.h"
 #include "macos_permissions.h"
 
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
@@ -93,6 +94,10 @@ typedef struct {
     CGRect                  seen_screen;   /* last SCK ScreenRect */
     double                  seen_scale;    /* last SCK ScaleFactor */
 
+    /* Configuration and audio state are owned by captureQueue. */
+    uint32_t applied_w, applied_h;
+    bool updating, audio_output, audio_enabled, audio_failed, audio_watching;
+
     /* Currently held sample buffer (retained until release_frame) */
     void                   *held_sample_buf;   /* CMSampleBufferRef */
     void                   *held_pixel_buf;    /* CVPixelBufferRef (locked) */
@@ -134,6 +139,63 @@ static uint64_t sck_frame_clock_ns(CMTime pts) {
     return md_capture_rebase_ns((uint64_t)p.value, (uint64_t)h.value, now);
 }
 
+bool md_sck_audio_available(void) {
+    if (@available(macOS 13.0, *)) return md_macos_screen_recording_allowed();
+    return false;
+}
+
+bool md_sck_audio_deliver(CMSampleBufferRef sample, const MdSckAudioSource *source,
+                          uint64_t ns) {
+    if (!sample || !CMSampleBufferDataIsReady(sample)) return false;
+    CMFormatDescriptionRef desc = CMSampleBufferGetFormatDescription(sample);
+    const AudioStreamBasicDescription *asbd = desc ?
+        CMAudioFormatDescriptionGetStreamBasicDescription(desc) : NULL;
+    if (!asbd || asbd->mFormatID != kAudioFormatLinearPCM ||
+        !(asbd->mFormatFlags & kAudioFormatFlagIsFloat) ||
+        !(asbd->mFormatFlags & kAudioFormatFlagIsPacked) ||
+        (asbd->mFormatFlags & kAudioFormatFlagIsBigEndian) != kAudioFormatFlagsNativeEndian ||
+        asbd->mBitsPerChannel != 32 || !(asbd->mSampleRate >= 8000 && asbd->mSampleRate <= 192000) ||
+        floor(asbd->mSampleRate) != asbd->mSampleRate ||
+        asbd->mChannelsPerFrame < 1 || asbd->mChannelsPerFrame > 2)
+        return false;
+    unsigned channels = asbd->mChannelsPerFrame;
+    bool planar = asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved;
+    unsigned stride = sizeof(float) * (planar ? 1 : channels);
+    if (asbd->mBytesPerFrame != stride) return false;
+
+    size_t layout_size = 0;
+    const AudioChannelLayout *layout = CMAudioFormatDescriptionGetChannelLayout(desc, &layout_size);
+    if (layout && layout->mChannelLayoutTag !=
+                  (channels == 1 ? kAudioChannelLayoutTag_Mono : kAudioChannelLayoutTag_Stereo))
+        return false;
+
+    CMItemCount frames = CMSampleBufferGetNumSamples(sample);
+    if (frames <= 0 || (uint64_t)frames > UINT32_MAX / stride) return false;
+    union {
+        AudioBufferList list;
+        char space[offsetof(AudioBufferList, mBuffers) + 2 * sizeof(AudioBuffer)];
+    } buffers;
+    unsigned count = planar ? channels : 1;
+    size_t size = offsetof(AudioBufferList, mBuffers) + count * sizeof(AudioBuffer);
+    CMBlockBufferRef backing = NULL;
+    OSStatus rc = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sample, NULL, &buffers.list, size, NULL, NULL,
+        kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &backing);
+    const float *planes[2] = {0};
+    bool valid = !rc && buffers.list.mNumberBuffers == count;
+    for (unsigned i = 0; valid && i < count; ++i) {
+        AudioBuffer b;
+        memcpy(&b, buffers.space + offsetof(AudioBufferList, mBuffers) + i * sizeof(b), sizeof(b));
+        valid = b.mData && b.mNumberChannels == (planar ? 1 : channels) &&
+                b.mDataByteSize >= (uint64_t)frames * stride;
+        planes[i] = b.mData;
+    }
+    if (valid) source->pcm(source->data, (unsigned)asbd->mSampleRate, channels, planar,
+                           planes, (unsigned)frames, ns);
+    if (backing) CFRelease(backing);
+    return valid;
+}
+
 /* ── SCStreamOutput delegate ───────────────────────────────── */
 
 API_AVAILABLE(macos(12.3))
@@ -164,7 +226,21 @@ static void sck_check_geometry(SCKState *sck, MdSCKDelegate *delegate,
                ofType:(SCStreamOutputType)type
     API_AVAILABLE(macos(12.3))
 {
-    if (type != SCStreamOutputTypeScreen)
+    if (@available(macOS 13.0, *)) {
+        if (type == SCStreamOutputTypeAudio) {
+            if (self.streamStopped) return;
+            SCKState *sck = self.state;
+            const MdSckAudioSource *source = sck ? sck->ctx->config.sck_audio : NULL;
+            if (!source || !sck->audio_enabled || sck->audio_failed || !source->demand(source->data))
+                return;
+            CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+            if (!CMTIME_IS_NUMERIC(pts) ||
+                !md_sck_audio_deliver(sampleBuffer, source, sck_frame_clock_ns(pts)))
+                source->pcm(source->data, 0, 0, false, NULL, 0, 0);
+            return;
+        }
+    }
+    if (type != SCStreamOutputTypeScreen || self.streamStopped)
         return;
 
     SCKState *sck = self.state;
@@ -347,7 +423,7 @@ static void sck_stream_size(const MdCaptureCtx *ctx, CGSize points, double scale
 
 API_AVAILABLE(macos(12.3))
 static SCStreamConfiguration *sck_stream_config(const MdCaptureCtx *ctx,
-                                                uint32_t w, uint32_t h) {
+                                                uint32_t w, uint32_t h, bool audio) {
     SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
     config.width = w;
     config.height = h;
@@ -356,7 +432,98 @@ static SCStreamConfiguration *sck_stream_config(const MdCaptureCtx *ctx,
     config.pixelFormat = kCVPixelFormatType_32BGRA;
     const uint32_t fps = ctx->config.target_fps ? ctx->config.target_fps : 60;
     config.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
+    if (@available(macOS 13.0, *)) {
+        config.capturesAudio = audio;
+        config.excludesCurrentProcessAudio = YES;
+        config.sampleRate = 48000;
+        config.channelCount = 2;
+    }
+    if (@available(macOS 15.0, *)) config.captureMicrophone = NO;
     return config;
+}
+
+API_AVAILABLE(macos(13.0))
+static void sck_audio_fail(SCKState *sck, MdSCKDelegate *delegate, NSError *error) {
+    SCStream *stream = (__bridge SCStream *)sck->stream;
+    if (sck->audio_output) {
+        [stream removeStreamOutput:delegate type:SCStreamOutputTypeAudio error:NULL];
+        sck->audio_output = false;
+    }
+    sck->audio_failed = true;
+    const MdSckAudioSource *source = sck->ctx->config.sck_audio;
+    MD_LOG_E("system audio unavailable: %s", error ? error.localizedDescription.UTF8String :
+             "Screen Recording authorization missing");
+    source->lost(source->data);
+}
+
+/* Use a single writer and one in-flight configuration for both geometry
+ * and audio. An audio failure retries the latest geometry without audio;
+ * only failure of a video-only update can mark video broken. */
+API_AVAILABLE(macos(12.3))
+static void sck_update(SCKState *sck, MdSCKDelegate *delegate) {
+    if (delegate.streamStopped || sck->updating) return;
+    SCStream *stream = (__bridge SCStream *)sck->stream;
+    const MdSckAudioSource *source = sck->ctx->config.sck_audio;
+    bool audio = source && !sck->audio_failed && source->demand(source->data);
+    if (@available(macOS 13.0, *)) {
+        if (audio && !sck->audio_output) {
+            NSError *error = nil;
+            if (!md_macos_screen_recording_allowed() ||
+                ![stream addStreamOutput:delegate type:SCStreamOutputTypeAudio
+                      sampleHandlerQueue:(__bridge dispatch_queue_t)sck->captureQueue error:&error]) {
+                sck_audio_fail(sck, delegate, error);
+                audio = false;
+            } else {
+                sck->audio_output = true;
+            }
+        }
+    }
+    uint32_t w = sck->want_w, h = sck->want_h;
+    bool audio_change = audio != sck->audio_enabled;
+    if (!audio_change && w == sck->applied_w && h == sck->applied_h) return;
+    sck->updating = true;
+    dispatch_queue_t queue = (__bridge dispatch_queue_t)sck->captureQueue;
+    [stream updateConfiguration:sck_stream_config(sck->ctx, w, h, audio)
+             completionHandler:^(NSError *error) {
+        dispatch_async(queue, ^{
+            if (delegate.streamStopped || !delegate.state) return;
+            SCKState *current = delegate.state;
+            current->updating = false;
+            if (error) {
+                if (@available(macOS 13.0, *)) {
+                    if ((audio || audio_change) && !current->audio_failed) {
+                        sck_audio_fail(current, delegate, error);
+                        sck_update(current, delegate);
+                        return;
+                    }
+                    if (audio_change && current->audio_failed) {
+                        /* The output was removed. Do not kill video if SCK
+                         * refuses the audio-disable update. */
+                        current->audio_enabled = false;
+                        sck_update(current, delegate);
+                        return;
+                    }
+                }
+                MD_LOG_E("cannot reconfigure display id:%u stream to %ux%u: %s",
+                         current->display_id, w, h, error.localizedDescription.UTF8String);
+                delegate.reconfigureFailed = YES;
+                return;
+            }
+            current->applied_w = w;
+            current->applied_h = h;
+            current->audio_enabled = audio;
+            sck_update(current, delegate);
+        });
+    }];
+}
+
+API_AVAILABLE(macos(12.3))
+static void sck_audio_wake(void *data) {
+    SCKState *sck = data;
+    MdSCKDelegate *delegate = (__bridge MdSCKDelegate *)sck->delegate;
+    dispatch_async((__bridge dispatch_queue_t)sck->captureQueue, ^{
+        if (!delegate.streamStopped && delegate.state) sck_update(delegate.state, delegate);
+    });
 }
 
 static MdCaptureRect sck_rect_from_cg(CGRect b) {
@@ -420,15 +587,7 @@ static void sck_check_geometry(SCKState *sck, MdSCKDelegate *delegate,
              sck->display_id, sck->want_w, sck->want_h, w, h);
     sck->want_w = w;
     sck->want_h = h;
-    SCStream *stream = (__bridge SCStream *)sck->stream;
-    const CGDirectDisplayID display_id = sck->display_id;
-    [stream updateConfiguration:sck_stream_config(sck->ctx, w, h)
-              completionHandler:^(NSError * _Nullable error) {
-        if (!error) return;
-        MD_LOG_E("cannot reconfigure display id:%u stream to %ux%u: %s",
-                 display_id, w, h, error.localizedDescription.UTF8String);
-        delegate.reconfigureFailed = YES;
-    }];
+    sck_update(sck, delegate);
 }
 
 /* ── Backend vtable implementation ───────────────────────────── */
@@ -549,13 +708,43 @@ void *md_capture_sck_test_bind_delegate(MdCaptureCtx *ctx) {
     return NULL;
 }
 
+/* Fake-stream tests can deliver audio as if an enable completed. */
+void md_capture_sck_test_audio_enabled(MdCaptureCtx *ctx);
+void md_capture_sck_test_audio_enabled(MdCaptureCtx *ctx) {
+    SCKState *sck = ctx->backend_data;
+    sck->audio_enabled = true;
+}
+
+/* Exercise configuration serialization without opening a real stream.
+ * The fake stands in for a stream whose audio output is already attached. */
+void md_capture_sck_test_update(MdCaptureCtx *, void *, uint32_t, uint32_t);
+void md_capture_sck_test_update(MdCaptureCtx *ctx, void *stream, uint32_t w, uint32_t h) {
+    if (@available(macOS 13.0, *)) {
+        SCKState *sck = ctx->backend_data;
+        if (!sck->stream) {
+            sck->stream = CFRetain(stream);
+            sck->captureQueue = (__bridge_retained void *)
+                dispatch_queue_create("com.metadesk.capture.sck.test", DISPATCH_QUEUE_SERIAL);
+            sck->audio_output = true;
+        }
+        dispatch_queue_t queue = (__bridge dispatch_queue_t)sck->captureQueue;
+        dispatch_sync(queue, ^{
+            sck->want_w = w;
+            sck->want_h = h;
+            sck_update(sck, (__bridge MdSCKDelegate *)sck->delegate);
+        });
+        /* The fake's synchronous completion enqueued its state commit. */
+        dispatch_sync(queue, ^{});
+    }
+}
+
 /* sck_start/sck_stop are reachable only through screencapturekit_backend,
  * which md_capture_backend_create gates at runtime; the annotations let the
  * compiler prove that instead of re-checking per call. */
 API_AVAILABLE(macos(12.3))
 static int sck_start(MdCaptureCtx *ctx) {
-    if (ctx->config.no_interaction && !md_macos_screen_recording_allowed()) {
-        MD_LOG_E("managed capture requires prior Screen Recording authorization for this host identity");
+    if ((ctx->config.no_interaction || ctx->config.sck_audio) && !md_macos_screen_recording_allowed()) {
+        MD_LOG_E("noninteractive capture requires prior Screen Recording authorization for this host identity");
         return MD_CAPTURE_INTERACTION_REQUIRED;
     }
     SCKState *sck = ctx->backend_data;
@@ -609,10 +798,13 @@ static int sck_start(MdCaptureCtx *ctx) {
     sck->want_h      = px_h;
     sck->seen_screen = bounds;
     sck->seen_scale  = scale;
+    sck->applied_w = px_w;
+    sck->applied_h = px_h;
+    sck->updating = sck->audio_output = sck->audio_enabled = sck->audio_failed = false;
 
     /* Create the stream */
     SCStream *stream = [[SCStream alloc] initWithFilter:filter
-                                          configuration:sck_stream_config(ctx, px_w, px_h)
+                                          configuration:sck_stream_config(ctx, px_w, px_h, false)
                                                delegate:delegate];
 
     dispatch_queue_t captureQueue = dispatch_queue_create("com.metadesk.capture.sck",
@@ -649,6 +841,14 @@ static int sck_start(MdCaptureCtx *ctx) {
         delegate.streamStopped = YES;
         MD_LOG_E("failed to start capture: %s", [[startError localizedDescription] UTF8String]);
         return -1;
+    }
+
+    if (@available(macOS 13.0, *)) {
+        const MdSckAudioSource *source = ctx->config.sck_audio;
+        if (source) {
+            source->watch(source->data, sck_audio_wake, sck);
+            sck->audio_watching = true;
+        }
     }
 
     /* Frames republish both from get_frame if the display changes. */
@@ -728,8 +928,14 @@ static void sck_stop(MdCaptureCtx *ctx) {
 
     /* A stream the system ended (or an earlier stop did) is not running. */
     MdSCKDelegate *delegate = (__bridge MdSCKDelegate *)sck->delegate;
-    if (sck->stream && !delegate.streamStopped) {
-        delegate.streamStopped = YES;
+    if (sck->audio_watching) {
+        const MdSckAudioSource *source = ctx->config.sck_audio;
+        source->watch(source->data, NULL, NULL);
+        sck->audio_watching = false;
+    }
+    bool was_stopped = delegate.streamStopped;
+    delegate.streamStopped = YES;
+    if (sck->stream && !was_stopped) {
         SCStream *stream = (__bridge SCStream *)sck->stream;
         dispatch_semaphore_t stopSem = dispatch_semaphore_create(0);
         [stream stopCaptureWithCompletionHandler:^(NSError * _Nullable error) {
@@ -738,6 +944,9 @@ static void sck_stop(MdCaptureCtx *ctx) {
         }];
         dispatch_semaphore_wait(stopSem, DISPATCH_TIME_FOREVER);
     }
+    if (sck->captureQueue)
+        dispatch_sync((__bridge dispatch_queue_t)sck->captureQueue, ^{});
+
 }
 
 API_AVAILABLE(macos(12.3))

@@ -2302,7 +2302,8 @@ static void host_mcp_stop_services(MdMcpServer *server, void *userdata) {
     pthread_mutex_unlock(&mcp->mu);
 }
 
-#ifdef MD_HAVE_SCREENSHOT
+#if defined(MD_HAVE_SCREENSHOT) || (defined(__APPLE__) && defined(MD_HAVE_HOST_AUDIO))
+#define MD_HAVE_MCP_CAPTURE
 static void host_mcp_capture_request_disarm(void *data) {
     host_mcp_capture_request_stop(data);
 }
@@ -2323,6 +2324,9 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
                         const MdCaptureConfig *capture_config, const char *management_socket) {
     int rc = 1;
     HostMcpStandalone mcp = { .services = services };
+#if defined(__APPLE__) && defined(MD_HAVE_HOST_AUDIO)
+    MdSckAudioSource sck_audio;
+#endif
     MdHostAccess access;
     MdManagementIpc *management = NULL;
     bool access_ready = false;
@@ -2340,7 +2344,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
 #ifdef HAVE_HOST_PTY
     host_pty_attach(services, NULL);
 #endif
-#ifndef MD_HAVE_SCREENSHOT
+#ifndef MD_HAVE_MCP_CAPTURE
     (void)capture_allowed;
     (void)capture_config;
 #endif
@@ -2365,7 +2369,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     if (services->policy->enabled || management_socket) {
         if (md_host_access_init(&access)) goto cleanup;
         access_ready = true;
-#ifdef MD_HAVE_SCREENSHOT
+#ifdef MD_HAVE_MCP_CAPTURE
         services->capture_stop = host_mcp_capture_request_disarm;
         services->capture_stop_data = &mcp.capture;
 #endif
@@ -2379,29 +2383,45 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         md_accounts_destroy(accounts);
         if (!management && management_socket) goto cleanup;
     }
-#ifdef MD_HAVE_SCREENSHOT
+#ifdef MD_HAVE_MCP_CAPTURE
     /* Stdio is a qualified local indicator; HTTP alone does not qualify
      * for attended capture. Explicit unattended capture still needs Stop. */
     capture_allowed = capture_allowed && (stdio_mode || (management && capture_config->unattended));
     mcp.capture.failed = host_mcp_capture_failed;
     mcp.capture.failed_data = services;
+    MdCaptureConfig local_capture = *capture_config;
+    uint32_t capture_features = 0;
+#ifdef MD_HAVE_SCREENSHOT
+    capture_features = services->policy->enabled & MD_FEATURE_SCREENSHOT;
+#endif
+#if defined(__APPLE__) && defined(MD_HAVE_HOST_AUDIO)
+    if (capture_allowed && host_audio_prepare_sck(services, &sck_audio))
+        local_capture.sck_audio = &sck_audio;
+#endif
     int capture_status = host_mcp_capture_arm(&mcp.capture, &services->capture, capture_allowed,
-                                               services->policy->enabled,
-                                               capture_config);
-    if (services->capture) {
-        host_services_status_arm(services,MD_FEATURE_SCREENSHOT);
-        if (atomic_load(&services->disarmed) & MD_FEATURE_SCREENSHOT) {
-            host_capture_owner_fence(services->capture);
-            host_mcp_capture_request_stop(&mcp.capture);
-        } else if (!host_capture_owner_available(services->capture))
-            host_mcp_capture_failed(services);
-        else if (stdio_mode)
-            fprintf(stderr,"host[mcp]: screenshot armed; %s\n", management ?
-                "use access stop screenshot on this host's management endpoint or close stdio to stop" :
-                "close stdio to stop");
-    } else if (capture_status)
-        host_services_status_set(services,MD_FEATURE_SCREENSHOT,
-            capture_status == MD_CAPTURE_INTERACTION_REQUIRED ? HOST_FEATURE_NEEDS_INTERACTION : HOST_FEATURE_FAILED);
+                                               capture_features, &local_capture);
+#if defined(__APPLE__) && defined(MD_HAVE_HOST_AUDIO)
+    if (services->capture && local_capture.sck_audio) {
+        uint64_t generation;
+        host_audio_arm(services, "system", &generation);
+    }
+#endif
+    if (capture_features) {
+        if (services->capture) {
+            host_services_status_arm(services,MD_FEATURE_SCREENSHOT);
+            if (atomic_load(&services->disarmed) & MD_FEATURE_SCREENSHOT) {
+                host_capture_owner_fence(services->capture);
+                host_mcp_capture_request_stop(&mcp.capture);
+            } else if (!host_capture_owner_available(services->capture))
+                host_mcp_capture_failed(services);
+            else if (stdio_mode)
+                fprintf(stderr,"host[mcp]: screenshot armed; %s\n", management ?
+                    "use access stop screenshot on this host's management endpoint or close stdio to stop" :
+                    "close stdio to stop");
+        } else if (capture_status)
+            host_services_status_set(services,MD_FEATURE_SCREENSHOT,
+                capture_status == MD_CAPTURE_INTERACTION_REQUIRED ? HOST_FEATURE_NEEDS_INTERACTION : HOST_FEATURE_FAILED);
+    }
     if (capture_status == MD_CAPTURE_INTERACTION_REQUIRED)
         fprintf(stderr, "host[mcp]: capture needs_interaction; screenshot unavailable\n");
     else if (capture_status != 0)
@@ -2444,7 +2464,8 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
 #endif
     host_mcp_configure_services(&cfg, services, acl);
 #ifdef MD_HAVE_SCREENSHOT
-    if (services->capture && !services->screenshot.instance) {
+    if (services->capture && !services->screenshot.instance &&
+        !host_mcp_ready(services)) {
         host_capture_owner_fence(services->capture);
         host_mcp_capture_request_stop(&mcp.capture);
         host_mcp_capture_failed(services);
@@ -3099,6 +3120,9 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
     }
     if (!host_instance_lock(instance, capability_policy.enabled != 0)) return 1;
     HostServices services;
+#if defined(__APPLE__) && defined(MD_HAVE_HOST_AUDIO)
+    MdSckAudioSource sck_audio;
+#endif
     if (!host_services_init(&services, &capability_policy)) {
         fprintf(stderr, "ERROR: cannot initialize capability host generation\n");
         return 1;
@@ -3458,6 +3482,9 @@ arm_capture:
         .max_width = capture_max_w,
         .max_height = capture_max_h,
     };
+#if defined(__APPLE__) && defined(MD_HAVE_HOST_AUDIO)
+    if (host_audio_prepare_sck(&services, &sck_audio)) cap_cfg.sck_audio = &sck_audio;
+#endif
     services.capture = host_capture_owner_create(&cap_cfg);
     HostCaptureFrame first;
     int capture_status = host_capture_owner_arm(services.capture, HOST_CAPTURE_FIRST_FRAME_WAIT_MS, &first);
@@ -3506,6 +3533,12 @@ arm_capture:
     ctx.screenshot_service = services.screenshot.instance;
     if (!ctx.screenshot_service)
         md_host_access_set_features(&access, offered_features & ~MD_FEATURE_SCREENSHOT);
+#endif
+#if defined(__APPLE__) && defined(MD_HAVE_HOST_AUDIO)
+    if (cap_cfg.sck_audio) {
+        uint64_t generation;
+        host_audio_arm(&services, "system", &generation);
+    }
 #endif
     display_width = first.frame.width;
     display_height = first.frame.height;
