@@ -2953,6 +2953,8 @@ done:
 
 #ifndef _WIN32
 #include "mcp_stdio.h"
+#include <ctype.h>
+#include <dirent.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 
@@ -2972,7 +2974,10 @@ static void send_file_frame(Pair p, HostCtx *ctx, MdFeatureFrame f) {
 static MdFeatureFrame get_file_frame(Pair p, uint8_t **payload, unsigned *lanes) {
     for (;;) {
         MdPacketHeader h;
-        MD_CHECK(!md_stream_recv(p.peer, &h, payload, 1500));
+        if (md_stream_recv(p.peer, &h, payload, 1500)) {
+            MD_CHECK(!"no feature frame");
+            return (MdFeatureFrame){0};
+        }
         if (h.type == MD_PKT_FEATURE) {
             MdFeatureFrame f;
             MD_CHECK(md_feature_decode(&f, *payload, h.payload_len));
@@ -3015,6 +3020,172 @@ static cJSON *files_stdio_call(FILE *in, FILE *out, const char *tool, const char
     MD_CHECK(meta);
     cJSON_Delete(response);
     return meta;
+}
+
+
+/* Sorted name/size listing of one root: a refused transfer must leave it
+ * unchanged, including no leftover staging entry. */
+static char *root_listing(const char *path) {
+    DIR *dir = opendir(path);
+    MD_CHECK(dir);
+    if (!dir) return strdup("");
+    char *names[64];
+    size_t n = 0;
+    struct dirent *e;
+    while ((e = readdir(dir)) && n < 64) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        struct stat st;
+        char full[MD_POLICY_PATH_MAX + 300];
+        snprintf(full, sizeof(full), "%s/%s", path, e->d_name);
+        MD_CHECK(!lstat(full, &st));
+        char line[400];
+        snprintf(line, sizeof(line), "%s:%llu:%lld\n", e->d_name, (unsigned long long)st.st_ino,
+                 (long long)st.st_size);
+        names[n++] = strdup(line);
+    }
+    closedir(dir);
+    for (size_t i = 1; i < n; ++i)
+        for (size_t j = i; j && strcmp(names[j-1], names[j]) > 0; --j) {
+            char *t = names[j]; names[j] = names[j-1]; names[j-1] = t;
+        }
+    size_t len = 1;
+    for (size_t i = 0; i < n; ++i) len += strlen(names[i]);
+    char *out = calloc(1, len);
+    for (size_t i = 0; i < n; ++i) { strcat(out, names[i]); free(names[i]); }
+    return out;
+}
+
+static bool roots_unchanged(const MdCapabilityPolicy *policy, const char *read_before,
+                            const char *write_before, const char *label) {
+    char *r = root_listing(policy->read_roots[0].path), *w = root_listing(policy->write_roots[0].path);
+    bool same = !strcmp(r, read_before) && !strcmp(w, write_before);
+    if (!same) fprintf(stderr, "  roots changed after %s:\n%s--\n%s", label, r, w);
+    free(r);
+    free(w);
+    return same;
+}
+
+static void expect_mcp_code(FILE *in, FILE *out, const char *tool, const char *args, const char *code) {
+    cJSON *meta = files_stdio_call(in, out, tool, args);
+    cJSON *got = cJSON_GetObjectItem(meta, "code");
+    bool ok = cJSON_IsString(got) && !strcmp(got->valuestring, code);
+    if (!ok) fprintf(stderr, "  %s %.120s: expected %s, got %s\n", tool, args, code,
+                     cJSON_IsString(got) ? got->valuestring : "(none)");
+    MD_CHECK(ok);
+    cJSON_Delete(meta);
+}
+
+/* Malformed MCP arguments never reach the filesystem, and malformed chunk
+ * sequences never publish. */
+static void files_stdio_malformed(FILE *in, FILE *out, HostServices *s) {
+    const MdCapabilityPolicy *policy = s->policy;
+    char *read_before = root_listing(policy->read_roots[0].path);
+    char *write_before = root_listing(policy->write_roots[0].path);
+    static const char *const bad_open[] = {
+        "{\"root\":\"drop\",\"path\":\"../escape\",\"size\":1}",
+        "{\"root\":\"drop\",\"path\":\"/tmp/escape\",\"size\":1}",
+        "{\"root\":\"drop\",\"path\":\"a\\\\..\\\\b\",\"size\":1}",
+        "{\"root\":\"drop\",\"path\":\"C:x\",\"size\":1}",
+        "{\"root\":\"drop\",\"path\":\"ok\\u0000.txt\",\"size\":1}",   /* would truncate to "ok" */
+        "{\"root\":\"drop\\u0000x\",\"path\":\"ok\",\"size\":1}",
+        "{\"root\":\"drop\",\"path\":\"\",\"size\":1}",
+        "{\"root\":\"\",\"path\":\"ok\",\"size\":1}",
+        "{\"root\":\"drop\",\"path\":\"ok\",\"size\":-1}",
+        "{\"root\":\"drop\",\"path\":\"ok\",\"size\":1.5}",
+        "{\"root\":\"drop\",\"path\":\"ok\",\"size\":16777217}",
+        "{\"root\":\"drop\",\"path\":\"ok\",\"size\":1e300}",
+        "{\"root\":\"drop\",\"path\":\"ok\",\"size\":\"1\"}",
+        "{\"root\":\"drop\",\"path\":\"ok\"}",
+        "{\"root\":\"drop\",\"path\":\"ok\",\"size\":1,\"mode\":\"replace\"}",
+        "{\"root\":1,\"path\":\"ok\",\"size\":1}",
+        "{\"root\":\"drop\",\"path\":[\"ok\"],\"size\":1}",
+    };
+    for (size_t i = 0; i < sizeof(bad_open) / sizeof(*bad_open); ++i)
+        expect_mcp_code(in, out, "open_write", bad_open[i], "invalid_args");
+    expect_mcp_code(in, out, "open_read", "{\"root\":\"export\",\"path\":\"sub/../fixture\"}", "invalid_args");
+    expect_mcp_code(in, out, "open_read", "{\"root\":\"export\",\"path\":\"fixture\\u0000x\"}", "invalid_args");
+    expect_mcp_code(in, out, "stat", "{\"root\":\"export\",\"path\":\"..\"}", "invalid_args");
+    expect_mcp_code(in, out, "open_read", "{\"root\":\"drop\",\"path\":\"fixture\"}", "not_found");
+    MD_CHECK(roots_unchanged(policy, read_before, write_before, "malformed open"));
+
+    /* A live upload handle, so chunk failures are about the chunk. */
+    cJSON *meta = files_stdio_call(in, out, "open_write", "{\"root\":\"drop\",\"path\":\"mcp-bad\",\"size\":3}");
+    char upload[33];
+    snprintf(upload, sizeof(upload), "%s", cJSON_GetObjectItem(meta, "handle")->valuestring);
+    cJSON_Delete(meta);
+    host_files_test_wait(host_services_files(s), NULL, HOST_FILE_WRITE, upload);
+    static const struct { const char *offset, *data, *code; } chunks[] = {
+        {"0", "\"QQ\"", "invalid_args"},             /* missing padding */
+        {"0", "\"QR==\"", "invalid_args"},           /* nonzero pad bits */
+        {"0", "\"QUJD\\n\"", "invalid_args"},        /* embedded newline */
+        {"0", "\"QU=D\"", "invalid_args"},           /* interior padding */
+        {"0", "\"====\"", "invalid_args"},
+        {"0", "\"-_8=\"", "invalid_args"},           /* URL-safe alphabet */
+        {"0", "\"QUJD\\u0000\"", "invalid_args"},    /* escaped NUL */
+        {"0", "\"\"", "invalid_args"},               /* zero-length chunk */
+        {"0", "3", "invalid_args"},
+        {"1.5", "\"QUJD\"", "invalid_args"},
+        {"-1", "\"QUJD\"", "invalid_args"},
+        {"\"0\"", "\"QUJD\"", "invalid_args"},
+        {"16777217", "\"QUJD\"", "invalid_args"},
+        {"1", "\"QUJD\"", "offset_conflict"},        /* gap */
+        {"0", "\"QUJDRA==\"", "offset_conflict"},    /* 4 bytes into a 3-byte upload */
+        {"16777216", "\"QQ==\"", "offset_conflict"},
+    };
+    char args[512];
+    for (size_t i = 0; i < sizeof(chunks) / sizeof(*chunks); ++i) {
+        snprintf(args, sizeof(args), "{\"handle\":\"%s\",\"offset\":%s,\"data\":%s}",
+                 upload, chunks[i].offset, chunks[i].data);
+        expect_mcp_code(in, out, "write", args, chunks[i].code);
+    }
+    /* An over-limit chunk is refused before decoding. */
+    size_t big_len = 4 * ((MD_MCP_FILE_CHUNK_MAX + 3 + 2) / 3);
+    char *big = malloc(big_len + 128);
+    MD_CHECK(big);
+    int prefix = snprintf(big, 128, "{\"handle\":\"%s\",\"offset\":0,\"data\":\"", upload);
+    memset(big + prefix, 'A', big_len);
+    strcpy(big + prefix + big_len, "\"}");
+    expect_mcp_code(in, out, "write", big, "too_large");
+    free(big);
+    /* Malformed handles never alias a live one. */
+    char upper[33];
+    for (size_t i = 0; i < 33; ++i) upper[i] = (char)toupper((unsigned char)upload[i]);
+    snprintf(args, sizeof(args), "{\"handle\":\"%s\",\"offset\":0,\"data\":\"QUJD\"}", upper);
+    if (strcmp(upper, upload)) expect_mcp_code(in, out, "write", args, "invalid_args");
+    snprintf(args, sizeof(args), "{\"handle\":\"%.31s\",\"offset\":0,\"data\":\"QUJD\"}", upload);
+    expect_mcp_code(in, out, "write", args, "invalid_args");
+    snprintf(args, sizeof(args), "{\"handle\":\"%s\"}", upload);
+    expect_mcp_code(in, out, "read_status", args, "not_found");
+    snprintf(args, sizeof(args), "{\"handle\":\"%s\",\"offset\":0,\"max_bytes\":0}", upload);
+    expect_mcp_code(in, out, "read", args, "invalid_args");
+    snprintf(args, sizeof(args), "{\"handle\":\"%s\",\"offset\":0,\"max_bytes\":262145}", upload);
+    expect_mcp_code(in, out, "read", args, "invalid_args");
+    /* Size mismatch at commit: two of three bytes staged. */
+    snprintf(args, sizeof(args), "{\"handle\":\"%s\",\"offset\":0,\"data\":\"QUI=\"}", upload);
+    meta = files_stdio_call(in, out, "write", args);
+    cJSON_Delete(meta);
+    host_files_test_wait(host_services_files(s), NULL, HOST_FILE_WRITE, upload);
+    snprintf(args, sizeof(args), "{\"handle\":\"%s\"}", upload);
+    expect_mcp_code(in, out, "commit_write", args, "offset_conflict");
+    meta = files_stdio_call(in, out, "cancel_write", args);
+    cJSON_Delete(meta);
+    host_files_test_wait(host_services_files(s), NULL, HOST_FILE_WRITE, upload);
+    meta = files_stdio_call(in, out, "write_status", args);
+    MD_CHECK(!strcmp(cJSON_GetObjectItem(meta, "state")->valuestring, "closed") &&
+             !cJSON_GetObjectItem(meta, "published"));
+    cJSON_Delete(meta);
+    MD_CHECK(roots_unchanged(policy, read_before, write_before, "malformed chunks"));
+
+    /* Publication onto an existing name over MCP: refused at open. */
+    meta = files_stdio_call(in, out, "open_write", "{\"root\":\"drop\",\"path\":\"occupied\",\"size\":1}");
+    snprintf(args, sizeof(args), "{\"handle\":\"%s\"}", cJSON_GetObjectItem(meta, "handle")->valuestring);
+    host_files_test_wait(host_services_files(s), NULL, HOST_FILE_WRITE,
+                         cJSON_GetObjectItem(meta, "handle")->valuestring);
+    cJSON_Delete(meta);
+    expect_mcp_code(in, out, "write_status", args, "name_exists");
+    MD_CHECK(roots_unchanged(policy, read_before, write_before, "existing name"));
+    free(read_before);
+    free(write_before);
 }
 
 static void test_files_stdio(HostServices *s) {
@@ -3109,6 +3280,7 @@ static void test_files_stdio(HostServices *s) {
     const uint8_t expected[] = {0,1,255};
     MD_CHECK(fd >= 0 && read(fd,data,sizeof(data)) == sizeof(data) &&
              !memcmp(data,expected,sizeof(data)) && !close(fd) && !unlink(published));
+    files_stdio_malformed(in, out, s);
     md_mcp_context_invalidate(md_mcp_server_context(mcp), MD_FEATURE_FILES_READ);
     meta = files_stdio_call(in, out, "read_status", args);
     MD_CHECK(!strcmp(cJSON_GetObjectItem(meta,"code")->valuestring,"not_found"));
@@ -3119,6 +3291,174 @@ static void test_files_stdio(HostServices *s) {
     fclose(out);
     close(requests[0]); close(replies[1]);
     md_mcp_server_destroy(mcp);
+}
+
+
+static void expect_file_error(Pair p, uint64_t id, const char *error) {
+    unsigned lanes = 0;
+    uint8_t *payload = NULL;
+    MdFeatureFrame f = get_file_frame(p, &payload, &lanes);
+    cJSON *state = md_feature_parse_json(&f);
+    cJSON *got = cJSON_GetObjectItem(state, "error");
+    bool ok = f.kind == MD_FEATURE_STATE && f.operation_id == id && cJSON_IsString(got) &&
+        !strcmp(got->valuestring, error) && !cJSON_IsTrue(cJSON_GetObjectItem(state, "published"));
+    if (!ok) fprintf(stderr, "  stream op %llu: expected %s, got kind %d op %llu %.*s\n",
+                     (unsigned long long)id, error, (int)f.kind, (unsigned long long)f.operation_id,
+                     (int)f.body_len, (const char *)f.body);
+    MD_CHECK(ok);
+    cJSON_Delete(state);
+    free(payload);
+}
+
+static void stream_retired(HostCtx *ctx, const char *handle) {
+    HostOperationOwner owner = host_file_owner(ctx);
+    HostFileResult r = host_files_test_wait(host_services_files(ctx->services), &owner,
+                                            HOST_FILE_WRITE, handle);
+    MD_CHECK(r.state != HOST_FILE_OPEN && r.state != HOST_FILE_PENDING && !r.published);
+    host_file_result_clear(&r);
+}
+
+/* Start a 3-byte upload; optionally run it to the credited state. */
+static void stream_open_write(Pair p, HostCtx *ctx, uint64_t id, bool credited, char handle[33]) {
+    static const char args[] = "{\"root\":\"drop\",\"path\":\"stream-bad\",\"size\":3}";
+    MdFeatureFrame start = {.feature = MD_WIRE_FILES_WRITE, .kind = MD_FEATURE_START, .operation_id = id,
+        .body = (const uint8_t *)args, .body_len = sizeof(args) - 1};
+    send_file_frame(p, ctx, start);
+    handle[0] = 0;
+    for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i)
+        if (ctx->file_ops[i].id == id) memcpy(handle, ctx->file_ops[i].handle, 33);
+    MD_CHECK(handle[0]);
+    HostOperationOwner owner = host_file_owner(ctx);
+    HostFileResult r = host_files_test_wait(host_services_files(ctx->services), &owner, HOST_FILE_WRITE, handle);
+    MD_CHECK(r.state == HOST_FILE_OPEN);
+    if (!credited) return;
+    host_file_pump(ctx); host_file_pump(ctx);
+    unsigned lanes = 0;
+    uint8_t *payload = NULL;
+    MdFeatureFrame f = get_file_frame(p, &payload, &lanes);
+    MD_CHECK(f.kind == MD_FEATURE_STATE && f.operation_id == id);
+    free(payload);
+    f = get_file_frame(p, &payload, &lanes);
+    MD_CHECK(f.kind == MD_FEATURE_CREDIT && f.operation_id == id && f.value == 3 && f.position == 0);
+    free(payload);
+}
+
+/* Malformed viewer uploads over the bound stream: argument errors refuse
+ * before any filesystem access; flow violations (data before credit, gaps,
+ * overruns, short, empty and duplicate chunks) terminate the operation and
+ * discard its staging. The destination never appears. */
+static void test_file_stream_malformed(Pair p, HostCtx *ctx, const MdCapabilityPolicy *policy) {
+    char *read_before = root_listing(policy->read_roots[0].path);
+    char *write_before = root_listing(policy->write_roots[0].path);
+    uint64_t id = 100;
+    static const char *const bad_start[] = {
+        "{\"root\":\"drop\",\"path\":\"../escape\",\"size\":3}",
+        "{\"root\":\"drop\",\"path\":\"/tmp/escape\",\"size\":3}",
+        "{\"root\":\"drop\",\"path\":\"a\\\\b\",\"size\":3}",
+        "{\"root\":\"drop\",\"path\":\"CON\",\"size\":3}",
+        "{\"root\":\"drop\",\"path\":\".metadesk-stage-00112233445566778899aabbccddeeff\",\"size\":3}",
+        "{\"root\":\"drop\",\"path\":\"ok\",\"size\":-1}",
+        "{\"root\":\"drop\",\"path\":\"ok\",\"size\":1.5}",
+        "{\"root\":\"drop\",\"path\":\"ok\",\"size\":67108865}",
+        "{\"root\":\"drop\",\"path\":\"ok\"}",
+        "{\"root\":\"drop\",\"path\":\"ok\",\"size\":3,\"replace\":true}",
+        "{\"root\":7,\"path\":\"ok\",\"size\":3}",
+    };
+    for (size_t i = 0; i < sizeof(bad_start) / sizeof(*bad_start); ++i) {
+        MdFeatureFrame start = {.feature = MD_WIRE_FILES_WRITE, .kind = MD_FEATURE_START,
+            .operation_id = ++id, .body = (const uint8_t *)bad_start[i], .body_len = strlen(bad_start[i])};
+        send_file_frame(p, ctx, start);
+        expect_file_error(p, id, "invalid_args");
+    }
+    static const char *const bad_read[] = {
+        "{\"root\":\"export\",\"path\":\"../export/fixture\"}",
+        "{\"root\":\"export\",\"path\":\"/etc/passwd\"}",
+        "{\"root\":\"export\",\"path\":\"fixture\",\"size\":3}",   /* reads take no size */
+        "{\"root\":\"export\"}",
+    };
+    for (size_t i = 0; i < sizeof(bad_read) / sizeof(*bad_read); ++i) {
+        MdFeatureFrame start = {.feature = MD_WIRE_FILES_READ, .kind = MD_FEATURE_START,
+            .operation_id = ++id, .body = (const uint8_t *)bad_read[i], .body_len = strlen(bad_read[i])};
+        send_file_frame(p, ctx, start);
+        expect_file_error(p, id, "invalid_args");
+    }
+    /* Roots never cross direction: the drop root is not readable. */
+    static const char cross[] = "{\"root\":\"drop\",\"path\":\"occupied\"}";
+    MdFeatureFrame read_drop = {.feature = MD_WIRE_FILES_READ, .kind = MD_FEATURE_START, .operation_id = ++id,
+        .body = (const uint8_t *)cross, .body_len = sizeof(cross) - 1};
+    send_file_frame(p, ctx, read_drop);
+    expect_file_error(p, id, "not_found");
+    static const char occupied[] = "{\"root\":\"drop\",\"path\":\"occupied\",\"size\":1}";
+    MdFeatureFrame start = {.feature = MD_WIRE_FILES_WRITE, .kind = MD_FEATURE_START, .operation_id = ++id,
+        .body = (const uint8_t *)occupied, .body_len = sizeof(occupied) - 1};
+    send_file_frame(p, ctx, start);
+    char handle[33] = "";
+    for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i)
+        if (ctx->file_ops[i].id == id) memcpy(handle, ctx->file_ops[i].handle, 33);
+    stream_retired(ctx, handle);
+    host_file_pump(ctx);
+    expect_file_error(p, id, "name_exists");
+    MD_CHECK(roots_unchanged(policy, read_before, write_before, "stream arguments"));
+
+    static const uint8_t bytes[] = {'x', 'y', 'z', '!'};
+    /* data before the open/credit handshake */
+    stream_open_write(p, ctx, ++id, false, handle);
+    MdFeatureFrame data = {.feature = MD_WIRE_FILES_WRITE, .kind = MD_FEATURE_DATA, .operation_id = id,
+        .position = 0, .body = bytes, .body_len = 3};
+    send_file_frame(p, ctx, data);
+    expect_file_error(p, id, "offset_conflict");
+    stream_retired(ctx, handle);
+    MD_CHECK(roots_unchanged(policy, read_before, write_before, "data before credit"));
+
+    static const struct { uint64_t position; size_t len; } violations[] = {
+        {1, 2},  /* gap */
+        {0, 4},  /* beyond the credited window and the declared size */
+        {0, 2},  /* short of the credited window */
+    };
+    /* A zero-length DATA chunk is not representable: the envelope check
+     * refuses it on encode and decode (decode failure closes the stream). */
+    uint8_t wire[MD_FEATURE_HEADER_SIZE + 1];
+    MdFeatureFrame empty = {.feature = MD_WIRE_FILES_WRITE, .kind = MD_FEATURE_DATA, .operation_id = 1,
+        .body = bytes, .body_len = 1};
+    MD_CHECK(md_feature_encode(&empty, wire, sizeof(wire)) == sizeof(wire));
+    MdFeatureFrame decoded;
+    MD_CHECK(!md_feature_decode(&decoded, wire, MD_FEATURE_HEADER_SIZE));
+    empty.body_len = 0;
+    MD_CHECK(!md_feature_encode(&empty, wire, sizeof(wire)));
+    for (size_t i = 0; i < sizeof(violations) / sizeof(*violations); ++i) {
+        stream_open_write(p, ctx, ++id, true, handle);
+        data.operation_id = id;
+        data.position = violations[i].position;
+        data.body_len = violations[i].len;
+        send_file_frame(p, ctx, data);
+        expect_file_error(p, id, "offset_conflict");
+        stream_retired(ctx, handle);
+        char label[48];
+        snprintf(label, sizeof(label), "stream violation %zu", i);
+        MD_CHECK(roots_unchanged(policy, read_before, write_before, label));
+    }
+    /* a duplicate of the complete chunk before the host commits */
+    stream_open_write(p, ctx, ++id, true, handle);
+    data.operation_id = id;
+    data.position = 0;
+    data.body_len = 3;
+    send_file_frame(p, ctx, data);
+    send_file_frame(p, ctx, data);
+    expect_file_error(p, id, "offset_conflict");
+    stream_retired(ctx, handle);
+    host_file_pump(ctx);
+    MD_CHECK(roots_unchanged(policy, read_before, write_before, "duplicate chunk"));
+    /* viewer cancel after all bytes but before commit */
+    stream_open_write(p, ctx, ++id, true, handle);
+    data.operation_id = id;
+    send_file_frame(p, ctx, data);
+    MdFeatureFrame cancel = {.feature = MD_WIRE_FILES_WRITE, .kind = MD_FEATURE_CANCEL, .operation_id = id};
+    send_file_frame(p, ctx, cancel);
+    stream_retired(ctx, handle);
+    host_file_pump(ctx);
+    MD_CHECK(roots_unchanged(policy, read_before, write_before, "viewer cancel"));
+    free(read_before);
+    free(write_before);
 }
 
 static void test_file_adapters(void) {
@@ -3136,6 +3476,9 @@ static void test_file_adapters(void) {
     const uint8_t original[] = {0, 1, 255};
     int fd = open(path,O_CREAT|O_EXCL|O_WRONLY,0600);
     MD_CHECK(fd >= 0 && write(fd, original, sizeof(original)) == sizeof(original) && !close(fd));
+    snprintf(path,sizeof(path),"%s/drop/occupied",dir);
+    fd = open(path,O_CREAT|O_EXCL|O_WRONLY,0600);
+    MD_CHECK(fd >= 0 && write(fd, "keep", 4) == 4 && !close(fd));
     HostInstanceLock lock = {.dir_fd = open(dir,O_RDONLY|O_DIRECTORY)};
     snprintf(path,sizeof(path),"%s/lock",dir);
     lock.fd = open(path,O_CREAT|O_EXCL|O_RDWR,0600);
@@ -3237,12 +3580,14 @@ static void test_file_adapters(void) {
     cJSON_Delete(state);
     free(payload);
     MD_CHECK(access(path,F_OK) == -1 && errno == ENOENT);
+    test_file_stream_malformed(p, &ctx, &policy);
     host_stop_writer(&ctx,p.host);
     pthread_mutex_destroy(&ctx.client_mu);
     destroy_pair(p);
     host_services_destroy(&services);
     close(lock.fd); close(lock.dir_fd);
     snprintf(path,sizeof(path),"%s/export/fixture",dir); MD_CHECK(!unlink(path));
+    snprintf(path,sizeof(path),"%s/drop/occupied",dir); MD_CHECK(!unlink(path));
     snprintf(path,sizeof(path),"%s/lock",dir); MD_CHECK(!unlink(path));
     MD_CHECK(!rmdir(policy.read_roots[0].path) && !rmdir(policy.write_roots[0].path) && !rmdir(dir));
 }
@@ -3613,6 +3958,12 @@ int main(int argc, char **argv) {
         test_slow_peer((uint16_t)atoi(argv[2]), argv[3], argv[4]);
         return md_test_report();
     }
+#ifndef _WIN32
+    if (argc == 2 && !strcmp(argv[1], "--file-adapters")) {
+        test_file_adapters();
+        return md_test_report();
+    }
+#endif
     if (argc == 2 && !strcmp(argv[1], "--saturated-send")) {
         test_saturated_send();
         return md_test_report();
