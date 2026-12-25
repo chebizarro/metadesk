@@ -24,6 +24,8 @@ BuildRequires:  pkgconfig(libavcodec) >= 60
 BuildRequires:  pkgconfig(libavutil) >= 58
 # The host ELF generates the libpng runtime Requires.
 BuildRequires:  pkgconfig(libpng)
+BuildRequires:  pkgconfig(vterm) >= 0.3.3
+BuildRequires:  pkgconfig(libsystemd)
 BuildRequires:  pkgconfig(sdl2) pkgconfig(libpipewire-0.3) pkgconfig(atspi-2)
 BuildRequires:  pkgconfig(glib-2.0) pkgconfig(gio-unix-2.0) pkgconfig(libsecret-1)
 BuildRequires:  pkgconfig(xcb-xinput) >= 1.15

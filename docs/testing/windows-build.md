@@ -526,6 +526,7 @@ mingw-w64-clang-aarch64-libmysofa 1.3.5-1
 mingw-w64-clang-aarch64-libogg 1.3.6-1
 mingw-w64-clang-aarch64-libplacebo 7.387.0-1
 mingw-w64-clang-aarch64-libpng 1.6.59-2
+mingw-w64-clang-aarch64-libvterm 0.3.3-1
 mingw-w64-clang-aarch64-librsvg 2.63.4-1
 mingw-w64-clang-aarch64-libsoxr 0.1.3-6
 mingw-w64-clang-aarch64-libssh 0.12.2-2
@@ -604,3 +605,14 @@ and an HTTPS response through Metadesk's discovery client on a private
 loopback TLS fixture. Both clients must reject that fixture before HTTP
 when its cert is not trusted. This is not a live public relay, authenticated
 signer session, or installer acceptance test.
+
+### ConPTY qualification
+
+Build `test_pty_conpty` with `-Dshell=enabled`. Run
+`test_pty_conpty.exe --expect-disabled` both in a session-0/SSH context and
+from an elevated interactive desktop. The test prints the observed session and
+elevation status; if both restrictions apply in one run, that run does not
+independently qualify either restriction. Run `test_pty_conpty.exe` without
+arguments from a **non-elevated interactive desktop** to verify echo, exit,
+resize and kill-on-close Job cleanup. Do not change shared VM accounts or
+settings to obtain this token.

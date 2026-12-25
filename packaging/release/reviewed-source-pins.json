@@ -1,5 +1,6 @@
 {
   "dmg": {
+    "libvterm": "09156f43dd2128bd347cbeebe50d9a571d32c64e0cf18d211197946aff7226e0",
     "libpng": "ef1bccad2b2a58eb3c09e06ffe3b72b8604abda8b5011e4c4bb5391989040f26",
     "cjson": "c859b25da02955fef659d658b8f324b5cde87be3",
     "curl": "fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174",

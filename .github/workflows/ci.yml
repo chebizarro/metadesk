@@ -37,7 +37,7 @@ jobs:
             libxcb-xinput-dev libxcb1-dev libxau-dev libx11-dev libei-dev libeis-dev libxkbcommon-dev \
             uuid-dev libcurl4-openssl-dev libwebsockets-dev libssl-dev libsecp256k1-dev \
             libjansson-dev libbz2-dev libcjson-dev libb2-dev libnsync-dev libsodium-dev libyaml-dev \
-            libevent-dev dbus-daemon dbus-x11 xvfb xauth xdotool at-spi2-core pipewire-bin gnome-keyring
+            libevent-dev libsystemd-dev libvterm-dev dbus-daemon dbus-x11 xvfb xauth xdotool at-spi2-core pipewire-bin gnome-keyring
       - name: Cache nostrc SDK
         id: nostrc
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -75,7 +75,7 @@ jobs:
           pkg-config --exists nip78
           pkg-config --exists libfipsnode-static
           meson setup build -Dnostrc_discovery=installed -Dsigner_nip5f=true -Dsigner_nip46=true -Dsigner_nip55l=true -Dmanager=true \
-            -Dfips_embedded=enabled -Dfips_embedded_link=static
+            -Dfips_embedded=enabled -Dfips_embedded_link=static -Dshell=enabled
           meson test -C build --list | grep -F 'embedded FIPS session by relay rendezvous'
           meson test -C build --list | grep -F 'input portal private bus + EIS'
           meson test -C build --list | grep -F 'account_secret_service'
@@ -103,7 +103,7 @@ jobs:
           persist-credentials: false
       - name: Install build tools
         run: |
-          brew install cmake meson ninja pkgconf
+          brew install cmake meson ninja pkgconf libtool
           # The Manager fixtures use only Python's standard library and Xcode frameworks.
           python3 -c 'import sys; assert sys.version_info >= (3, 12)'
           xcrun --show-sdk-path
@@ -178,7 +178,7 @@ jobs:
           pacboy: >-
             clang:p cmake:p meson:p ninja:p pkgconf:p python:p
             sdl2-compat:p libyuv:p libwebsockets:p jansson:p libsystre:p nsync:p
-            cjson:p libb2:p curl:p openssl:p libsodium:p bzip2:p glib2:p libyaml:p libpng:p
+            cjson:p libb2:p curl:p openssl:p libsodium:p bzip2:p glib2:p libyaml:p libpng:p libvterm:p
       - name: Compile with locked Windows dependencies
         run: |
           set -euo pipefail

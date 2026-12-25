@@ -1,7 +1,6 @@
 #include "host_pty.h"
 #ifdef HAVE_PTY_POSIX
 #include "pty_launcher_posix.h"
-#include <poll.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -18,6 +17,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -353,6 +353,7 @@ static void test_mcp(void)
     MD_CHECK(read(f.sockets[1], input, sizeof(input)) == 1 && input[0] == 'e');
 
     /* Status and cleanup can arrive before the last bytes and PTY EOF. */
+    atomic_store(&f.time, 2 * SEC);
     notify(&f, gen, HOST_PTY_EXITED, 7);
     notify(&f, gen, HOST_PTY_CLEANED, 0);
     const char *tail = "tail";
@@ -421,6 +422,58 @@ static void test_mcp(void)
     check(call(s, own, "open", "{}"), "code", "denied");
     md_mcp_server_destroy(s);
     clear(&f);
+}
+
+/* Wait for the existing asynchronous stderr sink, not for a timer or a
+ * process exit (the audit writer is deliberately detached). */
+static void test_audit(void)
+{
+    int capture[2];
+    int original = dup(STDERR_FILENO);
+    if (original < 0 || pipe(capture) < 0) {
+        MD_CHECK(false);
+        if (original >= 0) close(original);
+        return;
+    }
+    int redirected = dup2(capture[1], STDERR_FILENO);
+    close(capture[1]);
+    if (redirected != STDERR_FILENO) {
+        MD_CHECK(false);
+        close(original);
+        close(capture[0]);
+        return;
+    }
+
+    test_mcp();
+    char log[8192] = {0};
+    size_t used = 0;
+    uint64_t deadline = md_monotonic_ns() + 5 * SEC;
+    const char *last;
+    while (!(last = strstr(log, "reason=unconfirmed")) || !strchr(last, '\n')) {
+        uint64_t now = md_monotonic_ns();
+        if (now >= deadline || used == sizeof(log) - 1) break;
+        struct pollfd ready = {capture[0], POLLIN, 0};
+        if (poll(&ready, 1, (int)((deadline - now + 999999) / 1000000)) != 1) break;
+        ssize_t n = read(capture[0], log + used, sizeof(log) - used - 1);
+        if (n <= 0) break;
+        used += (size_t)n;
+    }
+    MD_CHECK(dup2(original, STDERR_FILENO) == STDERR_FILENO);
+    close(original);
+    close(capture[0]);
+
+    MD_CHECK(last && strchr(last, '\n'));
+    MD_CHECK(strstr(log, "open owner_class=local transport=stdio"));
+    MD_CHECK(strstr(log, "open owner_class=live_nip98 transport=nip98"));
+    MD_CHECK(strstr(log, "refusal owner_class=local transport=stdio"));
+    MD_CHECK(strstr(log, "exit owner_class=local transport=stdio"));
+    MD_CHECK(strstr(log, "stop owner_class=local transport=stdio"));
+    MD_CHECK(strstr(log, "close owner_class=local transport=stdio generation=1 reason=complete duration_ms=1000 "));
+    MD_CHECK(strstr(log, "input=5 written=5 output="));
+    MD_CHECK(strstr(log, "exited=1 exit_code=7 exit_signal=0"));
+    MD_CHECK(!strstr(log, "abcd") && !strstr(log, "YWJjZA=="));
+    MD_CHECK(!strstr(log, "not-a-window-title") && !strstr(log, "example.invalid"));
+    MD_CHECK(!strstr(log, "aaaaaaaaaaaaaaaa"));
 }
 
 typedef struct {
@@ -1056,6 +1109,13 @@ static void real_pty(enum RealCase mode, const char *loss_fifo, int loss_ready)
 
     MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_START, 1, 0, 0, "{}") == MD_FEATURE_DISPATCH);
     PUMP_WAIT(&f, &ops, &w, w.credits);
+    const char *expected = getenv("MD_TEST_PTY_CLEANUP");
+    if (expected) {
+        pthread_mutex_lock(&f.services.status_mu);
+        bool group_only = f.services.shell_group_only;
+        pthread_mutex_unlock(&f.services.status_mu);
+        MD_CHECK(!strcmp(expected, group_only ? "group" : "scope"));
+    }
     MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_COMMAND, 1, 0, 0,
         "{\"op\":\"resize\",\"rows\":7,\"cols\":30}") == MD_FEATURE_DISPATCH);
     PUMP_WAIT(&f, &ops, &w, w.states >= 2);
@@ -1149,6 +1209,10 @@ static void real_host_loss(void)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "audit")) {
+        test_audit();
+        return md_test_report();
+    }
 #ifdef HAVE_PTY_POSIX
     if (argc > 1 && !strcmp(argv[1], "--internal-pty-supervisor"))
         return host_pty_posix_helper(argc - 2, argv + 2);

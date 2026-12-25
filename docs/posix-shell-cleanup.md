@@ -17,3 +17,9 @@ passwd login shell and a small environment rather than copying host credentials.
 
 The supervisor inherits a private connection to the host. If the host exits
 without orderly shutdown, closing that connection triggers forced cleanup.
+
+Run the cleanup scenarios with
+`MD_TEST_PTY_CLEANUP=group meson test -C BUILD 'host PTY POSIX*'` on macOS
+or on Linux with the user bus unavailable. On a Linux desktop with a working
+systemd user bus, set `MD_TEST_PTY_CLEANUP=scope` instead. The expectation
+checks the selected path rather than allowing a silent fallback.

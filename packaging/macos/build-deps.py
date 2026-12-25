@@ -156,6 +156,11 @@ def main():
     # The screenshot encoder is private to the host; zlib comes from the SDK.
     cmake('libpng', '-DPNG_SHARED=ON', '-DPNG_STATIC=OFF', '-DPNG_FRAMEWORK=OFF',
           '-DPNG_TESTS=OFF', '-DPNG_TOOLS=OFF', '-DZLIB_ROOT=' + sdk + '/usr')
+    vterm = sources['libvterm']
+    vterm_make = ['make', 'PREFIX=' + str(prefix), 'CC=' + env['CC'],
+                  'CFLAGS=' + env['CFLAGS'], 'LDFLAGS=' + env['LDFLAGS']]
+    run('libvterm', [*vterm_make, '-j', jobs, 'libvterm.la'], vterm)
+    run('libvterm', [*vterm_make, 'install-inc', 'install-lib'], vterm)
     configure('libb2', '--disable-native', '--disable-openmp')
     cmake('cjson', '-DENABLE_CJSON_TEST=OFF', '-DENABLE_CJSON_UTILS=OFF')
     cmake('jansson', '-DJANSSON_BUILD_DOCS=OFF', '-DJANSSON_BUILD_SHARED_LIBS=ON', '-DJANSSON_WITHOUT_TESTS=ON')
