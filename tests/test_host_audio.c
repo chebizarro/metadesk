@@ -829,6 +829,36 @@ static void test_independent_source(void) {
     MD_CHECK(events.destroys == 1);
 }
 
+#ifdef __APPLE__
+/* SCK audio serves live viewer audio and clips alike: a live-only policy
+ * still gets the source (or reports that TCC needs interaction). */
+static void test_prepare_sck(void) {
+    const uint32_t masks[] = { LIVE, RECORD, LIVE | RECORD };
+    for (size_t i = 0; i < sizeof(masks) / sizeof(masks[0]); ++i) {
+        MdCapabilityPolicy p = { .enabled = masks[i], .audio_source = "system" };
+        HostServices s;
+        if (!host_services_init(&s, &p)) abort();
+        MdSckAudioSource source = {0};
+        if (host_audio_prepare_sck(&s, &source)) {
+            MD_CHECK(source.data == s.audio.instance && source.watch && source.demand &&
+                     source.pcm && source.lost);
+        } else {
+            for (unsigned bit = 0; bit < MD_FEATURE_COUNT; ++bit)
+                MD_CHECK(s.status[bit] == ((masks[i] & (1u << bit)) ?
+                    HOST_FEATURE_NEEDS_INTERACTION : HOST_FEATURE_DISABLED));
+        }
+        host_services_destroy(&s);
+    }
+    MdCapabilityPolicy endpoint = { .enabled = LIVE | RECORD, .audio_source = "fixture:endpoint" };
+    HostServices s;
+    if (!host_services_init(&s, &endpoint)) abort();
+    MdSckAudioSource source = {0};
+    MD_CHECK(!host_audio_prepare_sck(&s, &source) && !source.data);
+    MD_CHECK(s.status[1] == HOST_FEATURE_DISABLED && s.status[2] == HOST_FEATURE_DISABLED);
+    host_services_destroy(&s);
+}
+#endif
+
 #ifdef MD_HAVE_AUDIO_PIPEWIRE
 /* Opt-in against a separately driven test sink. The driver starts playback
  * before invoking this test and removes the sink after the removal barrier. */
@@ -903,5 +933,8 @@ int main(int argc, char **argv) {
     test_mcp_record();
     test_local_stop();
     test_independent_source();
+#ifdef __APPLE__
+    test_prepare_sck();
+#endif
     return md_test_report();
 }

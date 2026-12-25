@@ -739,14 +739,16 @@ static void sck_lost(void *data) {
 }
 
 bool host_audio_prepare_sck(HostServices *s, MdSckAudioSource *source) {
-    const uint32_t features = s->policy->enabled & MD_FEATURE_AUDIO_RECORD;
+    /* Live viewer audio and agent clips share the one SCStream audio output. */
+    const uint32_t features = s->policy->enabled & (MD_FEATURE_AUDIO_LIVE | MD_FEATURE_AUDIO_RECORD);
     if (!features || !s->audio.instance || strcmp(s->policy->audio_source, "system")) return false;
     if (__builtin_available(macOS 13.0, *)) {
         if (md_sck_audio_available()) {
             *source = (MdSckAudioSource){ s->audio.instance, sck_watch, sck_demand, sck_pcm, sck_lost };
             return true;
         }
-        host_services_status_set(s, MD_FEATURE_AUDIO_RECORD, HOST_FEATURE_NEEDS_INTERACTION);
+        for (uint32_t bit = MD_FEATURE_AUDIO_LIVE; bit <= MD_FEATURE_AUDIO_RECORD; bit <<= 1)
+            if (features & bit) host_services_status_set(s, bit, HOST_FEATURE_NEEDS_INTERACTION);
     }
     return false;
 }

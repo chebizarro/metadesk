@@ -2111,3 +2111,6 @@ endif
 
 test('PipeWire sink capture state machine', executable('test_audio_pipewire_state',
   'tests/test_audio_pipewire_state.c', include_directories : include_directories('src/host')))
+test('stream audio offer by launch mode', executable('test_host_audio_offer',
+  'tests/test_host_audio_offer.c', include_directories : [core_inc, include_directories('src/host')],
+  dependencies : dep_cjson))
