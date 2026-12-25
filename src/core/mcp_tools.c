@@ -21,7 +21,6 @@ typedef enum {
     FIELD_STRING,       /* fixed-size char[] in MdAction        */
     FIELD_STRING_ARRAY, /* keys[]                               */
     FIELD_INT,          /* dx / dy                             */
-    FIELD_INT_ARRAY4,   /* region[4] — exactly 4 items required */
 } FieldKind;
 
 typedef struct {
@@ -55,10 +54,6 @@ static const FieldDef fields_set_value[] = {
     STR_FIELD("target_id", true, "Accessibility node ID", target_id),
     STR_FIELD("text",      true, "Value to set",           text),
 };
-static const FieldDef fields_screenshot[] = {
-    { "region", FIELD_INT_ARRAY4, false,
-      "Capture region [x, y, w, h]. Omit for full screen.", 0, 0 },
-};
 
 /* ── Schema emission (driven by the same table) ──────────────── */
 
@@ -79,15 +74,6 @@ static cJSON *field_schema(const FieldDef *f)
     case FIELD_INT:
         cJSON_AddStringToObject(p, "type", "integer");
         break;
-    case FIELD_INT_ARRAY4: {
-        cJSON_AddStringToObject(p, "type", "array");
-        cJSON *items = cJSON_CreateObject();
-        cJSON_AddStringToObject(items, "type", "integer");
-        cJSON_AddItemToObject(p, "items", items);
-        cJSON_AddNumberToObject(p, "minItems", 4);
-        cJSON_AddNumberToObject(p, "maxItems", 4);
-        break;
-    }
     }
     if (f->desc)
         cJSON_AddStringToObject(p, "description", f->desc);
@@ -120,8 +106,7 @@ static cJSON *build_schema(const FieldDef *fields, int field_count)
 
 /* Extract arguments into `action` per the table.
  * Returns 0 on success; on failure sets *error_msg (malloc'd) and
- * returns -1. Over-length strings and wrong-shaped regions are
- * errors, never silent truncation. */
+ * returns -1. Over-length strings are errors, never silent truncation. */
 static int extract_args(const FieldDef *fields, int field_count,
                         const cJSON *arguments, MdAction *action,
                         char **error_msg)
@@ -203,26 +188,6 @@ static int extract_args(const FieldDef *fields, int field_count,
                 action->dx = item->valueint;
             else
                 action->dy = item->valueint;
-            break;
-        }
-        case FIELD_INT_ARRAY4: {
-            if (!cJSON_IsArray(item) || cJSON_GetArraySize(item) != 4) {
-                if (asprintf(error_msg,
-                             "'%s' must be an array of exactly 4 integers [x, y, w, h]",
-                             f->name) < 0)
-                    *error_msg = NULL;
-                return -1;
-            }
-            for (int k = 0; k < 4; k++) {
-                const cJSON *el = cJSON_GetArrayItem(item, k);
-                if (!cJSON_IsNumber(el)) {
-                    if (asprintf(error_msg,
-                                 "'%s' entries must be integers", f->name) < 0)
-                        *error_msg = NULL;
-                    return -1;
-                }
-                action->region[k] = el->valueint;
-            }
             break;
         }
         }
@@ -553,8 +518,6 @@ static const ToolDef tool_defs[] = {
          MD_ACTION_FOCUS,       fields_target_only),
     TOOL("metadesk_set_value",   "Set the value of a UI element directly",
          MD_ACTION_SET_VALUE,   fields_set_value),
-    TOOL("metadesk_screenshot",  "Capture a screenshot (region or full screen)",
-         MD_ACTION_SCREENSHOT,  fields_screenshot),
     READ_TOOL("metadesk_find", "Find nodes by role, label substring and state (case-insensitive)",
               READ_FIND, fields_find),
     READ_TOOL("metadesk_subtree", "Read a subtree; depth 0 includes only its root",

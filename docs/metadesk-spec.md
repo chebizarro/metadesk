@@ -33,7 +33,7 @@ The codebase is cross-platform from day one. Platform-specific functionality (sc
 
 - A general-purpose VPN (FIPS handles that layer)
 - A replacement for FIPS itself (metadesk runs on top of the FIPS TUN interface and control socket)
-- A vision-model computer use system (native accessibility tree is the primary agent interface; screenshots are fallback only)
+- A vision-model computer use system (the native accessibility tree is the agent interface; MCP screenshot capture is not yet available)
 
 ### 1.3 Non-Goals
 
@@ -252,7 +252,6 @@ on_session_state_change(state)
 // UI → Core commands
 cmd_connect(npub)
 cmd_send_action(action_type, target_id, payload)
-cmd_request_screenshot(region)
 cmd_disconnect()
 ```
 
@@ -282,7 +281,7 @@ typedef enum {
     MD_PKT_ACTION        = 0x02,
     MD_PKT_UI_TREE       = 0x03,
     MD_PKT_UI_TREE_DELTA = 0x04,
-    MD_PKT_SCREENSHOT    = 0x05,
+    MD_PKT_SCREENSHOT    = 0x05, /* reserved */
     MD_PKT_INPUT         = 0x06,  // raw human input, client → host (§3.1.1)
     MD_PKT_PING          = 0x10,
     MD_PKT_PONG          = 0x11,
@@ -383,7 +382,10 @@ Actions are JSON-encoded, sent as `MD_PKT_ACTION` payload. JSON prioritises debu
 }
 ```
 
-Valid action values: `click`, `dbl_click`, `right_click`, `type`, `key_combo`, `scroll`, `focus`, `set_value`, `screenshot`.
+Valid action values: `click`, `dbl_click`, `right_click`, `type`, `key_combo`, `scroll`, `focus`, `set_value`.
+
+The legacy `screenshot` token still parses for compatibility but execution
+fails as unsupported. It does not capture pixels or produce an action update.
 
 `target_id` is omitted for `key_combo`. `payload` fields are action-specific.
 
@@ -949,11 +951,10 @@ access requires `agent`; actions additionally require `input`.
 5. Host injects action via input HAL, waits for a11y change event
 6. Host emits MD_PKT_UI_TREE_DELTA
 7. Agent receives delta, updates local tree model, repeat
-
-// Screenshot fallback (when tree is insufficient):
-Agent emits: { "action": "screenshot", "region": [x, y, w, h] }
-Host responds: MD_PKT_SCREENSHOT (annotated JPEG, node IDs overlaid)
 ```
+
+Screenshot requests are not supported over `MD_PKT_ACTION`.
+`MD_PKT_SCREENSHOT` (`0x05`) is reserved and does not carry screenshot results.
 
 ### 10.3 Accessibility Coverage Tiers
 
@@ -1001,8 +1002,8 @@ grant handshake or tree shapes; older clients may ignore it.
 | Tier | Applications | Agent Strategy |
 |---|---|---|
 | Full tree | GTK4, Qt, Electron, web browsers, most native apps | a11y tree only — no screenshots needed |
-| Partial tree | Some Java apps, legacy toolkits, complex custom widgets | Tree + targeted region screenshots |
-| No tree | Games, custom GPU UIs, fully custom-rendered apps | Full screenshot fallback, vision model |
+| Partial tree | Some Java apps, legacy toolkits, complex custom widgets | Available tree nodes only |
+| No tree | Games, custom GPU UIs, fully custom-rendered apps | No agent tree or screenshot fallback |
 
 ### 10.4 MCP Interface (Model Context Protocol)
 
@@ -1012,7 +1013,10 @@ In addition to the binary packet protocol (§3.1), metadesk provides an MCP serv
 - `metadesk-host --mcp` — stdio transport (newline-delimited JSON on stdin/stdout)
 - `metadesk-host --mcp-http [PORT]` — HTTP+SSE on port 7710 (Phase 2)
 
-**Tools exposed** (14 total): nine action tools (§3.2), plus fresh-snapshot reads:
+The former `metadesk_screenshot` action tool is not exposed; calls return
+`Unknown tool`. Use tree tools for accessibility text.
+
+**Tools exposed** (13 total): eight action tools (§3.2), plus fresh-snapshot reads:
 - `metadesk_find(role?, label_contains?, state?, limit=50, format=compact|json)` — flat matches; case-insensitive exact role/state and substring label filters.
 - `metadesk_subtree(id, depth=2, format=compact|json)` — depth-bounded subtree (0 includes only the root).
 - `metadesk_node(id)` — JSON node detail with states, bounds and child count.

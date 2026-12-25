@@ -654,7 +654,7 @@ static void test_input_capability_gates_tools(void)
         md_mcp_server_handle_message(server, list, strlen(list));
         cJSON *resp = last_response();
         cJSON *tools = cJSON_GetObjectItem(cJSON_GetObjectItem(resp, "result"), "tools");
-        MD_CHECK(cJSON_GetArraySize(tools) == (i == 2 ? 14 : 5));
+        MD_CHECK(cJSON_GetArraySize(tools) == (i == 2 ? 13 : 5));
         if (i != 2) {
             const char *names[] = { "metadesk_find", "metadesk_subtree", "metadesk_node",
                                     "metadesk_focused", "metadesk_windows" };
@@ -695,7 +695,6 @@ static void test_input_loss_returns_tool_error(void)
         "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":2,\"params\":{\"name\":\"metadesk_type\",\"arguments\":{\"target_id\":\"entry1\",\"text\":\"hello\"}}}",
         "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":3,\"params\":{\"name\":\"metadesk_click\",\"arguments\":{\"target_id\":\"btn1\"}}}",
         "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":4,\"params\":{\"name\":\"metadesk_set_value\",\"arguments\":{\"target_id\":\"entry1\",\"text\":\"hello\"}}}",
-        "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":5,\"params\":{\"name\":\"metadesk_screenshot\",\"arguments\":{}}}",
     };
     for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
         clear_responses();
@@ -716,7 +715,7 @@ static void test_input_loss_returns_tool_error(void)
     PASS("runtime input loss returns isError naming input capability");
 }
 
-static void test_14_tools_register(void)
+static void test_13_tools_register(void)
 {
     MdMcpServer *s = make_server();
     MdMcpToolCtx tool_ctx = { .agent = NULL, .input = &ready_input };
@@ -730,23 +729,23 @@ static void test_14_tools_register(void)
 
     cJSON *resp = last_response();
     cJSON *tools = cJSON_GetObjectItem(cJSON_GetObjectItem(resp, "result"), "tools");
-    MD_CHECK(cJSON_GetArraySize(tools) == 14);
+    MD_CHECK(cJSON_GetArraySize(tools) == 13);
 
     /* Verify known tool names */
     const char *expected[] = {
         "metadesk_click", "metadesk_dbl_click", "metadesk_right_click",
         "metadesk_type", "metadesk_key_combo", "metadesk_scroll",
-        "metadesk_focus", "metadesk_set_value", "metadesk_screenshot",
+        "metadesk_focus", "metadesk_set_value",
         "metadesk_find", "metadesk_subtree", "metadesk_node",
         "metadesk_focused", "metadesk_windows"
     };
-    for (int i = 0; i < 14; i++) {
+    for (int i = 0; i < 13; i++) {
         cJSON *t = cJSON_GetArrayItem(tools, i);
         MD_CHECK(strcmp(cJSON_GetObjectItem(t, "name")->valuestring,
                      expected[i]) == 0);
         MD_CHECK(cJSON_HasObjectItem(t, "inputSchema"));
     }
-    cJSON *find_schema = cJSON_GetObjectItem(cJSON_GetArrayItem(tools, 9), "inputSchema");
+    cJSON *find_schema = cJSON_GetObjectItem(cJSON_GetArrayItem(tools, 8), "inputSchema");
     cJSON *props = cJSON_GetObjectItem(find_schema, "properties");
     cJSON *format = cJSON_GetObjectItem(props, "format");
     MD_CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(format, "enum")) == 2);
@@ -754,7 +753,7 @@ static void test_14_tools_register(void)
     MD_CHECK(cJSON_GetObjectItem(cJSON_GetObjectItem(props, "limit"), "default")->valueint == 50);
     MD_CHECK(cJSON_GetObjectItem(cJSON_GetObjectItem(props, "limit"), "maximum")->valueint == 500);
     MD_CHECK(cJSON_IsFalse(cJSON_GetObjectItem(find_schema, "additionalProperties")));
-    cJSON *subtree_schema = cJSON_GetObjectItem(cJSON_GetArrayItem(tools, 10), "inputSchema");
+    cJSON *subtree_schema = cJSON_GetObjectItem(cJSON_GetArrayItem(tools, 9), "inputSchema");
     MD_CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(subtree_schema, "required")) == 1);
     props = cJSON_GetObjectItem(subtree_schema, "properties");
     MD_CHECK(cJSON_GetObjectItem(cJSON_GetObjectItem(props, "depth"), "default")->valueint == 2);
@@ -763,7 +762,7 @@ static void test_14_tools_register(void)
 
     md_mcp_tools_cleanup(&tool_ctx);
     md_mcp_server_destroy(s);
-    PASS("14 tools register with schemas");
+    PASS("13 tools register with schemas");
 }
 
 static void test_tool_call_click_no_agent(void)
@@ -1415,7 +1414,7 @@ static int list_tools_as(MdMcpServer *server, uint32_t caps, bool *has_action)
     cJSON_ArrayForEach(tool, tools) {
         const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(tool, "name"));
         const char *actions[] = { "metadesk_click", "metadesk_type", "metadesk_set_value",
-                                  "metadesk_key_combo", "metadesk_screenshot" };
+                                  "metadesk_key_combo" };
         for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); i++)
             if (name && strcmp(name, actions[i]) == 0) *has_action = true;
     }
@@ -1488,8 +1487,8 @@ static void test_caller_caps_gate_tools(void)
     /* tools/list is per caller: agent-only sees only the read tools. */
     MD_CHECK(list_tools_as(server, agent, &action) == 5 && !action);
     MD_CHECK(list_tools_as(server, agent | MD_CAP_VIDEO, &action) == 5 && !action);
-    MD_CHECK(list_tools_as(server, agent_input, &action) == 14 && action);
-    MD_CHECK(list_tools_as(server, MD_MCP_CALLER_ALL_CAPS, &action) == 14 && action);
+    MD_CHECK(list_tools_as(server, agent_input, &action) == 13 && action);
+    MD_CHECK(list_tools_as(server, MD_MCP_CALLER_ALL_CAPS, &action) == 13 && action);
     MD_CHECK(list_tools_as(server, MD_CAP_INPUT, &action) == 0 && !action);
     MD_CHECK(list_tools_as(server, 0, &action) == 0);
 
@@ -1501,7 +1500,6 @@ static void test_caller_caps_gate_tools(void)
         { "metadesk_click", "{\"target_id\":\"n1\"}" },
         { "metadesk_type", "{\"target_id\":\"n1\",\"text\":\"x\"}" },
         { "metadesk_set_value", "{\"target_id\":\"n1\",\"text\":\"x\"}" },
-        { "metadesk_screenshot", "{}" },
     };
     for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); i++) {
         char *text = call_as(server, actions[i].name, actions[i].args, agent, &err);
@@ -1530,10 +1528,16 @@ static void test_caller_caps_gate_tools(void)
     MD_CHECK(err && input_key_calls == keys_before + 4);
     free(text);
 
-    /* Unknown tools remain a protocol error for any caller. */
+    /* The removed screenshot tool is unknown even with all grants. */
     cJSON *resp = request_as(server, "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"tools/call\","
-                             "\"params\":{\"name\":\"nope\",\"arguments\":{}}}", agent);
-    MD_CHECK(cJSON_GetObjectItem(resp, "error") != NULL);
+                             "\"params\":{\"name\":\"metadesk_screenshot\",\"arguments\":{}}}",
+                             MD_MCP_CALLER_ALL_CAPS);
+    cJSON *error = cJSON_GetObjectItem(resp, "error");
+    cJSON *code = cJSON_GetObjectItem(error, "code");
+    MD_CHECK(cJSON_IsNumber(code) && code->valueint == -32602);
+    const char *message = cJSON_GetStringValue(cJSON_GetObjectItem(error, "message"));
+    MD_CHECK(message && strcmp(message, "Unknown tool") == 0);
+    MD_CHECK(!cJSON_HasObjectItem(resp, "result"));
     cJSON_Delete(resp);
 
     /* session-info reports the effective, caller-narrowed capabilities. */
@@ -1549,7 +1553,7 @@ static void test_caller_caps_gate_tools(void)
     const char *list = "{\"jsonrpc\":\"2.0\",\"method\":\"tools/list\",\"id\":34}";
     md_mcp_server_handle_message(server, list, strlen(list));
     resp = last_response();
-    MD_CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(cJSON_GetObjectItem(resp, "result"), "tools")) == 14);
+    MD_CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(cJSON_GetObjectItem(resp, "result"), "tools")) == 13);
     cJSON_Delete(resp);
 
     md_mcp_bridge_destroy(bridge);
@@ -2858,7 +2862,7 @@ int main(int argc, char **argv)
     test_init_capabilities_reflect_registrations();
     test_input_capability_gates_tools();
     test_input_loss_returns_tool_error();
-    test_14_tools_register();
+    test_13_tools_register();
     test_tool_call_click_no_agent();
     test_tool_call_missing_target();
     test_tool_call_key_combo();

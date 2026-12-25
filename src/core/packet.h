@@ -25,7 +25,7 @@ typedef enum {
     MD_PKT_ACTION        = 0x02,
     MD_PKT_UI_TREE       = 0x03,
     MD_PKT_UI_TREE_DELTA = 0x04,
-    MD_PKT_SCREENSHOT    = 0x05,
+    MD_PKT_SCREENSHOT    = 0x05, /* reserved */
     MD_PKT_INPUT         = 0x06,  /* raw human mouse/keyboard (client→host);
                                    * payload: input_event.h, frame-tagged */
     MD_PKT_CLIPBOARD = 0x23, /* bound stream, <=64 KiB valid UTF-8, no NUL */

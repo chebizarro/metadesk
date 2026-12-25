@@ -52,7 +52,6 @@ need the caller's `input` grant. A host-allowlist principal granted only
 | `metadesk_scroll` | Scroll at an element | `target_id`, optional `dx`/`dy` |
 | `metadesk_focus` | Focus an element | `target_id` |
 | `metadesk_set_value` | Set a value directly | `target_id`, `text` |
-| `metadesk_screenshot` | Capture screen region | optional `region` [x,y,w,h] |
 
 ### Accessibility read tools
 
@@ -169,7 +168,10 @@ This reports the state observed, not proof that an application completed an
 operation. On the stream API, JSON sessions receive delta packets or full tree
 replacements; compact sessions always receive full compact replacements.
 
-For applications with partial accessibility coverage, use `metadesk_screenshot` to capture specific regions as a vision fallback.
+For accessibility text, use tree tools such as `metadesk_find` and
+`metadesk_subtree`. The old `metadesk_screenshot` tool returned tree text,
+not pixels. It is no longer listed, and calling it returns `Unknown tool`.
+Screenshot capture over MCP is unavailable until the PNG image tool lands.
 
 ## Error Handling
 
@@ -233,5 +235,5 @@ Qt, Chromium and Electron were not runtime-tested in this release round.
 | Tier | Applications | Strategy |
 |------|-------------|----------|
 | **Full tree** | GTK4, Qt, Electron, browsers, most native apps | A11y tree only |
-| **Partial tree** | Some Java apps, legacy toolkits | Tree + targeted screenshots |
-| **No tree** | Games, custom GPU UIs | Full screenshot fallback |
+| **Partial tree** | Some Java apps, legacy toolkits | Use the available tree nodes; no MCP screenshot fallback |
+| **No tree** | Games, custom GPU UIs | No accessibility tree or MCP screenshot fallback |

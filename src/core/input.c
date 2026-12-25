@@ -591,7 +591,8 @@ int md_input_execute_action(MdInput *inp, const struct MdAction *action) {
         return 0;
 
     case MD_ACTION_SCREENSHOT:
-        return 0; /* handled at session level */
+        MD_LOG_I("screenshot is not supported as an input action");
+        return -1;
 
     case MD_ACTION_UNKNOWN:
     default:
