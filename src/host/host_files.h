@@ -31,6 +31,9 @@ typedef struct {
     size_t path_len; /* explicit length: embedded NUL is invalid */
     uint64_t size; /* declared write size */
     bool stat_only; /* read direction: close after obtaining exact-path size */
+    /* MCP adapters: authenticated owner for the local status registry. NULL
+     * (viewer streams) leaves status reporting to the stream owner. */
+    const HostFeatureOwner *status;
 } HostFileSpec;
 
 typedef enum {
@@ -66,6 +69,20 @@ void host_file_result_clear(HostFileResult *);
 void host_files_mcp_revoke(HostFiles *, MdMcpContext *, const MdMcpCaller *,
                            uint32_t, MdMcpLiveFeatures, void *);
 void host_files_revoke(HostFiles *, const HostOperationOwner *, uint32_t feature_mask);
+/* Local status for handles begun with a status owner: started at begin and
+ * finished exactly once when the handle leaves the active table (finish,
+ * commit, cancel, revoke, expiry or fence). Called under the service lock;
+ * must not block or re-enter HostFiles. Set before publishing adapters. */
+typedef struct {
+    void *data;
+    void (*started)(void *, uint32_t feature, uint64_t id, uint64_t generation,
+                    const HostFeatureOwner *, HostFeatureTransport, HostFeatureDirection);
+    void (*finished)(void *, uint32_t feature, uint64_t id, uint64_t generation);
+} HostFileActivity;
+void host_files_set_activity(HostFiles *, HostFileActivity);
+/* Local Stop of one reported handle by its status ID: revoked as if its
+ * grant were lost. False if no active handle has that feature and ID. */
+bool host_files_stop_operation(HostFiles *, uint32_t feature, uint64_t id);
 uint32_t host_files_ready(HostFiles *);
 uint32_t host_files_viewer_ready(HostFiles *, bool clipboard_read);
 size_t host_files_root_ids(HostFiles *, HostFileDirection, char ids[MD_POLICY_ROOT_MAX][33]);

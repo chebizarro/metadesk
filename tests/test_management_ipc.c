@@ -1,8 +1,14 @@
 #include "management_ipc.h"
 #include "md_test.h"
 #include "../src/host/host_services.h"
+#include "../src/host/file_mcp.h"
+#include "../src/host/host_files.h"
 #include "mcp_context_fixture.h"
+#include "md_mcp_fixture.h"
+#include "mcp_server.h"
+#include <fcntl.h>
 #include <inttypes.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -339,6 +345,196 @@ static void feature_status_test(const char *path,HostServices *s) {
     host_services_set_mcp(s,NULL);
     md_mcp_context_destroy(ctx);
 }
+/* Real MCP file handles (file_mcp.c -> host_files) in the local registry. */
+static uint32_t real_files_ready(void *host) { return host_files_ready(host_services_files(host)); }
+static uint32_t live_rw(const char *peer, uint32_t caps, void *data) {
+    (void)peer; (void)caps; (void)data; return MD_FEATURE_FILES_READ | MD_FEATURE_FILES_WRITE;
+}
+static void real_files_revoke(void *host, MdMcpContext *ctx, const MdMcpCaller *owner, uint32_t features,
+                              MdMcpLiveFeatures lookup, void *data) {
+    host_files_mcp_revoke(host_services_files(host), ctx, owner, features, lookup, data);
+}
+static int discard_reply(const char *json, size_t len, void *data) {
+    (void)json; (void)len; (void)data; return 0;
+}
+static char *file_tool(MdMcpServer *server, MdMcpCaller caller, const char *tool, const char *args,
+                       const char *field) {
+    char request[512], *wire = NULL;
+    snprintf(request, sizeof(request), "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\","
+             "\"params\":{\"name\":\"metadesk_files_%s\",\"arguments\":%s}}", tool, args);
+    MdMcpReply reply = {0};
+    MD_CHECK(!md_mcp_server_handle_caller(server, request, strlen(request), discard_reply, NULL, caller, &reply));
+    if (reply.prefix) wire = md_mcp_reply_render(&reply, NULL);
+    md_mcp_reply_clear(&reply);
+    cJSON *response = wire ? cJSON_Parse(wire) : NULL;
+    free(wire);
+    cJSON *meta = context_fixture_meta(response);
+    const char *value = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(meta, field));
+    MD_CHECK(value);
+    char *copy = strdup(value ? value : "");
+    cJSON_Delete(meta);
+    cJSON_Delete(response);
+    return copy;
+}
+/* Event-driven: each registry change publishes a snapshot to subscribers. */
+static cJSON *await_ops(MdManagementSubscription *sub, const char *feature, int count) {
+    for (;;) {
+        cJSON *snapshot = md_management_subscription_next(sub);
+        MD_CHECK(snapshot);
+        if (!snapshot) return NULL;
+        if (cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(feature_row(snapshot,feature),"operations")) == count)
+            return snapshot;
+        cJSON_Delete(snapshot);
+    }
+}
+static const cJSON *only_op(const cJSON *snapshot, const char *feature) {
+    const cJSON *ops = cJSON_GetObjectItemCaseSensitive(feature_row(snapshot,feature),"operations");
+    MD_CHECK(cJSON_GetArraySize(ops) == 1);
+    return cJSON_GetArrayItem(ops,0);
+}
+
+static void file_handle_status_test(const char *dir) {
+    char path[160], sock[108], root[160];
+    snprintf(root,sizeof(root),"%s/files",dir);
+    MD_CHECK(!mkdir(root,0700));
+    MdCapabilityPolicy policy = {.enabled=MD_FEATURE_FILES_READ|MD_FEATURE_FILES_WRITE,
+        .stdio=MD_FEATURE_FILES_READ|MD_FEATURE_FILES_WRITE,.read_count=1,.write_count=1,
+        .read_roots={{.id="export"}},.write_roots={{.id="drop"}}};
+    snprintf(policy.read_roots[0].path,MD_POLICY_PATH_MAX,"%s/export",root);
+    snprintf(policy.write_roots[0].path,MD_POLICY_PATH_MAX,"%s/drop",root);
+    MD_CHECK(!mkdir(policy.read_roots[0].path,0700) && !mkdir(policy.write_roots[0].path,0700));
+    snprintf(path,sizeof(path),"%s/export/fixture",root);
+    int fd=open(path,O_CREAT|O_EXCL|O_WRONLY,0600);
+    MD_CHECK(fd>=0 && write(fd,"abc",3)==3 && !close(fd));
+    snprintf(path,sizeof(path),"%s/lock",root);
+    HostInstanceLock lock={.dir_fd=open(root,O_RDONLY|O_DIRECTORY),.fd=open(path,O_CREAT|O_EXCL|O_RDWR,0600)};
+    MD_CHECK(lock.dir_fd>=0 && lock.fd>=0 && !flock(lock.fd,LOCK_EX|LOCK_NB));
+
+    /* Started file service: ready per usable direction, failed otherwise. */
+    MdCapabilityPolicy no_drop = policy;
+    no_drop.write_count = 0;
+    HostServices partial; MD_CHECK(host_services_init(&partial,&no_drop));
+    host_services_start_files(&partial,&lock);
+    MD_CHECK(partial.status[__builtin_ctz(MD_FEATURE_FILES_READ)] == HOST_FEATURE_READY &&
+             partial.status[__builtin_ctz(MD_FEATURE_FILES_WRITE)] == HOST_FEATURE_FAILED);
+    host_services_destroy(&partial);
+
+    MdHostAccess access; MD_CHECK(!md_host_access_init(&access));
+    HostServices s; MD_CHECK(host_services_init(&s,&policy));
+    host_services_bind_status(&s,&access);
+    host_services_start_files(&s,&lock);
+    MD_CHECK(host_files_ready(host_services_files(&s)) == policy.enabled);
+    snprintf(sock,sizeof(sock),"%s/files.sock",dir);
+    MdManagementIpc *server=md_management_start(&access,NULL,NULL,sock,7,NULL,NULL);
+    MD_CHECK(server);
+    const MdMcpHostProviders providers={.ready=real_files_ready,.revoke=real_files_revoke,
+                                        .operation=host_services_mcp_operation};
+    const MdMcpContextConfig config={.enabled=policy.enabled,.stdio=policy.enabled,.providers=&providers,
+        .provider_context=&s,.live_features=live_rw};
+    MdMcpServer *mcp=md_mcp_server_create(&(MdMcpServerConfig){.contextual=&config,.write_fn=context_fixture_discard});
+    MD_CHECK(mcp && !host_files_register_tools(mcp,&s));
+    md_test_mcp_handshake(mcp);
+    host_services_set_mcp(&s,md_mcp_server_context(mcp));
+    static const char owner_key[]="5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+    MdMcpCaller stdio={.provenance=MD_MCP_STDIO,.caps=MD_CAP_AGENT,.connection=11};
+    MdMcpCaller http={.provenance=MD_MCP_LIVE_NIP98,.caps=MD_CAP_AGENT};
+    memcpy(http.pubkey,owner_key,sizeof(owner_key));
+    static const char read_args[]="{\"root\":\"export\",\"path\":\"fixture\"}";
+
+    MdManagementSubscription *sub=md_management_subscribe(sock);
+    MD_CHECK(sub);
+    cJSON *initial=md_management_subscription_next(sub);
+    MD_CHECK(!strcmp(op_string(feature_row(initial,"files-read"),"state"),"ready") &&
+             !strcmp(op_string(feature_row(initial,"files-write"),"state"),"ready"));
+    cJSON_Delete(initial);
+    char *download=file_tool(mcp,stdio,"open_read",read_args,"handle");
+    char *upload=file_tool(mcp,http,"open_write","{\"root\":\"drop\",\"path\":\"up\",\"size\":3}","handle");
+    cJSON *snapshot=await_ops(sub,"files-write",1);
+    const cJSON *op=only_op(snapshot,"files-read");
+    char read_id[21],write_id[21];
+    snprintf(read_id,sizeof(read_id),"%s",op_string(op,"operation_id"));
+    MD_CHECK(!strcmp(op_string(op,"owner_class"),"local") && !strcmp(op_string(op,"owner_connection"),"11") &&
+             !cJSON_GetObjectItemCaseSensitive(op,"owner_pubkey") && !strcmp(op_string(op,"transport"),"stdio") &&
+             !strcmp(op_string(op,"direction"),"outbound"));
+    MD_CHECK(!strcmp(op_string(feature_row(snapshot,"files-read"),"state"),"active"));
+    op=only_op(snapshot,"files-write");
+    snprintf(write_id,sizeof(write_id),"%s",op_string(op,"operation_id"));
+    MD_CHECK(!strcmp(op_string(op,"owner_class"),"live_nip98") && !strcmp(op_string(op,"owner_pubkey"),owner_key) &&
+             !cJSON_GetObjectItemCaseSensitive(op,"owner_connection") && !strcmp(op_string(op,"transport"),"http") &&
+             !strcmp(op_string(op,"direction"),"inbound"));
+    char *json=cJSON_PrintUnformatted(snapshot);
+    MD_CHECK(json && !strstr(json,download) && !strstr(json,upload));
+    free(json);
+    cJSON_Delete(snapshot);
+
+    /* `access features` lists both; `access stop files-read ID` stops only it. */
+    int rc=-1;
+    char *features_argv[]={"features"};
+    cJSON *printed=features_cli(sock,&rc,1,features_argv);
+    MD_CHECK(rc==0 && cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(status_row(printed,"files-read"),"operations"))==1);
+    op=cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(status_row(printed,"files-write"),"operations"),0);
+    MD_CHECK(!strcmp(op_string(op,"operation_id"),write_id) && !strncmp(op_string(op,"owner_npub"),"npub1",5));
+    cJSON_Delete(printed);
+    char *wrong_argv[]={"stop","files-write",read_id};
+    MD_CHECK(!features_cli(sock,&rc,3,wrong_argv) && rc==1);
+    char *stop_argv[]={"stop","files-read",read_id};
+    cJSON_Delete(features_cli(sock,&rc,3,stop_argv));
+    MD_CHECK(rc==0);
+    snapshot=await_ops(sub,"files-read",0);
+    MD_CHECK(!strcmp(op_string(only_op(snapshot,"files-write"),"operation_id"),write_id));
+    cJSON_Delete(snapshot);
+    char args[64];
+    snprintf(args,sizeof(args),"{\"handle\":\"%s\"}",download);
+    char *code=file_tool(mcp,stdio,"read_status",args,"code");
+    MD_CHECK(!strcmp(code,"not_found"));
+    free(code);
+
+    /* Owner cancel retires; the whole-feature Stop revokes every owner's handles. */
+    char *cancelled=file_tool(mcp,http,"open_read",read_args,"handle");
+    snapshot=await_ops(sub,"files-read",1);
+    cJSON_Delete(snapshot);
+    snprintf(args,sizeof(args),"{\"handle\":\"%s\"}",cancelled);
+    free(file_tool(mcp,http,"cancel_read",args,"state"));
+    cJSON_Delete(await_ops(sub,"files-read",0));
+    char *second=file_tool(mcp,stdio,"open_write","{\"root\":\"drop\",\"path\":\"up2\",\"size\":1}","handle");
+    cJSON_Delete(await_ops(sub,"files-write",2));
+    snapshot=stop(sock,"files-write",NULL,NULL);
+    MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(snapshot,"ok")));
+    cJSON_Delete(snapshot);
+    snapshot=await_ops(sub,"files-write",0);
+    MD_CHECK(!strcmp(op_string(feature_row(snapshot,"files-write"),"state"),"ready"));
+    cJSON_Delete(snapshot);
+    snprintf(args,sizeof(args),"{\"handle\":\"%s\"}",upload);
+    code=file_tool(mcp,http,"write_status",args,"code");
+    MD_CHECK(!strcmp(code,"not_found"));
+    free(code);
+    snprintf(args,sizeof(args),"{\"handle\":\"%s\"}",second);
+    code=file_tool(mcp,stdio,"write_status",args,"code");
+    MD_CHECK(!strcmp(code,"not_found"));
+    free(code);
+
+    /* The generation fence clears the registry synchronously. */
+    char *fenced=file_tool(mcp,stdio,"open_read",read_args,"handle");
+    cJSON_Delete(await_ops(sub,"files-read",1));
+    host_services_fence(&s);
+    host_services_invalidate(&s);
+    cJSON_Delete(await_ops(sub,"files-read",0));
+    md_management_subscription_close(sub);
+    md_management_stop(server);
+    md_mcp_context_stop(md_mcp_server_context(mcp));
+    host_services_stop(&s);
+    host_services_set_mcp(&s,NULL);
+    md_mcp_server_destroy(mcp);
+    host_services_destroy(&s);
+    md_host_access_destroy(&access);
+    free(download); free(upload); free(cancelled); free(second); free(fenced);
+    close(lock.fd); close(lock.dir_fd);
+    snprintf(path,sizeof(path),"%s/export/fixture",root); MD_CHECK(!unlink(path));
+    snprintf(path,sizeof(path),"%s/lock",root); MD_CHECK(!unlink(path));
+    snprintf(path,sizeof(path),"%s.lock",sock); MD_CHECK(!unlink(path));
+    MD_CHECK(!rmdir(policy.read_roots[0].path) && !rmdir(policy.write_roots[0].path) && !rmdir(root));
+}
+
 int main(void) {
     int pair[2];MD_CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
     MD_CHECK(md_management_peer_is_user(pair[0],(uint64_t)geteuid()));
@@ -360,6 +556,7 @@ int main(void) {
     cJSON *v=call(path,"management.snapshot");MD_CHECK(v&&cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(v,"ok")));cJSON_Delete(v);
     caps_text_test();
     feature_status_test(path,&services);
+    file_handle_status_test(dir);
     md_host_access_lifecycle(&a,true,"waiting");
     v=call(path,"management.snapshot");
     cJSON *host=cJSON_GetObjectItemCaseSensitive(v,"host");

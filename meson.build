@@ -2109,8 +2109,8 @@ test_host_access = executable('test_host_access', files('tests/test_host_access.
 test('host attended access state machine', test_host_access, timeout : 30)
 if host_os == 'linux' or host_os == 'darwin'
   test_management_ipc = executable('test_management_ipc',
-    files('tests/test_management_ipc.c', 'src/host/host_services.c', 'src/host/capture_owner.c') +
-    host_files_sources,
+    files('tests/test_management_ipc.c', 'src/host/host_services.c', 'src/host/capture_owner.c',
+          'src/host/file_mcp.c') + host_files_sources,
     dependencies : [dep_metadesk, dep_crypto, dep_threads])
   test('management IPC peer credentials', test_management_ipc, timeout : 30)
 elif host_os == 'windows'

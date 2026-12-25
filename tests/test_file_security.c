@@ -413,7 +413,7 @@ static bool same_identity(Identity a, Identity b) { return a.a == b.a && a.b == 
 
 static HostFileResult begin_as(HostFiles *f, const HostOperationOwner *o, Lease *l, HostFileDirection d,
                                const char *root, const char *path, size_t n, uint64_t size) {
-    HostFileSpec spec = {d, root, path, n, size, false};
+    HostFileSpec spec = {d, root, path, n, size, false, NULL};
     return host_files_begin(f, o, lease(l), &spec);
 }
 
@@ -517,9 +517,9 @@ static void path_table(HostFiles *f) {
     MD_CHECK(begin_n(f, HOST_FILE_WRITE, "drop", NULL, 3, 1).code == MD_MCP_INVALID_ARGS);
     MD_CHECK(host_files_begin(f, &owner, lease(&auth), NULL).code == MD_MCP_INVALID_ARGS);
     MD_CHECK(begin_n(f, HOST_FILE_WRITE, NULL, "x", 1, 1).code == MD_MCP_INVALID_ARGS);
-    HostFileSpec bogus = {(HostFileDirection)7, "drop", "x", 1, 1, false};
+    HostFileSpec bogus = {(HostFileDirection)7, "drop", "x", 1, 1, false, NULL};
     MD_CHECK(host_files_begin(f, &owner, lease(&auth), &bogus).code == MD_MCP_INVALID_ARGS);
-    HostFileSpec stat_write = {HOST_FILE_WRITE, "drop", "x", 1, 1, true};
+    HostFileSpec stat_write = {HOST_FILE_WRITE, "drop", "x", 1, 1, true, NULL};
     MD_CHECK(host_files_begin(f, &owner, lease(&auth), &stat_write).code == MD_MCP_INVALID_ARGS);
     char deep[64] = "";
     for (int i = 0; i < 17; ++i) strcat(deep, i ? "/d" : "d");
@@ -855,7 +855,7 @@ static void read_chunks(HostFiles *f) {
     MD_CHECK(host_files_read(f, &owner, id, 4, 1).code == MD_MCP_OFFSET_CONFLICT);
     close_handle(f, HOST_FILE_READ, id);
     /* stat-only completes without a readable transfer */
-    HostFileSpec spec = {HOST_FILE_READ, "export", "abc", 3, 0, true};
+    HostFileSpec spec = {HOST_FILE_READ, "export", "abc", 3, 0, true, NULL};
     r = host_files_begin(f, &owner, lease(&auth), &spec);
     r = wait_for(f, HOST_FILE_READ, r.handle);
     MD_CHECK(r.state == HOST_FILE_COMPLETE && r.size == 3 && !r.chunk);

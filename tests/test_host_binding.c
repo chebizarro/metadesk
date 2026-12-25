@@ -3200,13 +3200,105 @@ static void files_stdio_malformed(FILE *in, FILE *out, HostServices *s) {
     free(write_before);
 }
 
+/* Operations listed for one feature in the trusted local status snapshot. */
+static cJSON *status_ops(MdHostAccess *access, const char *feature) {
+    cJSON *snapshot = cJSON_CreateObject(), *row, *ops = NULL;
+    access->feature_snapshot(access->feature_data, snapshot);
+    cJSON_ArrayForEach(row, cJSON_GetObjectItem(snapshot, "feature_status"))
+        if (!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(row, "feature")), feature))
+            ops = cJSON_DetachItemFromObject(row, "operations");
+    cJSON_Delete(snapshot);
+    MD_CHECK(cJSON_IsArray(ops));
+    return ops ? ops : cJSON_CreateArray();
+}
+
+static int status_op_count(MdHostAccess *access, const char *feature) {
+    cJSON *ops = status_ops(access, feature);
+    int n = cJSON_GetArraySize(ops);
+    cJSON_Delete(ops);
+    return n;
+}
+
+/* The single listed operation: stdio caller identity, never the handle. */
+static uint64_t status_single_op(MdHostAccess *access, const char *feature, const char *direction,
+                                 const char *handle) {
+    cJSON *ops = status_ops(access, feature);
+    const cJSON *op = cJSON_GetArrayItem(ops, 0);
+    const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(op, "operation_id"));
+    const char *connection = cJSON_GetStringValue(cJSON_GetObjectItem(op, "owner_connection"));
+    MD_CHECK(cJSON_GetArraySize(ops) == 1 && id && connection && strcmp(connection, "0") &&
+             !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(op, "owner_class")), "local") &&
+             !cJSON_GetObjectItem(op, "owner_pubkey") &&
+             !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(op, "transport")), "stdio") &&
+             !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(op, "direction")), direction));
+    char *json = cJSON_PrintUnformatted(ops);
+    MD_CHECK(json && !strstr(json, handle));
+    free(json);
+    uint64_t value = id ? strtoull(id, NULL, 10) : 0;
+    cJSON_Delete(ops);
+    MD_CHECK(value && value <= INT64_MAX);
+    return value;
+}
+
+static void files_stdio_open(FILE *in, FILE *out, HostServices *s, const char *tool, const char *args,
+                             HostFileDirection d, char handle[33]) {
+    cJSON *meta = files_stdio_call(in, out, tool, args);
+    cJSON *h = cJSON_GetObjectItem(meta, "handle");
+    MD_CHECK(cJSON_IsString(h));
+    snprintf(handle, 33, "%s", cJSON_IsString(h) ? h->valuestring : "");
+    cJSON_Delete(meta);
+    host_files_test_wait(host_services_files(s), NULL, d, handle);
+}
+
+/* `access stop FEATURE ID` revokes exactly that MCP handle; the whole-feature
+ * Stop revokes every one. Each leaves the registry once retired. */
+static void files_stdio_stop(FILE *in, FILE *out, HostServices *s, MdHostAccess *access) {
+    char a[33], b[33], c[33], args[64];
+    files_stdio_open(in, out, s, "open_read", "{\"root\":\"export\",\"path\":\"fixture\"}", HOST_FILE_READ, a);
+    uint64_t read_id = status_single_op(access, "files-read", "outbound", a);
+    files_stdio_open(in, out, s, "open_write", "{\"root\":\"drop\",\"path\":\"status-b\",\"size\":1}",
+                     HOST_FILE_WRITE, b);
+    uint64_t write_id = status_single_op(access, "files-write", "inbound", b);
+    files_stdio_open(in, out, s, "open_write", "{\"root\":\"drop\",\"path\":\"status-c\",\"size\":1}",
+                     HOST_FILE_WRITE, c);
+    MD_CHECK(status_op_count(access, "files-write") == 2 && read_id != write_id);
+    MD_CHECK(!strcmp(access->feature_stop(access->feature_data, MD_FEATURE_FILES_READ, write_id), "not_found"));
+    MD_CHECK(!strcmp(access->feature_stop(access->feature_data, MD_FEATURE_FILES_WRITE, read_id), "not_found"));
+    MD_CHECK(!access->feature_stop(access->feature_data, MD_FEATURE_FILES_READ, read_id));
+    host_files_test_wait(host_services_files(s), NULL, HOST_FILE_READ, a);
+    MD_CHECK(status_op_count(access, "files-read") == 0 && status_op_count(access, "files-write") == 2);
+    snprintf(args, sizeof(args), "{\"handle\":\"%s\"}", a);
+    expect_mcp_code(in, out, "read_status", args, "not_found");
+    snprintf(args, sizeof(args), "{\"handle\":\"%s\"}", b);
+    cJSON *meta = files_stdio_call(in, out, "write_status", args);
+    MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(meta, "state")), "open"));
+    cJSON_Delete(meta);
+    MD_CHECK(!strcmp(access->feature_stop(access->feature_data, MD_FEATURE_FILES_READ, read_id), "not_found"));
+    MD_CHECK(!access->feature_stop(access->feature_data, MD_FEATURE_FILES_WRITE, 0));
+    host_files_test_wait(host_services_files(s), NULL, HOST_FILE_WRITE, b);
+    host_files_test_wait(host_services_files(s), NULL, HOST_FILE_WRITE, c);
+    MD_CHECK(status_op_count(access, "files-write") == 0);
+    expect_mcp_code(in, out, "write_status", args, "not_found");
+    char path[MD_POLICY_PATH_MAX + 32];
+    struct stat st;
+    snprintf(path, sizeof(path), "%s/status-b", s->policy->write_roots[0].path);
+    MD_CHECK(lstat(path, &st) && errno == ENOENT);
+    snprintf(path, sizeof(path), "%s/status-c", s->policy->write_roots[0].path);
+    MD_CHECK(lstat(path, &st) && errno == ENOENT);
+}
+
 static void test_files_stdio(HostServices *s) {
     uint32_t bits = s->policy->enabled;
-    const MdMcpHostProviders providers = {.ready = host_mcp_ready, .revoke = host_mcp_revoke};
+    const MdMcpHostProviders providers = {.ready = host_mcp_ready, .revoke = host_mcp_revoke,
+                                          .operation = host_services_mcp_operation};
     MdMcpContextConfig config = {.enabled = bits, .stdio = bits, .providers = &providers,
                                   .provider_context = s};
     MdMcpServer *mcp = md_mcp_server_create(&(MdMcpServerConfig){.contextual = &config});
     MD_CHECK(mcp && !host_files_register_tools(mcp, s));
+    MdHostAccess access;
+    MD_CHECK(!md_host_access_init(&access));
+    host_services_bind_status(s, &access);
+    host_services_set_mcp(s, md_mcp_server_context(mcp));
     int requests[2], replies[2];
     MD_CHECK(!pipe(requests) && !pipe(replies));
     MdMcpStdio *transport = md_mcp_stdio_create(mcp, requests[0], replies[1]);
@@ -3250,6 +3342,7 @@ static void test_files_stdio(HostServices *s) {
     snprintf(download,sizeof(download),"%s",cJSON_GetObjectItem(meta,"handle")->valuestring);
     cJSON_Delete(meta);
     host_files_test_wait(host_services_files(s),NULL,HOST_FILE_READ,download);
+    status_single_op(&access, "files-read", "outbound", download);
     char chunk_args[160];
     snprintf(chunk_args,sizeof(chunk_args),"{\"handle\":\"%s\",\"offset\":0,\"max_bytes\":3}",download);
     meta = files_stdio_call(in,out,"read",chunk_args);
@@ -3263,11 +3356,17 @@ static void test_files_stdio(HostServices *s) {
                  cJSON_IsString(cJSON_GetObjectItem(meta,"sha256")));
         cJSON_Delete(meta);
     }
+    /* Finishing the export retires its status entry. */
+    snprintf(chunk_args,sizeof(chunk_args),"{\"handle\":\"%s\"}",download);
+    cJSON_Delete(files_stdio_call(in,out,"finish_read",chunk_args));
+    host_files_test_wait(host_services_files(s),NULL,HOST_FILE_READ,download);
+    MD_CHECK(status_op_count(&access, "files-read") == 0);
     char upload[33];
     meta = files_stdio_call(in,out,"open_write","{\"root\":\"drop\",\"path\":\"mcp-upload\",\"size\":3}");
     snprintf(upload,sizeof(upload),"%s",cJSON_GetObjectItem(meta,"handle")->valuestring);
     cJSON_Delete(meta);
     host_files_test_wait(host_services_files(s),NULL,HOST_FILE_WRITE,upload);
+    status_single_op(&access, "files-write", "inbound", upload);
     snprintf(chunk_args,sizeof(chunk_args),"{\"handle\":\"%s\",\"offset\":0,\"data\":\"AAH/\"}",upload);
     meta = files_stdio_call(in,out,"write",chunk_args);
     MD_CHECK(!strcmp(cJSON_GetObjectItem(meta,"state")->valuestring,"pending"));
@@ -3285,6 +3384,7 @@ static void test_files_stdio(HostServices *s) {
     MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItem(meta,"published")) &&
              cJSON_IsString(cJSON_GetObjectItem(meta,"sha256")));
     cJSON_Delete(meta);
+    MD_CHECK(status_op_count(&access, "files-write") == 0);
     char published[MD_POLICY_PATH_MAX + 32];
     snprintf(published,sizeof(published),"%s/mcp-upload",s->policy->write_roots[0].path);
     int fd = open(published,O_RDONLY);
@@ -3293,16 +3393,29 @@ static void test_files_stdio(HostServices *s) {
     MD_CHECK(fd >= 0 && read(fd,data,sizeof(data)) == sizeof(data) &&
              !memcmp(data,expected,sizeof(data)) && !close(fd) && !unlink(published));
     files_stdio_malformed(in, out, s);
+    /* Cancelled and failed handles above are all retired. */
+    MD_CHECK(status_op_count(&access, "files-read") == 0 && status_op_count(&access, "files-write") == 0);
+    files_stdio_stop(in, out, s, &access);
     md_mcp_context_invalidate(md_mcp_server_context(mcp), MD_FEATURE_FILES_READ);
     meta = files_stdio_call(in, out, "read_status", args);
     MD_CHECK(!strcmp(cJSON_GetObjectItem(meta,"code")->valuestring,"not_found"));
     cJSON_Delete(meta);
+    /* Closing the stdio connection revokes its open handles. */
+    char open_at_close[33];
+    files_stdio_open(in, out, s, "open_read", "{\"root\":\"export\",\"path\":\"fixture\"}", HOST_FILE_READ,
+                     open_at_close);
+    status_single_op(&access, "files-read", "outbound", open_at_close);
     fclose(in);
     pthread_join(thread, NULL);
+    host_files_test_wait(host_services_files(s), NULL, HOST_FILE_READ, open_at_close);
+    MD_CHECK(status_op_count(&access, "files-read") == 0);
     md_mcp_stdio_destroy(transport);
     fclose(out);
     close(requests[0]); close(replies[1]);
+    host_services_set_mcp(s, NULL);
     md_mcp_server_destroy(mcp);
+    s->access = NULL;
+    md_host_access_destroy(&access);
 }
 
 

@@ -60,6 +60,8 @@ typedef struct {
     /* Worker-owned until the slot is retired. */
     FileTransfer *transfer;
     EVP_MD_CTX *hash;
+    uint64_t activity; /* local status ID, zero when not reported */
+    HostFeatureOwner status;
 } Slot;
 
 typedef struct {
@@ -104,7 +106,8 @@ struct HostFiles {
     int instance_fd, recovery_fd;
 #endif
     bool stopping, exited, joined;
-    uint64_t generation, sequence, staged, committed;
+    uint64_t generation, sequence, staged, committed, activity;
+    HostFileActivity activity_sink;
     time_t day;
 #ifdef HOST_FILES_TEST
     time_t test_day;
@@ -296,7 +299,22 @@ static uint64_t expire_locked(HostFiles *f, uint64_t now) {
     return wake;
 }
 
+/* Every active slot leaves through retire(), under f->mu: report there. */
+static void report_activity(HostFiles *f, const Slot *s, bool started) {
+    const HostFileActivity *sink = &f->activity_sink;
+    if (!s->activity) return;
+    if (!started) {
+        if (sink->finished) sink->finished(sink->data, feature(s->direction), s->activity, s->owner.generation);
+    } else if (sink->started) {
+        HostFeatureTransport transport = s->owner.kind == HOST_OWNER_STDIO ? HOST_FEATURE_STDIO :
+            s->owner.kind == HOST_OWNER_HTTP ? HOST_FEATURE_HTTP : HOST_FEATURE_STREAM;
+        sink->started(sink->data, feature(s->direction), s->activity, s->owner.generation, &s->status,
+                      transport, s->direction == HOST_FILE_WRITE ? HOST_FEATURE_IN : HOST_FEATURE_OUT);
+    }
+}
+
 static void retire(HostFiles *f, Slot *s, HostFileResult r, bool cleaned) {
+    report_activity(f, s, false);
     Terminal *oldest = &f->terminals[0];
     for (size_t i = 0; i < TERMINALS; ++i) {
         Terminal *t = &f->terminals[i];
@@ -493,6 +511,13 @@ HostFiles *host_files_create(const MdCapabilityPolicy *p, uint64_t generation,
     if (md_cond_init_monotonic(&f->cv)) { pthread_mutex_destroy(&f->mu); free(f); return NULL; }
     atomic_init(&f->refs, 1);
     f->generation = generation;
+    /* Status IDs share the MCP local-stop namespace (positive int64). Local
+     * stop callers may copy IDs across runs: don't reuse the sequence. */
+    if (RAND_bytes((unsigned char *)&f->activity, sizeof(f->activity)) != 1) {
+        release_files(f);
+        return NULL;
+    }
+    f->activity &= UINT64_C(0x3fffffffffffffff);
     bool may_write = p->write_count && (p->enabled & MD_FEATURE_FILES_WRITE);
 #ifdef _WIN32
     if (!DuplicateHandle(GetCurrentProcess(), lock->handle, GetCurrentProcess(),
@@ -705,6 +730,12 @@ HostFileResult host_files_begin(HostFiles *f, const HostOperationOwner *owner,
                         .reservation = reserve, .born = now, .progress = now, .result = r,
                         .stat_only = spec->stat_only };
         memcpy(slot->path, spec->path, spec->path_len);
+        if (spec->status) {
+            if (f->activity >= INT64_MAX) f->activity = 0;
+            slot->activity = ++f->activity;
+            slot->status = *spec->status;
+            report_activity(f, slot, true);
+        }
         f->staged += reserve;
         enqueue(f, slot, JOB_OPEN);
     }
@@ -887,6 +918,29 @@ void host_files_mcp_revoke(HostFiles *f, MdMcpContext *ctx, const MdMcpCaller *c
     if (ctx) revoke_matching(f, mask, match_mcp, &r);
 }
 
+void host_files_set_activity(HostFiles *f, HostFileActivity sink) {
+    if (!f) return;
+    pthread_mutex_lock(&f->mu);
+    f->activity_sink = sink;
+    pthread_mutex_unlock(&f->mu);
+}
+
+bool host_files_stop_operation(HostFiles *f, uint32_t bit, uint64_t id) {
+    if (!f || !id) return false;
+    bool found = false;
+    pthread_mutex_lock(&f->mu);
+    for (size_t i = 0; i < OPEN_MAX_HOST && !found; ++i) {
+        Slot *s = &f->slots[i];
+        if (!s->result.handle[0] || s->activity != id || feature(s->direction) != bit) continue;
+        s->revoked = true;
+        cancel_slot(s, MD_MCP_DENIED, md_monotonic_ns());
+        pthread_cond_signal(&f->cv);
+        found = true;
+    }
+    pthread_mutex_unlock(&f->mu);
+    return found;
+}
+
 #ifdef HOST_FILES_TEST
 void host_clipboard_test_wait(HostFiles *f, const HostOperationOwner *o, HostFileDirection d) {
     pthread_mutex_lock(&f->mu);
@@ -920,6 +974,17 @@ void host_files_test_expire_io(HostFiles *f) {
     pthread_mutex_lock(&f->mu);
     for (size_t i = 0; i < OPEN_MAX_HOST; ++i)
         if (f->slots[i].running) f->slots[i].deadline = 0;
+    pthread_mutex_unlock(&f->mu);
+}
+
+/* Age idle handles past their idle budget and apply expiry; the worker retires them. */
+void host_files_test_idle(HostFiles *f) {
+    pthread_mutex_lock(&f->mu);
+    uint64_t now = md_monotonic_ns(), aged = now > IDLE ? now - IDLE : 0;
+    for (size_t i = 0; i < OPEN_MAX_HOST; ++i)
+        if (f->slots[i].result.handle[0] && !f->slots[i].running) f->slots[i].progress = aged;
+    expire_locked(f, now);
+    pthread_cond_broadcast(&f->cv);
     pthread_mutex_unlock(&f->mu);
 }
 
