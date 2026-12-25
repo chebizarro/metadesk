@@ -245,7 +245,8 @@ def main():
                 return data
 
             event = sign(crypto, env, grants('v1:agent') +
-                         [["metadesk-features", CLIENT_PK, "v1:screenshot"]], int(time.time()))
+                         [["metadesk-features", CLIENT_PK, "v1:screenshot"]], int(time.time()),
+                         feature_writer=True)
             with relay.lock:
                 relay.events = {event['id']: event}
             http_port = free_port()

@@ -1600,7 +1600,7 @@ static void test_acl_tag_shapes(const char **urls, const char *a, const char *b)
     MD_CHECK(md_nostr_granted_capabilities(s.bridge, b, UINT32_MAX) == 0);
     MD_CHECK(md_nostr_allowlist_count(s.bridge) == 2);
 
-    /* Only d is public. Unknown private items stay encrypted and inert;
+    /* Only d and the writer marker are public. Unknown private items stay encrypted and inert;
      * malformed grants remain invalid across unrelated edits. */
     acl_mode("accept");
     MD_CHECK(md_nostr_allowlist_add(s.bridge, a, "video,agent") == 0);
@@ -1612,8 +1612,9 @@ static void test_acl_tag_shapes(const char **urls, const char *a, const char *b)
     NostrEvent *ev = nostr_event_new();
     MD_CHECK(published && nostr_event_deserialize(ev, published) == 0);
     MD_CHECK(nostr_event_validate(ev, NULL) == NOSTR_EVENT_VALIDATION_OK);
-    MD_CHECK(nostr_tags_size(nostr_event_get_tags(ev)) == 1);
+    MD_CHECK(nostr_tags_size(nostr_event_get_tags(ev)) == 2);
     MD_CHECK(acl_has_tag(ev, 2, "d", "metadesk-allowlist", NULL));
+    MD_CHECK(acl_has_tag(ev, 2, "metadesk-acl", "features-v1", NULL));
     MD_CHECK(!strstr(published, a) && !strstr(published, b));
     char *plain = NULL;
     MD_CHECK(md_signer_nip44_decrypt(s.direct, md_nostr_get_npub(s.bridge),
@@ -1679,20 +1680,27 @@ static void *acl_migrate_thread(void *data) {
     m->result = md_nostr_allowlist_migrate(m->n, m->entries, m->count);
     return NULL;
 }
-static char *acl_plain_event(AclTest *s, int64_t created, const char *plain) {
+static char *acl_plain_event_with_marker(AclTest *s, int64_t created, const char *plain,
+                                        bool marked) {
     NostrEvent *ev = nostr_event_new();
     char *cipher = NULL;
     MD_CHECK(md_signer_nip44_encrypt(s->direct, md_nostr_get_npub(s->bridge), plain, &cipher) == 0);
     nostr_event_set_kind(ev, NOSTR_KIND_CATEGORIZED_PEOPLE_LIST);
     nostr_event_set_created_at(ev, created);
     nostr_event_set_pubkey(ev, md_nostr_get_npub(s->bridge));
-    nostr_event_set_tags(ev, nostr_tags_new(1, nostr_tag_new("d", "metadesk-allowlist", NULL)));
+    NostrTags *tags = nostr_tags_new(1, nostr_tag_new("d", "metadesk-allowlist", NULL));
+    if (marked) nostr_tags_append(tags, nostr_tag_new("metadesk-acl", "features-v1", NULL));
+    nostr_event_set_tags(ev, tags);
     nostr_event_set_content(ev, cipher);
     char *json = nostr_event_serialize(ev), *signed_json = NULL;
     MD_CHECK(md_signer_sign_event(s->direct, json, &signed_json) == 0);
     free(cipher); free(json); nostr_event_free(ev);
     return signed_json;
 }
+static char *acl_plain_event(AclTest *s, int64_t created, const char *plain) {
+    return acl_plain_event_with_marker(s, created, plain, false);
+}
+
 static void test_acl_private(const char **urls, const char *a, const char *b) {
     AclTest s;
     acl_reset(); acl_bridge(&s, urls, 1, false, false); acl_eose(&s, 0);
@@ -1786,7 +1794,7 @@ static void test_acl_private(const char **urls, const char *a, const char *b) {
     snprintf(feature_record, sizeof(feature_record),
         "[[\"p\",\"%s\"],[\"metadesk-caps\",\"%s\",\"v1:video\"],"
         "[\"metadesk-features\",\"%s\",\"v1:screenshot,shell\"]]", a, a, a);
-    char *feature_event = acl_plain_event(&s, time(NULL) + 39, feature_record);
+    char *feature_event = acl_plain_event_with_marker(&s, time(NULL) + 39, feature_record, true);
     acl_deliver(&s, 0, feature_event); free(feature_event);
     MD_CHECK(md_nostr_granted_capabilities(s.bridge, a, UINT32_MAX) == MD_CAP_VIDEO);
     uint64_t version;
@@ -1817,7 +1825,7 @@ static void test_acl_private(const char **urls, const char *a, const char *b) {
         char *marker = strstr(feature_record, "@A");
         if (marker) snprintf(marker, sizeof(feature_record) - (size_t)(marker - feature_record),
                              "%s\",\"v1:shell\"]]", a);
-        char *bad = acl_plain_event(&s, time(NULL) + 40 + (int64_t)i, feature_record);
+        char *bad = acl_plain_event_with_marker(&s, time(NULL) + 40 + (int64_t)i, feature_record, true);
         acl_deliver(&s, 0, bad); free(bad);
         MD_CHECK(md_nostr_granted_capabilities(s.bridge, a, UINT32_MAX) == MD_CAP_VIDEO);
         MD_CHECK(!md_nostr_allowlist_snapshot_version(s.bridge, &snapshot, &count, &version) && count == 1);
@@ -1835,7 +1843,7 @@ static void test_acl_private(const char **urls, const char *a, const char *b) {
     const char *cipher = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(unrelated, "content"));
     char *private = NULL;
     MD_CHECK(cipher && !md_signer_nip44_decrypt(s.direct, md_nostr_get_npub(s.bridge), cipher, &private));
-    char *after_write = acl_plain_event(&s, time(NULL) + 60, private);
+    char *after_write = acl_plain_event_with_marker(&s, time(NULL) + 60, private, true);
     acl_deliver(&s, 0, after_write);
     free(after_write); free(private); cJSON_Delete(unrelated);
     MD_CHECK(md_nostr_granted_capabilities(s.bridge, a, UINT32_MAX) == MD_CAP_VIDEO);
@@ -1858,7 +1866,9 @@ static void test_acl_private(const char **urls, const char *a, const char *b) {
     acl_reply[strcspn(acl_reply, "\n")] = '\0';
     NostrEvent *written = nostr_event_new();
     MD_CHECK(nostr_event_deserialize(written, acl_reply) == 0);
-    MD_CHECK(nostr_tags_size(nostr_event_get_tags(written)) == 1); /* only d is public */
+    MD_CHECK(nostr_tags_size(nostr_event_get_tags(written)) == 2);
+    MD_CHECK(acl_has_tag(written, 2, "d", "metadesk-allowlist", NULL));
+    MD_CHECK(acl_has_tag(written, 2, "metadesk-acl", "features-v1", NULL));
     char *decoded = NULL;
     MD_CHECK(md_signer_nip44_decrypt(s.direct, md_nostr_get_npub(s.bridge),
                                     nostr_event_get_content(written), &decoded) == 0);
@@ -1884,6 +1894,64 @@ static void test_acl_private(const char **urls, const char *a, const char *b) {
     MD_CHECK(md_nostr_allowlist_feature_editable(s.bridge, a, false));
     acl_finish(&s);
     printf("  PASS: private NIP-51, public/mixed review-only, complete migration, pre-OK echo/rejection, MAC tamper, foreign-key denial, no stale fallback\n");
+}
+
+typedef struct {
+    const char *peer;
+    uint32_t features;
+} AclFeatureProjection;
+
+static void read_acl_features(const MdNostrAclView *view, void *data) {
+    AclFeatureProjection *projection = data;
+    projection->features = md_nostr_acl_features(view, projection->peer);
+}
+
+static void test_acl_writer_downgrade(const char **urls, const char *a) {
+    AclTest s;
+    acl_reset(); acl_bridge(&s, urls, 1, false, false); acl_eose(&s, 0);
+    int64_t t = time(NULL) - 100;
+    const char *records[] = {"\"v1:screenshot\"", "null"};
+    char member[256], plain[512];
+    snprintf(member, sizeof(member),
+             "[\"p\",\"%s\"],[\"metadesk-caps\",\"%s\",\"v1:agent\"],", a, a);
+
+    uint64_t version;
+    AclFeatureProjection projection = {a, 0};
+    for (size_t i = 0; i < 4; i++) {
+        /* New grant, old removal preserving the opaque record, old re-add,
+         * then an old write with a malformed feature record. */
+        snprintf(plain, sizeof(plain), "[%s[\"metadesk-features\",\"%s\",%s]]",
+                 i == 1 ? "" : member, a, records[i == 3]);
+        char *event = acl_plain_event_with_marker(&s, t + (int64_t)i, plain, i == 0);
+        acl_deliver(&s, 0, event); free(event);
+
+        MdAllowlistEntry *snapshot = NULL;
+        size_t count = 0;
+        uint32_t expected = i == 0 ? MD_FEATURE_SCREENSHOT : 0;
+        MD_CHECK(!md_nostr_allowlist_snapshot_version(s.bridge, &snapshot, &count, &version));
+        MD_CHECK(count == (i == 1 ? 0 : 1));
+        if (i != 1)
+            MD_CHECK(snapshot && !strcmp(snapshot[0].pubkey_hex, a) &&
+                     snapshot[0].features == expected && !snapshot[0].feature_locked);
+        free(snapshot);
+        MD_CHECK(md_nostr_granted_capabilities(s.bridge, a, UINT32_MAX) ==
+                 (i == 1 ? 0 : MD_CAP_AGENT));
+        MD_CHECK(!md_nostr_with_host_acl(s.bridge, read_acl_features, &projection));
+        MD_CHECK(projection.features == expected);
+    }
+
+    acl_mode("accept");
+    MD_CHECK(md_nostr_allowlist_set_features(s.bridge, a, "agent", MD_FEATURE_SCREENSHOT,
+                                            true, version) == 0);
+    MD_CHECK(!md_nostr_with_host_acl(s.bridge, read_acl_features, &projection));
+    MD_CHECK(projection.features == MD_FEATURE_SCREENSHOT);
+    acl_control("{\"op\":\"published\"}");
+    acl_reply[strcspn(acl_reply, "\n")] = '\0';
+    NostrEvent *written = nostr_event_new();
+    MD_CHECK(nostr_event_deserialize(written, acl_reply) == 0);
+    MD_CHECK(acl_has_tag(written, 2, "metadesk-acl", "features-v1", NULL));
+    nostr_event_free(written);
+    acl_finish(&s);
 }
 
 static void test_acl_migration_fences(const char **urls, const char *a, const char *b) {
@@ -2240,6 +2308,7 @@ static int acl_fixture_tests(const char **urls) {
     test_acl_edits(urls, a, b);
     test_acl_tag_shapes(urls, a, b);
     test_acl_private(urls, a, b);
+    test_acl_writer_downgrade(urls, a);
     test_acl_migration_fences(urls, a, b);
     test_history_wait(urls);
     test_auth_wire(urls, a);

@@ -68,6 +68,8 @@ def main():
             for offset, (label, tags, expected) in enumerate(cases):
                 event = {"kind": 30000, "pubkey": HOST_PK, "created_at": int(time.time()) + offset,
                          "tags": [["d", "metadesk-allowlist"]], "content": ""}
+                if feature in tags:
+                    event["tags"].append(["metadesk-acl", "features-v1"])
                 cipher = subprocess.run([crypto, "host"], input=json.dumps(
                     {"method": "nip44_encrypt", "params": {"peer_pub": HOST_PK, "plaintext": json.dumps(tags)}}),
                     env=env, capture_output=True, text=True, timeout=15, check=True)
