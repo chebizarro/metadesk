@@ -27,8 +27,13 @@ closes, requests get 401 and the host log names the relay and the reason
 (once); when the relay reconnects and serves history again the
 list reloads. One refusing relay beside a live one stays live, and beside a
 relay that is down the stream is held, not closed.
+md-72z1.17: the production file tools over signed HTTP through the real
+proxy: a full 256 KiB read and write chunk each way, handles bound to the
+calling principal, a principal without files-write refused, and a live-ACL
+revoke mid-upload that removes staging and fences the open handles.
 """
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -250,6 +255,134 @@ def expect_401(proc, rid):
     reply = json.loads(proc.line())
     assert reply.get("id") == rid and "HTTP 401" in reply["error"]["message"], reply
     return reply
+
+
+def files_over_proxy(host, fixture, crypto, env, root, relay, url_relay, keys, now, procs):
+    files = root / "files"
+    (files / "export").mkdir(parents=True)
+    (files / "drop").mkdir()
+    for path in (files, files / "export", files / "drop"):
+        path.chmod(0o700)
+    drop = files / "drop"
+    chunk = 256 * 1024
+    blob = os.urandom(chunk + 1000)
+    (files / "export" / "big.bin").write_bytes(blob)
+    both = [["metadesk-features", CLIENT_PK, "v1:files-read,files-write"]]
+    peer_read = [["metadesk-features", PEER_PK, "v1:files-read"]]
+    publish(relay, sign(crypto, env, grants("v1:agent", "v1:agent") + both + peer_read, now + 20,
+                        feature_writer=True))
+    fixturep = Proc([fixture, url_relay, "--files", str(files)], env, "files-fixture")
+    procs.append(fixturep)
+    url = f"http://[::1]:{int(fixturep.line().split()[1])}/mcp"
+    fixturep.expect_err("host allowlist loaded (v1): 3 member(s), 2 with agent")
+
+    def settle(handle):
+        """Service barrier: the handle's worker job (if any) has finished."""
+        fixturep.p.stdin.write(f"files-wait {handle}\n")
+        fixturep.p.stdin.flush()
+        fixturep.expect_err(f"fixture: files idle {handle}")
+
+    def proxy(name, key):
+        proc = Proc([host, "mcp-proxy", "--key-file", keys[key], "--no-sse", url], env, name)
+        procs.append(proc)
+        proc.send(INIT)
+        assert json.loads(proc.line())["result"]["serverInfo"]["name"] == "mcp-proxy-fixture"
+        proc.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        return proc
+
+    rids = iter(range(100, 10000))
+
+    def files_call(proc, tool, args):
+        result = call_result(proc, next(rids), "metadesk_files_" + tool, args)
+        return result.get("isError") is True, json.loads(result["content"][0]["text"])
+
+    def ok(proc, tool, args, state=None):
+        err, meta = files_call(proc, tool, args)
+        assert not err and (state is None or meta["state"] == state), (tool, meta)
+        return meta
+
+    def refused(proc, tool, args, *codes):
+        err, meta = files_call(proc, tool, args)
+        assert err and meta["code"] in codes, (tool, meta)
+
+    def chunk_call(proc, tool, args):
+        """First call queues the worker job; after the barrier the replay
+        on the same live handle returns the result."""
+        ok(proc, tool, args, "pending")
+        settle(args["handle"])
+        return ok(proc, tool, args)
+
+    agent, peer = proxy("files-agent", "client"), proxy("files-peer", "peer")
+    names = tool_names(agent, next(rids))
+    assert {"metadesk_files_read", "metadesk_files_write", "metadesk_files_commit_write"} <= set(names), names
+
+    # Full 256 KiB read replies cross the proxy and signed HTTP unchanged.
+    handle = ok(agent, "open_read", {"root": "export", "path": "big.bin"})["handle"]
+    settle(handle)
+    first = {"handle": handle, "offset": 0, "max_bytes": chunk}
+    ok(agent, "read", first, "pending")
+    # Another live principal holding files-read cannot see or cancel it.
+    for tool, args in (("read", first), ("read_status", {"handle": handle}),
+                       ("cancel_read", {"handle": handle})):
+        refused(peer, tool, args, "not_found")
+    settle(handle)
+    meta = ok(agent, "read", first)
+    data = base64.b64decode(meta["data"], validate=True)
+    assert data == blob[:chunk] and meta["eof"] is False, (len(data), meta["eof"])
+    meta = chunk_call(agent, "read", {"handle": handle, "offset": chunk, "max_bytes": chunk})
+    assert base64.b64decode(meta["data"], validate=True) == blob[chunk:] and meta["eof"] is True
+    assert meta["sha256"] == hashlib.sha256(blob).hexdigest(), meta
+    ok(agent, "finish_read", {"handle": handle})
+    print(f"PASS: {chunk}-byte file read replies cross the real proxy; handles bound to the caller")
+
+    # Full 256 KiB write chunks, committed without replacement, byte-equal.
+    upload = os.urandom(chunk + 1000)
+    handle = ok(agent, "open_write", {"root": "drop", "path": "up.bin", "size": len(upload)})["handle"]
+    settle(handle)
+    refused(peer, "open_write", {"root": "drop", "path": "peer.bin", "size": 1}, "denied")
+    refused(peer, "write_status", {"handle": handle}, "denied")
+    for offset in (0, chunk):
+        args = {"handle": handle, "offset": offset,
+                "data": base64.b64encode(upload[offset:offset + chunk]).decode()}
+        meta = chunk_call(agent, "write", args)
+        assert meta["next_offset"] == min(offset + chunk, len(upload)), meta
+    ok(agent, "commit_write", {"handle": handle})
+    settle(handle)
+    meta = ok(agent, "write_status", {"handle": handle}, "complete")
+    assert meta["sha256"] == hashlib.sha256(upload).hexdigest(), meta
+    assert (drop / "up.bin").read_bytes() == upload and os.listdir(drop) == ["up.bin"]
+    print("PASS: 256 KiB write chunks over signed HTTP publish byte-equal; files-read-only caller refused")
+
+    # Live-ACL revoke mid-upload: staging goes, nothing is published, and the
+    # open handles stay fenced after a re-grant (the slots were revoked,
+    # not merely the next call).
+    staged = ok(agent, "open_write", {"root": "drop", "path": "revoked.bin", "size": len(upload)})["handle"]
+    settle(staged)
+    chunk_call(agent, "write", {"handle": staged, "offset": 0,
+                                "data": base64.b64encode(upload[:chunk]).decode()})
+    reading = ok(agent, "open_read", {"root": "export", "path": "big.bin"})["handle"]
+    settle(reading)
+    assert set(os.listdir(drop)) != {"up.bin"}, os.listdir(drop)
+    publish(relay, sign(crypto, env, grants("v1:agent", "v1:agent") + peer_read, now + 21,
+                        feature_writer=True))
+    fixturep.expect_err("host allowlist updated (v2): 3 member(s), 2 with agent")
+    settle(staged)
+    settle(reading)
+    rest = {"handle": staged, "offset": chunk, "data": base64.b64encode(upload[chunk:]).decode()}
+    refused(agent, "write", rest, "denied")
+    assert os.listdir(drop) == ["up.bin"], os.listdir(drop)
+    publish(relay, sign(crypto, env, grants("v1:agent", "v1:agent") + both + peer_read, now + 22,
+                        feature_writer=True))
+    fixturep.expect_err("host allowlist updated (v3): 3 member(s), 2 with agent")
+    refused(agent, "write", rest, "denied", "not_found")
+    refused(agent, "read_status", {"handle": reading}, "denied", "not_found")
+    settle(ok(agent, "open_read", {"root": "export", "path": "big.bin"})["handle"])
+    assert os.listdir(drop) == ["up.bin"], os.listdir(drop)
+    print("PASS: live-ACL revoke mid-upload removes staging and fences open file handles")
+
+    for proc in (agent, peer, fixturep):
+        rc, _ = proc.close()
+        assert rc == 0, proc.log
 
 
 def main():
@@ -682,6 +815,8 @@ def main():
             rc, _ = mixp.close()
             assert rc == 0, mixp.log
             print("PASS: one refusing relay beside a live one stays live; beside a dropped one the stream is held")
+
+            files_over_proxy(host, fixture, crypto, env, root, relay, url_relay, keys, now, procs)
         finally:
             relay.history_release.set()
             for proc in procs:

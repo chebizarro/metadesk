@@ -1,0 +1,468 @@
+/* The viewer's real Send file / Receive file… state machine against the real
+ * host stream handler over a TCP session. The Save As picker is a fake the
+ * test completes explicitly, and the stall clock is injected, so every
+ * transition is causal and nothing sleeps. */
+#include "../src/client/viewer_files.h"
+
+#define VF_BYTES 40000u /* three DATA chunks, inside one bandwidth burst */
+
+typedef struct {
+    Pair p;
+    HostCtx *host;
+    MdViewerFile file;
+    MdFeatureOperations ops;
+    uint32_t grants, bound;
+    uint64_t id, now;
+    unsigned starts, sent, closes, picks;
+    bool linked, tamper;
+    int pick_token;
+    bool pick_open, pick_done;
+    MdFileResult pick_result;
+    char pick_name[64], pick_path[MD_POLICY_PATH_MAX];
+} ViewerFileLoop;
+
+static void vf_host_frame(ViewerFileLoop *l, const MdFeatureFrame *in) {
+    MdFeatureFrame f = *in;
+    char body[256];
+    if (l->tamper && f.kind == MD_FEATURE_STATE && f.body_len < sizeof(body)) {
+        memcpy(body, f.body, f.body_len);
+        body[f.body_len] = 0;
+        char *sha = strstr(body, "\"sha256\":\"");
+        if (sha) {
+            sha += strlen("\"sha256\":\"");
+            *sha = *sha == '0' ? '1' : '0';
+            f.body = (const uint8_t *)body;
+            l->tamper = false;
+        }
+    }
+    uint8_t wire[MD_FEATURE_PAYLOAD_MAX];
+    size_t bytes = md_feature_encode(&f, wire, sizeof(wire));
+    if (!bytes || md_stream_send(l->p.host, MD_PKT_FEATURE, 0, wire, (uint32_t)bytes)) abort();
+    MdPacketHeader hdr;
+    uint8_t *payload = NULL;
+    if (md_stream_recv(l->p.peer, &hdr, &payload, 1000) || hdr.type != MD_PKT_FEATURE) abort();
+    MdFeatureFrame reply;
+    MdFeatureOperation *op;
+    cJSON *json;
+    MdFeatureAdmission a = md_feature_receive(&l->ops, payload, hdr.payload_len, MD_FEATURE_HOST,
+        l->bound, l->grants, &reply, &op, &json);
+    MD_CHECK(a != MD_FEATURE_CLOSE);
+    /* As client_handle_feature routes files frames. */
+    if (a == MD_FEATURE_FLOW_ERROR) md_viewer_file_clear(&l->file, "File transfer flow-control failure", true);
+    else if (a == MD_FEATURE_DISPATCH || a == MD_FEATURE_CANCELLED)
+        md_viewer_file_frame(&l->file, &reply, op, json, l->now);
+    cJSON_Delete(json);
+    free(payload);
+}
+
+static bool vf_send(void *data, const MdFeatureFrame *f, MdFeatureSendClass cls) {
+    (void)cls;
+    ViewerFileLoop *l = data;
+    ++l->sent;
+    send_file_frame(l->p, l->host, *f);
+    return true;
+}
+static MdFeatureOperation *vf_start(void *data, MdWireFeature feature, const cJSON *args) {
+    ViewerFileLoop *l = data;
+    char *json = cJSON_PrintUnformatted(args);
+    if (!json) abort();
+    MdFeatureFrame f = {.feature = feature, .kind = MD_FEATURE_START, .operation_id = ++l->id,
+        .body = (const uint8_t *)json, .body_len = strlen(json)};
+    MdFeatureOperation *op = NULL;
+    bool ok = md_feature_admit(&l->ops, &f, MD_FEATURE_VIEWER, l->bound, l->grants, &op) == MD_FEATURE_DISPATCH;
+    if (ok) {
+        ++l->starts;
+        vf_send(l, &f, MD_SEND_PROGRESS);
+    } else if (op) md_feature_retire(op);
+    cJSON_free(json);
+    return ok ? op : NULL;
+}
+static void vf_retire(void *data, uint64_t id, MdWireFeature feature, bool cancel) {
+    ViewerFileLoop *l = data;
+    if (cancel) {
+        MdFeatureFrame f = {.feature = feature, .kind = MD_FEATURE_CANCEL, .operation_id = id};
+        vf_send(l, &f, MD_SEND_TERMINAL);
+    }
+    for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i)
+        if (l->ops.active[i].id == id) md_feature_retire(&l->ops.active[i]);
+}
+static MdFilePick *vf_pick(void *data, const char *name) {
+    ViewerFileLoop *l = data;
+    MD_CHECK(!l->pick_open);
+    ++l->picks;
+    l->pick_open = true;
+    l->pick_done = false;
+    snprintf(l->pick_name, sizeof(l->pick_name), "%s", name);
+    return (MdFilePick *)&l->pick_token;
+}
+static bool vf_pick_poll(void *data, MdFilePick *pick, MdFileResult *result, char **path) {
+    ViewerFileLoop *l = data;
+    MD_CHECK(pick == (MdFilePick *)&l->pick_token && l->pick_open);
+    if (!l->pick_done) return false;
+    *result = l->pick_result;
+    *path = l->pick_result == MD_FILE_OK ? strdup(l->pick_path) : NULL;
+    return true;
+}
+static void vf_pick_destroy(void *data, MdFilePick *pick) {
+    ViewerFileLoop *l = data;
+    MD_CHECK(pick == (MdFilePick *)&l->pick_token && l->pick_open);
+    l->pick_open = false;
+}
+static bool vf_cancelled(void *data) { return !((ViewerFileLoop *)data)->linked; }
+
+typedef struct { ViewerFileLoop *loop; int fd; } VfSource;
+static bool vf_read(void *handle, void *data, size_t length) {
+    VfSource *s = handle;
+    return read(s->fd, data, length) == (ssize_t)length;
+}
+static void vf_close(void *handle) {
+    VfSource *s = handle;
+    ++s->loop->closes;
+    close(s->fd);
+    free(s);
+}
+static void vf_drop(ViewerFileLoop *l, const char *path, int64_t size_override) {
+    VfSource *s = malloc(sizeof(*s));
+    if (!s) abort();
+    s->loop = l;
+    s->fd = open(path, O_RDONLY);
+    struct stat st;
+    if (s->fd < 0 || fstat(s->fd, &st)) abort();
+    MdViewerFileSource source = {s, vf_read, vf_close};
+    md_viewer_file_drop(&l->file, source, size_override >= 0 ? size_override : st.st_size, path, l->grants);
+}
+
+static void vf_wait(ViewerFileLoop *l) {
+    HostFiles *files = host_services_files(l->host->services);
+    HostOperationOwner owner = host_file_owner(l->host);
+    for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i) {
+        if (!l->host->file_ops[i].id) continue;
+        MdFeatureOperation *op = &l->host->feature_ops.active[i];
+        HostFileResult r = host_files_test_wait(files, &owner,
+            op->feature == MD_WIRE_FILES_WRITE ? HOST_FILE_WRITE : HOST_FILE_READ, l->host->file_ops[i].handle);
+        host_file_result_clear(&r);
+    }
+}
+static void vf_drain(ViewerFileLoop *l) {
+    HostWriter *w = &l->host->writer;
+    MdSendPacket packet;
+    uint64_t ready;
+    while (md_feature_queue_take(&w->feature, false, &w->files, md_monotonic_ns(), &packet, &ready)) {
+        MdFeatureFrame f;
+        if (!md_feature_decode(&f, packet.data, packet.len)) abort();
+        vf_host_frame(l, &f);
+        free(packet.data);
+    }
+}
+static void vf_step(ViewerFileLoop *l) {
+    md_viewer_file_pump(&l->file, l->linked, l->now);
+    host_file_pump(l->host);
+    vf_wait(l);
+    host_file_pump(l->host);
+    vf_drain(l);
+}
+/* Run until the viewer has settled (or progress reaches stop, if nonzero). */
+static void vf_run(ViewerFileLoop *l, uint64_t stop) {
+    for (int i = 0; i < 64 && md_viewer_file_busy(&l->file) && (!l->pick_open || l->pick_done) &&
+         (!stop || l->file.progress < stop); ++i) vf_step(l);
+}
+/* Wait out a cancelled host slot so staging removal has finished. */
+static void vf_settle(ViewerFileLoop *l, HostFileDirection d, const char *handle) {
+    HostOperationOwner owner = host_file_owner(l->host);
+    HostFileResult r = host_files_test_wait(host_services_files(l->host->services), &owner, d, handle);
+    host_file_result_clear(&r);
+    host_file_pump(l->host);
+    vf_drain(l);
+}
+static const char *vf_handle(ViewerFileLoop *l, char out[33]) {
+    out[0] = 0;
+    for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i)
+        if (l->host->file_ops[i].id) memcpy(out, l->host->file_ops[i].handle, 33);
+    return out;
+}
+static bool vf_host_idle(ViewerFileLoop *l) {
+    for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i)
+        if (l->host->feature_ops.active[i].id || l->host->file_ops[i].id) return false;
+    return true;
+}
+static size_t vf_entries(const char *path) {
+    DIR *d = opendir(path);
+    size_t n = 0;
+    if (!d) return SIZE_MAX;
+    for (struct dirent *e; (e = readdir(d));)
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) ++n;
+    closedir(d);
+    return n;
+}
+static bool vf_same(const char *path, const uint8_t *want, size_t len) {
+    uint8_t *got = malloc(len + 1);
+    int fd = open(path, O_RDONLY);
+    bool same = got && fd >= 0 && read(fd, got, len + 1) == (ssize_t)len && !memcmp(got, want, len);
+    if (fd >= 0) close(fd);
+    free(got);
+    return same;
+}
+static void vf_write(const char *path, const uint8_t *data, size_t len) {
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0 || write(fd, data, len) != (ssize_t)len || close(fd)) abort();
+}
+static void vf_choose(ViewerFileLoop *l, MdFileResult result, const char *path) {
+    l->pick_result = result;
+    snprintf(l->pick_path, sizeof(l->pick_path), "%s", path ? path : "");
+    l->pick_done = true;
+}
+static void vf_status(ViewerFileLoop *l, const char *want) {
+    MD_CHECK(l->file.status && !strcmp(l->file.status, want));
+    if (!l->file.status || strcmp(l->file.status, want))
+        fprintf(stderr, "viewer files: status \"%s\", want \"%s\"\n", l->file.status ? l->file.status : "", want);
+}
+static void vf_join(char out[MD_POLICY_PATH_MAX], const char *dir, const char *leaf) {
+    if (snprintf(out, MD_POLICY_PATH_MAX, "%s/%s", dir, leaf) >= MD_POLICY_PATH_MAX) abort();
+}
+static void vf_reset_bucket(ViewerFileLoop *l) {
+    md_feature_file_bucket_init(&l->host->writer.files, md_monotonic_ns());
+}
+
+static void test_viewer_files_loopback(void) {
+    char cwd[MD_POLICY_PATH_MAX], dir[MD_POLICY_PATH_MAX], path[MD_POLICY_PATH_MAX];
+    char local[MD_POLICY_PATH_MAX], drop[MD_POLICY_PATH_MAX], saved[MD_POLICY_PATH_MAX];
+    char upload[MD_POLICY_PATH_MAX], handle[33];
+    if (!getcwd(cwd, sizeof(cwd))) abort();
+    vf_join(dir, cwd, "viewer-files.XXXXXX");
+    if (!mkdtemp(dir)) abort();
+    MdCapabilityPolicy policy = {.enabled = MD_FEATURE_FILES_READ | MD_FEATURE_FILES_WRITE,
+        .read_count = 1, .write_count = 1, .read_roots = {{.id = "export"}}, .write_roots = {{.id = "drop"}}};
+    vf_join(policy.read_roots[0].path, dir, "export");
+    vf_join(policy.write_roots[0].path, dir, "drop");
+    memcpy(drop, policy.write_roots[0].path, sizeof(drop));
+    vf_join(local, dir, "local");
+    if (mkdir(policy.read_roots[0].path, 0700) || mkdir(drop, 0700) || mkdir(local, 0700)) abort();
+    uint8_t *original = malloc(VF_BYTES);
+    if (!original) abort();
+    for (size_t i = 0; i < VF_BYTES; ++i) original[i] = (uint8_t)(i * 131u + (i >> 8));
+    vf_join(path, dir, "export/report.bin");
+    vf_write(path, original, VF_BYTES);
+    vf_join(upload, local, "upload.bin");
+    vf_write(upload, original, VF_BYTES);
+    vf_join(path, dir, "instance.lock");
+    HostInstanceLock lock = {.dir_fd = open(dir, O_RDONLY | O_DIRECTORY),
+        .fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600)};
+    if (lock.fd < 0 || lock.dir_fd < 0 || flock(lock.fd, LOCK_EX | LOCK_NB)) abort();
+    HostServices services;
+    if (!host_services_init(&services, &policy)) abort();
+    host_services_start_files(&services, &lock);
+    MD_CHECK(host_files_viewer_ready(host_services_files(&services), true) == policy.enabled);
+
+    Pair p = pair();
+    MdSession session;
+    MdSessionAccept acc = reserve_features(&session, MD_CAP_VIDEO, policy.enabled);
+    send_proof(p, &acc);
+    if (md_stream_accept_binding(p.host, &session)) abort();
+    ack_features(p, MD_CAP_VIDEO, policy.enabled);
+    HostCtx host = {.session = &session, .client = p.host, .services = &services,
+        .pending_client_pk = "authenticated-client"};
+    if (pthread_mutex_init(&host.client_mu, NULL) || pthread_cond_init(&host.writer.ready, NULL)) abort();
+    host.writer.feature = (MdSendQueue){.slots = host.writer.feature_slots, .capacity = MD_FEATURE_QUEUE_SLOTS};
+    host.writer.started = true;
+    ViewerFileLoop *l = calloc(1, sizeof(*l));
+    if (!l) abort();
+    *l = (ViewerFileLoop){.p = p, .host = &host, .grants = policy.enabled, .bound = policy.enabled,
+        .now = md_monotonic_ns(), .linked = true};
+    md_viewer_file_init(&l->file, (MdViewerFileWire){l, vf_start, vf_send, vf_retire,
+        vf_pick, vf_pick_poll, vf_pick_destroy, vf_cancelled});
+
+    /* Drop admission: over-cap and ungranted sources are closed, not held. */
+    vf_drop(l, upload, (int64_t)MD_VIEWER_FILE_MAX + 1);
+    MD_CHECK(l->closes == 1 && !md_viewer_file_active(&l->file));
+    l->grants = MD_FEATURE_FILES_READ;
+    vf_drop(l, upload, -1);
+    MD_CHECK(l->closes == 2 && !md_viewer_file_active(&l->file));
+    l->grants = l->bound;
+
+    /* Upload: CREDIT → DATA at exact offsets → auto-commit → verified receipt. */
+    vf_reset_bucket(l);
+    vf_drop(l, upload, -1);
+    MD_CHECK(md_viewer_file_active(&l->file) && !md_viewer_file_busy(&l->file) &&
+             !strcmp(l->file.source_name, "upload.bin") && l->file.size == VF_BYTES && !l->sent);
+    md_viewer_file_send(&l->file, "drop", "in/../sent.bin", l->grants, l->now);
+    vf_run(l, 0);
+    vf_status(l, "Host refused or stopped the file transfer"); /* traversal refused by the host */
+    MD_CHECK(l->closes == 3 && vf_entries(drop) == 0);
+    vf_drop(l, upload, -1);
+    md_viewer_file_send(&l->file, "drop", "sent.bin", l->grants, l->now);
+    MD_CHECK(l->starts == 2 && md_viewer_file_busy(&l->file));
+    vf_run(l, 0);
+    vf_status(l, "File sent and verified");
+    vf_join(path, drop, "sent.bin");
+    MD_CHECK(vf_same(path, original, VF_BYTES) && vf_entries(drop) == 1 && l->closes == 4);
+    MD_CHECK(vf_host_idle(l));
+
+    /* Receive: the Save As picker opens first; cancelling it sends nothing. */
+    unsigned sent = l->sent;
+    md_viewer_file_receive(&l->file, "export", "report.bin", l->grants);
+    MD_CHECK(l->picks == 1 && l->pick_open && !strcmp(l->pick_name, "report.bin") &&
+             l->sent == sent && md_viewer_file_busy(&l->file));
+    for (int i = 0; i < 3; ++i) vf_step(l); /* picker still open: no START */
+    MD_CHECK(l->sent == sent && l->pick_open);
+    vf_choose(l, MD_FILE_CANCELLED, NULL);
+    vf_step(l);
+    vf_status(l, "File receive cancelled");
+    MD_CHECK(l->sent == sent && !l->pick_open && !md_viewer_file_busy(&l->file) && vf_host_idle(l));
+
+    /* Disconnect, quit or a revoked grant while picking also sends nothing. */
+    md_viewer_file_receive(&l->file, "export", "report.bin", l->grants);
+    l->linked = false;
+    vf_step(l);
+    vf_status(l, "File receive cancelled");
+    l->linked = true;
+    md_viewer_file_receive(&l->file, "export", "report.bin", l->grants);
+    md_viewer_file_grants(&l->file, MD_FEATURE_FILES_WRITE);
+    vf_status(l, "File grant removed");
+    MD_CHECK(l->sent == sent && !l->pick_open && l->picks == 3);
+
+    /* Download into the chosen destination: staged, verified, no-replace publish. */
+    vf_reset_bucket(l);
+    vf_join(saved, local, "saved.bin");
+    md_viewer_file_receive(&l->file, "export", "report.bin", l->grants);
+    vf_choose(l, MD_FILE_OK, saved);
+    vf_step(l);
+    MD_CHECK(l->sent > sent && !l->pick_open && access(saved, F_OK) == -1);
+    vf_run(l, 0);
+    vf_status(l, "File saved");
+    MD_CHECK(vf_same(saved, original, VF_BYTES) && vf_entries(local) == 2 && vf_host_idle(l));
+
+    /* An existing destination is never replaced; it is reported after verification. */
+    vf_reset_bucket(l);
+    md_viewer_file_receive(&l->file, "export", "report.bin", l->grants);
+    vf_choose(l, MD_FILE_OK, upload);
+    vf_run(l, 0);
+    vf_status(l, "File already exists; choose a new name");
+    MD_CHECK(vf_same(upload, original, VF_BYTES) && vf_entries(local) == 2);
+
+    /* Receipt mismatch: download discards its stage; upload reports failure. */
+    vf_reset_bucket(l);
+    vf_join(saved, local, "tampered.bin");
+    md_viewer_file_receive(&l->file, "export", "report.bin", l->grants);
+    vf_choose(l, MD_FILE_OK, saved);
+    l->tamper = true;
+    vf_step(l);
+    vf_run(l, 0);
+    vf_status(l, "File transfer failed validation or local I/O");
+    MD_CHECK(!l->tamper && access(saved, F_OK) == -1 && vf_entries(local) == 2);
+    vf_reset_bucket(l);
+    vf_drop(l, upload, -1);
+    md_viewer_file_send(&l->file, "drop", "tampered.bin", l->grants, l->now);
+    l->tamper = true;
+    vf_run(l, 0);
+    vf_status(l, "File transfer failed validation or local I/O");
+    MD_CHECK(!l->tamper);
+    vf_join(path, drop, "tampered.bin");
+    MD_CHECK(!unlink(path));
+    for (int i = 0; i < 2; ++i) vf_step(l); /* the CANCEL after completion is dropped by the host */
+    MD_CHECK(vf_host_idle(l));
+
+    /* Cancel mid-upload: the host removes staging and publishes nothing. */
+    vf_reset_bucket(l);
+    vf_drop(l, upload, -1);
+    md_viewer_file_send(&l->file, "drop", "cancel.bin", l->grants, l->now);
+    vf_run(l, 1);
+    MD_CHECK(l->file.progress > 0 && l->file.progress < VF_BYTES && vf_entries(drop) == 2);
+    vf_handle(l, handle);
+    md_viewer_file_clear(&l->file, "File transfer cancelled", true);
+    vf_settle(l, HOST_FILE_WRITE, handle);
+    vf_join(path, drop, "cancel.bin");
+    MD_CHECK(access(path, F_OK) == -1 && vf_entries(drop) == 1 && vf_host_idle(l));
+
+    /* Cancel mid-download: nothing is written at the chosen destination. */
+    vf_reset_bucket(l);
+    vf_join(saved, local, "cancelled.bin");
+    md_viewer_file_receive(&l->file, "export", "report.bin", l->grants);
+    vf_choose(l, MD_FILE_OK, saved);
+    vf_step(l);
+    vf_run(l, 1);
+    MD_CHECK(l->file.progress > 0 && l->file.progress < VF_BYTES);
+    vf_handle(l, handle);
+    md_viewer_file_clear(&l->file, "File transfer cancelled", true);
+    vf_settle(l, HOST_FILE_READ, handle);
+    MD_CHECK(access(saved, F_OK) == -1 && vf_entries(local) == 2 && vf_host_idle(l));
+
+    /* Revoke mid-upload: both sides drop the operation and staging. */
+    vf_reset_bucket(l);
+    vf_drop(l, upload, -1);
+    md_viewer_file_send(&l->file, "drop", "revoked.bin", l->grants, l->now);
+    vf_run(l, 1);
+    MD_CHECK(l->file.progress > 0 && l->file.progress < VF_BYTES);
+    vf_handle(l, handle);
+    session.features &= ~MD_FEATURE_FILES_WRITE;
+    l->grants = session.features;
+    md_viewer_file_grants(&l->file, l->grants);
+    vf_status(l, "File grant removed");
+    host_file_pump(&host);
+    vf_settle(l, HOST_FILE_WRITE, handle);
+    vf_join(path, drop, "revoked.bin");
+    MD_CHECK(access(path, F_OK) == -1 && vf_entries(drop) == 1 && vf_host_idle(l));
+    session.features = l->grants = l->bound;
+
+    /* Disconnect mid-download: viewer and host teardown leave nothing behind. */
+    vf_reset_bucket(l);
+    vf_join(saved, local, "disconnected.bin");
+    md_viewer_file_receive(&l->file, "export", "report.bin", l->grants);
+    vf_choose(l, MD_FILE_OK, saved);
+    vf_step(l);
+    vf_run(l, 1);
+    MD_CHECK(l->file.progress > 0 && l->file.progress < VF_BYTES);
+    vf_handle(l, handle);
+    md_viewer_file_clear(&l->file, NULL, false);  /* client_stop_writer */
+    pthread_mutex_lock(&host.client_mu);
+    host_clear_features(&host);                   /* host session teardown */
+    pthread_mutex_unlock(&host.client_mu);
+    md_send_queue_clear(&host.writer.feature);
+    host.writer.feature = (MdSendQueue){.slots = host.writer.feature_slots, .capacity = MD_FEATURE_QUEUE_SLOTS};
+    md_feature_operations_clear(&l->ops);
+    vf_settle(l, HOST_FILE_READ, handle);
+    MD_CHECK(access(saved, F_OK) == -1 && vf_entries(local) == 2 && vf_host_idle(l));
+
+    /* A link lost at the publish point leaves the verified bytes unpublished. */
+    vf_reset_bucket(l);
+    md_viewer_file_receive(&l->file, "export", "report.bin", l->grants);
+    vf_choose(l, MD_FILE_OK, saved);
+    vf_step(l);
+    vf_run(l, VF_BYTES);
+    MD_CHECK(l->file.progress == VF_BYTES && md_viewer_file_busy(&l->file));
+    l->linked = false;
+    vf_run(l, 0);
+    vf_status(l, "File save cancelled");
+    MD_CHECK(access(saved, F_OK) == -1 && vf_entries(local) == 2);
+    l->linked = true;
+
+    /* A stalled transfer times out on the injected clock and cancels the host. */
+    vf_reset_bucket(l);
+    md_viewer_file_receive(&l->file, "export", "report.bin", l->grants);
+    vf_choose(l, MD_FILE_OK, saved);
+    vf_step(l);
+    MD_CHECK(md_viewer_file_busy(&l->file));
+    vf_handle(l, handle);
+    l->now = l->file.deadline;
+    md_viewer_file_pump(&l->file, true, l->now);
+    vf_status(l, "File transfer timed out");
+    vf_settle(l, HOST_FILE_READ, handle);
+    MD_CHECK(access(saved, F_OK) == -1 && vf_host_idle(l));
+
+    md_viewer_file_clear(&l->file, NULL, false);
+    md_feature_operations_clear(&l->ops);
+    host_clear_features(&host);
+    md_send_queue_clear(&host.writer.feature);
+    pthread_cond_destroy(&host.writer.ready);
+    pthread_mutex_destroy(&host.client_mu);
+    destroy_pair(p);
+    host_services_destroy(&services);
+    close(lock.fd); close(lock.dir_fd);
+    vf_join(path, drop, "sent.bin"); unlink(path);
+    vf_join(path, local, "saved.bin"); unlink(path);
+    vf_join(path, dir, "export/report.bin"); unlink(path);
+    vf_join(path, dir, "instance.lock"); unlink(path);
+    unlink(upload);
+    MD_CHECK(!rmdir(drop) && !rmdir(local) && !rmdir(policy.read_roots[0].path) && !rmdir(dir));
+    free(original);
+    free(l);
+}

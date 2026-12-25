@@ -1141,14 +1141,11 @@ if host_os == 'linux' or host_os == 'darwin'
       args : [files('tests/test_access_cli.py'), metadesk_host, access_signer_fixture, '--migration-only'],
       timeout : 120)
     # md-ah9.14/md-ah9.3: real mcp-proxy <-> NIP-98 MCP HTTP + live host allowlist.
-    proxy_fixture_sources = files('tests/mcp_proxy_host_fixture.c', 'src/host/mcp_nostr_acl.c')
-    proxy_fixture_deps = [dep_metadesk]
-    proxy_fixture_args = []
-    if dep_png.found()
-      proxy_fixture_sources += screenshot_fixture_sources
-      proxy_fixture_deps += screenshot_host_deps
-      proxy_fixture_args += screenshot_host_args + ['-UMD_HAVE_PORTAL_INPUT']
-    endif
+    # File tools (W3.3) always; the screenshot stand-in when libpng is present.
+    proxy_fixture_sources = files('tests/mcp_proxy_host_fixture.c', 'src/host/mcp_nostr_acl.c',
+      'src/host/file_mcp.c') + screenshot_fixture_sources
+    proxy_fixture_deps = [dep_metadesk] + screenshot_host_deps
+    proxy_fixture_args = screenshot_host_args + ['-UMD_HAVE_PORTAL_INPUT', '-DHOST_FILES_TEST']
     mcp_proxy_host_fixture = executable('mcp_proxy_host_fixture', proxy_fixture_sources,
       include_directories : [core_inc, include_directories('src/host')],
       dependencies : proxy_fixture_deps, c_args : proxy_fixture_args)
@@ -1202,6 +1199,7 @@ if enable_client
     'src/client/file_picker.c',
     file_picker,
     'src/client/main.c',
+    'src/client/viewer_files.c',
     'src/client/viewer_input.c',
     'src/client/viewer_screenshot.c',
     'src/client/rates.c',
@@ -1266,7 +1264,7 @@ if enable_client
   test_client_session = executable('test_client_session',
     files('tests/test_client_session.c', 'src/client/viewer_input.c', 'src/client/rates.c',
           'src/client/viewer_screenshot.c', 'src/client/file_actions.c', 'src/client/clipboard_files.c',
-          'src/client/file_picker.c', file_picker,
+          'src/client/viewer_files.c', 'src/client/file_picker.c', file_picker,
           'src/client/render.c', 'src/client/ui.cpp') + client_audio_sources + terminal_sources,
     c_args : client_audio_args + terminal_args, cpp_args : terminal_args,
     include_directories : [core_inc, include_directories('src/client')],
@@ -1742,7 +1740,8 @@ if dep_png.found()
 endif
 host_binding_deps = [dep_metadesk] + dep_oh_fetch + screenshot_host_deps
 if host_os != 'windows'
-  host_binding_sources += files('src/client/clipboard_files.c', 'src/client/file_actions.c')
+  host_binding_sources += files('src/client/clipboard_files.c', 'src/client/file_actions.c',
+    'src/client/viewer_files.c')
 endif
 host_binding_args = screenshot_host_args
 if audio_found
@@ -1755,6 +1754,7 @@ test_host_binding = executable('test_host_binding', host_binding_sources,
 test('host_binding', test_host_binding, timeout : 30)
 if host_os != 'windows'
   test('clipboard files real stream loopback', test_host_binding, args : ['--clipboard-files'], timeout : 30)
+  test('viewer file transfer real stream loopback', test_host_binding, args : ['--viewer-files'], timeout : 30)
 endif
 if host_os != 'windows'
   test_host_announcement = executable('test_host_announcement', 'tests/test_host_announcement.c',

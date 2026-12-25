@@ -3933,6 +3933,7 @@ static void test_slow_peer(uint16_t port, const char *pin, const char *token) {
 
 #ifndef _WIN32
 #include "clipboard_files_loopback.inc"
+#include "viewer_files_loopback.inc"
 #endif
 
 int main(int argc, char **argv) {
@@ -4007,6 +4008,10 @@ int main(int argc, char **argv) {
 #ifndef _WIN32
     if (argc == 2 && !strcmp(argv[1], "--clipboard-files")) {
         test_clipboard_files_loopback();
+        return md_test_report();
+    }
+    if (argc == 2 && !strcmp(argv[1], "--viewer-files")) {
+        test_viewer_files_loopback();
         return md_test_report();
     }
 #endif

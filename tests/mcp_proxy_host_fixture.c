@@ -9,9 +9,16 @@
  * action tool and needs agent+input. The allowlist change feed is wired
  * as in the host (md-ht7), so grant changes reach the SSE streams.
  *
- * Usage: mcp_proxy_host_fixture RELAY_URL... [--allow-npub NPUB]
+ * --files DIR serves the production file tools instead of the screenshot
+ * stand-in: HostServices with read root "export" (DIR/export) and write root
+ * "drop" (DIR/drop), live NIP-98 feature grants and the ordered revoke hook.
+ * Stdin "files-wait HANDLE" is a service barrier on that handle's worker.
+ *
+ * Usage: mcp_proxy_host_fixture RELAY_URL... [--allow-npub NPUB] [--files DIR]
  * Prints "PORT <n>" on stdout once listening; exits when stdin closes.
  */
+#include "file_mcp.h"
+#include "host_files.h"
 #include "host_mcp.h"
 #include "mcp_http.h"
 #include "mcp_server.h"
@@ -24,6 +31,7 @@
 #endif
 
 #include <cjson/cJSON.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sched.h>
@@ -31,7 +39,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -84,19 +94,50 @@ static void *serve(void *arg) {
     return NULL;
 }
 
+HostFileResult host_files_test_wait(HostFiles *, const HostOperationOwner *, HostFileDirection, const char *);
+
+static uint32_t files_ready(void *data) { return host_files_ready(host_services_files(data)); }
+static void files_revoke(void *data, MdMcpContext *ctx, const MdMcpCaller *owner, uint32_t features,
+                         MdMcpLiveFeatures lookup, void *lookup_data) {
+    host_files_mcp_revoke(host_services_files(data), ctx, owner, features, lookup, lookup_data);
+}
+static const MdMcpHostProviders file_providers = {.ready = files_ready, .revoke = files_revoke};
+
+static bool files_start(HostServices *services, MdCapabilityPolicy *policy, HostInstanceLock *lock,
+                        const char *dir) {
+    *policy = (MdCapabilityPolicy){.enabled = MD_FEATURE_FILES_READ | MD_FEATURE_FILES_WRITE,
+        .read_count = 1, .write_count = 1, .read_roots = {{.id = "export"}}, .write_roots = {{.id = "drop"}}};
+    policy->stdio = policy->enabled;
+    char lock_path[MD_POLICY_PATH_MAX];
+    if (snprintf(policy->read_roots[0].path, MD_POLICY_PATH_MAX, "%s/export", dir) >= MD_POLICY_PATH_MAX ||
+        snprintf(policy->write_roots[0].path, MD_POLICY_PATH_MAX, "%s/drop", dir) >= MD_POLICY_PATH_MAX ||
+        snprintf(lock_path, sizeof(lock_path), "%s/instance.lock", dir) >= (int)sizeof(lock_path))
+        return false;
+    lock->dir_fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    lock->fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (lock->dir_fd < 0 || lock->fd < 0 || flock(lock->fd, LOCK_EX | LOCK_NB) ||
+        !host_services_init(services, policy)) return false;
+    host_services_start_files(services, lock);
+    return host_files_ready(host_services_files(services)) == policy->enabled;
+}
+
 static cJSON *schema(void) {
     return cJSON_Parse("{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}");
 }
 
 int main(int argc, char **argv) {
-    int relay_count = 1;
-    while (relay_count + 1 < argc && strcmp(argv[relay_count + 1], "--allow-npub")) relay_count++;
-    const char *npub = NULL;
-    if (relay_count + 1 < argc) {
-        if (relay_count + 3 != argc) return 2;
-        npub = argv[argc - 1];
+    const char *npub = NULL, *files_dir = NULL;
+    int relay_count = 0;
+    for (int i = 1; i < argc; ++i) {
+        bool option = !strcmp(argv[i], "--allow-npub") || !strcmp(argv[i], "--files");
+        if (!option) {
+            if (npub || files_dir) return 2; /* relays come first */
+            ++relay_count;
+        } else if (i + 1 == argc) return 2;
+        else if (argv[i][2] == 'a') npub = argv[++i];
+        else files_dir = argv[++i];
     }
-    if (argc < 2 || !strcmp(argv[1], "--allow-npub")) return 2;
+    if (!relay_count) return 2;
     sigset_t term;
     sigemptyset(&term);
     sigaddset(&term, SIGINT);
@@ -107,6 +148,20 @@ int main(int argc, char **argv) {
     HostMcpAcl *acl = host_mcp_acl_start((const char *const *)&argv[1], relay_count);
     if (!acl) return 1;
     MdMcpServerConfig scfg = { .server_name = "mcp-proxy-fixture", .server_version = "0" };
+    HostServices files;
+    MdCapabilityPolicy policy;
+    HostInstanceLock lock = {.fd = -1, .dir_fd = -1};
+    MdMcpContextConfig files_context = { .providers = &file_providers, .provider_context = &files,
+        .live_features = host_mcp_acl_features, .live_data = acl };
+    if (files_dir) {
+        if (!files_start(&files, &policy, &lock, files_dir)) {
+            fprintf(stderr, "fixture: file service unavailable\n");
+            return 1;
+        }
+        files_context.enabled = policy.enabled;
+        files_context.stdio = policy.stdio;
+        scfg.contextual = &files_context;
+    }
 #ifdef MD_HAVE_SCREENSHOT
     HostCaptureOwner *owner = host_capture_owner_create_bounded(&(MdCaptureConfig){.output = "near-cap"});
     HostCaptureFrame frame;
@@ -117,7 +172,7 @@ int main(int argc, char **argv) {
                           .host_provider_context = service };
     MdMcpContextConfig context = { .enabled = MD_FEATURE_SCREENSHOT, .providers = tools.host_providers,
         .provider_context = service, .live_features = host_mcp_acl_features, .live_data = acl };
-    scfg.contextual = &context;
+    if (!files_dir) scfg.contextual = &context;
 #endif
     MdMcpServer *server = md_mcp_server_create(&scfg);
     MdMcpTool echo = { .name = "echo", .description = "echo text",
@@ -140,9 +195,10 @@ int main(int argc, char **argv) {
         md_mcp_server_register_tool(server, &notify) ||
         md_mcp_server_register_tool(server, &act) ||
 #ifdef MD_HAVE_SCREENSHOT
-        md_mcp_register_screenshot_tools(server, &tools) ||
-        md_mcp_register_media_cancel(server, MD_FEATURE_SCREENSHOT) ||
+        (!files_dir && (md_mcp_register_screenshot_tools(server, &tools) ||
+                        md_mcp_register_media_cancel(server, MD_FEATURE_SCREENSHOT))) ||
 #endif
+        (files_dir && host_files_register_tools(server, &files)) ||
         !(g_http = md_mcp_http_create(&hcfg)) ||
         md_mcp_server_set_write_fn(server, md_mcp_http_write, g_http)) {
         fprintf(stderr, "fixture: setup failed\n");
@@ -159,6 +215,13 @@ int main(int argc, char **argv) {
         if (!strcmp(buf, "wait-idle\n")) {
             if (!md_mcp_context_wait_idle(md_mcp_server_context(server), md_now_ms() + 5000)) abort();
             fprintf(stderr, "fixture: contextual workers idle\n");
+        } else if (files_dir && !strncmp(buf, "files-wait ", 11) && strlen(buf) == 11 + 32 + 1) {
+            buf[11 + 32] = 0;
+            for (int d = HOST_FILE_READ; d <= HOST_FILE_WRITE; ++d) {
+                HostFileResult r = host_files_test_wait(host_services_files(&files), NULL, d, buf + 11);
+                host_file_result_clear(&r);
+            }
+            fprintf(stderr, "fixture: files idle %s\n", buf + 11);
         }
     }
 
@@ -172,6 +235,11 @@ int main(int argc, char **argv) {
     md_mcp_http_destroy(g_http);
     host_mcp_acl_set_context(acl, NULL);
     md_mcp_server_destroy(server);
+    if (files_dir) {
+        host_services_destroy(&files);
+        close(lock.fd);
+        close(lock.dir_fd);
+    }
 #ifdef MD_HAVE_SCREENSHOT
     host_screenshot_service_destroy(service);
     host_capture_owner_destroy(owner);
