@@ -156,13 +156,15 @@ MdMcpCode host_screenshot_service_capture(HostScreenshotService *service,
 {
     HostCaptureOwner *owner = service->owner;
     HostCaptureFrame snapshot;
+    uint8_t *rgb;
     HostScreenshot image = {0};
     MdMcpCode code = MD_MCP_OK;
     *out = image;
     if (cancel && cancel(cancel_data)) return MD_MCP_CANCELLED;
-    switch (host_capture_owner_screenshot(owner, geometry, &snapshot)) {
+    switch (host_capture_owner_screenshot(owner, geometry, region, &snapshot, &rgb)) {
     case HOST_CAPTURE_SNAPSHOT_LOST: code = MD_MCP_SOURCE_LOST; break;
     case HOST_CAPTURE_SNAPSHOT_STALE: code = MD_MCP_STALE_GEOMETRY; break;
+    case HOST_CAPTURE_SNAPSHOT_INVALID: code = MD_MCP_INVALID_ARGS; break;
     case HOST_CAPTURE_SNAPSHOT_UNAVAILABLE: code = MD_MCP_UNAVAILABLE; break;
     case HOST_CAPTURE_SNAPSHOT_TOO_LARGE:
         image = (HostScreenshot){ .source_width = snapshot.frame.width,
@@ -172,7 +174,7 @@ MdMcpCode host_screenshot_service_capture(HostScreenshotService *service,
     case HOST_CAPTURE_SNAPSHOT_OK: {
         ScreenshotFence fence = { owner, snapshot.generation, cancel, cancel_data };
         HostScreenshotStatus status = host_screenshot_encode(&snapshot,
-            region, cancelled, &fence, &image);
+            region, rgb, cancelled, &fence, &image);
         switch (status) {
         case HOST_SCREENSHOT_OK: break;
         case HOST_SCREENSHOT_INVALID: code = MD_MCP_INVALID_ARGS; break;

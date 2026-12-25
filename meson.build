@@ -1424,7 +1424,7 @@ if dep_png.found()
   )
   test('checked crop and bounded screenshot PNG', test_screenshot)
   test_mcp_screenshot = executable('test_mcp_screenshot',
-    files('tests/test_mcp_screenshot.c') + screenshot_fixture_sources,
+    files('tests/test_mcp_screenshot.c', 'src/host/mcp_capture.c') + screenshot_fixture_sources,
     include_directories : [core_inc, include_directories('src/host')],
     c_args : ['-UMD_HAVE_PORTAL_INPUT'],
     dependencies : [dep_metadesk, dep_png])

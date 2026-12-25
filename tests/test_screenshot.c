@@ -101,7 +101,7 @@ static void test_snapshot(void) {
 
     const MdCaptureRegion region = {1,0,2,2};
     HostScreenshot result;
-    MD_CHECK(host_screenshot_encode(&snapshot, &region, NULL, NULL, &result)
+    MD_CHECK(host_screenshot_encode(&snapshot, &region, NULL, NULL, NULL, &result)
         == HOST_SCREENSHOT_OK);
     MD_CHECK(!snapshot.frame.data && result.png && result.png_size <= HOST_SCREENSHOT_PNG_MAX);
     MD_CHECK(result.source_width == 3 && result.source_height == 2);
@@ -122,7 +122,7 @@ static void test_snapshot(void) {
 
     MD_CHECK(host_capture_owner_snapshot(owner, view.generation, &snapshot));
     unsigned checks = 0;
-    MD_CHECK(host_screenshot_encode(&snapshot, NULL, cancel_during_write, &checks, &result)
+    MD_CHECK(host_screenshot_encode(&snapshot, NULL, NULL, cancel_during_write, &checks, &result)
         == HOST_SCREENSHOT_CANCELLED);
     MD_CHECK(checks == 3 && !result.png && !result.png_size && !snapshot.frame.data);
     host_capture_owner_destroy(owner);
@@ -139,7 +139,7 @@ static void test_caps(void) {
     MD_CHECK(md_capture_crop_checked(&snapshot.frame, &(MdCaptureRegion){8192,0,1,1}, &rgb)
         == MD_CAPTURE_CROP_OK);
     free(rgb);
-    MD_CHECK(host_screenshot_encode(&snapshot, NULL, NULL, NULL, &result)
+    MD_CHECK(host_screenshot_encode(&snapshot, NULL, NULL, NULL, NULL, &result)
         == HOST_SCREENSHOT_TOO_LARGE);
     MD_CHECK(result.source_width == 8193 && result.generation == 1 && !result.png);
 
@@ -162,7 +162,7 @@ static void test_caps(void) {
     }
     snapshot.frame = (MdFrame){ .width = 2048, .height = 1024, .stride = 2048 * 4,
                                 .data = noise, .data_size = bytes };
-    MD_CHECK(host_screenshot_encode(&snapshot, NULL, NULL, NULL, &result)
+    MD_CHECK(host_screenshot_encode(&snapshot, NULL, NULL, NULL, NULL, &result)
         == HOST_SCREENSHOT_TOO_LARGE);
     MD_CHECK(!result.png && !result.png_size && !snapshot.frame.data);
 }

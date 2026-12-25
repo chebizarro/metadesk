@@ -1,6 +1,7 @@
 #include "mcp_context_fixture.h"
 #include "md_mcp_fixture.h"
 #include "mcp_tools.h"
+#include "mcp_capture.h"
 #include "screenshot_service.h"
 
 #include <openssl/evp.h>
@@ -13,6 +14,7 @@
 
 typedef struct {
     HostCaptureOwner *owner;
+    HostMcpCapture pump;
     HostScreenshotService *service;
     HostServices services;
     MdHostAccess access;
@@ -48,9 +50,14 @@ static void fixture_init(Fixture *f, const char *source, bool enabled)
     atomic_init(&f->now, md_now_ms());
     atomic_init(&f->live, MD_FEATURE_SCREENSHOT);
     f->dispatcher = pthread_self();
-    f->owner = host_capture_owner_create_bounded(&(MdCaptureConfig){ .output = source });
-    HostCaptureFrame frame;
-    if (host_capture_owner_arm(f->owner, 0, &frame)) abort();
+    MdCaptureConfig cfg = { .output = source };
+    if (source && !strcmp(source, "over-pixels")) {
+        if (host_mcp_capture_arm(&f->pump, &f->owner, true, MD_FEATURE_SCREENSHOT, &cfg)) abort();
+    } else {
+        f->owner = host_capture_owner_create_bounded(&cfg);
+        HostCaptureFrame frame;
+        if (host_capture_owner_arm(f->owner, 0, &frame)) abort();
+    }
     static const MdCapabilityPolicy policy = {.enabled = MD_FEATURE_SCREENSHOT};
     if (md_host_access_init(&f->access) || !host_services_init(&f->services, &policy)) abort();
     f->services.capture = f->owner;
@@ -77,6 +84,7 @@ static void fixture_init(Fixture *f, const char *source, bool enabled)
 static void fixture_destroy(Fixture *f)
 {
     md_mcp_server_destroy(f->server);
+    host_mcp_capture_stop(&f->pump);
     host_services_destroy(&f->services);
     md_host_access_destroy(&f->access);
 }
@@ -169,7 +177,7 @@ static void idle(Fixture *f)
     if (!md_mcp_context_wait_idle(f->runtime, md_now_ms() + 3000)) abort();
 }
 
-static void pixel_check(cJSON *response)
+static void pixel_check(cJSON *response, int width, int height, int x, int y)
 {
     cJSON *meta = context_fixture_meta(response);
     MD_CHECK(context_meta_is(meta, "state", "ready"));
@@ -177,10 +185,10 @@ static void pixel_check(cJSON *response)
     MD_CHECK(context_meta_is(meta, "geometry", "1"));
     MD_CHECK(cJSON_IsString(cJSON_GetObjectItem(meta, "capture_ns")));
     MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(meta, "frame_seq")) == 17);
-    MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(meta, "width")) == 80);
-    MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(meta, "height")) == 80);
+    MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(meta, "width")) == width);
+    MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(meta, "height")) == height);
     const cJSON *rect = cJSON_GetObjectItem(meta, "region");
-    int expected[] = {3, 5, 2, 3};
+    int expected[] = {x, y, 2, 3};
     for (int i = 0; i < 4; ++i)
         MD_CHECK(cJSON_GetNumberValue(cJSON_GetArrayItem(rect, i)) == expected[i]);
     const cJSON *items = cJSON_GetObjectItem(cJSON_GetObjectItem(response, "result"), "content");
@@ -202,8 +210,8 @@ static void pixel_check(cJSON *response)
     png_image_free(&decoded);
     for (int i = 0; i < 6; ++i) {
         MD_CHECK(pixels[3*i] == 169);
-        MD_CHECK(pixels[3*i+1] == 5 + i/2);
-        MD_CHECK(pixels[3*i+2] == 3 + i%2);
+        MD_CHECK(pixels[3*i+1] == (uint8_t)(y + i/2));
+        MD_CHECK(pixels[3*i+2] == (uint8_t)(x + i%2));
     }
     cJSON_Delete(meta);
     cJSON_Delete(response);
@@ -245,9 +253,9 @@ static void test_adapter(void)
     idle(&f);
     expect(handle_call(&f, live_caller, GET, h), "code", "not_found");
     expect(handle_call(&f, live_caller, CANCEL, h), "code", "not_found");
-    pixel_check(handle_call(&f, stdio_caller, GET, h));
+    pixel_check(handle_call(&f, stdio_caller, GET, h), 80, 80, 3, 5);
     atomic_fetch_add(&f.now, 29999);
-    pixel_check(handle_call(&f, stdio_caller, GET, h));
+    pixel_check(handle_call(&f, stdio_caller, GET, h), 80, 80, 3, 5);
     atomic_fetch_add(&f.now, 1);
     expect(handle_call(&f, stdio_caller, GET, h), "code", "not_found");
     begin(&f, stdio_caller, "{}", h);
@@ -322,7 +330,7 @@ static void test_inflight(void)
     char h[33];
     begin(&f, live_caller, "{\"geometry\":\"1\",\"region\":[3,5,2,3]}", h);
     idle(&f);
-    pixel_check(handle_call(&f, live_caller, GET, h));
+    pixel_check(handle_call(&f, live_caller, GET, h), 80, 80, 3, 5);
     MdMcpReply queued = queue_get(&f, live_caller, h);
     MD_CHECK(queued.outcome.blob && md_mcp_reply_can_deliver(&queued));
     atomic_store(&f.live, 0);
@@ -366,6 +374,53 @@ static void test_size_limits(const char *source, unsigned width)
         expect(handle_call(&f, stdio_caller, GET, cropped[1]), "state", "ready");
         expect(handle_call(&f, stdio_caller, GET, cropped[2]), "state", "ready");
     }
+    fixture_destroy(&f);
+}
+
+typedef struct {
+    HostCaptureOwner *owner;
+    unsigned checks;
+} CropFence;
+
+static bool fence_before_encode(void *data)
+{
+    CropFence *fence = data;
+    if (++fence->checks == 2) host_capture_owner_fence(fence->owner);
+    return false;
+}
+
+static void test_native_oversized_crop(void)
+{
+    Fixture f;
+    fixture_init(&f, "over-pixels", true);
+    HostScreenshot image;
+    /* The viewer's full-source path uses this same service entry point. */
+    MD_CHECK(host_screenshot_service_capture(f.service, NULL, 0, NULL, NULL, &image)
+        == MD_MCP_TOO_LARGE);
+    MD_CHECK(image.source_width == 4097 && image.source_height == 4096);
+    MD_CHECK(image.generation == 1 && !image.png);
+
+    char h[33];
+    begin(&f, stdio_caller, "{\"geometry\":\"1\",\"region\":[4095,4093,2,3]}", h);
+    idle(&f);
+    pixel_check(handle_call(&f, stdio_caller, GET, h), 4097, 4096, 4095, 4093);
+
+    const char *args[] = {
+        "{\"geometry\":\"2\",\"region\":[4095,4093,2,3]}",
+        "{\"geometry\":\"1\",\"region\":[4095,4093,3,3]}",
+        "{\"geometry\":\"1\",\"region\":[0,0,4097,4096]}",
+    };
+    const char *codes[] = {"stale_geometry", "invalid_args", "too_large"};
+    for (size_t i = 0; i < sizeof(args) / sizeof(*args); ++i) {
+        begin(&f, stdio_caller, args[i], h);
+        idle(&f);
+        expect(handle_call(&f, stdio_caller, GET, h), "code", codes[i]);
+    }
+    CropFence fence = { .owner = f.owner };
+    MdCaptureRegion region = {4095, 4093, 2, 3};
+    MD_CHECK(host_screenshot_service_capture(f.service, &region, 1,
+        fence_before_encode, &fence, &image) == MD_MCP_SOURCE_LOST);
+    MD_CHECK(fence.checks == 2 && !image.png && !image.png_size);
     fixture_destroy(&f);
 }
 
@@ -419,5 +474,6 @@ int main(void)
     test_local_stop();
     test_size_limits("over-cap", 1360);
     test_size_limits("oversized", 8193);
+    test_native_oversized_crop();
     return md_test_report();
 }
