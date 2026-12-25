@@ -128,7 +128,7 @@ static bool host_clipboard_receive(HostCtx *ctx, const MdFeatureFrame *f, MdFeat
         if (!write && host_clipboard_json_string(json, "op", "clipboard_watch")) {
             if (ctx->clipboard_files.watch || cJSON_GetArraySize(json) != 1) goto invalid;
             ctx->clipboard_files.watch = op->id;
-            ctx->clipboard_files.seen = false;
+            ctx->clipboard_files.resample = true;
             op->opened = true;
             ctx->clipboard_files.watch_pending = true;
             return true;
@@ -187,7 +187,9 @@ static bool host_clipboard_receive(HostCtx *ctx, const MdFeatureFrame *f, MdFeat
         for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i)
             if (ctx->file_ops[i].clipboard && ctx->feature_ops.active[i].feature == MD_WIRE_FILES_WRITE)
                 goto invalid;
-        MdMcpCode code = host_clipboard_commit(files, &owner);
+        uint64_t revision;
+        MdMcpCode code = ctx->clipboard_files.seen && md_clipboard_revision(ctx->clipboard, &revision) &&
+            revision == ctx->clipboard_files.revision ? host_clipboard_commit(files, &owner) : MD_MCP_CANCELLED;
         if (code) host_file_terminal(ctx, op, code, NULL);
         else ctx->clipboard_files.committing = true;
         return true;
@@ -213,7 +215,8 @@ static void host_clipboard_sample(HostCtx *ctx) {
     uint64_t revision;
     if (!host_policy_permit(ctx, MD_CAP_CLIPBOARD) ||
         !md_clipboard_revision(ctx->clipboard, &revision) ||
-        (ctx->clipboard_files.seen && ctx->clipboard_files.revision == revision)) return;
+        (ctx->clipboard_files.seen && ctx->clipboard_files.revision == revision &&
+         !ctx->clipboard_files.resample)) return;
     MdClipboardFiles files;
     MdClipboardFilesResult result = md_clipboard_read_files(ctx->clipboard, &files);
     uint64_t after;
@@ -221,7 +224,8 @@ static void host_clipboard_sample(HostCtx *ctx) {
         md_clipboard_files_clear(&files);
         return;
     }
-    bool first = !ctx->clipboard_files.seen;
+    bool changed = ctx->clipboard_files.seen && ctx->clipboard_files.revision != revision;
+    ctx->clipboard_files.resample = false;
     ctx->clipboard_files.seen = true;
     ctx->clipboard_files.revision = revision;
     if (result == MD_CLIPBOARD_FILES_OK && md_clipboard_files_echo(ctx->clipboard, &files)) {
@@ -229,7 +233,7 @@ static void host_clipboard_sample(HostCtx *ctx) {
         result = MD_CLIPBOARD_FILES_EMPTY;
     }
     MdFeatureOperation *upload = host_clipboard_op(ctx, ctx->clipboard_files.upload);
-    if (!first && upload) host_file_terminal(ctx, upload, MD_MCP_CANCELLED, NULL);
+    if (changed && upload) host_file_terminal(ctx, upload, MD_MCP_CANCELLED, NULL);
     bool had_offer = ctx->clipboard_files.pinning || ctx->clipboard_files.offer[0] ||
         ctx->clipboard_files.pending.count;
     if (had_offer) {
@@ -392,7 +396,9 @@ static void host_clipboard_pump(HostCtx *ctx) {
             host_clipboard_state(ctx, upload, body, MD_SEND_TERMINAL);
         } else if (r.state == HOST_CLIPBOARD_COMPLETE) {
             MdClipboardFiles paths;
+            uint64_t revision;
             bool ok = host_clipboard_gate(ctx, MD_CLIPBOARD_RECEIVE) &&
+                md_clipboard_revision(ctx->clipboard, &revision) && revision == ctx->clipboard_files.revision &&
                 host_clipboard_paths(files, &owner, &paths);
             if (ok) {
                 ok = md_clipboard_write_files(ctx->clipboard, &paths) == MD_CLIPBOARD_FILES_OK;

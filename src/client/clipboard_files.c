@@ -525,7 +525,9 @@ static bool entry_receive(ClientClipboardFiles *c, Batch *b, bool write, MdClipb
         ++b->index;
         b->deadline = md_feature_stall_deadline(f->feature, now);
         if (!write && b->index == b->count) {
-            if (b->transferred != b->bytes ||
+            uint64_t revision;
+            if (b->transferred != b->bytes || !c->seen ||
+                !md_clipboard_revision(clipboard, &revision) || revision != c->revision ||
                 md_clipboard_write_files(clipboard, &c->paths) != MD_CLIPBOARD_FILES_OK) goto fail;
             if (!md_clipboard_file_direction(clipboard, MD_CLIPBOARD_SEND))
                 md_clipboard_revision(clipboard, &c->revision);

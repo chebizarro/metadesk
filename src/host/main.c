@@ -158,7 +158,7 @@ typedef struct {
     struct {
         uint64_t watch, upload, revision, used_indices, upload_bytes;
         size_t read_done, upload_count;
-        bool seen, pinning, committing, watch_pending, upload_start;
+        bool seen, pinning, committing, watch_pending, upload_start, resample;
         MdClipboardFiles pending;
         char offer[33], upload_offer[33];
         const char *notice;
