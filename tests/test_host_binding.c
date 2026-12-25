@@ -2963,12 +2963,7 @@ done:
 }
 #endif
 
-#ifndef _WIN32
-#include "mcp_stdio.h"
-#include <ctype.h>
-#include <dirent.h>
-#include <sys/file.h>
-#include <sys/stat.h>
+#include "file_loopback_fixture.inc"
 
 HostFileResult host_files_test_wait(HostFiles *, const HostOperationOwner *, HostFileDirection, const char *);
 
@@ -2982,6 +2977,10 @@ static void send_file_frame(Pair p, HostCtx *ctx, MdFeatureFrame f) {
     handle_client_packet(ctx, &hdr, payload);
     free(payload);
 }
+
+#ifndef _WIN32
+#include "mcp_stdio.h"
+#include <ctype.h>
 
 static MdFeatureFrame get_file_frame(Pair p, uint8_t **payload, unsigned *lanes) {
     for (;;) {
@@ -4060,10 +4059,8 @@ static void test_slow_peer(uint16_t port, const char *pin, const char *token) {
     md_stream_destroy(p.peer);
 }
 
-#ifndef _WIN32
 #include "clipboard_files_loopback.inc"
 #include "viewer_files_loopback.inc"
-#endif
 
 int main(int argc, char **argv) {
 #ifndef _WIN32
@@ -4137,7 +4134,6 @@ int main(int argc, char **argv) {
         test_relay_history(argv[2]);
         return md_test_report();
     }
-#ifndef _WIN32
     if (argc == 2 && !strcmp(argv[1], "--clipboard-files")) {
         test_clipboard_files_loopback();
         return md_test_report();
@@ -4146,7 +4142,6 @@ int main(int argc, char **argv) {
         test_viewer_files_loopback();
         return md_test_report();
     }
-#endif
     test_host_service_owners();
     test_mcp_capture_failure_keeps_a11y();
     test_quality_admission_deadline();

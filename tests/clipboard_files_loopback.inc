@@ -132,45 +132,36 @@ static void fake_local_copy(FakeClipboard *c, const char *first, const char *sec
     ++c->revision;
 }
 static void clipboard_fixture_file(const char *path, const char *body) {
-    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
-    if (fd < 0 || write(fd, body, strlen(body)) != (ssize_t)strlen(body) || close(fd)) abort();
+    fx_write(path, body, strlen(body));
 }
 static void clipboard_assert_file(const char *path, const char *body) {
-    char data[80];
-    int fd = open(path, O_RDONLY);
-    MD_CHECK(fd >= 0);
-    if (fd >= 0) {
-        ssize_t length = read(fd, data, sizeof(data));
-        MD_CHECK(length == (ssize_t)strlen(body) && !memcmp(data, body, strlen(body)));
-        close(fd);
-    }
+    MD_CHECK(fx_same(path, body, strlen(body)));
 }
 
 static void test_clipboard_files_loopback(void) {
-    char cwd[MD_POLICY_PATH_MAX], dir[MD_POLICY_PATH_MAX], a_path[MD_POLICY_PATH_MAX];
-    char b_path[MD_POLICY_PATH_MAX], upload[MD_POLICY_PATH_MAX], dropped[MD_POLICY_PATH_MAX], lock_path[MD_POLICY_PATH_MAX];
+    char dir[MD_POLICY_PATH_MAX], a_path[MD_POLICY_PATH_MAX];
+    char b_path[MD_POLICY_PATH_MAX], upload[MD_POLICY_PATH_MAX], dropped[MD_POLICY_PATH_MAX];
     char revoke_path[MD_POLICY_PATH_MAX], revoke_final[MD_POLICY_PATH_MAX];
-    if (!getcwd(cwd, sizeof(cwd))) abort();
-    snprintf(dir, sizeof(dir), "%s/clipboard-loop.XXXXXX", cwd);
-    if (!mkdtemp(dir)) abort();
-    snprintf(a_path, sizeof(a_path), "%s/a.txt", dir);
-    snprintf(b_path, sizeof(b_path), "%s/b.txt", dir);
-    snprintf(upload, sizeof(upload), "%s/up.txt", dir);
-    snprintf(dropped, sizeof(dropped), "%s/drop/up.txt", dir);
-    snprintf(lock_path, sizeof(lock_path), "%s/instance.lock", dir);
+    fx_tempdir(dir, "clipboard-loop");
+    fx_join(a_path, dir, "a.txt");
+    fx_join(b_path, dir, "b.txt");
+    fx_join(upload, dir, "up.txt");
+    fx_join(dropped, dir, "drop/up.txt");
     clipboard_fixture_file(a_path, "host alpha");
     clipboard_fixture_file(b_path, "");
     clipboard_fixture_file(upload, "viewer upload");
-    snprintf(revoke_path, sizeof(revoke_path), "%s/revoke.txt", dir);
-    snprintf(revoke_final, sizeof(revoke_final), "%s/drop/revoke.txt", dir);
+    fx_join(revoke_path, dir, "revoke.txt");
+    fx_join(revoke_final, dir, "drop/revoke.txt");
+    /* Clipboard file lists carry native paths (CF_HDROP: C:\...). */
+    fx_native(a_path); fx_native(b_path); fx_native(upload); fx_native(dropped);
+    fx_native(revoke_path); fx_native(revoke_final);
     clipboard_fixture_file(revoke_path, "do not publish");
     MdCapabilityPolicy policy = {.enabled = MD_FEATURE_FILES_READ | MD_FEATURE_FILES_WRITE,
         .write_count = 1, .write_roots = {{.id = "drop"}}};
-    snprintf(policy.write_roots[0].path, MD_POLICY_PATH_MAX, "%s/drop", dir);
-    if (mkdir(policy.write_roots[0].path, 0700)) abort();
-    HostInstanceLock lock = {.dir_fd = open(dir, O_RDONLY|O_DIRECTORY),
-        .fd = open(lock_path, O_CREAT|O_EXCL|O_RDWR, 0600)};
-    if (lock.fd < 0 || lock.dir_fd < 0 || flock(lock.fd, LOCK_EX | LOCK_NB)) abort();
+    fx_join(policy.write_roots[0].path, dir, "drop");
+    fx_mkdir(policy.write_roots[0].path);
+    HostInstanceLock lock;
+    fx_lock(&lock, dir);
     HostServices services;
     if (!host_services_init(&services, &policy)) abort();
     host_services_start_files(&services, &lock);
@@ -212,10 +203,9 @@ static void test_clipboard_files_loopback(void) {
     clipboard_assert_file(peer_clip.files.paths[1], "");
     char *spool_file = strdup(peer_clip.files.paths[0]);
     char *spool_dir = strdup(spool_file);
-    *strrchr(spool_dir, '/') = 0;
-    *strrchr(spool_dir, '/') = 0;
-    struct stat st;
-    MD_CHECK(!stat(spool_dir, &st) && (st.st_mode & 0777) == 0700);
+    *strrchr(spool_dir, FX_SPOOL_SEP) = 0;
+    *strrchr(spool_dir, FX_SPOOL_SEP) = 0;
+    MD_CHECK(fx_private_dir(spool_dir));
 
     fake_local_copy(&peer_clip, upload, NULL);
     for (int i = 0; i < 32 && !host_clip.writes; ++i) clipboard_loop_step(&loop);
@@ -282,8 +272,8 @@ static void test_clipboard_files_loopback(void) {
     pthread_mutex_destroy(&host.client_mu);
     destroy_pair(p);
     host_services_destroy(&services);
-    close(lock.fd); close(lock.dir_fd);
-    unlink(dropped); unlink(revoke_path); unlink(upload); unlink(a_path); unlink(b_path); unlink(lock_path);
+    fx_unlock(&lock, dir);
+    unlink(dropped); unlink(revoke_path); unlink(upload); unlink(a_path); unlink(b_path);
     MD_CHECK(!rmdir(policy.write_roots[0].path));
     MD_CHECK(!rmdir(dir));
 }

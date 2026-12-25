@@ -125,7 +125,7 @@ static void vf_drop(ViewerFileLoop *l, const char *path, int64_t size_override) 
     VfSource *s = malloc(sizeof(*s));
     if (!s) abort();
     s->loop = l;
-    s->fd = open(path, O_RDONLY);
+    s->fd = open(path, O_RDONLY | FX_BINARY);
     struct stat st;
     if (s->fd < 0 || fstat(s->fd, &st)) abort();
     MdViewerFileSource source = {s, vf_read, vf_close};
@@ -194,21 +194,10 @@ static size_t vf_entries(const char *path) {
     closedir(d);
     return n;
 }
-static bool vf_same(const char *path, const uint8_t *want, size_t len) {
-    uint8_t *got = malloc(len + 1);
-    int fd = open(path, O_RDONLY);
-    bool same = got && fd >= 0 && read(fd, got, len + 1) == (ssize_t)len && !memcmp(got, want, len);
-    if (fd >= 0) close(fd);
-    free(got);
-    return same;
-}
-static void vf_write(const char *path, const uint8_t *data, size_t len) {
-    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
-    if (fd < 0 || write(fd, data, len) != (ssize_t)len || close(fd)) abort();
-}
 static void vf_choose(ViewerFileLoop *l, MdFileResult result, const char *path) {
     l->pick_result = result;
     snprintf(l->pick_path, sizeof(l->pick_path), "%s", path ? path : "");
+    fx_native(l->pick_path); /* as the platform Save As dialog returns it */
     l->pick_done = true;
 }
 static void vf_status(ViewerFileLoop *l, const char *want) {
@@ -216,38 +205,33 @@ static void vf_status(ViewerFileLoop *l, const char *want) {
     if (!l->file.status || strcmp(l->file.status, want))
         fprintf(stderr, "viewer files: status \"%s\", want \"%s\"\n", l->file.status ? l->file.status : "", want);
 }
-static void vf_join(char out[MD_POLICY_PATH_MAX], const char *dir, const char *leaf) {
-    if (snprintf(out, MD_POLICY_PATH_MAX, "%s/%s", dir, leaf) >= MD_POLICY_PATH_MAX) abort();
-}
 static void vf_reset_bucket(ViewerFileLoop *l) {
     md_feature_file_bucket_init(&l->host->writer.files, md_monotonic_ns());
 }
 
 static void test_viewer_files_loopback(void) {
-    char cwd[MD_POLICY_PATH_MAX], dir[MD_POLICY_PATH_MAX], path[MD_POLICY_PATH_MAX];
+    char dir[MD_POLICY_PATH_MAX], path[MD_POLICY_PATH_MAX];
     char local[MD_POLICY_PATH_MAX], drop[MD_POLICY_PATH_MAX], saved[MD_POLICY_PATH_MAX];
     char upload[MD_POLICY_PATH_MAX], handle[33];
-    if (!getcwd(cwd, sizeof(cwd))) abort();
-    vf_join(dir, cwd, "viewer-files.XXXXXX");
-    if (!mkdtemp(dir)) abort();
+    fx_tempdir(dir, "viewer-files");
     MdCapabilityPolicy policy = {.enabled = MD_FEATURE_FILES_READ | MD_FEATURE_FILES_WRITE,
         .read_count = 1, .write_count = 1, .read_roots = {{.id = "export"}}, .write_roots = {{.id = "drop"}}};
-    vf_join(policy.read_roots[0].path, dir, "export");
-    vf_join(policy.write_roots[0].path, dir, "drop");
+    fx_join(policy.read_roots[0].path, dir, "export");
+    fx_join(policy.write_roots[0].path, dir, "drop");
     memcpy(drop, policy.write_roots[0].path, sizeof(drop));
-    vf_join(local, dir, "local");
-    if (mkdir(policy.read_roots[0].path, 0700) || mkdir(drop, 0700) || mkdir(local, 0700)) abort();
+    fx_join(local, dir, "local");
+    fx_mkdir(policy.read_roots[0].path);
+    fx_mkdir(drop);
+    fx_mkdir(local);
     uint8_t *original = malloc(VF_BYTES);
     if (!original) abort();
     for (size_t i = 0; i < VF_BYTES; ++i) original[i] = (uint8_t)(i * 131u + (i >> 8));
-    vf_join(path, dir, "export/report.bin");
-    vf_write(path, original, VF_BYTES);
-    vf_join(upload, local, "upload.bin");
-    vf_write(upload, original, VF_BYTES);
-    vf_join(path, dir, "instance.lock");
-    HostInstanceLock lock = {.dir_fd = open(dir, O_RDONLY | O_DIRECTORY),
-        .fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600)};
-    if (lock.fd < 0 || lock.dir_fd < 0 || flock(lock.fd, LOCK_EX | LOCK_NB)) abort();
+    fx_join(path, dir, "export/report.bin");
+    fx_write(path, original, VF_BYTES);
+    fx_join(upload, local, "upload.bin");
+    fx_write(upload, original, VF_BYTES);
+    HostInstanceLock lock;
+    fx_lock(&lock, dir);
     HostServices services;
     if (!host_services_init(&services, &policy)) abort();
     host_services_start_files(&services, &lock);
@@ -293,8 +277,8 @@ static void test_viewer_files_loopback(void) {
     MD_CHECK(l->starts == 2 && md_viewer_file_busy(&l->file));
     vf_run(l, 0);
     vf_status(l, "File sent and verified");
-    vf_join(path, drop, "sent.bin");
-    MD_CHECK(vf_same(path, original, VF_BYTES) && vf_entries(drop) == 1 && l->closes == 4);
+    fx_join(path, drop, "sent.bin");
+    MD_CHECK(fx_same(path, original, VF_BYTES) && vf_entries(drop) == 1 && l->closes == 4);
     MD_CHECK(vf_host_idle(l));
 
     /* Receive: the Save As picker opens first; cancelling it sends nothing. */
@@ -322,14 +306,14 @@ static void test_viewer_files_loopback(void) {
 
     /* Download into the chosen destination: staged, verified, no-replace publish. */
     vf_reset_bucket(l);
-    vf_join(saved, local, "saved.bin");
+    fx_join(saved, local, "saved.bin");
     md_viewer_file_receive(&l->file, "export", "report.bin", l->grants);
     vf_choose(l, MD_FILE_OK, saved);
     vf_step(l);
     MD_CHECK(l->sent > sent && !l->pick_open && access(saved, F_OK) == -1);
     vf_run(l, 0);
     vf_status(l, "File saved");
-    MD_CHECK(vf_same(saved, original, VF_BYTES) && vf_entries(local) == 2 && vf_host_idle(l));
+    MD_CHECK(fx_same(saved, original, VF_BYTES) && vf_entries(local) == 2 && vf_host_idle(l));
 
     /* An existing destination is never replaced; it is reported after verification. */
     vf_reset_bucket(l);
@@ -337,11 +321,11 @@ static void test_viewer_files_loopback(void) {
     vf_choose(l, MD_FILE_OK, upload);
     vf_run(l, 0);
     vf_status(l, "File already exists; choose a new name");
-    MD_CHECK(vf_same(upload, original, VF_BYTES) && vf_entries(local) == 2);
+    MD_CHECK(fx_same(upload, original, VF_BYTES) && vf_entries(local) == 2);
 
     /* Receipt mismatch: download discards its stage; upload reports failure. */
     vf_reset_bucket(l);
-    vf_join(saved, local, "tampered.bin");
+    fx_join(saved, local, "tampered.bin");
     md_viewer_file_receive(&l->file, "export", "report.bin", l->grants);
     vf_choose(l, MD_FILE_OK, saved);
     l->tamper = true;
@@ -356,7 +340,7 @@ static void test_viewer_files_loopback(void) {
     vf_run(l, 0);
     vf_status(l, "File transfer failed validation or local I/O");
     MD_CHECK(!l->tamper);
-    vf_join(path, drop, "tampered.bin");
+    fx_join(path, drop, "tampered.bin");
     MD_CHECK(!unlink(path));
     for (int i = 0; i < 2; ++i) vf_step(l); /* the CANCEL after completion is dropped by the host */
     MD_CHECK(vf_host_idle(l));
@@ -370,12 +354,12 @@ static void test_viewer_files_loopback(void) {
     vf_handle(l, handle);
     md_viewer_file_clear(&l->file, "File transfer cancelled", true);
     vf_settle(l, HOST_FILE_WRITE, handle);
-    vf_join(path, drop, "cancel.bin");
+    fx_join(path, drop, "cancel.bin");
     MD_CHECK(access(path, F_OK) == -1 && vf_entries(drop) == 1 && vf_host_idle(l));
 
     /* Cancel mid-download: nothing is written at the chosen destination. */
     vf_reset_bucket(l);
-    vf_join(saved, local, "cancelled.bin");
+    fx_join(saved, local, "cancelled.bin");
     md_viewer_file_receive(&l->file, "export", "report.bin", l->grants);
     vf_choose(l, MD_FILE_OK, saved);
     vf_step(l);
@@ -399,13 +383,13 @@ static void test_viewer_files_loopback(void) {
     vf_status(l, "File grant removed");
     host_file_pump(&host);
     vf_settle(l, HOST_FILE_WRITE, handle);
-    vf_join(path, drop, "revoked.bin");
+    fx_join(path, drop, "revoked.bin");
     MD_CHECK(access(path, F_OK) == -1 && vf_entries(drop) == 1 && vf_host_idle(l));
     session.features = l->grants = l->bound;
 
     /* Disconnect mid-download: viewer and host teardown leave nothing behind. */
     vf_reset_bucket(l);
-    vf_join(saved, local, "disconnected.bin");
+    fx_join(saved, local, "disconnected.bin");
     md_viewer_file_receive(&l->file, "export", "report.bin", l->grants);
     vf_choose(l, MD_FILE_OK, saved);
     vf_step(l);
@@ -456,11 +440,10 @@ static void test_viewer_files_loopback(void) {
     pthread_mutex_destroy(&host.client_mu);
     destroy_pair(p);
     host_services_destroy(&services);
-    close(lock.fd); close(lock.dir_fd);
-    vf_join(path, drop, "sent.bin"); unlink(path);
-    vf_join(path, local, "saved.bin"); unlink(path);
-    vf_join(path, dir, "export/report.bin"); unlink(path);
-    vf_join(path, dir, "instance.lock"); unlink(path);
+    fx_unlock(&lock, dir);
+    fx_join(path, drop, "sent.bin"); unlink(path);
+    fx_join(path, local, "saved.bin"); unlink(path);
+    fx_join(path, dir, "export/report.bin"); unlink(path);
     unlink(upload);
     MD_CHECK(!rmdir(drop) && !rmdir(local) && !rmdir(policy.read_roots[0].path) && !rmdir(dir));
     free(original);
