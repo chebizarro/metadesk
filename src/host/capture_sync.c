@@ -127,17 +127,15 @@ static bool sync_encoder(HostCaptureSync *s, uint32_t w, uint32_t h) {
     return true;
 }
 
-bool host_capture_sync_frame(HostCaptureSync *s, const MdCaptureCtx *cap,
+bool host_capture_sync_frame(HostCaptureSync *s, const MdCaptureRect *output_rect,
                              const MdFrame *frame) {
     if (!s || !frame ||
         frame->width < MD_INPUT_MIN_SCREEN_DIMENSION ||
         frame->height < MD_INPUT_MIN_SCREEN_DIMENSION)
         return false;
 
-    /* A backend republishes its rectangle on (re)start; none is all zero. */
     MdCaptureRect rect = {0};
-    if (md_capture_get_output_rect(cap, &rect) != 0)
-        memset(&rect, 0, sizeof(rect));
+    if (output_rect && output_rect->width) rect = *output_rect;
     /* A failed size is retried once the geometry changes again. A frame the
      * input cannot follow would go out tagged with the old geometry. */
     const int changed = sync_input(s, frame->width, frame->height, &rect);

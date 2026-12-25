@@ -949,7 +949,7 @@ if host_os == 'windows'
 endif
 host_sources = files('src/core/encode_openh264_fetch.c', 'src/host/main.c', 'src/host/capture_cli.c', 'src/host/account_cli.c',
   'src/host/mcp_nostr_acl.c', 'src/host/mcp_proxy.c',
-  'src/host/capture_sync.c', 'src/host/lifecycle.c')
+  'src/host/capture_sync.c', 'src/host/capture_owner.c', 'src/host/lifecycle.c')
 host_includes = [core_inc]
 host_c_args = []
 
@@ -1269,6 +1269,16 @@ test_capture_sync = executable('test_capture_sync',
   dependencies : [dep_metadesk],
 )
 test('capture geometry sync', test_capture_sync, timeout : 60)
+
+# Exercise the real HAL wrappers with a deterministic, non-desktop backend.
+test_capture_owner = executable('test_capture_owner',
+  files('tests/test_capture_owner.c', 'src/host/capture_owner.c',
+        'src/core/capture.c', 'src/core/md_time.c'),
+  include_directories : [core_inc, include_directories('src/host')],
+  c_args : ['-UMD_HAVE_PORTAL_INPUT'],
+  dependencies : [dep_threads],
+)
+test('capture owner generations and idle cache', test_capture_owner)
 
 test_stream = executable('test_stream',
   files('tests/test_stream.c'),

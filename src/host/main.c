@@ -13,7 +13,7 @@
  *   6. Clean shutdown on SIGINT/SIGTERM
  */
 #include "md_host_version.h"
-#include "capture.h"
+#include "capture_owner.h"
 #ifdef MD_HAVE_PORTAL_INPUT
 #include "portal_session.h"
 #endif
@@ -185,8 +185,6 @@ typedef struct {
     atomic_bool   capture_failed; /* capture worker -> admission/stream loop */
     atomic_bool   capture_stopping;
     atomic_bool   initial_frame_requested;
-    MdFrame       cached_frame;   /* owned CPU snapshot; capture-thread only */
-    size_t        cached_capacity;
     GoChannel      *session_req_ch;       /* signaled on session request */
 } HostCtx;
 
@@ -666,44 +664,6 @@ static void host_apply_fallback_dimensions(uint32_t *width, uint32_t *height,
             reason ? reason : "actual capture/display size unavailable");
 }
 
-/* Keep one owned snapshot, not a borrowed portal buffer: a static desktop
- * need not produce damage just because another client has bound. */
-static bool host_cache_frame(HostCtx *ctx, const MdFrame *frame) {
-    if (frame->buf_type != MD_BUF_CPU || !frame->data || !frame->data_size)
-        return false;
-    uint8_t *data = ctx->cached_frame.data;
-    if (frame->data_size > ctx->cached_capacity) {
-        data = realloc(data, frame->data_size);
-        if (!data) return false;
-        ctx->cached_capacity = frame->data_size;
-    }
-    memcpy(data, frame->data, frame->data_size);
-    ctx->cached_frame = *frame;
-    ctx->cached_frame.data = data;
-    ctx->cached_frame.dmabuf_fd = -1;
-    ctx->cached_frame.gpu_handle = NULL;
-    return true;
-}
-
-static int host_start_capture(MdCaptureCtx *capture,
-                               uint32_t *width, uint32_t *height, HostCtx *ctx) {
-    if (!capture || !width || !height || !ctx) return MD_CAPTURE_ERROR;
-    int start_status = md_capture_start(capture);
-    if (start_status != 0) return start_status;
-    MdFrame frame;
-    int frame_status = md_capture_get_frame(capture, &frame,
-                                            HOST_CAPTURE_FIRST_FRAME_WAIT_MS);
-    if (frame_status != 0) return frame_status;
-    bool valid = host_dimensions_are_valid(frame.width, frame.height) &&
-                 host_cache_frame(ctx, &frame);
-    if (valid) {
-        *width = frame.width;
-        *height = frame.height;
-    }
-    md_capture_release_frame(capture, &frame);
-    return valid ? 0 : MD_CAPTURE_ERROR;
-}
-
 static const char *host_capture_start_rejection(int status) {
     switch (status) {
     case MD_CAPTURE_CONSENT_TIMEOUT: return "consent_timeout";
@@ -717,9 +677,9 @@ static const char *host_capture_start_rejection(int status) {
 /* ── Capture thread: pull frames and encode ──────────────────── */
 
 typedef struct {
-    HostCtx      *host;
-    MdCaptureCtx *capture;
-    char *owned_output;
+    HostCtx          *host;
+    HostCaptureOwner *owner;
+    MdEncoder        *encoder;
 } CaptureThread;
 
 static void host_quality_failed(HostCtx *ctx,const MdQuality *q,uint64_t revision,uint32_t epoch) {
@@ -748,8 +708,10 @@ static void host_quality_failed(HostCtx *ctx,const MdQuality *q,uint64_t revisio
     if (current && ctx->quality_pending) { ctx->quality_pending=false; pthread_cond_broadcast(&ctx->capture_control_cv); }
     pthread_mutex_unlock(&ctx->client_mu);
 }
-static void host_encode_frame(HostCtx *ctx, MdCaptureCtx *cap,
-                               const MdFrame *frame, bool has_client, bool force) {
+static void host_encode_frame(CaptureThread *ct, const HostCaptureFrame *captured,
+                              bool has_client, bool force) {
+    HostCtx *ctx = ct->host;
+    const MdFrame *frame = &captured->frame;
     pthread_mutex_lock(&ctx->client_mu);
     ctx->native_width=frame->width; ctx->native_height=frame->height;
     uint32_t epoch=ctx->control_epoch;
@@ -761,7 +723,7 @@ static void host_encode_frame(HostCtx *ctx, MdCaptureCtx *cap,
         host_quality_failed(ctx,&q,revision,epoch); return;
     }
     if (epoch!=ctx->applied_quality_epoch || revision!=ctx->applied_quality_revision || memcmp(&q, &ctx->applied_quality, sizeof(q))) {
-        if (md_encoder_set_quality(ctx->sync.encoder,scaled.width&~1u,scaled.height&~1u,q.fps,q.bitrate)) {
+        if (md_encoder_set_quality(ct->encoder,scaled.width&~1u,scaled.height&~1u,q.fps,q.bitrate)) {
             host_quality_failed(ctx,&q,revision,epoch); return;
         }
         atomic_store(&ctx->sync.bitrate_req, 0);
@@ -782,7 +744,7 @@ static void host_encode_frame(HostCtx *ctx, MdCaptureCtx *cap,
         if (force) atomic_store(&ctx->initial_frame_requested,true);
         return;
     }
-    if (!host_capture_sync_frame(&ctx->sync, cap, &scaled)) {
+    if (!host_capture_sync_frame(&ctx->sync, &captured->rect, &scaled)) {
         fprintf(stderr,"host: captured geometry cannot be encoded/mapped safely\n");
         atomic_store(&ctx->capture_failed,true); return;
     }
@@ -801,7 +763,7 @@ static void host_encode_frame(HostCtx *ctx, MdCaptureCtx *cap,
             q.max_width, q.max_height, q.bitrate, q.fps, frame->width, frame->height);
     }
     pthread_mutex_unlock(&ctx->client_mu);
-    int ret = md_encoder_submit_tagged(ctx->sync.encoder, frame->data,
+    int ret = md_encoder_submit_tagged(ct->encoder, frame->data,
         /* Native sequence gaps are not codec time: FPS follows paced submits.
          * The opaque tag still identifies this captured frame's geometry. */
         frame->stride, capture_fmt_to_enc(frame->format), -1,
@@ -833,16 +795,17 @@ static void host_switch_output(CaptureThread *ct) {
     strcpy(id,ctx->desired_output); epoch=ctx->control_epoch; revision=ctx->output_revision;
     quality = ctx->quality;
     pthread_mutex_unlock(&ctx->client_mu);
-    char *owned=strdup(id); MdCaptureConfig cfg=ct->capture->config; cfg.output=owned;
-    MdCaptureCtx *next=owned ? md_capture_create(&cfg) : NULL;
-    HostCtx staging={0}; uint32_t w=0,h=0;
-    bool ok=next && !host_start_capture(next,&w,&h,&staging);
+    HostCaptureOwner *next = host_capture_owner_create_for_output(ct->owner, id);
+    HostCaptureFrame first;
+    bool ok = !host_capture_owner_arm(next, HOST_CAPTURE_FIRST_FRAME_WAIT_MS, &first);
+    uint8_t *staging_pixels = NULL;
+    size_t staging_capacity = 0;
     MdFrame scaled;
-    if (ok && md_quality_scale(&quality,&staging.cached_frame,&scaled,
-                                &staging.quality_pixels,&staging.quality_capacity)) ok=false;
+    if (ok && md_quality_scale(&quality, &first.frame, &scaled,
+                                &staging_pixels, &staging_capacity)) ok=false;
     if (ok) {
-        uint32_t bitrate = md_encoder_get_bitrate(ctx->sync.encoder);
-        ok = !md_encoder_set_quality(ctx->sync.encoder, scaled.width&~1u, scaled.height&~1u,
+        uint32_t bitrate = md_encoder_get_bitrate(ct->encoder);
+        ok = !md_encoder_set_quality(ct->encoder, scaled.width&~1u, scaled.height&~1u,
                                      quality.fps, bitrate < quality.bitrate ? bitrate : quality.bitrate);
     }
     pthread_mutex_lock(&ctx->client_mu);
@@ -853,10 +816,7 @@ static void host_switch_output(CaptureThread *ct) {
     if (ok && (!current || memcmp(&quality, &ctx->quality, sizeof(quality))))
         ctx->applied_quality_revision = UINT64_MAX;
     if (ok && current) {
-        MdCaptureCtx *old=ct->capture; ct->capture=next; next=old;
-        char *old_id=ct->owned_output; ct->owned_output=owned; owned=old_id;
-        free(ctx->cached_frame.data); ctx->cached_frame=staging.cached_frame;
-        ctx->cached_capacity=staging.cached_capacity; staging.cached_frame.data=NULL;
+        host_capture_owner_swap_source(ct->owner, next);
         strcpy(ctx->outputs.selected,id);
         /* New source identity matters even for identical rects and sizes. */
         host_capture_sync_reset_output(&ctx->sync);
@@ -877,12 +837,13 @@ static void host_switch_output(CaptureThread *ct) {
         pthread_cond_broadcast(&ctx->capture_control_cv);
     }
     pthread_mutex_unlock(&ctx->client_mu);
-    free(staging.quality_pixels); free(staging.cached_frame.data); if (next) md_capture_destroy(next); free(owned);
+    free(staging_pixels);
+    host_capture_owner_destroy(next);
 }
 static void *capture_thread_func(void *arg) {
     CaptureThread *ct  = arg;
     HostCtx       *ctx = ct->host;
-    MdCaptureCtx  *cap = ct->capture;
+    HostCaptureOwner *owner = ct->owner;
 
     /* A restored or damage-driven stream can be paused but healthy. Keep
      * pulling frames; only MD_CAPTURE_ERROR arms the recovery watchdog. */
@@ -891,22 +852,19 @@ static void *capture_thread_func(void *arg) {
     while (!atomic_load(&ctx->capture_stopping) &&
            !atomic_load(&ctx->capture_failed)) {
         host_switch_output(ct);
-        cap=ct->capture;
         pthread_mutex_lock(&ctx->client_mu);
         bool has_client = (ctx->client != NULL);
         bool negotiating_quality=ctx->quality_pending;
         pthread_mutex_unlock(&ctx->client_mu);
-        MdFrame frame;
-        int capture_result = md_capture_get_frame(cap, &frame,
-                                                  HOST_CAPTURE_FRAME_WAIT_MS);
-#ifdef MD_HAVE_PORTAL_INPUT
-        if (ctx->portal_session && md_portal_session_revoked(ctx->portal_session)) {
-            if (!capture_result) md_capture_release_frame(cap, &frame);
-            fprintf(stderr, "host: paired portal session revoked; ending capture and input\n");
+        HostCaptureFrame frame;
+        int capture_result = host_capture_owner_acquire(owner, HOST_CAPTURE_FRAME_WAIT_MS, &frame);
+        if (capture_result == HOST_CAPTURE_REVOKED || capture_result == HOST_CAPTURE_UNUSABLE_FRAME) {
+            fprintf(stderr, "%s\n", capture_result == HOST_CAPTURE_REVOKED
+                ? "host: paired portal session revoked; ending capture and input"
+                : "host: cannot retain a usable capture frame");
             atomic_store(&ctx->capture_failed, true);
             break;
         }
-#endif
         MdCaptureRecovery recovery = md_capture_watchdog_step(&watchdog,
             capture_result, has_client || negotiating_quality, md_stream_now_ms(),
             HOST_CAPTURE_STALL_MS, HOST_CAPTURE_MAX_RESTARTS);
@@ -914,48 +872,22 @@ static void *capture_thread_func(void *arg) {
             pthread_mutex_lock(&ctx->client_mu);
             bool quality_pending=ctx->quality_pending;
             pthread_mutex_unlock(&ctx->client_mu);
-            if (capture_result==MD_CAPTURE_IDLE && quality_pending && ctx->cached_frame.data_size)
-                host_encode_frame(ctx,cap,&ctx->cached_frame,false,false);
-            if (capture_result == MD_CAPTURE_IDLE && has_client &&
-                ctx->cached_frame.data_size &&
-                atomic_exchange(&ctx->initial_frame_requested, false))
-                host_encode_frame(ctx, cap, &ctx->cached_frame, true, true);
-            if (capture_result == MD_CAPTURE_ERROR)
-                ctx->cached_frame.data_size = 0; /* never replay a broken capture */
-            if (recovery != MD_CAPTURE_RECOVERY_NONE) {
-                md_capture_stop(cap);
-                if (recovery == MD_CAPTURE_RECOVERY_EXHAUSTED) {
-                    bool forget = !cap->config.portal_input && md_capture_stall_may_forget(&cap->config);
-                    if (forget) md_capture_forget_authorization(cap);
-                    fprintf(stderr,
-                        "host: capture unrecoverable after %u restarts; "
-                        "capture authorization %s; operator action required\n",
-                        watchdog.restarts, forget ? "cleared" : "retained");
-                    atomic_store(&ctx->capture_failed, true);
-                    break;
-                } else {
-                    fprintf(stderr,
-                        "host: capture broken for %dms with a client "
-                        "connected — restarting capture (attempt %u)\n",
-                        HOST_CAPTURE_STALL_MS, watchdog.restarts);
-                    if (md_capture_start(cap) != 0)
-                        fprintf(stderr, "host: capture restart failed\n");
-                }
+            if (capture_result == MD_CAPTURE_IDLE && host_capture_owner_cached(owner, &frame)) {
+                if (quality_pending) host_encode_frame(ct, &frame, false, false);
+                if (has_client && atomic_exchange(&ctx->initial_frame_requested, false))
+                    host_encode_frame(ct, &frame, true, true);
+            }
+            if (!host_capture_owner_recover(owner, recovery, HOST_CAPTURE_STALL_MS, watchdog.restarts)) {
+                atomic_store(&ctx->capture_failed, true);
+                break;
             }
             if (capture_result != MD_CAPTURE_IDLE)
                 usleep(HOST_CAPTURE_ERROR_BACKOFF_US);
             continue;
         }
 
-        bool cached = host_cache_frame(ctx, &frame);
-        md_capture_release_frame(cap, &frame);
-        if (!cached) {
-            fprintf(stderr, "host: cannot retain a usable capture frame\n");
-            atomic_store(&ctx->capture_failed, true);
-            break;
-        }
         bool force = has_client && atomic_exchange(&ctx->initial_frame_requested, false);
-        host_encode_frame(ctx, cap, &ctx->cached_frame, has_client, force);
+        host_encode_frame(ct, &frame, has_client, force);
     }
     pthread_mutex_lock(&ctx->client_mu);
     ctx->output_pending=false; ctx->quality_pending=false;
@@ -2723,7 +2655,6 @@ signaling_failed:
     free(ctx.quality_pixels);
     md_host_access_stop(&access);
     md_host_access_lifecycle(&access, managed, "stopping");
-    free(ctx.cached_frame.data);
 #ifdef _WIN32
     md_management_quiesce(management);
 #endif
@@ -2750,12 +2681,13 @@ signaling_ready:
     ;
     /* Start capture first so encoder/input dimensions match the negotiated
      * capture size instead of assuming a fixed desktop resolution. */
-    MdCaptureCtx *capture = NULL;
+    HostCaptureOwner *capture = NULL;
     pthread_t cap_thread = 0;
     bool cap_thread_started = false;
     CaptureThread cap_thr_ctx = {0};
     uint32_t display_width = 0;
     uint32_t display_height = 0;
+    MdCaptureRect output_rect = {0};
 
     bool pair_portal = false;
     MdInputConfig input_cfg = input_options;
@@ -2788,8 +2720,9 @@ signaling_ready:
             .max_width = capture_max_w,
             .max_height = capture_max_h,
         };
-        capture = md_capture_create(&cap_cfg);
-        int capture_status = host_start_capture(capture, &display_width, &display_height, &ctx);
+        capture = host_capture_owner_create(&cap_cfg);
+        HostCaptureFrame first;
+        int capture_status = host_capture_owner_arm(capture, HOST_CAPTURE_FIRST_FRAME_WAIT_MS, &first);
         if (capture_status != 0) {
             if (capture_status == MD_CAPTURE_DESKTOP_LOCKED) {
                 fprintf(stderr, "ERROR: desktop locked: unlock locally and retry screen sharing\n");
@@ -2812,7 +2745,7 @@ signaling_ready:
                 md_host_lifecycle_event("needs_interaction", startup_status);
             }
             host_reject_request(&ctx, host_capture_start_rejection(capture_status));
-            md_capture_destroy(capture);
+            host_capture_owner_destroy(capture);
 #ifdef _WIN32
             /* DXGI startup is per-request, not process readiness. A fresh
              * authorized request may arrive after the display becomes usable. */
@@ -2823,12 +2756,14 @@ signaling_ready:
 #endif
             goto signaling_failed;
         }
+        display_width = first.frame.width;
+        display_height = first.frame.height;
+        output_rect = first.rect;
         md_capture_outputs(&ctx.outputs);
-        MdCaptureRect selected_rect={0};
         if (ctx.pending_req.output[0]) strcpy(ctx.outputs.selected,ctx.pending_req.output);
         else if (capture_output && !strcmp(capture_output,"all")) strcpy(ctx.outputs.selected,"all");
-        else if (!md_capture_get_output_rect(capture,&selected_rect)) {
-            for (size_t i=0;i<ctx.outputs.count;i++) if (!memcmp(&selected_rect,&ctx.outputs.items[i].rect,sizeof(selected_rect)))
+        else if (output_rect.width) {
+            for (size_t i=0;i<ctx.outputs.count;i++) if (!memcmp(&output_rect,&ctx.outputs.items[i].rect,sizeof(output_rect)))
                 strcpy(ctx.outputs.selected,ctx.outputs.items[i].id);
         }
         printf("host: capture ready (%ux%u, first frame received)\n",
@@ -2844,13 +2779,13 @@ signaling_ready:
     if (!srv) {
         fprintf(stderr, "ERROR: failed to %s on port %u\n",
                 fips_node ? "listen on the embedded FIPS node" : "bind TCP server", port);
-        md_capture_destroy(capture);
+        host_capture_owner_destroy(capture);
         goto signaling_failed;
     }
     if (fips_node) md_stream_server_set_peer_filter(srv, host_fips_peer_filter, &ctx);
     if (md_stream_server_tls_fingerprint(srv, ctx.tls_cert_sha256) != 0) {
         md_stream_server_destroy(srv);
-        md_capture_destroy(capture);
+        host_capture_owner_destroy(capture);
         goto signaling_failed;
     }
     md_host_access_lifecycle(&access, managed, "serving");
@@ -2886,7 +2821,7 @@ signaling_ready:
     MdEncoder *encoder = md_encoder_create(&enc_cfg);
     if (!encoder) {
         fprintf(stderr, "ERROR: failed to create encoder\n");
-        if (capture) md_capture_destroy(capture);
+        if (capture) host_capture_owner_destroy(capture);
         md_stream_server_destroy(srv);
         host_reject_request(&ctx, "capture_unavailable");
         goto signaling_failed;
@@ -2897,12 +2832,11 @@ signaling_ready:
 
     /* Initialize input injection (persistent) */
 #ifdef MD_HAVE_PORTAL_INPUT
-    if (pair_portal) input_cfg.portal_session = md_capture_portal_session(capture);
+    if (pair_portal) input_cfg.portal_session = host_capture_owner_portal_session(capture);
 #endif
     input_cfg.screen_width = display_width;
     input_cfg.screen_height = display_height;
-    MdCaptureRect output_rect = {0};
-    if (md_capture_get_output_rect(capture, &output_rect) == 0) {
+    if (output_rect.width) {
         input_cfg.output_x = output_rect.x;
         input_cfg.output_y = output_rect.y;
         input_cfg.output_width = output_rect.width;
@@ -2919,7 +2853,7 @@ signaling_ready:
             }
             md_input_destroy(input);
             md_encoder_destroy(encoder);
-            if (capture) md_capture_destroy(capture);
+            if (capture) host_capture_owner_destroy(capture);
             md_stream_server_destroy(srv);
             host_reject_request(&ctx, "input_unavailable");
             goto signaling_failed;
@@ -2964,13 +2898,15 @@ signaling_ready:
     ctx.applied_quality_epoch=ctx.control_epoch;
     ctx.quality_pending=do_capture && memcmp(&baseline,&ctx.quality,sizeof(baseline));
     if (!ctx.quality_pending) ctx.applied_quality_revision=ctx.quality_revision;
-    /* Capture thread starts only after encoder/input are ready. */
+    /* Startup arms capture on this thread. A successful pthread_create
+     * hands exclusive capture and encoder use to the worker until join. */
     if (capture) {
-        cap_thr_ctx.host    = &ctx;
-        cap_thr_ctx.capture = capture;
+        cap_thr_ctx = (CaptureThread){ .host = &ctx, .owner = capture, .encoder = encoder };
         if (pthread_create(&cap_thread, NULL, capture_thread_func,
                            &cap_thr_ctx) == 0) {
             cap_thread_started = true;
+            capture = NULL;
+            encoder = NULL;
         } else {
             fprintf(stderr, "ERROR: failed to start capture thread\n");
         }
@@ -3175,7 +3111,7 @@ signaling_ready:
                 last_ping_ms = now;
 
                 /* Feed RTT to bitrate controller */
-                if (br_ctrl && encoder) {
+                if (br_ctrl) {
                     MdStreamStats st;
                     md_stream_get_stats(client, &st);
                     if (st.avg_rtt_ms > 0) {
@@ -3281,17 +3217,13 @@ signaling_ready:
     printf("\nhost: shutting down...\n");
     atomic_store(&ctx.capture_stopping, true);
 
-    if (capture) {
-        if (cap_thread_started) {
-            pthread_join(cap_thread, NULL);
-            capture=cap_thr_ctx.capture;
-        }
-        md_capture_destroy(capture);
-        free(cap_thr_ctx.owned_output);
+    if (cap_thread_started) {
+        pthread_join(cap_thread, NULL);
+        capture = cap_thr_ctx.owner;
+        encoder = cap_thr_ctx.encoder;
     }
-
+    host_capture_owner_destroy(capture);
     free(ctx.quality_pixels);
-    free(ctx.cached_frame.data);
     md_encoder_destroy(encoder);
 
     if (agent) {
