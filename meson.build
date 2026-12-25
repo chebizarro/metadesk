@@ -975,6 +975,24 @@ host_includes = [core_inc]
 host_c_args = []
 host_deps = [dep_metadesk] + dep_oh_fetch
 vterm_dep = dependency('vterm', version : '>=0.3.3', required : get_option('shell'))
+pty_posix_sources = []
+pty_posix_args = []
+pty_posix_deps = []
+if vterm_dep.found() and (host_os == 'linux' or host_os == 'darwin')
+  pty_posix_sources = files('src/host/pty_launcher_posix.c')
+  pty_posix_args = ['-DHAVE_PTY_POSIX']
+  if host_os == 'linux'
+    pty_posix_deps += cc.find_library('util')
+    pty_systemd = dependency('libsystemd', required : false)
+    if pty_systemd.found()
+      pty_posix_args += '-DHAVE_PTY_SYSTEMD'
+      pty_posix_deps += pty_systemd
+    endif
+  endif
+endif
+host_sources += pty_posix_sources
+host_c_args += pty_posix_args
+host_deps += pty_posix_deps
 if vterm_dep.found()
   host_sources += files('src/host/host_pty.c')
   if host_os == 'windows'
@@ -1561,13 +1579,18 @@ if vterm_dep.found() and host_machine.system() != 'windows'
   endif
   test_host_pty = executable('test_host_pty',
     files('tests/test_host_pty.c', 'src/host/host_pty.c', 'src/host/host_services.c',
-          'src/host/capture_owner.c', 'src/host/instance_lock.c') + host_files_sources,
+          'src/host/capture_owner.c', 'src/host/instance_lock.c') + host_files_sources + pty_posix_sources,
     sources : pty_viewer_sources,
     include_directories : include_directories('src/host', 'src/client'),
-    dependencies : [dep_metadesk, vterm_dep] + pty_viewer_deps,
-    c_args : pty_viewer_args,
+    dependencies : [dep_metadesk, vterm_dep] + pty_viewer_deps + pty_posix_deps,
+    c_args : pty_viewer_args + pty_posix_args,
   )
   test('host PTY service', test_host_pty, timeout : 15)
+  if pty_posix_sources.length() > 0
+    foreach scenario : ['eof', 'stop', 'close', 'revoke', 'host-loss', 'backpressure']
+      test('host PTY POSIX ' + scenario, test_host_pty, args : [scenario], timeout : 20)
+    endforeach
+  endif
 endif
 if host_os == 'windows' and vterm_dep.found()
   # Requires a limited interactive desktop session (not a hosted CI service).

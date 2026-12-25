@@ -78,6 +78,7 @@ typedef struct {
     bool drain, revoked, readable, writable, resize_pending;
     bool stream_geometry, stream_closing, stream_done;
     int exit_code, exit_signal;
+    bool io_discarded;
 } Slot;
 
 typedef struct {
@@ -496,6 +497,10 @@ static void step(HostPty *pty, Slot *s, uint64_t now, uint64_t *deadline)
         if (s->state == RUNNING && s->writable && s->term->queued) write_pty(pty, s, now);
     }
     if (s->state == CLOSING) {
+        if (s->spawned && !s->drain && !s->io_discarded && pty->launcher.discard_io) {
+            s->io_discarded = true;
+            pty->launcher.discard_io(pty->backend, s->child);
+        }
         if (!s->submitted) s->cleanup = true;
         if (s->cleanup && (!s->spawned || s->exited) && (!s->drain || s->eof)) {
             finish(pty, s, now);
@@ -651,6 +656,9 @@ void host_pty_notify(HostPty *pty, uint64_t gen, HostPtyEvent event,
             break;
         case HOST_PTY_CLEANED:
             s->cleanup = true;
+            break;
+        case HOST_PTY_GROUP_ONLY:
+            host_services_shell_group_only(pty->services);
             break;
         case HOST_PTY_CLEANUP_FAILED:
             atomic_store(&pty->ready, false);

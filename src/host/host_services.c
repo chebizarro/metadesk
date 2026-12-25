@@ -116,6 +116,8 @@ static void set_status(HostServices *s, unsigned i, HostFeatureState state, bool
 
 void host_services_status_set(HostServices *s, uint32_t feature, HostFeatureState state) {
     pthread_mutex_lock(&s->status_mu);
+    if (feature == MD_FEATURE_SHELL && state == HOST_FEATURE_FAILED && s->access)
+        md_host_access_remove_features(s->access, feature);
     for (unsigned i = 0; i < MD_FEATURE_COUNT; ++i)
         if (feature == (1u << i)) set_status(s,i,state,false);
     pthread_mutex_unlock(&s->status_mu);
@@ -167,6 +169,14 @@ void host_services_mcp_operation(void *data, uint32_t f, uint64_t id, MdMcpProve
         f == MD_FEATURE_FILES_WRITE ? HOST_FEATURE_IN : HOST_FEATURE_OUT);
 }
 
+void host_services_shell_group_only(HostServices *s) {
+    pthread_mutex_lock(&s->status_mu);
+    bool changed = !s->shell_group_only;
+    s->shell_group_only = true;
+    if (changed) md_host_access_feature_changed(s->access);
+    pthread_mutex_unlock(&s->status_mu);
+}
+
 static void feature_snapshot(void *data, cJSON *snapshot) {
     static const char *states[] = {"disabled","needs_interaction","ready","failed"};
     static const char *transports[] = {"stream","http","stdio"};
@@ -182,6 +192,8 @@ static void feature_snapshot(void *data, cJSON *snapshot) {
         if (!cJSON_AddItemToArray(rows,row)) { cJSON_Delete(row); break; }
         cJSON_AddStringToObject(row,"feature",tokens[i]);
         cJSON_AddBoolToObject(row,"armed",!!(s->armed & bit));
+        if (bit == MD_FEATURE_SHELL && s->shell_group_only)
+            cJSON_AddStringToObject(row,"cleanup","process_group");
         cJSON *ops = cJSON_AddArrayToObject(row,"operations");
         for (size_t k = 0; k < HOST_FEATURE_ACTIVITY_LIMIT; ++k) {
             const HostFeatureActivity *op = &s->operations[k];
