@@ -88,18 +88,31 @@ static void host_clipboard_detach(HostCtx *ctx, uint64_t id) {
     } else if (id && id == ctx->clipboard_files.upload) {
         ctx->clipboard_files.upload = 0;
         ctx->clipboard_files.committing = false;
+        ctx->clipboard_files.upload_start = false;
         host_clipboard_abort_batch(ctx, true);
     }
 }
-static void host_clipboard_cancel_entry(HostCtx *ctx, uint64_t id) {
+static void host_clipboard_cancel_entry(HostCtx *ctx, const MdFeatureFrame *f) {
     for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i) {
-        if (ctx->file_ops[i].id != id || !ctx->file_ops[i].clipboard) continue;
+        if (ctx->file_ops[i].id != f->operation_id || !ctx->file_ops[i].clipboard) continue;
         memset(&ctx->file_ops[i], 0, sizeof(ctx->file_ops[i]));
-        /* The viewer also cancels its parent write offer; a read can be
-         * abandoned without tearing down the long-lived watch. */
+        if (f->feature == MD_WIRE_FILES_WRITE) {
+            MdFeatureOperation *upload = host_clipboard_op(ctx, ctx->clipboard_files.upload);
+            if (upload) host_file_terminal(ctx, upload, MD_MCP_CANCELLED, NULL);
+        } else host_clipboard_abort_batch(ctx, false);
         break;
     }
 }
+
+static void host_clipboard_entry_error(HostCtx *ctx, MdFeatureOperation *op, MdMcpCode code) {
+    bool write = op->feature == MD_WIRE_FILES_WRITE;
+    host_file_terminal(ctx, op, code, NULL);
+    MdFeatureOperation *upload = host_clipboard_op(ctx, ctx->clipboard_files.upload);
+    if (write && upload) host_file_terminal(ctx, upload, code, NULL);
+    else if (!write) host_clipboard_abort_batch(ctx, false);
+}
+
+static void host_clipboard_sample(HostCtx *ctx);
 
 static bool host_clipboard_receive(HostCtx *ctx, const MdFeatureFrame *f, MdFeatureOperation *op,
                                    const cJSON *json, MdFeatureAdmission admission) {
@@ -122,20 +135,19 @@ static bool host_clipboard_receive(HostCtx *ctx, const MdFeatureFrame *f, MdFeat
         }
         if (write && host_clipboard_json_string(json, "op", "clipboard_offer")) {
             uint64_t count, bytes;
-            if (ctx->clipboard_files.upload || cJSON_GetArraySize(json) != 3) goto invalid;
+            if (cJSON_GetArraySize(json) != 3) goto invalid;
             if (!host_clipboard_number(json, "count", MD_CLIPBOARD_MAX_FILES, &count) || !count ||
                 !host_clipboard_number(json, "bytes", HOST_FILE_STREAM_MAX, &bytes)) {
                 host_clipboard_state(ctx, op, "{\"refused\":\"too_large\"}", MD_SEND_TERMINAL);
                 return true;
             }
-            HostFileLease lease = host_clipboard_lease(ctx, true);
-            MdMcpCode code = lease.data ? host_clipboard_begin(files, &owner, lease, HOST_FILE_WRITE,
-                NULL, (size_t)count, bytes) : MD_MCP_UNAVAILABLE;
-            if (code) { host_file_terminal(ctx, op, code, NULL); return true; }
-            HostClipboardResult r = host_clipboard_take(files, &owner, HOST_FILE_WRITE);
+            host_clipboard_sample(ctx); /* Baseline before admitting the incoming batch. */
+            MdFeatureOperation *previous = host_clipboard_op(ctx, ctx->clipboard_files.upload);
+            if (previous) host_file_terminal(ctx, previous, MD_MCP_CANCELLED, NULL);
             ctx->clipboard_files.upload = op->id;
-            strcpy(ctx->clipboard_files.upload_offer, r.offer);
-            host_clipboard_activity(ctx, op, true);
+            ctx->clipboard_files.upload_count = (size_t)count;
+            ctx->clipboard_files.upload_bytes = bytes;
+            ctx->clipboard_files.upload_start = true;
             return true;
         }
         uint64_t index;
@@ -148,8 +160,11 @@ static bool host_clipboard_receive(HostCtx *ctx, const MdFeatureFrame *f, MdFeat
                 !host_clipboard_json_string(json, "clipboard_offer", ctx->clipboard_files.upload_offer) ||
                 cJSON_GetArraySize(json) != 4 || !cJSON_IsString(name) ||
                 !host_clipboard_number(json, "size", HOST_FILE_STREAM_MAX, &size)) goto invalid;
+            for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i)
+                if (ctx->file_ops[i].clipboard && ctx->feature_ops.active[i].feature == MD_WIRE_FILES_WRITE)
+                    goto invalid;
             MdMcpCode code = host_clipboard_open_write(files, &owner, index, name->valuestring, size);
-            if (code) { host_file_terminal(ctx, op, code, NULL); return true; }
+            if (code) { host_clipboard_entry_error(ctx, op, code); return true; }
         } else {
             uint64_t bit = UINT64_C(1) << index;
             if (!ctx->clipboard_files.offer[0] || (ctx->clipboard_files.used_indices & bit) ||
@@ -182,14 +197,15 @@ static bool host_clipboard_receive(HostCtx *ctx, const MdFeatureFrame *f, MdFeat
         if (ctx->file_ops[slot].clipboard && write && f->kind == MD_FEATURE_DATA) {
             HostFileResult r = host_clipboard_write(files, &owner, ctx->file_ops[slot].index,
                 f->position, f->body, f->body_len);
-            if (r.code) host_file_terminal(ctx, op, r.code, &r);
+            if (r.code) host_clipboard_entry_error(ctx, op, r.code);
             host_file_result_clear(&r);
         }
         return true;
     }
     return false;
 invalid:
-    host_file_terminal(ctx, op, MD_MCP_INVALID_ARGS, NULL);
+    if (ctx->file_ops[slot].clipboard) host_clipboard_entry_error(ctx, op, MD_MCP_INVALID_ARGS);
+    else host_file_terminal(ctx, op, MD_MCP_INVALID_ARGS, NULL);
     return true;
 }
 
@@ -216,7 +232,12 @@ static void host_clipboard_sample(HostCtx *ctx) {
     if (!first && upload) host_file_terminal(ctx, upload, MD_MCP_CANCELLED, NULL);
     bool had_offer = ctx->clipboard_files.pinning || ctx->clipboard_files.offer[0] ||
         ctx->clipboard_files.pending.count;
-    if (had_offer) host_clipboard_abort_batch(ctx, false);
+    if (had_offer) {
+        host_clipboard_abort_batch(ctx, false);
+        MdFeatureOperation *watch = host_clipboard_op(ctx, ctx->clipboard_files.watch);
+        if (watch && !ctx->clipboard_files.watch_pending)
+            host_clipboard_state(ctx, watch, "{\"status\":\"cleared\"}", MD_SEND_PROGRESS);
+    }
     md_clipboard_files_clear(&ctx->clipboard_files.pending);
     ctx->clipboard_files.notice = NULL;
     if (result == MD_CLIPBOARD_FILES_OK && ctx->clipboard_files.watch) ctx->clipboard_files.pending = files;
@@ -242,7 +263,7 @@ static void host_clipboard_entry_pump(HostCtx *ctx, HostFiles *files, const Host
     char name[HOST_CLIPBOARD_NAME_MAX + 1];
     HostFileResult r = host_clipboard_entry(files, owner, write ? HOST_FILE_WRITE : HOST_FILE_READ,
                                             index, name);
-    if (r.code) host_file_terminal(ctx, op, r.code, &r);
+    if (r.code) host_clipboard_entry_error(ctx, op, r.code);
     else if (r.state == HOST_FILE_OPEN && !op->opened) {
         cJSON *json = cJSON_CreateObject();
         bool ok = json && cJSON_AddStringToObject(json, "status", "open") &&
@@ -279,7 +300,7 @@ static void host_clipboard_entry_pump(HostCtx *ctx, HostFiles *files, const Host
                 *want = !r.size ? 1 : window < MD_FEATURE_DATA_MAX ? (size_t)window : MD_FEATURE_DATA_MAX;
             }
             HostFileResult chunk = host_clipboard_read(files, owner, index, flow->next, *want);
-            if (chunk.code) host_file_terminal(ctx, op, chunk.code, &chunk);
+            if (chunk.code) host_clipboard_entry_error(ctx, op, chunk.code);
             else if (chunk.chunk) {
                 size_t len;
                 const uint8_t *bytes = host_file_chunk_data(chunk.chunk, &len);
@@ -296,7 +317,7 @@ static void host_clipboard_entry_pump(HostCtx *ctx, HostFiles *files, const Host
     host_file_result_clear(&r);
 }
 
-static void host_clipboard_pump(HostCtx *ctx, uint32_t features) {
+static void host_clipboard_pump(HostCtx *ctx) {
     HostFiles *files = host_services_files(ctx->services);
     HostOperationOwner owner = host_file_owner(ctx);
     if (host_clipboard_op(ctx, ctx->clipboard_files.watch) &&
@@ -305,7 +326,7 @@ static void host_clipboard_pump(HostCtx *ctx, uint32_t features) {
     if (host_clipboard_op(ctx, ctx->clipboard_files.upload) &&
         !host_clipboard_gate(ctx, MD_CLIPBOARD_RECEIVE))
         host_file_terminal(ctx, host_clipboard_op(ctx, ctx->clipboard_files.upload), MD_MCP_DENIED, NULL);
-    if (features & MD_FEATURE_FILES_READ || host_clipboard_gate(ctx, MD_CLIPBOARD_SEND))
+    if (host_clipboard_gate(ctx, MD_CLIPBOARD_SEND) || ctx->clipboard_files.upload)
         host_clipboard_sample(ctx);
 
     MdFeatureOperation *watch = host_clipboard_op(ctx, ctx->clipboard_files.watch);
@@ -344,7 +365,21 @@ static void host_clipboard_pump(HostCtx *ctx, uint32_t features) {
             ctx->clipboard_files.notice = NULL;
     }
     MdFeatureOperation *upload = host_clipboard_op(ctx, ctx->clipboard_files.upload);
-    if (upload) {
+    if (upload && ctx->clipboard_files.upload_start) {
+        HostFileLease lease = host_clipboard_lease(ctx, true);
+        MdMcpCode code = lease.data ? host_clipboard_begin(files, &owner, lease, HOST_FILE_WRITE,
+            NULL, ctx->clipboard_files.upload_count, ctx->clipboard_files.upload_bytes) : MD_MCP_UNAVAILABLE;
+        if (code == MD_MCP_OK) {
+            HostClipboardResult r = host_clipboard_take(files, &owner, HOST_FILE_WRITE);
+            strcpy(ctx->clipboard_files.upload_offer, r.offer);
+            ctx->clipboard_files.upload_start = false;
+            host_clipboard_activity(ctx, upload, true);
+        } else if (code != MD_MCP_BUSY) {
+            host_file_terminal(ctx, upload, code, NULL);
+            upload = NULL;
+        }
+    }
+    if (upload && !ctx->clipboard_files.upload_start) {
         HostClipboardResult r = host_clipboard_take(files, &owner, HOST_FILE_WRITE);
         if (!upload->opened && r.state == HOST_CLIPBOARD_READY) {
             char body[100];

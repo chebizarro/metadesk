@@ -118,6 +118,7 @@ static int pin_absolute(const char *path) {
 }
 
 static FileRoot *pin_root(const char *path, HostFileDirection dir, bool clipboard) {
+    if (!clipboard && !strcmp(path, "/")) return NULL;
     FileRoot *r = calloc(1, sizeof(*r));
     if (!r) return NULL;
     r->write = dir == HOST_FILE_WRITE;

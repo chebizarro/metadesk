@@ -439,6 +439,56 @@ static void quota(HostFiles *f) {
     host_files_test_committed(f, 0);
 }
 
+void host_clipboard_test_wait(HostFiles *, const HostOperationOwner *, HostFileDirection);
+
+static void batch_open_two(HostFiles *f, const char *one, const char *two) {
+    MD_CHECK(host_clipboard_begin(f, &viewer, lease(&auth), HOST_FILE_WRITE, NULL, 2, 0) == MD_MCP_OK);
+    MD_CHECK(host_clipboard_open_write(f, &viewer, 0, one, 0) == MD_MCP_OK);
+    host_clipboard_test_wait(f, &viewer, HOST_FILE_WRITE);
+    MD_CHECK(host_clipboard_open_write(f, &viewer, 1, two, 0) == MD_MCP_OK);
+    host_clipboard_test_wait(f, &viewer, HOST_FILE_WRITE);
+}
+
+static void clipboard_commit_cases(HostFiles *f, FixtureDir wr) {
+    size_t before = stages(wr);
+    batch_open_two(f, "preflight-one", "preflight-two");
+    make_file(wr, "preflight-two", "existing", 0600);
+    MD_CHECK(host_clipboard_commit(f, &viewer) == MD_MCP_OK);
+    host_clipboard_test_wait(f, &viewer, HOST_FILE_WRITE);
+    HostClipboardResult r = host_clipboard_take(f, &viewer, HOST_FILE_WRITE);
+    MD_CHECK(r.state == HOST_CLIPBOARD_FAILED && r.code == MD_MCP_NAME_EXISTS &&
+             r.published == 0 && r.failed_index == 1);
+    MD_CHECK(!exists(wr, "preflight-one") && stages(wr) == before);
+    expect_text(wr, "preflight-two", "existing");
+    host_clipboard_cancel(f, &viewer, HOST_FILE_WRITE);
+    host_clipboard_test_wait(f, &viewer, HOST_FILE_WRITE);
+
+    batch_open_two(f, "partial-one", "partial-two");
+    arm(FILE_TEST_PUBLISHED);
+    MD_CHECK(host_clipboard_commit(f, &viewer) == MD_MCP_OK);
+    entered(); /* first publish has happened, all destinations were preflighted */
+    make_file(wr, "partial-two", "racer", 0600);
+    resume(true);
+    host_clipboard_test_wait(f, &viewer, HOST_FILE_WRITE);
+    r = host_clipboard_take(f, &viewer, HOST_FILE_WRITE);
+    MD_CHECK(r.state == HOST_CLIPBOARD_FAILED && r.code == MD_MCP_NAME_EXISTS &&
+             r.published == 1 && r.failed_index == 1);
+    MD_CHECK(exists(wr, "partial-one") && stages(wr) == before);
+    expect_text(wr, "partial-two", "racer");
+    host_clipboard_cancel(f, &viewer, HOST_FILE_WRITE);
+    host_clipboard_test_wait(f, &viewer, HOST_FILE_WRITE);
+
+    MD_CHECK(host_clipboard_begin(f, &viewer, lease(&auth), HOST_FILE_WRITE, NULL, 2, 0) == MD_MCP_OK);
+    arm(FILE_TEST_STAGED);
+    MD_CHECK(host_clipboard_open_write(f, &viewer, 0, "revoked-batch", 0) == MD_MCP_OK);
+    entered();
+    host_files_revoke(f, &viewer, MD_FEATURE_FILES_WRITE);
+    resume(true);
+    host_clipboard_test_wait(f, &viewer, HOST_FILE_WRITE);
+    r = host_clipboard_take(f, &viewer, HOST_FILE_WRITE);
+    MD_CHECK(r.code == MD_MCP_NOT_FOUND && !exists(wr, "revoked-batch") && stages(wr) == before);
+}
+
 int main(void) {
 #ifdef _WIN32
     char root[MAX_PATH], cwd[MAX_PATH], rd[MAX_PATH], wr[MAX_PATH], outside[MAX_PATH];
@@ -591,6 +641,7 @@ int main(void) {
     traversal(f, root, rd);
     reads(f, rd);
     writes(f, wr, nested);
+    clipboard_commit_cases(f, wr);
     quota(f);
 
     arm(FILE_TEST_PARENT);

@@ -158,6 +158,10 @@ static void batch_run(HostFiles *f, Batch *b) {
         }
         for (size_t i = 0; !code && i < result.count; ++i) {
             result.failed_index = i;
+            /* Recheck the pinned parent before each claim as well as the
+             * all-entry preflight; the no-replace syscall handles the race. */
+            code = file_root_preflight(b->entries[i].file);
+            if (code) break;
             pthread_mutex_lock(&f->mu);
             roll_day(f);
             if (b->cancelled || f->stopping || !b->lease.valid(b->lease.data))
@@ -193,6 +197,7 @@ static void batch_run(HostFiles *f, Batch *b) {
         if (!b->cleaned && clean && b->direction == HOST_FILE_WRITE) f->staged -= b->result.bytes;
         b->cleaned = true;
         if (!clean && !code) code = MD_MCP_IO_ERROR;
+        if (job != BATCH_COMMIT && job != BATCH_PIN) result.failed_index = index;
         result.code = code;
         result.state = code ? HOST_CLIPBOARD_FAILED : HOST_CLIPBOARD_COMPLETE;
     } else {

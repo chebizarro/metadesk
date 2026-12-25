@@ -463,7 +463,8 @@ clipboard directions with `--clipboard off|send|receive|both`. Send/receive are
 local to the endpoint; signaling confirms their intersection from the **client's**
 perspective. A grant without negotiated directions grants no clipboard access.
 Neither endpoint opens/reads the clipboard before the bound stream grants it.
-Receive-only endpoints do not read clipboard contents or query change metadata.
+Receive-only endpoints do not read clipboard contents. A granted file-copy
+receiver checks the native revision to avoid replacing a newer local copy.
 Kicking/disconnecting the session destroys clipboard state and stops sync.
 
 Only valid UTF-8 plain text, including empty text, is sent: at most **64 KiB**,
@@ -482,6 +483,21 @@ implemented in this build**: client opt-in fails explicitly and the host removes
 clipboard from supported/granted capabilities. There is no shell-command,
 `wl-paste`, XWayland or portal-consent fallback. Linux screen capture still works;
 monitor changes require a new local portal selection, not a remote consent bypass.
+
+On macOS and Windows, copying files also requires the corresponding files grant.
+For host → viewer this is `files-read`: a clipboard offer is limited to the
+specific open files copied by the desktop user, but it does **not** require those
+files to be inside an export root. A principal with input, clipboard receive,
+and `files-read` can therefore copy any eligible file the desktop user can read.
+For viewer → host, `files-write` stages files in the configured `clipboard_drop`
+or first write root, without replacing existing files. A failed batch never
+changes the host clipboard; if publication fails partway through, already
+published files remain in the drop root.
+
+Offers are eager, limited to 64 files and 64 MiB. Use Send/Receive for larger
+transfers. Downloaded clipboard references point at a private viewer spool;
+copying something newer, cancelling, or disconnecting removes old spool files.
+Linux file clipboard is unavailable until a Linux clipboard backend is added.
 
 Quality uses `--max-size WxH --bitrate BPS --fps FPS`, clamped by host policy.
 F1 exposes session quality and granted monitor switching. `--save-quality` stores

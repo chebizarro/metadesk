@@ -156,9 +156,9 @@ typedef struct {
     MdFeatureOperations feature_ops; /* client_mu */
     HostFileBinding *file_binding;
     struct {
-        uint64_t watch, upload, revision, used_indices;
-        size_t read_done;
-        bool seen, pinning, committing, watch_pending;
+        uint64_t watch, upload, revision, used_indices, upload_bytes;
+        size_t read_done, upload_count;
+        bool seen, pinning, committing, watch_pending, upload_start;
         MdClipboardFiles pending;
         char offer[33], upload_offer[33];
         const char *notice;
@@ -1619,21 +1619,11 @@ static bool host_enqueue_feature(HostCtx *ctx, const MdFeatureFrame *frame, uint
                                send_class, md_monotonic_ns()))
         return false;
     if (frame->operation_id == ctx->clipboard_files.watch ||
-        frame->operation_id == ctx->clipboard_files.upload) {
-        for (unsigned i = 0; i < w->feature.count; ++i) {
-            MdSendPacket *p = &w->feature.slots[(w->feature.head + i) % w->feature.capacity];
-            if (p->feature.operation_id == frame->operation_id &&
-                (send_class != MD_SEND_TERMINAL || !p->terminal)) p->required_caps = MD_CAP_CLIPBOARD;
-        }
-    }
-    for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i) {
-        if (!ctx->file_ops[i].clipboard || ctx->file_ops[i].id != frame->operation_id) continue;
-        for (unsigned j = 0; j < w->feature.count; ++j) {
-            MdSendPacket *p = &w->feature.slots[(w->feature.head + j) % w->feature.capacity];
-            if (p->feature.operation_id == frame->operation_id) p->required_caps = MD_CAP_CLIPBOARD;
-        }
-        break;
-    }
+        frame->operation_id == ctx->clipboard_files.upload)
+        md_feature_queue_require(&w->feature, frame->operation_id, MD_CAP_CLIPBOARD);
+    for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i)
+        if (ctx->file_ops[i].clipboard && ctx->file_ops[i].id == frame->operation_id)
+            md_feature_queue_require(&w->feature, frame->operation_id, MD_CAP_CLIPBOARD);
     pthread_cond_signal(&w->ready);
     return true;
 }
@@ -1968,7 +1958,7 @@ static void host_file_terminal(HostCtx *ctx, MdFeatureOperation *op, MdMcpCode c
 static void host_file_receive(HostCtx *ctx, const MdFeatureFrame *frame, MdFeatureOperation *op,
                               const cJSON *json, MdFeatureAdmission admission) {
     if (admission == MD_FEATURE_CANCELLED) {
-        host_clipboard_cancel_entry(ctx, frame->operation_id);
+        host_clipboard_cancel_entry(ctx, frame);
         host_file_detach(ctx, frame->operation_id, frame->feature);
         return;
     }
@@ -2041,7 +2031,7 @@ static void host_file_pump(HostCtx *ctx) {
     pthread_mutex_lock(&ctx->client_mu);
     uint32_t current = host_grant_update(ctx).grants.features;
     host_file_revoke_binding(ctx, current);
-    host_clipboard_pump(ctx, current);
+    host_clipboard_pump(ctx);
     for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i) {
         MdFeatureOperation *op = &ctx->feature_ops.active[i];
         if (!ctx->file_ops[i].id || op->id != ctx->file_ops[i].id) continue;
@@ -4532,7 +4522,11 @@ start_listener:
                 md_clipboard_poll(ctx.clipboard,&clipboard_text,&clipboard_size) : 0;
             if (clipboard_result==1) {
                 pthread_mutex_lock(&ctx.client_mu);
-                host_enqueue_control(&ctx, MD_PKT_CLIPBOARD, MD_CAP_CLIPBOARD, clipboard_text, clipboard_size);
+                /* Mixed native offers may also advertise plain text. Do not
+                 * replace the viewer's clipboard mid-file-offer with that flavor. */
+                if (!ctx.clipboard_files.watch || (!ctx.clipboard_files.pending.count &&
+                    !ctx.clipboard_files.pinning && !ctx.clipboard_files.offer[0]))
+                    host_enqueue_control(&ctx, MD_PKT_CLIPBOARD, MD_CAP_CLIPBOARD, clipboard_text, clipboard_size);
                 pthread_mutex_unlock(&ctx.client_mu); free(clipboard_text);
             } else if (clipboard_result<0) fprintf(stderr,"host: clipboard read rejected (size, UTF-8 or platform unavailable)\n");
             char *tree = NULL;

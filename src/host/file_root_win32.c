@@ -204,7 +204,7 @@ static FileRoot *pin_root(const char *path, HostFileDirection direction, bool cl
         wcscmp(fs, L"NTFS") || len < 13 || len >= 128 ||
         wcsncmp(volume, L"\\\\?\\Volume{", 11) || wcscmp(volume + len - 2, L"}\\")) goto fail;
 
-    for (wchar_t *part = copy + 3; *part;) {
+    for (wchar_t *part = copy + 3; copy[3];) {
         wchar_t *slash = wcschr(part, L'/');
         if (slash) *slash = 0;
         h = open_dir(r, h, part, !clipboard && !slash);

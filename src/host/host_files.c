@@ -888,6 +888,17 @@ void host_files_mcp_revoke(HostFiles *f, MdMcpContext *ctx, const MdMcpCaller *c
 }
 
 #ifdef HOST_FILES_TEST
+void host_clipboard_test_wait(HostFiles *f, const HostOperationOwner *o, HostFileDirection d) {
+    pthread_mutex_lock(&f->mu);
+    uint64_t deadline = md_monotonic_ns() + 5 * SECOND;
+    for (;;) {
+        const Batch *b = batch_find(f, o, d);
+        if (!b || (!b->job && !b->running && !b->cancelled) ||
+            md_cond_timedwait_until(&f->cv, &f->mu, deadline)) break;
+    }
+    pthread_mutex_unlock(&f->mu);
+}
+
 HostFileResult host_files_test_wait(HostFiles *f, const HostOperationOwner *o, HostFileDirection d,
                                      const char *handle) {
     pthread_mutex_lock(&f->mu);
