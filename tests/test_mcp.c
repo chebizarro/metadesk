@@ -18,6 +18,7 @@
 #include <time.h>
 #include <sched.h>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -2481,6 +2482,84 @@ static int loss_fixture_tree(MdA11yCtx *ctx, MdA11yNode **out)
     return *out ? 0 : -1;
 }
 
+/* Register contextual tools to select the detached writer without invoking
+ * any host provider: the initialize response alone exercises the transport. */
+static MdMcpOutcome unused_screenshot_start(void *host, const MdMcpCaller *caller,
+                                            const uint32_t region[4], uint64_t geometry)
+{
+    (void)host; (void)caller; (void)region; (void)geometry;
+    abort();
+}
+
+static void test_supervised_stdio_write_failure(bool deadline)
+{
+    int in[2], out[2], done[2];
+    MD_CHECK(pipe(in) == 0 && pipe(out) == 0 && pipe(done) == 0);
+    if (deadline) {
+        /* Fill the pipe before starting the transport; no reader drains it. */
+        MD_CHECK(fcntl(out[1], F_SETFL, O_NONBLOCK) == 0);
+        char chunk[4096] = {0};
+        while (write(out[1], chunk, sizeof(chunk)) > 0) {}
+        MD_CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+    } else {
+        close(out[0]); /* No inherited readers, even if the child runs first. */
+    }
+    static const char request[] =
+        "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":1,\"params\":{}}\n";
+    MD_CHECK(write(in[1], request, sizeof(request) - 1) == sizeof(request) - 1);
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(in[1]); close(done[0]);
+        if (deadline) close(out[0]);
+        signal(SIGPIPE, SIG_DFL);
+        sigset_t signals;
+        sigemptyset(&signals);
+        sigaddset(&signals, SIGTERM);
+        sigaddset(&signals, SIGINT);
+        if (pthread_sigmask(SIG_BLOCK, &signals, NULL) != 0) _exit(2);
+        sigemptyset(&signals);
+        sigaddset(&signals, SIGPIPE);
+        if (pthread_sigmask(SIG_UNBLOCK, &signals, NULL) != 0) _exit(2);
+
+        atomic_bool connected = true;
+        const MdA11yBackend backend = { .is_connected = loss_fixture_connected };
+        MdA11yCtx a11y = { .vtable = &backend, .backend_data = &connected };
+        query_a11y_init(&a11y);
+        const MdMcpHostProviders providers = { .screenshot_start = unused_screenshot_start };
+        MdMcpBridgeConfig cfg = {
+            .a11y = &a11y, .stdio_in_fd = in[0], .stdio_out_fd = out[1],
+            .enabled_features = MD_FEATURE_SCREENSHOT, .host_providers = &providers,
+        };
+        MdMcpBridge *bridge = md_mcp_bridge_create(&cfg);
+        if (!bridge || !md_mcp_server_has_contextual(md_mcp_bridge_get_server(bridge))) _exit(2);
+        int rc = md_mcp_bridge_run_supervised(bridge);
+        md_mcp_bridge_destroy(bridge);
+        query_a11y_fini(&a11y);
+        if (write(done[1], "D", 1) != 1) _exit(2);
+        _exit(rc == 0 ? 0 : 1);
+    }
+
+    MD_CHECK(pid > 0);
+    close(in[0]); close(out[1]); close(done[1]);
+    if (pid > 0) {
+        /* Keep stdin open until after the supervisor returns. */
+        struct pollfd pfd = { .fd = done[0], .events = POLLIN };
+        int ready = poll(&pfd, 1, 5000);
+        MD_CHECK(ready > 0);
+        if (ready <= 0) kill(pid, SIGKILL);
+        else {
+            char marker = 0;
+            MD_CHECK(read(done[0], &marker, 1) == 1 && marker == 'D');
+        }
+        int status = 0;
+        MD_CHECK(waitpid(pid, &status, 0) == pid);
+        MD_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    close(in[1]); close(done[0]);
+    if (deadline) close(out[0]);
+}
+
 static void test_supervised_desktop_loss(void)
 {
     int in[2], out[2], done[2];
@@ -2879,6 +2958,8 @@ int main(int argc, char **argv)
     test_bridge_null_a11y_fails_create();
     test_bridge_create_destroy_with_stub_a11y();
 #ifndef _WIN32
+    test_supervised_stdio_write_failure(false);
+    test_supervised_stdio_write_failure(true);
     test_supervised_desktop_loss();
     test_supervised_in_flight(false);
     test_supervised_in_flight(true);
