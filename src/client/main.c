@@ -23,6 +23,7 @@
 #include "packet.h"
 #include "stream.h"
 #include "send_queue.h"
+#include "viewer_screenshot.h"
 #include "decode.h"
 #include "render.h"
 #include "video_geometry.h"
@@ -290,6 +291,10 @@ typedef struct {
                                          * onto and tagged with it            */
     MdStream     *stream;               /* active stream, for input forwarding    */
     ClientWriter  writer;
+    MdViewerScreenshot screenshot;
+    MdFeatureOperation *screenshot_op;
+    uint64_t screenshot_id, screenshot_deadline;
+    const char *screenshot_status;
     MdFeatureOperations feature_ops;   /* receive/UI owner */
     uint32_t      bound_features;      /* immutable for this writer lifetime */
     uint8_t       held_at_connect[SDL_NUM_SCANCODES];
@@ -1325,6 +1330,10 @@ static void client_stop_writer(ClientCtx *ctx) {
     md_send_queue_clear(&w->control);
     md_send_queue_clear(&w->feature);
     md_feature_operations_clear(&ctx->feature_ops);
+    md_viewer_screenshot_clear(&ctx->screenshot);
+    ctx->screenshot_id = 0;
+    ctx->screenshot_op = NULL;
+    ctx->screenshot_status = NULL;
     pthread_cond_destroy(&w->ready);
     pthread_mutex_destroy(&w->mu);
     w->stream = NULL;
@@ -1377,7 +1386,87 @@ static bool client_send_control(ClientCtx *ctx, uint8_t type, uint32_t caps,
 
 typedef void (*ClientFeatureHandler)(ClientCtx *, const MdFeatureFrame *,
                                     MdFeatureOperation *, const cJSON *);
-static const ClientFeatureHandler client_feature_handlers[MD_WIRE_FEATURE_END] = {0};
+static bool client_queue_feature(ClientCtx *ctx, const MdFeatureFrame *frame,
+                                 MdFeatureSendClass send_class) {
+    ClientWriter *w = &ctx->writer;
+    if (!w->stream) return false;
+    pthread_mutex_lock(&w->mu);
+    bool ok = !w->stopping && (w->features & md_feature_grant(frame->feature)) &&
+        md_feature_queue_push(&w->feature, frame, MD_FEATURE_VIEWER, 0, send_class, md_monotonic_ns());
+    if (ok) pthread_cond_signal(&w->ready);
+    pthread_mutex_unlock(&w->mu);
+    return ok;
+}
+
+static void client_screenshot_abort(ClientCtx *ctx, const char *status, bool cancel) {
+    if (ctx->screenshot_op) {
+        uint64_t id = ctx->screenshot_id;
+        if (!cancel) {
+            pthread_mutex_lock(&ctx->writer.mu);
+            md_feature_queue_cancel(&ctx->writer.feature, id);
+            pthread_mutex_unlock(&ctx->writer.mu);
+        } else {
+            /* Keep a queued START ahead of CANCEL so the host knows the ID. */
+            MdFeatureFrame frame = {.feature = MD_WIRE_SCREENSHOT, .kind = MD_FEATURE_CANCEL,
+                .operation_id = id};
+            client_queue_feature(ctx, &frame, MD_SEND_TERMINAL);
+        }
+        md_feature_retire(ctx->screenshot_op);
+        ctx->screenshot_op = NULL;
+    }
+    md_viewer_screenshot_clear(&ctx->screenshot);
+    ctx->screenshot_status = status;
+}
+
+static void client_request_screenshot(ClientCtx *ctx) {
+    if (ctx->screenshot_op || !ctx->writer.stream || ctx->screenshot_id == UINT64_MAX ||
+        !(ctx->granted_features & MD_FEATURE_SCREENSHOT)) return;
+    MdFeatureFrame start = {.feature = MD_WIRE_SCREENSHOT, .kind = MD_FEATURE_START,
+        .operation_id = ++ctx->screenshot_id, .body = (const uint8_t *)"{}", .body_len = 2};
+    if (md_feature_admit(&ctx->feature_ops, &start, MD_FEATURE_VIEWER, ctx->bound_features,
+            ctx->granted_features, &ctx->screenshot_op) != MD_FEATURE_DISPATCH ||
+        !client_queue_feature(ctx, &start, MD_SEND_ORDERED)) {
+        client_screenshot_abort(ctx, "Could not request screenshot", false);
+        return;
+    }
+    md_viewer_screenshot_clear(&ctx->screenshot);
+    ctx->screenshot_status = "Receiving screenshot…";
+    ctx->screenshot_deadline = md_feature_stall_deadline(MD_WIRE_SCREENSHOT, md_monotonic_ns());
+}
+
+static void client_screenshot_feature(ClientCtx *ctx, const MdFeatureFrame *frame,
+                                      MdFeatureOperation *op, const cJSON *json) {
+    if (frame->kind == MD_FEATURE_CANCEL) {
+        client_screenshot_abort(ctx, "Screenshot cancelled", false);
+        return;
+    }
+    MdFeatureFrame credit;
+    switch (md_viewer_screenshot_receive(&ctx->screenshot, frame, json, &credit)) {
+    case MD_SCREENSHOT_RECEIVING:
+        op->opened = true;
+        if (md_feature_credit(&op->flow[MD_FEATURE_HOST], false, credit.position, credit.value) != MD_FEATURE_INVALID &&
+            client_queue_feature(ctx, &credit, MD_SEND_PROGRESS)) {
+            ctx->screenshot_deadline = md_feature_stall_deadline(MD_WIRE_SCREENSHOT, md_monotonic_ns());
+            break;
+        }
+        /* Fall through: cannot deliver the credit. */
+    case MD_SCREENSHOT_REJECTED:
+        client_screenshot_abort(ctx, "Screenshot transfer failed", true);
+        break;
+    case MD_SCREENSHOT_FAILED:
+        client_screenshot_abort(ctx, "Host could not provide a screenshot", false);
+        break;
+    case MD_SCREENSHOT_COMPLETE:
+        md_feature_retire(op);
+        ctx->screenshot_op = NULL;
+        ctx->screenshot_status = NULL;
+        break;
+    }
+}
+
+static const ClientFeatureHandler client_feature_handlers[MD_WIRE_FEATURE_END] = {
+    [MD_WIRE_SCREENSHOT] = client_screenshot_feature,
+};
 
 static void client_handle_feature(ClientCtx *ctx, const MdPacketHeader *hdr, const uint8_t *payload) {
     MdFeatureFrame frame;
@@ -1386,6 +1475,8 @@ static void client_handle_feature(ClientCtx *ctx, const MdPacketHeader *hdr, con
     MdFeatureAdmission result = md_feature_receive(&ctx->feature_ops, payload, hdr->payload_len,
         MD_FEATURE_HOST, ctx->bound_features, ctx->granted_features, &frame, &op, &json);
     if (result == MD_FEATURE_CLOSE) md_stream_close(ctx->stream);
+    else if (result == MD_FEATURE_FLOW_ERROR && frame.feature == MD_WIRE_SCREENSHOT)
+        client_screenshot_abort(ctx, "Screenshot transfer failed", true);
     else if (result != MD_FEATURE_DROP) {
         ClientFeatureHandler handle = client_feature_handlers[frame.feature];
         if (result == MD_FEATURE_CANCELLED || result == MD_FEATURE_FLOW_ERROR ||
@@ -1554,6 +1645,10 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
         .phase = ctx->phase,
         .error = ctx->error,
         .granted_caps = ctx->granted_caps,
+        .screenshot_available = stream && (ctx->granted_features & MD_FEATURE_SCREENSHOT) && !ctx->screenshot_op,
+        .screenshot_status = stream ? ctx->screenshot_status : NULL,
+        .screenshot_png = stream && ctx->screenshot.complete ? ctx->screenshot.png : NULL,
+        .screenshot_length = stream && ctx->screenshot.complete ? ctx->screenshot.length : 0,
         .paused = ctx->paused,
         .connected    = stream && md_stream_is_connected(stream),
         .reconnecting = ctx->recovery.retrying,
@@ -1642,6 +1737,9 @@ static void pump_client_ui(ClientCtx *ctx, MdStream *stream) {
     if (ctx->renderer && md_renderer_poll_events(ctx->renderer) < 0) g_running = 0;
     render_client_overlay(ctx, stream);
     MdOverlayAction action = md_overlay_take_action(ctx->overlay);
+    if (ctx->screenshot_op && md_monotonic_ns() >= ctx->screenshot_deadline)
+        client_screenshot_abort(ctx, "Screenshot timed out", true);
+    if (action == MD_OVERLAY_SCREENSHOT && stream) client_request_screenshot(ctx);
     if (action == MD_OVERLAY_QUIT) g_running = 0;
     if (action == MD_OVERLAY_DISCONNECT || !g_running) {
         ctx->paused = true;
@@ -2742,6 +2840,9 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
                     ctx.writer.features = grants.features;
                     pthread_cond_signal(&ctx.writer.ready);
                     pthread_mutex_unlock(&ctx.writer.mu);
+                    if (!(grants.features & MD_FEATURE_SCREENSHOT) &&
+                        (ctx.screenshot_op || ctx.screenshot.complete))
+                        client_screenshot_abort(&ctx, "Screenshot grant removed", false);
                     uint32_t lost = previous & ~grants.granted;
                     if (lost) fprintf(stderr, "client: live grants reduced to 0x%x\n", grants.granted);
                     if (lost & MD_CAP_INPUT) ctx.viewer_input = (MdViewerInput){0};

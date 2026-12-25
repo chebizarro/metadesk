@@ -31,7 +31,8 @@ typedef struct {
 typedef struct {
     HostCaptureOwner *owner;
     uint64_t geometry;
-    const MdMcpLease *lease;
+    bool (*cancel)(void *);
+    void *cancel_data;
 } ScreenshotFence;
 
 HostScreenshotService *host_screenshot_service_create(HostCaptureOwner *owner)
@@ -90,14 +91,18 @@ HostServiceSlot host_screenshot_service_slot(const HostServices *services)
         .stop = screenshot_slot_stop, .destroy = screenshot_slot_destroy };
 }
 
-static uint64_t screenshot_geometry(void *data)
+uint64_t host_screenshot_service_generation(HostScreenshotService *service)
 {
-    HostScreenshotService *service = data;
     if (!service || (atomic_load(&service->state) & SCREENSHOT_STOPPING)) return 0;
 #ifdef MD_HAVE_PORTAL_INPUT
     if (service->portal && md_portal_session_revoked(service->portal)) return 0;
 #endif
     return host_capture_owner_generation(service->owner);
+}
+
+static uint64_t screenshot_geometry(void *data)
+{
+    return host_screenshot_service_generation(data);
 }
 
 static uint32_t screenshot_ready(void *data)
@@ -108,11 +113,11 @@ static uint32_t screenshot_ready(void *data)
 static bool cancelled(void *data)
 {
     ScreenshotFence *fence = data;
-    return !md_mcp_lease_valid(fence->lease) ||
+    return (fence->cancel && fence->cancel(fence->cancel_data)) ||
         host_capture_owner_generation(fence->owner) != fence->geometry;
 }
 
-static cJSON *frame_metadata(const HostScreenshot *frame, bool full)
+cJSON *host_screenshot_metadata(const HostScreenshot *frame, bool full)
 {
     char geometry[21], capture_ns[21];
     snprintf(geometry, sizeof(geometry), "%" PRIu64, frame->generation);
@@ -139,16 +144,17 @@ fail:
     return NULL;
 }
 
-static MdMcpBlob *screenshot_work(const MdMcpLease *lease, void *data)
+MdMcpCode host_screenshot_service_capture(HostScreenshotService *service,
+    const MdCaptureRegion *region, uint64_t geometry, bool (*cancel)(void *),
+    void *cancel_data, HostScreenshot *out)
 {
-    ScreenshotJob *job = data;
-    HostCaptureOwner *owner = job->service->owner;
+    HostCaptureOwner *owner = service->owner;
     HostCaptureFrame snapshot;
     HostScreenshot image = {0};
-    char *encoded = NULL;
-    cJSON *meta = NULL;
     MdMcpCode code = MD_MCP_OK;
-    switch (host_capture_owner_screenshot(owner, job->geometry, &snapshot)) {
+    *out = image;
+    if (cancel && cancel(cancel_data)) return MD_MCP_CANCELLED;
+    switch (host_capture_owner_screenshot(owner, geometry, &snapshot)) {
     case HOST_CAPTURE_SNAPSHOT_LOST: code = MD_MCP_SOURCE_LOST; break;
     case HOST_CAPTURE_SNAPSHOT_STALE: code = MD_MCP_STALE_GEOMETRY; break;
     case HOST_CAPTURE_SNAPSHOT_UNAVAILABLE: code = MD_MCP_UNAVAILABLE; break;
@@ -158,9 +164,9 @@ static MdMcpBlob *screenshot_work(const MdMcpLease *lease, void *data)
         code = MD_MCP_TOO_LARGE;
         break;
     case HOST_CAPTURE_SNAPSHOT_OK: {
-        ScreenshotFence fence = { owner, snapshot.generation, lease };
+        ScreenshotFence fence = { owner, snapshot.generation, cancel, cancel_data };
         HostScreenshotStatus status = host_screenshot_encode(&snapshot,
-            job->region.width ? &job->region : NULL, cancelled, &fence, &image);
+            region, cancelled, &fence, &image);
         switch (status) {
         case HOST_SCREENSHOT_OK: break;
         case HOST_SCREENSHOT_INVALID: code = MD_MCP_INVALID_ARGS; break;
@@ -171,18 +177,40 @@ static MdMcpBlob *screenshot_work(const MdMcpLease *lease, void *data)
         break;
     }
     }
+    if (image.generation) {
+        uint64_t current = host_screenshot_service_generation(service);
+        if (!current) code = MD_MCP_SOURCE_LOST;
+        else if (current != image.generation) code = MD_MCP_STALE_GEOMETRY;
+    }
+    if (code) {
+        free(image.png);
+        image.png = NULL;
+        image.png_size = 0;
+    }
+    *out = image;
+    return code;
+}
+
+static bool mcp_cancelled(void *data)
+{
+    return !md_mcp_lease_valid(data);
+}
+
+static MdMcpBlob *screenshot_work(const MdMcpLease *lease, void *data)
+{
+    ScreenshotJob *job = data;
+    HostScreenshot image;
+    char *encoded = NULL;
+    cJSON *meta = NULL;
+    MdMcpCode code = host_screenshot_service_capture(job->service,
+        job->region.width ? &job->region : NULL, job->geometry, mcp_cancelled, (void *)lease, &image);
     if (!code) {
         encoded = malloc(4 * ((image.png_size + 2) / 3) + 1);
         if (!encoded || EVP_EncodeBlock((unsigned char *)encoded, image.png, (int)image.png_size) < 0)
             code = MD_MCP_UNAVAILABLE;
     }
-    if (image.generation) {
-        uint64_t current = host_capture_owner_generation(owner);
-        if (!current) code = MD_MCP_SOURCE_LOST;
-        else if (current != image.generation) code = MD_MCP_STALE_GEOMETRY;
-    }
     if (!code || code == MD_MCP_TOO_LARGE) {
-        meta = frame_metadata(&image, !code);
+        meta = host_screenshot_metadata(&image, !code);
         if (!meta) code = MD_MCP_UNAVAILABLE;
     }
     MdMcpBlob *result = md_mcp_lease_result(lease, "ready", code, meta,
@@ -194,21 +222,27 @@ static MdMcpBlob *screenshot_work(const MdMcpLease *lease, void *data)
     return result;
 }
 
-static void screenshot_idle(HostScreenshotService *service)
+MdMcpCode host_screenshot_service_reserve(HostScreenshotService *service)
 {
-    /* Fall through without a lock for normal admission failure or worker
-     * completion. Signal only if a host shutdown could be waiting. */
-    if (atomic_fetch_and(&service->state, ~SCREENSHOT_BUSY) & SCREENSHOT_STOPPING) {
-        pthread_mutex_lock(&service->mu);
+    if (!screenshot_ready(service)) return MD_MCP_UNAVAILABLE;
+    unsigned state = 0;
+    if (!atomic_compare_exchange_strong(&service->state, &state, SCREENSHOT_BUSY))
+        return (state & SCREENSHOT_STOPPING) ? MD_MCP_UNAVAILABLE : MD_MCP_BUSY;
+    return MD_MCP_OK;
+}
+
+void host_screenshot_service_release(HostScreenshotService *service)
+{
+    pthread_mutex_lock(&service->mu);
+    if (atomic_fetch_and(&service->state, ~SCREENSHOT_BUSY) & SCREENSHOT_STOPPING)
         pthread_cond_signal(&service->idle);
-        pthread_mutex_unlock(&service->mu);
-    }
+    pthread_mutex_unlock(&service->mu);
 }
 
 static void release_job(void *data)
 {
     ScreenshotJob *job = data;
-    screenshot_idle(job->service);
+    host_screenshot_service_release(job->service);
     free(job);
 }
 
@@ -216,13 +250,11 @@ static MdMcpOutcome screenshot_start(void *data, const MdMcpCaller *caller,
                                      const uint32_t region[4], uint64_t geometry)
 {
     HostScreenshotService *service = data;
-    if (!screenshot_ready(service)) return (MdMcpOutcome){ .code = MD_MCP_UNAVAILABLE };
-    unsigned state = 0;
-    if (!atomic_compare_exchange_strong(&service->state, &state, SCREENSHOT_BUSY))
-        return (MdMcpOutcome){ .code = (state & SCREENSHOT_STOPPING) ? MD_MCP_UNAVAILABLE : MD_MCP_BUSY };
+    MdMcpCode code = host_screenshot_service_reserve(service);
+    if (code) return (MdMcpOutcome){ .code = code };
     ScreenshotJob *job = calloc(1, sizeof(*job));
     if (!job) {
-        screenshot_idle(service);
+        host_screenshot_service_release(service);
         return (MdMcpOutcome){ .code = MD_MCP_UNAVAILABLE };
     }
     job->service = service;

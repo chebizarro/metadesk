@@ -117,6 +117,19 @@ typedef struct {
     pthread_mutex_t desktop_access_mu; /* never acquired under client_mu or access->mu */
     pthread_mutex_t input_mu;   /* serialize native actions with input retargeting */
     HostWriter    writer;       /* owned/joined by the serve loop */
+#ifdef MD_HAVE_SCREENSHOT
+    HostScreenshotService *screenshot_service;
+    struct {
+        pthread_t thread;
+        bool started;
+        atomic_bool done, cancelled;
+        MdFeatureOperation *op; /* ingress-owned */
+        uint64_t work_deadline, stall_deadline;
+        uint64_t generation, sent; /* client_mu: writer's DATA fence */
+        HostScreenshot image;
+        MdMcpCode code;
+    } screenshot;
+#endif
     MdFeatureOperations feature_ops; /* ingress owner */
     MdAgent      *agent;
     MdInput      *input;        /* raw human input injection (MD_PKT_INPUT) */
@@ -198,6 +211,9 @@ typedef struct {
 
 static void host_request_initial_frame(HostCtx *ctx);
 static void host_release_input(HostCtx *ctx);
+#ifdef MD_HAVE_SCREENSHOT
+static void host_screenshot_drain(HostCtx *ctx);
+#endif
 
 static bool host_policy_permit(HostCtx *ctx, uint32_t required) {
     return host_running() && (!ctx->access ||
@@ -304,6 +320,17 @@ static void *host_write_packets(void *arg) {
             free(pkt.data);
             continue;
         }
+#ifdef MD_HAVE_SCREENSHOT
+        if (pkt.type == MD_PKT_FEATURE && pkt.feature.feature == MD_WIRE_SCREENSHOT &&
+            pkt.feature.kind == MD_FEATURE_DATA) {
+            if (!ctx->screenshot.generation || ctx->screenshot.generation !=
+                host_screenshot_service_generation(ctx->screenshot_service)) {
+                free(pkt.data);
+                continue;
+            }
+            ctx->screenshot.sent = pkt.feature.position + pkt.feature.body_len;
+        }
+#endif
         uint32_t seq = ctx->pkt_seq++;
         if (pkt.type == MD_PKT_VIDEO_FRAME) {
             w->feature.audio_sent = w->feature.reliable_sent = false;
@@ -389,6 +416,9 @@ static void host_stop_writer(HostCtx *ctx, MdStream *client) {
         md_send_queue_clear(&w->feature);
         pthread_cond_destroy(&w->ready);
     }
+#ifdef MD_HAVE_SCREENSHOT
+    host_screenshot_drain(ctx);
+#endif
     md_feature_operations_clear(&ctx->feature_ops);
 }
 
@@ -1317,7 +1347,16 @@ typedef void (*HostFeatureHandler)(HostCtx *, const MdFeatureFrame *,
                                   MdFeatureOperation *, const cJSON *);
 /* Only installed services register a handler. Authorization and availability
  * are independent: an authorized START still gets a terminal STATE. */
-static const HostFeatureHandler host_feature_handlers[MD_WIRE_FEATURE_END] = {0};
+#ifdef MD_HAVE_SCREENSHOT
+static void host_screenshot_feature(HostCtx *, const MdFeatureFrame *, MdFeatureOperation *, const cJSON *);
+#endif
+static const HostFeatureHandler host_feature_handlers[MD_WIRE_FEATURE_END] = {
+#ifdef MD_HAVE_SCREENSHOT
+    [MD_WIRE_SCREENSHOT] = host_screenshot_feature,
+#else
+    0
+#endif
+};
 
 /* client_mu held; unlike control, pressure on this queue is local. */
 static bool host_enqueue_feature(HostCtx *ctx, const MdFeatureFrame *frame, uint32_t epoch,
@@ -1333,6 +1372,192 @@ static bool host_enqueue_feature(HostCtx *ctx, const MdFeatureFrame *frame, uint
     return true;
 }
 
+#ifdef MD_HAVE_SCREENSHOT
+static bool host_screenshot_cancelled(void *data) {
+    HostCtx *ctx = data;
+    return atomic_load(&ctx->screenshot.cancelled) || !host_running() ||
+        md_monotonic_ns() >= ctx->screenshot.work_deadline ||
+        !(host_grant_update(ctx).grants.features & MD_FEATURE_SCREENSHOT);
+}
+
+static void *host_screenshot_work(void *data) {
+    HostCtx *ctx = data;
+    ctx->screenshot.code = host_screenshot_service_capture(ctx->screenshot_service,
+        NULL, 0, host_screenshot_cancelled, ctx, &ctx->screenshot.image);
+    if (md_monotonic_ns() >= ctx->screenshot.work_deadline)
+        ctx->screenshot.code = MD_MCP_TIMEOUT;
+    host_screenshot_service_release(ctx->screenshot_service);
+    atomic_store(&ctx->screenshot.done, true);
+    return NULL;
+}
+
+static void host_screenshot_drain(HostCtx *ctx) {
+    if (ctx->screenshot.started) {
+        atomic_store(&ctx->screenshot.cancelled, true);
+        pthread_join(ctx->screenshot.thread, NULL);
+        ctx->screenshot.started = false;
+    }
+    free(ctx->screenshot.image.png);
+    ctx->screenshot.image = (HostScreenshot){0};
+    ctx->screenshot.op = NULL;
+    pthread_mutex_lock(&ctx->client_mu);
+    ctx->screenshot.generation = 0;
+    pthread_mutex_unlock(&ctx->client_mu);
+}
+
+/* client_mu held; purge unsent bytes before an error or cancellation. */
+static void host_screenshot_finish(HostCtx *ctx, const char *body, bool purge) {
+    MdFeatureOperation *op = ctx->screenshot.op;
+    if (purge) md_feature_queue_cancel(&ctx->writer.feature, op->id);
+    if (body) {
+        MdFeatureFrame state = {.feature = MD_WIRE_SCREENSHOT, .kind = MD_FEATURE_STATE,
+            .operation_id = op->id, .body = (const uint8_t *)body, .body_len = strlen(body)};
+        if (!host_enqueue_feature(ctx, &state, ctx->control_epoch, MD_SEND_TERMINAL) && !purge)
+            return; /* Retry the successful terminal state on the next turn. */
+    }
+    md_feature_retire(op);
+    ctx->screenshot.op = NULL;
+    ctx->screenshot.generation = 0;
+    if (ctx->screenshot.started) atomic_store(&ctx->screenshot.cancelled, true);
+    else {
+        free(ctx->screenshot.image.png);
+        ctx->screenshot.image = (HostScreenshot){0};
+    }
+}
+
+static const char *host_screenshot_error(MdMcpCode code) {
+    switch (code) {
+    case MD_MCP_TIMEOUT: return "{\"error\":\"timeout\"}";
+    case MD_MCP_BUSY: return "{\"error\":\"busy\"}";
+    case MD_MCP_TOO_LARGE: return "{\"error\":\"too_large\"}";
+    case MD_MCP_SOURCE_LOST:
+    case MD_MCP_STALE_GEOMETRY: return "{\"error\":\"source_lost\"}";
+    default: return "{\"error\":\"unavailable\"}";
+    }
+}
+
+static char *host_screenshot_state(const HostScreenshot *image, bool ready) {
+    cJSON *metadata = host_screenshot_metadata(image, ready);
+    bool ok = ready ? cJSON_AddStringToObject(metadata, "status", "ready") &&
+                      cJSON_AddNumberToObject(metadata, "length", (double)image->png_size)
+                    : cJSON_AddStringToObject(metadata, "error", "too_large") != NULL;
+    char *body = ok ? cJSON_PrintUnformatted(metadata) : NULL;
+    cJSON_Delete(metadata);
+    return body;
+}
+
+static void host_screenshot_feature(HostCtx *ctx, const MdFeatureFrame *frame,
+                                   MdFeatureOperation *op, const cJSON *json) {
+    if (frame->kind == MD_FEATURE_CREDIT) return; /* Pump uses the admitted credit. */
+    pthread_mutex_lock(&ctx->client_mu);
+    if (frame->kind == MD_FEATURE_CANCEL) {
+        /* Admission retired the slot; the handler runs before it can be reused. */
+        if (ctx->screenshot.op && !ctx->screenshot.op->id) {
+            ctx->screenshot.op = NULL;
+            ctx->screenshot.generation = 0;
+            if (ctx->screenshot.started) atomic_store(&ctx->screenshot.cancelled, true);
+            else {
+                free(ctx->screenshot.image.png);
+                ctx->screenshot.image = (HostScreenshot){0};
+            }
+        }
+    } else if (frame->kind == MD_FEATURE_START) {
+        const char *error = NULL;
+        if (!md_feature_json_fields(json, NULL, 0)) error = "{\"error\":\"invalid_args\"}";
+        else if (ctx->screenshot.op || ctx->screenshot.started) error = host_screenshot_error(MD_MCP_BUSY);
+        else if (!(host_grant_update(ctx).grants.features & MD_FEATURE_SCREENSHOT))
+            error = host_screenshot_error(MD_MCP_DENIED);
+        else {
+            MdMcpCode code = host_screenshot_service_reserve(ctx->screenshot_service);
+            if (code) error = host_screenshot_error(code);
+            else {
+                atomic_store(&ctx->screenshot.done, false);
+                atomic_store(&ctx->screenshot.cancelled, false);
+                ctx->screenshot.work_deadline = md_monotonic_ns() + UINT64_C(2000000000);
+                if (!pthread_create(&ctx->screenshot.thread, NULL, host_screenshot_work, ctx)) {
+                    ctx->screenshot.op = op;
+                    ctx->screenshot.started = true;
+                } else {
+                    host_screenshot_service_release(ctx->screenshot_service);
+                    error = host_screenshot_error(MD_MCP_UNAVAILABLE);
+                }
+            }
+        }
+        if (error) {
+            MdFeatureFrame state = {.feature = MD_WIRE_SCREENSHOT, .kind = MD_FEATURE_STATE,
+                .operation_id = frame->operation_id, .body = (const uint8_t *)error, .body_len = strlen(error)};
+            host_enqueue_feature(ctx, &state, ctx->control_epoch, MD_SEND_TERMINAL);
+            md_feature_retire(op);
+        }
+    }
+    pthread_mutex_unlock(&ctx->client_mu);
+}
+
+static void host_screenshot_pump(HostCtx *ctx) {
+    if (!ctx->screenshot.op && !ctx->screenshot.started) return;
+    if (ctx->screenshot.started && atomic_load(&ctx->screenshot.done)) {
+        pthread_join(ctx->screenshot.thread, NULL);
+        ctx->screenshot.started = false;
+        if (!ctx->screenshot.op) {
+            free(ctx->screenshot.image.png);
+            ctx->screenshot.image = (HostScreenshot){0};
+            return;
+        }
+    }
+    pthread_mutex_lock(&ctx->client_mu);
+    MdFeatureOperation *op = ctx->screenshot.op;
+    HostScreenshot *image = &ctx->screenshot.image;
+    uint64_t now = md_monotonic_ns();
+    if (!op) goto done;
+    if (!(host_grant_update(ctx).grants.features & MD_FEATURE_SCREENSHOT))
+        host_screenshot_finish(ctx, NULL, true);
+    else if (ctx->screenshot.started) {
+        if (now >= ctx->screenshot.work_deadline)
+            host_screenshot_finish(ctx, "{\"error\":\"timeout\"}", true);
+    } else if (ctx->screenshot.code) {
+        char *oversized = ctx->screenshot.code == MD_MCP_TOO_LARGE
+            ? host_screenshot_state(image, false) : NULL;
+        host_screenshot_finish(ctx, oversized ? oversized : host_screenshot_error(ctx->screenshot.code), true);
+        cJSON_free(oversized);
+    } else if (image->generation != host_screenshot_service_generation(ctx->screenshot_service)) {
+        host_screenshot_finish(ctx, host_screenshot_error(MD_MCP_SOURCE_LOST), true);
+    } else if (!op->opened) {
+        char *body = host_screenshot_state(image, true);
+        MdFeatureFrame state = {.feature = MD_WIRE_SCREENSHOT, .kind = MD_FEATURE_STATE,
+            .operation_id = op->id, .body = (const uint8_t *)body, .body_len = body ? strlen(body) : 0};
+        bool queued = body && host_enqueue_feature(ctx, &state, ctx->control_epoch, MD_SEND_ORDERED);
+        cJSON_free(body);
+        if (queued) {
+            op->opened = true;
+            ctx->screenshot.generation = image->generation;
+            ctx->screenshot.sent = 0;
+            ctx->screenshot.stall_deadline = md_feature_stall_deadline(MD_WIRE_SCREENSHOT, now);
+        } else if (now >= md_feature_stall_deadline(MD_WIRE_SCREENSHOT, ctx->screenshot.work_deadline))
+            host_screenshot_finish(ctx, "{\"error\":\"timeout\"}", true);
+    } else {
+        MdFeatureFlow *flow = &op->flow[MD_FEATURE_HOST];
+        if (now >= ctx->screenshot.stall_deadline)
+            host_screenshot_finish(ctx, "{\"error\":\"timeout\"}", true);
+        else if (flow->consumed == image->png_size)
+            host_screenshot_finish(ctx, "{\"status\":\"closed\"}", false);
+        else if (flow->next < image->png_size && flow->next < flow->cap) {
+            size_t len = image->png_size - flow->next;
+            if (len > MD_FEATURE_DATA_MAX) len = MD_FEATURE_DATA_MAX;
+            if (len > flow->cap - flow->next) len = flow->cap - flow->next;
+            MdFeatureFrame data = {.feature = MD_WIRE_SCREENSHOT, .kind = MD_FEATURE_DATA,
+                .operation_id = op->id, .position = flow->next,
+                .body = image->png + flow->next, .body_len = len};
+            if (host_enqueue_feature(ctx, &data, ctx->control_epoch, MD_SEND_PROGRESS)) {
+                flow->next += len;
+                ctx->screenshot.stall_deadline = md_feature_stall_deadline(MD_WIRE_SCREENSHOT, now);
+            }
+        }
+    }
+done:
+    pthread_mutex_unlock(&ctx->client_mu);
+}
+#endif
+
 static void host_handle_feature(HostCtx *ctx, const MdPacketHeader *hdr, const uint8_t *payload) {
     MdFeatureFrame frame;
     MdFeatureOperation *op;
@@ -1345,6 +1570,14 @@ static void host_handle_feature(HostCtx *ctx, const MdPacketHeader *hdr, const u
     if (result == MD_FEATURE_DISPATCH && md_feature_is_file_data(&frame) &&
         !md_feature_file_take(&ctx->writer.files, frame.body_len, md_monotonic_ns(), NULL))
         result = MD_FEATURE_FLOW_ERROR;
+#ifdef MD_HAVE_SCREENSHOT
+    if (op && ctx->screenshot.op == op && (result == MD_FEATURE_FLOW_ERROR ||
+        (result == MD_FEATURE_DISPATCH && (frame.kind == MD_FEATURE_COMMAND ||
+           (frame.kind == MD_FEATURE_CREDIT && frame.position > ctx->screenshot.sent))))) {
+        host_screenshot_finish(ctx, "{\"error\":\"flow_control\"}", true);
+        result = MD_FEATURE_DROP;
+    }
+#endif
     if (result == MD_FEATURE_CANCELLED || result == MD_FEATURE_FLOW_ERROR)
         md_feature_queue_cancel(&ctx->writer.feature, frame.operation_id);
     pthread_mutex_unlock(&ctx->client_mu);
@@ -1778,7 +2011,6 @@ static void screenshot_source_lost(void *data)
 static void host_mcp_configure_services(MdMcpBridgeConfig *config, HostServices *services,
                                         HostMcpAcl *acl) {
 #ifdef MD_HAVE_SCREENSHOT
-    services->screenshot = host_screenshot_service_slot(services);
     if (services->screenshot.instance) {
         config->host_providers = &host_screenshot_providers;
         config->host_provider_context = services->screenshot.instance;
@@ -1893,6 +2125,9 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         acl = host_mcp_acl_start(acl_relays, acl_relay_count);
         if (!acl) goto cleanup;
     }
+#ifdef MD_HAVE_SCREENSHOT
+    services->screenshot = host_screenshot_service_slot(services);
+#endif
     host_mcp_configure_services(&cfg, services, acl);
     bridge = md_mcp_bridge_create(&cfg);
     if (!bridge) {
@@ -2162,6 +2397,9 @@ static void host_stop_services(HostCtx *ctx, HostServices *services, MdMcpBridge
     host_services_fence(services);
     host_services_invalidate(services);
     md_mcp_context_stop(md_mcp_server_context(md_mcp_bridge_get_server(bridge)));
+#ifdef MD_HAVE_SCREENSHOT
+    host_screenshot_drain(ctx);
+#endif
     pthread_mutex_lock(&ctx->client_mu);
     ++ctx->control_epoch;
     md_feature_operations_clear(&ctx->feature_ops);
@@ -2771,8 +3009,12 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
         md_account_startup_clear(&account);
         return 1;
     }
-    md_host_access_set_features(&access, capability_policy.enabled &
-        (do_capture ? UINT32_MAX : ~(MD_FEATURE_SCREENSHOT | MD_FEATURE_AUDIO_LIVE | MD_FEATURE_AUDIO_RECORD)));
+    uint32_t offered_features = capability_policy.enabled &
+        (do_capture ? UINT32_MAX : ~(MD_FEATURE_SCREENSHOT | MD_FEATURE_AUDIO_LIVE | MD_FEATURE_AUDIO_RECORD));
+#ifndef MD_HAVE_SCREENSHOT
+    offered_features &= ~MD_FEATURE_SCREENSHOT;
+#endif
+    md_host_access_set_features(&access, offered_features);
     md_host_access_lifecycle(&access, managed, "starting");
     MdManagementIpc *management = NULL;
     /* Initialize session state */
@@ -2916,6 +3158,12 @@ arm_capture:
 #endif
         goto shutdown;
     }
+#ifdef MD_HAVE_SCREENSHOT
+    services.screenshot = host_screenshot_service_slot(&services);
+    ctx.screenshot_service = services.screenshot.instance;
+    if (!ctx.screenshot_service)
+        md_host_access_set_features(&access, capability_policy.enabled & ~MD_FEATURE_SCREENSHOT);
+#endif
     display_width = first.frame.width;
     display_height = first.frame.height;
     output_rect = first.rect;
@@ -3380,6 +3628,9 @@ start_listener:
         uint32_t last_br = bitrate;
 
         while (host_running() && !atomic_load(&ctx.capture_failed) && md_stream_is_connected(client)) {
+#ifdef MD_HAVE_SCREENSHOT
+            host_screenshot_pump(&ctx);
+#endif
             host_expire_successor(&ctx);
             if (ctx.clipboard && !host_policy_permit(&ctx, MD_CAP_CLIPBOARD)) {
                 md_clipboard_destroy(ctx.clipboard);

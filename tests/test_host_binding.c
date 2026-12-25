@@ -18,6 +18,10 @@
 #undef md_mcp_bridge_run_supervised
 #include "../src/host/capture_owner.c" /* share the fixture's md_capture_create */
 #undef main
+#ifdef MD_HAVE_SCREENSHOT
+#include "../src/client/viewer_screenshot.h"
+#include <png.h>
+#endif
 #undef md_nostr_send_session_reply
 #undef md_agent_create
 #undef md_capture_create
@@ -2606,7 +2610,11 @@ static void test_feature_dispatch(void) {
                 reply.kind == MD_FEATURE_STATE && reply.operation_id == start.operation_id);
             cJSON *json = md_feature_parse_json(&reply);
             const char *error = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "error"));
+#ifdef MD_HAVE_SCREENSHOT
+            MD_CHECK(error && !strcmp(error, "unavailable"));
+#else
             MD_CHECK(error && !strcmp(error, "unsupported"));
+#endif
             cJSON_Delete(json);
         } else MD_CHECK(false);
     } else MD_CHECK(false);
@@ -2622,6 +2630,120 @@ static void test_feature_dispatch(void) {
     pthread_mutex_destroy(&ctx.client_mu);
     destroy_pair(p);
 }
+
+#ifdef MD_HAVE_SCREENSHOT
+static void screenshot_send(HostCtx *ctx, MdFeatureFrame frame) {
+    uint8_t wire[MD_FEATURE_PAYLOAD_MAX];
+    MdPacketHeader header = {.type = MD_PKT_FEATURE,
+        .payload_len = md_feature_encode(&frame, wire, sizeof(wire))};
+    MD_CHECK(header.payload_len);
+    handle_client_packet(ctx, &header, wire);
+}
+
+static bool screenshot_receive(Pair p, MdFeatureFrame *frame, uint8_t **body) {
+    MdPacketHeader header;
+    return !md_stream_recv(p.peer, &header, body, 1000) && header.type == MD_PKT_FEATURE &&
+        md_feature_decode(frame, *body, header.payload_len);
+}
+
+static void test_screenshot_transfer(void) {
+    fake_output_capture = true;
+    HostCaptureOwner *owner = host_capture_owner_create(&(MdCaptureConfig){0});
+    HostCaptureFrame first;
+    MD_CHECK(!host_capture_owner_arm(owner, 0, &first));
+    fake_output_capture = false;
+    HostScreenshotService *service = host_screenshot_service_create(owner);
+    MD_CHECK(service);
+
+    Pair p = pair();
+    MdSession s;
+    MdSessionAccept a = reserve_features(&s, MD_CAP_VIDEO, MD_FEATURE_SCREENSHOT);
+    send_proof(p, &a); MD_CHECK(!md_stream_accept_binding(p.host, &s));
+    ack_features(p, MD_CAP_VIDEO, MD_FEATURE_SCREENSHOT);
+    HostCtx ctx = {.session = &s, .screenshot_service = service};
+    MD_CHECK(!pthread_mutex_init(&ctx.client_mu, NULL));
+    MD_CHECK(!host_start_writer(&ctx, p.host));
+
+    MdFeatureFrame start = {.feature = MD_WIRE_SCREENSHOT, .kind = MD_FEATURE_START,
+        .operation_id = 1, .body = (const uint8_t *)"{}", .body_len = 2};
+    MdFeatureFrame frame, credit;
+    uint8_t *body = NULL;
+    cJSON *state = NULL;
+    MdViewerScreenshot shot = {0};
+
+    /* MCP and the viewer contend for the same service reservation. */
+    MD_CHECK(host_screenshot_service_reserve(service) == MD_MCP_OK);
+    screenshot_send(&ctx, start);
+    if (!screenshot_receive(p, &frame, &body)) { MD_CHECK(false); goto done; }
+    state = md_feature_parse_json(&frame);
+    const char *error = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(state, "error"));
+    MD_CHECK(error && !strcmp(error, "busy"));
+    cJSON_Delete(state); state = NULL;
+    free(body); body = NULL;
+    host_screenshot_service_release(service);
+
+    ++start.operation_id;
+    screenshot_send(&ctx, start);
+    if (!ctx.screenshot.started) { MD_CHECK(false); goto done; }
+    pthread_join(ctx.screenshot.thread, NULL);
+    ctx.screenshot.started = false;
+    host_screenshot_pump(&ctx);
+    if (!screenshot_receive(p, &frame, &body)) { MD_CHECK(false); goto done; }
+    state = md_feature_parse_json(&frame);
+    MD_CHECK(frame.operation_id == start.operation_id && frame.kind == MD_FEATURE_STATE);
+    const cJSON *width = cJSON_GetObjectItemCaseSensitive(state, "width");
+    MD_CHECK(cJSON_IsNumber(width) && width->valueint == (int)first.frame.width);
+    MD_CHECK(md_viewer_screenshot_receive(&shot, &frame, state, &credit) == MD_SCREENSHOT_RECEIVING);
+    cJSON_Delete(state); state = NULL;
+    free(body); body = NULL;
+    host_screenshot_pump(&ctx);
+    MD_CHECK(ctx.screenshot.op && !ctx.screenshot.op->flow[MD_FEATURE_HOST].next);
+
+    /* Feed only seven bytes of initial credit, then replenish after staging. */
+    MdFeatureFrame small = credit;
+    small.value = 7;
+    screenshot_send(&ctx, small);
+    do {
+        host_screenshot_pump(&ctx);
+        if (!screenshot_receive(p, &frame, &body)) { MD_CHECK(false); goto done; }
+        MD_CHECK(frame.kind == MD_FEATURE_DATA && frame.operation_id == start.operation_id);
+        if (!shot.received) MD_CHECK(frame.body_len == 7);
+        MD_CHECK(md_viewer_screenshot_receive(&shot, &frame, NULL, &credit) == MD_SCREENSHOT_RECEIVING);
+        size_t length;
+        MD_CHECK(!md_viewer_screenshot_take(&shot, &length) && !length);
+        free(body); body = NULL;
+        screenshot_send(&ctx, credit);
+    } while (shot.received < shot.length);
+
+    host_screenshot_pump(&ctx);
+    if (!screenshot_receive(p, &frame, &body)) { MD_CHECK(false); goto done; }
+    state = md_feature_parse_json(&frame);
+    MD_CHECK(md_viewer_screenshot_receive(&shot, &frame, state, &credit) == MD_SCREENSHOT_COMPLETE);
+    size_t length;
+    uint8_t *png = md_viewer_screenshot_take(&shot, &length);
+    png_image image = {.version = PNG_IMAGE_VERSION};
+    MD_CHECK(png && png_image_begin_read_from_memory(&image, png, length));
+    MD_CHECK(image.width == first.frame.width && image.height == first.frame.height);
+    image.format = PNG_FORMAT_RGB;
+    uint8_t *pixels = malloc(PNG_IMAGE_SIZE(image));
+    if (pixels && image.width && image.height) {
+        MD_CHECK(png_image_finish_read(&image, NULL, pixels, 0, NULL));
+        MD_CHECK(pixels[0] == 123 && pixels[PNG_IMAGE_SIZE(image) - 1] == 123);
+    }
+    free(pixels);
+    png_image_free(&image);
+    free(png);
+done:
+    cJSON_Delete(state);
+    free(body);
+    md_viewer_screenshot_clear(&shot);
+    host_stop_writer(&ctx, p.host);
+    pthread_mutex_destroy(&ctx.client_mu);
+    destroy_pair(p);
+    host_screenshot_service_destroy(service);
+    host_capture_owner_destroy(owner);
+}
+#endif
 
 static void test_encoder_epoch(void) {
     Pair p=pair(); MdSession s; MdSessionAccept a=reserve(&s,MD_CAP_VIDEO);
@@ -2942,6 +3064,9 @@ int main(int argc, char **argv) {
     test_feature_projection();
     test_legacy_feature_stream();
     test_feature_dispatch();
+#ifdef MD_HAVE_SCREENSHOT
+    test_screenshot_transfer();
+#endif
     test_quality_rebind();
     test_clipboard_dispatch();
     test_monitor_switch();

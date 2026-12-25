@@ -1055,6 +1055,7 @@ if enable_client
   client_sources = files(
     'src/client/main.c',
     'src/client/viewer_input.c',
+    'src/client/viewer_screenshot.c',
     'src/client/rates.c',
     'src/client/render.c',
     'src/client/ui.cpp',
@@ -1099,6 +1100,7 @@ if enable_client
   endif
   test_client_session = executable('test_client_session',
     files('tests/test_client_session.c', 'src/client/viewer_input.c', 'src/client/rates.c',
+          'src/client/viewer_screenshot.c',
           'src/client/render.c', 'src/client/ui.cpp'),
     include_directories : [core_inc, include_directories('src/client')],
     dependencies : [dep_metadesk, dep_sdl2, dep_imgui])
@@ -1515,6 +1517,9 @@ host_binding_sources = files('tests/test_host_binding.c', 'src/core/encode_openh
   'src/host/mcp_nostr_acl.c', 'src/host/mcp_proxy.c', 'src/host/capture_sync.c',
   'src/host/lifecycle.c', 'src/host/capture_cli.c', 'src/host/mcp_capture.c',
   'src/host/host_services.c', 'src/host/instance_lock.c') + screenshot_host_sources
+if dep_png.found()
+  host_binding_sources += files('src/client/viewer_screenshot.c')
+endif
 host_binding_deps = [dep_metadesk] + dep_oh_fetch + screenshot_host_deps
 test_host_binding = executable('test_host_binding', host_binding_sources,
   c_args : screenshot_host_args, dependencies : host_binding_deps)
