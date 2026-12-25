@@ -1,6 +1,6 @@
 # Native arm64 macOS 13.0 dependency profile
 
-Requires Python >= 3.12, Git, Xcode/SDK, CMake, Meson, Ninja, pkg-config, make and Perl.
+Requires Python >= 3.12, Git, Xcode/SDK, CMake, Meson, Ninja, pkg-config, make, Perl and GNU Libtool (`glibtool`, from Homebrew `libtool`).
 
 ```sh
 MD_DMG=1 /path/to/metadesk/packaging/macos/build-release.sh \

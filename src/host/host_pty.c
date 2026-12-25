@@ -195,19 +195,21 @@ static void audit_close(Audit *a)
 }
 
 static void audit(HostPty *pty, const Owner *owner, uint64_t generation, const char *event,
-                  const char *reason, const Slot *slot)
+                  const char *reason, const Slot *slot, uint64_t now)
 {
     const char *transport = !owner->context ? "stream" :
         owner->provenance == MD_MCP_STDIO ? "stdio" : "nip98";
+    const char *owner_class = !owner->context ? "viewer" :
+        owner->provenance == MD_MCP_STDIO ? "local" : "live_nip98";
     Audit *a = pty->audit;
     pthread_mutex_lock(&a->mu);
     if (a->size >= (slot ? AUDIT_SLOTS : AUDIT_SLOTS - 16)) ++a->dropped;
     else {
         char *line = a->lines[(a->head + a->size++) % AUDIT_SLOTS];
-        snprintf(line, AUDIT_LINE, "host[pty]: %s owner=%.*s transport=%s connection=%llu generation=%llu"
-        " reason=%s input=%llu written=%llu output=%llu exited=%d exit_code=%d exit_signal=%d\n",
-        event, 64, owner->peer, transport, (unsigned long long)owner->connection,
-        (unsigned long long)generation, reason,
+        snprintf(line, AUDIT_LINE, "host[pty]: %s owner_class=%s transport=%s generation=%llu"
+        " reason=%s duration_ms=%llu input=%llu written=%llu output=%llu exited=%d exit_code=%d exit_signal=%d\n",
+        event, owner_class, transport, (unsigned long long)generation, reason,
+        (unsigned long long)(slot && now >= slot->start ? (now - slot->start) / 1000000 : 0),
         (unsigned long long)(slot && slot->term ? slot->term->accepted : 0),
         (unsigned long long)(slot && slot->term ? slot->term->written : 0),
         (unsigned long long)(slot && slot->term ? slot->term->end : 0),
@@ -323,7 +325,7 @@ static void begin_close(HostPty *pty, Slot *s, uint64_t now, const char *reason,
         return;
     }
     if (s->state < CLOSING) {
-        audit(pty, &s->owner, s->gen, "stop", reason, s);
+        audit(pty, &s->owner, s->gen, "stop", reason, s, now);
         s->state = CLOSING;
         s->closing = now;
         s->drain = drain;
@@ -350,7 +352,7 @@ static void finish(HostPty *pty, Slot *s, uint64_t now)
                 begin_close(pty, other, now, "backend_disarmed", MD_MCP_UNAVAILABLE, false, false);
         }
     }
-    audit(pty, &s->owner, s->gen, "cleanup", s->cleanup ? "complete" : "unconfirmed", s);
+    audit(pty, &s->owner, s->gen, "close", s->cleanup ? "complete" : "unconfirmed", s, now);
     if (s->spawned) pty->launcher.release(pty->backend, s->gen, s->child);
     if (!stream_pending(s)) finish_activity(pty, s);
     s->state = s->error ? FAILED : CLOSED;
@@ -650,7 +652,7 @@ void host_pty_notify(HostPty *pty, uint64_t gen, HostPtyEvent event,
         case HOST_PTY_EXITED:
             if (s->exited) break;
             s->exited = true; s->exit_code = code; s->exit_signal = signal;
-            audit(pty, &s->owner, s->gen, "exit", "status", s);
+            audit(pty, &s->owner, s->gen, "exit", "status", s, now);
             /* Drain remaining bytes. EOF may precede or follow this event. */
             begin_close(pty, s, now, "exit", MD_MCP_OK, true, false);
             break;
@@ -807,11 +809,11 @@ static MdMcpCode admit(HostPty *pty, const Owner *owner, unsigned cols, unsigned
         transport, HOST_FEATURE_DUPLEX);
     memcpy(slot->handle, handle, sizeof(handle));
     *out = slot;
-    audit(pty, owner, slot->gen, "start", "admitted", slot);
+    audit(pty, owner, slot->gen, "open", "admitted", slot, now);
     wake(pty);
     return MD_MCP_OK;
 refuse:
-    audit(pty, owner, 0, "refusal", md_mcp_code_name(code), NULL);
+    audit(pty, owner, 0, "refusal", md_mcp_code_name(code), NULL, 0);
     return code;
 }
 

@@ -79,6 +79,9 @@ shlibs -e"$root/usr/bin/metadesk-host" -e"$root/usr/bin/metadesk-client" \
 printf '%s\n' "$deps" | grep -Eq '(^|, )libpng16-16(t64)?([ ,]|$)' || {
     echo "missing libpng runtime dependency in metadesk control" >&2; exit 1;
 }
+printf '%s\n' "$deps" | grep -Eq '(^|, )libvterm0([ ,]|$)' || {
+    echo "missing libvterm runtime dependency in metadesk control" >&2; exit 1;
+}
 pack "$root" metadesk <<EOF
 Section: net
 Depends: $deps

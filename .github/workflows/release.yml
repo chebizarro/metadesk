@@ -99,7 +99,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install build tools
-        run: brew install cmake meson ninja pkgconf
+        run: brew install cmake meson ninja pkgconf libtool
       - name: Identify macOS toolchain
         id: macos-toolchain
         run: |

@@ -57,6 +57,10 @@
     "version": "3.2.1-1",
     "license": "BSD-3-Clause, IJG and Zlib"
   },
+  "libvterm": {
+    "version": "0.3.3-1",
+    "license": "MIT"
+  },
   "libpng": {
     "version": "1.6.59-2",
     "license": "libpng-2.0"

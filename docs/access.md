@@ -85,6 +85,12 @@ privileges. No numeric masks or implicit capability dependencies are accepted.
 
 Feature rights are not base capabilities. The canonical feature vocabulary is
 `screenshot`, `audio-live`, `audio-record`, `files-read`, `files-write`, `shell`.
+**Shell: This grant runs arbitrary commands as you.** It is separate from
+`launch`, `input`, `agent` and the file grants. Grant it only to principals
+you trust with everything your desktop account can do. Cleanup is not
+isolation. Both Managers show the warning for an active or remembered shell
+grant.
+
 Feature rights are an optional separate private tag; the third field of a
 `p` tag remains a relay hint, never a grant:
 

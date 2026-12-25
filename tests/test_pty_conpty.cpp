@@ -138,10 +138,19 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && !std::strcmp(argv[1], "fixture")) return fixture();
     if (argc == 2 && !std::strcmp(argv[1], "--expect-disabled")) {
+        DWORD session, size;
+        HANDLE token;
+        TOKEN_ELEVATION elevation{};
+        CHECK(ProcessIdToSessionId(GetCurrentProcessId(), &session));
+        CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token));
+        CHECK(GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size));
+        CloseHandle(token);
+        CHECK(!session || elevation.TokenIsElevated);
         HostPty p;
-        CHECK(!host_pty_register_conpty(&p));
+        CHECK(p.changed && !host_pty_register_conpty(&p) && !p.backend && !p.events);
         CloseHandle(p.changed);
-        std::puts("ConPTY registration denied outside a limited desktop session");
+        std::printf("ConPTY registration denied: session=%lu elevated=%lu\n",
+                    session, elevation.TokenIsElevated);
         return 0;
     }
 

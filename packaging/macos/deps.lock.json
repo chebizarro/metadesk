@@ -16,6 +16,14 @@
     "sha256": "5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165"
   },
   {
+    "name": "libvterm",
+    "version": "0.3.3",
+    "type": "archive",
+    "url": "https://www.leonerd.org.uk/code/libvterm/libvterm-0.3.3.tar.gz",
+    "archive": "libvterm-0.3.3.tar.gz",
+    "sha256": "09156f43dd2128bd347cbeebe50d9a571d32c64e0cf18d211197946aff7226e0"
+  },
+  {
     "name": "libpng",
     "version": "1.6.59",
     "type": "archive",
