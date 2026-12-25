@@ -155,3 +155,30 @@ cc -std=c17 -Wall -Wextra -Werror $(pkg-config --cflags libavcodec libavutil) \
 This native-library probe checks the license of avcodec/avutil, enumerates
 codecs/parsers, rejects extras, and requires every requested encoder. It does
 not promise hardware encoder availability or exercise the runtime driver.
+
+### Installed screenshot check (native hosts)
+
+After installing a native host package, run the installed `metadesk-host` on
+an isolated, authorized test desktop showing only synthetic pixels. Arm a
+healthy capture source locally and enable `screenshot` in its capability
+policy. Use a private relay and a disposable identity with **live** `agent`
+and `screenshot` grants (see [MCP authentication](../docs/mcp-auth.md#screenshot-grants)).
+Bearer or static npub authorization is not sufficient. Do not use a shared
+desktop or grant capture permissions to the OCI profile for this check.
+
+Use a full-frame high-entropy RGB pattern roughly 1310×1320 **capture
+pixels** (not logical points), without scaling or interpolation. Set the
+test display or pattern geometry to deliver a PNG over 5,100,000 bytes and
+at most 5 MiB. A tiny image verifies neither the large response nor the proxy
+transport boundary.
+
+```sh
+python3 packaging/smoke-screenshot.py /path/to/installed/metadesk-host \
+    http://127.0.0.1:7710/mcp /path/to/disposable-test.key
+```
+
+Use the package-manager-installed executable on Linux, the host under
+`Metadesk.app/Contents/MacOS` on macOS, or the installed `metadesk-host.exe`
+on Windows. Run both the server and this proxy from the same installed
+artifact; a build-tree or fixture server is not package acceptance. The
+probe prints the PNG byte count, never the pixels or credential.

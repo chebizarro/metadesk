@@ -1859,6 +1859,9 @@ test('private session log relay publishing', find_program('python3'),
   env : nostr_test_env, timeout : 20,
 )
 
+test('installed screenshot probe', find_program('python3', 'python'),
+  args : ['-B', files('packaging/test-smoke-screenshot.py')])
+
 test('Windows MSI packaging authoring', find_program('python3', 'python'),
   args : ['-B', files('packaging/windows/test-packaging.py')])
 
