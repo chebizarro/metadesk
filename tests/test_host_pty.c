@@ -496,6 +496,7 @@ static void test_stream(void)
     WAIT(&f, atomic_load(&f.released) == 1);
     host_pty_stream_pump(f.pty, 3, &ops, send_wire, &w);
     MD_CHECK(!strcmp(w.state, "failed") && !strcmp(w.code, "timeout"));
+    host_pty_stream_terminal_dequeued(f.pty, 3, &ops, 1);
     MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_CREDIT, 1, MD_FEATURE_DATA_MAX, MD_FEATURE_DATA_MAX, NULL) == MD_FEATURE_DROP);
     MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_START, 1, 0, 0, "{}") == MD_FEATURE_CLOSE);
     w.chunks = 0;
@@ -526,6 +527,25 @@ static void test_stream(void)
     MD_CHECK(viewer(&f, &ops, &w, MD_FEATURE_CREDIT, 2, 0, MD_FEATURE_DATA_MAX, NULL) == MD_FEATURE_DISPATCH);
     host_pty_stream_pump(f.pty, 3, &ops, send_wire, &w);
     MD_CHECK(!strcmp(w.state, "closed") && w.chunks == 1);
+    /* Process cleanup has finished but the writer still owns final bytes.
+     * The status ID remains usable until terminal dequeue. */
+    uint64_t status_id = 0, wire_id = 0;
+    pthread_mutex_lock(&f.services.status_mu);
+    for (size_t i = 0; i < HOST_FEATURE_ACTIVITY_LIMIT; ++i)
+        if (f.services.operations[i].feature == MD_FEATURE_SHELL) status_id = f.services.operations[i].id;
+    pthread_mutex_unlock(&f.services.status_mu);
+    MD_CHECK(status_id && f.services.pty.stop_operation(f.pty, status_id, &wire_id) && wire_id == 2);
+    for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i) if (ops.active[i].id == wire_id) {
+        ops.active[i].terminal_queued = false;
+        ops.active[i].service_error = MD_MCP_CANCELLED;
+    }
+    w.reject = true;
+    host_pty_stream_pump(f.pty, 3, &ops, send_wire, &w);
+    w.reject = false;
+    host_pty_stream_pump(f.pty, 3, &ops, send_wire, &w);
+    MD_CHECK(!strcmp(w.code, "cancelled"));
+    host_pty_stream_terminal_dequeued(f.pty, 3, &ops, wire_id);
+    MD_CHECK(!f.services.pty.stop_operation(f.pty, status_id, NULL));
 
     Wire pressured = {.reject = true};
     MD_CHECK(viewer(&f, &ops, &pressured, MD_FEATURE_START, 4, 0, 0,
@@ -635,11 +655,107 @@ static void test_cohost(void)
     clear(&f);
 }
 
+static const cJSON *shell_row(MdHostAccess *access, cJSON **status)
+{
+    *status = cJSON_CreateObject();
+    access->feature_snapshot(access->feature_data, *status);
+    const cJSON *row;
+    cJSON_ArrayForEach(row, get(*status, "feature_status"))
+        if (!strcmp(str(row, "feature"), "shell")) return row;
+    abort();
+}
+
+static int shell_operations(MdHostAccess *access)
+{
+    cJSON *status;
+    const cJSON *row = shell_row(access, &status);
+    int count = cJSON_GetArraySize(get(row, "operations"));
+    cJSON_Delete(status);
+    return count;
+}
+
+static void test_local_stop(void)
+{
+    Fake f = {0};
+    init(&f);
+    MdHostAccess access;
+    MD_CHECK(md_host_access_init(&access) == 0);
+    host_services_bind_status(&f.services, &access);
+    cJSON *status;
+    const cJSON *row = shell_row(&access, &status);
+    MD_CHECK(!strcmp(str(row, "state"), "disabled") && cJSON_IsFalse(get(row, "armed")));
+    cJSON_Delete(status);
+    MD_CHECK(host_pty_register(f.pty, &launcher, &f));
+    row = shell_row(&access, &status);
+    MD_CHECK(!strcmp(str(row, "state"), "ready") && cJSON_IsTrue(get(row, "armed")));
+    cJSON_Delete(status);
+
+    MdFeatureOperations ops = {0};
+    Wire wire = {0};
+    MD_CHECK(viewer(&f, &ops, &wire, MD_FEATURE_START, 1, 0, 0, "{}") == MD_FEATURE_DISPATCH);
+    WAIT(&f, atomic_load(&f.gen) == 1);
+    notify(&f, 1, HOST_PTY_SPAWNED, 0);
+    MdMcpContextConfig cfg = {.enabled = MD_FEATURE_SHELL, .stdio = MD_FEATURE_SHELL,
+        .providers = &host_pty_mcp_providers, .provider_context = f.pty};
+    MdMcpServer *s = md_mcp_server_create(&(MdMcpServerConfig){.contextual = &cfg, .write_fn = capture});
+    MD_CHECK(s && !host_pty_register_tools(s, f.pty));
+    host_services_set_mcp(&f.services, md_mcp_server_context(s));
+    md_test_mcp_handshake(s);
+    MdMcpCaller own = {.caps = MD_CAP_AGENT, .connection = 1, .provenance = MD_MCP_STDIO};
+    check(call(s, own, "open", "{}"), "state", "pending");
+    WAIT(&f, atomic_load(&f.gen) == 2);
+    notify(&f, 2, HOST_PTY_SPAWNED, 0);
+
+    row = shell_row(&access, &status);
+    MD_CHECK(!strcmp(str(row, "state"), "active"));
+    const cJSON *activity = get(row, "operations");
+    MD_CHECK(cJSON_GetArraySize(activity) == 2);
+    const cJSON *viewer_op = cJSON_GetArrayItem(activity, 0), *mcp_op = cJSON_GetArrayItem(activity, 1);
+    MD_CHECK(!strcmp(str(viewer_op, "transport"), "stream") && !strcmp(str(viewer_op, "owner_class"), "viewer"));
+    MD_CHECK(!strcmp(str(mcp_op, "transport"), "stdio") && !strcmp(str(mcp_op, "owner_class"), "local"));
+    MD_CHECK(!strcmp(str(viewer_op, "direction"), "bidirectional") &&
+             !strcmp(str(mcp_op, "direction"), "bidirectional"));
+    uint64_t id = strtoull(str(viewer_op, "operation_id"), NULL, 10);
+    MD_CHECK(id != 0);
+    cJSON_Delete(status);
+
+    MD_CHECK(!access.feature_stop(access.feature_data, MD_FEATURE_SHELL, id));
+    WAIT(&f, atomic_load(&f.stop) == 1);
+    MD_CHECK(host_pty_ready(f.pty) && shell_operations(&access) == 2);
+    notify(&f, 1, HOST_PTY_EXITED, 0);
+    notify(&f, 1, HOST_PTY_CLEANED, 0);
+    WAIT(&f, atomic_load(&f.released) == 1);
+    host_pty_stream_pump(f.pty, 3, &ops, send_wire, &wire);
+    MD_CHECK(!strcmp(wire.code, "cancelled") && shell_operations(&access) == 2);
+    host_pty_stream_terminal_dequeued(f.pty, 3, &ops, 1);
+    MD_CHECK(shell_operations(&access) == 1);
+    const char *error = access.feature_stop(access.feature_data, MD_FEATURE_SHELL, id);
+    MD_CHECK(error && !strcmp(error, "not_found"));
+
+    MD_CHECK(!access.feature_stop(access.feature_data, MD_FEATURE_SHELL, 0));
+    WAIT(&f, atomic_load(&f.stop) == 2);
+    MD_CHECK(!host_pty_ready(f.pty));
+    check(call(s, own, "open", "{}"), "code", "denied");
+    notify(&f, 2, HOST_PTY_EXITED, 0);
+    notify(&f, 2, HOST_PTY_CLEANED, 0);
+    WAIT(&f, !shell_operations(&access));
+    host_services_status_arm(&f.services, MD_FEATURE_SHELL); /* cannot re-arm locally stopped shell */
+    row = shell_row(&access, &status);
+    MD_CHECK(!strcmp(str(row, "state"), "disabled") && cJSON_IsFalse(get(row, "armed")));
+    cJSON_Delete(status);
+    host_services_set_mcp(&f.services, NULL);
+    md_mcp_server_destroy(s);
+    md_feature_operations_clear(&ops);
+    clear(&f);
+    md_host_access_destroy(&access);
+}
+
 int main(void)
 {
     test_mcp();
     test_stream();
     test_limits();
     test_cohost();
+    test_local_stop();
     return md_test_report();
 }

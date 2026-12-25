@@ -11,6 +11,14 @@ MCP and the viewer borrow that same service and share the two-terminal host
 limit. Shutdown fences transports, invalidates leases, then cancels PTYs before
 transport quiescence. Disconnecting only the viewer does not cancel MCP PTYs.
 
+The local access status lists shell sessions as bidirectional operations, with
+transport and owner class but no identity or terminal contents. Use
+`metadesk-host access stop shell OPERATION_ID` to cancel one session by its
+status ID (not its MCP handle or wire ID). `metadesk-host access stop shell`
+cancels all terminals and disarms shell until restart. An operation remains
+listed through cleanup and, for a viewer, until its terminal frame is committed
+by the writer or the connection is discarded.
+
 A platform launcher must be registered before transport admission. It selects
 the desktop user's login shell (or a local policy override), initial directory
 and sanitized environment. Nothing in an open request selects a program, argv,

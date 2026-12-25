@@ -68,6 +68,8 @@ void host_pty_stream_receive(HostPty *, uint32_t epoch, const char *peer,
     const MdFeatureFrame *, MdFeatureOperation *, const cJSON *, MdFeatureAdmission,
     HostPtySend, void *);
 void host_pty_stream_pump(HostPty *, uint32_t epoch, MdFeatureOperations *, HostPtySend, void *);
+/* Writer calls once the queued terminal frame is committed for delivery. */
+void host_pty_stream_terminal_dequeued(HostPty *, uint32_t epoch, MdFeatureOperations *, uint64_t id);
 void host_pty_stream_revoke(HostPty *, uint32_t epoch);
 
 #endif

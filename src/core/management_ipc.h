@@ -3,6 +3,8 @@
 
 /* Bounded v1 snapshot/reply, including up to 256 local deny entries. */
 #define MD_MANAGEMENT_REPLY_MAX (40 * 1024)
+/* Account-free endpoint for a standalone MCP host (not a Nostr identity). */
+#define MD_MANAGEMENT_MCP_KEY "0000000000000000000000000000000000000000000000000000000000000000"
 #include "host_access.h"
 #include "nostr.h"
 #include <cjson/cJSON.h>
@@ -42,5 +44,6 @@ cJSON *md_management_subscription_next(MdManagementSubscription *sub);
 void md_management_subscription_close(MdManagementSubscription *sub);
 /* One request/reply with credential verification in both directions. */
 cJSON *md_management_call(const char *path, const cJSON *request);
+int md_management_features_cli(const char *path, int argc, char **argv);
 int md_host_management_cli(const char *area, int argc, char **argv);
 #endif

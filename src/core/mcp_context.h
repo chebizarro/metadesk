@@ -31,6 +31,7 @@ typedef struct {
     uint32_t required_caps, required_feature; /* bound by contextual dispatch */
 } MdMcpCaller;
 
+typedef struct MdMcpOutcome MdMcpOutcome;
 typedef uint32_t (*MdMcpLiveFeatures)(const char *pubkey, uint32_t required_caps, void *data);
 
 /* Borrowed by the bridge. Never wait on a backend from these callbacks.
@@ -44,6 +45,14 @@ typedef struct {
      * Called with the context lock held: do not re-enter it. */
     void (*revoke)(void *host, MdMcpContext *ctx, const MdMcpCaller *owner,
                    uint32_t features, MdMcpLiveFeatures lookup, void *data);
+    /* Serialized under the context lock; do not reenter the context. */
+    void (*operation)(void *host, uint32_t feature, uint64_t id,
+                      MdMcpProvenance owner, bool started);
+    /* Atomic/nonblocking generation projection, including under runtime lock. */
+    uint64_t (*screenshot_geometry)(void *host);
+    /* Nonblocking admission, then use the contextual operation worker. */
+    MdMcpOutcome (*screenshot_start)(void *host, const MdMcpCaller *caller,
+                                    const uint32_t region[4], uint64_t geometry);
 } MdMcpHostProviders;
 
 typedef struct {
@@ -65,7 +74,7 @@ typedef enum {
     MD_MCP_NAME_EXISTS, MD_MCP_PROCESS_FAILED,
 } MdMcpCode;
 
-typedef struct {
+struct MdMcpOutcome {
     MdMcpCode code;
     const char *state; /* static string */
     char handle[33];
@@ -79,7 +88,7 @@ typedef struct {
      * The service must invalidate it at the ordered revocation boundary. */
     bool (*payload_valid)(const void *payload);
     void (*free_payload)(void *payload);
-} MdMcpOutcome;
+};
 
 typedef struct {
     char *prefix;
@@ -116,6 +125,7 @@ MdMcpOutcome md_mcp_caller_commit(const MdMcpCaller *caller, const cJSON *args,
 MdMcpCode md_mcp_base64_size(const char *text, size_t limit, size_t *raw);
 const char *md_mcp_code_name(MdMcpCode code);
 const char *md_mcp_code_message(MdMcpCode code);
+bool md_mcp_context_invalidate_operation(MdMcpContext *ctx, uint32_t feature, uint64_t id);
 
 /* Exact object validation. Optional keys may be absent. Types and operation-
  * specific constraints remain the adapter's responsibility. */
@@ -143,6 +153,10 @@ const char *md_mcp_lease_handle(const MdMcpLease *lease);
 MdMcpBlob *md_mcp_lease_result(const MdMcpLease *lease, const char *state,
                               MdMcpCode code, cJSON *metadata,
                               const char *mime, const char *base64, size_t raw_size);
+
+/* Worker-only, before publishing: fence a screenshot blob to the selected
+ * capture generation, through collection and final transport delivery. */
+void md_mcp_blob_screenshot_fence(MdMcpBlob *blob, uint64_t geometry);
 
 /* Transport-only. Join the JSON-RPC envelope to the result outside dispatch;
  * recheck authorization after assembling, just before handing off bytes. */

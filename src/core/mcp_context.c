@@ -25,6 +25,7 @@ struct MdMcpBlob {
     atomic_uint refs;
     char *json;
     size_t len;
+    uint64_t screenshot_geometry;
     bool open, complete;
     MdMcpBlob *tombstone;
 };
@@ -34,7 +35,7 @@ struct MdMcpLease {
     uint64_t serial;
     char handle[33];
     int64_t deadline, expires, hard_limit, payload_expires;
-    bool running, large, retired, open, closed;
+    bool running, large, retired, open, closed, reported;
     MdMcpCode error;
     MdMcpBlob *result;
     MdMcpWork work;
@@ -83,8 +84,19 @@ static int64_t idle_budget(uint32_t feature)
     return feature == MD_FEATURE_SHELL ? SHELL_IDLE_MS : FILE_IDLE_MS;
 }
 
+static void report(MdMcpLease *op, bool started)
+{
+    if (op->reported == started) return;
+    op->reported = started;
+    const MdMcpContextConfig *cfg = &op->owner.context->config;
+    if (cfg->providers && cfg->providers->operation)
+        cfg->providers->operation(cfg->provider_context, op->owner.required_feature,
+                                  op->serial, op->owner.provenance, started);
+}
+
 static void retire(MdMcpLease *op)
 {
+    report(op, false);
     blob_release(op->result);
     op->result = NULL;
     op->retired = true;
@@ -145,6 +157,12 @@ MdMcpContext *md_mcp_context_create(const MdMcpContextConfig *config)
     MdMcpContext *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) return NULL;
     ctx->config = *config;
+    /* CLI callers can copy IDs independently of the snapshot generation.
+     * Don't reuse the same sequence on the next host run. */
+    if (config->providers && config->providers->operation) {
+        if (RAND_bytes((unsigned char *)&ctx->next, sizeof(ctx->next)) != 1) goto fail;
+        ctx->next &= UINT64_C(0x3fffffffffffffff);
+    }
     if (pthread_mutex_init(&ctx->mu, NULL)) goto fail;
     if (md_cond_init_monotonic(&ctx->cv)) goto fail_mu;
     if (pthread_create(&ctx->reaper, NULL, reap, ctx)) goto fail_cv;
@@ -268,6 +286,23 @@ void md_mcp_context_invalidate(MdMcpContext *ctx, uint32_t features)
     pthread_mutex_unlock(&ctx->mu);
 }
 
+bool md_mcp_context_invalidate_operation(MdMcpContext *ctx, uint32_t feature, uint64_t id)
+{
+    if (!ctx || !id) return false;
+    bool stopped = false;
+    pthread_mutex_lock(&ctx->mu);
+    for (size_t i = 0; i < TABLE_LIMIT; ++i) {
+        MdMcpLease *op = &ctx->ops[i];
+        if (op->serial != id || op->retired || op->owner.required_feature != feature) continue;
+        retire(op);
+        stopped = true;
+        pthread_cond_broadcast(&ctx->cv);
+        break;
+    }
+    pthread_mutex_unlock(&ctx->mu);
+    return stopped;
+}
+
 void md_mcp_caller_disconnect(const MdMcpCaller *caller)
 {
     MdMcpContext *ctx = caller->context;
@@ -356,6 +391,21 @@ static void retain_result(MdMcpContext *ctx, MdMcpLease *op)
     if (retained >= limit) retire(oldest);
 }
 
+void md_mcp_blob_screenshot_fence(MdMcpBlob *blob, uint64_t geometry)
+{
+    if (blob) blob->screenshot_geometry = geometry;
+}
+
+static MdMcpCode blob_fence(const MdMcpContext *ctx, const MdMcpBlob *blob)
+{
+    if (!blob || !blob->screenshot_geometry) return MD_MCP_OK;
+    const MdMcpHostProviders *providers = ctx->config.providers;
+    uint64_t geometry = providers && providers->screenshot_geometry ?
+        providers->screenshot_geometry(ctx->config.provider_context) : 0;
+    if (!geometry) return MD_MCP_SOURCE_LOST;
+    return geometry == blob->screenshot_geometry ? MD_MCP_OK : MD_MCP_STALE_GEOMETRY;
+}
+
 static void *run_operation(void *data)
 {
     MdMcpLease *op = data;
@@ -374,7 +424,7 @@ static void *run_operation(void *data)
         uint32_t f = op->owner.required_feature;
         if (now >= op->deadline) op->error = MD_MCP_TIMEOUT;
         else if (!blob) op->error = MD_MCP_IO_ERROR;
-        else {
+        else if ((op->error = blob_fence(ctx, blob)) == MD_MCP_OK) {
             op->result = blob;
             op->open = blob->open;
             if (blob->tombstone) op->payload_expires = now + MEDIA_RETAIN_MS;
@@ -388,6 +438,7 @@ static void *run_operation(void *data)
             if (!op->expires) op->expires = now + (is_media(f) ? MEDIA_RETAIN_MS : TERMINAL_RETAIN_MS);
         }
     }
+    if (!op->open || op->retired) report(op, false);
     blob_release(blob);
     pthread_cond_broadcast(&ctx->cv);
     pthread_mutex_unlock(&ctx->mu);
@@ -448,7 +499,7 @@ MdMcpOutcome md_mcp_operation_begin(const MdMcpCaller *caller, unsigned duration
         out.code = MD_MCP_DENIED;
     else if (slot && active < OP_LIMIT && principal < PRINCIPAL_LIMIT &&
              (!large || ctx->builds < BUILD_LIMIT) &&
-             ctx->next != UINT64_MAX) {
+             ctx->next < INT64_MAX) {
         int64_t budget = is_media(f) ? 2000 + duration_ms : idle_budget(f);
         *slot = (MdMcpLease){ .owner = *caller, .serial = ++ctx->next,
             .deadline = now + budget, .hard_limit = now + SERVICE_LIFETIME_MS, .running = true, .large = large,
@@ -458,6 +509,7 @@ MdMcpOutcome md_mcp_operation_begin(const MdMcpCaller *caller, unsigned duration
         memcpy(slot->handle, handle, sizeof(handle));
         pthread_t thread;
         if (!pthread_create(&thread, &attr, run_operation, slot)) {
+            report(slot, true);
             ++ctx->workers;
             if (large) ++ctx->builds;
             out = status(slot, "pending", MD_MCP_OK);
@@ -496,6 +548,12 @@ static MdMcpOutcome lookup(const MdMcpCaller *caller, const char *handle, Lookup
             out.code = MD_MCP_OK;
             break;
         }
+        MdMcpCode fence = action == TAKE ? blob_fence(ctx, op->result) : MD_MCP_OK;
+        if (fence) {
+            op->error = fence;
+            blob_release(op->result);
+            op->result = NULL;
+        }
         out = status(op, op->closed ? "closed" : "pending", op->error);
         if (action == CANCEL && !(op->result && op->result->complete)) {
             out = status(op, "closed", MD_MCP_OK);
@@ -504,6 +562,7 @@ static MdMcpOutcome lookup(const MdMcpCaller *caller, const char *handle, Lookup
                 out.operation = 0;
             } else if (!op->closed) {
                 retain_result(ctx, op);
+                report(op, false);
                 op->open = false;
                 op->closed = true;
                 op->error = MD_MCP_OK;
@@ -572,7 +631,7 @@ static char *result_json(const MdMcpOutcome *out, cJSON *meta,
 {
     MdMcpCode code = out->code;
     if ((unsigned)code >= sizeof(errors)/sizeof(errors[0])) code = MD_MCP_IO_ERROR;
-    if (code || !cJSON_IsObject(meta)) { cJSON_Delete(meta); meta = cJSON_CreateObject(); }
+    if (!cJSON_IsObject(meta)) { cJSON_Delete(meta); meta = cJSON_CreateObject(); }
     if (!meta) return NULL;
     const char *state = code ? "failed" : out->state;
     const char *reserved[] = { "state", "handle", "code", "message", "retry_after_ms" };
@@ -687,6 +746,28 @@ MdMcpBlob *md_mcp_lease_result(const MdMcpLease *lease, const char *state,
         else code = md_mcp_base64_size(chunk->valuestring,
             is_file(f) ? MD_MCP_FILE_CHUNK_MAX : MD_MCP_PTY_CHUNK_MAX, &raw);
     }
+    /* Only screenshot size failures carry trusted frame geometry. Other
+     * errors must not publish worker metadata (paths, bytes, etc.). */
+    if (code) {
+        cJSON *geometry = NULL;
+        if (code == MD_MCP_TOO_LARGE && f == MD_FEATURE_SCREENSHOT) {
+            const cJSON *w = cJSON_GetObjectItemCaseSensitive(metadata, "width");
+            const cJSON *h = cJSON_GetObjectItemCaseSensitive(metadata, "height");
+            const char *g = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(metadata, "geometry"));
+            if (cJSON_IsNumber(w) && cJSON_IsNumber(h) && g && *g &&
+                strlen(g) <= 20 && g[strspn(g, "0123456789")] == '\0') {
+                geometry = cJSON_CreateObject();
+                if (!cJSON_AddNumberToObject(geometry, "width", w->valuedouble) ||
+                    !cJSON_AddNumberToObject(geometry, "height", h->valuedouble) ||
+                    !cJSON_AddStringToObject(geometry, "geometry", g)) {
+                    cJSON_Delete(geometry);
+                    geometry = NULL;
+                }
+            }
+        }
+        cJSON_Delete(metadata);
+        metadata = geometry;
+    }
     MdMcpOutcome out = status(lease, state, code);
     MdMcpBlob *tombstone = NULL;
     if (!code && f == MD_FEATURE_SHELL && !strcmp(state, "closed")) {
@@ -756,7 +837,8 @@ int md_mcp_reply_init(MdMcpReply *reply, const MdJsonRpcId *id,
 
 static MdMcpCode delivery_code(const MdMcpReply *reply)
 {
-    if (reply->outcome.code || !reply->caller.context) return reply->outcome.code;
+    if (!reply->caller.context || (reply->outcome.code && !reply->outcome.operation))
+        return reply->outcome.code;
     MdMcpCaller caller = reply->caller;
     if (reply->outcome.operation) caller.features = caller_authority(&caller);
     else md_mcp_caller_refresh(&caller);
@@ -772,8 +854,10 @@ static MdMcpCode delivery_code(const MdMcpReply *reply)
         for (size_t i = 0; i < TABLE_LIMIT; ++i)
             if (!ctx->ops[i].retired && ctx->ops[i].serial == reply->outcome.operation) {
                 const MdMcpLease *op = &ctx->ops[i];
+                MdMcpCode fence = blob_fence(ctx, reply->outcome.blob);
+                if (fence) { code = fence; break; }
                 if (reply->outcome.blob && op->result != reply->outcome.blob) break;
-                code = op->error;
+                code = op->error == reply->outcome.code ? MD_MCP_OK : op->error;
                 if (op->closed && (!reply->outcome.state || strcmp(reply->outcome.state, "closed")))
                     code = MD_MCP_CANCELLED;
                 break;
@@ -828,8 +912,6 @@ char *md_mcp_reply_render(const MdMcpReply *reply, bool *guarded)
         free(body);
     }
     MdMcpOutcome out = { .code = code ? code : MD_MCP_TOO_LARGE };
-    if (code == reply->outcome.code || code == MD_MCP_TIMEOUT)
-        memcpy(out.handle, reply->outcome.handle, sizeof(out.handle));
     char *result = result_json(&out, NULL, NULL, NULL, NULL);
     body = result ? join_reply(reply->prefix, result, strlen(result)) : NULL;
     cJSON_free(result);

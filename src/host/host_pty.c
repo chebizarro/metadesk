@@ -12,7 +12,7 @@
 #include <string.h>
 
 #define SEC UINT64_C(1000000000)
-#define ACTIVE 2
+#define ACTIVE HOST_PTY_SESSION_LIMIT
 #define TOMBS 32
 #define AUDIT_SLOTS 64
 #define AUDIT_LINE 384
@@ -23,6 +23,7 @@
 #define STREAM_WINDOW (HOST_PTY_INPUT_MAX - INTERNAL_INPUT)
 
 _Static_assert(MD_MCP_PTY_CHUNK_MAX == MD_FEATURE_DATA_MAX, "PTY chunk size");
+_Static_assert(TOMBS > MD_FEATURE_ACTIVE_MAX, "room for stream reservations and tombstones");
 
 typedef enum { STARTING, RUNNING, CLOSING, CLOSED, FAILED } PtyState;
 typedef struct {
@@ -67,6 +68,7 @@ typedef struct {
     Owner owner;
     char handle[33];
     uint64_t gen, start, interaction, closing, full_since, ended, final_until, final_cursor;
+    uint64_t activity_id, host_generation;
     PtyState state;
     MdMcpCode error;
     Terminal *term;
@@ -74,7 +76,7 @@ typedef struct {
     HostPtyChild child;
     bool submitted, spawned, exited, eof, cleanup, cleanup_failed, forced, graceful;
     bool drain, revoked, readable, writable, resize_pending;
-    bool stream_geometry, stream_closing;
+    bool stream_geometry, stream_closing, stream_done;
     int exit_code, exit_signal;
 } Slot;
 
@@ -87,6 +89,7 @@ typedef struct {
 } Audit;
 
 struct HostPty {
+    HostServices *services; /* outlives worker and all status publications */
     HostPtyConfig cfg;
     Audit *audit;
     HostPtyLauncher launcher;
@@ -96,7 +99,7 @@ struct HostPty {
     pthread_t worker;
     atomic_bool ready;
     bool stopping, disarmed, registered, dirty;
-    uint64_t generation;
+    uint64_t generation, next_activity;
     Slot active[ACTIVE], tomb[TOMBS];
 };
 
@@ -290,6 +293,24 @@ static void retire_slot(Slot *s)
     *s = (Slot){0};
 }
 
+static bool stream_pending(const Slot *s)
+{
+    return s->gen && !s->owner.context && !s->stream_done;
+}
+
+static void finish_activity(HostPty *pty, Slot *s)
+{
+    if (s->activity_id)
+        host_services_op_finished(pty->services, MD_FEATURE_SHELL, s->activity_id, s->host_generation);
+    s->activity_id = 0;
+}
+
+static void discard_tomb(HostPty *pty, Slot *s)
+{
+    finish_activity(pty, s);
+    retire_slot(s);
+}
+
 static void begin_close(HostPty *pty, Slot *s, uint64_t now, const char *reason,
                         MdMcpCode code, bool drain, bool revoke)
 {
@@ -321,6 +342,7 @@ static void finish(HostPty *pty, Slot *s, uint64_t now)
 {
     if (!s->cleanup) {
         atomic_store(&pty->ready, false);
+        host_services_status_set(pty->services, MD_FEATURE_SHELL, HOST_FEATURE_FAILED);
         for (size_t i = 0; i < ACTIVE; ++i) {
             Slot *other = &pty->active[i];
             if (other != s && other->gen)
@@ -329,6 +351,7 @@ static void finish(HostPty *pty, Slot *s, uint64_t now)
     }
     audit(pty, &s->owner, s->gen, "cleanup", s->cleanup ? "complete" : "unconfirmed", s);
     if (s->spawned) pty->launcher.release(pty->backend, s->gen, s->child);
+    if (!stream_pending(s)) finish_activity(pty, s);
     s->state = s->error ? FAILED : CLOSED;
     s->ended = now;
     if (s->term) s->final_cursor = s->drain ? s->term->end : s->term->read_next;
@@ -345,15 +368,16 @@ static void finish(HostPty *pty, Slot *s, uint64_t now)
         }
         if (retained >= ACTIVE && oldest) { terminal_free(oldest->term); oldest->term = NULL; }
     } else { terminal_free(s->term); s->term = NULL; }
-    if (!s->revoked) {
-        Slot *target = &pty->tomb[0];
+    if (stream_pending(s) || (!s->revoked && s->owner.context)) {
+        Slot *target = NULL;
         for (size_t i = 0; i < TOMBS; ++i) {
             Slot *t = &pty->tomb[i];
-            if (t->term && !t->owner.context) continue;
-            if ((target->term && !target->owner.context) || !t->gen || t->ended < target->ended) target = t;
+            if (stream_pending(t)) continue;
+            if (!target || !t->gen || t->ended < target->ended) target = t;
             if (!t->gen) break;
         }
-        retire_slot(target);
+        /* At most MD_FEATURE_ACTIVE_MAX stream operations await dequeue. */
+        discard_tomb(pty, target);
         *target = *s;
         s->term = NULL;
     }
@@ -449,7 +473,8 @@ static uint64_t slot_deadline(const Slot *s)
 
 static void step(HostPty *pty, Slot *s, uint64_t now, uint64_t *deadline)
 {
-    if (!s->gen || (pty->disarmed && s->state < CLOSING)) return;
+    bool io_allowed = host_pty_ready(pty);
+    if (!s->gen || (!io_allowed && s->state < CLOSING)) return;
     if (s->cleanup_failed) { finish(pty, s, now); return; }
     uint64_t limit = slot_deadline(s);
     if ((s->state < CLOSING || s->drain) && now >= limit)
@@ -459,7 +484,7 @@ static void step(HostPty *pty, Slot *s, uint64_t now, uint64_t *deadline)
                                              pty->cfg.env, pty->cfg.cwd);
         if (!s->submitted) begin_close(pty, s, now, "spawn", MD_MCP_PROCESS_FAILED, false, false);
     }
-    if (!pty->disarmed && s->spawned && !s->eof && s->readable && (s->state == RUNNING || s->drain))
+    if (io_allowed && s->spawned && !s->eof && s->readable && (s->state == RUNNING || s->drain))
         read_pty(pty, s, now);
     if (s->state == RUNNING) {
         if (s->resize_pending) {
@@ -510,9 +535,9 @@ static void *worker(void *data)
         for (size_t i = 0; i < TOMBS; ++i) {
             Slot *s = &pty->tomb[i];
             if (!s->gen) continue;
-            if (now >= s->ended + 60 * SEC) { retire_slot(s); continue; }
+            if (!stream_pending(s) && now >= s->ended + 60 * SEC) { discard_tomb(pty, s); continue; }
             if (s->term && now >= s->final_until) { terminal_free(s->term); s->term = NULL; pty->dirty = true; }
-            uint64_t when = s->term ? s->final_until : s->ended + 60 * SEC;
+            uint64_t when = s->term ? s->final_until : stream_pending(s) ? UINT64_MAX : s->ended + 60 * SEC;
             if (when < deadline) deadline = when;
         }
         bool again = pty->dirty;
@@ -534,10 +559,12 @@ static void *worker(void *data)
     return NULL;
 }
 
-static HostPty *host_pty_create(const HostPtyConfig *cfg)
+static HostPty *host_pty_create(HostServices *services, const HostPtyConfig *cfg)
 {
     HostPty *pty = calloc(1, sizeof(*pty));
     if (!pty) return NULL;
+    pty->services = services;
+    pty->next_activity = atomic_load(&services->generation) & UINT64_C(0x3fffffffffffffff);
     if (cfg) pty->cfg = *cfg;
     atomic_init(&pty->ready, false);
     if (pthread_mutex_init(&pty->mu, NULL)) goto fail;
@@ -564,18 +591,24 @@ bool host_pty_register(HostPty *pty, const HostPtyLauncher *launcher, void *data
         !launcher->resize || !launcher->interrupt_byte || !launcher->terminate_tree || !launcher->release || !launcher->detach)
         return false;
     pthread_mutex_lock(&pty->mu);
-    bool ok = !pty->registered && !pty->disarmed;
+    bool ok = !pty->registered && !pty->disarmed && !atomic_load(&pty->services->fenced) &&
+        !(atomic_load(&pty->services->disarmed) & MD_FEATURE_SHELL);
     if (ok) {
         pty->registered = true;
         pty->launcher = *launcher;
         pty->backend = data;
         atomic_store(&pty->ready, true);
+        host_services_status_arm(pty->services, MD_FEATURE_SHELL);
     }
     pthread_mutex_unlock(&pty->mu);
     return ok;
 }
 
-bool host_pty_ready(const HostPty *pty) { return pty && atomic_load(&pty->ready); }
+bool host_pty_ready(const HostPty *pty)
+{
+    return pty && atomic_load(&pty->ready) && !atomic_load(&pty->services->fenced) &&
+        !(atomic_load(&pty->services->disarmed) & MD_FEATURE_SHELL);
+}
 
 void host_pty_wake(HostPty *pty)
 {
@@ -652,9 +685,18 @@ static void slot_invalidate(void *data)
 static void stop_locked(HostPty *pty)
 {
     fence_locked(pty);
-    for (size_t i = 0; i < ACTIVE; ++i) if (pty->active[i].gen)
+    bool shutdown = pty->stopping || atomic_load(&pty->services->fenced);
+    for (size_t i = 0; i < ACTIVE; ++i) if (pty->active[i].gen) {
+        if (shutdown) pty->active[i].stream_done = true;
         begin_close(pty, &pty->active[i], now_ns(pty), "local_stop", MD_MCP_CANCELLED, false, true);
-    for (size_t i = 0; i < TOMBS; ++i) retire_slot(&pty->tomb[i]);
+    }
+    for (size_t i = 0; i < TOMBS; ++i) {
+        Slot *s = &pty->tomb[i];
+        if (stream_pending(s) && !shutdown) {
+            begin_close(pty, s, now_ns(pty), "local_stop", MD_MCP_CANCELLED, false, true);
+            s->error = MD_MCP_CANCELLED;
+        } else discard_tomb(pty, s);
+    }
     wake(pty);
 }
 
@@ -664,6 +706,27 @@ static void slot_stop(void *data)
     pthread_mutex_lock(&pty->mu);
     stop_locked(pty);
     pthread_mutex_unlock(&pty->mu);
+}
+
+static bool slot_stop_operation(void *data, uint64_t id, uint64_t *wire_id)
+{
+    HostPty *pty = data;
+    bool found = false;
+    if (wire_id) *wire_id = 0;
+    pthread_mutex_lock(&pty->mu);
+    for (size_t i = 0; i < ACTIVE + TOMBS; ++i) {
+        Slot *s = i < ACTIVE ? &pty->active[i] : &pty->tomb[i - ACTIVE];
+        if (s->gen && id && s->activity_id == id) {
+            begin_close(pty, s, now_ns(pty), "local_stop", MD_MCP_CANCELLED, false, false);
+            if (s->state >= CLOSED) { s->state = FAILED; s->error = MD_MCP_CANCELLED; }
+            if (wire_id && stream_pending(s)) *wire_id = s->owner.connection;
+            wake(pty);
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&pty->mu);
+    return found;
 }
 
 static void slot_destroy(void *data)
@@ -687,14 +750,16 @@ void host_pty_attach(HostServices *services, const HostPtyConfig *cfg)
 {
     if (services->pty.instance || atomic_load(&services->fenced) ||
         !(services->policy->enabled & MD_FEATURE_SHELL)) return;
-    services->pty = (HostServiceSlot){.instance = host_pty_create(cfg), .invalidate = slot_invalidate,
-        .wake = slot_wake, .stop = slot_stop, .destroy = slot_destroy};
+    services->pty = (HostServiceSlot){.instance = host_pty_create(services, cfg), .invalidate = slot_invalidate,
+        .wake = slot_wake, .stop = slot_stop, .destroy = slot_destroy, .stop_operation = slot_stop_operation};
+    if (!services->pty.instance) host_services_status_set(services, MD_FEATURE_SHELL, HOST_FEATURE_FAILED);
 }
 
 static MdMcpCode admit(HostPty *pty, const Owner *owner, unsigned cols, unsigned rows, Slot **out)
 {
     MdMcpCode code = MD_MCP_UNAVAILABLE;
-    if (!host_pty_ready(pty) || pty->generation == UINT64_MAX) goto refuse;
+    if (!host_pty_ready(pty) || pty->generation == UINT64_MAX || pty->next_activity == UINT64_MAX)
+        goto refuse;
     Slot *slot = NULL;
     for (size_t i = 0; i < ACTIVE; ++i) {
         Slot *s = &pty->active[i];
@@ -721,7 +786,13 @@ static MdMcpCode admit(HostPty *pty, const Owner *owner, unsigned cols, unsigned
     if (!term) goto refuse;
     uint64_t now = now_ns(pty);
     *slot = (Slot){.gen = ++pty->generation, .owner = *owner, .start = now,
-        .interaction = now, .cols = cols, .rows = rows, .term = term};
+        .interaction = now, .cols = cols, .rows = rows, .term = term,
+        .activity_id = ++pty->next_activity, .host_generation = atomic_load(&pty->services->generation)};
+    HostFeatureTransport transport = !owner->context ? HOST_FEATURE_STREAM :
+        owner->provenance == MD_MCP_STDIO ? HOST_FEATURE_STDIO : HOST_FEATURE_HTTP;
+    host_services_op_started(pty->services, MD_FEATURE_SHELL, slot->activity_id, slot->host_generation,
+        transport == HOST_FEATURE_STREAM ? "viewer" : transport == HOST_FEATURE_STDIO ? "local" : "live_nip98",
+        transport, HOST_FEATURE_DUPLEX);
     memcpy(slot->handle, handle, sizeof(handle));
     *out = slot;
     audit(pty, owner, slot->gen, "start", "admitted", slot);
@@ -1152,10 +1223,32 @@ static Slot *stream_find(HostPty *pty, uint32_t epoch, uint64_t id)
 {
     for (size_t i = 0; i < ACTIVE + TOMBS; ++i) {
         Slot *s = i < ACTIVE ? &pty->active[i] : &pty->tomb[i - ACTIVE];
-        if (s->gen && !s->owner.context && !s->revoked && s->owner.epoch == epoch &&
+        if (stream_pending(s) && s->owner.epoch == epoch &&
             s->owner.connection == id) return s;
     }
     return NULL;
+}
+
+static void stream_done(HostPty *pty, Slot *s)
+{
+    if (!s) return;
+    s->stream_done = true;
+    if (s->state >= CLOSED) discard_tomb(pty, s);
+}
+
+void host_pty_stream_terminal_dequeued(HostPty *pty, uint32_t epoch, MdFeatureOperations *ops, uint64_t id)
+{
+    for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i) {
+        MdFeatureOperation *op = &ops->active[i];
+        if (op->id != id || op->feature != MD_WIRE_SHELL || !op->terminal_queued) continue;
+        if (pty) {
+            pthread_mutex_lock(&pty->mu);
+            stream_done(pty, stream_find(pty, epoch, id));
+            pthread_mutex_unlock(&pty->mu);
+        }
+        md_feature_retire(op);
+        break;
+    }
 }
 
 static bool stream_state(HostPtySend send, void *data, uint64_t id, const char *state,
@@ -1206,8 +1299,11 @@ void host_pty_stream_receive(HostPty *pty, uint32_t epoch, const char *peer,
     uint64_t id = f->operation_id;
     if (!pty) {
         if (admission != MD_FEATURE_CANCELLED) {
-            if (stream_state(send, data, id, NULL, NULL, MD_MCP_UNAVAILABLE, true, true)) md_feature_retire(op);
-            else if (op) op->service_error = MD_MCP_UNAVAILABLE;
+            bool queued = stream_state(send, data, id, NULL, NULL, MD_MCP_UNAVAILABLE, true, true);
+            if (op) {
+                op->terminal_queued = queued;
+                op->service_error = MD_MCP_UNAVAILABLE;
+            }
         }
         return;
     }
@@ -1216,10 +1312,13 @@ void host_pty_stream_receive(HostPty *pty, uint32_t epoch, const char *peer,
     MdMcpCode code = MD_MCP_OK;
     uint64_t now = now_ns(pty);
     if (admission == MD_FEATURE_CANCELLED) {
-        if (s) begin_close(pty, s, now, "cancelled", MD_MCP_CANCELLED, false, true);
+        if (s) {
+            begin_close(pty, s, now, "cancelled", MD_MCP_CANCELLED, false, true);
+            stream_done(pty, s);
+        }
         goto done;
     }
-    if (op && op->service_error) goto done;
+    if (op && (op->service_error || op->terminal_queued)) goto done;
     if (admission == MD_FEATURE_BUSY) code = MD_MCP_BUSY;
     else if (admission == MD_FEATURE_FLOW_ERROR) code = MD_MCP_OFFSET_CONFLICT;
     else if (f->kind == MD_FEATURE_START) {
@@ -1250,8 +1349,8 @@ void host_pty_stream_receive(HostPty *pty, uint32_t epoch, const char *peer,
     }
     if (code) {
         if (s) begin_close(pty, s, now, "stream_error", code, false, true);
-        if (stream_state(send, data, id, NULL, NULL, code, true, true)) md_feature_retire(op);
-        else if (op) op->service_error = code;
+        bool queued = stream_state(send, data, id, NULL, NULL, code, true, true);
+        if (op) { op->terminal_queued = queued; op->service_error = code; }
     } else if (s) { s->interaction = now; wake(pty); }
 done:
     pthread_mutex_unlock(&pty->mu);
@@ -1263,19 +1362,17 @@ void host_pty_stream_pump(HostPty *pty, uint32_t epoch, MdFeatureOperations *ops
     for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i) {
         MdFeatureOperation *op = &ops->active[i];
         uint64_t id = op->id;
-        if (!id || op->feature != MD_WIRE_SHELL) continue;
+        if (!id || op->feature != MD_WIRE_SHELL || op->terminal_queued) continue;
         if (op->service_error) {
-            if (stream_state(send, data, id, NULL, NULL, (MdMcpCode)op->service_error, true, true))
-                md_feature_retire(op);
+            op->terminal_queued = stream_state(send, data, id, NULL, NULL,
+                (MdMcpCode)op->service_error, true, true);
             continue;
         }
         if (!pty) continue;
         Slot *s = stream_find(pty, epoch, id);
-        if (!s || s->state == FAILED) {
-            if (stream_state(send, data, id, NULL, s, s ? s->error : MD_MCP_TIMEOUT, true, true)) {
-                if (s) retire_slot(s);
-                md_feature_retire(op);
-            }
+        if (!s || s->state == FAILED || s->revoked) {
+            op->terminal_queued = stream_state(send, data, id, NULL, s,
+                s ? s->error : MD_MCP_TIMEOUT, true, true);
             continue;
         }
         if (s->state == STARTING) continue;
@@ -1286,10 +1383,7 @@ void host_pty_stream_pump(HostPty *pty, uint32_t epoch, MdFeatureOperations *ops
         }
         if (s->state == CLOSED && !s->term) {
             MdMcpCode code = s->drain ? MD_MCP_TIMEOUT : MD_MCP_OK;
-            if (stream_state(send, data, id, "closed", s, code, true, true)) {
-                retire_slot(s);
-                md_feature_retire(op);
-            }
+            op->terminal_queued = stream_state(send, data, id, "closed", s, code, true, true);
             continue;
         }
         if (!op->opened && s->resize_pending) continue;
@@ -1316,11 +1410,8 @@ void host_pty_stream_pump(HostPty *pty, uint32_t epoch, MdFeatureOperations *ops
                 .operation_id = id, .position = output->next, .body_len = (size_t)len, .body = chunk};
             if (send(data, &f, MD_SEND_ORDERED, false)) md_feature_data(output, false, f.position, f.body_len);
         }
-        if (s->state == CLOSED && output->next == t->end &&
-            stream_state(send, data, id, "closed", s, MD_MCP_OK, true, false)) {
-            retire_slot(s);
-            md_feature_retire(op);
-        }
+        if (s->state == CLOSED && output->next == t->end)
+            op->terminal_queued = stream_state(send, data, id, "closed", s, MD_MCP_OK, true, false);
     }
     if (pty) pthread_mutex_unlock(&pty->mu);
 }
@@ -1331,12 +1422,14 @@ void host_pty_stream_revoke(HostPty *pty, uint32_t epoch)
     pthread_mutex_lock(&pty->mu);
     for (size_t i = 0; i < ACTIVE; ++i) {
         Slot *s = &pty->active[i];
-        if (s->gen && !s->owner.context && s->owner.epoch == epoch)
+        if (stream_pending(s) && s->owner.epoch == epoch) {
+            s->stream_done = true;
             begin_close(pty, s, now_ns(pty), "session_end", MD_MCP_CANCELLED, false, true);
+        }
     }
     for (size_t i = 0; i < TOMBS; ++i) {
         Slot *s = &pty->tomb[i];
-        if (s->gen && !s->owner.context && s->owner.epoch == epoch) retire_slot(s);
+        if (stream_pending(s) && s->owner.epoch == epoch) discard_tomb(pty, s);
     }
     pthread_mutex_unlock(&pty->mu);
 }

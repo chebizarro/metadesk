@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 
 sys.dont_write_bytecode = True
 from account_startup_fixture import Relay, PrivateUnixServer
@@ -82,6 +83,12 @@ class Host:
         self.wait('"id":2', self.out)
         return next(msg["result"]["tools"] for msg in map(json.loads, self.out) if msg.get("id") == 2)
 
+    def call(self, rid, tool, args):
+        self.p.stdin.write(json.dumps(tool_call(rid, tool, args)) + '\n')
+        self.p.stdin.flush()
+        self.wait(f'"id":{rid}', self.out)
+        return next(msg for msg in map(json.loads, self.out) if msg.get('id') == rid)
+
     def initialize(self):
         self.p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                                       "params": {"protocolVersion": "2024-11-05",
@@ -92,8 +99,48 @@ class Host:
         assert any(json.loads(line).get("result", {}).get("protocolVersion") for line in self.out)
 
 
+def tool_call(rid, tool, args):
+    return dict(jsonrpc='2.0', id=rid, method='tools/call',
+                params=dict(name=tool, arguments=args))
+
+
+def verify_screenshot(call):
+    started = call(3, 'metadesk_screenshot', {})['result']
+    state = json.loads(started['content'][0]['text'])
+    assert state['state'] == 'pending', started
+    handle = state['handle']
+    deadline = time.monotonic() + 3
+    for rid in range(4, 1024):
+        result = call(rid, 'metadesk_screenshot_get', {'handle': handle})['result']
+        assert not result.get('isError'), result
+        state = json.loads(result['content'][0]['text'])
+        if state['state'] == 'ready':
+            break
+        assert state['state'] == 'pending' and time.monotonic() < deadline, state
+    else:
+        raise AssertionError('screenshot never became ready')
+    assert state['frame_seq'] == 2 and state['region'] == [0, 0, 64, 64], state
+    image = result['content'][1]
+    assert image['type'] == 'image' and image['mimeType'] == 'image/png', image
+    png = base64.b64decode(image['data'], validate=True)
+    assert png.startswith(b'\x89PNG\r\n\x1a\n')
+    pos, idat = 8, bytearray()
+    while pos + 12 <= len(png):
+        size = int.from_bytes(png[pos:pos+4], 'big')
+        kind, data = png[pos+4:pos+8], png[pos+8:pos+8+size]
+        if kind == b'IHDR':
+            assert data[:10] == b'\0\0\0\x40\0\0\0\x40\x08\x02'
+        elif kind == b'IDAT':
+            idat.extend(data)
+        pos += size + 12
+    pixels = zlib.decompress(idat)
+    # First RGB pixel is invariant under PNG filtering (no left/above pixel).
+    assert len(pixels) == 64 * (1 + 64 * 3) and pixels[1:4] == b'EEE'
+
+
 def main():
-    host, fixture, crypto = map(os.path.abspath, sys.argv[1:])
+    host, fixture, crypto = map(os.path.abspath, sys.argv[1:4])
+    screenshot = '--screenshot' in sys.argv[4:]
     base = '/private/tmp' if sys.platform == 'darwin' else '/tmp'
     with tempfile.TemporaryDirectory(prefix='md-cohost-', dir=base) as tmp:
         root = Path(tmp).resolve()
@@ -151,7 +198,12 @@ def main():
                     with Host(args, env, (read_fd,)) as combined:
                         combined.wait('co-host serving on stdio', combined.err)
                         combined.initialize()  # no viewer has requested admission
-                        assert 'fixture_screenshot_scope' in {tool['name'] for tool in combined.tools()}
+                        names = {tool['name'] for tool in combined.tools()}
+                        assert ('metadesk_screenshot' in names) == screenshot, names
+                        if screenshot and failure == 'eof':
+                            combined.wait('stream worker published frame 2', combined.err)
+                            verify_screenshot(combined.call)
+                            print('PASS: co-host stdio screenshot contains the stream worker frame')
                         refused = run([*standalone, *capable, '--mcp'], 1)
                         assert 'another capability-enabled host' in refused.stderr, refused.stderr
                         run([*standalone, '--mcp'], 0)  # policy-free hosts do not take the lock
@@ -243,7 +295,13 @@ def main():
                             "clientInfo": {"name": "fixture", "version": "1"}}), 200)
                 rpc('initialized', dict(jsonrpc="2.0", method="notifications/initialized"), 202)
                 tools = json.loads(rpc('list', dict(jsonrpc="2.0", id=2, method="tools/list"), 200))
-                assert 'fixture_screenshot_scope' in {tool['name'] for tool in tools['result']['tools']}, tools
+                names = {tool['name'] for tool in tools['result']['tools']}
+                assert ('metadesk_screenshot' in names) == screenshot, names
+                if screenshot:
+                    combined.wait('stream worker published frame 2', combined.out)
+                    verify_screenshot(lambda rid, name, args: json.loads(
+                        rpc(f'screenshot-{rid}', tool_call(rid, name, args), 200)))
+                    print('PASS: co-host NIP-98 screenshot contains the stream worker frame')
 
                 stream_conn, stream = request('before-revoke')
                 try:
