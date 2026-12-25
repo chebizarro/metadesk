@@ -10,6 +10,7 @@
 # Signing: MD_CODESIGN_IDENTITY (default '-' = ad-hoc). Setting a Developer ID
 # identity enables the hardened runtime. MD_DMG=1 also produces a .dmg.
 # MD_FFMPEG_PREFIX selects a build-minimal-lgpl.sh install prefix (optional).
+# MD_BUILD_JOBS limits compile parallelism (default: Meson's).
 set -eu
 [ "$#" -ge 3 ] || { echo "usage: $0 NOSTRC_ROOT NOSTRC_BUILD_DIR OUTPUT [MESON_OPTION...]" >&2; exit 2; }
 here=$(cd "$(dirname "$0")" && pwd)
@@ -65,7 +66,7 @@ meson setup "$out/build" "$src" --buildtype=release --prefix=/opt/metadesk \
     -Dclient=true -Dscreenshot=enabled -Dshell=enabled -Daudio=enabled -Dsigner_nip5f=true -Dsigner_nip46=true -Dstorage_profile=native \
     -Dnostrc_discovery=build-tree -Dnostrc_root="$nostrc" -Dnostrc_build_dir="$nostrc_build" "$@" \
     -Dfips_embedded=enabled -Dfips_embedded_link=static
-meson compile -C "$out/build"
+meson compile -C "$out/build" ${MD_BUILD_JOBS:+-j "$MD_BUILD_JOBS"}
 meson install -C "$out/build" --destdir "$out/stage" --quiet
 MD_EXPECT_FIPS_NODE=1 "$here/check-install.sh" "$out/stage/opt/metadesk"
 

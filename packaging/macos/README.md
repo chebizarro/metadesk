@@ -90,6 +90,9 @@ example `build/macos-release/`), checked by `output_dir.py`. Tracked or
 unignored paths in the checkout, and every in-tree path of an exported tree
 without Git metadata, are refused before anything is created.
 
+`MD_DEPS_JOBS` (default 4) and `MD_BUILD_JOBS` (default: Meson's) limit build
+parallelism on shared machines.
+
 No target libraries are installed system-wide. Tools may be Homebrew
 executables, but target pkg-config discovery is isolated, CMake ignores host
 package prefixes, and Meson receives `macos_deps_prefix`. Apple SDK uuid,
