@@ -1503,6 +1503,11 @@ if audio_found
     c_args : audio_args + audio_native_test_args + ['-UMD_HAVE_PORTAL_INPUT', '-DMD_AUDIO_TEST'],
     dependencies : audio_deps + audio_native_test_deps + [dep_metadesk, dep_threads, dependency('openssl'), dep_cjson])
   test('host audio PCM, Opus and clip service', test_host_audio)
+  if host_os == 'linux' and dep_audio_pipewire.found()
+    # Private daemon, session manager and bus; skips (77) without the binaries.
+    test('PipeWire live sink capture (private daemon)', find_program('python3'),
+      args : ['-B', files('tests/pipewire_live.py'), test_host_audio], timeout : 150)
+  endif
 endif
 
 if dep_png.found()

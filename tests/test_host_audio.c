@@ -860,59 +860,437 @@ static void test_prepare_sck(void) {
 #endif
 
 #ifdef MD_HAVE_AUDIO_PIPEWIRE
-/* Opt-in against a separately driven test sink. The driver starts playback
- * before invoking this test and removes the sink after the removal barrier. */
-static int live_pipewire(const char *sink, const char *wav) {
-    MdCapabilityPolicy policy = { .enabled = RECORD };
-    if (strlen(sink) >= sizeof(policy.audio_source)) return 1;
-    strcpy(policy.audio_source, sink);
-    HostServices services;
-    use_native_clock = true;
-    if (!host_services_init(&services, &policy)) return 1;
-    if (!host_audio_pipewire_start(&services)) {
-        host_services_destroy(&services);
+#include <pipewire/pipewire.h>
+#include <spa/param/audio/format-utils.h>
+#include <errno.h>
+#include <time.h>
+
+/* Live capture against a private PipeWire daemon and session manager started
+ * by tests/pipewire_live.py. The test owns the null sink and a 1 kHz tone
+ * player, and observes the backend's capture node through the registry. */
+#define RIG_SINK "metadesk-test-sink"
+#define RIG_DEADLINE_NS INT64_C(20000000000)
+
+typedef struct {
+    struct pw_thread_loop *loop;
+    struct pw_context *context;
+    struct pw_core *core;
+    struct pw_registry *registry;
+    struct spa_hook core_hook, registry_hook, sink_hook, play_hook;
+    struct pw_proxy *sink;
+    struct pw_stream *play;
+    enum pw_stream_state play_state;
+    uint32_t sink_id, capture_id;
+    unsigned phase, capture_links, capture_opened, capture_closed;
+    int sync, synced;
+    bool failed;
+} Rig;
+
+static void rig_signal(Rig *r) { pw_thread_loop_signal(r->loop, false); }
+
+static void rig_done(void *data, uint32_t id, int seq) {
+    Rig *r = data;
+    if (id == PW_ID_CORE && seq == r->sync) { r->synced = seq; rig_signal(r); }
+}
+
+/* Removing the sink errors out the tone stream; its late updates then name a
+ * resource the daemon already freed (-ENOENT). Anything else is fatal. */
+static void rig_error(void *data, uint32_t id, int seq, int res, const char *message) {
+    (void)seq;
+    Rig *r = data;
+    if (res == -ENOENT) return;
+    fprintf(stderr, "PipeWire rig error on %u: %d %s\n", id, res, message ? message : "");
+    if (id == PW_ID_CORE) { r->failed = true; rig_signal(r); }
+}
+
+static const struct pw_core_events rig_core_events = {
+    PW_VERSION_CORE_EVENTS, .done = rig_done, .error = rig_error,
+};
+
+static uint32_t dict_id(const struct spa_dict *props, const char *key) {
+    const char *value = spa_dict_lookup(props, key);
+    return value ? (uint32_t)strtoul(value, NULL, 10) : SPA_ID_INVALID;
+}
+
+static void rig_global(void *data, uint32_t id, uint32_t perms, const char *type,
+                       uint32_t version, const struct spa_dict *props) {
+    (void)perms;
+    (void)version;
+    Rig *r = data;
+    if (!props) return;
+    const char *klass = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
+    /* The private graph has one capture stream: the backend's sink monitor. */
+    if (!strcmp(type, PW_TYPE_INTERFACE_Node) && klass && !strcmp(klass, "Stream/Input/Audio")) {
+        r->capture_id = id;
+        r->capture_links = 0;
+        ++r->capture_opened;
+        rig_signal(r);
+    } else if (!strcmp(type, PW_TYPE_INTERFACE_Link) && r->capture_id != SPA_ID_INVALID &&
+               dict_id(props, PW_KEY_LINK_INPUT_NODE) == r->capture_id) {
+        /* Never a microphone or any other node: only the selected sink. */
+        if (dict_id(props, PW_KEY_LINK_OUTPUT_NODE) == r->sink_id) ++r->capture_links;
+        else r->failed = true;
+        rig_signal(r);
+    }
+}
+
+static void rig_global_remove(void *data, uint32_t id) {
+    Rig *r = data;
+    if (id == r->capture_id) {
+        r->capture_id = SPA_ID_INVALID;
+        r->capture_links = 0;
+        ++r->capture_closed;
+    }
+    if (id == r->sink_id) r->sink_id = SPA_ID_INVALID;
+    rig_signal(r);
+}
+
+static const struct pw_registry_events rig_registry_events = {
+    PW_VERSION_REGISTRY_EVENTS, .global = rig_global, .global_remove = rig_global_remove,
+};
+
+static void rig_sink_bound(void *data, uint32_t global_id) {
+    Rig *r = data;
+    r->sink_id = global_id;
+    rig_signal(r);
+}
+
+static const struct pw_proxy_events rig_sink_events = {
+    PW_VERSION_PROXY_EVENTS, .bound = rig_sink_bound,
+};
+
+static void rig_play_state(void *data, enum pw_stream_state old, enum pw_stream_state state,
+                           const char *error) {
+    (void)old;
+    (void)error;
+    Rig *r = data;
+    r->play_state = state;
+    rig_signal(r);
+}
+
+static void rig_play_process(void *data) {
+    Rig *r = data;
+    struct pw_buffer *b = pw_stream_dequeue_buffer(r->play);
+    if (!b) return;
+    struct spa_data *d = &b->buffer->datas[0];
+    if (d->data) {
+        uint32_t frames = d->maxsize / (2 * sizeof(float));
+        if (b->requested && b->requested < frames) frames = (uint32_t)b->requested;
+        float *out = d->data;
+        for (uint32_t i = 0; i < frames; ++i) {
+            out[2 * i] = out[2 * i + 1] = 0.25f * sinf(6.28318530718f * (float)r->phase / 48.0f);
+            r->phase = (r->phase + 1) % 48;
+        }
+        d->chunk->offset = 0;
+        d->chunk->stride = 2 * sizeof(float);
+        d->chunk->size = frames * 2 * sizeof(float);
+    }
+    pw_stream_queue_buffer(r->play, b);
+}
+
+static const struct pw_stream_events rig_play_events = {
+    PW_VERSION_STREAM_EVENTS, .state_changed = rig_play_state, .process = rig_play_process,
+};
+
+typedef bool (*RigCondition)(const Rig *, unsigned);
+static bool rig_wait(Rig *r, RigCondition cond, unsigned arg) {
+    struct timespec deadline;
+    pw_thread_loop_get_time(r->loop, &deadline, RIG_DEADLINE_NS);
+    while (!r->failed && !cond(r, arg))
+        if (pw_thread_loop_timed_wait_full(r->loop, &deadline) < 0) break;
+    return !r->failed && cond(r, arg);
+}
+
+static bool sink_bound(const Rig *r, unsigned arg) { (void)arg; return r->sink_id != SPA_ID_INVALID; }
+static bool sink_gone(const Rig *r, unsigned arg) { (void)arg; return r->sink_id == SPA_ID_INVALID; }
+static bool playing(const Rig *r, unsigned arg) { (void)arg; return r->play_state == PW_STREAM_STATE_STREAMING; }
+static bool synced(const Rig *r, unsigned arg) { (void)arg; return r->synced == r->sync; }
+static bool capture_linked(const Rig *r, unsigned arg) {
+    (void)arg;
+    return r->capture_id != SPA_ID_INVALID && r->capture_links;
+}
+static bool capture_closed(const Rig *r, unsigned count) {
+    return r->capture_id == SPA_ID_INVALID && r->capture_closed >= count;
+}
+
+/* Flush registry events the daemon has already queued for this client. */
+static bool rig_sync(Rig *r) {
+    r->sync = pw_core_sync(r->core, PW_ID_CORE, r->sync);
+    return r->sync >= 0 && rig_wait(r, synced, 0);
+}
+
+static bool rig_add_sink(Rig *r) {
+    struct pw_properties *props = pw_properties_new(
+        "factory.name", "support.null-audio-sink", PW_KEY_NODE_NAME, RIG_SINK,
+        PW_KEY_MEDIA_CLASS, "Audio/Sink", "audio.position", "FL,FR", "audio.channels", "2",
+        "audio.rate", "48000", "object.linger", "false", "monitor.channel-volumes", "true", NULL);
+    if (!props) return false;
+    r->sink_id = SPA_ID_INVALID;
+    r->sink = pw_core_create_object(r->core, "adapter", PW_TYPE_INTERFACE_Node, PW_VERSION_NODE,
+                                    &props->dict, 0);
+    pw_properties_free(props);
+    if (!r->sink) return false;
+    pw_proxy_add_listener(r->sink, &r->sink_hook, &rig_sink_events, r);
+    return rig_wait(r, sink_bound, 0) && rig_sync(r);
+}
+
+/* object.linger=false: destroying the owning proxy removes the node. */
+static bool rig_remove_sink(Rig *r) {
+    spa_hook_remove(&r->sink_hook);
+    pw_proxy_destroy(r->sink);
+    r->sink = NULL;
+    return rig_wait(r, sink_gone, 0);
+}
+
+static bool rig_play(Rig *r) {
+    struct pw_properties *props = pw_properties_new(
+        PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, "Playback", PW_KEY_MEDIA_ROLE, "Music",
+        PW_KEY_TARGET_OBJECT, RIG_SINK, "node.dont-reconnect", "true", NULL);
+    if (!props) return false;
+    r->play = pw_stream_new(r->core, "metadesk test tone", props);
+    if (!r->play) return false;
+    r->play_state = PW_STREAM_STATE_UNCONNECTED;
+    pw_stream_add_listener(r->play, &r->play_hook, &rig_play_events, r);
+    uint8_t pod[512];
+    struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(pod, sizeof(pod));
+    const struct spa_pod *format = spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat,
+        &SPA_AUDIO_INFO_RAW_INIT(.format = SPA_AUDIO_FORMAT_F32, .rate = HOST_AUDIO_RATE, .channels = 2,
+                                .position = { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR }));
+    return pw_stream_connect(r->play, PW_DIRECTION_OUTPUT, PW_ID_ANY,
+                             PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, &format, 1) >= 0 &&
+           rig_wait(r, playing, 0);
+}
+
+static void rig_stop_play(Rig *r) {
+    if (!r->play) return;
+    spa_hook_remove(&r->play_hook);
+    pw_stream_destroy(r->play);
+    r->play = NULL;
+}
+
+static bool rig_open(Rig *r) {
+    *r = (Rig){ .sink_id = SPA_ID_INVALID, .capture_id = SPA_ID_INVALID };
+    r->loop = pw_thread_loop_new("md-test-rig", NULL);
+    if (!r->loop) return false;
+    r->context = pw_context_new(pw_thread_loop_get_loop(r->loop), NULL, 0);
+    if (!r->context) return false;
+    pw_thread_loop_lock(r->loop);
+    r->core = pw_context_connect(r->context, NULL, 0);
+    bool ok = r->core && pw_thread_loop_start(r->loop) == 0;
+    if (ok) {
+        pw_core_add_listener(r->core, &r->core_hook, &rig_core_events, r);
+        r->registry = pw_core_get_registry(r->core, PW_VERSION_REGISTRY, 0);
+        ok = r->registry != NULL;
+        if (ok) pw_registry_add_listener(r->registry, &r->registry_hook, &rig_registry_events, r);
+    }
+    pw_thread_loop_unlock(r->loop);
+    return ok;
+}
+
+static void rig_close(Rig *r) {
+    if (r->loop) pw_thread_loop_stop(r->loop);
+    rig_stop_play(r);
+    if (r->sink) pw_proxy_destroy(r->sink);
+    if (r->registry) pw_proxy_destroy((struct pw_proxy *)r->registry);
+    if (r->core) pw_core_disconnect(r->core);
+    if (r->context) pw_context_destroy(r->context);
+    if (r->loop) pw_thread_loop_destroy(r->loop);
+}
+
+/* Locks the rig loop around a wait; the backend runs on its own loop. */
+static bool rig_locked(Rig *r, RigCondition cond, unsigned arg) {
+    pw_thread_loop_lock(r->loop);
+    bool ok = rig_wait(r, cond, arg);
+    pw_thread_loop_unlock(r->loop);
+    return ok;
+}
+
+/* The recorded clip is the 1 kHz tone: real sink-monitor audio, not silence.
+ * The monitor may deliver a few ms of silence as the capture node links;
+ * that is valid audio, so frequency and level are measured once voiced. */
+static void check_tone(const HostAudioClip *clip, unsigned ms) {
+    wav_check(clip, ms);
+    const uint8_t *pcm = clip->bytes + 44;
+    size_t frames = (clip->size - 44) / 4, onset = frames;
+    for (size_t i = 0; i < frames && onset == frames; ++i)
+        if (abs((int16_t)u16(pcm + 4 * i)) > 1600) onset = i;
+    MD_CHECK(onset <= frames / 2);
+    if (onset > frames / 2) return;
+    double energy = 0;
+    unsigned rising = 0;
+    for (size_t i = onset; i < frames; ++i) {
+        int left = (int16_t)u16(pcm + 4 * i), right = (int16_t)u16(pcm + 4 * i + 2);
+        energy += (double)left * left;
+        MD_CHECK(left == right);
+        if (i > onset && (int16_t)u16(pcm + 4 * (i - 1)) < 0 && left >= 0) ++rising;
+    }
+    size_t voiced = frames - onset;
+    double rms = sqrt(energy / (double)voiced) / 32768.0, hz = rising * 48000.0 / (double)voiced;
+    MD_CHECK(rms > 0.05 && rms < 0.3);
+    MD_CHECK(hz > 950 && hz < 1050);
+    printf("PipeWire clip %u ms: %.1f ms leading silence, rms %.3f, %.0f Hz\n",
+           ms, onset / 48.0, rms, hz);
+}
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    OpusDecoder *decoder;
+    unsigned packets, voiced;
+} LiveRx;
+
+static void live_rx(void *data, const HostAudioPacket *packet) {
+    LiveRx *rx = data;
+    float pcm[HOST_AUDIO_BLOCK * 2];
+    int n = opus_decode_float(rx->decoder, packet->data, (opus_int32)packet->size, pcm,
+                              HOST_AUDIO_BLOCK, 0);
+    double energy = 0;
+    for (int i = 0; i < n * 2; ++i) energy += (double)pcm[i] * pcm[i];
+    pthread_mutex_lock(&rx->mu);
+    ++rx->packets;
+    if (n == (int)HOST_AUDIO_BLOCK && sqrt(energy / (n * 2)) > 0.01) ++rx->voiced;
+    pthread_cond_broadcast(&rx->cv);
+    pthread_mutex_unlock(&rx->mu);
+}
+
+static bool live_wait(LiveRx *rx, unsigned voiced) {
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += RIG_DEADLINE_NS / 1000000000;
+    pthread_mutex_lock(&rx->mu);
+    while (rx->voiced < voiced && pthread_cond_timedwait(&rx->cv, &rx->mu, &deadline) == 0) {}
+    bool ok = rx->voiced >= voiced;
+    pthread_mutex_unlock(&rx->mu);
+    return ok;
+}
+
+static HostAudioResult record_live(HostServices *s, const HostOperationOwner *owner, unsigned ms,
+                                   HostAudioClip *clip, HostAudioResult expected) {
+    uint64_t id;
+    HostAudioResult result = host_audio_record_begin(s->audio.instance, owner, RECORD,
+                                                     HOST_AUDIO_WAV, ms, &id);
+    if (result == HOST_AUDIO_OK) result = host_audio_record_wait(s->audio.instance, owner, RECORD, id, clip);
+    if (result != expected) fprintf(stderr, "PipeWire %u ms record: result %d, expected %d\n", ms, result, expected);
+    return result;
+}
+
+static int live_pipewire_private(void) {
+    const char *runtime = getenv("XDG_RUNTIME_DIR"), *guard = getenv("MD_PIPEWIRE_PRIVATE_RUNTIME");
+    if (!runtime || !guard || strcmp(runtime, guard) || getenv("PIPEWIRE_REMOTE")) {
+        fprintf(stderr, "refusing to touch a PipeWire graph not started by tests/pipewire_live.py\n");
         return 1;
     }
-    HostAudio *audio = services.audio.instance;
-    HostOperationOwner owner = { .kind = HOST_OWNER_STDIO,
-        .generation = atomic_load(&services.generation), .id.stdio_connection = 1 };
-    uint64_t id;
+    use_native_clock = true;
+    pw_init(NULL, NULL);
+    Rig rig;
+    if (!rig_open(&rig)) { fprintf(stderr, "cannot reach the private PipeWire daemon\n"); return 1; }
+    pw_thread_loop_lock(rig.loop);
+    bool ready = rig_add_sink(&rig);
+    if (!ready) fprintf(stderr, "PipeWire rig: null sink was not created\n");
+    else if (!(ready = rig_play(&rig)))
+        fprintf(stderr, "PipeWire rig: tone stream is %s, not linked to the sink\n",
+                pw_stream_state_as_string(rig.play_state));
+    pw_thread_loop_unlock(rig.loop);
+    MD_CHECK(ready);
+    if (!ready) { rig_close(&rig); return md_test_report(); }
+
+    static const MdCapabilityPolicy pw_policy = { .enabled = LIVE | RECORD, .audio_source = RIG_SINK };
+    HostServices services;
+    if (!host_services_init(&services, &pw_policy)) abort();
+    MD_CHECK(host_audio_pipewire_start(&services));
+    MD_CHECK(host_audio_ready(&services) == (LIVE | RECORD));
+    uint64_t gen = atomic_load(&services.generation);
+    HostOperationOwner agent = { .kind = HOST_OWNER_STDIO, .generation = gen, .id.stdio_connection = 1 };
+    HostOperationOwner viewer = { .kind = HOST_OWNER_VIEWER, .generation = gen,
+                                  .id.viewer = { .session = "session", .peer = "peer" } };
+    /* Demand-driven: no capture node until a consumer exists. */
+    pw_thread_loop_lock(rig.loop);
+    MD_CHECK(rig_sync(&rig) && rig.capture_opened == 0);
+    pw_thread_loop_unlock(rig.loop);
+
+    /* Record a clip, then the capture node closes on zero demand. */
     HostAudioClip clip = {0};
-    int rc = 1;
-    if (host_audio_ready(&services) != RECORD ||
-        host_audio_record_begin(audio, &owner, RECORD, HOST_AUDIO_WAV, 200, &id) != HOST_AUDIO_OK)
-        goto done;
-    HostAudioResult result = host_audio_record_wait(audio, &owner, RECORD, id, &clip);
-    if (result != HOST_AUDIO_OK || clip.size != 38444) {
-        fprintf(stderr, "PipeWire record result=%d size=%zu\n", result, clip.size);
-        goto done;
-    }
-    FILE *file = fopen(wav, "wb");
-    if (!file) goto done;
-    bool written = fwrite(clip.bytes, 1, clip.size, file) == clip.size;
-    if (fclose(file) || !written) goto done;
-    if (host_audio_record_begin(audio, &owner, RECORD, HOST_AUDIO_WAV, 10000, &id) != HOST_AUDIO_OK)
-        goto done;
-    puts("remove sink now");
-    fflush(stdout);
-    HostAudioClip interrupted = {0};
-    result = host_audio_record_wait(audio, &owner, RECORD, id, &interrupted);
-    free(interrupted.bytes);
-    if (result != HOST_AUDIO_INTERRUPTED || host_audio_ready(&services) ||
-        host_audio_record_begin(audio, &owner, RECORD, HOST_AUDIO_WAV, 100, &id) != HOST_AUDIO_UNAVAILABLE)
-        goto done;
-    puts("sink loss interrupted recording; source unavailable");
-    rc = 0;
-done:
+    MD_CHECK(record_live(&services, &agent, 200, &clip, HOST_AUDIO_OK) == HOST_AUDIO_OK);
+    if (clip.bytes) check_tone(&clip, 200);
     free(clip.bytes);
+    MD_CHECK(rig_locked(&rig, capture_closed, 1) && rig.capture_opened == 1);
+
+    /* Live Opus to a viewer carries the tone; cancel closes the node. */
+    LiveRx rx = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+    int opus_error;
+    rx.decoder = opus_decoder_create(HOST_AUDIO_RATE, 2, &opus_error);
+    if (!rx.decoder) abort();
+    uint64_t live_id = 0;
+    MD_CHECK(host_audio_live_begin(services.audio.instance, &viewer, LIVE, 0, live_rx, &rx, &live_id) ==
+             HOST_AUDIO_OK);
+    MD_CHECK(live_wait(&rx, 10));
+    host_audio_cancel(services.audio.instance, &viewer, live_id);
+    MD_CHECK(rig_locked(&rig, capture_closed, 2) && rig.capture_opened == 2);
+    printf("PipeWire live: %u packets, %u voiced\n", rx.packets, rx.voiced);
+
+    /* Removing the sink mid-recording interrupts it and loses the source. */
+    uint64_t id = 0;
+    MD_CHECK(host_audio_record_begin(services.audio.instance, &agent, RECORD, HOST_AUDIO_WAV, 10000, &id) ==
+             HOST_AUDIO_OK);
+    pw_thread_loop_lock(rig.loop);
+    MD_CHECK(rig_wait(&rig, capture_linked, 0));
+    MD_CHECK(rig_remove_sink(&rig));
+    MD_CHECK(rig_wait(&rig, capture_closed, 3));
+    pw_thread_loop_unlock(rig.loop);
+    HostAudioClip interrupted = {0};
+    MD_CHECK(host_audio_record_wait(services.audio.instance, &agent, RECORD, id, &interrupted) ==
+             HOST_AUDIO_INTERRUPTED);
+    MD_CHECK(!interrupted.bytes);
+    MD_CHECK(!host_audio_ready(&services));
+    MD_CHECK(record_live(&services, &agent, 100, &clip, HOST_AUDIO_UNAVAILABLE) == HOST_AUDIO_UNAVAILABLE);
+    MD_CHECK(host_audio_live_begin(services.audio.instance, &viewer, LIVE, 0, live_rx, &rx, &live_id) ==
+             HOST_AUDIO_UNAVAILABLE);
+
+    /* A replacement sink with the same name is not followed automatically. */
+    pw_thread_loop_lock(rig.loop);
+    rig_stop_play(&rig);
+    ready = rig_add_sink(&rig) && rig_play(&rig) && rig_sync(&rig);
+    MD_CHECK(ready && rig.capture_opened == 3);
+    pw_thread_loop_unlock(rig.loop);
+    MD_CHECK(!host_audio_ready(&services));
+    MD_CHECK(record_live(&services, &agent, 100, &clip, HOST_AUDIO_UNAVAILABLE) == HOST_AUDIO_UNAVAILABLE);
+    host_services_stop(&services);
     host_services_destroy(&services);
-    return rc;
+
+    /* Local re-arm (a host restart) selects the replacement sink. */
+    if (!host_services_init(&services, &pw_policy)) abort();
+    MD_CHECK(host_audio_pipewire_start(&services));
+    MD_CHECK(host_audio_ready(&services) == (LIVE | RECORD));
+    gen = atomic_load(&services.generation);
+    agent.generation = gen;
+    MD_CHECK(record_live(&services, &agent, 200, &clip, HOST_AUDIO_OK) == HOST_AUDIO_OK);
+    if (clip.bytes) check_tone(&clip, 200);
+    free(clip.bytes);
+    clip = (HostAudioClip){0};
+    MD_CHECK(rig_locked(&rig, capture_closed, 4));
+
+    /* Host stop mid-recording closes the capture node and ends the clip. */
+    MD_CHECK(host_audio_record_begin(services.audio.instance, &agent, RECORD, HOST_AUDIO_WAV, 10000, &id) ==
+             HOST_AUDIO_OK);
+    MD_CHECK(rig_locked(&rig, capture_linked, 0));
+    host_services_fence(&services);
+    host_services_invalidate(&services);
+    host_services_stop(&services);
+    MD_CHECK(rig_locked(&rig, capture_closed, 5));
+    HostAudioResult stopped = host_audio_record_take(services.audio.instance, &agent, RECORD, id, &clip);
+    MD_CHECK(stopped != HOST_AUDIO_OK && stopped != HOST_AUDIO_PENDING && !clip.bytes);
+    host_services_destroy(&services);
+
+    opus_decoder_destroy(rx.decoder);
+    rig_close(&rig);
+    pw_deinit();
+    return md_test_report();
 }
 #endif
 
 int main(int argc, char **argv) {
 #ifdef MD_HAVE_AUDIO_PIPEWIRE
-    if (argc == 4 && !strcmp(argv[1], "--live-pipewire")) return live_pipewire(argv[2], argv[3]);
+    if (argc == 2 && !strcmp(argv[1], "--live-pipewire-private")) return live_pipewire_private();
 #else
     (void)argc;
     (void)argv;
