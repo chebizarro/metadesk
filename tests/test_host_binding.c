@@ -2475,12 +2475,25 @@ static void test_feature_state_flood(void) {
     }
     MD_CHECK(dropped && ctx.writer.control.count == HOST_CONTROL_PACKETS &&
         ctx.writer.video.count == HOST_VIDEO_PACKETS && md_stream_is_connected(p.host));
-    /* An admitted operation still has terminal room at feature saturation. */
-    state.operation_id = 1001;
-    MD_CHECK(host_enqueue_feature(&ctx, &state, ctx.control_epoch, MD_SEND_TERMINAL));
+    /* Reserve all admitted operations, then flood the independent refusal slot. */
+    const uint64_t first = 1001, refusal = first + MD_FEATURE_ACTIVE_MAX;
+    for (uint64_t id = first; id < refusal; id++)
+        MD_CHECK(md_feature_queue_reserve(&ctx.writer.feature, id));
+    for (uint64_t id = refusal; id < refusal + 1000; id++) {
+        state.operation_id = id;
+        MD_CHECK(host_enqueue_feature(&ctx, &state, ctx.control_epoch, MD_SEND_REFUSAL) ==
+                 (id == refusal));
+    }
+    for (uint64_t id = first; id < refusal; id++) {
+        state.operation_id = id;
+        MD_CHECK(host_enqueue_feature(&ctx, &state, ctx.control_epoch, MD_SEND_TERMINAL));
+    }
+    /* Retired operations still own their capacity until the writer drains them. */
+    MD_CHECK(!md_feature_queue_reserve(&ctx.writer.feature, refusal + 1000));
     unsigned features = ctx.writer.feature.count;
     pthread_mutex_unlock(&ctx.client_mu);
 
+    unsigned seen[MD_FEATURE_ACTIVE_MAX + 1] = {0};
     unsigned total = HOST_CONTROL_PACKETS + HOST_VIDEO_PACKETS + features;
     for (unsigned i = 0; i < total; i++) {
         MdPacketHeader h;
@@ -2494,10 +2507,22 @@ static void test_feature_state_flood(void) {
             unsigned j = i - HOST_CONTROL_PACKETS;
             if (j < 2 * HOST_VIDEO_PACKETS && j % 2) {
                 MD_CHECK(h.type == MD_PKT_VIDEO_FRAME && h.payload_len == 1 && data && *data == j / 2);
-            } else MD_CHECK(h.type == MD_PKT_FEATURE && h.payload_len == MD_FEATURE_HEADER_SIZE + sizeof(body));
+            } else {
+                MdFeatureFrame reply;
+                MD_CHECK(h.type == MD_PKT_FEATURE && h.payload_len == MD_FEATURE_HEADER_SIZE + sizeof(body));
+                if (md_feature_decode(&reply, data, h.payload_len)) {
+                    if (reply.operation_id >= first && reply.operation_id <= refusal)
+                        seen[reply.operation_id - first]++;
+                    if (!j) MD_CHECK(reply.operation_id == refusal);
+                } else MD_CHECK(false);
+            }
         }
         free(data);
     }
+    for (unsigned i = 0; i <= MD_FEATURE_ACTIVE_MAX; i++) MD_CHECK(seen[i] == 1);
+    pthread_mutex_lock(&ctx.client_mu);
+    MD_CHECK(md_feature_queue_reserve(&ctx.writer.feature, refusal + 1000));
+    pthread_mutex_unlock(&ctx.client_mu);
     MD_CHECK(md_stream_is_connected(p.host));
     host_stop_writer(&ctx, p.host);
     pthread_mutex_destroy(&ctx.client_mu);

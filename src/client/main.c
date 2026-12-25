@@ -1395,8 +1395,14 @@ static bool client_queue_feature(ClientCtx *ctx, const MdFeatureFrame *frame,
     ClientWriter *w = &ctx->writer;
     if (!w->stream) return false;
     pthread_mutex_lock(&w->mu);
+    bool start = frame->kind == MD_FEATURE_START;
     bool ok = !w->stopping && (w->features & md_feature_grant(frame->feature)) &&
-        md_feature_queue_push(&w->feature, frame, MD_FEATURE_VIEWER, 0, send_class, md_monotonic_ns());
+        (!start || md_feature_queue_reserve(&w->feature, frame->operation_id));
+    if (ok) {
+        ok = md_feature_queue_push(&w->feature, frame, MD_FEATURE_VIEWER, 0,
+                                   send_class, md_monotonic_ns());
+        if (!ok && start) md_feature_queue_release(&w->feature, frame->operation_id);
+    }
     if (ok) pthread_cond_signal(&w->ready);
     pthread_mutex_unlock(&w->mu);
     return ok;
@@ -1415,6 +1421,9 @@ static void client_screenshot_abort(ClientCtx *ctx, const char *status, bool can
                 .operation_id = id};
             client_queue_feature(ctx, &frame, MD_SEND_TERMINAL);
         }
+        pthread_mutex_lock(&ctx->writer.mu);
+        md_feature_queue_release(&ctx->writer.feature, id);
+        pthread_mutex_unlock(&ctx->writer.mu);
         md_feature_retire(ctx->screenshot_op);
         ctx->screenshot_op = NULL;
     }
@@ -1497,6 +1506,9 @@ static void client_screenshot_feature(ClientCtx *ctx, const MdFeatureFrame *fram
         client_screenshot_abort(ctx, "Host could not provide a screenshot", false);
         break;
     case MD_SCREENSHOT_COMPLETE:
+        pthread_mutex_lock(&ctx->writer.mu);
+        md_feature_queue_release(&ctx->writer.feature, op->id);
+        pthread_mutex_unlock(&ctx->writer.mu);
         md_feature_retire(op);
         ctx->screenshot_op = NULL;
         ctx->screenshot_status = NULL;
@@ -1531,6 +1543,7 @@ static void client_handle_feature(ClientCtx *ctx, const MdPacketHeader *hdr, con
                                           MD_SEND_TERMINAL, md_monotonic_ns()))
                     pthread_cond_signal(&w->ready);
             }
+            md_feature_queue_release(&w->feature, frame.operation_id);
             pthread_mutex_unlock(&w->mu);
             md_feature_retire(op);
         }

@@ -418,6 +418,7 @@ static void host_retire_feature(HostCtx *ctx, MdFeatureOperation *op) {
     if (op->local_activity)
         host_services_op_finished(ctx->services,md_feature_grant(op->feature),op->local_activity,
                                   atomic_load(&ctx->services->generation));
+    md_feature_queue_release(&ctx->writer.feature, op->id);
     md_feature_retire(op);
 }
 
@@ -1405,7 +1406,7 @@ static bool host_enqueue_feature(HostCtx *ctx, const MdFeatureFrame *frame, uint
                                  MdFeatureSendClass send_class) {
     HostWriter *w = &ctx->writer;
     uint32_t bit = md_feature_grant(frame->feature);
-    if (send_class != MD_SEND_TERMINAL && ctx->services &&
+    if (send_class != MD_SEND_TERMINAL && send_class != MD_SEND_REFUSAL && ctx->services &&
         (atomic_load(&ctx->services->disarmed) & bit)) return false;
     if (!w->started || w->close_pending || !ctx->client || epoch != ctx->control_epoch || !host_running() ||
         !(ctx->session->features & host_grant_update(ctx).grants.features & bit) ||
@@ -1414,6 +1415,14 @@ static bool host_enqueue_feature(HostCtx *ctx, const MdFeatureFrame *frame, uint
         return false;
     pthread_cond_signal(&w->ready);
     return true;
+}
+
+/* The admission reservation makes this independent of queue pressure.
+ * A disconnected or no-longer-authorized peer must not receive the reply. */
+static void host_finish_feature(HostCtx *ctx, const MdFeatureFrame *state,
+                                MdFeatureOperation *op) {
+    host_enqueue_feature(ctx, state, ctx->control_epoch, MD_SEND_TERMINAL);
+    host_retire_feature(ctx, op);
 }
 
 #ifdef MD_HAVE_SCREENSHOT
@@ -1457,10 +1466,8 @@ static void host_screenshot_finish(HostCtx *ctx, const char *body, bool purge) {
     if (body) {
         MdFeatureFrame state = {.feature = MD_WIRE_SCREENSHOT, .kind = MD_FEATURE_STATE,
             .operation_id = op->id, .body = (const uint8_t *)body, .body_len = strlen(body)};
-        if (!host_enqueue_feature(ctx, &state, ctx->control_epoch, MD_SEND_TERMINAL) && !purge)
-            return; /* Retry the successful terminal state on the next turn. */
-    }
-    host_retire_feature(ctx, op);
+        host_finish_feature(ctx, &state, op);
+    } else host_retire_feature(ctx, op);
 }
 
 static const char *host_screenshot_error(MdMcpCode code) {
@@ -1504,8 +1511,7 @@ static void host_screenshot_feature(HostCtx *ctx, const MdFeatureFrame *frame,
         if (error) {
             MdFeatureFrame state = {.feature = MD_WIRE_SCREENSHOT, .kind = MD_FEATURE_STATE,
                 .operation_id = frame->operation_id, .body = (const uint8_t *)error, .body_len = strlen(error)};
-            host_enqueue_feature(ctx, &state, ctx->control_epoch, MD_SEND_TERMINAL);
-            host_retire_feature(ctx, op);
+            host_finish_feature(ctx, &state, op);
         }
     }
 }
@@ -1598,11 +1604,8 @@ static bool host_stop_stream_feature(void *data, uint32_t feature, uint64_t id) 
         static const uint8_t body[] = "{\"error\":\"cancelled\"}";
         MdFeatureFrame state = {.feature = op->feature, .kind = MD_FEATURE_STATE,
             .operation_id = op->id, .body = body, .body_len = sizeof(body)-1};
-        if (ctx->writer.started) {
-            md_feature_queue_cancel(&ctx->writer.feature,op->id);
-            host_enqueue_feature(ctx,&state,ctx->control_epoch,MD_SEND_TERMINAL);
-        }
-        host_retire_feature(ctx,op);
+        md_feature_queue_cancel(&ctx->writer.feature, op->id);
+        host_finish_feature(ctx, &state, op);
         stopped = true;
     }
     pthread_mutex_unlock(&ctx->client_mu);
@@ -1626,6 +1629,14 @@ static void host_handle_feature(HostCtx *ctx, const MdPacketHeader *hdr, const u
     if (ctx->services) current &= ~atomic_load(&ctx->services->disarmed);
     MdFeatureAdmission result = md_feature_receive(&ctx->feature_ops, payload, hdr->payload_len,
         MD_FEATURE_VIEWER, ctx->session->features, current, &frame, &op, &json);
+    if (result == MD_FEATURE_DISPATCH && frame.kind == MD_FEATURE_START &&
+        !md_feature_queue_reserve(&ctx->writer.feature, frame.operation_id)) {
+        md_feature_retire(op);
+        op = NULL;
+        result = MD_FEATURE_BUSY;
+    }
+    if (result == MD_FEATURE_CANCELLED)
+        md_feature_queue_release(&ctx->writer.feature, frame.operation_id);
     if (result == MD_FEATURE_DISPATCH && md_feature_is_file_data(&frame) &&
         !md_feature_file_take(&ctx->writer.files, frame.body_len, md_monotonic_ns(), NULL))
         result = MD_FEATURE_FLOW_ERROR;
@@ -1660,8 +1671,12 @@ static void host_handle_feature(HostCtx *ctx, const MdPacketHeader *hdr, const u
                 "{\"error\":\"unsupported\"}";
             MdFeatureFrame state = {.feature = frame.feature, .kind = MD_FEATURE_STATE,
                 .operation_id = frame.operation_id, .body = (const uint8_t *)body, .body_len = strlen(body)};
-            host_enqueue_feature(ctx, &state, epoch, MD_SEND_TERMINAL);
-            if (op) host_retire_feature(ctx,op);
+            if (op) host_finish_feature(ctx, &state, op);
+            else {
+                /* One pending refusal, serviced independently of admitted
+                 * operations. Drop excess START replies, not the connection. */
+                host_enqueue_feature(ctx, &state, epoch, MD_SEND_REFUSAL);
+            }
         }
     }
     pthread_mutex_unlock(&ctx->client_mu);
