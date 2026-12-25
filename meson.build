@@ -1067,6 +1067,8 @@ if audio_found
       files('tests/test_audio_wasapi.cpp', 'src/host/audio_wasapi.cpp'),
       include_directories : include_directories('src/host'), dependencies : wasapi_deps)
     test('WASAPI packet PCM', test_wasapi)
+    # Plays a tone on the default render endpoint; skips unless MD_TEST_WASAPI_LIVE=1.
+    test('WASAPI live loopback (opt-in)', test_wasapi, args : ['--live'], timeout : 60)
   endif
   host_sources += audio_sources
   host_deps += audio_deps
