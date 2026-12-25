@@ -119,3 +119,16 @@ nanoseconds. While playback is subscribed, the host reserves a `video_clock`
 STATE immediately before each stamped video packet. Its sequence names the
 following video packet and its capture time is a decimal string on the same
 clock as audio. Video remains available independently of live audio.
+
+## Host terminal
+
+Request `--feature shell` and connect to a host that separately grants and
+provides shell access. In the F1 overlay, choose **Open terminal…** and confirm
+command execution as the host desktop user. Click the terminal screen to type;
+Escape releases terminal focus and opens the controls. **Stop terminal** or
+closing the pane stops the shell. Resizing the pane updates the host PTY size.
+
+The libvterm viewer renders the host VT stream as a UTF-8 screen, including the
+alternate screen. It has no scrollback, clipboard bridge, active hyperlinks or
+remote control of the window title. Builds without libvterm do not offer a pane:
+the W5.1 viewer stream does not carry screen snapshots.

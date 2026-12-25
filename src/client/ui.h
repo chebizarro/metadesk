@@ -40,7 +40,8 @@ typedef enum {
 typedef enum {
     MD_OVERLAY_NONE, MD_OVERLAY_DISCONNECT, MD_OVERLAY_RETRY, MD_OVERLAY_QUIT,
     MD_OVERLAY_LOAD_HOSTS, MD_OVERLAY_CLOSE_HOSTS, MD_OVERLAY_SWITCH_HOST, MD_OVERLAY_SCREENSHOT,
-    MD_OVERLAY_SAVE_SCREENSHOT, MD_OVERLAY_AUDIO,
+    MD_OVERLAY_SAVE_SCREENSHOT,
+    MD_OVERLAY_TERMINAL_OPEN, MD_OVERLAY_TERMINAL_STOP, MD_OVERLAY_AUDIO,
 } MdOverlayAction;
 
 const char *md_client_phase_label(MdClientPhase phase);
@@ -69,6 +70,10 @@ typedef struct {
     bool audio_available, audio_playing;
     const char *audio_status;
     float *audio_volume;
+#ifdef MD_HAVE_VIEWER_TERMINAL
+    struct MdTerminalView *terminal;
+    bool terminal_available;
+#endif
     bool screenshot_available;
     const char *screenshot_status;
     /* Complete PNG only, borrowed for this render call. */

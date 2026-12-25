@@ -27,6 +27,9 @@
 #ifdef MD_HAVE_CLIENT_AUDIO
 #include "audio_playback.h"
 #endif
+#ifdef MD_HAVE_VIEWER_TERMINAL
+#include "terminal_view.h"
+#endif
 #include "file_actions.h"
 #include "decode.h"
 #include "render.h"
@@ -309,9 +312,13 @@ typedef struct {
     MdDecodedFrame held_video;
     uint64_t held_stamp, held_since;
 #endif
+    uint64_t next_feature_id;
+#ifdef MD_HAVE_VIEWER_TERMINAL
+    MdTerminalView terminal;
+#endif
     MdViewerScreenshot screenshot;
     MdFeatureOperation *screenshot_op;
-    uint64_t feature_id, screenshot_deadline;
+    uint64_t screenshot_id, screenshot_deadline;
     const char *screenshot_status;
     MdFilePick *screenshot_picker;
     MdFileStage *screenshot_stage;
@@ -1406,11 +1413,15 @@ static void client_stop_writer(ClientCtx *ctx) {
     ctx->audio_status = NULL;
     clear_video_clock(ctx);
 #endif
+#ifdef MD_HAVE_VIEWER_TERMINAL
+    md_terminal_clear(&ctx->terminal, "Terminal disconnected");
+#endif
+    ctx->next_feature_id = 0;
     md_feature_operations_clear(&ctx->feature_ops);
     md_viewer_screenshot_clear(&ctx->screenshot);
     md_file_stage_destroy(ctx->screenshot_stage);
     ctx->screenshot_stage = NULL;
-    ctx->feature_id = 0;
+    ctx->screenshot_id = 0;
     ctx->screenshot_op = NULL;
     ctx->screenshot_status = NULL;
     pthread_cond_destroy(&w->ready);
@@ -1577,10 +1588,11 @@ static void client_poll_screenshot_save(ClientCtx *ctx, MdStream *stream) {
 }
 
 static void client_request_screenshot(ClientCtx *ctx) {
-    if (ctx->screenshot_op || !ctx->writer.stream || ctx->feature_id == UINT64_MAX ||
+    if (ctx->screenshot_op || !ctx->writer.stream || ctx->next_feature_id == UINT64_MAX ||
         !(ctx->granted_features & MD_FEATURE_SCREENSHOT)) return;
+    ctx->screenshot_id = ++ctx->next_feature_id;
     MdFeatureFrame start = {.feature = MD_WIRE_SCREENSHOT, .kind = MD_FEATURE_START,
-        .operation_id = ++ctx->feature_id, .body = (const uint8_t *)"{}", .body_len = 2};
+        .operation_id = ctx->screenshot_id, .body = (const uint8_t *)"{}", .body_len = 2};
     if (md_feature_admit(&ctx->feature_ops, &start, MD_FEATURE_VIEWER, ctx->bound_features,
             ctx->granted_features, &ctx->screenshot_op) != MD_FEATURE_DISPATCH ||
         !client_queue_feature(ctx, &start, MD_SEND_ORDERED)) {
@@ -1653,7 +1665,7 @@ static void client_audio_stop(ClientCtx *ctx, const char *status, bool cancel) {
 }
 
 static void client_audio_start(ClientCtx *ctx) {
-    if (!(ctx->granted_features & MD_FEATURE_AUDIO_LIVE) || ctx->feature_id == UINT64_MAX)
+    if (!(ctx->granted_features & MD_FEATURE_AUDIO_LIVE) || ctx->next_feature_id == UINT64_MAX)
         return;
     ctx->audio = md_audio_playback_create(true);
     if (!ctx->audio) {
@@ -1662,7 +1674,7 @@ static void client_audio_start(ClientCtx *ctx) {
     }
     md_audio_playback_volume(ctx->audio, ctx->audio_volume);
     MdFeatureFrame frame = {.feature = MD_WIRE_AUDIO_LIVE, .kind = MD_FEATURE_START,
-        .operation_id = ++ctx->feature_id, .body = (const uint8_t *)"{}", .body_len = 2};
+        .operation_id = ++ctx->next_feature_id, .body = (const uint8_t *)"{}", .body_len = 2};
     if (md_feature_admit(&ctx->feature_ops, &frame, MD_FEATURE_VIEWER, ctx->bound_features,
                          ctx->granted_features, &ctx->audio_op) != MD_FEATURE_DISPATCH ||
         !client_queue_feature(ctx, &frame, MD_SEND_ORDERED)) {
@@ -1724,6 +1736,33 @@ static void client_audio_feature(ClientCtx *ctx, const MdFeatureFrame *frame,
 }
 #endif
 
+#ifdef MD_HAVE_VIEWER_TERMINAL
+static bool client_terminal_send(void *user, const MdFeatureFrame *f, MdFeatureSendClass cls) {
+    return client_queue_feature(user, f, cls);
+}
+
+static void client_terminal_release(ClientCtx *ctx, uint64_t id, bool cancel) {
+    ClientWriter *w = &ctx->writer;
+    if (w->stream && id) {
+        if (cancel) {
+            /* Preserve any queued START ahead of the reserved CANCEL. */
+            const MdFeatureFrame f = {.feature = MD_WIRE_SHELL, .kind = MD_FEATURE_CANCEL,
+                .operation_id = id};
+            if (!client_queue_feature(ctx, &f, MD_SEND_TERMINAL)) md_stream_close(w->stream);
+        }
+        pthread_mutex_lock(&w->mu);
+        if (!cancel) md_feature_queue_cancel(&w->feature, id);
+        md_feature_queue_release(&w->feature, id);
+        pthread_mutex_unlock(&w->mu);
+    }
+}
+
+static void client_terminal_end(ClientCtx *ctx, uint64_t id, const char *status, bool cancel) {
+    client_terminal_release(ctx, id, cancel);
+    md_terminal_clear(&ctx->terminal, status);
+}
+#endif
+
 static const ClientFeatureHandler client_feature_handlers[MD_WIRE_FEATURE_END] = {
     [MD_WIRE_SCREENSHOT] = client_screenshot_feature,
 #ifdef MD_HAVE_CLIENT_AUDIO
@@ -1738,6 +1777,19 @@ static void client_handle_feature(ClientCtx *ctx, const MdPacketHeader *hdr, con
     MdFeatureAdmission result = md_feature_receive(&ctx->feature_ops, payload, hdr->payload_len,
         MD_FEATURE_HOST, ctx->bound_features, ctx->granted_features, &frame, &op, &json);
     if (result == MD_FEATURE_CLOSE) md_stream_close(ctx->stream);
+#ifdef MD_HAVE_VIEWER_TERMINAL
+    else if (frame.feature == MD_WIRE_SHELL) {
+        if (result == MD_FEATURE_CANCELLED || result == MD_FEATURE_FLOW_ERROR)
+            client_terminal_end(ctx, frame.operation_id, "Terminal cancelled", result == MD_FEATURE_FLOW_ERROR);
+        else if (result == MD_FEATURE_DISPATCH) {
+            if (!md_terminal_receive(&ctx->terminal, &frame, json))
+                client_terminal_end(ctx, frame.operation_id, "Invalid terminal response", true);
+            else if (!ctx->terminal.op)
+                client_terminal_release(ctx, frame.operation_id, false);
+            else md_terminal_pump(&ctx->terminal);
+        }
+    }
+#endif
     else if (result == MD_FEATURE_FLOW_ERROR && frame.feature == MD_WIRE_SCREENSHOT)
         client_screenshot_abort(ctx, "Screenshot transfer failed", true);
 #ifdef MD_HAVE_CLIENT_AUDIO
@@ -1833,7 +1885,8 @@ static void release_viewer_input(ClientCtx *ctx, bool mouse, bool keys) {
 static void overlay_event_forward(void *event, void *userdata) {
     ClientCtx *ctx = userdata;
     const SDL_Event *ev = event;
-    bool local = md_overlay_handle_sdl_event(ctx->overlay, event);
+    bool local = (ev->type == SDL_KEYDOWN || ev->type == SDL_KEYUP) &&
+        (ev->key.keysym.sym == SDLK_F1 || ev->key.keysym.sym == SDLK_ESCAPE);
     unsigned mods = 0;
     if (ev->type == SDL_KEYUP || ev->type == SDL_KEYDOWN) {
         unsigned key = ev->key.keysym.scancode;
@@ -1842,6 +1895,11 @@ static void overlay_event_forward(void *event, void *userdata) {
             else if (ctx->held_at_connect[key]) return;
         }
         if (local) {
+#ifdef MD_HAVE_VIEWER_TERMINAL
+            if (ev->type == SDL_KEYDOWN && !ev->key.repeat)
+                ctx->terminal.focused = ctx->terminal.focus_pending = false;
+#endif
+            md_overlay_handle_sdl_event(ctx->overlay, event);
             if (ev->type == SDL_KEYDOWN && !ev->key.repeat)
                 release_viewer_input(ctx, true, true);
             return;
@@ -1857,7 +1915,31 @@ static void overlay_event_forward(void *event, void *userdata) {
         if (ctx->held_at_connect[SDL_SCANCODE_RGUI]) m &= ~KMOD_RGUI;
         mods = !!(m & KMOD_CTRL) | (!!(m & KMOD_SHIFT) << 1) |
                (!!(m & KMOD_ALT) << 2) | (!!(m & KMOD_GUI) << 3);
+#ifdef MD_HAVE_VIEWER_TERMINAL
+        if (ctx->terminal.focused && (m & KMOD_MODE)) mods &= ~(1 | 4);
+#endif
     }
+#ifdef MD_HAVE_VIEWER_TERMINAL
+    if (ev->type == SDL_TEXTINPUT) {
+        unsigned m = SDL_GetModState();
+        mods = !!(m & KMOD_CTRL) | (!!(m & KMOD_ALT) << 2) | (!!(m & KMOD_GUI) << 3);
+        if (m & KMOD_MODE) mods &= ~(1 | 4); /* AltGr is text composition */
+    }
+    if (ctx->stream && (ctx->granted_features & MD_FEATURE_SHELL)) {
+        if (md_terminal_event(&ctx->terminal, ev, mods)) {
+            if (ev->type == SDL_MOUSEBUTTONDOWN) {
+                release_viewer_input(ctx, true, true);
+                md_overlay_handle_sdl_event(ctx->overlay, event);
+            } else if (ev->type == SDL_KEYUP) {
+                /* ImGui may have seen the down before the pane took focus. */
+                md_overlay_handle_sdl_event(ctx->overlay, event);
+            }
+            md_terminal_pump(&ctx->terminal);
+            return;
+        }
+    }
+#endif
+    md_overlay_handle_sdl_event(ctx->overlay, event);
     if (!ctx->stream || !(ctx->granted_caps & MD_CAP_INPUT)) return;
     int16_t x = -1, y = -1;
     if (ev->type == SDL_MOUSEMOTION)
@@ -1932,6 +2014,10 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
         .audio_status = stream ? ctx->audio_status : NULL,
         .audio_volume = &ctx->audio_volume,
 #endif
+#ifdef MD_HAVE_VIEWER_TERMINAL
+        .terminal = stream ? &ctx->terminal : NULL,
+        .terminal_available = stream && (ctx->granted_features & MD_FEATURE_SHELL),
+#endif
         .screenshot_available = stream && (ctx->granted_features & MD_FEATURE_SCREENSHOT) && !ctx->screenshot_op,
         .screenshot_status = stream ? ctx->screenshot_status : NULL,
         .screenshot_png = stream && ctx->screenshot.complete ? ctx->screenshot.png : NULL,
@@ -1956,7 +2042,13 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
     md_overlay_new_frame(ctx->overlay);
     release_viewer_input(ctx, md_overlay_wants_mouse(ctx->overlay),
                               md_overlay_wants_keyboard(ctx->overlay));
+#ifdef MD_HAVE_VIEWER_TERMINAL
+    bool terminal_pending = ctx->terminal.focus_pending;
+#endif
     md_overlay_render(ctx->overlay, &overlay_stats);
+#ifdef MD_HAVE_VIEWER_TERMINAL
+    if (terminal_pending && ctx->terminal.focused) SDL_StartTextInput();
+#endif
     char output[32];
     if (stream && md_overlay_take_output(ctx->overlay,output) && (ctx->granted_caps & MD_CAP_MONITOR)) {
         cJSON *root=cJSON_CreateObject();
@@ -2032,6 +2124,17 @@ static void pump_client_ui(ClientCtx *ctx, MdStream *stream) {
         else client_audio_start(ctx);
     }
     md_audio_playback_volume(ctx->audio, ctx->audio_volume);
+#endif
+#ifdef MD_HAVE_VIEWER_TERMINAL
+    if (action == MD_OVERLAY_TERMINAL_OPEN && stream && ctx->next_feature_id != UINT64_MAX)
+        md_terminal_start(&ctx->terminal, &ctx->feature_ops, ++ctx->next_feature_id,
+            ctx->bound_features, ctx->granted_features, client_terminal_send, ctx);
+    if (ctx->terminal.op && (!ctx->terminal.visible || action == MD_OVERLAY_TERMINAL_STOP)) {
+        uint64_t id = ctx->terminal.op->id;
+        if (!md_terminal_stop(&ctx->terminal)) client_terminal_end(ctx, id, "Terminal stopped", true);
+    }
+    if (!ctx->terminal.visible && !ctx->terminal.op) md_terminal_clear(&ctx->terminal, NULL);
+    md_terminal_pump(&ctx->terminal);
 #endif
     if (action == MD_OVERLAY_SCREENSHOT && stream) client_request_screenshot(ctx);
     if (action == MD_OVERLAY_SAVE_SCREENSHOT && stream) client_save_screenshot(ctx, stream);
@@ -3165,6 +3268,10 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
                     if (!(grants.features & MD_FEATURE_SCREENSHOT) &&
                         (ctx.screenshot_op || ctx.screenshot.complete))
                         client_screenshot_abort(&ctx, "Screenshot grant removed", false);
+#ifdef MD_HAVE_VIEWER_TERMINAL
+                    if (!(grants.features & MD_FEATURE_SHELL) && (ctx.terminal.op || ctx.terminal.vt))
+                        client_terminal_end(&ctx, ctx.terminal.op ? ctx.terminal.op->id : 0, "Terminal grant removed", false);
+#endif
                     uint32_t lost = previous & ~grants.granted;
                     if (lost) fprintf(stderr, "client: live grants reduced to 0x%x\n", grants.granted);
                     if (lost & MD_CAP_INPUT) ctx.viewer_input = (MdViewerInput){0};
