@@ -1757,7 +1757,8 @@ if host_os == 'darwin'
     files('tests/test_capture_sck.m'),
     dependencies : [dep_metadesk] + core_private_deps,
   )
-  test('ScreenCaptureKit system stop', test_capture_sck, timeout : 30)
+  test('ScreenCaptureKit PCM and lifecycle', test_capture_sck, timeout : 30)
+  test('ScreenCaptureKit live audio (TCC preflight)', test_capture_sck, args : ['--live'], timeout : 30)
   test_axui_hit = executable('test_axui_hit', files('tests/test_axui_hit.m'),
     dependencies : [dep_metadesk] + core_private_deps)
   test('AX native hit adapter', test_axui_hit)

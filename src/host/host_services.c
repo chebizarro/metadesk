@@ -92,6 +92,8 @@ void host_services_stop(HostServices *s) {
 }
 
 void host_services_destroy(HostServices *s) {
+    /* Native capture callbacks can still reference the audio slot. */
+    host_capture_owner_stop(s->capture);
     SERVICE_PHASE(s, destroy);
     s->files = (HostServiceSlot){0};
     host_capture_owner_destroy(s->capture);

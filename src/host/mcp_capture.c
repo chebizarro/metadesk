@@ -57,7 +57,11 @@ stop:
 
 int host_mcp_capture_arm(HostMcpCapture *capture, HostCaptureOwner **owned, bool capture_allowed,
                          uint32_t features, const MdCaptureConfig *config) {
-    if (!capture_allowed || !(features & MD_FEATURE_SCREENSHOT)) return 0;
+    bool requested = features & MD_FEATURE_SCREENSHOT;
+#ifdef __APPLE__
+    requested |= config->sck_audio != NULL;
+#endif
+    if (!capture_allowed || !requested) return 0;
 
     MdCaptureConfig cfg = *config;
     cfg.target_fps = MCP_CAPTURE_FPS;
