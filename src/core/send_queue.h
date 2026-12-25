@@ -1,0 +1,43 @@
+#ifndef MD_SEND_QUEUE_H
+#define MD_SEND_QUEUE_H
+
+#include "feature_wire.h"
+
+#define MD_FEATURE_QUEUE_BYTES (256u * 1024u)
+#define MD_FEATURE_QUEUE_SLOTS 80u
+
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    uint8_t type;
+    uint32_t required_caps, epoch, geometry;
+    uint64_t enqueued_ns;
+    MdFeatureFrame feature; /* metadata only; body pointer is not retained */
+    bool terminal, ordered;
+} MdSendPacket;
+
+typedef struct {
+    MdSendPacket *slots;
+    unsigned capacity, head, count;
+    size_t bytes;
+    uint64_t last_operation;
+    bool audio_sent, reliable_sent;
+} MdSendQueue;
+
+MdSendPacket md_send_queue_pop(MdSendQueue *queue);
+void md_send_queue_clear(MdSendQueue *queue);
+/* On success the queue owns packet.data. No allocation or I/O. */
+bool md_send_queue_push(MdSendQueue *queue, MdSendPacket packet, size_t max_bytes);
+/* ORDERED prevents an open STATE from being replaced by later progress.
+ * TERMINAL reserves capacity for final STATE / CANCEL of admitted operations. */
+typedef enum { MD_SEND_PROGRESS, MD_SEND_ORDERED, MD_SEND_TERMINAL } MdFeatureSendClass;
+bool md_feature_queue_push(MdSendQueue *queue, const MdFeatureFrame *frame,
+    MdFeatureSender sender, uint32_t epoch, MdFeatureSendClass send_class, uint64_t now_ns);
+void md_feature_queue_cancel(MdSendQueue *queue, uint64_t operation_id);
+void md_feature_queue_prune(MdSendQueue *queue, uint32_t grants, uint32_t epoch);
+/* Caller checks control first. With video pending, allow at most one packet
+ * per feature class until the caller commits video and resets the budgets. */
+bool md_feature_queue_take(MdSendQueue *queue, bool video_pending,
+    MdFeatureFileBucket *files, uint64_t now_ns, MdSendPacket *packet, uint64_t *ready_ns);
+
+#endif

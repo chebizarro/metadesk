@@ -793,6 +793,8 @@ core_sources = files(
   'src/core/relay_check.c',
   'src/core/session_log.c',
   'src/core/packet.c',
+  'src/core/feature_wire.c',
+  'src/core/send_queue.c',
   'src/core/stream.c',
   'src/core/secrets.c',
 )
@@ -1142,6 +1144,12 @@ test_packet = executable('test_packet',
   dependencies : [dep_metadesk],
 )
 test('packet round-trip', test_packet)
+
+test_feature_wire = executable('test_feature_wire',
+  files('tests/test_feature_wire.c'),
+  dependencies : [dep_metadesk],
+)
+test('feature wire validation', test_feature_wire)
 
 test_atspi = executable('test_atspi',
   files('tests/test_atspi.c'),

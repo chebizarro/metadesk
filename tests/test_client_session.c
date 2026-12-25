@@ -263,10 +263,10 @@ static void test_overlay_controls(void) {
     }
     MD_CHECK(strstr(md_client_error_label(MD_CLIENT_ERROR_ADMISSION), "authorization"));
     ClientCtx ctx = {.stream = (MdStream *)(uintptr_t)1,
-        .shown = {640, 480, 99}, .uploaded = {640, 480, 99}, .input_seq = 12,
+        .shown = {640, 480, 99}, .uploaded = {640, 480, 99},
         .ui_tree_json = strdup("old tree"), .ui_tree_len = 8};
     reset_client_video(&ctx);
-    MD_CHECK(!ctx.stream && !ctx.shown.w && !ctx.uploaded.w && !ctx.input_seq);
+    MD_CHECK(!ctx.stream && !ctx.shown.w && !ctx.uploaded.w);
     MD_CHECK(!ctx.ui_tree_json && !ctx.ui_tree_len);
     /* Pending UI cancellation wakes the exact same select as shutdown. */
     ctx.cancel_ch = go_channel_create(1);
@@ -289,16 +289,21 @@ static void test_input_grants(void) {
     MdStream *peer = md_stream_server_accept(server, 1000);
     MD_CHECK(sender && peer);
     if (!sender || !peer) goto done;
+    ClientCtx ctx = {.stream = sender, .shown = {.w = 640, .h = 480, .pkt_seq = 7}};
+    bool started = client_start_writer(&ctx, sender);
+    MD_CHECK(started);
+    if (!started) goto done;
+    uint32_t sequence = 1;
     for (size_t i = 0; i < sizeof(grants) / sizeof(grants[0]); i++) {
-        ClientCtx ctx = {.stream = sender, .granted_caps = grants[i],
-                         .shown = {.w = 640, .h = 480, .pkt_seq = 7}};
+        pthread_mutex_lock(&ctx.writer.mu);
+        ctx.writer.caps = ctx.granted_caps = grants[i];
+        pthread_mutex_unlock(&ctx.writer.mu);
         send_input(&ctx, MD_INPUT_EV_MOVE, 0, 20, 30, NULL, 0);
         send_input(&ctx, MD_INPUT_EV_BUTTON, 1, 20, 30, NULL, 0);
         send_input(&ctx, MD_INPUT_EV_WHEEL, 0, 0, 1, NULL, 0);
         send_input(&ctx, MD_INPUT_EV_KEY, 0, 0, 0, "a", 1);
         unsigned expected = (grants[i] & MD_CAP_INPUT) ? 4 : 0;
-        MD_CHECK(ctx.input_seq == expected);
-        MD_CHECK(md_stream_send(sender, MD_PKT_PING, 99, NULL, 0) == 0);
+        MD_CHECK(client_send_control(&ctx, MD_PKT_PING, 0, NULL, 0));
         unsigned inputs = 0;
         for (;;) {
             MdPacketHeader hdr;
@@ -306,8 +311,9 @@ static void test_input_grants(void) {
             int rc = md_stream_recv(peer, &hdr, &payload, 1000);
             MD_CHECK(rc == 0);
             if (rc != 0) { free(payload); break; }
+            MD_CHECK(hdr.sequence == sequence++);
             if (hdr.type == MD_PKT_PING) {
-                MD_CHECK(hdr.sequence == 99 && hdr.payload_len == 0);
+                MD_CHECK(hdr.payload_len == 0);
                 free(payload);
                 break;
             }
@@ -318,9 +324,41 @@ static void test_input_grants(void) {
         MD_CHECK(inputs == expected);
         MD_CHECK(md_stream_is_connected(sender) && md_stream_is_connected(peer));
     }
+    client_stop_writer(&ctx);
 done:
     md_stream_destroy(sender);
     md_stream_destroy(peer);
+    md_stream_server_destroy(server);
+}
+
+static void test_feature_dispatch(void) {
+    MdStreamServer *server = md_stream_server_create("::1", 0);
+    MD_CHECK(server);
+    if (!server) return;
+    MdStream *stream = md_stream_connect("::1", md_stream_server_port(server), 1000);
+    MdStream *peer = md_stream_server_accept(server, 1000);
+    ClientCtx ctx = {.stream = stream, .granted_caps = MD_CAP_VIDEO,
+        .granted_features = MD_FEATURE_SCREENSHOT | MD_FEATURE_SHELL};
+    bool started = stream && peer && client_start_writer(&ctx, stream);
+    MD_CHECK(started);
+    if (started) {
+        MdFeatureFrame frame = {.feature = MD_WIRE_SCREENSHOT, .kind = MD_FEATURE_STATE,
+            .operation_id = 1, .body = (const uint8_t *)"{}", .body_len = 2};
+        uint8_t wire[MD_FEATURE_HEADER_SIZE + 2];
+        MdPacketHeader hdr = {.type = MD_PKT_FEATURE, .payload_len = md_feature_encode(&frame, wire, sizeof(wire))};
+        pthread_mutex_lock(&ctx.writer.mu);
+        ctx.writer.features = ctx.granted_features = MD_FEATURE_SHELL;
+        pthread_mutex_unlock(&ctx.writer.mu);
+        client_handle_feature(&ctx, &hdr, wire);
+        MD_CHECK(md_stream_is_connected(stream));
+        frame.feature = MD_WIRE_SHELL;
+        MD_CHECK(md_feature_encode(&frame, wire, sizeof(wire)) == sizeof(wire));
+        client_handle_feature(&ctx, &hdr, wire); /* never solicited this operation */
+        MD_CHECK(!md_stream_is_connected(stream));
+        client_stop_writer(&ctx);
+    }
+    md_stream_destroy(peer);
+    md_stream_destroy(stream);
     md_stream_server_destroy(server);
 }
 
@@ -640,6 +678,7 @@ int main(int argc, char **argv) {
     test_tls_acceptance_gate();
     test_attempt_policy();
     test_input_grants();
+    test_feature_dispatch();
     test_viewer_input();
     test_wire_edges();
     const char *reasons[] = {"capture_unavailable", "capture_no_frame", "desktop_locked",

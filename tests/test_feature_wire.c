@@ -1,0 +1,128 @@
+#include "feature_wire.h"
+#include "session.h"
+#include "md_test.h"
+
+#include <string.h>
+
+static void envelope_table(void) {
+    static const struct {
+        MdWireFeature feature;
+        MdFeatureKind kind;
+        uint64_t id, position;
+        uint32_t value;
+        size_t len;
+        bool valid;
+    } cases[] = {
+        {1, 1, 1, 0, 0, 2, true}, {1, 1, 0, 0, 0, 2, false},
+        {7, 1, 1, 0, 0, 2, false}, {1, 7, 1, 0, 0, 2, false},
+        {1, 1, 1, 1, 0, 2, false}, {1, 2, 1, 0, 1, 2, false},
+        {6, 3, 1, 0, 0, 4096, true}, {6, 3, 1, 0, 0, 4097, false},
+        {4, 4, 2, 0, 0, 16384, true}, {4, 4, 2, 0, 0, 16385, false},
+        {4, 4, 2, 0, 0, 0, false}, {4, 4, 2, 0, 1, 1, false},
+        {2, 4, 3, 7, 0, 1283, true}, {2, 4, 3, 7, 0, 1284, false},
+        {2, 4, 3, 7, 0, 8, false}, {2, 4, 3, 7, 0, 9, true},
+        {2, 5, 3, 7, 8, 0, true}, {2, 5, 3, 7, 9, 0, false},
+        {4, 5, 2, 0, 65536, 0, true}, {4, 5, 2, 0, 65537, 0, false},
+        {4, 5, 2, 0, 65536, 1, false}, {6, 6, 4, 0, 0, 1, false},
+        {6, 6, 4, 1, 0, 0, false}, {6, 6, UINT64_MAX, 0, 0, 0, true},
+    };
+    uint8_t body[MD_FEATURE_DATA_MAX + 1] = {0}, wire[MD_FEATURE_PAYLOAD_MAX + 1];
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        MdFeatureFrame f = {cases[i].feature, cases[i].kind, cases[i].id,
+            cases[i].position, cases[i].value, body, cases[i].len};
+        size_t n = md_feature_encode(&f, wire, sizeof(wire));
+        MD_CHECK((n != 0) == cases[i].valid);
+        if (!n) continue;
+        MdFeatureFrame decoded;
+        MD_CHECK(md_feature_decode(&decoded, wire, n));
+        MD_CHECK(decoded.feature == f.feature && decoded.kind == f.kind && decoded.operation_id == f.operation_id);
+        wire[0] = 2;
+        MD_CHECK(!md_feature_decode(&decoded, wire, n));
+        wire[0] = 1;
+        wire[3] = 1;
+        MD_CHECK(!md_feature_decode(&decoded, wire, n));
+        for (size_t j = 0; j < MD_FEATURE_HEADER_SIZE; j++)
+            MD_CHECK(!md_feature_decode(&decoded, wire, j));
+    }
+
+    static const MdFeatureSender data_senders[] = {
+        MD_FEATURE_HOST, MD_FEATURE_HOST, MD_FEATURE_HOST, MD_FEATURE_HOST, MD_FEATURE_VIEWER,
+    };
+    for (size_t i = 0; i < sizeof(data_senders) / sizeof(*data_senders); i++) {
+        MdFeatureFrame f = {.feature = i + 1, .kind = MD_FEATURE_DATA};
+        MD_CHECK(md_feature_direction(&f, data_senders[i]));
+        MD_CHECK(!md_feature_direction(&f, data_senders[i] ^ 1));
+        f.kind = MD_FEATURE_CREDIT;
+        MD_CHECK(md_feature_direction(&f, data_senders[i] ^ 1));
+        MD_CHECK(!md_feature_direction(&f, data_senders[i]));
+    }
+}
+
+static void command_table(void) {
+    static const char *const keys[] = {"op", "rows", "cols", "note"};
+    static const struct { const char *text; bool parse, fields; } cases[] = {
+        {" {\"op\":\"resize\",\"rows\":24,\"cols\":80}\n", true, true},
+        {"{\"op\":\"resize\",\"cols\":1e+2,\"note\":\"\xe2\x98\x83\"}", true, true},
+        {"{\"op\":\"close\",\"handle\":\"no\"}", true, false},
+        {"{\"op\":\"close\",\"OP\":\"no\"}", true, false},
+        {"{\"op\":\"close\",\"\\u006fp\":\"open\"}", false, false},
+        {"{\"op\":\"close\",\"note\":{\"x\":1,\"x\":2}}", false, false},
+        {"{\"op\":\"close\",\"note\":\"\\u0000\"}", false, false},
+        {"{\"op\":\"close\",\"note\":\"\xc0\xaf\"}", false, false},
+        {"{\"op\":\"close\",\"note\":\"\xed\xa0\x80\"}", false, false},
+        {"{\"op\":\"close\",\"note\":\"\\ud800\"}", false, false},
+        {"{\"op\":\"close\",\"note\":\"\t\"}", false, false},
+        {"{\"op\":\"close\",\"rows\":01}", false, false},
+        {"{\"op\":\"close\",\"rows\":1.}", false, false},
+        {"{\"op\":\"close\",\"rows\":1e}", false, false},
+        {"{\"op\":\"close\",\"rows\":+2}", false, false},
+        {"{\"op\":\"close\",\"rows\":.2}", false, false},
+        {"{\"op\":\"close\"}\v", false, false},
+        {"{\"op\":\"close\"}{}", false, false},
+        {"{\"op\":\"close\",}", false, false},
+        {"[\"close\"]", false, false}, {"{}", false, false}, {"{\"op\":4}", false, false},
+    };
+    MdFeatureFrame f = {.kind = MD_FEATURE_COMMAND, .feature = MD_WIRE_SHELL, .operation_id = 1};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        f.body = (const uint8_t *)cases[i].text;
+        f.body_len = strlen(cases[i].text);
+        cJSON *obj = md_feature_parse_json(&f);
+        MD_CHECK((obj != NULL) == cases[i].parse);
+        MD_CHECK(md_feature_json_fields(obj, keys, sizeof(keys) / sizeof(*keys)) == cases[i].fields);
+        cJSON_Delete(obj);
+    }
+}
+
+static void offset_transitions(void) {
+    for (unsigned audio = 0; audio <= 1; audio++) {
+        const unsigned width = audio ? 8 : 65536;
+        const size_t len = audio ? 9 : 4096;
+        const unsigned advance = audio ? 1 : len;
+        MdFeatureFlow flow = {0};
+        MD_CHECK(!md_feature_data(&flow, audio, 0, len));
+        MD_CHECK(md_feature_credit(&flow, audio, 0, width) == MD_FEATURE_OK);
+        MD_CHECK(md_feature_credit(&flow, audio, 0, width) == MD_FEATURE_IGNORED);
+        MD_CHECK(md_feature_credit(&flow, audio, 0, width - 1) == MD_FEATURE_INVALID);
+        for (uint64_t offset = 0; offset < 128 * advance; offset += advance) {
+            MD_CHECK(!md_feature_data(&flow, audio, flow.cap, len));
+            if (!audio) MD_CHECK(!md_feature_data(&flow, audio, offset + 1, len));
+            MD_CHECK(md_feature_data(&flow, audio, offset, len));
+            MD_CHECK(!md_feature_data(&flow, audio, offset, len));
+            MD_CHECK(md_feature_credit(&flow, audio, flow.next + 1, width) == MD_FEATURE_INVALID);
+            MD_CHECK(md_feature_credit(&flow, audio, flow.next, width) == MD_FEATURE_OK);
+            MD_CHECK(md_feature_credit(&flow, audio, offset, width) == MD_FEATURE_IGNORED);
+        }
+    }
+    MdFeatureFlow flow = {.cap = 8};
+    MD_CHECK(md_feature_data(&flow, true, 7, 10) && flow.next == 8);
+    flow = (MdFeatureFlow){.next = UINT64_MAX, .consumed = UINT64_MAX - 1, .cap = UINT64_MAX};
+    MD_CHECK(md_feature_credit(&flow, false, UINT64_MAX, 1) == MD_FEATURE_INVALID);
+    MD_CHECK(!md_feature_data(&flow, false, UINT64_MAX, 1));
+}
+
+int main(void) {
+    envelope_table();
+    command_table();
+    offset_transitions();
+    return md_test_report();
+}

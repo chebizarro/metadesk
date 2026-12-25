@@ -22,6 +22,7 @@
 #include "attempt.h"
 #include "packet.h"
 #include "stream.h"
+#include "send_queue.h"
 #include "decode.h"
 #include "render.h"
 #include "video_geometry.h"
@@ -256,6 +257,18 @@ typedef struct {
 } FrameTag;
 
 typedef struct {
+    MdStream *stream; /* owns the write side until joined */
+    pthread_t thread;
+    pthread_mutex_t mu;
+    pthread_cond_t ready;
+    MdSendPacket control_slots[64], feature_slots[MD_FEATURE_QUEUE_SLOTS];
+    MdSendQueue control, feature;
+    MdFeatureFileBucket files;
+    uint32_t caps, features;
+    bool stopping;
+} ClientWriter;
+
+typedef struct {
     MdRenderer   *renderer;
     MdOverlay    *overlay;
     MdClientRates rates;
@@ -276,7 +289,9 @@ typedef struct {
     FrameTag      shown;                /* last frame presented: input is mapped
                                          * onto and tagged with it            */
     MdStream     *stream;               /* active stream, for input forwarding    */
-    uint32_t      input_seq;            /* seq counter for MD_PKT_INPUT packets    */
+    ClientWriter  writer;
+    MdFeatureOperations feature_ops;   /* receive/UI owner */
+    uint32_t      bound_features;      /* immutable for this writer lifetime */
     uint8_t       held_at_connect[SDL_NUM_SCANCODES];
 
     /* UI tree state (received from host agent) */
@@ -1240,7 +1255,134 @@ static MdStream *connect_client_stream(const char *host, const char *npub,
     return stream;
 }
 
-/* Serialize and send one input event to the host, tagged with the frame on
+static void *client_write_packets(void *arg) {
+    ClientWriter *w = arg;
+    uint32_t seq = 1; /* bind used zero */
+    pthread_mutex_lock(&w->mu);
+    while (!w->stopping && md_stream_is_connected(w->stream)) {
+        MdSendPacket pkt;
+        uint64_t ready_ns = 0;
+        if (w->control.count) pkt = md_send_queue_pop(&w->control);
+        else {
+            /* The viewer sends no video; use idle-video round robin. Writer
+             * and lane are recreated on every bind, fencing old generations. */
+            md_feature_queue_prune(&w->feature, w->features, 0);
+            if (!md_feature_queue_take(&w->feature, false, &w->files, md_monotonic_ns(), &pkt, &ready_ns)) {
+                if (ready_ns) md_cond_timedwait_until(&w->ready, &w->mu, ready_ns);
+                else pthread_cond_wait(&w->ready, &w->mu);
+                continue;
+            }
+        }
+        if ((w->caps & pkt.required_caps) != pkt.required_caps) {
+            free(pkt.data);
+            continue;
+        }
+        pthread_mutex_unlock(&w->mu);
+        int rc = md_stream_send_progress(w->stream, pkt.type, seq++, pkt.data, (uint32_t)pkt.len);
+        free(pkt.data);
+        if (rc) {
+            md_stream_close(w->stream);
+            return NULL;
+        }
+        pthread_mutex_lock(&w->mu);
+    }
+    pthread_mutex_unlock(&w->mu);
+    return NULL;
+}
+
+static bool client_start_writer(ClientCtx *ctx, MdStream *stream) {
+    ClientWriter *w = &ctx->writer;
+    if (md_stream_limit_send_backlog(stream) || pthread_mutex_init(&w->mu, NULL)) return false;
+    if (md_cond_init_monotonic(&w->ready)) {
+        pthread_mutex_destroy(&w->mu);
+        return false;
+    }
+    w->stream = stream;
+    w->control = (MdSendQueue){.slots = w->control_slots, .capacity = 64};
+    w->feature = (MdSendQueue){.slots = w->feature_slots, .capacity = MD_FEATURE_QUEUE_SLOTS};
+    w->caps = ctx->granted_caps;
+    ctx->bound_features = w->features = ctx->granted_features;
+    w->stopping = false;
+    md_feature_file_bucket_init(&w->files, md_monotonic_ns());
+    if (!pthread_create(&w->thread, NULL, client_write_packets, w)) return true;
+    w->stream = NULL;
+    pthread_cond_destroy(&w->ready);
+    pthread_mutex_destroy(&w->mu);
+    return false;
+}
+
+static void client_stop_writer(ClientCtx *ctx) {
+    ClientWriter *w = &ctx->writer;
+    if (!w->stream) return;
+    md_stream_close(w->stream); /* abort in-flight write before joining */
+    pthread_mutex_lock(&w->mu);
+    w->stopping = true;
+    pthread_cond_signal(&w->ready);
+    pthread_mutex_unlock(&w->mu);
+    pthread_join(w->thread, NULL);
+    md_send_queue_clear(&w->control);
+    md_send_queue_clear(&w->feature);
+    md_feature_operations_clear(&ctx->feature_ops);
+    pthread_cond_destroy(&w->ready);
+    pthread_mutex_destroy(&w->mu);
+    w->stream = NULL;
+}
+
+static bool client_send_control(ClientCtx *ctx, uint8_t type, uint32_t caps,
+                                const void *data, size_t len) {
+    ClientWriter *w = &ctx->writer;
+    if (type == MD_PKT_FEATURE || !md_stream_is_connected(w->stream)) return false;
+    uint8_t *copy = len ? malloc(len) : NULL;
+    if (len && !copy) { md_stream_close(w->stream); return false; }
+    if (len) memcpy(copy, data, len);
+    pthread_mutex_lock(&w->mu);
+    bool queued = md_send_queue_push(&w->control, (MdSendPacket){
+        .type = type, .required_caps = caps, .data = copy, .len = len,
+    }, MD_STREAM_MAX_PAYLOAD);
+    if (queued) pthread_cond_signal(&w->ready);
+    pthread_mutex_unlock(&w->mu);
+    if (!queued) {
+        free(copy);
+        md_stream_close(w->stream);
+    }
+    return queued;
+}
+
+typedef void (*ClientFeatureHandler)(ClientCtx *, const MdFeatureFrame *,
+                                    MdFeatureOperation *, const cJSON *);
+static const ClientFeatureHandler client_feature_handlers[MD_WIRE_FEATURE_END] = {0};
+
+static void client_handle_feature(ClientCtx *ctx, const MdPacketHeader *hdr, const uint8_t *payload) {
+    MdFeatureFrame frame;
+    MdFeatureOperation *op;
+    cJSON *json;
+    MdFeatureAdmission result = md_feature_receive(&ctx->feature_ops, payload, hdr->payload_len,
+        MD_FEATURE_HOST, ctx->bound_features, ctx->granted_features, &frame, &op, &json);
+    if (result == MD_FEATURE_CLOSE) md_stream_close(ctx->stream);
+    else if (result != MD_FEATURE_DROP) {
+        ClientFeatureHandler handle = client_feature_handlers[frame.feature];
+        if (result == MD_FEATURE_CANCELLED || result == MD_FEATURE_FLOW_ERROR ||
+            (result == MD_FEATURE_DISPATCH && !handle)) {
+            ClientWriter *w = &ctx->writer;
+            pthread_mutex_lock(&w->mu);
+            md_feature_queue_cancel(&w->feature, frame.operation_id);
+            if (result == MD_FEATURE_FLOW_ERROR) {
+                MdFeatureFrame cancel = {.feature = frame.feature, .kind = MD_FEATURE_CANCEL,
+                    .operation_id = frame.operation_id};
+                if (md_feature_queue_push(&w->feature, &cancel, MD_FEATURE_VIEWER, 0,
+                                          MD_SEND_TERMINAL, md_monotonic_ns()))
+                    pthread_cond_signal(&w->ready);
+            }
+            pthread_mutex_unlock(&w->mu);
+            md_feature_retire(op);
+        }
+        if (handle && (result == MD_FEATURE_DISPATCH || result == MD_FEATURE_CANCELLED))
+            handle(ctx, &frame, op, json);
+    }
+    cJSON_Delete(json);
+}
+
+/* Serialize and queue one input event to the host, tagged with the frame on
  * screen: the host interprets points against that frame, not one it
  * captured since (md-383x). Events are pumped before each video packet is
  * decoded, so queued input is mapped while its frame is still shown. */
@@ -1254,8 +1396,7 @@ static void send_input(ClientCtx *ctx, uint8_t kind, uint8_t button,
                                    text, tlen, fits ? (uint16_t)t->w : 0,
                                    fits ? (uint16_t)t->h : 0, t->pkt_seq);
     if (n == 0) return;
-    if (md_stream_send_progress(ctx->stream, MD_PKT_INPUT, ctx->input_seq++, buf, (uint32_t)n))
-        md_stream_close(ctx->stream);
+    client_send_control(ctx, MD_PKT_INPUT, MD_CAP_INPUT, buf, n);
 }
 
 /* Map window-point coordinates to remote frame pixels. */
@@ -1412,16 +1553,17 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
         cJSON *root=cJSON_CreateObject();
         cJSON_AddStringToObject(root,"type","monitor"); cJSON_AddStringToObject(root,"output",output);
         char *json=cJSON_PrintUnformatted(root); cJSON_Delete(root);
-        if (json) { if (md_stream_send_progress(stream,MD_PKT_SESSION_CONTROL,ctx->input_seq++,
-            (uint8_t*)json,(uint32_t)strlen(json))) md_stream_close(stream); free(json); }
+        if (json) {
+            client_send_control(ctx, MD_PKT_SESSION_CONTROL, MD_CAP_MONITOR, json, strlen(json));
+            free(json);
+        }
     }
     MdQuality changed;
     if (stream && md_overlay_take_quality(ctx->overlay, &changed) && (ctx->granted_caps & MD_CAP_VIDEO)) {
         char *json = md_quality_control(&changed);
         if (json) {
-            if (md_stream_send_progress(stream, MD_PKT_SESSION_CONTROL, ctx->input_seq++,
-                               (uint8_t *)json, (uint32_t)strlen(json))) md_stream_close(stream);
-            else ctx->requested_quality = changed;
+            if (client_send_control(ctx, MD_PKT_SESSION_CONTROL, MD_CAP_VIDEO, json, strlen(json)))
+                ctx->requested_quality = changed;
             free(json);
         }
     }
@@ -1435,7 +1577,7 @@ static void reset_client_video(ClientCtx *ctx) {
     md_clipboard_destroy(ctx->clipboard); ctx->clipboard=NULL;
     ctx->stream = NULL;
     ctx->uploaded = ctx->shown = (FrameTag){0};
-    ctx->frame_w = ctx->frame_h = ctx->input_seq = 0;
+    ctx->frame_w = ctx->frame_h = 0;
     ctx->rates = (MdClientRates){0};
     free(ctx->ui_tree_json);
     ctx->ui_tree_json = NULL;
@@ -2265,7 +2407,6 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
 
     /* ── Main loop ───────────────────────────────────────────── */
 
-    uint32_t pkt_seq = 0;
     uint32_t last_stats_ms = md_stream_now_ms();
     uint32_t video_packets = 0;
     bool deliberate_exit = false;
@@ -2279,6 +2420,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             ctx.has_bound = false;
             ctx.retry_upper_ms = MD_CLIENT_RETRY_FIRST_MS;
             ctx.stream = NULL;
+            client_stop_writer(&ctx);
             md_stream_destroy(stream);
             stream = NULL;
             reset_client_video(&ctx);
@@ -2324,6 +2466,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             release_viewer_input(&ctx, true, true);
     launch_end_handoff(ctx.recovery.end_reason);
             if (stream) {
+                client_stop_writer(&ctx);
                 md_stream_destroy(stream);
                 stream = NULL;
                 pthread_mutex_lock(&g_negotiation_mu);
@@ -2346,6 +2489,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
                 if (md_stream_silence_expired(stream))
                     fprintf(stderr, "client: host silent for %u ms; treating connection as lost\n", MD_SESSION_SILENCE_MS);
                 ctx.stream = NULL;
+                client_stop_writer(&ctx);
                 md_stream_destroy(stream);
                 stream = NULL;
                 pthread_mutex_lock(&g_negotiation_mu);
@@ -2400,7 +2544,11 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             continue;
         }
 
-        /* Keep the input-forwarding path pointed at the live stream. */
+        /* The bind worker handed off write ownership before this point. */
+        if (!ctx.writer.stream && !client_start_writer(&ctx, stream)) {
+            md_stream_close(stream);
+            continue;
+        }
         ctx.stream = stream;
         if (!ctx.clipboard && (ctx.granted_caps&MD_CAP_CLIPBOARD)) {
             ctx.clipboard=md_clipboard_create(ctx.granted_caps,ctx.clipboard_directions);
@@ -2409,8 +2557,8 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
         char *clipboard_text=NULL; size_t clipboard_size=0;
         int clipboard_result=md_clipboard_poll(ctx.clipboard,&clipboard_text,&clipboard_size);
         if (clipboard_result==1) {
-            if (md_stream_send_progress(stream,MD_PKT_CLIPBOARD,ctx.input_seq++,(uint8_t*)clipboard_text,(uint32_t)clipboard_size)) md_stream_close(stream);
-            else fprintf(stderr,"client: clipboard sent (%zu bytes)\n",clipboard_size);
+            if (client_send_control(&ctx, MD_PKT_CLIPBOARD, MD_CAP_CLIPBOARD, clipboard_text, clipboard_size))
+                fprintf(stderr,"client: clipboard queued (%zu bytes)\n",clipboard_size);
             free(clipboard_text);
         } else if (clipboard_result<0) fprintf(stderr,"client: clipboard read rejected (size, UTF-8 or platform unavailable)\n");
 
@@ -2468,7 +2616,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
 
         case MD_PKT_PING:
             /* Reply with pong */
-            md_stream_send_progress(stream, MD_PKT_PONG, pkt_seq++, NULL, 0);
+            client_send_control(&ctx, MD_PKT_PONG, 0, NULL, 0);
             break;
 
         case MD_PKT_PONG:
@@ -2532,6 +2680,9 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
                 fprintf(stderr,"client: clipboard update rejected (grant, direction, size, UTF-8 or platform error)\n"); md_stream_close(stream);
             } else fprintf(stderr,"client: clipboard received (%u bytes)\n",hdr.payload_len);
             break;
+        case MD_PKT_FEATURE:
+            client_handle_feature(&ctx, &hdr, payload);
+            break;
         case MD_PKT_SESSION_STATE: {
             if (hdr.payload_len > MD_SESSION_JSON_MAX || !hdr.payload_len ||
                 memchr(payload, 0, hdr.payload_len)) { md_stream_close(stream); break; }
@@ -2559,6 +2710,11 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
                     ctx.grant_revision = grants.revision;
                     ctx.granted_caps = grants.granted;
                     ctx.granted_features = grants.features;
+                    pthread_mutex_lock(&ctx.writer.mu);
+                    ctx.writer.caps = grants.granted;
+                    ctx.writer.features = grants.features;
+                    pthread_cond_signal(&ctx.writer.ready);
+                    pthread_mutex_unlock(&ctx.writer.mu);
                     uint32_t lost = previous & ~grants.granted;
                     if (lost) fprintf(stderr, "client: live grants reduced to 0x%x\n", grants.granted);
                     if (lost & MD_CAP_INPUT) ctx.viewer_input = (MdViewerInput){0};
@@ -2659,6 +2815,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
     md_clipboard_destroy(ctx.clipboard); ctx.clipboard=NULL;
     if (decoder) md_decoder_flush(decoder, on_decoded, &ctx);
     md_decoder_destroy(decoder);
+    client_stop_writer(&ctx);
     md_stream_destroy(stream);
 
     ctx.stream = NULL;
