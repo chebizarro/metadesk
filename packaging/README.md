@@ -177,6 +177,16 @@ python3 packaging/smoke-screenshot.py /path/to/installed/metadesk-host \
     http://127.0.0.1:7710/mcp /path/to/disposable-test.key
 ```
 
+Serve HTTP from standalone MCP with the saved host role:
+`metadesk-host --mcp-http PORT --mcp-allow-host-list --relay URL
+--capability-policy FILE --capture-unattended`. HTTP alone is not an attended
+capture indicator, so without `--capture-unattended` no capture is armed and
+the screenshot tools are not advertised. On Windows, pair the host role with
+`account pair` and `account bind-role host nip46 PUBKEY` (there is no NIP-5F
+socket), and keep the policy and key files in a directory owned by the
+current user with an owner-only DACL. The near-cap PNG needs about 1.7 million
+capture pixels: a 1024×768 display tops out near 2.36 MB.
+
 Use the package-manager-installed executable on Linux, the host under
 `Metadesk.app/Contents/MacOS` on macOS, or the installed `metadesk-host.exe`
 on Windows. Run both the server and this proxy from the same installed
