@@ -80,9 +80,87 @@ def stage_vterm(inputs, out, lock):
             'source': {'url': spec['url'], 'sha256': spec['sha256']}}
 
 
-def require_static_vterm(symbols, executable):
-    require(re.search(r'^\S+ T vterm_new$', symbols, re.M),
+# The host and client link libvterm; meson.build has the linker write a map
+# beside each (-Wl,-Map), the build-time record of what it linked.
+VTERM_EXECUTABLES = ('metadesk-host.exe', 'metadesk-client.exe')
+
+
+def loaded_section(name, size):
+    # Stripping removes the symbol table and debug sections, never a loaded one.
+    return size and not name.startswith(('.debug', '/'))
+
+
+def readobj_sections(text):
+    """(file, name, RVA, virtual size, raw size) per section in llvm-readobj
+    --sections output; an archive prints one File: block per member."""
+    rows = []
+    for block in re.split(r'^File: ', text, flags=re.M)[1:]:
+        source = block.split('\n', 1)[0].strip()
+        for section in re.findall(r'Section \{(.*?)\n\s*\}', block, re.S):
+            def field(key, base):
+                return int(re.search(rf'^\s*{key}: (\S+)', section, re.M).group(1), base)
+            rows.append((source, re.search(r'^\s*Name: (\S+)', section, re.M).group(1),
+                         field('VirtualAddress', 16), field('VirtualSize', 16), field('RawDataSize', 0)))
+    return rows
+
+
+def pe_sections(text):
+    """(name, RVA, virtual size) of each loaded section of one image."""
+    return {(name, rva, size) for _, name, rva, size, _ in readobj_sections(text)
+            if loaded_section(name, size)}
+
+
+def archive_members(text):
+    """{member: {(section name, raw size)}} for llvm-readobj --sections ARCHIVE."""
+    members = {}
+    for source, name, _, _, raw in readobj_sections(text):
+        m = re.search(r'\(([^()]+)\)$', source)
+        if m:
+            members.setdefault(m[1], set()).add((name, raw))
+    return members
+
+
+def parse_link_map(text):
+    """lld's map: output sections, their input sections (file:(section)) and
+    the symbols each defines, indented 0, 8 and 16 after Address/Size/Align.
+    lld names an archive member by its bare member name."""
+    sections, inputs, symbols = set(), set(), {}
+    out = chunk = None
+    for line in text.splitlines():
+        m = re.match(r'([0-9A-Fa-f]+) ([0-9A-Fa-f]+) +\d+ (.*)$', line)
+        if not m:
+            continue
+        rva, size, rest = int(m[1], 16), int(m[2], 16), m[3]
+        body = rest.lstrip(' ')
+        depth = len(rest) - len(body)
+        if depth == 0:
+            out, chunk = body, None
+            if loaded_section(out, size):
+                sections.add((out, rva, size))
+        elif depth <= 8:
+            source = re.fullmatch(r'(.*):\(([^()]*)\)', body)
+            chunk = (source[1], source[2], size) if source else (body, '', size)
+            inputs.add(chunk[0])
+        else:
+            symbols.setdefault(body, []).append((out, chunk))
+    return sections, inputs, symbols
+
+
+def require_static_vterm(executable, imports, link_map, sections, archive):
+    """Strip-proof static-link proof: no libvterm DLL import, and the linker's
+    own map of this exact image (the same loaded sections, which stripping and
+    Authenticode leave intact) defines vterm_new in .text from a member of the
+    libvterm archive, with that member's exact .text size."""
+    require(not any('vterm' in dll.lower() for dll in imports), f'{executable} imports a libvterm DLL')
+    linked, inputs, symbols = parse_link_map(link_map)
+    require(linked and linked == pe_sections(sections),
+            f'{executable} does not match its linker map (stale or missing -Wl,-Map?)')
+    members = archive_members(archive)
+    require(any(out == '.text' and chunk and (chunk[1], chunk[2]) in members.get(chunk[0], ())
+                for out, chunk in symbols.get('vterm_new', [])),
             f'{executable} does not statically link libvterm (shell/terminal disabled?)')
+    return {'link_map_sha256': hashlib.sha256(link_map.encode()).hexdigest(),
+            'libvterm_objects': sorted(inputs & members.keys())}
 
 
 def stage_glib_source(inputs, out, lock):
@@ -124,7 +202,7 @@ def check_ffmpeg(ff, repo):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ('repo', 'build', 'nostrc', 'secp', 'ffmpeg', 'inputs', 'prefix', 'output'):
+    for name in ('repo', 'build', 'nostrc', 'secp', 'ffmpeg', 'vterm', 'inputs', 'prefix', 'output'):
         p.add_argument('--' + name, type=Path, required=True)
     a = p.parse_args()
     require(os.name == 'nt', 'use native CLANGARM64 Python on Windows')
@@ -152,8 +230,8 @@ def main():
     ca_bundle = stage_ca(a.repo, a.build, out)
     node = stage_node(a.repo, a.nostrc, a.build, out, a.prefix / 'bin/llvm-nm.exe', lock)
     vterm = stage_vterm(a.inputs, out, lock)
-    for exe in ('metadesk-host.exe', 'metadesk-client.exe'):
-        require_static_vterm(run(a.prefix / 'bin/llvm-nm.exe', '--defined-only', a.build / exe), exe)
+    vterm['archive_sha256'] = sha(a.vterm)
+    vterm_archive = run(readobj, '--sections', a.vterm)
     while queue:
         src = queue.pop(0)
         key = src.name.lower()
@@ -235,7 +313,14 @@ def main():
     (out / 'sources').mkdir(exist_ok=True)
     shutil.copy2(a.inputs / 'libidn2.tar.gz', out / 'sources/libidn2.tar.gz')
     require('libglib-2.0-0.dll' in inventory, 'expected dynamically linked GLib')
-    require(not any(k.startswith('libvterm') for k in inventory), 'libvterm must be static, not a DLL')
+    require(not any('vterm' in k for k in inventory), 'libvterm must be static, not a DLL')
+    vterm['link_proof'] = {}
+    for exe in VTERM_EXECUTABLES:
+        link_map = (a.build / exe).with_suffix('.map')
+        require(link_map.is_file(), f'no linker map for {exe}: {link_map}')
+        vterm['link_proof'][exe] = require_static_vterm(
+            exe, inventory[exe]['imports'], link_map.read_text(errors='replace'),
+            run(readobj, '--sections', a.build / exe), vterm_archive)
     glib_source = stage_glib_source(a.inputs, out, lock)
     (out / 'runtime-manifest.json').write_text(json.dumps({
         'files': inventory, 'ca_bundle': ca_bundle, 'embedded_fips_node': node,

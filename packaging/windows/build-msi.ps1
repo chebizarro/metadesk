@@ -39,6 +39,16 @@ if ($vterm.linkage -cne 'static' -or $vterm.license_path -cne 'licenses/libvterm
     $vterm.source.url -cne $lock.libvterm.url -or $vterm.source.sha256 -cne $lock.libvterm.sha256) {
     throw 'Missing static libvterm receipt or mismatch with the locked archive'
 }
+# stage.py's strip-proof record: each executable's linker map defined vterm_new
+# from libvterm.a, and its inventoried imports name no libvterm DLL.
+foreach ($exe in 'metadesk-host.exe','metadesk-client.exe') {
+    $proof = $vterm.link_proof.$exe
+    if (!$proof -or $proof.link_map_sha256 -cnotmatch '^[0-9a-f]{64}$' -or
+        @($proof.libvterm_objects) -cnotcontains 'vterm.o' -or
+        @($manifest.files.$exe.imports | Where-Object { $_ -match 'vterm' }).Count) {
+        throw "Missing static libvterm link proof for $exe"
+    }
+}
 $nodePatch = '0001-nip11-use-windows-ca.patch'
 $nodePatchPath = "sources/nostrc/$nodePatch"
 $nodePatchHash = (Get-FileHash (Join-Path $PSScriptRoot "patches/$nodePatch")).Hash

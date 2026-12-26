@@ -1114,10 +1114,14 @@ if host_os == 'windows'
     depend_files : files('tools/win/metadesk.manifest'))
 endif
 
+# packaging/windows/stage.py proves libvterm is static from the linker's own
+# map, which stripping cannot remove (md-enae).
+vterm_link_map = host_os == 'windows' and vterm_dep.found()
 metadesk_host = executable('metadesk-host', host_sources,
   include_directories : host_includes,
   dependencies : host_deps,
   c_args : host_c_args,
+  link_args : vterm_link_map ? ['-Wl,-Map=' + (meson.current_build_dir() / 'metadesk-host.map')] : [],
   install : true,
   install_rpath : _product_exe_rpath,
 )
@@ -1232,6 +1236,7 @@ if enable_client
     c_args : client_audio_args + terminal_args, cpp_args : terminal_args,
     include_directories : [core_inc],
     dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps + client_audio_deps + terminal_deps,
+    link_args : vterm_link_map ? ['-Wl,-Map=' + (meson.current_build_dir() / 'metadesk-client.map')] : [],
     install : true,
     install_rpath : _product_exe_rpath,
   )
@@ -1357,6 +1362,45 @@ test_client_rates = executable('test_client_rates',
 test('client sliding-window rates', test_client_rates)
 
 # ── Tests ───────────────────────────────────────────────────────────────────
+# Windows has no rpath, and Meson's test PATH lists external DLL directories
+# in no fixed order (only for the test's own executable, not for the ones a
+# Python test spawns), so MSYS2's stock FFmpeg can shadow the private build
+# the tests linked (md-pwiz) and a build-tree nostr-json is not found at all.
+# The loader searches the executable's directory first: copy them there.
+ffmpeg_test_runtime = []
+ffmpeg_test_dlls = []
+ffmpeg_test_deps = []
+ffmpeg_test_args = []
+if host_os == 'windows'
+  _ffmpeg_libs = [['avcodec', dep_avcodec], ['avutil', dep_avutil]]
+  if get_variable('swr_found', false)
+    _ffmpeg_libs += [['swresample', dep_swr]]
+  endif
+  foreach _lib : _ffmpeg_libs
+    if _lib[1].type_name() == 'pkgconfig'
+      _dll = fs.parent(_lib[1].get_variable(pkgconfig : 'libdir')) / 'bin' / '@0@-@1@.dll'.format(
+        _lib[0], _lib[1].version().split('.')[0])
+      if fs.is_file(_dll)
+        ffmpeg_test_runtime += fs.copyfile(_dll)
+        ffmpeg_test_dlls += _dll
+        ffmpeg_test_deps += _lib[1]
+        ffmpeg_test_args += '-DMD_TEST_' + _lib[0].to_upper()
+      endif
+    endif
+  endforeach
+  _json_dll = _nostrc_build / 'libjson' / 'libnostr-json.dll'
+  if _nostrc_mode == 'build-tree' and fs.is_file(_json_dll)
+    fs.copyfile(_json_dll)
+  endif
+  if ffmpeg_test_dlls.length() > 0
+    test_ffmpeg_runtime = executable('test_ffmpeg_runtime_win', 'tests/test_ffmpeg_runtime_win.c',
+      include_directories : core_inc, dependencies : ffmpeg_test_deps,
+      c_args : ffmpeg_test_args)
+    test('Windows tests load the linked FFmpeg runtime', test_ffmpeg_runtime,
+      args : ffmpeg_test_dlls, depends : ffmpeg_test_runtime, timeout : 15)
+  endif
+endif
+
 test_packet = executable('test_packet',
   files('tests/test_packet.c'),
   dependencies : [dep_metadesk],
@@ -1831,11 +1875,16 @@ if host_binding_av_route
   test('live audio and A/V playout over a shaped real route', test_host_binding,
     args : ['--audio-av-route'], timeout : 90)
 endif
-# Both take the real per-session host instance lock on Windows: not parallel.
+# These take the real per-session host instance lock on Windows: not parallel.
 test('clipboard files real stream loopback', test_host_binding, args : ['--clipboard-files'],
   timeout : 30, is_parallel : host_os != 'windows')
 test('viewer file transfer real stream loopback', test_host_binding, args : ['--viewer-files'],
   timeout : 30, is_parallel : host_os != 'windows')
+if host_os == 'windows'
+  # POSIX runs the file adapters inside 'host_binding'.
+  test('host file adapters (MCP stdio and stream)', test_host_binding, args : ['--file-adapters'],
+    timeout : 30, is_parallel : false)
+endif
 if host_os != 'windows'
   test_host_announcement = executable('test_host_announcement', 'tests/test_host_announcement.c',
     dependencies : [dep_metadesk])

@@ -55,9 +55,14 @@ extracts the three missing MSYS tools privately, without altering its package
 database. libvterm (MIT; host PTY service and viewer terminal pane) is not an
 MSYS2 package input: `build-arm64.sh` compiles the locked 0.3.3 release archive,
 the one the macOS and Flatpak producers use, and links it statically into both
-executables. `stage.py` fails unless both define `vterm_new` and no libvterm DLL
-is in the closure; it stages the `LICENSE` and records the archive in
-`runtime-manifest.json`, which `build-msi.ps1` checks against the lock. All compile commands are bounded to `-j2`. In `sources.lock.json`,
+executables. The proof survives stripping: Meson has the linker write a map
+beside each executable (`-Wl,-Map`), and `stage.py` fails unless that map
+belongs to the staged image (identical loaded sections, which stripping and
+Authenticode leave alone), defines `vterm_new` in `.text` from `libvterm.a`,
+and neither the executables' import tables nor the closure name a libvterm
+DLL. It stages the `LICENSE` and records the archive, map hashes and linked
+libvterm objects in `runtime-manifest.json`; `build-msi.ps1` checks the
+receipt against the lock and requires that proof for both executables. All compile commands are bounded to `-j2`. In `sources.lock.json`,
 `type: git` (FFmpeg, nv-codec-headers, nostrc and secp256k1) shallow-fetches
 the full `commit`, verifies it and its `tree`, and exports only the locked
 source. `type: git-blobs` verifies individual files by Git blob ID (AMF and

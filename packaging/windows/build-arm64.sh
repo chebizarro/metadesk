@@ -91,6 +91,7 @@ meson compile -C "$out/product" -j2
 python "$repo/packaging/windows/stage.py" --repo "$(cygpath -m "$repo")" \
   --build "$(cygpath -m "$out/product")" --nostrc "$(cygpath -m "$out/nostrc")" \
   --secp "$(cygpath -m "$out/secp256k1")" --ffmpeg "$(cygpath -m "$out/ffmpeg")" \
+  --vterm "$(cygpath -m "$out/vterm-install/lib/libvterm.a")" \
   --inputs "$(cygpath -m "$inputs")" --prefix "$(cygpath -m /clangarm64)" --output "$(cygpath -m "$out/stage")"
 python "$repo/packaging/smoke-audio.py" "$(cygpath -m "$out/stage/metadesk-host.exe")"
 # shellcheck disable=SC2046 # pkg-config emits individual compiler/linker arguments.

@@ -83,11 +83,78 @@ class PackagingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'no LICENSE'):
                 stage_module.stage_vterm(inputs, stage, lock)
 
-    def test_static_libvterm_symbol_gate(self):
-        stage_module.require_static_vterm('0000000140001000 T vterm_new\n', 'metadesk-host.exe')
-        for symbols in ('', '0000000140001000 U vterm_new\n', '0000000140001000 T vterm_new_x\n'):
-            with self.subTest(symbols=symbols), self.assertRaisesRegex(ValueError, 'statically link libvterm'):
-                stage_module.require_static_vterm(symbols, 'metadesk-client.exe')
+    # lld's -Map output (archive members by bare name) and llvm-readobj
+    # --sections for the same image and for the libvterm archive.
+    LINK_MAP = '\n'.join([
+        'Address  Size     Align Out     In      Symbol',
+        '00001000 00002000  4096 .text',
+        '00001000 00000800    16         C:/b/metadesk-host.exe.p/src_host_host_pty.c.obj:(.text)',
+        '00001000 00000000     0                 host_pty_open',
+        '00001800 00000a40     4         vterm.o:(.text)',
+        '00001800 00000000     0                 vterm_new',
+        '00001800 00000000     0                 vterm_new',
+        '00002240 00000400     4         screen.o:(.text)',
+        '00002240 00000000     0                 vterm_obtain_screen',
+        '00003000 00000100  4096 .rdata',
+        '00003000 00000100     8         encoding.o:(.rdata)',
+        '00004000 00000000  4096 .bss',
+        '00005000 00000300  4096 .debug_info',
+        ''])
+
+    @staticmethod
+    def readobj(files):
+        """llvm-readobj --sections text: {file: [(name, rva, virtual size, raw size)]}."""
+        out = []
+        for source, sections in files.items():
+            out.append(f'\nFile: {source}\nFormat: COFF-ARM64\nArch: aarch64\nSections [')
+            for i, (name, rva, size, raw) in enumerate(sections, 1):
+                out.append(f'  Section {{\n    Number: {i}\n    Name: {name} (2E 74 65 78 74 00 00 00)\n'
+                           f'    VirtualSize: 0x{size:X}\n    VirtualAddress: 0x{rva:X}\n'
+                           f'    RawDataSize: {raw}\n    Characteristics [ (0x60000020)\n'
+                           f'      IMAGE_SCN_CNT_CODE (0x20)\n    ]\n  }}')
+            out.append(']')
+        return '\n'.join(out) + '\n'
+
+    def image(self, *sections):
+        return self.readobj({'x.exe': [(name, rva, size, 512) for name, rva, size in sections]})
+
+    def archive(self, vterm_text=0xa40):
+        lib = 'C:/b/vterm-install/lib/libvterm.a'
+        return self.readobj({f'{lib}(encoding.o)': [('.text', 0, 0, 940), ('.rdata', 0, 0, 0x100)],
+                             f'{lib}(screen.o)': [('.text', 0, 0, 0x400)],
+                             f'{lib}(vterm.o)': [('.text', 0, 0, vterm_text), ('.data', 0, 0, 32)]})
+
+    def test_static_libvterm_link_map_proof_survives_strip(self):
+        # Stripped: the symbol table and .debug_info are gone; loaded sections stay.
+        stripped = self.image(('.text', 0x1000, 0x2000), ('.rdata', 0x3000, 0x100))
+        proof = stage_module.require_static_vterm(
+            'metadesk-host.exe', ['KERNEL32.dll', 'libmetadesk-0.dll'], self.LINK_MAP, stripped, self.archive())
+        self.assertEqual(proof['libvterm_objects'], ['encoding.o', 'screen.o', 'vterm.o'])
+        self.assertEqual(proof['link_map_sha256'], hashlib.sha256(self.LINK_MAP.encode()).hexdigest())
+        unstripped = self.image(('.text', 0x1000, 0x2000), ('.rdata', 0x3000, 0x100), ('.debug_info', 0x5000, 0x300))
+        self.assertEqual(stage_module.require_static_vterm(
+            'metadesk-host.exe', [], self.LINK_MAP, unstripped, self.archive()), proof)
+
+    def test_static_libvterm_link_map_proof_refusals(self):
+        sections = self.image(('.text', 0x1000, 0x2000), ('.rdata', 0x3000, 0x100))
+        cases = {
+            'imports a libvterm DLL': (['libvterm-0.dll'], self.LINK_MAP, sections, self.archive()),
+            'does not match its linker map': ([], self.LINK_MAP, self.image(
+                ('.text', 0x1000, 0x2010), ('.rdata', 0x3010, 0x100)), self.archive()),
+            'does not match its linker map ': ([], '', sections, self.archive()),
+            # vterm_new from a same-named member of some other archive build.
+            'statically link libvterm': ([], self.LINK_MAP, sections, self.archive(vterm_text=0xa44)),
+            'statically link libvterm ': ([], self.LINK_MAP.replace(' vterm_new', ' vterm_new_x'),
+                                          sections, self.archive()),
+            # vterm_new defined by the host's own object, not the archive.
+            'statically link libvterm  ': ([], self.LINK_MAP.replace('vterm.o:(.text)', 'C:/b/x.c.obj:(.text)'),
+                                           sections, self.archive()),
+            # Shell disabled: no libvterm member at all.
+            'statically link libvterm   ': ([], self.LINK_MAP, sections, ''),
+        }
+        for message, (imports, link_map, image, archive) in cases.items():
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message.strip()):
+                stage_module.require_static_vterm('metadesk-client.exe', imports, link_map, image, archive)
 
     def test_msi_version_order(self):
         versions = ['0.1.0-dev', '0.1.0-alpha.5', '0.1.0-alpha.6', '0.1.0-alpha.63',
