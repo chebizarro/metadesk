@@ -147,6 +147,64 @@ exit 0
         self.assertNotIn("=('SKIP')", text)
         self.assertIn('OWNER_SHA256_AARCH64', text)
 
+    def aur_needed(self, prologue):
+        """Run the PKGBUILD's depends gate over a two-file tree with stub tools."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            root, stubs, db = tmp / 'tree', tmp / 'bin', tmp / 'db/local'
+            (root / 'usr/bin').mkdir(parents=True)
+            (root / 'usr/lib/metadesk').mkdir(parents=True)
+            (root / 'usr/bin/metadesk-host').write_bytes(b'ELF')
+            (root / 'usr/lib/metadesk/libmetadesk.so.0').write_bytes(b'ELF')
+            (tmp / 'needed').mkdir()
+            line = ' 0x0000000000000001 (NEEDED)             Shared library: [{}]\n'
+            (tmp / 'needed/metadesk-host').write_text(''.join(line.format(name) for name in (
+                'libmetadesk.so.0', 'libnsync.so.1', 'libSDL2-2.0.so.0', 'libc.so.6')))
+            (tmp / 'needed/libmetadesk.so.0').write_text(line.format('libc.so.6'))
+            owners = {'libnsync.so.1': 'nsync 1.29.2-1', 'libSDL2-2.0.so.0': 'sdl2-compat 2.32.58-1',
+                      'libc.so.6': 'glibc 2.42-1'}
+            (tmp / 'ldconfig.txt').write_text(''.join(
+                f'\t{name} (libc6,AArch64) => /usr/lib/{name}\n' for name in owners))
+            (tmp / 'owners.txt').write_text(''.join(
+                f'/usr/lib/{name} is owned by {owner}\n' for name, owner in owners.items()))
+            for owner in owners.values():
+                (db / owner.replace(' ', '-')).mkdir(parents=True)
+            (db / 'sdl2-compat-2.32.58-1/desc').write_text(
+                '%NAME%\nsdl2-compat\n\n%PROVIDES%\nsdl2=2.32.58\nlibSDL2-2.0.so=0-64\n\n')
+            (db / 'nsync-1.29.2-1/desc').write_text('%NAME%\nnsync\n\n')
+            (db / 'glibc-2.42-1/desc').write_text('%NAME%\nglibc\n\n')
+            stubs.mkdir()
+            for name, body in {
+                'readelf': f'[ "$1" = -d ] && cat "{tmp}/needed/$(basename "$2")" 2>/dev/null; exit 0',
+                'ldconfig': f'[ "$1" = -p ] && cat "{tmp}/ldconfig.txt"',
+                'pacman-conf': f'[ "$1" = DBPath ] && echo "{tmp}/db/"',
+                'pacman': f'[ "$1" = -Qo ] && grep -F "$2 is owned by" "{tmp}/owners.txt"',
+            }.items():
+                (stubs / name).write_text('#!/bin/sh\n' + body + '\n')
+                (stubs / name).chmod(0o755)
+            env = dict(os.environ, PATH=f'{stubs}:{os.environ["PATH"]}')
+            script = f'source "$1"; {prologue}; _needed_from_depends "$2"'
+            return subprocess.run(['bash', '-c', script, 'bash', str(LINUX / 'aur/PKGBUILD'), str(root)],
+                                  env=env, capture_output=True, text=True)
+
+    def test_aur_depends_cover_needed_sonames(self):
+        ok = self.aur_needed(':')
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(ok.stderr, '')
+
+    def test_aur_depends_gate_names_missing_package(self):
+        missing = self.aur_needed('depends=("${depends[@]/#nsync/}")')
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn('libnsync.so.1 comes from nsync, which depends does not name', missing.stderr)
+        self.assertNotIn('libSDL2', missing.stderr)
+
+    def test_aur_depends_gate_rejects_unresolved_soname(self):
+        unresolved = self.aur_needed('ldconfig() { command ldconfig "$@" | grep -v libnsync; }')
+        self.assertEqual(unresolved.returncode, 1)
+        self.assertIn('usr/bin/metadesk-host needs libnsync.so.1, which no installed package supplies',
+                      unresolved.stderr)
+        self.assertNotIn('libmetadesk.so.0', unresolved.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
