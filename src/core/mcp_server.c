@@ -547,6 +547,11 @@ MdMcpContext *md_mcp_server_context(MdMcpServer *server)
     return server ? server->context : NULL;
 }
 
+int md_mcp_server_tool_count(const MdMcpServer *server)
+{
+    return server ? server->tool_count : 0;
+}
+
 bool md_mcp_server_has_contextual(const MdMcpServer *server)
 {
     for (int i = 0; i < server->tool_count; ++i)

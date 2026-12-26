@@ -52,7 +52,11 @@ typedef struct {
     uint32_t enabled_features, stdio_features; /* resolved startup policy */
     MdMcpLiveFeatures http_live_features;
     MdDesktopAccessStatus desktop_access; /* optional startup accessibility status */
-    MdA11yCtx    *a11y;           /* shared a11y context (required)     */
+    /* Shared a11y context, or NULL when the backend is unavailable: the
+     * accessibility read/action tools and metadesk://ui-tree are then not
+     * registered (absent from tools/list, "Unknown tool" on call), as for
+     * action tools without input, and nothing supervises desktop liveness. */
+    MdA11yCtx    *a11y;
     MdInput      *input;          /* shared input context (optional)    */
     MdMcpTreeFormat tree_format;  /* resource only; DEFAULT=compact, actions=JSON */
     /* 0 = MD_MCP_NOTIFY_COALESCE_MS; nonzero windows capped at 200 ms. */
@@ -85,8 +89,8 @@ typedef struct {
     void *supervised_stop_userdata;
 } MdMcpBridgeConfig;
 
-/* Create the full MCP bridge: MdSession + MdAgent + MdMcpServer +
- * tools + resources + a11y change subscription.
+/* Create the full MCP bridge: MdSession + MdMcpServer + tools + resources,
+ * plus MdAgent and the a11y change subscription when a11y is set.
  *
  * This is the one-call setup for hosting an MCP agent connection.
  * Returns NULL on failure. */
@@ -97,8 +101,9 @@ MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *config);
  * Returns 0 on clean shutdown, -1 on error. */
 int md_mcp_bridge_run(MdMcpBridge *bridge);
 
-/* Host lifecycle: run with a dedicated SIGINT/SIGTERM sigwait thread and
- * accessibility-liveness supervision. Returns -1 on desktop loss/error.
+/* Host lifecycle: run with a dedicated SIGINT/SIGTERM sigwait thread and,
+ * with an a11y context, accessibility-liveness supervision. Returns -1 on
+ * desktop loss/error.
  * Caller MUST block SIGINT/SIGTERM before creating any threads (including
  * backend/bridge creation). All supervisor threads are joined before return;
  * caller still owns bridge destruction and borrowed a11y/input contexts. */

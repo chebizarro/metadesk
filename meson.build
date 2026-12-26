@@ -1390,6 +1390,8 @@ if host_machine.system() == 'linux'
     args : [files('tests/test_atspi_action_reply.py'), atspi_action_reply_fixture], timeout : 75)
   test('MCP HTTP authorised desktop accessibility lease', find_program('python3'),
     args : [files('tests/test_mcp_http_access.py'), metadesk_host], timeout : 40)
+  test('MCP feature tools without AT-SPI private bus', find_program('python3'),
+    args : [files('tests/test_mcp_without_a11y.py'), metadesk_host], timeout : 60)
   test('a11y late GTK application registration', find_program('python3'),
     args : [files('tests/test_atspi_late.py'), metadesk_host], timeout : 30)
   test_atspi_hit = executable('test_atspi_hit', files('tests/test_atspi_hit.c'),

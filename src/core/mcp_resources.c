@@ -238,6 +238,21 @@ void md_mcp_a11y_change_cb(const MdA11yDelta *deltas, int count,
 
 /* ── Registration ────────────────────────────────────────────── */
 
+int md_mcp_register_session_info(MdMcpServer *server, MdMcpResourceCtx *res_ctx)
+{
+    if (!server || !res_ctx) return -1;
+    MdMcpResource session_info = {
+        .uri = MD_MCP_URI_SESSION_INFO,
+        .name = "Session Info",
+        .description = "Current session metadata: state, capabilities, "
+                       "peer identity, and action count.",
+        .mime_type = "application/json",
+        .read_handler = read_session_info,
+        .userdata = res_ctx,
+    };
+    return md_mcp_server_register_resource(server, &session_info) != 0 ? -1 : 0;
+}
+
 int md_mcp_register_resources(MdMcpServer *server, MdMcpResourceCtx *res_ctx)
 {
     if (!server || !res_ctx) return -1;
@@ -255,18 +270,5 @@ int md_mcp_register_resources(MdMcpServer *server, MdMcpResourceCtx *res_ctx)
     };
     if (md_mcp_server_register_resource(server, &ui_tree) != 0)
         return -1;
-
-    MdMcpResource session_info = {
-        .uri = MD_MCP_URI_SESSION_INFO,
-        .name = "Session Info",
-        .description = "Current session metadata: state, capabilities, "
-                       "peer identity, and action count.",
-        .mime_type = "application/json",
-        .read_handler = read_session_info,
-        .userdata = res_ctx,
-    };
-    if (md_mcp_server_register_resource(server, &session_info) != 0)
-        return -1;
-
-    return 0;
+    return md_mcp_register_session_info(server, res_ctx);
 }

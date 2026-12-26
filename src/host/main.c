@@ -2728,6 +2728,35 @@ static MdMcpBridge *host_mcp_create_bridge(MdMcpBridgeConfig *config, HostServic
     return bridge;
 }
 
+#if defined(__APPLE__)
+#define HOST_A11Y_REQUIREMENT "macOS Accessibility permission not granted to this executable: " \
+    "System Settings > Privacy & Security > Accessibility"
+#elif defined(_WIN32)
+#define HOST_A11Y_REQUIREMENT "Windows UI Automation unavailable in this session"
+#else
+#define HOST_A11Y_REQUIREMENT "AT-SPI accessibility bus or registry unreachable: " \
+    "enable desktop accessibility (org.a11y.Bus)"
+#endif
+
+/* A connected MCP accessibility context, or NULL. */
+static MdA11yCtx *host_mcp_a11y_open(void) {
+    MdA11yCtx *a11y = md_a11y_create();
+    if (md_a11y_is_connected(a11y)) return a11y;
+    if (a11y) md_a11y_destroy(a11y);
+    return NULL;
+}
+
+/* MCP serves its feature tools without accessibility, omitting the
+ * accessibility tools. Log once, naming the missing permission; with no
+ * feature tool either (bridge NULL: no feature policy), refuse as before. */
+static bool host_mcp_serve_without_a11y(const MdMcpBridge *bridge) {
+    bool features = md_mcp_server_tool_count(md_mcp_bridge_get_server(bridge)) > 0;
+    fprintf(stderr, "host[mcp]: accessibility backend unavailable (%s); %s\n", HOST_A11Y_REQUIREMENT,
+            features ? "accessibility tools omitted, serving feature tools"
+                     : "no feature tools to serve");
+    return features;
+}
+
 typedef struct {
     HostServices *services;
     HostMcpCapture capture;
@@ -2785,7 +2814,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     MdDesktopAccess desktop;
     md_desktop_access_init(&desktop, auto_accessibility);
     if (stdio_mode) md_desktop_access_update(&desktop, MD_CAP_AGENT);
-    MdA11yCtx *a11y = md_a11y_create();
+    MdA11yCtx *a11y = host_mcp_a11y_open();
     MdInput *input = NULL;
     MdMcpBridge *bridge = NULL;
     HostMcpAcl *acl = NULL;
@@ -2800,12 +2829,14 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     (void)capture_allowed;
     (void)capture_config;
 #endif
-    if (!md_a11y_is_connected(a11y)) {
-        fprintf(stderr, "host[mcp]: accessibility backend unavailable\n");
+    if (!a11y && !services->policy->enabled) {
+        host_mcp_serve_without_a11y(NULL);
         goto cleanup;
     }
 
-    if (!no_input) {
+    /* Input serves only the accessibility action tools; without them it
+     * would just risk an input-permission prompt. */
+    if (!no_input && a11y) {
         uint32_t width = 0, height = 0;
         host_apply_fallback_dimensions(&width, &height,
                                        "MCP input is independent of capture");
@@ -2931,6 +2962,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         fprintf(stderr, "host[mcp]: failed to create MCP bridge\n");
         goto cleanup;
     }
+    if (!a11y && !host_mcp_serve_without_a11y(bridge)) goto cleanup;
 
     MdMcpContext *context = md_mcp_server_context(md_mcp_bridge_get_server(bridge));
     host_services_set_mcp(services,context);
@@ -4349,9 +4381,9 @@ start_listener:
         if (mcp_stdio) md_desktop_access_update(&mcp_desktop, MD_CAP_AGENT);
         /* The viewer can replace its a11y context on reconnect. MCP owns a
          * separate snapshot/change subscription, but shares native input. */
-        mcp_a11y = md_a11y_create();
-        if (!md_a11y_is_connected(mcp_a11y)) {
-            fprintf(stderr, "host[mcp]: accessibility backend unavailable\n");
+        mcp_a11y = host_mcp_a11y_open();
+        if (!mcp_a11y && !services.policy->enabled) {
+            host_mcp_serve_without_a11y(NULL);
             goto shutdown;
         }
         http_auth.a11y = mcp_a11y;
@@ -4370,6 +4402,8 @@ start_listener:
         }
         host_mcp_configure_services(&http_auth, &services, borrowed_acl);
         mcp_worker.bridge = host_mcp_create_bridge(&http_auth, &services);
+        if (mcp_worker.bridge && !mcp_a11y && !host_mcp_serve_without_a11y(mcp_worker.bridge))
+            goto shutdown;
         MdMcpContext *context = md_mcp_server_context(md_mcp_bridge_get_server(mcp_worker.bridge));
         host_services_set_mcp(&services,context);
         host_mcp_acl_set_context(borrowed_acl,context);

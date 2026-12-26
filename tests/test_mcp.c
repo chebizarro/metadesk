@@ -481,24 +481,6 @@ static void test_init_capabilities_reflect_registrations(void)
 
 /* ── Bridge lifecycle test ────────────────────────────────── */
 
-static void test_bridge_null_a11y_fails_create(void)
-{
-    MdMcpBridgeConfig cfg = {
-        .a11y = NULL,
-        .input = NULL,
-        .tree_format = MD_MCP_TREE_FORMAT_JSON,
-        .settle_ms = 50,
-        .stdio_in_fd = -1,
-        .stdio_out_fd = -1,
-    };
-
-    /* a11y is required — no silent degraded mode */
-    MD_CHECK(md_mcp_bridge_create(&cfg) == NULL);
-    MD_CHECK(md_mcp_bridge_create(NULL) == NULL);
-
-    PASS("bridge NULL a11y fails create");
-}
-
 static void test_bridge_create_destroy_with_stub_a11y(void)
 {
     /* Minimal a11y stub: every vtable call fails safely. */
@@ -633,6 +615,72 @@ static int input_key_calls;
 static MdInput ready_input = {
     .ready = true, .vtable = &mock_input_backend, .backend_data = &input_key_calls,
 };
+
+static cJSON *bridge_request(MdMcpServer *server, const char *request)
+{
+    clear_responses();
+    md_mcp_server_handle_message(server, request, strlen(request));
+    return last_response();
+}
+
+/* No accessibility backend: no tree, no actions (even with ready input),
+ * no ui-tree resource; session-info remains. The host refuses to serve a
+ * bridge left with zero tools, so the count is observable. */
+static void test_bridge_without_a11y(void)
+{
+    MD_CHECK(md_mcp_bridge_create(NULL) == NULL);
+    MdMcpBridgeConfig cfg = {
+        .input = &ready_input, .tree_format = MD_MCP_TREE_FORMAT_JSON,
+        .stdio_in_fd = -1, .stdio_out_fd = -1,
+    };
+    MdMcpBridge *bridge = md_mcp_bridge_create(&cfg);
+    MD_CHECK(bridge != NULL);
+    MD_CHECK(md_mcp_bridge_get_state(bridge) == MD_SESSION_ACTIVE);
+    MdMcpServer *server = md_mcp_bridge_get_server(bridge);
+    MD_CHECK(md_mcp_server_tool_count(server) == 0);
+    md_mcp_server_set_write_fn(server, capture_write, NULL);
+    do_init(server);
+    int key_calls = input_key_calls;
+
+    cJSON *resp = bridge_request(server, "{\"jsonrpc\":\"2.0\",\"method\":\"tools/list\",\"id\":2}");
+    MD_CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(cJSON_GetObjectItem(resp, "result"), "tools")) == 0);
+    cJSON_Delete(resp);
+    resp = bridge_request(server, "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":3,"
+        "\"params\":{\"name\":\"metadesk_key_combo\",\"arguments\":{\"keys\":[\"a\"]}}}");
+    MD_CHECK(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetObjectItem(resp, "error"),
+                                                             "message")), "Unknown tool") == 0);
+    cJSON_Delete(resp);
+    MD_CHECK(input_key_calls == key_calls);
+
+    resp = bridge_request(server, "{\"jsonrpc\":\"2.0\",\"method\":\"resources/list\",\"id\":4}");
+    cJSON *resources = cJSON_GetObjectItem(cJSON_GetObjectItem(resp, "result"), "resources");
+    MD_CHECK(cJSON_GetArraySize(resources) == 1);
+    MD_CHECK(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(resources, 0), "uri")),
+                    MD_MCP_URI_SESSION_INFO) == 0);
+    cJSON_Delete(resp);
+    resp = bridge_request(server, "{\"jsonrpc\":\"2.0\",\"method\":\"resources/read\",\"id\":5,"
+                                  "\"params\":{\"uri\":\"metadesk://ui-tree\"}}");
+    MD_CHECK(cJSON_IsObject(cJSON_GetObjectItem(resp, "error")));
+    cJSON_Delete(resp);
+
+    resp = bridge_request(server, "{\"jsonrpc\":\"2.0\",\"method\":\"resources/read\",\"id\":6,"
+                                  "\"params\":{\"uri\":\"metadesk://session-info\"}}");
+    const char *text = cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(cJSON_GetObjectItem(
+        cJSON_GetObjectItem(resp, "result"), "contents"), 0), "text"));
+    cJSON *info = cJSON_Parse(text);
+    MD_CHECK(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(info, "state")), "active") == 0);
+    /* Input is reachable only through the omitted action tools. */
+    cJSON *caps = cJSON_GetObjectItem(info, "capabilities");
+    MD_CHECK(cJSON_GetArraySize(caps) == 1 &&
+             strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(caps, 0)), "agent") == 0);
+    MD_CHECK(!cJSON_HasObjectItem(info, "action_count"));
+    cJSON_Delete(info);
+    cJSON_Delete(resp);
+
+    md_mcp_bridge_destroy(bridge);
+    clear_responses();
+    PASS("bridge without a11y omits tree, action tools and ui-tree resource");
+}
 
 static void test_input_capability_gates_tools(void)
 {
@@ -2560,6 +2608,79 @@ static void test_supervised_stdio_write_failure(bool deadline)
     if (deadline) close(out[0]);
 }
 
+static uint32_t ready_screenshot(void *host)
+{
+    (void)host;
+    return MD_FEATURE_SCREENSHOT;
+}
+
+/* Without accessibility nothing supervises desktop liveness: the stdio
+ * surface holds exactly the feature tools and ends cleanly on EOF. */
+static void test_supervised_without_a11y(void)
+{
+    int in[2], out[2], done[2];
+    MD_CHECK(pipe(in) == 0 && pipe(out) == 0 && pipe(done) == 0);
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(in[1]); close(out[0]); close(done[0]);
+        sigset_t signals;
+        sigemptyset(&signals);
+        sigaddset(&signals, SIGTERM);
+        sigaddset(&signals, SIGINT);
+        if (pthread_sigmask(SIG_BLOCK, &signals, NULL) != 0) _exit(2);
+        const MdMcpHostProviders providers = {
+            .ready = ready_screenshot, .screenshot_start = unused_screenshot_start,
+        };
+        MdMcpBridgeConfig cfg = {
+            .input = &ready_input, .stdio_in_fd = in[0], .stdio_out_fd = out[1],
+            .enabled_features = MD_FEATURE_SCREENSHOT, .stdio_features = MD_FEATURE_SCREENSHOT,
+            .host_providers = &providers,
+        };
+        MdMcpBridge *bridge = md_mcp_bridge_create(&cfg);
+        if (!bridge) _exit(2);
+        int rc = md_mcp_bridge_run_supervised(bridge);
+        md_mcp_bridge_destroy(bridge);
+        if (write(done[1], "D", 1) != 1) _exit(2);
+        _exit(rc == 0 ? 0 : 1);
+    }
+    MD_CHECK(pid > 0);
+    close(in[0]); close(out[1]); close(done[1]);
+    if (pid > 0) {
+        host_test_send(in[1], "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":1,\"params\":{}}");
+        cJSON *response = host_test_response(out[0]);
+        MD_CHECK(cJSON_IsObject(cJSON_GetObjectItem(response, "result")));
+        cJSON_Delete(response);
+        host_test_send(in[1], "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+        host_test_send(in[1], "{\"jsonrpc\":\"2.0\",\"method\":\"tools/list\",\"id\":2}");
+        response = host_test_response(out[0]);
+        cJSON *tools = cJSON_GetObjectItem(cJSON_GetObjectItem(response, "result"), "tools");
+        MD_CHECK(cJSON_GetArraySize(tools) == 2);
+        const char *names[] = { "metadesk_screenshot", "metadesk_screenshot_get" };
+        for (int i = 0; i < 2; i++)
+            MD_CHECK(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(tools, i),
+                                                                     "name")), names[i]) == 0);
+        cJSON_Delete(response);
+        host_test_send(in[1], "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":3,"
+                              "\"params\":{\"name\":\"metadesk_windows\",\"arguments\":{}}}");
+        response = host_test_response(out[0]);
+        MD_CHECK(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetObjectItem(response, "error"),
+                                                                 "message")), "Unknown tool") == 0);
+        cJSON_Delete(response);
+        close(in[1]);
+        struct pollfd pfd = { .fd = done[0], .events = POLLIN };
+        int ready = poll(&pfd, 1, 5000);
+        MD_CHECK(ready > 0);
+        if (ready <= 0) kill(pid, SIGKILL);
+        int status = 0;
+        MD_CHECK(waitpid(pid, &status, 0) == pid);
+        MD_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    } else {
+        close(in[1]);
+    }
+    close(out[0]); close(done[0]);
+    PASS("supervised bridge without a11y serves feature tools and exits 0 on EOF");
+}
+
 static void test_supervised_desktop_loss(void)
 {
     int in[2], out[2], done[2];
@@ -2955,12 +3076,13 @@ int main(int argc, char **argv)
     test_tool_registration_failure_rolls_back(MD_MCP_MAX_TOOLS - 12, true);
     test_tool_registration_failure_rolls_back(MD_MCP_MAX_TOOLS - 2, false);
     test_resources_with_session();
-    test_bridge_null_a11y_fails_create();
+    test_bridge_without_a11y();
     test_bridge_create_destroy_with_stub_a11y();
 #ifndef _WIN32
     test_supervised_stdio_write_failure(false);
     test_supervised_stdio_write_failure(true);
     test_supervised_desktop_loss();
+    test_supervised_without_a11y();
     test_supervised_in_flight(false);
     test_supervised_in_flight(true);
 #else

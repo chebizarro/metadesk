@@ -38,6 +38,10 @@ typedef struct {
  * Returns 0 on success, -1 if any registration fails. */
 int md_mcp_register_resources(MdMcpServer *server, MdMcpResourceCtx *res_ctx);
 
+/* Register only metadesk://session-info, for a server without an
+ * accessibility tree. Same lifetime rule and result as above. */
+int md_mcp_register_session_info(MdMcpServer *server, MdMcpResourceCtx *res_ctx);
+
 /* Notify the MCP server that the UI tree has changed.
  * Only sends a notification if the client has subscribed to metadesk://ui-tree.
  * Call this after an accessibility change hint.
