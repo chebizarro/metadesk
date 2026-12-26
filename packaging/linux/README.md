@@ -141,20 +141,38 @@ is not hardware/video qualification.
 ## Arch / Omarchy
 
 `aur/PKGBUILD` is an intentionally **unpublishable template** until the owner
-provides **Arch-native** x86_64/aarch64 `produce.py native` tarballs containing
-`tree/usr/`, publishes immutable release URLs, and replaces both `OWNER_SHA256_*`
-values using the signed artifact digest. `SKIP` checksums are not allowed.
-AUR's official Arch target is x86_64; aarch64 is an Arch Linux ARM extension and
-needs its own verified build root and package ABI validation.
+publishes a release carrying the **Arch-native** x86_64 and aarch64 archives and
+replaces both `OWNER_SHA256_*` values with their digests from that release's
+`SHA256SUMS`, sets `_tag` to the release tag and `pkgver` to match
+(`v0.1.0-alpha.6` is `0.1.0alpha.6`, which pacman orders before `0.1.0`).
+`SKIP` checksums are not allowed. AUR's official Arch target is x86_64; aarch64
+is an Arch Linux ARM extension.
+
+The release adapter builds those archives (`../release/linux.sh build arch`,
+the `arch` cell of the release matrix on each architecture). In Arch Linux
+(x86_64) or Arch Linux ARM (aarch64), pinned by digest,
+`aur/build-in-container.sh` builds the native tree as above (packages in
+`aur/build-packages.txt` plus the recipe's own `depends`), archives `tree/` as
+`metadesk-TAG-archlinux-ARCH.tar.gz`, runs `makepkg --verifysource` and
+`makepkg --cleanbuild` on the PKGBUILD with only `pkgver`, `_tag` and that
+architecture's checksum filled in, and requires namcap to be clean: no output
+on the recipe, and no error (a linked library whose package `depends` lacks is
+one), architecture literal, unresolved library or ELF file without full RELRO in
+the package. namcap 3.6 files Arch Linux ARM's 64-bit libraries under i686 and
+then finds none of them; `aur/namcap/sitecustomize.py`, loaded only for that
+run, fills the cache it reads so the dependency check works on aarch64 too. The package is then installed in a clean container of the
+same image and smoke-tested like the RPM. The archive is the release asset; its
+receipt records the package's dependencies, and `assemble.py` adds it to the
+SBOM as a native, system-FFmpeg cell.
 
 `package()` refuses a tree with a NEEDED soname that neither the tree nor a
 package named (or provided) in `depends` supplies, so `depends` must list the
 real provider of every linked library (on current Arch: `libpipewire`,
 `libgcc`, `libstdc++`, not only `pipewire` and `gcc-libs`).
 
-Run `makepkg --verifysource`, `makepkg --cleanbuild` and `namcap` on both recipe
-and resulting package inside those roots before owner publication to AUR. No
-AUR SSH key, push, or release download is performed by this lane.
+Native trees link with full RELRO (`build.sh native` adds `-z relro -z now`
+to `LDFLAGS`; `produce.py native` refuses an ELF file without it). No AUR SSH
+key, push, or release download is performed by this lane.
 
 ## User service and device access
 

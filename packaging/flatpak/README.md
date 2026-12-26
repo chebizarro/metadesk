@@ -74,6 +74,15 @@ artifacts, and uninstall **only refs created by the task** with
 pre-existing related codecs extension), not blanket
 `flatpak uninstall --unused` or global Podman pruning.
 
+The release adapter checks what each installed app loads, not only what it
+ships (md-50ig): `check-loaded-libraries.py` runs `ldd` inside the sandbox
+(`flatpak run --command=sh`), with the `/app/lib`-first path the launchers set,
+over every shipped ELF file. It fails when a library we ship is outside
+`/app/lib` (the only app directory the loader searches; CMake modules need
+`-DCMAKE_INSTALL_LIBDIR=lib`), when a soname we ship resolves to the runtime's
+copy instead, or when anything is not found, and records the soname-to-path map
+in the receipt as `loaded_libraries`.
+
 `finish-args.md` justifies every permission and describes deliberately unavailable
 native socket/control features. The package includes matching desktop files,
 unique CC0 SVG icons, MIT project metadata and CC0 AppStream metainfo. IDs match
