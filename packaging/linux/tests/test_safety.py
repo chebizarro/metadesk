@@ -142,6 +142,68 @@ exit 0
             with self.assertRaises(ValueError):
                 producer.require_minimal_ffmpeg_origin(prefix / 'lib/libavformat.so.62', staged, prefix)
 
+    def producer(self):
+        spec = importlib.util.spec_from_file_location('linux_produce', LINUX / 'produce.py')
+        producer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(producer)
+        return producer
+
+    def test_full_relro_needs_relro_segment_and_bind_now(self):
+        # md-njz4: namcap reported host, client and libmetadesk without full RELRO.
+        relro = '  GNU_RELRO      0x00fc40 0x000000000010fc40 0x000000000010fc40 0x0003c0 0x0003c0 R   0x1\n'
+        load = '  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x00f9e8 0x00f9e8 R E 0x10000\n'
+        flags = ' 0x000000000000001e (FLAGS)              BIND_NOW\n'
+        flags_1 = ' 0x000000006ffffffb (FLAGS_1)            Flags: NOW PIE\n'
+        pie_only = ' 0x000000006ffffffb (FLAGS_1)            Flags: PIE\n'
+        producer = self.producer()
+        self.assertTrue(producer.full_relro(load + relro, flags))
+        self.assertTrue(producer.full_relro(load + relro, flags_1))
+        self.assertFalse(producer.full_relro(load + relro, pie_only))  # partial RELRO
+        self.assertFalse(producer.full_relro(load, flags + flags_1))
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and shutil.which('readelf'), 'needs Linux readelf')
+    def test_full_relro_on_real_links(self):
+        producer = self.producer()
+        with tempfile.TemporaryDirectory(prefix='md-njz4-') as d:
+            source = Path(d) / 'fixture.c'
+            source.write_text('extern int puts(const char *); int fixture(void) { return puts("x"); }')
+            for flags, expected in (('-Wl,-z,relro,-z,lazy', False), ('-Wl,-z,relro,-z,now', True)):
+                library = Path(d) / 'libfixture.so'
+                subprocess.run(['cc', '-shared', '-fPIC', str(source), flags, '-o', str(library)], check=True)
+                headers = subprocess.check_output(['readelf', '-lW', str(library)], text=True)
+                dynamic = subprocess.check_output(['readelf', '-dW', str(library)], text=True)
+                self.assertEqual(producer.full_relro(headers, dynamic), expected, flags)
+
+    def test_native_builds_link_with_full_relro(self):
+        script = (LINUX / 'build.sh').read_text()
+        native = script[script.index('  native)'):script.index('  oci)')]
+        self.assertIn('export LDFLAGS="${LDFLAGS:+$LDFLAGS }-Wl,-z,relro,-z,now"', native)
+
+    def test_aur_recipe_names_no_host_type(self):
+        # namcap 3.6's carch rule, verbatim: an architecture literal outside
+        # arch= without $CARCH is "specific-host-type-used".
+        import re
+        archmatch = re.compile(r'\b(arm|i586|i686|ppc|x86_64)\b')
+        found = [line for line in (LINUX / 'aur/PKGBUILD').read_text().splitlines()
+                 if archmatch.search(line.split('#')[0]) and not re.match(r'\w*arch=', line)
+                 and '$CARCH' not in line and '${CARCH}' not in line]
+        self.assertEqual(found, [])
+
+    def test_aur_sources_are_the_release_archives(self):
+        # The adapter fills in pkgver and _tag; the recipe then downloads
+        # exactly the asset linux.sh attaches to that release.
+        rendered = subprocess.check_output(['sed', '-e', 's/^pkgver=.*/pkgver=0.1.0alpha.6/',
+                                            '-e', 's/^_tag=.*/_tag=v0.1.0-alpha.6/', str(LINUX / 'aur/PKGBUILD')])
+        script = 'source /dev/stdin; printf "%s\\n" "${source_x86_64[@]}" "${source_aarch64[@]}"'
+        urls = subprocess.check_output(['bash', '-c', script], input=rendered, text=False).decode().split()
+        base = 'https://github.com/chebizarro/metadesk/releases/download/v0.1.0-alpha.6/'
+        self.assertEqual(urls, [base + f'metadesk-v0.1.0-alpha.6-archlinux-{arch}.tar.gz' for arch in ('x86_64', 'aarch64')])
+        adapter = (LINUX.parents[0] / 'release/linux.sh').read_text()
+        self.assertIn('name=metadesk-$TAG-archlinux-$arch.tar.gz', adapter)
+        producer = (LINUX / 'aur/build-in-container.sh').read_text()
+        self.assertIn('archive=metadesk-$tag-archlinux-$arch.tar.gz', producer)
+        self.assertIn('-e "s/^pkgver=.*/pkgver=$pkgver/" -e "s/^_tag=.*/_tag=$tag/"', producer)
+
     def test_release_checksums_are_not_skipped(self):
         text = (LINUX / 'aur/PKGBUILD').read_text()
         self.assertNotIn("=('SKIP')", text)

@@ -52,7 +52,7 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
-        format: [deb-ubuntu24.04, deb-ubuntu26.04, deb-debian13, rpm, appimage, flatpak]
+        format: [deb-ubuntu24.04, deb-ubuntu26.04, deb-debian13, rpm, arch, appimage, flatpak]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:

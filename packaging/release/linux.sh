@@ -9,6 +9,11 @@ declare -A deb_images=(
     [ubuntu24.04]=ubuntu@sha256:71ce974fca8456629225ce15108a7d8907a5a24da3afc1d45936d043dbf0d8eb
     [ubuntu26.04]=ubuntu@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
     [debian13]=debian@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2)
+# The Arch-native archive and AUR package, built in Arch for each architecture
+# (Arch Linux ARM for aarch64).
+declare -A arch_images=(
+    [x86_64]=archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
+    [aarch64]=menci/archlinuxarm@sha256:d37970b72b937a3444142825a6688e06d68ecbe075a873cc877869340049e3e8)
 modules=$src/packaging/flatpak/modules.json
 ffmpeg_pin=$(jq -ce '.modules[] | select(.name=="ffmpeg-lgpl") | .sources[] | select(.type=="archive")' "$modules")
 ffmpeg_archive=$work/$(jq -er '.url | split("/") | last' <<< "$ffmpeg_pin")
@@ -19,7 +24,7 @@ install_tools() {
     # Shared with the .deb producer; the AppImage builds on the runner itself.
     read -r -d '' -a packages < packaging/linux/debian/build-packages.txt || true
     case $format in
-        rpm|deb-*) return ;; # built in containers
+        rpm|deb-*|arch) return ;; # built in containers
         appimage)
             packages+=(libva-dev libdrm-dev nasm squashfs-tools podman)
             if [[ $arch == x86_64 ]]; then packages+=(libvpl-dev); fi ;;
@@ -154,6 +159,44 @@ build_rpm() {
     record_asset "$name" rpm "$arch" unsigned "$work/inventory.json"
 }
 
+build_arch() {
+    local image=${arch_images[$arch]:?no Arch image for this architecture}
+    export_nostrc
+    fetch_fipsnode_source "$work/nostrc-fips"
+    # v0.1.0-alpha.6 is pkgver 0.1.0alpha.6: pacman orders it before 0.1.0.
+    docker run --rm -e SOURCE_DATE_EPOCH -v "$src:/src:ro" -v "$work:/work" "$image" \
+        /src/packaging/linux/aur/build-in-container.sh /src /work/nostrc /work/nostrc-fips \
+        "$NOSTRC_FIPS_REVISION" "$TAG" "${package_version//\~/}" /work/arch-build
+    # The archive is the release asset: it is what the AUR recipe downloads.
+    local out=$work/arch-build/out name=metadesk-$TAG-archlinux-$arch.tar.gz
+    local pkg=("$out/"metadesk-bin-*.pkg.tar.*)
+    [[ -f $out/$name && ${#pkg[@]} == 1 && -f ${pkg[0]} ]]
+    mkdir "$work/arch-payload"
+    tar -xzf "$out/$name" -C "$work/arch-payload"
+    reject_codecs "$work/arch-payload"
+    [[ -z $(find "$work/arch-payload" -iname 'libavcodec*' -o -iname 'libavutil*') ]]
+    mkdir "$work/native-smoke"
+    cp "$src/packaging/smoke-audio.py" "${pkg[0]}" "$work/native-smoke/"
+    docker run --rm -v "$work/native-smoke:/packages:ro" "$image" bash -euc '
+        pacman --disable-sandbox -Syu --noconfirm --needed python
+        pacman --disable-sandbox -U --noconfirm /packages/metadesk-bin-*.pkg.tar.*
+        pacman -Qkk metadesk-bin
+        metadesk-host --help
+        python3 /packages/smoke-audio.py /usr/bin/metadesk-host
+        metadesk-client --help
+        ldd /usr/bin/metadesk-host /usr/bin/metadesk-client > /tmp/closure
+        if grep "not found" /tmp/closure; then exit 1; fi
+        metadesk-host --no-capture --no-input --fips-mode embedded --fips-stun stun:192.0.2.1:3478 > /tmp/embedded 2>&1 || true
+        grep -F "requires a signer" /tmp/embedded
+        if grep -F "no embedded FIPS node" /tmp/embedded; then exit 1; fi
+        timeout 30 metadesk-host --no-capture --no-input --dbus-signer > /tmp/dbus 2>&1 || true
+        grep -F "no session bus" /tmp/dbus'
+    jq --rawfile requires "$out/requires.txt" '. + {system_dependencies: $requires}' \
+        "$out/metadesk-bundle.json" > "$work/inventory.json"
+    cp "$out/$name" "$upload/$name"
+    record_asset "$name" arch "$arch" unsigned "$work/inventory.json"
+}
+
 build_appimage() {
     export_nostrc
     local dep pin url rev name
@@ -272,6 +315,7 @@ case $1 in
         case $format in
             deb-*) build_deb ;;
             rpm) build_rpm ;;
+            arch) build_arch ;;
             appimage) build_appimage ;;
             flatpak) build_flatpak ;;
             *) exit 2 ;;

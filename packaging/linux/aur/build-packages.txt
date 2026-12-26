@@ -1,0 +1,4 @@
+base-devel git python cmake meson ninja pkgconf patchelf namcap glib2-devel libyaml
+ffmpeg libyuv sdl2 pipewire at-spi2-core systemd-libs dbus libxcb libxau libx11 glib2 libsecret
+util-linux-libs curl libwebsockets openssl libsecp256k1 jansson bzip2 cjson libb2 nsync libsodium
+libevent libei libxkbcommon libpng libvterm opus libogg speexdsp

@@ -16,9 +16,10 @@ from datetime import datetime, timezone
 TEMPLATE = Path(__file__).resolve().parents[1] / 'RELEASE_NOTES_TEMPLATE.md'
 DEBS = tuple(f'deb-{distro}{package}' for distro in ('ubuntu24.04', 'ubuntu26.04', 'debian13')
              for package in ('', '-manager'))
-MATRIX = {(platform, arch) for platform in (*DEBS, 'rpm', 'appimage', 'flatpak-Client', 'flatpak-Manager')
+# arch: the Arch-native archive the AUR recipe downloads (md-njz4).
+MATRIX = {(platform, arch) for platform in (*DEBS, 'rpm', 'arch', 'appimage', 'flatpak-Client', 'flatpak-Manager')
           for arch in ('x86_64', 'aarch64')} | {('dmg', 'arm64')}
-NATIVE = {*DEBS, 'rpm'}
+NATIVE = {*DEBS, 'rpm', 'arch'}
 
 
 def sha(path):
@@ -287,7 +288,7 @@ def assemble(packages, out):
             '\n\nFlatpak GNOME Platform is installed separately; only the app payload is redistributed. '
             'See each asset’s manifest entry for the library-to-source and copyright mapping. '
             'The owner must review these offers and verify the attachments before public distribution.',
-        'DISTRO_COPYRIGHT_AND_SOURCE_INSTRUCTIONS': 'Use Ubuntu or Fedora package metadata and the matching distro source packages.',
+        'DISTRO_COPYRIGHT_AND_SOURCE_INSTRUCTIONS': 'Use Ubuntu, Debian, Fedora or Arch package metadata and the matching distro source packages.',
     }
     for key, value in replacements.items():
         notes = notes.replace(f'<{key}>', value)

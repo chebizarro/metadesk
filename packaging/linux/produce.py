@@ -34,6 +34,13 @@ def elfs(root):
     return result
 
 
+def full_relro(program_headers, dynamic):
+    """From `readelf -lW` and `readelf -dW`: a read-only GOT after relocation
+    (GNU_RELRO) with every symbol bound at load time (BIND_NOW or NOW)."""
+    bind_now = re.search(r'\(FLAGS\)\s.*\bBIND_NOW\b', dynamic) or re.search(r'\(FLAGS_1\)\s.*\bNOW\b', dynamic)
+    return bool(re.search(r'^\s*GNU_RELRO\s', program_headers, re.M) and bind_now)
+
+
 def revision(root, marker):
     if (root / '.git').exists():
         return run('git', '-C', str(root), 'rev-parse', 'HEAD')
@@ -199,6 +206,9 @@ def main():
             subprocess.run(['strip', '--strip-unneeded', str(f)], check=True)
         if f.parent == lib:
             f.chmod(0o755 if a.keep_debug else 0o644)
+        # Distribution checkers (namcap, rpmlint, lintian) expect it (md-njz4).
+        if a.mode == 'native' and not full_relro(run('readelf', '-lW', str(f)), run('readelf', '-dW', str(f))):
+            raise ValueError('native ELF without full RELRO (-z relro -z now): ' + str(f))
     doc = prefix / ('share/doc/metadesk' if a.mode == 'native' else 'share/licenses')
     doc.mkdir(parents=True)
     for name in ('LICENSE', 'THIRD_PARTY_NOTICES.md'):
