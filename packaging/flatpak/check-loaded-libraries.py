@@ -4,7 +4,8 @@
 Hashing what the bundle ships says nothing about what the sandbox loads: the
 reviewed Opus went to /app/lib64, was hashed and listed in the SBOM, and both
 apps loaded the GNOME runtime's copy. This runs ldd inside the sandbox over
-every shipped ELF file and requires that
+every shipped ELF file, with the library path the shipped launchers set
+(wrap-runtime.sh), and requires that
 
   * every shared library we ship is in /app/lib, the only app directory the
     Flatpak loader searches;
@@ -98,9 +99,13 @@ def check(shipped, sections, expected):
     return errors, dict(sorted(loaded.items()))
 
 
+# The search path wrap-runtime.sh gives every shipped executable.
+LAUNCHER_PATH = 'export LD_LIBRARY_PATH="/app/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"'
+
+
 def sandbox_ldd(app_id, elfs):
-    """One ldd section per file, run by the sandbox's own loader configuration."""
-    script = 'for f do printf "%s:\\n" "$f"; ldd "$f" 2>&1 || :; done'
+    """One ldd section per file, by the sandbox's loader with the launchers' path."""
+    script = LAUNCHER_PATH + '; for f do printf "%s:\\n" "$f"; ldd "$f" 2>&1 || :; done'
     return subprocess.run(['flatpak', 'run', '--user', '--command=sh', app_id, '-c', script, 'sh', *elfs],
                           check=True, capture_output=True, text=True).stdout
 

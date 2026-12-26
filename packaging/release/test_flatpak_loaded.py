@@ -142,6 +142,7 @@ class Gate(unittest.TestCase):
         (self.tmp / 'sonames.json').write_text(json.dumps(SONAMES))
         (stubs / 'flatpak').write_text(f'''#!/bin/sh
 [ "$1 $2 $3 $4 $5" = "run --user --command=sh org.metadesk.Client -c" ] || exit 9
+printf '%s\\n' "$6" > "{self.tmp}/script.txt"
 shift 7
 printf '%s\\n' "$@" > "{self.tmp}/asked.txt"
 cat "{self.tmp}/ldd.txt"
@@ -163,6 +164,10 @@ print(f" 0x000000000000000e (SONAME)             Library soname: [{{name}}]" if 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['libopus.so.0'], '/app/lib/libopus.so.0')
         self.assertEqual((self.tmp / 'asked.txt').read_text().split(), deployed.elfs())
+        # ldd sees the search path the shipped launchers give the binaries.
+        self.assertTrue((self.tmp / 'script.txt').read_text().startswith(gate.LAUNCHER_PATH + ';'))
+        wrapper = (ROOT / 'packaging/flatpak/wrap-runtime.sh').read_text().replace('\\$', '$')
+        self.assertIn(gate.LAUNCHER_PATH, wrapper)
 
     def test_cli_fails_on_the_lib64_regression(self):
         deployed = self.deployed('lib64')
