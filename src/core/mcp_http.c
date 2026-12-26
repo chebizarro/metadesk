@@ -98,6 +98,7 @@ struct MdMcpHttp {
     int             sse_sndbuf;
     pthread_mutex_t sse_mu;
     size_t desktop_posts; /* in-flight authorised dispatches, under sse_mu */
+    uint64_t desktop_grants; /* grant-change generation, under sse_mu */
     MdDesktopAccess *desktop;
 
     char           *token;
@@ -920,6 +921,7 @@ static void handle_client(MdMcpHttp *h, MdSocket client_fd)
              * this request's response(s) come back through it. */
             HttpResponseCapture capture = {0};
             pthread_mutex_lock(&h->sse_mu);
+            uint64_t grants = h->desktop_grants;
             bool admitted = !atomic_load(&h->fenced) && !atomic_load(&h->shutdown) &&
                 (who.caps & MD_CAP_AGENT);
             if (admitted) {
@@ -940,9 +942,12 @@ static void handle_client(MdMcpHttp *h, MdSocket client_fd)
                                         http_capture_write, &capture, caller, &reply);
             pthread_mutex_lock(&h->sse_mu);
             h->desktop_posts--;
-            /* Shutdown ended the grace; a late completion must not restart it. */
+            /* Shutdown ended the grace, and a grant change during dispatch
+             * may have revoked this caller: neither completion restarts it.
+             * Only shutdown also drops grace a newer request earned. */
             desktop_hold_locked(h, atomic_load(&h->fenced) || atomic_load(&h->shutdown) ?
-                                MD_DESKTOP_HOLD_END_GRACE : MD_DESKTOP_HOLD_ACTIVITY);
+                                MD_DESKTOP_HOLD_END_GRACE : grants != h->desktop_grants ?
+                                MD_DESKTOP_HOLD_SYNC : MD_DESKTOP_HOLD_ACTIVITY);
             pthread_mutex_unlock(&h->sse_mu);
 
             char *resp = capture_take_body(&capture);
@@ -1251,6 +1256,7 @@ void md_mcp_http_refresh_tools(MdMcpHttp *h)
     pthread_mutex_lock(&h->sse_mu);
     if (!atomic_load(&h->fenced) && !atomic_load(&h->shutdown)) sse_regrant_locked(h, -1);
     /* A grace outlives its requests, not their grants: any change ends it. */
+    h->desktop_grants++;
     desktop_hold_locked(h, MD_DESKTOP_HOLD_END_GRACE);
     pthread_mutex_unlock(&h->sse_mu);
 }

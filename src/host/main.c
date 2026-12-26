@@ -3383,7 +3383,8 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
             auto_accessibility = false;
         else if (strcmp(argv[i], "--accessibility-grace") == 0) {
             char *end = NULL;
-            unsigned long seconds = ++i < argc && argv[i][0] ? strtoul(argv[i], &end, 10) : 0;
+            unsigned long seconds = ++i < argc && argv[i][0] >= '0' && argv[i][0] <= '9' ?
+                strtoul(argv[i], &end, 10) : 0;
             if (!end || *end || seconds > 3600) {
                 fprintf(stderr, "ERROR: --accessibility-grace requires 0..3600 seconds\n");
                 return 1;
