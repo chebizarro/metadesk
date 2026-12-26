@@ -157,7 +157,19 @@ Video waits up to 60 ms for the audio clock. The viewer grants the host eight
 blocks (160 ms) of credit, so a shorter stall delays audio without dropping it.
 File roots are optional arrays of `{"id":"drop","path":"/absolute/path"}`
 entries in `read_roots` and `write_roots`; `clipboard_drop` can name one write
-root. `shell_executable` and `shell_cwd` optionally replace the shell's login
+root. The host checks each root's ownership at startup and logs
+`host[files]: write root 'ID' disabled` (or `read root`) for one it refuses:
+
+- A write root must be a directory owned by you with no group or other
+  access (`mkdir -m 700`, or `chmod 700`); on Windows, owned by you with no
+  third-party access. A `0755` folder is refused.
+- A read root may also be owned by root (Administrators on Windows), but
+  nobody else may be able to change it: no group or other write bit on POSIX.
+- On macOS neither kind may carry ACL entries (check with `ls -led`). The
+  standard `~/Desktop`, `~/Documents` and `~/Downloads` folders have one, so
+  use a subfolder you create.
+
+`shell_executable` and `shell_cwd` optionally replace the shell's login
 shell and starting directory with absolute paths (`C:/...` with `/` separators
 on Windows). The host checks at startup that they name an existing executable
 file and directory, and marks shell `failed` otherwise (see

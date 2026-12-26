@@ -43,16 +43,22 @@ as in [e2e-runbook.md](../e2e-runbook.md) "Native observation helpers": run
 `metadesk-host account add nip5f HEX` / `account bind-role host nip5f HEX`,
 and pass the same `--relay ws://LAN_IP:PORT` to every account, access, host
 and client command. On macOS the exact local commands are in
-`macos-interactive-plan.md` §1–§2.
+`macos-interactive-plan.md` steps 4–5.
 
 Base capabilities come from `metadesk-host access --relay "$RELAY" add NPUB CAPS`.
 **Feature grants** (`screenshot`, `audio-live`, `audio-record`, `files-read`,
-`files-write`, `shell`) can only be edited from a Manager's **Access** page
-(**Edit Access…**); the `access` CLI edits base capabilities only. On a
-Windows host without a Manager, remote viewers cannot receive feature grants:
-record such cells as BLOCKED (reason: no Windows feature-grant path) unless the
-host is driven over stdio MCP, whose features come from the policy's `stdio`
-list.
+`files-write`, `shell`) are edited on a running host. Use a Manager's
+**Access** page (**Edit Access…**), or, on any host including Windows, the
+owner-only CLI (md-lyku):
+
+```sh
+metadesk-host access [--socket PATH] grant-features NPUB files-read files-write
+metadesk-host access [--socket PATH] show-features NPUB
+```
+
+The feature must be enabled by the host's capability policy, and granting
+`shell` also needs `--i-understand-shell-runs-commands`. A stdio MCP client
+gets its features from the policy's `stdio` list instead.
 
 ### 0.3 Capability policy
 
@@ -70,11 +76,13 @@ HTTP host through the NIP-98 proxy. Save it outside the repository, for
 example as `~/md-qual/md-mcp-call.py` (the macOS qualification also ships it
 as `qual-out/tools/md-mcp-call.py`), and run it with Python 3.
 
-MCP in either mode needs the host's accessibility backend: on macOS an
-Accessibility grant for the installed `metadesk-host` (System Settings →
-Privacy & Security → Accessibility → **+**), on Linux the session's AT-SPI
-bus, on Windows UI Automation in the interactive session. Without it the
-host logs `host[mcp]: accessibility backend unavailable` and exits.
+MCP does not need the accessibility backend for the feature tools
+(md-72z1.40). Without it, the host logs `host[mcp]: accessibility backend
+unavailable (…); accessibility tools omitted, serving feature tools` and
+serves screenshot, audio, files and shell. It still exits when the policy
+enables no feature tool. The file tools' pending opens and reads are
+collected or repeated automatically, and file data is saved like image
+blocks.
 
 ## H1. Physical A/V latency (click-to-flash, W4.5)
 
@@ -102,7 +110,7 @@ Plan target: on a clean local route, **p95 live audio latency ≤ 250 ms** and
   macOS `{"v":1,"enabled":["audio-live"],"audio_source":"system"}`,
   Windows `{"v":1,"enabled":["audio-live"],"audio_source":"default"}`,
   Linux `{"v":1,"enabled":["audio-live"],"audio_source":"default"}`.
-- Grants: viewer `video` (base) plus feature `audio-live` (Manager Access page).
+- Grants: viewer `video` (base) plus feature `audio-live` (Manager Access page or `access grant-features`).
 
 **Steps**
 1. Host (a qualified local indicator and Stop are required for `audio-live`):
@@ -212,7 +220,7 @@ explicitly (no silent success, no partial file).
   (Windows: `"path":"C:/Users/NAME/md-drop"`).
 - Grants for the viewer: base `video,input,clipboard`
   (`metadesk-host access --relay "$RELAY" add "$CLIENT_NPUB" video,input,clipboard`)
-  and features `files-read,files-write` (Manager Access page).
+  and features `files-read,files-write` (Manager Access page or `access grant-features`).
 - Test files: `a.txt` (1 KiB), `b.bin` (10 MiB random), a file with a
   non-ASCII name (`résumé.txt`), and a 70 MiB file for the limit check.
 
@@ -259,20 +267,29 @@ renaming it in. Viewer features: `--feature files-read --feature files-write`.
 2. Receive: in the viewer press F1; under **Files** enter Root ID `out`,
    Relative path `report.pdf`, choose **Receive file…**. The native save
    dialog ("Save received file") opens; save to the Desktop.
-3. Send: drag a local file onto the viewer window ("Drop a local file here to
-   prepare an upload."), enter Root ID `drop`, Relative path `sent.bin`, and
-   choose **Send file**.
+3. Send: enter Root ID `drop`, choose **Send file…** (Cmd/Ctrl+Shift+O while
+   the controls are shown) and pick a local file in the native open dialog
+   (`NSOpenPanel`, `IFileOpenDialog` or the portal chooser). Set Relative
+   path `sent.bin` and choose **Send**. Repeat once with drag-and-drop onto
+   the viewer window and Relative path `dropped.bin`.
 4. Repeat step 2 and press Cancel in the save dialog; repeat step 3 and press
    **Cancel file transfer** while the progress bar runs.
 5. Try Relative path `../etc/passwd` and a 65 MiB file (viewer limit 64 MiB).
+6. Without the dialogs: on the viewer machine run
+   `metadesk-client --npub "$HOST_NPUB" --relay "$RELAY" --receive-file out/report.pdf --save-as ./report-cli.pdf`
+   and `metadesk-client --npub "$HOST_NPUB" --relay "$RELAY" --send-file ./local.bin --to drop/cli.bin`,
+   then run each again.
 
 **Pass criteria**
 - Step 2: the saved file's SHA-256 equals the host's `report.pdf`.
-- Step 3: `md-drop/sent.bin` appears with the sender's SHA-256; a second send
-  to the same name is refused rather than replacing it.
+- Step 3: `md-drop/sent.bin` and `md-drop/dropped.bin` appear with the
+  sender's SHA-256. A second send to the same name is refused with a
+  suggested free name, rather than replacing the file.
 - Step 4: "Save cancelled" / a cancelled status; no partial file in either
   location (staging entries are cleaned up).
 - Step 5: refused with an error status; nothing written outside the roots.
+- Step 6: exit 0 for both first runs with matching SHA-256; both repeats
+  exit 3 and change nothing.
 - The Manager or `access features` shows each transfer with direction while
   active.
 
@@ -345,8 +362,9 @@ usage: md-mcp-call.py OUTDIR [TOOL[=JSON] ...] -- HOST_EXECUTABLE HOST_ARG ...
 `--mcp` is appended to the host arguments, unless they run `mcp-proxy` (the
 NIP-98 stdio client of an HTTP host), which is used as given.
 A `pending` reply with a handle is collected with the tool's `_get` (or
-`_status`) companion, honoring `retry_after_ms`. Binary content blocks are
-saved to OUTDIR and printed as size + SHA-256, never inline. In JSON
+`_status`) companion, honoring `retry_after_ms`; a `pending` file read or
+commit is repeated as the API requires. Binary content blocks and file
+`data` are saved to OUTDIR and printed as size + SHA-256, never inline. In JSON
 arguments "@geometry" and "@handle" become the last returned geometry and
 handle, and "@region:X,Y,W,H"
 a region of the last returned source size (negative X/Y count from the
@@ -356,7 +374,12 @@ import base64, hashlib, json, re, subprocess, sys, time
 from pathlib import Path
 
 COLLECT = {'metadesk_screenshot': 'metadesk_screenshot_get',
-           'metadesk_audio_record': 'metadesk_audio_record_get'}
+           'metadesk_audio_record': 'metadesk_audio_record_get',
+           'metadesk_files_stat': 'metadesk_files_read_status',
+           'metadesk_files_open_read': 'metadesk_files_read_status',
+           'metadesk_files_open_write': 'metadesk_files_write_status'}
+# Tools whose `pending` reply means "send the same request again".
+REPEAT = {'metadesk_files_read', 'metadesk_files_write', 'metadesk_files_commit_write'}
 
 
 def main(argv):
@@ -417,11 +440,21 @@ def main(argv):
                 path = out / f'{saved:02d}-{name}.{block["mimeType"].split("/")[1]}'
                 path.write_bytes(data)
                 meta[f'saved_{saved}'] = f'{path} {len(data)} bytes sha256={hashlib.sha256(data).hexdigest()}'
+            if isinstance(meta, dict) and isinstance(meta.get('data'), str):
+                data = base64.b64decode(meta.pop('data'), validate=True)
+                saved += 1
+                path = out / f'{saved:02d}-{name}.bin'
+                path.write_bytes(data)
+                meta[f'saved_{saved}'] = f'{path} {len(data)} bytes sha256={hashlib.sha256(data).hexdigest()}'
             print(f'{name}:', json.dumps(meta), flush=True)
-            if not (isinstance(meta, dict) and meta.get('state') == 'pending' and name in COLLECT):
+            if not (isinstance(meta, dict) and meta.get('state') == 'pending'
+                    and (name in COLLECT or name in REPEAT)):
                 break
             time.sleep(meta.get('retry_after_ms', 100) / 1000)
-            reply = rpc('tools/call', {'name': COLLECT[name], 'arguments': {'handle': meta['handle']}})
+            if name in REPEAT:
+                reply = rpc('tools/call', {'name': name, 'arguments': args})
+            else:
+                reply = rpc('tools/call', {'name': COLLECT[name], 'arguments': {'handle': meta['handle']}})
     proc.stdin.close()
     sys.exit(proc.wait())
 

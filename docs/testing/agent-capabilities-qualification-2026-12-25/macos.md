@@ -34,8 +34,11 @@ Signing: **ad-hoc**. `security find-identity -v -p codesigning` reports
 | M8 | DMG SBOM (CycloneDX 1.6) | PASS |
 | M9 | Full Meson suite of the release build | PASS (156 OK, 0 fail, 3 skip) |
 | M10 | Non-TCC launch path for the interactive plan | PASS |
-| M11 | TCC prompts, native dialogs, terminal pane, files row, Stop | NEEDS-INTERACTIVE ([plan](macos-interactive-plan.md)) |
+| M11 | TCC prompts, native dialogs, terminal pane, files row, Stop | NEEDS-INTERACTIVE ([checklist](macos-interactive-plan.md)) |
 | M12 | Hardware checks | NOT RUN here ([runbook](hardware-runbook.md)) |
+| M13 | Integration build `app-int` (`07a8c73`): `verify-app.sh`, `smoke-audio.py`, Mach-O floor, signatures | PASS |
+| M14 | MCP feature tools without Accessibility (`app-int`, stdio and co-host HTTP) | PASS (files; screenshot/audio need TCC: checklist step 39) |
+| M15 | Non-TCC commands of the checklist on `app-int` (grant CLI, client transfer exit codes, revoke) | PASS |
 
 ### M1 — dependency build: PASS
 
@@ -229,20 +232,133 @@ check the interactive plan's commands without touching capture (`--no-capture`):
 
 ### M11 — interactive checks: NEEDS-INTERACTIVE
 
-TCC prompts for Screen Recording and system audio, the PTY child's TCC
-attribution, the terminal pane, native save dialogs (viewer) and open dialog
-(Manager **File → Import Hosts…**; the viewer has no open panel, uploads start
-by drag-and-drop), the files status row including root loss at runtime, and
-per-operation and per-feature **Stop** in the Manager. Exact steps:
-[macos-interactive-plan.md](macos-interactive-plan.md). No dialog was
-answered by the agent.
+The owner runs these by hand with the numbered checklist
+[macos-interactive-plan.md](macos-interactive-plan.md), against the `app-int`
+build. It covers:
+
+- the Screen Recording and system-audio prompts, and the shell child's
+  attribution (`screencapture` from the terminal pane);
+- the viewer's **Send file…** (`NSOpenPanel`) and **Receive file…**
+  (`NSSavePanel`), including existing names and Cancel, the typed-path
+  fields and drag-and-drop;
+- the Manager's open panel, Host Features rows, the files operation row, and
+  per-operation and per-feature **Stop**;
+- `access grant-features` for the agent;
+- MCP without Accessibility, with screenshot and audio;
+- `smoke-screenshot.py` on the real display;
+- revoking the privacy grants (`tccutil` plus System Settings).
+
+No dialog was answered by the agent.
+
+## Integration build re-check (`app-int`)
+
+The orchestrator rebuilt both apps and the DMG from
+`feature/agent-capabilities` at `07a8c73` (md-lyku, md-72z1.38, .40, .41)
+with this slice's cached dependency prefix, into
+`<cache>/app-int/`. This branch was fast-forwarded to the same commit before
+the checks below.
+
+### M13 — `app-int` artifacts: PASS
+
+```sh
+(cd <cache>/app-int && shasum -a 256 -c SHA256SUMS)              # 149 OK, 0 failed
+MD_MACOS_MIN=13.0 packaging/macos/verify-app.sh <cache>/app-int/Metadesk.app
+MD_MACOS_MIN=13.0 packaging/macos/verify-app.sh "<cache>/app-int/Metadesk Manager.app"
+python3 packaging/smoke-audio.py <cache>/app-int/Metadesk.app/Contents/MacOS/metadesk-host
+python3 packaging/macos/macho.py 13.0 <cache>/app-int/Metadesk.app "<cache>/app-int/Metadesk Manager.app"
+codesign --verify --deep --strict <both apps>
+```
+
+```
+Metadesk.app:  PASS: 26 Mach-O images, all slices <= macOS 13.0
+               host-help: exit 0, 672 images, 24 bundled
+               client-help: exit 0, 689 images, 21 bundled
+               host-bare: exit 1, 672 images, 24 bundled
+               PASS: …/app-int/Metadesk.app
+Manager:       PASS: 22 Mach-O images, all slices <= macOS 13.0
+               manager-client-path: exit 0, 666 images, 18 bundled
+               manager-smoke: exit 0, 1177 images, 18 bundled
+               client-help: exit 0, 689 images, 21 bundled
+               PASS: …/app-int/Metadesk Manager.app
+smoke-audio:   PASS: installed host encoded Ogg/Opus and exercised libswresample and SpeexDSP
+macho.py:      PASS: 48 Mach-O images, all slices <= macOS 13.0
+codesign:      both apps verify (ad hoc)
+```
+
+`Metadesk-0.1.0.dmg`: 23,188,707 bytes, SHA-256
+`fed6fce264e9da1e2b819d21459c336fb29b3ebd3d31718d9182f2de3acb5599`. The host's
+ad-hoc identifier is `metadesk-host-55554944766d19c56b2533c69879ee932908e42d`
+(it differs from the `qual-out` build's, as expected for a rebuild).
+
+### M14 — MCP feature tools without Accessibility: PASS (files)
+
+Accessibility is not granted to the `app-int` host, which never prompts for
+it (`AXIsProcessTrusted` only). I ran the stdio host directly with a
+`files-read`/`files-write` policy, `--no-input --no-capture`, and drove it
+with `qual-out/tools/md-mcp-call.py`:
+
+```
+host[mcp]: accessibility backend unavailable (macOS Accessibility permission not granted to this executable: System Settings > Privacy & Security > Accessibility); accessibility tools omitted, serving feature tools
+host[mcp]: serving on stdio
+tools: metadesk_files_cancel_read metadesk_files_finish_read metadesk_files_list_roots metadesk_files_open_read metadesk_files_read metadesk_files_read_status metadesk_files_stat
+metadesk_files_read: {"size": 20, "next_offset": 20, "sha256": "e4a985fe…3743", "eof": true, …}   (= shasum of the exported file)
+metadesk_click: {"error": {"code": -32602, "message": "Unknown tool"}}
+```
+
+The co-host HTTP path (`--with-stream --mcp-http`, launchd job, agent over
+`mcp-proxy`) gave the same result in M15. No accessibility tool was listed,
+`metadesk_find` returned "Unknown tool", and the files read matched the
+SHA-256. Screenshot and audio over MCP need Screen Recording, so they are
+checklist step 39.
+
+The first stdio run disabled the write root, because that folder had mode
+`0755`. The host requires a write root owned by the user with no group or
+other access, and on macOS no ACL entries. The standard Desktop, Documents and
+Downloads folders all carry a `group:everyone deny delete` ACL. Nothing
+documented this, so `docs/access.md` now states the rule. The checklist
+already creates its roots with `mkdir -m 700`.
+
+### M15 — non-TCC commands of the checklist: PASS
+
+The agent extracted the checklist's own shell blocks for steps 1, 4–9, 14
+and 36–42 and ran them verbatim in `zsh` (all blocks also pass `zsh -n` and
+`bash -n`). Two changes kept it away from privacy prompts: `--no-capture` was
+added to both `host_job` calls, and the client's grant used
+`access grant-features` in place of the Manager step 13. Results, in order:
+
+- Fixture ready. `access list` showed `video,agent` and `agent`.
+- `host_job policy-a` then `host_job policy-b "${MCP[@]}"`: both bootstraps
+  returned 0. The first validation run found that `launchctl bootout` returns
+  before the job is gone, so the checklist now waits for it (`host_stop`).
+- `host.err`: "accessibility tools omitted, serving feature tools", then
+  "co-host serving on HTTP".
+- Step 9: "The host did not grant files-read to this viewer (exit 4)", `exit=4`.
+- Step 14: `features_v1:none` → `features_v1:files-read` →
+  `features_v1:screenshot,audio-record,files-read`, each `exit=0`. `shell`
+  without the flag gave "access: granting shell requires
+  --i-understand-shell-runs-commands. This grant runs arbitrary commands as
+  you." and `exit=2`.
+- Step 36: "File sent and verified … -> drop/notes.txt" (the local name was
+  kept), "-> drop/cli-report.txt", "File saved … <- out/hello.txt", three
+  times `exit=0`, then `ALL-SAME`.
+- Step 37: the host's "already has "cli-report.txt" … such as "cli-report
+  (1).txt"" with `exit=3`; the local "already exists … such as "cli-hello
+  (1).txt"" with `exit=3` (before connecting).
+- Step 38: `not_found` gave `exit=4`; the missing and the 64 MiB + 1 uploads
+  gave `exit=6`.
+- Step 39 over `mcp-proxy` (HTTP): only the granted read-side files tools
+  were listed; the read SHA-256 matched; `metadesk_find` returned "Unknown
+  tool".
+- Step 40: after `revoke-features` the row was
+  `features_v1:screenshot,audio-record`; the files tools disappeared, and
+  `metadesk_files_open_read` returned `denied`.
+- Step 42: `HOST-STOPPED`. Fixture counters: relay REQ 29, EOSE 29, OK 18.
 
 ## Interactive results
 
-(To be filled in by the operator, one row per plan step ID.)
-
-| Step | Verdict | Evidence |
-|---|---|---|
+The owner records results in the [checklist's results
+table](macos-interactive-plan.md#results) and copies the verdicts here when
+done.
 
 ## Changes on this branch
 
@@ -250,28 +366,45 @@ answered by the agent.
   (the app build used Meson's default job count on a shared machine).
 - `cdfd01e`/`a6f59da` allowed Git-ignored in-tree outputs; reverted by
   `3a1e0b9`/`4896e54`, which also document why the guards exist.
+- Fast-forwarded to `feature/agent-capabilities` (`07a8c73`).
+- `docs/access.md`: file-root ownership rules (write roots `0700`, no ACL on
+  macOS), so a refused root is no longer a silent mystery.
+- `qual-out/tools/md-mcp-call.py` (untracked; copy in the runbook's Appendix
+  A): collects `files_stat`/`open_read`/`open_write` through their `_status`
+  tools, repeats pending `files_read`/`write`/`commit_write`, and saves file
+  `data` as a file printed by size and SHA-256.
 
 ## Follow-ups (not filed by this agent)
 
-1. MCP needs an accessibility backend even for screenshot, audio, files and
-   shell tools (`src/host/main.c` `host_run_mcp` and the co-host path exit
-   when `md_a11y_is_connected` is false). On macOS that adds an Accessibility
-   grant to every MCP use of the new features; decide whether feature tools
-   should be served without the tree.
-2. The ad-hoc host executable gets a generated signing identifier and a
-   cdhash designated requirement, so TCC grants are lost on every rebuild
-   (stable signed helper identity is md-wdi3).
-3. `smoke-screenshot.py`'s near-cap full-frame requirement cannot be met on a
-   physical Mac display; consider a region-based near-cap variant.
+Resolved by the work merged from `feature/agent-capabilities` (re-checked on
+`app-int`):
+
+- MCP needing the accessibility backend for feature tools: md-72z1.40 (M14,
+  M15).
+- `smoke-screenshot.py` needing a 1310 × 1320 display: md-72z1.41 now
+  derives its cases from the display (checklist step 41).
+- No feature-grant path without a Manager (Windows): md-lyku
+  `access grant-features` (M15).
+- The viewer had no open panel: md-72z1.38 **Send file…**, typed paths and
+  `--send-file`/`--receive-file` (M15; dialogs are checklist steps 24–31).
+
+Still open:
+
+1. The ad-hoc host executable gets a generated signing identifier and a
+   cdhash designated requirement, so privacy grants are lost on every rebuild
+   (`qual-out` and `app-int` already differ). A stable signed helper identity
+   is md-wdi3.
+2. The launchd-run `metadesk-host` is recorded by path, so
+   `tccutil reset … dev.metadesk.Metadesk` does not remove its grant
+   (`tccutil reset ScreenCapture metadesk-host-…` gives "No such bundle
+   identifier"). Removal is manual in System Settings until md-wdi3 gives it
+   a stable identity.
+3. `host[files]: write root 'ID' disabled` does not say why (ownership, mode,
+   ACL, overlap with a read root, or an unqualified filesystem). The docs now
+   list the rules; the log line should name the failed check.
 4. macOS 27 warns that `hdiutil attach/detach` (used by
    `packaging/release/macos.sh`) are deprecated in favour of
    `diskutil image attach` / `diskutil eject`.
 5. The files status row after a root is lost at runtime still needs a
-   readiness callback from `host_files` (listed on md-72z1.37; plan I6.7
-   records the observed behavior).
-6. A Windows host has no Manager, so remote principals cannot be given
-   feature grants there (`access add` only edits base capabilities); the
-   hardware runbook marks Windows-host feature checks BLOCKED until a CLI or
-   Manager path exists.
-7. The viewer has no native open panel; uploads start only by drag-and-drop
-   (plan I6.6). Add a "Choose file…" button if keyboard-only upload matters.
+   readiness callback from `host_files` (listed on md-72z1.37; checklist step
+   35 records the observed behavior).
