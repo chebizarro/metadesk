@@ -78,7 +78,8 @@ def build(stage, msi, revision, signing, now=None):
         raise ValueError('revision must be a full git commit')
     if (stage / 'source-inputs.json').read_bytes() != LOCK.read_bytes():
         raise ValueError('staged source inputs do not match the reviewed Windows source lock')
-    manifest = json.loads((stage / 'runtime-manifest.json').read_text())
+    # build-msi.ps1 -Sign rewrites the manifest with PowerShell 5.1, which adds a BOM.
+    manifest = json.loads((stage / 'runtime-manifest.json').read_text(encoding='utf-8-sig'))
     lock = json.loads(LOCK.read_text())
     version = match[1]
     now = now or datetime.now(timezone.utc)

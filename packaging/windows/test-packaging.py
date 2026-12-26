@@ -191,6 +191,15 @@ class SbomTests(unittest.TestCase):
             self.assertEqual(parts['secp256k1']['version'], lock['secp256k1']['commit'])
             self.assertEqual(parts['cacert.pem']['hashes'][0]['content'], 'c' * 64)
 
+    def test_msi_sbom_reads_the_signed_path_manifest_with_bom(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage, msi = self.fixture(Path(tmp))
+            manifest = stage / 'runtime-manifest.json'
+            manifest.write_bytes(b'\xef\xbb\xbf' + manifest.read_bytes())
+            bom = sbom.build(stage, msi, 'a' * 40, 'authenticode')
+            self.assertIn({'name': 'org.metadesk:signing', 'value': 'authenticode'},
+                          bom['components'][0]['properties'])
+
     def test_msi_sbom_refuses_modified_stage_lock_and_names(self):
         with tempfile.TemporaryDirectory() as tmp:
             stage, msi = self.fixture(Path(tmp))
