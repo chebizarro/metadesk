@@ -58,6 +58,33 @@ class Notices(unittest.TestCase):
         self.assertEqual([c.strip(' |') for c in png], ['B (host)', 'B (host)', 'S', '—', '—'])
         self.assertEqual([c.strip(' |') for c in vterm], ['B', 'B', 'S', '—', 'B'])
 
+    def test_matrix_covers_native_linux_link_closure(self):
+        # NEEDED sonames of the deb, RPM and Arch ELF files (md-72z1.37), by matrix row.
+        needed = {
+            'libatspi.so.0': 'AT-SPI2', 'libavcodec': 'FFmpeg avcodec', 'libbz2.so.1.0': 'libbz2',
+            'libcjson.so.1': 'cJSON', 'libcrypto': 'OpenSSL', 'libcurl.so.4': 'libcurl',
+            'libdbus-1.so.3': 'D-Bus', 'libei.so.1': 'libei', 'libglib-2.0.so.0': 'GLib',
+            'libjansson.so.4': 'jansson', 'libnsync.so.1': 'nsync', 'libogg.so.0': 'Ogg',
+            'libopus.so.0': 'Opus', 'libpipewire-0.3.so.0': 'PipeWire', 'libpng16.so.16': 'libpng',
+            'libSDL2-2.0.so.0': 'SDL2', 'libsecp256k1': 'secp256k1', 'libsecret-1.so.0': 'libsecret',
+            'libsodium': 'libsodium', 'libspeexdsp.so.1': 'SpeexDSP', 'libswresample': 'libswresample',
+            'libsystemd.so.0': 'systemd', 'libudev.so.1': 'udev', 'libuuid.so.1': 'uuid',
+            'libvterm.so.0': 'libvterm', 'libwebsockets': 'libwebsockets', 'libXau.so.6': 'libXau',
+            'libxcb-xinput.so.0': 'libxcb-xinput', 'libxkbcommon.so.0': 'libxkbcommon',
+            'libyaml-0.so.2': 'libyaml', 'libyuv.so': 'libyuv',
+        }
+        matrix = self.text.split('| Component | DMG | MSI |')[1].split('\n\n')[0]
+        rows = [line.split(' | ') for line in matrix.splitlines()[2:]]
+        for soname, component in needed.items():
+            with self.subTest(soname=soname):
+                native = [cells[3] for cells in rows if component in cells[0]]
+                self.assertTrue(native, f'no matrix row names {component}')
+                self.assertTrue(all(cell[0] in 'SP' for cell in native), native)
+        closure = self.text.split('### Additional closure and Linux system libraries')[1].split('\n### ')[0]
+        for component in ('glibc', 'libstdc++', 'libsecret', 'libxkbcommon', 'libxcb', 'bzip2 libbz2'):
+            with self.subTest(component=component):
+                self.assertRegex(closure, rf'(?m)^\| [^|]*{re.escape(component)}')
+
 
 if __name__ == '__main__':
     unittest.main()
