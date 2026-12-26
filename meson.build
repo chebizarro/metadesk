@@ -1825,11 +1825,16 @@ if host_binding_av_route
   test('live audio and A/V playout over a shaped real route', test_host_binding,
     args : ['--audio-av-route'], timeout : 90)
 endif
-# Both take the real per-session host instance lock on Windows: not parallel.
+# These take the real per-session host instance lock on Windows: not parallel.
 test('clipboard files real stream loopback', test_host_binding, args : ['--clipboard-files'],
   timeout : 30, is_parallel : host_os != 'windows')
 test('viewer file transfer real stream loopback', test_host_binding, args : ['--viewer-files'],
   timeout : 30, is_parallel : host_os != 'windows')
+if host_os == 'windows'
+  # POSIX runs the file adapters inside 'host_binding'.
+  test('host file adapters (MCP stdio and stream)', test_host_binding, args : ['--file-adapters'],
+    timeout : 30, is_parallel : false)
+endif
 if host_os != 'windows'
   test_host_announcement = executable('test_host_announcement', 'tests/test_host_announcement.c',
     dependencies : [dep_metadesk])

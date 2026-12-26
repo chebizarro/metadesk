@@ -3181,9 +3181,63 @@ static void send_file_frame(Pair p, HostCtx *ctx, MdFeatureFrame f) {
     free(payload);
 }
 
-#ifndef _WIN32
 #include "mcp_stdio.h"
 #include <ctype.h>
+
+/* Windows spellings that name somewhere else: drive-absolute and
+ * drive-relative paths, UNC, the Win32 device and extended-length
+ * namespaces, alternate data streams, DOS device names, and the trailing
+ * dots and spaces Win32 strips. JSON-escaped; refused on every platform
+ * before any filesystem access. */
+static const char *const windows_escapes[] = {
+    "C:\\\\Windows\\\\escape", "C:/Windows/escape", "C:escape", "\\\\escape",
+    "\\\\\\\\server\\\\share\\\\escape", "//server/share/escape",
+    "\\\\\\\\?\\\\C:\\\\escape", "//?/C:/escape", "\\\\\\\\.\\\\pipe\\\\escape",
+    "fixture::$DATA", "ok:stream", "NUL", "com1", "aux.txt", "CONOUT$", "lpt9.log",
+    "ok.", "ok ",
+};
+
+/* The MCP stdio transport's descriptors: CRT pipes, binary on Windows. */
+static void files_stdio_pipe(int pair[2]) {
+#ifdef _WIN32
+    MD_CHECK(!_pipe(pair, 65536, _O_BINARY | _O_NOINHERIT));
+#else
+    MD_CHECK(!pipe(pair));
+#endif
+}
+
+/* No entry at all at path, not even a dangling link. */
+static bool path_absent(const char *path) {
+#ifdef _WIN32
+    return GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND;
+#else
+    struct stat st;
+    return lstat(path, &st) && errno == ENOENT;
+#endif
+}
+
+/* An entry's identity and size without following links: the inode, or on
+ * Windows the NTFS file index (st_ino is always 0 there). */
+static void entry_identity(const char *path, unsigned long long *id, long long *size) {
+    *id = 0;
+    *size = -1;
+#ifdef _WIN32
+    HANDLE h = CreateFileA(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    BY_HANDLE_FILE_INFORMATION info;
+    bool ok = h != INVALID_HANDLE_VALUE && GetFileInformationByHandle(h, &info);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    MD_CHECK(ok);
+    if (!ok) return;
+    *id = ((unsigned long long)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+    *size = (long long)(((unsigned long long)info.nFileSizeHigh << 32) | info.nFileSizeLow);
+#else
+    struct stat st;
+    MD_CHECK(!lstat(path, &st));
+    *id = (unsigned long long)st.st_ino;
+    *size = (long long)st.st_size;
+#endif
+}
 
 static MdFeatureFrame get_file_frame(Pair p, uint8_t **payload, unsigned *lanes) {
     for (;;) {
@@ -3248,13 +3302,13 @@ static char *root_listing(const char *path) {
     struct dirent *e;
     while ((e = readdir(dir)) && n < 64) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        struct stat st;
         char full[MD_POLICY_PATH_MAX + 300];
         snprintf(full, sizeof(full), "%s/%s", path, e->d_name);
-        MD_CHECK(!lstat(full, &st));
+        unsigned long long id;
+        long long size;
+        entry_identity(full, &id, &size);
         char line[400];
-        snprintf(line, sizeof(line), "%s:%llu:%lld\n", e->d_name, (unsigned long long)st.st_ino,
-                 (long long)st.st_size);
+        snprintf(line, sizeof(line), "%s:%llu:%lld\n", e->d_name, id, size);
         names[n++] = strdup(line);
     }
     closedir(dir);
@@ -3320,6 +3374,14 @@ static void files_stdio_malformed(FILE *in, FILE *out, HostServices *s) {
     expect_mcp_code(in, out, "open_read", "{\"root\":\"export\",\"path\":\"fixture\\u0000x\"}", "invalid_args");
     expect_mcp_code(in, out, "stat", "{\"root\":\"export\",\"path\":\"..\"}", "invalid_args");
     expect_mcp_code(in, out, "open_read", "{\"root\":\"drop\",\"path\":\"fixture\"}", "not_found");
+    for (size_t i = 0; i < sizeof(windows_escapes) / sizeof(*windows_escapes); ++i) {
+        char escape[160];
+        snprintf(escape, sizeof(escape), "{\"root\":\"drop\",\"path\":\"%s\",\"size\":1}", windows_escapes[i]);
+        expect_mcp_code(in, out, "open_write", escape, "invalid_args");
+        snprintf(escape, sizeof(escape), "{\"root\":\"export\",\"path\":\"%s\"}", windows_escapes[i]);
+        expect_mcp_code(in, out, "open_read", escape, "invalid_args");
+        expect_mcp_code(in, out, "stat", escape, "invalid_args");
+    }
     MD_CHECK(roots_unchanged(policy, read_before, write_before, "malformed open"));
 
     /* A live upload handle, so chunk failures are about the chunk. */
@@ -3482,11 +3544,10 @@ static void files_stdio_stop(FILE *in, FILE *out, HostServices *s, MdHostAccess 
     MD_CHECK(status_op_count(access, "files-write") == 0);
     expect_mcp_code(in, out, "write_status", args, "not_found");
     char path[MD_POLICY_PATH_MAX + 32];
-    struct stat st;
     snprintf(path, sizeof(path), "%s/status-b", s->policy->write_roots[0].path);
-    MD_CHECK(lstat(path, &st) && errno == ENOENT);
+    MD_CHECK(path_absent(path));
     snprintf(path, sizeof(path), "%s/status-c", s->policy->write_roots[0].path);
-    MD_CHECK(lstat(path, &st) && errno == ENOENT);
+    MD_CHECK(path_absent(path));
 }
 
 /* Repeat a files call while it is pending, behind the service barrier for its
@@ -3601,10 +3662,7 @@ static void files_agent_workflow(FILE *in, FILE *out, HostServices *s) {
     cJSON_Delete(meta);
     char published[MD_POLICY_PATH_MAX + 32];
     snprintf(published, sizeof(published), "%s/agent-upload.bin", s->policy->write_roots[0].path);
-    int fd = open(published, O_RDONLY);
-    uint8_t data[4];
-    MD_CHECK(fd >= 0 && read(fd, data, sizeof(data)) == sizeof(fixture) &&
-             !memcmp(data, fixture, sizeof(fixture)) && !close(fd) && !unlink(published));
+    MD_CHECK(fx_same(published, fixture, sizeof(fixture)) && !unlink(published));
 }
 
 static void test_files_stdio(HostServices *s) {
@@ -3620,12 +3678,13 @@ static void test_files_stdio(HostServices *s) {
     host_services_bind_status(s, &access);
     host_services_set_mcp(s, md_mcp_server_context(mcp));
     int requests[2], replies[2];
-    MD_CHECK(!pipe(requests) && !pipe(replies));
+    files_stdio_pipe(requests);
+    files_stdio_pipe(replies);
     MdMcpStdio *transport = md_mcp_stdio_create(mcp, requests[0], replies[1]);
     MD_CHECK(transport);
     pthread_t thread;
     MD_CHECK(!pthread_create(&thread, NULL, files_stdio_thread, transport));
-    FILE *in = fdopen(requests[1], "w"), *out = fdopen(replies[0], "r");
+    FILE *in = fdopen(requests[1], "wb"), *out = fdopen(replies[0], "rb");
     MD_CHECK(in && out);
     fputs("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\","
           "\"params\":{\"protocolVersion\":\"" MD_TEST_MCP_PROTOCOL "\","
@@ -3707,11 +3766,8 @@ static void test_files_stdio(HostServices *s) {
     MD_CHECK(status_op_count(&access, "files-write") == 0);
     char published[MD_POLICY_PATH_MAX + 32];
     snprintf(published,sizeof(published),"%s/mcp-upload",s->policy->write_roots[0].path);
-    int fd = open(published,O_RDONLY);
-    uint8_t data[3];
     const uint8_t expected[] = {0,1,255};
-    MD_CHECK(fd >= 0 && read(fd,data,sizeof(data)) == sizeof(data) &&
-             !memcmp(data,expected,sizeof(data)) && !close(fd) && !unlink(published));
+    MD_CHECK(fx_same(published, expected, sizeof(expected)) && !unlink(published));
     files_agent_workflow(in, out, s);
     MD_CHECK(status_op_count(&access, "files-read") == 0 && status_op_count(&access, "files-write") == 0);
     files_stdio_malformed(in, out, s);
@@ -3829,6 +3885,20 @@ static void test_file_stream_malformed(Pair p, HostCtx *ctx, const MdCapabilityP
         send_file_frame(p, ctx, start);
         expect_file_error(p, id, "invalid_args");
     }
+    for (size_t i = 0; i < sizeof(windows_escapes) / sizeof(*windows_escapes); ++i) {
+        char escape[160];
+        snprintf(escape, sizeof(escape), "{\"root\":\"drop\",\"path\":\"%s\",\"size\":3}", windows_escapes[i]);
+        MdFeatureFrame start = {.feature = MD_WIRE_FILES_WRITE, .kind = MD_FEATURE_START,
+            .operation_id = ++id, .body = (const uint8_t *)escape, .body_len = strlen(escape)};
+        send_file_frame(p, ctx, start);
+        expect_file_error(p, id, "invalid_args");
+        snprintf(escape, sizeof(escape), "{\"root\":\"export\",\"path\":\"%s\"}", windows_escapes[i]);
+        start.feature = MD_WIRE_FILES_READ;
+        start.operation_id = ++id;
+        start.body_len = strlen(escape);
+        send_file_frame(p, ctx, start);
+        expect_file_error(p, id, "invalid_args");
+    }
     /* Roots never cross direction: the drop root is not readable. */
     static const char cross[] = "{\"root\":\"drop\",\"path\":\"occupied\"}";
     MdFeatureFrame read_drop = {.feature = MD_WIRE_FILES_READ, .kind = MD_FEATURE_START, .operation_id = ++id,
@@ -3908,6 +3978,7 @@ static void test_file_stream_malformed(Pair p, HostCtx *ctx, const MdCapabilityP
     free(write_before);
 }
 
+#ifndef _WIN32
 static int no_a11y_save(const char *wire, size_t len, void *data) {
     *(cJSON **)data = cJSON_ParseWithLength(wire, len);
     return 0;
@@ -4114,29 +4185,28 @@ static void test_mcp_without_a11y(void) {
 #endif
     a11y_unavailable = mcp_no_a11y_test = fake_output_capture = false;
 }
+#endif
 
+/* MCP stdio file tools and the bound-stream file adapters over real roots.
+ * Windows takes the real per-session instance lock (fx_lock), so its suite
+ * runs this as a separate serial test (--file-adapters). */
 static void test_file_adapters(void) {
-    char cwd[MD_POLICY_PATH_MAX], dir[MD_POLICY_PATH_MAX], path[MD_POLICY_PATH_MAX];
-    MD_CHECK(getcwd(cwd, sizeof(cwd)));
-    MD_CHECK(snprintf(dir,sizeof(dir),"%s/file-adapter-XXXXXX",cwd) < (int)sizeof(dir));
-    MD_CHECK(mkdtemp(dir));
+    char dir[MD_POLICY_PATH_MAX], path[MD_POLICY_PATH_MAX];
+    fx_tempdir(dir, "file-adapter");
     MdCapabilityPolicy policy = {.enabled = MD_FEATURE_FILES_READ | MD_FEATURE_FILES_WRITE,
         .stdio = MD_FEATURE_FILES_READ | MD_FEATURE_FILES_WRITE, .read_count = 1, .write_count = 1,
         .read_roots = {{.id = "export"}}, .write_roots = {{.id = "drop"}}};
-    snprintf(policy.read_roots[0].path, MD_POLICY_PATH_MAX, "%s/export",dir);
-    snprintf(policy.write_roots[0].path, MD_POLICY_PATH_MAX, "%s/drop",dir);
-    MD_CHECK(!mkdir(policy.read_roots[0].path,0700) && !mkdir(policy.write_roots[0].path,0700));
-    snprintf(path,sizeof(path),"%s/export/fixture",dir);
+    fx_join(policy.read_roots[0].path, dir, "export");
+    fx_join(policy.write_roots[0].path, dir, "drop");
+    fx_mkdir(policy.read_roots[0].path);
+    fx_mkdir(policy.write_roots[0].path);
     const uint8_t original[] = {0, 1, 255};
-    int fd = open(path,O_CREAT|O_EXCL|O_WRONLY,0600);
-    MD_CHECK(fd >= 0 && write(fd, original, sizeof(original)) == sizeof(original) && !close(fd));
-    snprintf(path,sizeof(path),"%s/drop/occupied",dir);
-    fd = open(path,O_CREAT|O_EXCL|O_WRONLY,0600);
-    MD_CHECK(fd >= 0 && write(fd, "keep", 4) == 4 && !close(fd));
-    HostInstanceLock lock = {.dir_fd = open(dir,O_RDONLY|O_DIRECTORY)};
-    snprintf(path,sizeof(path),"%s/lock",dir);
-    lock.fd = open(path,O_CREAT|O_EXCL|O_RDWR,0600);
-    MD_CHECK(lock.dir_fd >= 0 && lock.fd >= 0 && !flock(lock.fd,LOCK_EX|LOCK_NB));
+    fx_join(path, policy.read_roots[0].path, "fixture");
+    fx_write(path, original, sizeof(original));
+    fx_join(path, policy.write_roots[0].path, "occupied");
+    fx_write(path, "keep", 4);
+    HostInstanceLock lock;
+    fx_lock(&lock, dir);
     HostServices services;
     MD_CHECK(host_services_init(&services,&policy));
     host_services_start_files(&services,&lock);
@@ -4214,11 +4284,8 @@ static void test_file_adapters(void) {
     MD_CHECK(f.kind == MD_FEATURE_STATE && cJSON_IsString(cJSON_GetObjectItem(state,"sha256")));
     cJSON_Delete(state);
     free(payload);
-    snprintf(path,sizeof(path),"%s/drop/upload",dir);
-    fd = open(path,O_RDONLY);
-    uint8_t received[sizeof(original)];
-    MD_CHECK(fd >= 0 && read(fd,received,sizeof(received)) == sizeof(received) &&
-             !memcmp(received,original,sizeof(received)) && !close(fd));
+    fx_join(path, policy.write_roots[0].path, "upload");
+    MD_CHECK(fx_same(path, original, sizeof(original)));
     MD_CHECK(!unlink(path));
     start.operation_id = 3;
     send_file_frame(p,&ctx,start);
@@ -4233,19 +4300,17 @@ static void test_file_adapters(void) {
              !strcmp(cJSON_GetObjectItem(state,"error")->valuestring,"cancelled"));
     cJSON_Delete(state);
     free(payload);
-    MD_CHECK(access(path,F_OK) == -1 && errno == ENOENT);
+    MD_CHECK(path_absent(path));
     test_file_stream_malformed(p, &ctx, &policy);
     host_stop_writer(&ctx,p.host);
     pthread_mutex_destroy(&ctx.client_mu);
     destroy_pair(p);
     host_services_destroy(&services);
-    close(lock.fd); close(lock.dir_fd);
-    snprintf(path,sizeof(path),"%s/export/fixture",dir); MD_CHECK(!unlink(path));
-    snprintf(path,sizeof(path),"%s/drop/occupied",dir); MD_CHECK(!unlink(path));
-    snprintf(path,sizeof(path),"%s/lock",dir); MD_CHECK(!unlink(path));
+    fx_unlock(&lock, dir);
+    fx_join(path, policy.read_roots[0].path, "fixture"); MD_CHECK(!unlink(path));
+    fx_join(path, policy.write_roots[0].path, "occupied"); MD_CHECK(!unlink(path));
     MD_CHECK(!rmdir(policy.read_roots[0].path) && !rmdir(policy.write_roots[0].path) && !rmdir(dir));
 }
-#endif
 
 #ifdef MD_HAVE_HOST_AUDIO
 static void audio_dispatch(HostCtx *ctx, MdFeatureFrame frame) {
@@ -4619,12 +4684,10 @@ int main(int argc, char **argv) {
         test_slow_peer((uint16_t)atoi(argv[2]), argv[3], argv[4]);
         return md_test_report();
     }
-#ifndef _WIN32
     if (argc == 2 && !strcmp(argv[1], "--file-adapters")) {
         test_file_adapters();
         return md_test_report();
     }
-#endif
     if (argc == 2 && !strcmp(argv[1], "--saturated-send")) {
         test_saturated_send();
         return md_test_report();
