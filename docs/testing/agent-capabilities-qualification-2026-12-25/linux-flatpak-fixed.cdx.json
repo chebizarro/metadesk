@@ -1,0 +1,505 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-12-26T01:39:19.172334+00:00",
+    "component": {
+      "type": "application",
+      "name": "metadesk",
+      "version": "0.1.0-qual.1",
+      "properties": [
+        {
+          "name": "org.metadesk:git-revision",
+          "value": "ddea34d1e2e5a8232facb209985650963c8daf10"
+        },
+        {
+          "name": "org.metadesk:measured-cells",
+          "value": "flatpak-Client/aarch64 flatpak-Manager/aarch64"
+        },
+        {
+          "name": "org.metadesk:release-matrix",
+          "value": "partial"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "application",
+      "name": "org.metadesk.Client-v0.1.0-qual.1-aarch64.flatpak",
+      "version": "0.1.0-qual.1",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "88a6fa6d551589db3e1cbc7f6fa64b9292f0998456ff2234de4da99c2451a14c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "org.metadesk:platform",
+          "value": "flatpak-Client"
+        },
+        {
+          "name": "org.metadesk:architecture",
+          "value": "aarch64"
+        },
+        {
+          "name": "org.metadesk:signing",
+          "value": "unsigned"
+        },
+        {
+          "name": "org.metadesk:codec-policy",
+          "value": "FFmpeg 8.1.2 LGPL, `h264` decode/parser, `h264_nvenc,h264_amf,h264_vaapi`"
+        }
+      ],
+      "components": [
+        {
+          "type": "library",
+          "name": "lib/libnsync_cpp.so.1.30.0",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "e9477b3f367856cdb0ba207243ae5d50364f499d31206c4b84f44599e31e620a"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libsodium.so.26.4.0",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "6c0ce269bd5309f9d27390ef2cb2ec84892a76e09a32c237a9b1697da933ff68"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libopus.so.0.11.1",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "e3aee4fc35d2ddc946c70afbc3f0b748c2581fe0195c06cd555d5685e4eb5a59"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libnsync.so.1.30.0",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "a7d135851e26499a6c7ec317294477e77bbaf08586605726b2995ff9b5a2ff4d"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libb2.so.1.0.4",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "13ae3e637b70f78eb62db08df2d6c224801ebe10a58787dbff3cb3cfeeabc7b9"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libvterm.so.0.0.0",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "62f31eecde896a038f4d492b4ba3de81812835a343ed412991091a47e1cd1f4e"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libcjson.so.1.7.19",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "c8f0cfa2476ead21c783510331fbecb5036e4a9ebaee5f3afe2fc6483fab30b3"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libavutil.so.60.26.102",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "c9992cc2fa445b9ba6f5def42fda8fefcb5f884be19f38ba3d319b6839c76509"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libwebsockets.so.19",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "8c166dedbc58661da47b8ada66b92a5c5109f0b4e934b62f1383cbb9183e4ba2"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libsecp256k1.so.5.0.0",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "a35719454eb0817327b176443f5caed95149b54e5ad7e366e0ef0f5928598b2c"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libjansson.so.4.14.0",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "f8f79b6f3f3aded766fc3a8e7b009611cb5e6a75dee8c2dc0f6042333b9dac65"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libSDL2-2.0.so.0.3200.10",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "b293f80b5e59412050124903a1f943e17d64249fdfc5dd305fb721040d5d087f"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libyuv.so",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "e1680ef431a2725f9a83013e2b9936748c43a842e36c880dd1373fbb282605be"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libmetadesk.so.0.1.0",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "193b8074babc3f7e5bb2c1f0acd0a742a1e2fe841fa091d11d8b3d64200f5512"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libnostr-json.so.2.0.2",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "3c3097d330ace2b69761c9f16ab7fda47f87a1c698a9faf99d34c6812f5ce4bd"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libyaml-0.so.2.0.9",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "c17e17ecc71227c8228ea88326c7612701aa58fa61be7e46a897b915e7862903"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libavcodec.so.62.28.102",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "42647e6d2b3e120efd631faa4b85e85054d0567bd13b585228b7a4b5dbca791a"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "FFmpeg",
+          "version": "8.1.2",
+          "licenses": [
+            {
+              "license": {
+                "id": "LGPL-2.1-or-later"
+              }
+            }
+          ],
+          "properties": [
+            {
+              "name": "org.metadesk:encoders",
+              "value": "h264_nvenc,h264_amf,h264_vaapi"
+            },
+            {
+              "name": "org.metadesk:source-sha256",
+              "value": "464beb5e7bf0c311e68b45ae2f04e9cc2af88851abb4082231742a74d97b524c"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "name": "org.metadesk.Manager-v0.1.0-qual.1-aarch64.flatpak",
+      "version": "0.1.0-qual.1",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "970cc983a7f7a708ef7e7b06e4d5fde31c793897c669743b68a2cd61379f5fbf"
+        }
+      ],
+      "properties": [
+        {
+          "name": "org.metadesk:platform",
+          "value": "flatpak-Manager"
+        },
+        {
+          "name": "org.metadesk:architecture",
+          "value": "aarch64"
+        },
+        {
+          "name": "org.metadesk:signing",
+          "value": "unsigned"
+        },
+        {
+          "name": "org.metadesk:codec-policy",
+          "value": "FFmpeg 8.1.2 LGPL, `h264` decode/parser, `h264_nvenc,h264_amf,h264_vaapi`"
+        }
+      ],
+      "components": [
+        {
+          "type": "library",
+          "name": "lib/libnsync_cpp.so.1.30.0",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "e9477b3f367856cdb0ba207243ae5d50364f499d31206c4b84f44599e31e620a"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libsodium.so.26.4.0",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "6c0ce269bd5309f9d27390ef2cb2ec84892a76e09a32c237a9b1697da933ff68"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libopus.so.0.11.1",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "e3aee4fc35d2ddc946c70afbc3f0b748c2581fe0195c06cd555d5685e4eb5a59"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libnsync.so.1.30.0",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "a7d135851e26499a6c7ec317294477e77bbaf08586605726b2995ff9b5a2ff4d"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libb2.so.1.0.4",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "13ae3e637b70f78eb62db08df2d6c224801ebe10a58787dbff3cb3cfeeabc7b9"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libvterm.so.0.0.0",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "62f31eecde896a038f4d492b4ba3de81812835a343ed412991091a47e1cd1f4e"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libcjson.so.1.7.19",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "c8f0cfa2476ead21c783510331fbecb5036e4a9ebaee5f3afe2fc6483fab30b3"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libavutil.so.60.26.102",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "9e41bce5c2c7e907570b075cfd4f95eff4862b516b11dc17cc354f6f0088cd96"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libwebsockets.so.19",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "8c166dedbc58661da47b8ada66b92a5c5109f0b4e934b62f1383cbb9183e4ba2"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libsecp256k1.so.5.0.0",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "a35719454eb0817327b176443f5caed95149b54e5ad7e366e0ef0f5928598b2c"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libjansson.so.4.14.0",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "f8f79b6f3f3aded766fc3a8e7b009611cb5e6a75dee8c2dc0f6042333b9dac65"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libSDL2-2.0.so.0.3200.10",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "b293f80b5e59412050124903a1f943e17d64249fdfc5dd305fb721040d5d087f"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libyuv.so",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "e1680ef431a2725f9a83013e2b9936748c43a842e36c880dd1373fbb282605be"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libmetadesk.so.0.1.0",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "1c37bdfed34d5e78102c5fd3c65536e8663f7108717f8cf5d9965d4b1f7a2709"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libnostr-json.so.2.0.2",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "3c3097d330ace2b69761c9f16ab7fda47f87a1c698a9faf99d34c6812f5ce4bd"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libyaml-0.so.2.0.9",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "c17e17ecc71227c8228ea88326c7612701aa58fa61be7e46a897b915e7862903"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "lib/libavcodec.so.62.28.102",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "bc3da12a89d027c660b38a1bafaa3e15096ba967acd16b54e33158efc4d7b719"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "name": "FFmpeg",
+          "version": "8.1.2",
+          "licenses": [
+            {
+              "license": {
+                "id": "LGPL-2.1-or-later"
+              }
+            }
+          ],
+          "properties": [
+            {
+              "name": "org.metadesk:encoders",
+              "value": "h264_nvenc,h264_amf,h264_vaapi"
+            },
+            {
+              "name": "org.metadesk:source-sha256",
+              "value": "464beb5e7bf0c311e68b45ae2f04e9cc2af88851abb4082231742a74d97b524c"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "nostrc",
+      "version": "e61df5198abef58f079a22ff1e1b5b9971879eee",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/chebizarro/nostrc/tree/e61df5198abef58f079a22ff1e1b5b9971879eee"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "Dear ImGui",
+      "version": "1.90.4",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    }
+  ]
+}
