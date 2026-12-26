@@ -10,10 +10,14 @@ url='https://github.com/chebizarro/metadesk'
 license=('MIT' 'Apache-2.0')
 provides=('metadesk')
 conflicts=('metadesk')
-# Arch's ffmpeg package supplies libswresample.
-depends=('bzip2' 'ffmpeg' 'sdl2' 'pipewire' 'at-spi2-core' 'glib2' 'libsecret' 'systemd-libs'
-         'dbus' 'libxcb>=1.15' 'libxau' 'util-linux-libs' 'curl' 'libwebsockets' 'openssl' 'libsecp256k1'
-         'jansson' 'cjson' 'libb2' 'libyuv' 'libpng' 'libvterm>=0.3.3' 'opus' 'libogg' 'speexdsp')
+# Every package that supplies a NEEDED soname of the shipped ELF files;
+# package() refuses a tree that needs anything else. Arch's ffmpeg package
+# supplies libswresample. pipewire is the daemon that capture and playback
+# talk to; libpipewire is the library linked against.
+depends=('glibc' 'libgcc' 'libstdc++' 'bzip2' 'ffmpeg' 'sdl2' 'pipewire' 'libpipewire' 'at-spi2-core'
+         'glib2' 'libsecret' 'systemd-libs' 'dbus' 'libxcb>=1.15' 'libxau' 'libxkbcommon' 'libei'
+         'util-linux-libs' 'curl' 'libwebsockets' 'openssl' 'libsecp256k1' 'libsodium' 'nsync' 'jansson'
+         'cjson' 'libyaml' 'libyuv' 'libpng' 'libvterm>=0.3.3' 'opus' 'libogg' 'speexdsp')
 # Match the signed archive selected for this release. Never ship a Manager
 # ELF without its runtime dependency list (or add GUI deps to a CLI tree).
 _with_manager=false
@@ -29,7 +33,37 @@ source_aarch64=("${url}/releases/download/v${pkgver}/metadesk-${pkgver}-archlinu
 sha256sums_x86_64=('OWNER_SHA256_X86_64')
 sha256sums_aarch64=('OWNER_SHA256_AARCH64')
 
+# Fail when an ELF in $1 needs a soname that neither $1 nor a package named
+# or provided in depends supplies. makepkg installs depends first, so every
+# soname of a complete list resolves through the dynamic linker cache.
+_needed_from_depends() {
+    local root=$1 db want seen=' ' f soname path owner version provided name ok=0
+    db="$(pacman-conf DBPath)local"
+    want=" ${depends[*]%%[<>=]*} "
+    while IFS= read -r -d '' f; do
+        while IFS= read -r soname; do
+            [[ $seen != *" $soname "* ]] || continue
+            seen+="$soname "
+            [[ -z $(find "$root" -name "$soname" -print -quit) ]] || continue
+            path=$(ldconfig -p | awk -v s="$soname" '$1 == s { print $NF; exit }')
+            if [[ -z $path ]]; then
+                printf 'metadesk: %s needs %s, which no installed package supplies\n' "${f#"$root"/}" "$soname" >&2
+                ok=1
+                continue
+            fi
+            read -r owner version < <(pacman -Qo "$path" | awk '{ print $(NF-1), $NF }')
+            [[ $want != *" $owner "* ]] || continue
+            provided=$(sed -n '/^%PROVIDES%$/,/^$/{/^%/d; s/[<>=].*//; p;}' "$db/$owner-$version/desc")
+            for name in $provided; do [[ $want != *" $name "* ]] || continue 2; done
+            printf 'metadesk: %s comes from %s, which depends does not name\n' "$soname" "$owner" >&2
+            ok=1
+        done < <(readelf -d "$f" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p')
+    done < <(find "$root" -type f -print0)
+    return $ok
+}
+
 package() {
+    _needed_from_depends "$srcdir/tree" || return 1
     local has_manager=false
     [[ ! -x "$srcdir/tree/usr/bin/metadesk-manager" ]] || has_manager=true
     [[ $has_manager == "$_with_manager" ]] || return 1

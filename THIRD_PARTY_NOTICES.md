@@ -89,6 +89,9 @@ client/manager (future manager dependencies apply only when it is included).
 | uuid | OS | OS | S | S | R |
 | GLib/GObject/GIO and their closure | B (libglib, PCRE2, for the embedded FIPS node) | B (GLib, PCRE2, for the embedded node) | S | B or base | R |
 | PipeWire/SPA, AT-SPI2, D-Bus, udev/systemd | — | — | S | base/host integration | R/host services |
+| libsecret (Linux account store) | — | — | S | base | R |
+| libei, libxkbcommon (portal input); libxcb, libxcb-xinput, libXau (X11 input) | — | — | S | base | R |
+| bzip2 libbz2 (OpenH264 fetch) | OS | B | S | base | R |
 | GTK4/libadwaita; GdkPixbuf (Linux Manager) | — | — | S | — | R |
 | libqrencode; ZBar (Linux Manager) | — | — | S if built | — | — |
 | OpenH264 binary | **—** | **—** | **—** | **—** | **—** |
@@ -366,6 +369,10 @@ the distro's copyright metadata, not inferred from this macOS snapshot.
 | xdotool | BSD-3-Clause; optional X11 test driver, not linked or distributed in Metadesk artifacts. |
 | libudev/libsystemd; libmount/libblkid | LGPL-2.1-or-later (library targets); retain per-file notices and distro metadata. Tools may have different licenses. |
 | D-Bus libdbus | AFL-2.1 OR GPL-2.0-or-later (dual licensed), not LGPL. |
+| libsecret | LGPL-2.1-or-later; the native Linux account store's Secret Service client. System library on native Linux, runtime in Flatpak. |
+| libxkbcommon | MIT and MIT-style per-file notices (upstream `LICENSE`); keymaps for portal (libei) input injection. System/runtime library. |
+| libxcb, libxcb-xinput, libXau | MIT (X.Org/X11 license texts in each package's `COPYING`); X11 input backend. System/runtime libraries. |
+| bzip2 libbz2 (Linux, macOS) | bzip2-1.0.6; decompresses the user-fetched OpenH264 binary. System library on native Linux and in the container base, OS-owned on macOS, runtime in Flatpak; the MSI ships it (Windows closure row below). |
 | PipeWire/libspa | MIT generally; `libspa-alsa.so` includes LGPL code, `libjackserver.so` has GPL-2.0 code. Do not bundle the latter into the minimal codec payload. [Upstream LICENSE](https://github.com/PipeWire/pipewire/blob/master/LICENSE). |
 | Wayland, libei, portals and graphics/window-system libraries | Generally MIT-style for Wayland/libei; portals and their backends have their own licenses. Treat as system/runtime services; enumerate exact redistributed runtime packages, not guessed blanket licenses. |
 | bzip2; libc++; libiconv; libsystre and libtre; libuv; libwinpthread (Windows MSI closure) | bzip2: bzip2-1.0.6. libc++: Apache-2.0 WITH LLVM-exception (LLVM's C++ runtime, an app-local DLL). libiconv: LGPL-2.1-or-later (library only; replacement rights apply). libsystre: BSD-2-Clause; libtre: BSD (TRE regex). libuv: MIT. libwinpthread: MIT AND BSD-3-Clause. MSYS2 CLANGARM64 packages; versions in the generated inventory. |
