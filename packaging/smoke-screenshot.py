@@ -33,7 +33,7 @@ def check_image(result):
     return len(png)
 
 
-def capture(request):
+def capture(request, wait=time.sleep, clock=time.monotonic):
     request("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
                            "clientInfo": {"name": "installed-screenshot-smoke", "version": "1"}})
     request("notifications/initialized", notification=True)
@@ -47,12 +47,16 @@ def capture(request):
         require(not result.get("isError"), f"{name} failed: {metadata.get('code')}")
         return metadata, result
 
-    started, _ = tool("metadesk_screenshot", {})
-    require(started["state"] == "pending", "screenshot did not start")
-    handle = started["handle"]
-    deadline = time.monotonic() + 5
-    # Follow actual operation state, not an assumed encoder completion time.
-    while time.monotonic() < deadline:
+    metadata, _ = tool("metadesk_screenshot", {})
+    require(metadata["state"] == "pending", "screenshot did not start")
+    handle = metadata["handle"]
+    deadline = clock() + 5
+    # Follow actual operation state, not an assumed encoder completion time,
+    # at the pace the host asks for: each get is a signed NIP-98 request.
+    while (remaining := deadline - clock()) > 0:
+        retry = metadata.get("retry_after_ms", 100)
+        require(isinstance(retry, int) and retry >= 0, "invalid retry_after_ms")
+        wait(min(retry / 1000, remaining))
         metadata, result = tool("metadesk_screenshot_get", {"handle": handle})
         if metadata["state"] == "ready":
             return check_image(result)

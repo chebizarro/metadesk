@@ -37,20 +37,42 @@ class InstalledScreenshotProbeTest(unittest.TestCase):
         ]}
 
     def test_collects_pending_handle_once_ready(self):
-        pending = {"content": [{"text": '{"state":"pending","handle":"test"}'}]}
-        calls = []
+        started = {"content": [{"text": '{"state":"pending","handle":"test","retry_after_ms":100}'}]}
+        pending = {"content": [{"text": '{"state":"pending","handle":"test","retry_after_ms":250}'}]}
+        calls, waits = [], []
 
         def request(method, params=None, notification=False):
             if method != "tools/call":
                 return TOOLS if method == "tools/list" else {}
             calls.append(params)
-            return pending if len(calls) < 3 else self.result(self.png)
+            return started if len(calls) == 1 else pending if len(calls) < 3 else self.result(self.png)
 
-        self.assertEqual(smoke["capture"](request), len(self.png))
+        self.assertEqual(smoke["capture"](request, wait=waits.append, clock=lambda: 0.0), len(self.png))
         self.assertEqual(calls, [
             {"name": "metadesk_screenshot", "arguments": {}},
             *[{"name": "metadesk_screenshot_get", "arguments": {"handle": "test"}}] * 2,
         ])
+        # Each get waits for the host's latest retry_after_ms first.
+        self.assertEqual(waits, [0.1, 0.25])
+
+    def test_pending_past_deadline_fails(self):
+        pending = {"content": [{"text": '{"state":"pending","handle":"test","retry_after_ms":2000}'}]}
+        now, gets = [0.0], []
+
+        def request(method, params=None, notification=False):
+            if method != "tools/call":
+                return TOOLS if method == "tools/list" else {}
+            gets.append(params["name"])
+            return pending
+
+        def wait(seconds):
+            now[0] += seconds
+
+        with self.assertRaisesRegex(RuntimeError, "did not become ready"):
+            smoke["capture"](request, wait=wait, clock=lambda: now[0])
+        # 2 s, 2 s, then the last 1 s of the 5 s deadline: no spin of requests.
+        self.assertEqual(gets.count("metadesk_screenshot_get"), 3)
+        self.assertEqual(now[0], 5.0)
 
     def test_missing_tools_fail_before_capture(self):
         def request(method, params=None, notification=False):
