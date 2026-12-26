@@ -16,7 +16,7 @@ class Safety(unittest.TestCase):
     def test_publish_is_inert_without_execute(self):
         with tempfile.TemporaryDirectory(prefix='md-w9-test-') as directory:
             # PATH contains nothing: accidentally executing podman/cosign fails.
-            result = subprocess.run(['/usr/bin/python3', str(LINUX / 'publish.py'),
+            result = subprocess.run([sys.executable, str(LINUX / 'publish.py'),
                                      'localhost/md-w9-test:local', 'ghcr.io/owner/metadesk:test'],
                                     cwd=directory, env={'PATH': directory}, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -27,22 +27,22 @@ class Safety(unittest.TestCase):
             self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_unqualified_registry_is_rejected(self):
-        result = subprocess.run(['/usr/bin/python3', str(LINUX / 'publish.py'), 'image', 'metadesk:release'], capture_output=True)
+        result = subprocess.run([sys.executable, str(LINUX / 'publish.py'), 'image', 'metadesk:release'], capture_output=True)
         self.assertEqual(result.returncode, 2)
 
     def test_demo_rejects_remote_registry(self):
-        result = subprocess.run(['/usr/bin/python3', str(LINUX / 'publish.py'), 'image',
+        result = subprocess.run([sys.executable, str(LINUX / 'publish.py'), 'image',
                                  'ghcr.io/owner/metadesk:test', '--local-demo'], capture_output=True)
         self.assertEqual(result.returncode, 2)
 
     def test_execute_requires_explicit_keys(self):
-        result = subprocess.run(['/usr/bin/python3', str(LINUX / 'publish.py'), 'image',
+        result = subprocess.run([sys.executable, str(LINUX / 'publish.py'), 'image',
                                  'ghcr.io/owner/metadesk:test', '--execute'], capture_output=True)
         self.assertEqual(result.returncode, 2)
 
     def test_static_overlay_refuses_existing_output(self):
         with tempfile.TemporaryDirectory(prefix='md-w9-test-') as d:
-            result = subprocess.run(['/usr/bin/python3', str(LINUX / 'static-json.py'), d, d], capture_output=True)
+            result = subprocess.run([sys.executable, str(LINUX / 'static-json.py'), d, d], capture_output=True)
             self.assertEqual(result.returncode, 2)
 
     def test_static_overlay_drops_stale_archive_members(self):
@@ -59,7 +59,7 @@ class Safety(unittest.TestCase):
                 subprocess.run(['cc', '-c', str(c), '-o', str(lib / (name + '.o'))], check=True)
             subprocess.run(['ar', 'crs', str(lib / 'libnostr-json.a'), str(lib / 'stale.o')], check=True)
             manifest.write_text('cc -shared -o libnostr-json.so current.o')
-            subprocess.run(['/usr/bin/python3', str(LINUX / 'static-json.py'), str(source), str(root / 'overlay')], check=True, capture_output=True)
+            subprocess.run([sys.executable, str(LINUX / 'static-json.py'), str(source), str(root / 'overlay')], check=True, capture_output=True)
             contents = subprocess.check_output(['ar', 't', str(root / 'overlay/libjson/libnostr-json.a')], text=True)
             self.assertEqual([name for name in contents.splitlines() if name.endswith('.o')], ['current.o'])
 
