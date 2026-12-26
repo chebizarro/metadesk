@@ -139,7 +139,7 @@ bool file_root_refuse(char *why, const char *fmt, ...) {
 /* Operators see one line per refused root, with the check that failed. */
 static void root_disabled(HostFileDirection d, const char *id, const char *why) {
     char line[64 + 33 + FILE_ROOT_WHY_MAX];
-    snprintf(line, sizeof(line), "host[files]: %s root '%s' disabled: %s",
+    snprintf(line, sizeof(line), "host[files]: %s root '%.32s' disabled: %.255s",
              d == HOST_FILE_READ ? "read" : "write", id, why[0] ? why : "unknown reason");
     fprintf(stderr, "%s\n", line);
 #ifdef HOST_FILES_TEST
