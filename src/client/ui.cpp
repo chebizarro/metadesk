@@ -41,6 +41,9 @@ struct MdOverlay {
     bool quick_open;
     char quick_pin[65];
     char file_root[33], file_path[1025];
+    char file_source[256];          /* last prepared upload, for prefill */
+    char file_local[1025], file_save_to[1025]; /* typed local paths */
+    MdOverlayAction shortcut;       /* file shortcut, resolved against stats */
     char output[32];
     bool output_changed;
     MdQuality quality;
@@ -134,10 +137,40 @@ void md_overlay_new_frame(MdOverlay *o) {
     ImGui::NewFrame();
 }
 
+#ifdef __APPLE__
+#define MD_FILE_SHORTCUT_MOD KMOD_GUI
+#define MD_FILE_SHORTCUT_PREFIX "Cmd+Shift+"
+#else
+#define MD_FILE_SHORTCUT_MOD KMOD_CTRL
+#define MD_FILE_SHORTCUT_PREFIX "Ctrl+Shift+"
+#endif
+
+static MdOverlayAction file_shortcut(const MdOverlay *o, const SDL_Event *ev) {
+    if (!o || !o->visible || (ev->type != SDL_KEYDOWN && ev->type != SDL_KEYUP)) return MD_OVERLAY_NONE;
+    unsigned mod = ev->key.keysym.mod;
+    if (!(mod & MD_FILE_SHORTCUT_MOD) || !(mod & KMOD_SHIFT) || (mod & KMOD_ALT)) return MD_OVERLAY_NONE;
+    if (ev->key.keysym.sym == SDLK_o) return MD_OVERLAY_FILE_CHOOSE;
+    if (ev->key.keysym.sym == SDLK_s) return MD_OVERLAY_FILE_RECEIVE;
+    return MD_OVERLAY_NONE;
+}
+
+bool md_overlay_local_key(const MdOverlay *o, const void *event) {
+    const SDL_Event *ev = static_cast<const SDL_Event *>(event);
+    if (ev->type != SDL_KEYDOWN && ev->type != SDL_KEYUP) return false;
+    return ev->key.keysym.sym == SDLK_F1 || ev->key.keysym.sym == SDLK_ESCAPE ||
+        file_shortcut(o, ev) != MD_OVERLAY_NONE;
+}
+
 bool md_overlay_handle_sdl_event(MdOverlay *o, void *event) {
     if (!o || !event) return false;
 
     SDL_Event *ev = static_cast<SDL_Event *>(event);
+    bool local = md_overlay_local_key(o, ev);
+    MdOverlayAction shortcut = file_shortcut(o, ev);
+    if (shortcut != MD_OVERLAY_NONE) {
+        if (ev->type == SDL_KEYDOWN && !ev->key.repeat) o->shortcut = shortcut;
+        return true; /* not an ImGui keystroke either */
+    }
     ImGui_ImplSDL2_ProcessEvent(ev);
 
     /* F1 toggles overlay visibility */
@@ -148,8 +181,7 @@ bool md_overlay_handle_sdl_event(MdOverlay *o, void *event) {
     }
     if (ev->type == SDL_KEYDOWN && ev->key.keysym.sym == SDLK_ESCAPE && !ev->key.repeat)
         o->visible = true; /* Escape opens controls, never silently quits. */
-    return (ev->type == SDL_KEYDOWN || ev->type == SDL_KEYUP) &&
-        (ev->key.keysym.sym == SDLK_F1 || ev->key.keysym.sym == SDLK_ESCAPE);
+    return local;
 }
 
 const char *md_client_phase_label(MdClientPhase phase) {
@@ -192,6 +224,49 @@ void md_overlay_take_host(MdOverlay *o, char pin[65]) {
 void md_overlay_file_target(MdOverlay *o, char root[33], char path[1025]) {
     std::memcpy(root, o->file_root, sizeof(o->file_root));
     std::memcpy(path, o->file_path, sizeof(o->file_path));
+}
+
+void md_overlay_file_prefill(MdOverlay *o, const char *root, const char *path) {
+    if (!o) return;
+    if (root && !o->file_root[0]) std::snprintf(o->file_root, sizeof(o->file_root), "%s", root);
+    if (path && !o->file_path[0]) std::snprintf(o->file_path, sizeof(o->file_path), "%s", path);
+}
+
+void md_overlay_file_local(MdOverlay *o, char local[1025], char save_to[1025]) {
+    std::memcpy(local, o->file_local, sizeof(o->file_local));
+    std::memcpy(save_to, o->file_save_to, sizeof(o->file_save_to));
+}
+
+void md_overlay_file_local_prefill(MdOverlay *o, const char *local, const char *save_to) {
+    if (!o) return;
+    if (local && !o->file_local[0]) std::snprintf(o->file_local, sizeof(o->file_local), "%s", local);
+    if (save_to && !o->file_save_to[0])
+        std::snprintf(o->file_save_to, sizeof(o->file_save_to), "%s", save_to);
+}
+
+/* The typed-path fallback: always present, so a desktop without a portal or
+ * a failing native chooser still has a non-drag way in both directions. */
+static void render_typed_paths(MdOverlay *o, const MdOverlayStats *stats, bool target) {
+    if (stats->file_typed_hint) {
+        ImGui::PushStyleColor(ImGuiCol_Text, stats->file_chooser_unavailable ?
+            ImVec4(1.0f, 0.8f, 0.3f, 1.0f) : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + 360.0f);
+        ImGui::TextUnformatted(stats->file_typed_hint);
+        ImGui::PopTextWrapPos();
+        ImGui::PopStyleColor();
+    }
+    if (stats->file_write) {
+        ImGui::InputText("Local file", o->file_local, sizeof(o->file_local));
+        ImGui::BeginDisabled(!o->file_root[0] || !o->file_local[0]);
+        if (ImGui::Button("Send##typed")) o->action = MD_OVERLAY_FILE_SEND_LOCAL;
+        ImGui::EndDisabled();
+    }
+    if (stats->file_read) {
+        ImGui::InputText("Save to", o->file_save_to, sizeof(o->file_save_to));
+        ImGui::BeginDisabled(!target || !o->file_save_to[0]);
+        if (ImGui::Button("Receive##typed")) o->action = MD_OVERLAY_FILE_RECEIVE_LOCAL;
+        ImGui::EndDisabled();
+    }
 }
 
 void md_overlay_reset_session(MdOverlay *o) {
@@ -280,6 +355,7 @@ void md_overlay_render(MdOverlay *o, const MdOverlayStats *stats) {
     if (!stats->connected) o->visible = true;
     if (!o->visible) {
         close_quick_connect(o);
+        o->shortcut = MD_OVERLAY_NONE;
         /* Render a minimal "F1 for stats" hint in the corner */
         ImGui::SetNextWindowPos(ImVec2(10, 10));
         ImGui::SetNextWindowBgAlpha(0.3f);
@@ -401,23 +477,55 @@ void md_overlay_render(MdOverlay *o, const MdOverlayStats *stats) {
         }
     }
 #endif
+    /* A newly prepared upload names the destination unless one is typed. */
+    if (stats->file_source && std::strcmp(stats->file_source, o->file_source)) {
+        std::snprintf(o->file_source, sizeof(o->file_source), "%s", stats->file_source);
+        md_overlay_file_prefill(o, nullptr, stats->file_source);
+    } else if (!stats->file_source) {
+        o->file_source[0] = 0;
+    }
+    bool file_target = o->file_root[0] && o->file_path[0];
+    bool file_idle = stats->connected && !stats->file_busy;
+    MdOverlayAction shortcut = o->shortcut;
+    o->shortcut = MD_OVERLAY_NONE;
+    if (shortcut == MD_OVERLAY_FILE_CHOOSE && file_idle && stats->file_write)
+        o->action = MD_OVERLAY_FILE_CHOOSE;
+    else if (shortcut == MD_OVERLAY_FILE_RECEIVE && file_idle && stats->file_read && file_target)
+        o->action = MD_OVERLAY_FILE_RECEIVE;
     if (stats->connected && (stats->file_read || stats->file_write || stats->file_busy || stats->file_status)) {
-        if (stats->file_status) ImGui::TextUnformatted(stats->file_status);
+        if (stats->file_status) ImGui::TextWrapped("%s", stats->file_status);
         if (stats->file_busy) {
             ImGui::ProgressBar(stats->file_size ? (float)stats->file_done / stats->file_size : 0.0f);
             if (ImGui::Button("Cancel file transfer")) o->action = MD_OVERLAY_FILE_CANCEL;
         } else if (ImGui::CollapsingHeader("Files", ImGuiTreeNodeFlags_DefaultOpen)) {
             ImGui::InputText("Root ID", o->file_root, sizeof(o->file_root));
             ImGui::InputText("Relative path", o->file_path, sizeof(o->file_path));
-            bool target = o->file_root[0] && o->file_path[0];
-            if (stats->file_read && target && ImGui::Button("Receive file…"))
-                o->action = MD_OVERLAY_FILE_RECEIVE;
+            if (stats->file_chooser_unavailable) {
+                render_typed_paths(o, stats, file_target);
+                ImGui::Separator();
+            }
+            if (stats->file_read) {
+                ImGui::BeginDisabled(!file_target);
+                if (ImGui::Button("Receive file…")) o->action = MD_OVERLAY_FILE_RECEIVE;
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                ImGui::TextDisabled(MD_FILE_SHORTCUT_PREFIX "S");
+            }
             if (stats->file_write) {
+                if (ImGui::Button("Send file…")) o->action = MD_OVERLAY_FILE_CHOOSE;
+                ImGui::SameLine();
+                ImGui::TextDisabled(MD_FILE_SHORTCUT_PREFIX "O");
                 if (stats->file_source) {
                     ImGui::TextWrapped("%s (%llu bytes)", stats->file_source,
                                        (unsigned long long)stats->file_size);
-                    if (target && ImGui::Button("Send file")) o->action = MD_OVERLAY_FILE_SEND;
-                } else ImGui::TextUnformatted("Drop a local file here to prepare an upload.");
+                    ImGui::BeginDisabled(!file_target);
+                    if (ImGui::Button("Send")) o->action = MD_OVERLAY_FILE_SEND;
+                    ImGui::EndDisabled();
+                } else ImGui::TextUnformatted("Or drop a local file on the window.");
+            }
+            if (!stats->file_chooser_unavailable) {
+                ImGui::Separator();
+                render_typed_paths(o, stats, file_target);
             }
         }
     }

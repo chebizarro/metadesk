@@ -165,6 +165,8 @@ uint32_t md_mcp_server_caller_caps(MdMcpServer *server);
 uint32_t md_mcp_server_caller_features(MdMcpServer *server);
 MdMcpContext *md_mcp_server_context(MdMcpServer *server);
 bool md_mcp_server_has_contextual(const MdMcpServer *server);
+/* Registered tools, before any per-caller visibility filtering. */
+int md_mcp_server_tool_count(const MdMcpServer *server);
 uint64_t md_mcp_server_visible_tools(const MdMcpServer *server, const MdMcpCaller *caller);
 int md_mcp_server_handle_caller(MdMcpServer *server, const char *json, size_t len,
                                 MdMcpWriteFn sink, void *sink_ud,

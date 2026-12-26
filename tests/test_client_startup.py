@@ -5,6 +5,9 @@
 2. GUI mode with only a headless SDL driver fails closed (exit 1) before it
    connects; it never degrades to an invisible window or decode-only.
 3. Direct TCP without a host identity is refused before opening a socket.
+4. --send-file / --receive-file usage errors and local refusals exit with
+   their documented codes before connecting, and a scripted transfer stopped
+   before its session starts exits 7, not 0.
 
 Every wait reads the client's pipe; deadlines only bound failure.
 """
@@ -36,7 +39,7 @@ class PendingSessionPeer(Peer):
             self.server.request_published.set()
 
 
-def pending_shutdown(client, env):
+def pending_shutdown(client, env, extra=(), code=0, diagnostic=None):
     relay = Relay()
     relay.RequestHandlerClass = PendingSessionPeer
     relay.request_published = threading.Event()
@@ -44,17 +47,19 @@ def pending_shutdown(client, env):
     thread.start()
     process = subprocess.Popen([client, "--host", "127.0.0.1", "--npub", HOST_NPUB,
                                 "--relay", f"ws://127.0.0.1:{relay.server_address[1]}",
-                                "--timeout", "180000", "--no-display"],
+                                "--timeout", "180000", "--no-display", *extra],
                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         assert relay.request_published.wait(20), "pending request never published"
         start = time.monotonic()
         process.terminate()
         out, err = process.communicate(timeout=5)
-        assert process.returncode == 0, (process.returncode, out, err)
+        assert process.returncode == code, (process.returncode, out, err)
         assert "client: done. decoded 0 frames" in out, (out, err)
+        assert diagnostic is None or diagnostic in err, (out, err)
         assert time.monotonic() - start < 5
-        print("PASS: SIGTERM during pending session exits 0 with decode summary in <5s")
+        mode = f" with {extra[0]}" if extra else ""
+        print(f"PASS: SIGTERM during pending session{mode} exits {code} in <5s")
     finally:
         if process.poll() is None:
             process.kill()
@@ -62,6 +67,45 @@ def pending_shutdown(client, env):
         relay.shutdown()
         relay.server_close()
         thread.join()
+
+
+def file_transfer_cli(client, env, home, listener, port):
+    """--send-file / --receive-file usage errors and local refusals exit with
+    their documented codes before any connection; nothing is overwritten."""
+    existing = os.path.join(home, "existing.bin")
+    with open(existing, "wb") as f:
+        f.write(b"keep")
+    fresh = os.path.join(home, "fresh.bin")
+    base = [client, "--host", "127.0.0.1", "--port", port, "--npub", HOST_NPUB, "--timeout", "5000"]
+    for args, code, diagnostic in (
+        (["--send-file", existing], 1, "--send-file LOCAL and --to ROOT_ID[/NAME] go together"),
+        (["--to", "drop"], 1, "--send-file LOCAL and --to ROOT_ID[/NAME] go together"),
+        (["--send-file", existing, "--to", "drop", "--receive-file", "export/a", "--save-as", fresh], 1,
+         "not both"),
+        (["--receive-file", "export", "--save-as", fresh], 1, "needs ROOT_ID/PATH"),
+        (["--receive-file", "export/a.bin"], 1, "--receive-file ROOT_ID/PATH and --save-as LOCAL go together"),
+        (["--send-file", existing, "--send-file", existing, "--to", "drop"], 1, "unknown or incomplete option"),
+        (["--receive-file", "export/a.bin", "--save-as", existing], 3,
+         '"existing.bin" already exists. metadesk never overwrites files'),
+        (["--send-file", home, "--to", "drop"], 6, "at most 64 MiB"),
+        (["--send-file", os.path.join(home, "missing.bin"), "--to", "drop"], 6, "at most 64 MiB"),
+    ):
+        r = subprocess.run(base + args, env=env, capture_output=True, text=True, timeout=10)
+        assert r.returncode == code and diagnostic in r.stderr, (args, r.returncode, r.stdout, r.stderr)
+        assert "signer ready" not in r.stdout and "connecting" not in r.stdout, r
+        if code == 3:
+            assert '"existing (1).bin"' in r.stderr, r.stderr
+        try:
+            listener.accept()[0].close()
+            raise AssertionError(f"file CLI connected despite {args}")
+        except BlockingIOError:
+            pass
+    with open(existing, "rb") as f:
+        assert f.read() == b"keep"
+    assert not os.path.exists(fresh)
+    print("PASS: file CLI usage errors (1), existing --save-as (3) and unreadable upload (6) "
+          "exit before connecting")
+    return fresh
 
 
 def main():
@@ -128,7 +172,11 @@ def main():
             assert result.returncode == 1 and "secret keys are not valid host" in result.stderr, result
             assert not result.stdout and secret not in result.stderr and "NIP-05" not in result.stderr, result
         print("PASS: secret-like host arguments refused without echo or lookup")
+        fresh = file_transfer_cli(client, env, home, listener, port)
         pending_shutdown(client, env)
+        pending_shutdown(client, env, ("--receive-file", "export/a.bin", "--save-as", fresh), 7,
+                         "stopped before the session started (exit 7)")
+        assert not os.path.exists(fresh)
 
 
 if __name__ == "__main__":

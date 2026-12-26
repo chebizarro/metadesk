@@ -36,6 +36,8 @@ def main():
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         ap.error('this profile is native arm64 macOS only; x86_64/universal2 is follow-up work')
     out = a.output.resolve()
+    # The app build hands OUTPUT's nostrc to Meson, which refuses include
+    # directories inside its own source tree.
     if not a.output.is_absolute() or out.exists() or out.is_relative_to(REPO):
         ap.error('OUTPUT must be new, absolute and outside the source tree')
     out.mkdir(parents=True)

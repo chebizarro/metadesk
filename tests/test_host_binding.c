@@ -7,6 +7,7 @@
 #define md_input_mouse_move test_move
 #define md_nostr_send_session_reply test_publish
 #define md_agent_create test_create_agent
+#define md_input_create test_input_create
 #define md_capture_create test_capture_create
 #define md_encoder_set_quality test_set_quality
 #define md_cond_timedwait_until test_control_wait
@@ -24,11 +25,13 @@
 #endif
 #undef md_nostr_send_session_reply
 #undef md_agent_create
+#undef md_input_create
 #undef md_capture_create
 #undef md_encoder_set_quality
 #undef md_cond_timedwait_until
 #undef md_stream_send_progress
 #include "md_test.h"
+#include <openssl/evp.h>
 #include "md_mcp_fixture.h"
 #include "decode.h"
 /* nostr.h's prototype was renamed by the macro above; restore the real one. */
@@ -55,6 +58,12 @@ int test_send_progress(MdStream *stream, uint8_t type, uint32_t seq, const uint8
 }
 
 MdAgent *md_agent_create(const MdAgentConfig *cfg);
+MdInput *md_input_create(const MdInputConfig *cfg);
+static unsigned input_creates;
+MdInput *test_input_create(const MdInputConfig *cfg) {
+    input_creates++;
+    return md_input_create(cfg);
+}
 static bool fail_quality, stop_control_wait;
 int md_cond_timedwait_until(pthread_cond_t *,pthread_mutex_t *,uint64_t);
 int test_control_wait(pthread_cond_t *cv,pthread_mutex_t *mu,uint64_t deadline) {
@@ -161,7 +170,23 @@ static int mcp_fixture_tree(MdA11yCtx *ctx, MdA11yNode **out) {
     return 0;
 }
 
+/* Injected failing accessibility backend: a context whose desktop
+ * connection failed (no AX grant, AT-SPI registry or UIA). */
+static bool a11y_unavailable;
+static unsigned a11y_open_attempts;
+
 MdA11yCtx *test_host_a11y_create(void) {
+    if (a11y_unavailable) {
+        static const MdA11yBackend failed = {0};
+        MdA11yCtx *ctx = calloc(1, sizeof(*ctx));
+        MD_CHECK(ctx);
+        ctx->vtable = &failed;
+        MD_CHECK(pthread_mutex_init(&ctx->snapshot_mu, NULL) == 0);
+        MD_CHECK(pthread_mutex_init(&ctx->change_mu, NULL) == 0);
+        MD_CHECK(pthread_cond_init(&ctx->change_cv, NULL) == 0);
+        a11y_open_attempts++;
+        return ctx;
+    }
     if (!mcp_capture_failure_test && !cohost_fixture) return md_a11y_create();
     static const MdA11yBackend backend = { .get_tree = mcp_fixture_tree };
     MdA11yCtx *ctx = calloc(1, sizeof(*ctx));
@@ -183,7 +208,13 @@ static int mcp_fixture_response(const char *json, size_t len, void *userdata) {
     return 0;
 }
 
+static bool mcp_no_a11y_test;
+static unsigned mcp_no_a11y_runs;
+static HostServices *mcp_no_a11y_services;
+static int mcp_no_a11y_surface(MdMcpBridge *bridge);
+
 int test_host_mcp_run(MdMcpBridge *bridge) {
+    if (mcp_no_a11y_test) return mcp_no_a11y_surface(bridge);
     if (!mcp_capture_failure_test) return md_mcp_bridge_run_supervised(bridge);
     MdMcpServer *server = md_mcp_bridge_get_server(bridge);
     bool read_ok = false;
@@ -1080,8 +1111,14 @@ static void test_expiry_and_strict_json(void) {
 /* Real private-relay policy -> negotiated token -> production stream gates.
  * Desktop boundaries above are instrumented; no GUI backend is started. */
 static cJSON *deny_call(const char *, const char *, const char *, int, const char *);
+#ifndef _WIN32
+static void test_cli_feature_grants(const char *socket, MdNostr *n, MdHostAccess *access,
+                                    const char *client);
+static void test_cli_feature_locked(const char *socket, MdNostr *n, const char *client);
+#endif
 
-static void test_relay_grant(const char *url, uint32_t expected, const char *manager_socket) {
+static void test_relay_grant(const char *url, uint32_t expected, const char *manager_socket,
+                             bool locked) {
     const char *urls[] = {url};
     MdNostrConfig cfg = {
         .sk_hex = "0000000000000000000000000000000000000000000000000000000000000001",
@@ -1100,6 +1137,21 @@ static void test_relay_grant(const char *url, uint32_t expected, const char *man
     size_t count = 0;
     MD_CHECK(md_nostr_allowlist_snapshot(n, &entries, &count) == 0);
     MdManagementIpc *ipc = NULL;
+#ifndef _WIN32
+    if (manager_socket && locked) {
+        /* A newer writer's feature vocabulary: readable, never rewritable here. */
+        MD_CHECK(count == 1 && !strcmp(entries[0].pubkey_hex, client) && entries[0].feature_locked);
+        MD_CHECK(md_nostr_granted_capabilities(n, client, UINT32_MAX) == expected);
+        free(entries);
+        ipc = md_management_start(&access, n, NULL, manager_socket, MD_HOST_ACCESS_CAPS, NULL, NULL);
+        MD_CHECK(ipc);
+        test_cli_feature_locked(manager_socket, n, client);
+        md_management_stop(ipc);
+        md_nostr_destroy(n);
+        md_host_access_destroy(&access);
+        return;
+    }
+#endif
     if (manager_socket) {
         /* Exactly the same legacy membership and base grant as the preceding
          * fixture, plus a separate private feature record. The base lookup
@@ -1200,6 +1252,9 @@ static void test_relay_grant(const char *url, uint32_t expected, const char *man
         MD_CHECK(md_nostr_granted_capabilities(n, client, UINT32_MAX) == MD_CAP_VIDEO);
         MdHostGrantUpdate ended = md_host_access_grant_update(&access, req.request_id);
         MD_CHECK(ended.send_end && !ended.grants.granted && !ended.grants.features);
+#ifndef _WIN32
+        test_cli_feature_grants(manager_socket, n, &access, client);
+#endif
         md_management_stop(ipc);
     }
     md_nostr_destroy(n);
@@ -1559,6 +1614,136 @@ static cJSON *deny_call(const char *socket, const char *method, const char *peer
     }
     return reply;
 }
+
+#ifndef _WIN32
+/* Run the headless `access *-features` path in-process; returns its stdout. */
+static char *grants_cli(const char *socket, MdGrantsOp op, const char *peer, uint32_t features,
+                        bool confirm, int *rc) {
+    char name[] = "/tmp/md-grants-cli-XXXXXX";
+    int fd = mkstemp(name);
+    MD_CHECK(fd >= 0 && !unlink(name));
+    fflush(stdout);
+    int saved = dup(STDOUT_FILENO);
+    MD_CHECK(saved >= 0 && dup2(fd, STDOUT_FILENO) == STDOUT_FILENO);
+    *rc = md_management_grants_cli(socket, op, peer, features, confirm);
+    fflush(stdout);
+    MD_CHECK(dup2(saved, STDOUT_FILENO) == STDOUT_FILENO);
+    close(saved);
+    char *text = calloc(1, 4096);
+    MD_CHECK(text && lseek(fd, 0, SEEK_SET) == 0);
+    MD_CHECK(read(fd, text, 4095) >= 0);
+    close(fd);
+    return text;
+}
+
+static void expect_grants(const char *socket, MdGrantsOp op, const char *peer, uint32_t features,
+                          bool confirm, int rc, const char *row) {
+    int got = -1;
+    char *text = grants_cli(socket, op, peer, features, confirm, &got);
+    if (got != rc || strcmp(text, row ? row : ""))
+        fprintf(stderr, "grants op %d: rc %d (want %d), stdout '%s' (want '%s')\n",
+                (int)op, got, rc, text, row ? row : "");
+    MD_CHECK(got == rc && !strcmp(text, row ? row : ""));
+    free(text);
+}
+
+static uint32_t stored_features(MdNostr *n, const char *client, uint64_t *version) {
+    MdAllowlistEntry *entries = NULL;
+    size_t count = 0;
+    MD_CHECK(!md_nostr_allowlist_snapshot_version(n, &entries, &count, version));
+    uint32_t features = UINT32_MAX;
+    for (size_t i = 0; i < count; ++i)
+        if (!strcmp(entries[i].pubkey_hex, client)) features = entries[i].features;
+    free(entries);
+    return features;
+}
+
+/* A raw Manager access.set with the full vocabulary and an explicit mask. */
+static const char *raw_feature_set(const char *socket, const char *peer, uint32_t features) {
+    cJSON *policy = deny_call(socket, "access.list", NULL, -1, NULL);
+    cJSON *cmd = cJSON_CreateObject();
+    cJSON_AddNumberToObject(cmd, "v", 1);
+    cJSON_AddStringToObject(cmd, "method", "access.set");
+    cJSON_AddItemToObject(cmd, "generation", cJSON_Duplicate(cJSON_GetObjectItemCaseSensitive(policy, "generation"), true));
+    cJSON_AddItemToObject(cmd, "revision", cJSON_Duplicate(cJSON_GetObjectItemCaseSensitive(policy, "revision"), true));
+    cJSON_AddItemToObject(cmd, "policy_version", cJSON_Duplicate(cJSON_GetObjectItemCaseSensitive(policy, "policy_version"), true));
+    cJSON_AddStringToObject(cmd, "peer", peer);
+    cJSON_AddNumberToObject(cmd, "caps", MD_CAP_VIDEO);
+    cJSON_AddNumberToObject(cmd, "features", features);
+    MD_CHECK(!md_features_write(cmd, MD_FEATURE_ALL));
+    cJSON_Delete(policy);
+    cJSON *reply = md_management_call(socket, cmd);
+    cJSON_Delete(cmd);
+    MD_CHECK(reply);
+    static char error[64];
+    const char *e = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(reply, "error"));
+    snprintf(error, sizeof(error), "%s", e ? e : "");
+    cJSON_Delete(reply);
+    return error;
+}
+
+/* md-lyku: Manager-less feature grants through access.list/access.set on a
+ * real private relay. Screenshot is granted but no longer policy-enabled. */
+static void test_cli_feature_grants(const char *socket, MdNostr *n, MdHostAccess *access,
+                                    const char *client) {
+    char row[256];
+    uint64_t version = 0, before = 0;
+    md_host_access_set_features(access, MD_FEATURE_FILES_READ | MD_FEATURE_SHELL);
+    MD_CHECK(stored_features(n, client, &before) == MD_FEATURE_SCREENSHOT);
+#define ROW(features) (snprintf(row, sizeof(row), "%s\tvideo\tfeatures_v1:%s\tenabled:files-read,shell\n", \
+                                client, features), row)
+    expect_grants(socket, MD_GRANTS_SHOW, client, 0, false, 0, ROW("screenshot"));
+    /* Subset refusal: neither the CLI nor a raw Manager edit adds a disabled feature. */
+    expect_grants(socket, MD_GRANTS_GRANT, client, MD_FEATURE_AUDIO_LIVE, false, 1, NULL);
+    MD_CHECK(!strcmp(raw_feature_set(socket, client, MD_FEATURE_SCREENSHOT | MD_FEATURE_AUDIO_LIVE),
+                     "feature_not_enabled"));
+    /* Shell needs the explicit acknowledgement; refusal publishes nothing. */
+    expect_grants(socket, MD_GRANTS_GRANT, client, MD_FEATURE_SHELL, false, 2, NULL);
+    MD_CHECK(stored_features(n, client, &version) == MD_FEATURE_SCREENSHOT && version == before);
+    /* Positive OK -> exact policy, retained screenshot preserved. */
+    expect_grants(socket, MD_GRANTS_GRANT, client, MD_FEATURE_FILES_READ, false, 0,
+                  ROW("screenshot,files-read"));
+    MD_CHECK(stored_features(n, client, &version) == (MD_FEATURE_SCREENSHOT | MD_FEATURE_FILES_READ) &&
+             version > before);
+    MD_CHECK(md_nostr_granted_capabilities(n, client, UINT32_MAX) == MD_CAP_VIDEO);
+    /* A no-op edit does not publish. */
+    before = version;
+    expect_grants(socket, MD_GRANTS_GRANT, client, MD_FEATURE_FILES_READ, false, 0,
+                  ROW("screenshot,files-read"));
+    MD_CHECK(stored_features(n, client, &version) && version == before);
+    expect_grants(socket, MD_GRANTS_REVOKE, client, MD_FEATURE_SCREENSHOT, false, 0, ROW("files-read"));
+    /* Once dropped, a feature outside the policy cannot come back. */
+    expect_grants(socket, MD_GRANTS_GRANT, client, MD_FEATURE_SCREENSHOT, false, 1, NULL);
+    MD_CHECK(!strcmp(raw_feature_set(socket, client, MD_FEATURE_FILES_READ | MD_FEATURE_SCREENSHOT),
+                     "feature_not_enabled"));
+    expect_grants(socket, MD_GRANTS_SET, client, MD_FEATURE_FILES_READ | MD_FEATURE_SHELL, true, 0,
+                  ROW("files-read,shell"));
+    /* Already granted: replacing the set without adding shell needs no flag. */
+    expect_grants(socket, MD_GRANTS_SET, client, MD_FEATURE_SHELL, false, 0, ROW("shell"));
+    expect_grants(socket, MD_GRANTS_SET, client, 0, false, 0, ROW("none"));
+    MD_CHECK(stored_features(n, client, &version) == 0);
+    MD_CHECK(md_nostr_granted_capabilities(n, client, UINT32_MAX) == MD_CAP_VIDEO);
+    /* Only existing principals; malformed peers are usage errors. */
+    expect_grants(socket, MD_GRANTS_GRANT,
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        MD_FEATURE_FILES_READ, false, 1, NULL);
+    expect_grants(socket, MD_GRANTS_SHOW, "C6047F", 0, false, 2, NULL);
+#undef ROW
+}
+
+static void test_cli_feature_locked(const char *socket, MdNostr *n, const char *client) {
+    uint64_t before = 0, after = 0;
+    MD_CHECK(stored_features(n, client, &before) == 0);
+    expect_grants(socket, MD_GRANTS_SHOW, client, 0, false, 1, NULL);
+    expect_grants(socket, MD_GRANTS_GRANT, client, MD_FEATURE_SCREENSHOT, false, 1, NULL);
+    expect_grants(socket, MD_GRANTS_SET, client, 0, false, 1, NULL);
+    /* The host refuses the same edit even from a client that skips the check. */
+    MD_CHECK(!strcmp(raw_feature_set(socket, client, MD_FEATURE_SCREENSHOT),
+                     "feature_vocabulary_required"));
+    stored_features(n, client, &after);
+    MD_CHECK(after == before);
+}
+#endif
 
 static void check_deny(const cJSON *reply, const char *peer, bool unreadable) {
     const cJSON *rows = cJSON_GetObjectItemCaseSensitive(reply,"locally_denied");
@@ -3286,6 +3471,124 @@ static void files_stdio_stop(FILE *in, FILE *out, HostServices *s, MdHostAccess 
     MD_CHECK(lstat(path, &st) && errno == ENOENT);
 }
 
+/* Repeat a files call while it is pending, behind the service barrier for its
+ * handle, exactly as an agent polls. Returns the settled reply. */
+static cJSON *files_settled(FILE *in, FILE *out, HostServices *s, const char *tool, const char *args,
+                            HostFileDirection d, const char *handle) {
+    for (int i = 0; i < 8; ++i) {
+        cJSON *meta = files_stdio_call(in, out, tool, args);
+        cJSON *state = cJSON_GetObjectItem(meta, "state");
+        if (!cJSON_IsString(state) || strcmp(state->valuestring, "pending")) return meta;
+        cJSON_Delete(meta);
+        host_files_test_wait(host_services_files(s), NULL, d, handle);
+    }
+    MD_CHECK(!"files call never settled");
+    return cJSON_CreateObject();
+}
+
+static void sha256_hex(const uint8_t *data, size_t length, char out[65]) {
+    uint8_t digest[32];
+    unsigned n = 0;
+    MD_CHECK(EVP_Digest(data, length, digest, &n, EVP_sha256(), NULL) == 1 && n == 32);
+    for (size_t i = 0; i < 32; ++i) snprintf(out + 2 * i, 3, "%02x", digest[i]);
+}
+
+static const char *meta_string(const cJSON *meta, const char *key) {
+    const cJSON *v = cJSON_GetObjectItem(meta, key);
+    return cJSON_IsString(v) ? v->valuestring : "";
+}
+
+/* The agent workflow documented in docs/AGENT_API.md: list roots in both
+ * directions, stat, open_read, chunked read to eof with the receipt checked
+ * against the bytes, finish_read; then open_write, chunked write, commit
+ * with its receipt, and the published file. */
+static void files_agent_workflow(FILE *in, FILE *out, HostServices *s) {
+    static const uint8_t fixture[] = {0, 1, 255};
+    char fixture_sha[65], args[160], handle[33];
+    sha256_hex(fixture, sizeof(fixture), fixture_sha);
+    cJSON *meta = files_stdio_call(in, out, "list_roots", "{\"direction\":\"write\"}");
+    MD_CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(meta, "roots")) == 1 &&
+             !strcmp(cJSON_GetArrayItem(cJSON_GetObjectItem(meta, "roots"), 0)->valuestring, "drop"));
+    cJSON_Delete(meta);
+
+    meta = files_stdio_call(in, out, "stat", "{\"root\":\"export\",\"path\":\"fixture\"}");
+    snprintf(handle, sizeof(handle), "%s", meta_string(meta, "handle"));
+    cJSON_Delete(meta);
+    snprintf(args, sizeof(args), "{\"handle\":\"%s\"}", handle);
+    meta = files_settled(in, out, s, "read_status", args, HOST_FILE_READ, handle);
+    MD_CHECK(!strcmp(meta_string(meta, "state"), "complete") &&
+             cJSON_GetObjectItem(meta, "size")->valuedouble == sizeof(fixture));
+    cJSON_Delete(meta);
+
+    meta = files_stdio_call(in, out, "open_read", "{\"root\":\"export\",\"path\":\"fixture\"}");
+    snprintf(handle, sizeof(handle), "%s", meta_string(meta, "handle"));
+    MD_CHECK(strlen(handle) == 32 && !strcmp(meta_string(meta, "state"), "pending"));
+    cJSON_Delete(meta);
+    snprintf(args, sizeof(args), "{\"handle\":\"%s\"}", handle);
+    meta = files_settled(in, out, s, "read_status", args, HOST_FILE_READ, handle);
+    MD_CHECK(!strcmp(meta_string(meta, "state"), "open") &&
+             cJSON_GetObjectItem(meta, "size")->valuedouble == sizeof(fixture));
+    cJSON_Delete(meta);
+    uint8_t got[8];
+    size_t have = 0;
+    uint64_t offset = 0;
+    bool eof = false;
+    char receipt[65] = "";
+    for (int chunk = 0; !eof && chunk < 4; ++chunk) { /* two bytes at a time */
+        snprintf(args, sizeof(args), "{\"handle\":\"%s\",\"offset\":%llu,\"max_bytes\":2}",
+                 handle, (unsigned long long)offset);
+        meta = files_settled(in, out, s, "read", args, HOST_FILE_READ, handle);
+        uint8_t decoded[8];
+        const char *data = meta_string(meta, "data");
+        int n = EVP_DecodeBlock(decoded, (const uint8_t *)data, (int)strlen(data));
+        n -= (int)(strlen(data) >= 2 && data[strlen(data) - 1] == '=') +
+             (int)(strlen(data) >= 2 && data[strlen(data) - 2] == '=');
+        MD_CHECK(n > 0 && have + (size_t)n <= sizeof(got) && !strcmp(meta_string(meta, "state"), "open") &&
+                 cJSON_GetObjectItem(meta, "offset")->valuedouble == (double)offset);
+        if (n > 0 && have + (size_t)n <= sizeof(got)) memcpy(got + have, decoded, (size_t)n);
+        have += n > 0 ? (size_t)n : 0;
+        offset = (uint64_t)cJSON_GetObjectItem(meta, "next_offset")->valuedouble;
+        eof = cJSON_IsTrue(cJSON_GetObjectItem(meta, "eof"));
+        if (eof) snprintf(receipt, sizeof(receipt), "%s", meta_string(meta, "sha256"));
+        cJSON_Delete(meta);
+    }
+    MD_CHECK(eof && have == sizeof(fixture) && !memcmp(got, fixture, sizeof(fixture)) &&
+             offset == sizeof(fixture) && !strcmp(receipt, fixture_sha));
+    snprintf(args, sizeof(args), "{\"handle\":\"%s\"}", handle);
+    meta = files_settled(in, out, s, "finish_read", args, HOST_FILE_READ, handle);
+    MD_CHECK(strcmp(meta_string(meta, "state"), "failed"));
+    cJSON_Delete(meta);
+
+    meta = files_stdio_call(in, out, "open_write",
+                            "{\"root\":\"drop\",\"path\":\"agent-upload.bin\",\"size\":3}");
+    snprintf(handle, sizeof(handle), "%s", meta_string(meta, "handle"));
+    MD_CHECK(strlen(handle) == 32);
+    cJSON_Delete(meta);
+    snprintf(args, sizeof(args), "{\"handle\":\"%s\"}", handle);
+    meta = files_settled(in, out, s, "write_status", args, HOST_FILE_WRITE, handle);
+    MD_CHECK(!strcmp(meta_string(meta, "state"), "open"));
+    cJSON_Delete(meta);
+    static const char *const chunks[] = {"AAE=", "/w=="}; /* {0,1} then {255} */
+    for (size_t i = 0; i < 2; ++i) {
+        snprintf(args, sizeof(args), "{\"handle\":\"%s\",\"offset\":%zu,\"data\":\"%s\"}",
+                 handle, i * 2, chunks[i]);
+        meta = files_settled(in, out, s, "write", args, HOST_FILE_WRITE, handle);
+        MD_CHECK(cJSON_GetObjectItem(meta, "next_offset")->valuedouble == (i ? 3 : 2));
+        cJSON_Delete(meta);
+    }
+    snprintf(args, sizeof(args), "{\"handle\":\"%s\"}", handle);
+    meta = files_settled(in, out, s, "commit_write", args, HOST_FILE_WRITE, handle);
+    MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItem(meta, "published")) &&
+             !strcmp(meta_string(meta, "sha256"), fixture_sha));
+    cJSON_Delete(meta);
+    char published[MD_POLICY_PATH_MAX + 32];
+    snprintf(published, sizeof(published), "%s/agent-upload.bin", s->policy->write_roots[0].path);
+    int fd = open(published, O_RDONLY);
+    uint8_t data[4];
+    MD_CHECK(fd >= 0 && read(fd, data, sizeof(data)) == sizeof(fixture) &&
+             !memcmp(data, fixture, sizeof(fixture)) && !close(fd) && !unlink(published));
+}
+
 static void test_files_stdio(HostServices *s) {
     uint32_t bits = s->policy->enabled;
     const MdMcpHostProviders providers = {.ready = host_mcp_ready, .revoke = host_mcp_revoke,
@@ -3391,6 +3694,8 @@ static void test_files_stdio(HostServices *s) {
     const uint8_t expected[] = {0,1,255};
     MD_CHECK(fd >= 0 && read(fd,data,sizeof(data)) == sizeof(data) &&
              !memcmp(data,expected,sizeof(data)) && !close(fd) && !unlink(published));
+    files_agent_workflow(in, out, s);
+    MD_CHECK(status_op_count(&access, "files-read") == 0 && status_op_count(&access, "files-write") == 0);
     files_stdio_malformed(in, out, s);
     /* Cancelled and failed handles above are all retired. */
     MD_CHECK(status_op_count(&access, "files-read") == 0 && status_op_count(&access, "files-write") == 0);
@@ -3583,6 +3888,213 @@ static void test_file_stream_malformed(Pair p, HostCtx *ctx, const MdCapabilityP
     MD_CHECK(roots_unchanged(policy, read_before, write_before, "viewer cancel"));
     free(read_before);
     free(write_before);
+}
+
+static int no_a11y_save(const char *wire, size_t len, void *data) {
+    *(cJSON **)data = cJSON_ParseWithLength(wire, len);
+    return 0;
+}
+
+static int no_a11y_discard(const char *wire, size_t len, void *data) {
+    (void)wire; (void)len; (void)data;
+    return 0;
+}
+
+/* One local stdio caller's request through the host-built server. */
+static cJSON *no_a11y_rpc(MdMcpServer *server, const char *method, const char *params) {
+    char req[512];
+    snprintf(req, sizeof(req), "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"%s\",\"params\":%s}",
+             method, params);
+    const MdMcpCaller caller = { .provenance = MD_MCP_STDIO, .caps = MD_CAP_AGENT, .connection = 1 };
+    MdMcpReply queued = {0};
+    cJSON *response = NULL;
+    MD_CHECK(!md_mcp_server_handle_caller(server, req, strlen(req), no_a11y_save, &response,
+                                          caller, &queued));
+    if (queued.prefix) {
+        char *wire = md_mcp_reply_render(&queued, NULL);
+        response = cJSON_Parse(wire);
+        free(wire);
+    }
+    md_mcp_reply_clear(&queued);
+    MD_CHECK(response);
+    return response;
+}
+
+/* Tool call result metadata (first text block), or NULL on a protocol error. */
+static cJSON *no_a11y_call(MdMcpServer *server, const char *tool, const char *args, cJSON **response) {
+    char params[400];
+    snprintf(params, sizeof(params), "{\"name\":\"%s\",\"arguments\":%s}", tool, args);
+    *response = no_a11y_rpc(server, "tools/call", params);
+    cJSON *content = cJSON_GetObjectItem(cJSON_GetObjectItem(*response, "result"), "content");
+    return cJSON_Parse(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(content, 0), "text")));
+}
+
+static const char *const no_a11y_tools[] = {
+#ifdef MD_HAVE_SCREENSHOT
+    "metadesk_screenshot", "metadesk_screenshot_get",
+#endif
+    "metadesk_files_list_roots", "metadesk_files_stat", "metadesk_files_open_read",
+    "metadesk_files_read_status", "metadesk_files_read", "metadesk_files_finish_read",
+    "metadesk_files_cancel_read",
+#ifdef MD_HAVE_SCREENSHOT
+    "metadesk_capability_cancel",
+#endif
+};
+
+static int mcp_no_a11y_surface(MdMcpBridge *bridge) {
+    mcp_no_a11y_runs++;
+    MdMcpServer *server = md_mcp_bridge_get_server(bridge);
+    MD_CHECK(md_mcp_server_set_write_fn(server, no_a11y_discard, NULL) == 0);
+    md_test_mcp_handshake(server);
+    MD_CHECK(md_mcp_server_is_initialized(server));
+    MD_CHECK(md_mcp_server_set_write_fn(server, NULL, NULL) == 0);
+
+    /* Exactly the enabled feature tools; no accessibility read/action tool. */
+    cJSON *response = no_a11y_rpc(server, "tools/list", "{}");
+    cJSON *tools = cJSON_GetObjectItem(cJSON_GetObjectItem(response, "result"), "tools");
+    size_t expected = sizeof(no_a11y_tools) / sizeof(*no_a11y_tools);
+    MD_CHECK(cJSON_GetArraySize(tools) == (int)expected);
+    for (size_t i = 0; i < expected && i < (size_t)cJSON_GetArraySize(tools); ++i)
+        MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(tools, (int)i),
+                                                                  "name")), no_a11y_tools[i]));
+    cJSON_Delete(response);
+    const char *absent[] = { "metadesk_windows", "metadesk_find", "metadesk_click" };
+    for (size_t i = 0; i < sizeof(absent) / sizeof(*absent); ++i) {
+        cJSON *meta = no_a11y_call(server, absent[i], "{}", &response);
+        MD_CHECK(!meta && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(
+            cJSON_GetObjectItem(response, "error"), "message")), "Unknown tool"));
+        cJSON_Delete(response);
+    }
+    response = no_a11y_rpc(server, "resources/list", "{}");
+    cJSON *resources = cJSON_GetObjectItem(cJSON_GetObjectItem(response, "result"), "resources");
+    MD_CHECK(cJSON_GetArraySize(resources) == 1 &&
+             !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(resources, 0), "uri")),
+                     MD_MCP_URI_SESSION_INFO));
+    cJSON_Delete(response);
+
+    /* Files: exact-path stat through the files service. */
+    cJSON *meta = no_a11y_call(server, "metadesk_files_list_roots", "{\"direction\":\"read\"}", &response);
+    MD_CHECK(meta && !strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(cJSON_GetObjectItem(meta, "roots"), 0)),
+                             "export"));
+    cJSON_Delete(meta);
+    cJSON_Delete(response);
+    meta = no_a11y_call(server, "metadesk_files_stat", "{\"root\":\"export\",\"path\":\"fixture\"}", &response);
+    const char *handle = cJSON_GetStringValue(cJSON_GetObjectItem(meta, "handle"));
+    MD_CHECK(handle);
+    char args[96];
+    snprintf(args, sizeof(args), "{\"handle\":\"%s\"}", handle ? handle : "");
+    if (handle)
+        host_files_test_wait(host_services_files(mcp_no_a11y_services), NULL, HOST_FILE_READ, handle);
+    cJSON_Delete(meta);
+    cJSON_Delete(response);
+    meta = no_a11y_call(server, "metadesk_files_read_status", args, &response);
+    MD_CHECK(meta && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(meta, "state")), "complete") &&
+             cJSON_GetNumberValue(cJSON_GetObjectItem(meta, "size")) == 3);
+    cJSON_Delete(meta);
+    cJSON_Delete(response);
+
+#ifdef MD_HAVE_SCREENSHOT
+    /* Screenshot: one PNG from the fixture capture source. */
+    meta = no_a11y_call(server, "metadesk_screenshot", "{}", &response);
+    MD_CHECK(meta && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(meta, "state")), "pending"));
+    handle = cJSON_GetStringValue(cJSON_GetObjectItem(meta, "handle"));
+    snprintf(args, sizeof(args), "{\"handle\":\"%s\"}", handle ? handle : "");
+    cJSON_Delete(meta);
+    cJSON_Delete(response);
+    MD_CHECK(md_mcp_context_wait_idle(md_mcp_server_context(server), md_now_ms() + 5000));
+    meta = no_a11y_call(server, "metadesk_screenshot_get", args, &response);
+    MD_CHECK(meta && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(meta, "state")), "ready"));
+    cJSON *region = cJSON_GetObjectItem(meta, "region");
+    MD_CHECK(cJSON_GetNumberValue(cJSON_GetArrayItem(region, 2)) == 64 &&
+             cJSON_GetNumberValue(cJSON_GetArrayItem(region, 3)) == 64);
+    cJSON *image = cJSON_GetArrayItem(cJSON_GetObjectItem(cJSON_GetObjectItem(response, "result"),
+                                                          "content"), 1);
+    MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(image, "mimeType")), "image/png"));
+    /* base64 of the PNG signature's first six bytes */
+    MD_CHECK(!strncmp(cJSON_GetStringValue(cJSON_GetObjectItem(image, "data")), "iVBORw0K", 8));
+    cJSON_Delete(meta);
+    cJSON_Delete(response);
+#endif
+    return 0;
+}
+
+/* Run host_run_mcp with the failing backend; returns its exit status. */
+static int run_mcp_without_a11y(HostServices *services, bool capture) {
+    char endpoint[160];
+#ifdef _WIN32
+    snprintf(endpoint,sizeof(endpoint),"\\\\.\\pipe\\md-noax-fixture-%lu",(unsigned long)GetCurrentProcessId());
+#else
+#ifdef __APPLE__
+    char dir[] = "/private/tmp/md-noax-fixture-XXXXXX";
+#else
+    char dir[] = "/tmp/md-noax-fixture-XXXXXX";
+#endif
+    MD_CHECK(mkdtemp(dir));
+    snprintf(endpoint,sizeof(endpoint),"%s/control.sock",dir);
+#endif
+    unsigned attempts = a11y_open_attempts, inputs = input_creates;
+    mcp_no_a11y_services = services;
+    /* Input allowed: it serves only the omitted action tools, so it is not opened. */
+    int rc = host_run_mcp(false, false, 0, false, NULL, false, &(MdInputConfig){0},
+                          MD_MCP_TREE_FORMAT_JSON, &(MdMcpBridgeConfig){0}, NULL, 0, capture,
+                          services, &(MdCaptureConfig){.unattended = true}, endpoint);
+    MD_CHECK(a11y_open_attempts == attempts + 1 && input_creates == inputs);
+#ifndef _WIN32
+    char lock[180];
+    snprintf(lock,sizeof(lock),"%s.lock",endpoint);
+    unlink(lock);
+    MD_CHECK(rmdir(dir) == 0);
+#endif
+    return rc;
+}
+
+/* md-72z1.40: MCP starts and serves its feature tools when the accessibility
+ * backend is unavailable; with no feature tool it still refuses to start. */
+static void test_mcp_without_a11y(void) {
+    a11y_unavailable = mcp_no_a11y_test = fake_output_capture = true;
+    HostServices services;
+    unsigned runs = mcp_no_a11y_runs;
+    /* No feature policy: nothing to serve, so the former exit stands. */
+    const MdCapabilityPolicy none = {0};
+    MD_CHECK(host_services_init(&services, &none));
+    MD_CHECK(run_mcp_without_a11y(&services, true) == 1);
+    MD_CHECK(mcp_no_a11y_runs == runs);
+#ifdef MD_HAVE_SCREENSHOT
+    /* A feature policy whose only tool failed to start also has nothing. */
+    fail_output_capture = true;
+    const MdCapabilityPolicy shot = {.enabled = MD_FEATURE_SCREENSHOT, .stdio = MD_FEATURE_SCREENSHOT};
+    MD_CHECK(host_services_init(&services, &shot));
+    MD_CHECK(run_mcp_without_a11y(&services, true) == 1);
+    MD_CHECK(mcp_no_a11y_runs == runs);
+    fail_output_capture = false;
+#endif
+#ifndef _WIN32
+    char cwd[MD_POLICY_PATH_MAX], dir[MD_POLICY_PATH_MAX], path[MD_POLICY_PATH_MAX];
+    MD_CHECK(getcwd(cwd, sizeof(cwd)));
+    MD_CHECK(snprintf(dir, sizeof(dir), "%s/noax-files-XXXXXX", cwd) < (int)sizeof(dir));
+    MD_CHECK(mkdtemp(dir));
+    MdCapabilityPolicy policy = {.enabled = MD_FEATURE_SCREENSHOT | MD_FEATURE_FILES_READ,
+        .stdio = MD_FEATURE_SCREENSHOT | MD_FEATURE_FILES_READ, .read_count = 1,
+        .read_roots = {{.id = "export"}}};
+    snprintf(policy.read_roots[0].path, MD_POLICY_PATH_MAX, "%s/export", dir);
+    MD_CHECK(!mkdir(policy.read_roots[0].path, 0700));
+    snprintf(path, sizeof(path), "%s/export/fixture", dir);
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    MD_CHECK(fd >= 0 && write(fd, "abc", 3) == 3 && !close(fd));
+    HostInstanceLock lock = {.dir_fd = open(dir, O_RDONLY | O_DIRECTORY)};
+    char lock_path[MD_POLICY_PATH_MAX + 8];
+    snprintf(lock_path, sizeof(lock_path), "%s/lock", dir);
+    lock.fd = open(lock_path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    MD_CHECK(lock.dir_fd >= 0 && lock.fd >= 0 && !flock(lock.fd, LOCK_EX | LOCK_NB));
+    MD_CHECK(host_services_init(&services, &policy));
+    host_services_start_files(&services, &lock);
+    MD_CHECK(run_mcp_without_a11y(&services, true) == 0);
+    MD_CHECK(mcp_no_a11y_runs == runs + 1);
+    close(lock.fd);
+    close(lock.dir_fd);
+    MD_CHECK(!unlink(path) && !unlink(lock_path) && !rmdir(policy.read_roots[0].path) && !rmdir(dir));
+#endif
+    a11y_unavailable = mcp_no_a11y_test = fake_output_capture = false;
 }
 
 static void test_file_adapters(void) {
@@ -4064,8 +4576,9 @@ static void test_slow_peer(uint16_t port, const char *pin, const char *token) {
 
 int main(int argc, char **argv) {
 #ifndef _WIN32
-    if (argc > 3 && !strcmp(argv[1], "--cohost-fixture")) {
+    if (argc > 3 && (!strcmp(argv[1], "--cohost-fixture") || !strcmp(argv[1], "--no-a11y-fixture"))) {
         cohost_fixture = fake_output_capture = true;
+        a11y_unavailable = !strcmp(argv[1], "--no-a11y-fixture");
         capture_failure_fd = atoi(argv[2]);
         return md_host_main_not_run(argc - 2, argv + 2);
     }
@@ -4115,8 +4628,10 @@ int main(int argc, char **argv) {
         test_relay_projection(argv[2]);
         return md_test_report();
     }
-    if ((argc == 4 || argc == 5) && !strcmp(argv[1], "--grant-fixture")) {
-        test_relay_grant(argv[2], (uint32_t)strtoul(argv[3], NULL, 10), argc == 5 ? argv[4] : NULL);
+    if ((argc == 4 || argc == 5 || (argc == 6 && !strcmp(argv[5], "locked"))) &&
+        !strcmp(argv[1], "--grant-fixture")) {
+        test_relay_grant(argv[2], (uint32_t)strtoul(argv[3], NULL, 10), argc >= 5 ? argv[4] : NULL,
+                         argc == 6);
         return md_test_report();
     }
     if (argc == 5 && !strcmp(argv[1], "--inbox-reply-fixture")) {
@@ -4144,6 +4659,9 @@ int main(int argc, char **argv) {
     }
     test_host_service_owners();
     test_mcp_capture_failure_keeps_a11y();
+#ifndef _WIN32
+    test_mcp_without_a11y();
+#endif
     test_quality_admission_deadline();
     test_quality_rollback();
 #ifndef _WIN32

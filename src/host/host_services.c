@@ -268,6 +268,11 @@ static void feature_snapshot(void *data, cJSON *snapshot) {
     pthread_mutex_unlock(&s->status_mu);
 }
 
+static uint32_t feature_policy(void *data) {
+    const HostServices *s = data;
+    return s->policy ? s->policy->enabled & MD_FEATURE_ALL : 0;
+}
+
 static const char *feature_stop(void *data, uint32_t feature, uint64_t id) {
     HostServices *s = data;
     const char *error = NULL;
@@ -326,6 +331,7 @@ void host_services_bind_status(HostServices *s, MdHostAccess *access) {
     access->feature_data = s;
     access->feature_snapshot = feature_snapshot;
     access->feature_stop = feature_stop;
+    access->feature_policy = feature_policy;
 }
 
 void host_services_set_mcp(HostServices *s, MdMcpContext *mcp) {

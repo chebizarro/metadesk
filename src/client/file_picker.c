@@ -17,13 +17,22 @@ void md_file_pick_destroy(MdFilePick *pick) {
     }
 }
 
-MdFilePick *md_file_pick_save_async(void *parent, const char *title, const char *name) {
+static MdFilePick *pick_async(MdFilePickMode mode, void *parent, const char *title,
+                              const char *name) {
     MdFilePick *pick = calloc(1, sizeof(*pick));
     if (!pick) return NULL;
     atomic_init(&pick->refs, 2);
     atomic_init(&pick->done, false);
-    md_file_picker_start(pick, parent, title, name);
+    md_file_picker_start(pick, mode, parent, title, name);
     return pick;
+}
+
+MdFilePick *md_file_pick_save_async(void *parent, const char *title, const char *name) {
+    return pick_async(MD_FILE_PICK_SAVE, parent, title, name);
+}
+
+MdFilePick *md_file_pick_open_async(void *parent, const char *title) {
+    return pick_async(MD_FILE_PICK_OPEN, parent, title, NULL);
 }
 
 void md_file_picker_complete(MdFilePick *pick, MdFileResult result, char *path) {
@@ -46,6 +55,7 @@ bool md_file_pick_poll(MdFilePick *pick, MdFileResult *result, char **path) {
 
 typedef struct {
     MdFilePick *pick;
+    MdFilePickMode mode;
     void *parent;
     char *title, *name;
 } PickerWorker;
@@ -60,24 +70,25 @@ static void free_worker(PickerWorker *worker) {
 static int run_picker(void *data) {
     PickerWorker *worker = data;
     char *path = NULL;
-    MdFileResult result = md_file_picker_native(worker->parent, worker->title,
-                                               worker->name, &path);
+    MdFileResult result = md_file_picker_native(worker->mode, worker->parent, worker->title,
+                                                worker->name, &path);
     MdFilePick *pick = worker->pick;
     free_worker(worker);
     md_file_picker_complete(pick, result, path);
     return 0;
 }
 
-void md_file_picker_start(MdFilePick *pick, void *parent, const char *title,
-                          const char *name) {
+void md_file_picker_start(MdFilePick *pick, MdFilePickMode mode, void *parent,
+                          const char *title, const char *name) {
     PickerWorker *worker = calloc(1, sizeof(*worker));
     if (worker) {
         worker->pick = pick;
+        worker->mode = mode;
         worker->parent = parent;
         worker->title = SDL_strdup(title);
-        worker->name = SDL_strdup(name);
-        if (worker->title && worker->name) {
-            SDL_Thread *thread = SDL_CreateThread(run_picker, "save picker", worker);
+        worker->name = name ? SDL_strdup(name) : NULL;
+        if (worker->title && (worker->name || !name)) {
+            SDL_Thread *thread = SDL_CreateThread(run_picker, "file picker", worker);
             if (thread) {
                 SDL_DetachThread(thread);
                 return;
