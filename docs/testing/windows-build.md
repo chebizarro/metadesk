@@ -331,21 +331,16 @@ meson test -C metadesk/build-product --print-errorlogs -j2
 ./metadesk/build-product/metadesk-client.exe --help
 ```
 
-For an already compiled build, a controlled MF runtime comparison can use
-ABI-matching corrected DLLs beside the test/product executables. In the native
-MSYS2 shell, set `MD_FFMPEG_PREFIX` to the private corrected FFmpeg install:
-
-```sh
-: "${MD_FFMPEG_PREFIX:?set the corrected task-local FFmpeg install prefix}"
-cp "$MD_FFMPEG_PREFIX/bin/avcodec-63.dll" \
-   "$MD_FFMPEG_PREFIX/bin/avutil-61.dll" metadesk/build-product/
-meson test -C metadesk/build-product --print-errorlogs -j2
-```
-
-Use only the assigned build directory; never replace the shared MSYS2 DLLs.
-Setting PATH alone is insufficient to establish which runtime was tested:
-Meson prepends dependency directories, and Windows searches the executable's
-directory first. Record the loaded module paths, DLL hashes and
+Setting PATH alone does not decide which FFmpeg a test loads: Meson prepends
+its dependency directories in no fixed order, so MSYS2's stock
+`avcodec-*.dll` can shadow a private corrected build. On Windows the build
+therefore copies the FFmpeg DLLs it linked (avcodec, avutil and, with host
+audio, swresample, resolved from their pkg-config `libdir`) into the build
+directory, which the loader searches first (md-pwiz). A plain `meson test`
+runs against the linked build with no manual copying, and
+`Windows tests load the linked FFmpeg runtime` fails if any loaded module
+differs from the DLL it was linked against. Use only the assigned build
+directory; never replace the shared MSYS2 DLLs. Record the loaded module paths, DLL hashes and
 `avcodec_configuration()`/`avcodec_license()` with the test result. A private
 MF-only runtime comparison does not qualify the full GPU-enabled packaging
 profile or distribution of those DLLs.
