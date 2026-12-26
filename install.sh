@@ -41,7 +41,7 @@ die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" > /dev/null 2>&1; }
 
 cleanup() {
-    [ -z "$mounted" ] || hdiutil detach -quiet "$mounted" || hdiutil detach -quiet -force "$mounted" || true
+    [ -z "$mounted" ] || detach_image "$mounted" || true
     [ -z "$staged" ] || rm -rf "$staged"
     [ -z "$tmp" ] || rm -rf "$tmp"
 }
@@ -290,6 +290,31 @@ linux() {
 
 # ---------------------------------------------------------------- macOS
 
+# Disk images: a POSIX copy of packaging/release/macos-image.sh, which this
+# script cannot source. macOS 27 deprecates `hdiutil attach` and `detach`;
+# `diskutil image attach` (macOS 26 and later) and `diskutil eject` replace
+# them. Older systems have no `diskutil image` and attach with hdiutil, where
+# it is not deprecated. Only the device listings on stdout are dropped.
+
+# attach_image IMAGE MOUNTPOINT: read-only, hidden from the Finder.
+attach_image() {
+    if image_help=$(diskutil image attach --help 2> /dev/null) &&
+        case $image_help in *--mountPoint*) true ;; *) false ;; esac; then
+        diskutil image attach --readOnly --nobrowse --mountPoint "$2" "$1" > /dev/null
+    else
+        hdiutil attach -readonly -nobrowse -mountpoint "$2" "$1" > /dev/null
+    fi
+}
+
+# detach_image MOUNTPOINT: ejects the whole image, forcing it if it is busy;
+# where diskutil cannot force an eject (before macOS 26), it forces the
+# volumes off so the mount point can be removed.
+detach_image() {
+    diskutil eject "$1" > /dev/null ||
+        diskutil eject force "$1" > /dev/null ||
+        diskutil unmountDisk force "$1" > /dev/null
+}
+
 macos() {
     [ "$portable" = no ] || die '--portable is for Linux'
     # A shell running under Rosetta reports x86_64 on Apple silicon too.
@@ -315,7 +340,7 @@ macos() {
     done
     get "$dmg"
     mkdir "$tmp/image"
-    hdiutil attach -quiet -readonly -nobrowse -mountpoint "$tmp/image" "$tmp/$dmg" || die "cannot open $dmg"
+    attach_image "$tmp/$dmg" "$tmp/image" || die "cannot open $dmg"
     mounted=$tmp/image
     staged=$(mktemp -d "$app_dir/.metadesk-install.XXXXXX")
     for app in Metadesk.app 'Metadesk Manager.app'; do
