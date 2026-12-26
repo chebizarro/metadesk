@@ -27,8 +27,13 @@ Application baseline `0e91e463b2baff1fca2ff6daca1262bdaa1d5858`, nostrc
   pinned nsync 1.30.0 (`5b420ef6b16532a4fad4be1fde8e483b6b7bd8f4`) statically.
   Cisco OpenH264 is never bundled. Native-only Meson install RUNPATH avoids
   patchelf rewriting that damaged Fedora ELF build IDs; RPM owns debug splitting.
-- AUR template syntax passed; no Arch ARM build root available. makepkg/namcap,
-  Debian 13 and x86_64 native-package matrices remain unrun.
+- Arch Linux ARM aarch64 (md-72z1.37): `makepkg --verifysource` and
+  `--cleanbuild` passed on an Arch-native tree with the `package()` depends
+  gate; the package installed in a clean container and passed `pacman -Qkk`,
+  ldd and the installed audio/MCP/screenshot smokes
+  ([record](../../docs/testing/agent-capabilities-qualification-2026-12-25/linux.md)).
+  namcap's dependency lookup did not work in that container. Debian 13 and
+  x86_64 native-package matrices remain unrun.
 
 ## Original signing demonstration
 

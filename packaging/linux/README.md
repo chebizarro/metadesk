@@ -147,6 +147,11 @@ values using the signed artifact digest. `SKIP` checksums are not allowed.
 AUR's official Arch target is x86_64; aarch64 is an Arch Linux ARM extension and
 needs its own verified build root and package ABI validation.
 
+`package()` refuses a tree with a NEEDED soname that neither the tree nor a
+package named (or provided) in `depends` supplies, so `depends` must list the
+real provider of every linked library (on current Arch: `libpipewire`,
+`libgcc`, `libstdc++`, not only `pipewire` and `gcc-libs`).
+
 Run `makepkg --verifysource`, `makepkg --cleanbuild` and `namcap` on both recipe
 and resulting package inside those roots before owner publication to AUR. No
 AUR SSH key, push, or release download is performed by this lane.
