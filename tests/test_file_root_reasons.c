@@ -158,6 +158,7 @@ int main(void) {
     expect_pin("C:/Windows", HOST_FILE_WRITE, "is not the host user S-1-5-");
 
     make_dir(join(base, "runtime", a), "");
+    MD_CHECK(snprintf(a, sizeof(a), "%s\\runtime", native) < (int)sizeof(a)); /* needs X:\ form */
     MD_CHECK(SetEnvironmentVariableA("LOCALAPPDATA", a));
     HostInstanceLock lock = {0};
     MD_CHECK(host_instance_lock(&lock, true));
