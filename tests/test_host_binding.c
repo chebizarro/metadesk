@@ -59,9 +59,13 @@ int test_send_progress(MdStream *stream, uint8_t type, uint32_t seq, const uint8
 
 MdAgent *md_agent_create(const MdAgentConfig *cfg);
 MdInput *md_input_create(const MdInputConfig *cfg);
-static unsigned input_creates;
+#ifndef _WIN32
+static unsigned input_creates; /* read by the POSIX-only no-accessibility MCP test */
+#endif
 MdInput *test_input_create(const MdInputConfig *cfg) {
+#ifndef _WIN32
     input_creates++;
+#endif
     return md_input_create(cfg);
 }
 static bool fail_quality, stop_control_wait;
@@ -74,9 +78,10 @@ int md_encoder_set_quality(MdEncoder *e,uint32_t w,uint32_t h,uint32_t fps,uint3
 int test_set_quality(MdEncoder *e,uint32_t w,uint32_t h,uint32_t fps,uint32_t br) {
     return fail_quality ? -1 : md_encoder_set_quality(e,w,h,fps,br);
 }
-static bool fake_output_capture, fail_output_capture, consent_fixture;
+static bool fake_output_capture, fail_output_capture;
 static bool cohost_fixture;
 #ifndef _WIN32
+static bool consent_fixture; /* --consent-host-fixture reads synthetic consent from stdin */
 static int capture_failure_fd = -1;
 static unsigned cohost_capture_creates, cohost_frames;
 static pthread_t cohost_arming_thread;
@@ -173,7 +178,9 @@ static int mcp_fixture_tree(MdA11yCtx *ctx, MdA11yNode **out) {
 /* Injected failing accessibility backend: a context whose desktop
  * connection failed (no AX grant, AT-SPI registry or UIA). */
 static bool a11y_unavailable;
-static unsigned a11y_open_attempts;
+#ifndef _WIN32
+static unsigned a11y_open_attempts; /* read by the POSIX-only no-accessibility MCP test */
+#endif
 
 MdA11yCtx *test_host_a11y_create(void) {
     if (a11y_unavailable) {
@@ -184,7 +191,9 @@ MdA11yCtx *test_host_a11y_create(void) {
         MD_CHECK(pthread_mutex_init(&ctx->snapshot_mu, NULL) == 0);
         MD_CHECK(pthread_mutex_init(&ctx->change_mu, NULL) == 0);
         MD_CHECK(pthread_cond_init(&ctx->change_cv, NULL) == 0);
+#ifndef _WIN32
         a11y_open_attempts++;
+#endif
         return ctx;
     }
     if (!mcp_capture_failure_test && !cohost_fixture) return md_a11y_create();
@@ -208,13 +217,18 @@ static int mcp_fixture_response(const char *json, size_t len, void *userdata) {
     return 0;
 }
 
+#ifndef _WIN32
+/* test_mcp_without_a11y drives POSIX control sockets and locks. */
 static bool mcp_no_a11y_test;
 static unsigned mcp_no_a11y_runs;
 static HostServices *mcp_no_a11y_services;
 static int mcp_no_a11y_surface(MdMcpBridge *bridge);
+#endif
 
 int test_host_mcp_run(MdMcpBridge *bridge) {
+#ifndef _WIN32
     if (mcp_no_a11y_test) return mcp_no_a11y_surface(bridge);
+#endif
     if (!mcp_capture_failure_test) return md_mcp_bridge_run_supervised(bridge);
     MdMcpServer *server = md_mcp_bridge_get_server(bridge);
     bool read_ok = false;
@@ -1151,6 +1165,10 @@ static void test_relay_grant(const char *url, uint32_t expected, const char *man
         md_host_access_destroy(&access);
         return;
     }
+#else
+    /* The locked-vocabulary fixture drives the POSIX management CLI; never
+     * silently run the unlocked fixture in its place. */
+    MD_CHECK(!locked);
 #endif
     if (manager_socket) {
         /* Exactly the same legacy membership and base grant as the preceding
@@ -4076,9 +4094,9 @@ static void test_mcp_without_a11y(void) {
     MdCapabilityPolicy policy = {.enabled = MD_FEATURE_SCREENSHOT | MD_FEATURE_FILES_READ,
         .stdio = MD_FEATURE_SCREENSHOT | MD_FEATURE_FILES_READ, .read_count = 1,
         .read_roots = {{.id = "export"}}};
-    snprintf(policy.read_roots[0].path, MD_POLICY_PATH_MAX, "%s/export", dir);
+    fx_join(policy.read_roots[0].path, dir, "export");
     MD_CHECK(!mkdir(policy.read_roots[0].path, 0700));
-    snprintf(path, sizeof(path), "%s/export/fixture", dir);
+    fx_join(path, policy.read_roots[0].path, "fixture");
     int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
     MD_CHECK(fd >= 0 && write(fd, "abc", 3) == 3 && !close(fd));
     HostInstanceLock lock = {.dir_fd = open(dir, O_RDONLY | O_DIRECTORY)};
