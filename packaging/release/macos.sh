@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # shellcheck source=packaging/release/common.sh
 source "$(dirname "$0")/common.sh"
+# shellcheck source=packaging/release/macos-image.sh
+source "$(dirname "$0")/macos-image.sh"
 [[ $(uname -m) == arm64 ]] || { echo 'needs Apple silicon' >&2; exit 1; }
 [[ $(jq -er '.[] | select(.name=="nostrc").commit' packaging/macos/deps.lock.json) == "$NOSTRC_REVISION" ]] || { echo 'the macOS source pins differ from the workflow' >&2; exit 1; }
 [[ $(jq -er '.[] | select(.name=="nostrc-fips").commit' packaging/macos/deps.lock.json) == "$NOSTRC_FIPS_REVISION" ]] || { echo 'the macOS source pins differ from the workflow' >&2; exit 1; }
@@ -10,7 +12,7 @@ signing=ad-hoc
 mountpoint=$work/mounted
 keychain=$work/signing.keychain-db
 cleanup() {
-    if mount | grep -Fq " on $mountpoint ("; then hdiutil detach "$mountpoint"; fi
+    if mount | grep -Fq " on $mountpoint ("; then detach_image "$mountpoint"; fi
     if [[ -f $keychain ]]; then security delete-keychain "$keychain"; fi
     rm -f "$work/certificate.p12" "$work/notary.p8"
 }
@@ -56,7 +58,7 @@ if [[ $signing != ad-hoc ]]; then
     spctl --assess --type open --context context:primary-signature --verbose=2 "$upload/$name"
 fi
 
-hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" "$upload/$name"
+attach_image "$upload/$name" "$mountpoint"
 deps=$MD_RELEASE_DEPS_DIR
 copy_ffmpeg_records "$deps/build/ffmpeg" "$work/ffmpeg-records"
 for bundle in Metadesk.app 'Metadesk Manager.app'; do

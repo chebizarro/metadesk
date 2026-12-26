@@ -20,6 +20,9 @@ case "$mode" in
     nip55l=true
     manager=${MD_NATIVE_MANAGER:-false}
     case "$manager" in true|false) ;; *) exit 2 ;; esac
+    # Full RELRO whatever the distribution's compiler defaults to (Arch's
+    # adds only partial RELRO outside makepkg; md-njz4). produce.py checks it.
+    export LDFLAGS="${LDFLAGS:+$LDFLAGS }-Wl,-z,relro,-z,now"
     ;;
   oci) prefix=/opt/metadesk; libdir=lib; client=false; native_rpath=false
     storage=portable

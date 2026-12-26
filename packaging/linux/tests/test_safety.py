@@ -16,7 +16,7 @@ class Safety(unittest.TestCase):
     def test_publish_is_inert_without_execute(self):
         with tempfile.TemporaryDirectory(prefix='md-w9-test-') as directory:
             # PATH contains nothing: accidentally executing podman/cosign fails.
-            result = subprocess.run(['/usr/bin/python3', str(LINUX / 'publish.py'),
+            result = subprocess.run([sys.executable, str(LINUX / 'publish.py'),
                                      'localhost/md-w9-test:local', 'ghcr.io/owner/metadesk:test'],
                                     cwd=directory, env={'PATH': directory}, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -27,22 +27,22 @@ class Safety(unittest.TestCase):
             self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_unqualified_registry_is_rejected(self):
-        result = subprocess.run(['/usr/bin/python3', str(LINUX / 'publish.py'), 'image', 'metadesk:release'], capture_output=True)
+        result = subprocess.run([sys.executable, str(LINUX / 'publish.py'), 'image', 'metadesk:release'], capture_output=True)
         self.assertEqual(result.returncode, 2)
 
     def test_demo_rejects_remote_registry(self):
-        result = subprocess.run(['/usr/bin/python3', str(LINUX / 'publish.py'), 'image',
+        result = subprocess.run([sys.executable, str(LINUX / 'publish.py'), 'image',
                                  'ghcr.io/owner/metadesk:test', '--local-demo'], capture_output=True)
         self.assertEqual(result.returncode, 2)
 
     def test_execute_requires_explicit_keys(self):
-        result = subprocess.run(['/usr/bin/python3', str(LINUX / 'publish.py'), 'image',
+        result = subprocess.run([sys.executable, str(LINUX / 'publish.py'), 'image',
                                  'ghcr.io/owner/metadesk:test', '--execute'], capture_output=True)
         self.assertEqual(result.returncode, 2)
 
     def test_static_overlay_refuses_existing_output(self):
         with tempfile.TemporaryDirectory(prefix='md-w9-test-') as d:
-            result = subprocess.run(['/usr/bin/python3', str(LINUX / 'static-json.py'), d, d], capture_output=True)
+            result = subprocess.run([sys.executable, str(LINUX / 'static-json.py'), d, d], capture_output=True)
             self.assertEqual(result.returncode, 2)
 
     def test_static_overlay_drops_stale_archive_members(self):
@@ -59,7 +59,7 @@ class Safety(unittest.TestCase):
                 subprocess.run(['cc', '-c', str(c), '-o', str(lib / (name + '.o'))], check=True)
             subprocess.run(['ar', 'crs', str(lib / 'libnostr-json.a'), str(lib / 'stale.o')], check=True)
             manifest.write_text('cc -shared -o libnostr-json.so current.o')
-            subprocess.run(['/usr/bin/python3', str(LINUX / 'static-json.py'), str(source), str(root / 'overlay')], check=True, capture_output=True)
+            subprocess.run([sys.executable, str(LINUX / 'static-json.py'), str(source), str(root / 'overlay')], check=True, capture_output=True)
             contents = subprocess.check_output(['ar', 't', str(root / 'overlay/libjson/libnostr-json.a')], text=True)
             self.assertEqual([name for name in contents.splitlines() if name.endswith('.o')], ['current.o'])
 
@@ -141,6 +141,138 @@ exit 0
                 producer.require_minimal_ffmpeg_origin(outside, staged, prefix)
             with self.assertRaises(ValueError):
                 producer.require_minimal_ffmpeg_origin(prefix / 'lib/libavformat.so.62', staged, prefix)
+
+    def producer(self):
+        spec = importlib.util.spec_from_file_location('linux_produce', LINUX / 'produce.py')
+        producer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(producer)
+        return producer
+
+    def test_full_relro_needs_relro_segment_and_bind_now(self):
+        # md-njz4: namcap reported host, client and libmetadesk without full RELRO.
+        relro = '  GNU_RELRO      0x00fc40 0x000000000010fc40 0x000000000010fc40 0x0003c0 0x0003c0 R   0x1\n'
+        load = '  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x00f9e8 0x00f9e8 R E 0x10000\n'
+        flags = ' 0x000000000000001e (FLAGS)              BIND_NOW\n'
+        flags_1 = ' 0x000000006ffffffb (FLAGS_1)            Flags: NOW PIE\n'
+        pie_only = ' 0x000000006ffffffb (FLAGS_1)            Flags: PIE\n'
+        producer = self.producer()
+        self.assertTrue(producer.full_relro(load + relro, flags))
+        self.assertTrue(producer.full_relro(load + relro, flags_1))
+        self.assertFalse(producer.full_relro(load + relro, pie_only))  # partial RELRO
+        self.assertFalse(producer.full_relro(load, flags + flags_1))
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and shutil.which('readelf'), 'needs Linux readelf')
+    def test_full_relro_on_real_links(self):
+        producer = self.producer()
+        with tempfile.TemporaryDirectory(prefix='md-njz4-') as d:
+            source = Path(d) / 'fixture.c'
+            source.write_text('extern int puts(const char *); int fixture(void) { return puts("x"); }')
+            for flags, expected in (('-Wl,-z,relro,-z,lazy', False), ('-Wl,-z,relro,-z,now', True)):
+                library = Path(d) / 'libfixture.so'
+                subprocess.run(['cc', '-shared', '-fPIC', str(source), flags, '-o', str(library)], check=True)
+                headers = subprocess.check_output(['readelf', '-lW', str(library)], text=True)
+                dynamic = subprocess.check_output(['readelf', '-dW', str(library)], text=True)
+                self.assertEqual(producer.full_relro(headers, dynamic), expected, flags)
+
+    def test_native_builds_link_with_full_relro(self):
+        script = (LINUX / 'build.sh').read_text()
+        native = script[script.index('  native)'):script.index('  oci)')]
+        self.assertIn('export LDFLAGS="${LDFLAGS:+$LDFLAGS }-Wl,-z,relro,-z,now"', native)
+
+    def test_aur_recipe_names_no_host_type(self):
+        # namcap 3.6's carch rule, verbatim: an architecture literal outside
+        # arch= without $CARCH is "specific-host-type-used".
+        import re
+        archmatch = re.compile(r'\b(arm|i586|i686|ppc|x86_64)\b')
+        found = [line for line in (LINUX / 'aur/PKGBUILD').read_text().splitlines()
+                 if archmatch.search(line.split('#')[0]) and not re.match(r'\w*arch=', line)
+                 and '$CARCH' not in line and '${CARCH}' not in line]
+        self.assertEqual(found, [])
+
+    def test_aur_sources_are_the_release_archives(self):
+        # The adapter fills in pkgver and _tag; the recipe then downloads
+        # exactly the asset linux.sh attaches to that release.
+        rendered = subprocess.check_output(['sed', '-e', 's/^pkgver=.*/pkgver=0.1.0alpha.6/',
+                                            '-e', 's/^_tag=.*/_tag=v0.1.0-alpha.6/', str(LINUX / 'aur/PKGBUILD')])
+        script = 'source /dev/stdin; printf "%s\\n" "${source_x86_64[@]}" "${source_aarch64[@]}"'
+        urls = subprocess.check_output(['bash', '-c', script], input=rendered, text=False).decode().split()
+        base = 'https://github.com/chebizarro/metadesk/releases/download/v0.1.0-alpha.6/'
+        self.assertEqual(urls, [base + f'metadesk-v0.1.0-alpha.6-archlinux-{arch}.tar.gz' for arch in ('x86_64', 'aarch64')])
+        adapter = (LINUX.parents[0] / 'release/linux.sh').read_text()
+        self.assertIn('name=metadesk-$TAG-archlinux-$arch.tar.gz', adapter)
+        producer = (LINUX / 'aur/build-in-container.sh').read_text()
+        self.assertIn('archive=metadesk-$tag-archlinux-$arch.tar.gz', producer)
+        self.assertIn('-e "s/^pkgver=.*/pkgver=$pkgver/" -e "s/^_tag=.*/_tag=$tag/"', producer)
+
+    def render_aur(self, tag, pkgver, arch, template=None):
+        """The producer's own PKGBUILD rendering and checks, on a copy of the recipe."""
+        producer = (LINUX / 'aur/build-in-container.sh').read_text().splitlines()
+        first = next(i for i, line in enumerate(producer) if line.startswith('sed -e "s/^pkgver='))
+        last = next(i for i, line in enumerate(producer) if line.startswith('grep -qx "sha256sums_'))
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / 'aur').mkdir()
+            (tmp / 'pkg').mkdir()
+            (tmp / 'aur/PKGBUILD').write_text(template or (LINUX / 'aur/PKGBUILD').read_text())
+            script = '\n'.join(['set -eu', *producer[first:last + 1]])
+            env = dict(os.environ, aur=str(tmp / 'aur'), pkg=str(tmp / 'pkg'), work=str(tmp), tag=tag,
+                       pkgver=pkgver, arch=arch, upper=arch.upper(), sum='d' * 64)
+            result = subprocess.run(['sh', '-c', script], env=env, capture_output=True, text=True)
+            rendered = (tmp / 'pkg/PKGBUILD').read_text() if (tmp / 'pkg/PKGBUILD').exists() else ''
+            return result.returncode, rendered
+
+    def test_aur_rendering_accepts_final_and_pre_releases(self):
+        for tag, pkgver in (('v0.1.0', '0.1.0'), ('v0.1.0-alpha.6', '0.1.0alpha.6')):
+            for arch in ('x86_64', 'aarch64'):
+                with self.subTest(tag=tag, arch=arch):
+                    status, rendered = self.render_aur(tag, pkgver, arch)
+                    self.assertEqual(status, 0)
+                    self.assertIn(f"sha256sums_{arch}=('{'d' * 64}')\n", rendered)
+                    self.assertIn(f'_tag={tag}\n', rendered)
+        # Anything else that differs from the template is refused.
+        template = (LINUX / 'aur/PKGBUILD').read_text().replace("pkgrel=1\n", "pkgrel=1\n#OWNER_SHA256_X86_64 extra\n")
+        self.assertNotEqual(self.render_aur('v0.1.0', '0.1.0', 'x86_64', template)[0], 0)
+
+    def test_namcap_library_cache_includes_aarch64(self):
+        # namcap 3.6 files non-x86-64 ldconfig entries under i686 and looks
+        # 64-bit NEEDED libraries up under x86-64 only (md-njz4).
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            rules = tmp / 'Namcap/rules'
+            rules.mkdir(parents=True)
+            (tmp / 'Namcap/__init__.py').write_text('')
+            (rules / '__init__.py').write_text('')
+            (rules / 'sodepends.py').write_text('''import re, subprocess
+libcache = {"i686": {}, "x86-64": {}}
+def filllibcache():
+    out = subprocess.run("ldconfig -p", shell=True, capture_output=True, text=True).stdout
+    for j in out.splitlines():
+        g = re.match(r"\\s*(.*) \\((.*)\\) => (.*)", j)
+        if g is not None:
+            if g.group(2).startswith("libc6,x86-64"):
+                libcache["x86-64"][g.group(1)] = g.group(3)
+            else:
+                libcache["i686"][g.group(1)] = g.group(3)
+''')
+            (tmp / 'ldconfig').write_text("#!/bin/sh\ncat <<'EOF'\n" '2 libs found in cache `/etc/ld.so.cache\'\n'
+                                          '\tlibnsync.so.1 (libc6,AArch64) => /usr/lib/libnsync.so.1\n'
+                                          '\tlibc.so.6 (libc6,AArch64, OS ABI: Linux 3.7.0) => /usr/lib/libc.so.6\n'
+                                          '\tlibold.so.1 (libc6) => /usr/lib32/libold.so.1\nEOF\n')
+            (tmp / 'ldconfig').chmod(0o755)
+            probe = ('import Namcap.rules.sodepends as s, json; s.filllibcache(); '
+                     'print(json.dumps(s.libcache, sort_keys=True))')
+            def cache(site):
+                path = os.pathsep.join(filter(None, (site, str(tmp))))
+                env = dict(os.environ, PYTHONPATH=path, PATH=f'{tmp}{os.pathsep}{os.environ["PATH"]}')
+                return json.loads(subprocess.check_output([sys.executable, '-c', probe], env=env, text=True))
+            import json
+            self.assertEqual(cache(None)['x86-64'], {})
+            filled = cache(str(LINUX / 'aur/namcap'))
+            self.assertEqual(filled['x86-64'], {'libnsync.so.1': '/usr/lib/libnsync.so.1', 'libc.so.6': '/usr/lib/libc.so.6'})
+            self.assertEqual(filled['i686']['libold.so.1'], '/usr/lib32/libold.so.1')
+        producer = (LINUX / 'aur/build-in-container.sh').read_text()
+        self.assertIn('PYTHONPATH=$aur/namcap namcap -i', producer)
+        self.assertIn('uninstalled dependency', producer)
 
     def test_release_checksums_are_not_skipped(self):
         text = (LINUX / 'aur/PKGBUILD').read_text()

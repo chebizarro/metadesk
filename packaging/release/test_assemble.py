@@ -145,11 +145,11 @@ class AssemblyTest(unittest.TestCase):
             assemble.assemble(self.packages, self.output)
         notes = (self.output / 'release-notes.md').read_text()
         self.assertIn('<!-- metadesk-release-workflow -->', notes)
-        self.assertEqual(notes.count(' | PASS | '), 21)
+        self.assertEqual(notes.count(' | PASS | '), 23)
         self.assertEqual(len(list(self.output.glob('*.ffmpeg-source.tar.gz'))), 7)
         bom = json.loads((self.output / 'metadesk.cdx.json').read_text())
         self.assertEqual(bom['bomFormat'], 'CycloneDX')
-        self.assertEqual(sum(c['type'] == 'application' for c in bom['components']), 21)
+        self.assertEqual(sum(c['type'] == 'application' for c in bom['components']), 23)
         dmg = next(c for c in bom['components'] if c['name'].endswith('.dmg'))
         manager = next(c for c in dmg['components'] if c['name'] == 'Metadesk Manager.app')
         self.assertEqual(manager['components'][0]['hashes'][0]['content'], 'b' * 64)
@@ -157,7 +157,7 @@ class AssemblyTest(unittest.TestCase):
         dmg_receipt = next(c for c in manifest if c['platform'] == 'dmg')
         self.assertIn('libavcodec.0.dylib', dmg_receipt['source_offers']['Metadesk Manager.app'])
         checks = (self.output / 'SHA256SUMS').read_text().splitlines()
-        self.assertEqual(len(checks), 36)
+        self.assertEqual(len(checks), 38)
         self.assertIn('\ntag=v0.1.0-alpha.1\n', (self.output / 'install.sh').read_text())
         self.assertIn('/download/v0.1.0-alpha.1/install.sh | sh', notes)
         self.assertIn('Metadesk-v0.1.0-alpha.1-macos-arm64-adhoc.dmg.closure-source.tar', notes)
@@ -173,6 +173,36 @@ class AssemblyTest(unittest.TestCase):
         with gzip.open(self.output / 'metadesk-0.1.0-alpha.1-source.tar.gz', 'rb') as stream:
             sha = subprocess.check_output(['git', 'get-tar-commit-id'], input=stream.read()).decode().strip()
         self.assertEqual(sha, self.commit)
+
+    def test_arch_archive_is_a_native_cell_on_both_architectures(self):
+        # md-njz4: the archive the AUR recipe downloads is a release asset
+        # with its own receipt and SBOM component, like the .deb and .rpm.
+        self.assertEqual({arch for platform, arch in assemble.MATRIX if platform == 'arch'}, {'x86_64', 'aarch64'})
+        with patch('builtins.print'):
+            assemble.assemble(self.packages, self.output)
+        notes = (self.output / 'release-notes.md').read_text()
+        for arch in ('x86_64', 'aarch64'):
+            row, = (line for line in notes.splitlines() if f'| arch / {arch} |' in line)
+            self.assertIn('System FFmpeg (not bundled)', row)
+        self.assertIn('Fedora or Arch package metadata', notes)
+        bom = json.loads((self.output / 'metadesk.cdx.json').read_text())
+        component, = (c for c in bom['components'] if c['name'] == 'arch-aarch64.fixture')
+        self.assertIn({'name': 'org.metadesk:platform', 'value': 'arch'}, component['properties'])
+        self.assertNotIn('FFmpeg', [c['name'] for c in component['components']])
+        self.assertFalse(list(self.output.glob('arch-*.ffmpeg-source.tar.gz')))
+
+    def test_missing_arch_cell_fails_closed(self):
+        next(self.packages.glob('*/arch-x86_64*.json')).unlink()
+        with self.assertRaisesRegex(ValueError, r"missing required package cells: \[\('arch', 'x86_64'\)\]"):
+            assemble.assemble(self.packages, self.output)
+
+    def test_arch_archive_with_private_libraries_is_refused(self):
+        receipt = next(self.packages.glob('*/arch-aarch64*.json'))
+        record = json.loads(receipt.read_text())
+        record['inventory']['private_origins'] = {'libopus.so.0': '/usr/lib/libopus.so.0'}
+        receipt.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, 'arch: unexpected redistributed private libraries'):
+            assemble.sbom_only(self.subset('arch-aarch64'), self.output)
 
     def subset(self, *cells):
         """A package directory holding only the named cells' files."""

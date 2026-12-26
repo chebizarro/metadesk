@@ -2132,9 +2132,6 @@ test('private session log relay publishing', find_program('python3'),
 test('installed screenshot probe', find_program('python3', 'python'),
   args : ['-B', files('packaging/test-smoke-screenshot.py')])
 
-test('Linux packaging safety', find_program('python3', 'python'),
-  args : ['-B', files('packaging/linux/tests/test_safety.py')])
-
 test('Installed audio smoke dependency checks', find_program('python3', 'python'),
   args : ['-B', files('packaging/test-smoke-audio.py')])
 if audio_found and swr_found and dep_speexdsp.found()
@@ -2154,8 +2151,17 @@ if host_os != 'windows'
   test('Release viewer terminal packaging', find_program('python3'),
     args : ['-B', '-m', 'unittest', 'discover', '-s', meson.project_source_root() / 'packaging/release',
             '-p', 'test_terminal.py'])
+  test('Release Flatpak loaded-library gate', find_program('python3'),
+    args : ['-B', '-m', 'unittest', 'discover', '-s', meson.project_source_root() / 'packaging/release',
+            '-p', 'test_flatpak_loaded.py'])
+  test('Release DMG mount without deprecated hdiutil verbs', find_program('python3'),
+    args : ['-B', '-m', 'unittest', 'discover', '-s', meson.project_source_root() / 'packaging/release',
+            '-p', 'test_macos_image.py'])
   test('AppImage and Flatpak packaging policy', find_program('python3'),
     args : ['-B', files('packaging/appimage/tests/test_packaging.py')])
+  # Drives sh, bash, cc and ar over the Linux producers and the PKGBUILD.
+  test('Linux packaging safety', find_program('python3', 'python'),
+    args : ['-B', files('packaging/linux/tests/test_safety.py')])
 endif
 
 if host_os == 'darwin'

@@ -1,8 +1,13 @@
 # Maintainer: Chris Daley <chebizarro@gmail.com>
 # Release template: owner MUST replace the two checksums from signed Arch-native
 # artifacts. Never use an Ubuntu binary tree or SKIP to evade ABI/integrity gates.
+# The release adapter (packaging/release/linux.sh, format arch) builds this
+# recipe from each archive with only pkgver, _tag and that checksum filled in.
 pkgname=metadesk-bin
 pkgver=0.1.0
+# The release the archives are attached to: v0.1.0-alpha.6 is pkgver
+# 0.1.0alpha.6, which pacman orders before 0.1.0.
+_tag=v${pkgver}
 pkgrel=1
 pkgdesc='Nostr-native desktop host and video client (prebuilt)'
 arch=('x86_64' 'aarch64')
@@ -28,8 +33,11 @@ optdepends=('fipsd: FIPS mesh transport' 'xdg-desktop-portal: desktop capture po
             'xdg-desktop-portal-gtk: GTK portal backend'
             'xdg-desktop-portal-wlr: wlroots capture portal backend')
 options=('!strip' '!debug')
-source_x86_64=("${url}/releases/download/v${pkgver}/metadesk-${pkgver}-archlinux-x86_64.tar.gz")
-source_aarch64=("${url}/releases/download/v${pkgver}/metadesk-${pkgver}-archlinux-aarch64.tar.gz")
+# Named from arch=() rather than $CARCH: .SRCINFO must give each architecture
+# its own archive whatever machine generates it.
+_release="${url}/releases/download/${_tag}/metadesk-${_tag}-archlinux"
+source_x86_64=("${_release}-${arch[0]}.tar.gz")
+source_aarch64=("${_release}-${arch[1]}.tar.gz")
 sha256sums_x86_64=('OWNER_SHA256_X86_64')
 sha256sums_aarch64=('OWNER_SHA256_AARCH64')
 
