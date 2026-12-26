@@ -7,6 +7,7 @@
       "name": "opus",
       "buildsystem": "cmake-ninja",
       "config-opts": [
+        "-DCMAKE_INSTALL_LIBDIR=lib",
         "-DBUILD_SHARED_LIBS=ON",
         "-DOPUS_BUILD_PROGRAMS=OFF",
         "-DOPUS_BUILD_TESTING=OFF"

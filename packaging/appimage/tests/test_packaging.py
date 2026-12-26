@@ -46,6 +46,15 @@ class Packaging(unittest.TestCase):
                     self.assertRegex(source['sha256'],r'^[0-9a-f]{64}$')
                     self.assertIn(source['archive-type'], ('tar-gzip','tar-bzip2','tar-xz'))
                 if source['type']=='git': self.assertRegex(source['commit'],r'^[0-9a-f]{40}$')
+    def test_cmake_modules_install_on_the_loader_path(self):
+        # md-72z1.37: GNUInstallDirs picks /app/lib64, which the Flatpak loader
+        # never searches, so the runtime's library silently replaced the pin.
+        mods = json.loads((ROOT/'packaging/flatpak/modules.json').read_text())['modules']
+        cmake = [m for m in mods if m.get('buildsystem','').startswith('cmake')]
+        self.assertIn('opus',[m['name'] for m in cmake])
+        for module in cmake:
+            with self.subTest(module=module['name']):
+                self.assertIn('-DCMAKE_INSTALL_LIBDIR=lib',module['config-opts'])
     def test_frontend_staging(self):
         script = (ROOT/'packaging/flatpak/build-product.sh').read_text()
         self.assertNotIn('meson install', '\n'.join(line for line in script.splitlines() if not line.startswith('#')))
