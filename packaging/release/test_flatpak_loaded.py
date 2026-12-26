@@ -20,15 +20,25 @@ SONAMES = {'libopus.so.0.11.1': 'libopus.so.0', 'libvterm.so.0.0.3': 'libvterm.s
 TRIPLET = '/usr/lib/aarch64-linux-gnu'
 
 
-def ldd(sections):
-    """Sandbox output: a header per file, then ldd's own lines."""
+def ldd(sections, raw=None):
+    """Sandbox output: a header per file, ldd's own lines, then its status.
+    RAW maps a file to (status, lines) that replace a normal trace."""
     lines = []
     for elf, resolved in sections.items():
         lines.append(f'{elf}:')
+        if raw and elf in raw:
+            status, output = raw[elf]
+            lines.extend(output)
+            lines.append(f'{gate.STATUS}{status}')
+            continue
         lines.append('\tlinux-vdso.so.1 (0x0000ffff8c5f0000)')
         for name, path in resolved.items():
+            if name.startswith('/'):  # a NEEDED entry with a path
+                lines.append(f'\t{name} (0x0000ffff8c100000)')
+                continue
             lines.append(f'\t{name} => {path or "not found"}' + (' (0x0000ffff8c000000)' if path else ''))
         lines.append('\t/lib/ld-linux-aarch64.so.1 (0x0000ffff8c5b0000)')
+        lines.append(f'{gate.STATUS}{0 if all(resolved.values()) else 1}')
     return '\n'.join(lines) + '\n'
 
 
@@ -84,7 +94,10 @@ class Gate(unittest.TestCase):
 
     def test_parse_ldd_keeps_resolutions_per_file(self):
         sections = gate.parse_ldd(ldd({'/app/bin/x': {'libopus.so.0': '/app/lib/libopus.so.0', 'libgone.so.1': None}}))
-        self.assertEqual(sections, {'/app/bin/x': {'libopus.so.0': '/app/lib/libopus.so.0', 'libgone.so.1': None}})
+        self.assertEqual(sections['/app/bin/x']['resolved'], {
+            'libopus.so.0': '/app/lib/libopus.so.0', 'libgone.so.1': None,
+            'ld-linux-aarch64.so.1': '/lib/ld-linux-aarch64.so.1'})
+        self.assertEqual(sections['/app/bin/x']['status'], 1)
 
     def test_pinned_libraries_loading_from_app_lib_pass(self):
         deployed = self.deployed()
@@ -99,6 +112,7 @@ class Gate(unittest.TestCase):
         deployed = self.deployed('lib64')
         errors, _ = gate.check(deployed.shipped(), gate.parse_ldd(ldd(loaded(f'{TRIPLET}/libopus.so.0'))),
                                deployed.elfs())
+        errors += gate.placement_errors(deployed.root)
         self.assertIn('/app/lib64/libopus.so.0.11.1: shipped outside /app/lib, which is the only app library '
                       'directory the Flatpak loader searches', errors)
         self.assertIn(f'/app/bin/metadesk-client.bin: libopus.so.0 loads from {TRIPLET}/libopus.so.0, not the '
@@ -133,6 +147,43 @@ class Gate(unittest.TestCase):
             '/app/bin/metadesk-client.bin: libextra.so.2 loads from /app/lib/extra/libextra.so.2, outside /app/lib',
             '/app/lib/libopus.so.0.11.1: no ldd result from the sandbox',
             '/app/lib/libvterm.so.0.0.3: libgone.so.1 not found in the sandbox'])
+
+    def test_failed_ldd_is_not_a_pass(self):
+        # A sandbox without ldd, or ldd failing on a shipped file, must not
+        # look like a file with no dependencies.
+        deployed = self.deployed()
+        sections = loaded()
+        raw = {'/app/lib/libvterm.so.0.0.3': (127, ['sh: 1: ldd: not found'])}
+        errors, _ = gate.check(deployed.shipped(), gate.parse_ldd(ldd(sections, raw)), deployed.elfs())
+        self.assertEqual(errors, ['/app/lib/libvterm.so.0.0.3: ldd failed in the sandbox (status 127): '
+                                  'sh: 1: ldd: not found'])
+        raw = {'/app/lib/libvterm.so.0.0.3': (1, ['\tnot a dynamic executable'])}
+        errors, _ = gate.check(deployed.shipped(), gate.parse_ldd(ldd(sections, raw)), deployed.elfs())
+        self.assertEqual(errors, [])
+        trace = ldd(sections).replace(f'{gate.STATUS}0', '', 1)
+        errors, _ = gate.check(deployed.shipped(), gate.parse_ldd(trace), deployed.elfs())
+        self.assertEqual(errors, ['/app/bin/metadesk-client.bin: no ldd result from the sandbox'])
+
+    def test_needed_entry_with_a_path_is_checked(self):
+        deployed = self.deployed()
+        sections = loaded()
+        sections['/app/bin/metadesk-client.bin'][f'{TRIPLET}/libvterm.so.0'] = f'{TRIPLET}/libvterm.so.0'
+        errors, resolved = gate.check(deployed.shipped(), gate.parse_ldd(ldd(sections)), deployed.elfs())
+        self.assertIn(f'/app/bin/metadesk-client.bin: libvterm.so.0 loads from {TRIPLET}/libvterm.so.0, not the '
+                      '/app/lib/libvterm.so.0 we ship (runtime-resolved duplicate)', errors)
+
+    def test_every_misplaced_copy_and_escaping_symlink_is_reported(self):
+        deployed = self.deployed()
+        (deployed.root / 'lib64').mkdir()
+        (deployed.root / 'lib64/libopus.so.0.11.1').write_bytes(ELF)  # same name as the /app/lib copy
+        (deployed.root / 'lib/libspeex.so.1').symlink_to('/usr/lib/aarch64-linux-gnu/libspeex.so.1')
+        (deployed.root / 'lib/libogg.so.0').symlink_to('../../lib/libogg.so.0')
+        (deployed.root / 'lib/libok.so.1').symlink_to('/app/lib/libvterm.so.0.0.3')
+        self.assertEqual(gate.placement_errors(deployed.root), [
+            '/app/lib/libogg.so.0: symlink to ../../lib/libogg.so.0, outside the app',
+            '/app/lib/libspeex.so.1: symlink to /usr/lib/aarch64-linux-gnu/libspeex.so.1, outside the app',
+            '/app/lib64/libopus.so.0.11.1: shipped outside /app/lib, which is the only app library directory '
+            'the Flatpak loader searches'])
 
     def run_cli(self, deployed, sections):
         """The CLI against stub flatpak and readelf: argument wiring and exit status."""

@@ -8,7 +8,8 @@ every shipped ELF file, with the library path the shipped launchers set
 (wrap-runtime.sh), and requires that
 
   * every shared library we ship is in /app/lib, the only app directory the
-    Flatpak loader searches;
+    Flatpak loader searches, and no shipped symlink leads out of the app;
+  * ldd succeeds on every shipped ELF file (or reports it static);
   * every soname we ship (file name or ELF SONAME) resolves to /app/lib, not
     to a runtime copy of the same library;
   * nothing resolves to another app directory, and nothing is "not found".
@@ -18,7 +19,9 @@ On success prints {soname: loaded path} for the release inventory.
 usage: check-loaded-libraries.py DEPLOYED_FILES APP_ID
 """
 import json
+import os
 from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import subprocess
 import sys
@@ -44,13 +47,33 @@ def readelf_soname(path):
     return match.group(1) if match else None
 
 
+def library_paths(root):
+    """Every shipped shared library file or symlink, relative to ROOT."""
+    return [PurePosixPath(path.relative_to(root).as_posix()) for path in sorted(root.rglob('*'))
+            if LIBRARY.search(path.name) and (path.is_file() or path.is_symlink())]
+
+
+def placement_errors(root):
+    """Libraries outside /app/lib, and library symlinks that leave the app."""
+    errors = []
+    for relative in library_paths(root):
+        if relative.parent != LIBDIR:
+            errors.append(f'/app/{relative}: shipped outside /app/lib, which is the only app '
+                          'library directory the Flatpak loader searches')
+        if (root / relative).is_symlink():
+            target = os.readlink(root / relative)
+            inside = target.removeprefix('/app/') if target.startswith('/app/') else (
+                None if target.startswith('/') else posixpath.normpath(posixpath.join(str(relative.parent), target)))
+            if inside is None or inside.startswith('../') or inside == '..':
+                errors.append(f'/app/{relative}: symlink to {target}, outside the app')
+    return errors
+
+
 def shipped_libraries(root, soname=readelf_soname):
     """{name: relative path} by file name (symlinks too) and by ELF SONAME."""
     shipped = {}
-    for path in sorted(root.rglob('*')):
-        if not LIBRARY.search(path.name) or not (path.is_file() or path.is_symlink()):
-            continue
-        relative = PurePosixPath(path.relative_to(root).as_posix())
+    for relative in library_paths(root):
+        path = root / relative
         shipped.setdefault(path.name, relative)
         if path.is_file() and not path.is_symlink():
             name = soname(path)
@@ -59,32 +82,49 @@ def shipped_libraries(root, soname=readelf_soname):
     return shipped
 
 
+STATUS = 'ldd-status '
+STATIC = ('not a dynamic executable', 'statically linked')
+
+
 def parse_ldd(text):
-    """{elf: {soname: path or None}} from `printf 'ELF:\\n'; ldd ELF` sections."""
+    """{elf: {'resolved': {soname: path or None}, 'status': int, 'output': [lines]}}
+    from the `ELF:`, ldd output, `ldd-status N` sections sandbox_ldd prints."""
     sections, current = {}, None
     for line in text.splitlines():
         if line and not line[0].isspace() and line.endswith(':'):
-            current = sections.setdefault(line[:-1], {})
+            current = sections.setdefault(line[:-1], {'resolved': {}, 'status': None, 'output': []})
             continue
+        if current is None:
+            continue
+        if line.startswith(STATUS):
+            current['status'] = int(line[len(STATUS):])
+            continue
+        current['output'].append(line.strip())
         match = re.match(r'\s+(\S+) => (?:not found|(\S+))', line)
-        if match and current is not None:
-            current[match.group(1)] = match.group(2)
+        if match:
+            current['resolved'][match.group(1)] = match.group(2)
+        elif match := re.match(r'\s+(/\S+) \(0x[0-9a-f]+\)$', line):
+            # A NEEDED entry with a path, or the dynamic loader itself.
+            current['resolved'][PurePosixPath(match.group(1)).name] = match.group(1)
     return sections
 
 
 def check(shipped, sections, expected):
     """Errors for the policy in the module docstring; empty when it holds."""
     errors = []
-    for name, relative in sorted(shipped.items()):
-        if name == relative.name and relative.parent != LIBDIR:
-            errors.append(f'/app/{relative}: shipped outside /app/lib, which is the only app '
-                          'library directory the Flatpak loader searches')
     for elf in expected:
-        if elf not in sections:
+        section = sections.get(elf)
+        if section is None or section['status'] is None:
             errors.append(f'{elf}: no ldd result from the sandbox')
+        # A non-zero status is explained by a static file, or by the "not
+        # found" libraries reported below; anything else is ldd not working.
+        elif (section['status'] != 0 and None not in section['resolved'].values()
+              and not any(marker in line for line in section['output'] for marker in STATIC)):
+            errors.append(f'{elf}: ldd failed in the sandbox (status {section["status"]}): '
+                          + (section['output'][0] if section['output'] else 'no output'))
     loaded = {}
-    for elf, resolved in sorted(sections.items()):
-        for name, path in sorted(resolved.items()):
+    for elf, section in sorted(sections.items()):
+        for name, path in sorted(section['resolved'].items()):
             if path is None:
                 errors.append(f'{elf}: {name} not found in the sandbox')
                 continue
@@ -105,7 +145,7 @@ LAUNCHER_PATH = 'export LD_LIBRARY_PATH="/app/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY
 
 def sandbox_ldd(app_id, elfs):
     """One ldd section per file, by the sandbox's loader with the launchers' path."""
-    script = LAUNCHER_PATH + '; for f do printf "%s:\\n" "$f"; ldd "$f" 2>&1 || :; done'
+    script = LAUNCHER_PATH + f'; for f do printf "%s:\\n" "$f"; ldd "$f" 2>&1; echo "{STATUS}$?"; done'
     return subprocess.run(['flatpak', 'run', '--user', '--command=sh', app_id, '-c', script, 'sh', *elfs],
                           check=True, capture_output=True, text=True).stdout
 
@@ -118,6 +158,7 @@ def main(argv):
     if not elfs:
         sys.exit(f'{root}: no ELF files')
     errors, loaded = check(shipped_libraries(root), parse_ldd(sandbox_ldd(app_id, elfs)), elfs)
+    errors = placement_errors(root) + errors
     if errors:
         print(f'{app_id}: shipped libraries are not the ones the sandbox loads:', file=sys.stderr)
         print('\n'.join(errors), file=sys.stderr)
