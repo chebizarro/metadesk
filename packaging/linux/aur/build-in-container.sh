@@ -54,11 +54,15 @@ runuser -u builder -- sh -ec "cd $pkg && makepkg --verifysource && makepkg --cle
 cp "$pkg/PKGBUILD" "$pkg"/metadesk-bin-*.pkg.tar.* "$out/"
 pacman -Qip "$out"/metadesk-bin-*.pkg.tar.* | sed -n 's/^Depends On *: //p' > "$out/requires.txt"
 namcap "$pkg/PKGBUILD" > "$out/namcap-PKGBUILD.txt"
-namcap -i "$out"/metadesk-bin-*.pkg.tar.* > "$out/namcap-package.txt"
+# namcap/sitecustomize.py makes namcap's library lookup work on aarch64 too.
+PYTHONPATH=$aur/namcap namcap -i "$out"/metadesk-bin-*.pkg.tar.* > "$out/namcap-package.txt"
 cat "$out/namcap-PKGBUILD.txt" "$out/namcap-package.txt"
-# The recipe is clean, and the package has no namcap error, no
-# architecture literal and no ELF file without full RELRO.
+# The recipe is clean. The package has no namcap error (among them a linked
+# library whose package depends lacks), no architecture literal and no ELF
+# file without full RELRO, and namcap could resolve every library it links.
 [ ! -s "$out/namcap-PKGBUILD.txt" ]
 # (if, not "! grep": set -e ignores a negated command.)
-if grep -E ' E: |specific-host-type-used|lacks FULL RELRO' "$out/namcap-package.txt"; then exit 1; fi
+if grep -E ' E: |specific-host-type-used|lacks FULL RELRO|uninstalled dependency' "$out/namcap-package.txt"; then
+    exit 1
+fi
 chmod -R a+rX "$out"

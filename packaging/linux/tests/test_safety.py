@@ -204,6 +204,47 @@ exit 0
         self.assertIn('archive=metadesk-$tag-archlinux-$arch.tar.gz', producer)
         self.assertIn('-e "s/^pkgver=.*/pkgver=$pkgver/" -e "s/^_tag=.*/_tag=$tag/"', producer)
 
+    def test_namcap_library_cache_includes_aarch64(self):
+        # namcap 3.6 files non-x86-64 ldconfig entries under i686 and looks
+        # 64-bit NEEDED libraries up under x86-64 only (md-njz4).
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            rules = tmp / 'Namcap/rules'
+            rules.mkdir(parents=True)
+            (tmp / 'Namcap/__init__.py').write_text('')
+            (rules / '__init__.py').write_text('')
+            (rules / 'sodepends.py').write_text('''import re, subprocess
+libcache = {"i686": {}, "x86-64": {}}
+def filllibcache():
+    out = subprocess.run("ldconfig -p", shell=True, capture_output=True, text=True).stdout
+    for j in out.splitlines():
+        g = re.match(r"\\s*(.*) \\((.*)\\) => (.*)", j)
+        if g is not None:
+            if g.group(2).startswith("libc6,x86-64"):
+                libcache["x86-64"][g.group(1)] = g.group(3)
+            else:
+                libcache["i686"][g.group(1)] = g.group(3)
+''')
+            (tmp / 'ldconfig').write_text("#!/bin/sh\ncat <<'EOF'\n" '2 libs found in cache `/etc/ld.so.cache\'\n'
+                                          '\tlibnsync.so.1 (libc6,AArch64) => /usr/lib/libnsync.so.1\n'
+                                          '\tlibc.so.6 (libc6,AArch64, OS ABI: Linux 3.7.0) => /usr/lib/libc.so.6\n'
+                                          '\tlibold.so.1 (libc6) => /usr/lib32/libold.so.1\nEOF\n')
+            (tmp / 'ldconfig').chmod(0o755)
+            probe = ('import Namcap.rules.sodepends as s, json; s.filllibcache(); '
+                     'print(json.dumps(s.libcache, sort_keys=True))')
+            def cache(site):
+                path = os.pathsep.join(filter(None, (site, str(tmp))))
+                env = dict(os.environ, PYTHONPATH=path, PATH=f'{tmp}{os.pathsep}{os.environ["PATH"]}')
+                return json.loads(subprocess.check_output([sys.executable, '-c', probe], env=env, text=True))
+            import json
+            self.assertEqual(cache(None)['x86-64'], {})
+            filled = cache(str(LINUX / 'aur/namcap'))
+            self.assertEqual(filled['x86-64'], {'libnsync.so.1': '/usr/lib/libnsync.so.1', 'libc.so.6': '/usr/lib/libc.so.6'})
+            self.assertEqual(filled['i686']['libold.so.1'], '/usr/lib32/libold.so.1')
+        producer = (LINUX / 'aur/build-in-container.sh').read_text()
+        self.assertIn('PYTHONPATH=$aur/namcap namcap -i', producer)
+        self.assertIn('uninstalled dependency', producer)
+
     def test_release_checksums_are_not_skipped(self):
         text = (LINUX / 'aur/PKGBUILD').read_text()
         self.assertNotIn("=('SKIP')", text)
