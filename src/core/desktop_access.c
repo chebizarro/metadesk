@@ -2,6 +2,15 @@
 #include "session.h"
 #define MD_LOG_TAG "desktop-access"
 #include "log.h"
+#include <string.h>
+
+/* A repeated activation with an unchanged status is not news to operators. */
+#define REPEAT_LEVEL(d) ((d)->repeat ? MD_LOG_DEBUG : MD_LOG_INFO)
+
+static bool same_status(MdDesktopAccessStatus a, MdDesktopAccessStatus b) {
+    return a.state && b.state && !strcmp(a.state, b.state) && !strcmp(a.reason, b.reason) &&
+        a.restart_may_be_needed == b.restart_may_be_needed;
+}
 
 cJSON *md_desktop_access_json(MdDesktopAccessStatus status) {
     if (!status.state) return NULL;
@@ -142,7 +151,7 @@ static bool restore(MdDesktopAccess *d, GDBusConnection *bus, GSettings *setting
         gboolean enabled, reader;
         if (!read_status(bus, &enabled, &reader)) return false;
         if (reader) {
-            MD_LOG_I("desktop accessibility: left enabled for the active screen reader");
+            md_log_emit(REPEAT_LEVEL(d), MD_LOG_TAG, "desktop accessibility: left enabled for the active screen reader");
         } else {
             if (persistent && (!settings || !g_settings_is_writable(settings, KEY))) return false;
             if (enabled && !set_enabled(bus, FALSE)) return false;
@@ -152,7 +161,7 @@ static bool restore(MdDesktopAccess *d, GDBusConnection *bus, GSettings *setting
                 g_settings_sync();
                 if (g_settings_get_boolean(settings, KEY)) return false;
             }
-            MD_LOG_I("desktop accessibility: restored previous off state");
+            md_log_emit(REPEAT_LEVEL(d), MD_LOG_TAG, "desktop accessibility: restored previous off state");
         }
     }
     return !unlinkat(d->dir, MARKER, 0) && !fsync(d->dir);
@@ -285,9 +294,13 @@ void md_desktop_access_update(MdDesktopAccess *d, uint32_t grants) {
         return;
     }
     if (agent) {
+        d->repeat = false; /* reconciliation inside start() is always reported */
         d->status = start(d);
-        MD_LOG_I("desktop accessibility: %s: %s%s", d->status.state, d->status.reason,
-                 d->status.restart_may_be_needed ? "; apps started earlier may need a restart" : "");
+        d->repeat = same_status(d->status, d->reported);
+        d->reported = d->status;
+        md_log_emit(REPEAT_LEVEL(d), MD_LOG_TAG, "desktop accessibility: %s: %s%s", d->status.state,
+                    d->status.reason,
+                    d->status.restart_may_be_needed ? "; apps started earlier may need a restart" : "");
         return;
     }
     d->status = (MdDesktopAccessStatus){"idle", "No active agent session", false};
@@ -296,7 +309,7 @@ void md_desktop_access_update(MdDesktopAccess *d, uint32_t grants) {
         g_autoptr(GDBusConnection) bus = session_bus();
         g_autoptr(GSettings) settings = toolkit_settings();
         if (!restore(d, bus, settings)) {
-            d->status = (MdDesktopAccessStatus){"unavailable", "Could not restore desktop accessibility; recovery marker retained", false};
+            d->status = d->reported = (MdDesktopAccessStatus){"unavailable", "Could not restore desktop accessibility; recovery marker retained", false};
             MD_LOG_W("desktop accessibility: %s", d->status.reason);
         }
         unlock_state(d);

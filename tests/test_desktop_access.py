@@ -72,9 +72,9 @@ def private_bus(root, *, deny_set=False, generic=False):
 
 
 @contextmanager
-def driver(exe, env, *options):
+def driver(exe, env, *options, stderr=None):
     p = subprocess.Popen([exe, *options], env=env, text=True, stdin=subprocess.PIPE,
-                         stdout=subprocess.PIPE)
+                         stdout=subprocess.PIPE, stderr=stderr)
     try:
         yield p
     finally:
@@ -166,6 +166,27 @@ def main(exe):
                 assert line(p) == "idle" and enabled(env) and marker.exists()
             with driver(exe, env) as p:
                 assert line(p) == "idle" and not enabled(env) and not marker.exists()
+        with private_bus(root / "logs") as env:
+            # md-j65y: every MCP HTTP request activates the lease. Unchanged
+            # statuses repeat at DEBUG; the first line and real changes stay INFO.
+            env.pop("MD_LOG_LEVEL", None)
+            log = root / "logs.stderr"
+            with open(log, "w") as err, driver(exe, env, stderr=err) as p:
+                assert line(p) == "idle"
+                for _ in range(3):
+                    assert send(p, "agent") == "enabled_by_host" and enabled(env)
+                    assert send(p, "end") == "idle" and not enabled(env)
+                set_enabled(env, "true")
+                for _ in range(2):
+                    assert send(p, "agent") == "already_enabled"
+                    assert send(p, "end") == "idle" and enabled(env)
+                set_enabled(env, "false")
+                assert send(p, "agent") == "enabled_by_host"
+                assert send(p, "end") == "idle" and not enabled(env)
+            info = [l.split("desktop accessibility: ", 1)[1].split(": ", 1)[0]
+                    for l in log.read_text().splitlines() if l.startswith("INFO: desktop-access: ")]
+            assert info == ["enabled_by_host", "restored previous off state", "already_enabled",
+                            "enabled_by_host", "restored previous off state"], info
         with private_bus(root / "denied", deny_set=True) as env:
             with driver(exe, env) as p:
                 assert line(p) == "idle"
@@ -178,7 +199,7 @@ def main(exe):
                 marker = root / "generic/state/metadesk/desktop-access.restore"
                 assert marker.read_text().startswith("bus:")
                 assert send(p, "end") == "idle" and not enabled(env) and not marker.exists()
-        print("PASS: private launcher: video, grant enable/loss, clean stop, already on, opt-out, crash recovery, denied setter, no GNOME schema")
+        print("PASS: private launcher: video, grant enable/loss, clean stop, already on, opt-out, crash recovery, status logged on change only, denied setter, no GNOME schema")
     return 0
 
 

@@ -17,6 +17,10 @@ typedef struct {
     bool automatic, active;
     int dir, lock;
     MdDesktopAccessStatus status;
+    /* Last activation status logged at INFO. An activation that reports the
+     * same status again (each MCP HTTP request activates) logs at DEBUG. */
+    MdDesktopAccessStatus reported;
+    bool repeat;
     MdDesktopAccessGroup *group;
 } MdDesktopAccess;
 
