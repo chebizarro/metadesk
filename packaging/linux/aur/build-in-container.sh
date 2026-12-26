@@ -33,8 +33,9 @@ MD_RELEASE_TAG=$tag MD_FIPSNODE_PREFIX="$work/fipsnode-prefix" \
 out=$work/out
 mkdir "$out"
 archive=metadesk-$tag-archlinux-$arch.tar.gz
-tar -C "$work/native" --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" -cf - tree |
-    gzip -n > "$out/$archive"
+# One command, so set -e sees a failed read as well as a failed write.
+tar -C "$work/native" --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" \
+    --use-compress-program='gzip -n' -cf "$out/$archive" tree
 cp "$work/native/tree/usr/share/metadesk/metadesk-bundle.json" "$out/"
 
 # makepkg refuses root; the builder's directory stays inside the container.
@@ -45,8 +46,14 @@ sum=$(sha256sum "$out/$archive" | cut -d ' ' -f 1)
 upper=$(printf '%s' "$arch" | tr '[:lower:]' '[:upper:]')
 sed -e "s/^pkgver=.*/pkgver=$pkgver/" -e "s/^_tag=.*/_tag=$tag/" -e "s/OWNER_SHA256_$upper/$sum/" \
     "$aur/PKGBUILD" > "$pkg/PKGBUILD"
-# Exactly three lines differ from the template.
-[ "$(diff "$aur/PKGBUILD" "$pkg/PKGBUILD" | grep -c '^>')" = 3 ]
+# Those three lines carry these values (pkgver may already match the
+# template's) and nothing else differs from the template.
+grep -v -e '^pkgver=' -e '^_tag=' -e "OWNER_SHA256_$upper" "$aur/PKGBUILD" > "$work/PKGBUILD.template-rest"
+grep -v -e '^pkgver=' -e '^_tag=' -e "^sha256sums_$arch=" "$pkg/PKGBUILD" > "$work/PKGBUILD.rendered-rest"
+cmp "$work/PKGBUILD.template-rest" "$work/PKGBUILD.rendered-rest"
+grep -qx "pkgver=$pkgver" "$pkg/PKGBUILD"
+grep -qx "_tag=$tag" "$pkg/PKGBUILD"
+grep -qx "sha256sums_$arch=('$sum')" "$pkg/PKGBUILD"
 # makepkg uses a source already in place instead of downloading it.
 cp "$out/$archive" "$pkg/"
 chown -R builder "$pkg"

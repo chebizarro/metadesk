@@ -204,6 +204,35 @@ exit 0
         self.assertIn('archive=metadesk-$tag-archlinux-$arch.tar.gz', producer)
         self.assertIn('-e "s/^pkgver=.*/pkgver=$pkgver/" -e "s/^_tag=.*/_tag=$tag/"', producer)
 
+    def render_aur(self, tag, pkgver, arch, template=None):
+        """The producer's own PKGBUILD rendering and checks, on a copy of the recipe."""
+        producer = (LINUX / 'aur/build-in-container.sh').read_text().splitlines()
+        first = next(i for i, line in enumerate(producer) if line.startswith('sed -e "s/^pkgver='))
+        last = next(i for i, line in enumerate(producer) if line.startswith('grep -qx "sha256sums_'))
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / 'aur').mkdir()
+            (tmp / 'pkg').mkdir()
+            (tmp / 'aur/PKGBUILD').write_text(template or (LINUX / 'aur/PKGBUILD').read_text())
+            script = '\n'.join(['set -eu', *producer[first:last + 1]])
+            env = dict(os.environ, aur=str(tmp / 'aur'), pkg=str(tmp / 'pkg'), work=str(tmp), tag=tag,
+                       pkgver=pkgver, arch=arch, upper=arch.upper(), sum='d' * 64)
+            result = subprocess.run(['sh', '-c', script], env=env, capture_output=True, text=True)
+            rendered = (tmp / 'pkg/PKGBUILD').read_text() if (tmp / 'pkg/PKGBUILD').exists() else ''
+            return result.returncode, rendered
+
+    def test_aur_rendering_accepts_final_and_pre_releases(self):
+        for tag, pkgver in (('v0.1.0', '0.1.0'), ('v0.1.0-alpha.6', '0.1.0alpha.6')):
+            for arch in ('x86_64', 'aarch64'):
+                with self.subTest(tag=tag, arch=arch):
+                    status, rendered = self.render_aur(tag, pkgver, arch)
+                    self.assertEqual(status, 0)
+                    self.assertIn(f"sha256sums_{arch}=('{'d' * 64}')\n", rendered)
+                    self.assertIn(f'_tag={tag}\n', rendered)
+        # Anything else that differs from the template is refused.
+        template = (LINUX / 'aur/PKGBUILD').read_text().replace("pkgrel=1\n", "pkgrel=1\n#OWNER_SHA256_X86_64 extra\n")
+        self.assertNotEqual(self.render_aur('v0.1.0', '0.1.0', 'x86_64', template)[0], 0)
+
     def test_namcap_library_cache_includes_aarch64(self):
         # namcap 3.6 files non-x86-64 ldconfig entries under i686 and looks
         # 64-bit NEEDED libraries up under x86-64 only (md-njz4).
