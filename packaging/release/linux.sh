@@ -25,7 +25,8 @@ install_tools() {
             if [[ $arch == x86_64 ]]; then packages+=(libvpl-dev); fi ;;
         # AppStream compose rasterizes the shipped SVG; the loader is only
         # a recommendation on Noble and differs across hosted image baselines.
-        flatpak) packages=(flatpak flatpak-builder elfutils appstream librsvg2-common) ;;
+        # binutils: readelf for the shipped-versus-loaded library gate.
+        flatpak) packages=(flatpak flatpak-builder elfutils binutils appstream librsvg2-common) ;;
         *) return 2 ;;
     esac
     # Match the CI workaround for stalled EC2 mirrors (leave ports mirrors alone).
@@ -233,6 +234,9 @@ build_flatpak() {
         local deployed
         deployed=$(flatpak info --user --show-location "$id")/files
         reject_codecs "$deployed"
+        # What the sandbox loads, not only what it ships: every library we
+        # ship must be the one that resolves (md-50ig).
+        python3 packaging/flatpak/check-loaded-libraries.py "$deployed" "$id" > "$work/loaded-libraries.json"
         local node_revision
         node_revision=$(< "$deployed/share/metadesk/fipsnode-nostrc-revision")
         [[ $node_revision == "$NOSTRC_FIPS_REVISION" ]]
@@ -250,10 +254,10 @@ build_flatpak() {
         # Include the frontend module (which also builds the Manager's client).
         # Keep common module records verbatim for the reviewed-source verifier.
         jq -e --slurpfile common "$modules" --rawfile refs "$work/runtime-refs.txt" \
-            --slurpfile libs "$work/libraries.json" --arg app_commit "$(flatpak info --user --show-commit "$id")" \
+            --slurpfile libs "$work/libraries.json" --slurpfile loaded "$work/loaded-libraries.json" --arg app_commit "$(flatpak info --user --show-commit "$id")" \
             --arg node "$node_revision" '
             {modules: [.modules[] | if . == "modules.json" then $common[0].modules[] else . end],
-             flatpak_refs:$refs, app_commit:$app_commit, libraries:$libs[0],
+             flatpak_refs:$refs, app_commit:$app_commit, libraries:$libs[0], loaded_libraries:$loaded[0],
              fips:{embedded_node:"static in libmetadesk", fipsnode_nostrc_revision:$node}}
             | if all(.modules[]; type == "object") then . else error("unexpanded Flatpak module include") end
             ' "$manifest" > "$work/inventory.json"
