@@ -108,43 +108,88 @@ static bool trusted(PSID sid, PSID user) {
         IsWellKnownSid(sid, WinBuiltinAdministratorsSid);
 }
 
+static const char *sid_text(PSID sid, char out[192]) {
+    char *text = NULL;
+    if (sid && ConvertSidToStringSidA(sid, &text)) {
+        snprintf(out, 192, "%s", text);
+        LocalFree(text);
+    } else snprintf(out, 192, "(unreadable SID)");
+    return out;
+}
+
+static void win_refuse(char *why, const char *what, DWORD error) {
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+        file_root_refuse(why, "%s does not exist", what);
+    else if (error == ERROR_DIRECTORY)
+        file_root_refuse(why, "%s is not a directory", what);
+    else if (error == ERROR_ACCESS_DENIED)
+        file_root_refuse(why, "%s: access denied", what);
+    else if (error == ERROR_INVALID_NAME)
+        file_root_refuse(why, "%s is not a valid name", what);
+    else file_root_refuse(why, "%s: Windows error %lu", what, (unsigned long)error);
+}
+
 /* No other principal may mutate export directories. Drops additionally
  * disallow third-party access, and staging must have our exact private ACL.
  * Reject ACE forms we do not interpret rather than guessing their grants. */
-static bool controlled(FileRoot *r, HANDLE file, bool stage) {
+static bool controlled_why(FileRoot *r, HANDLE file, bool stage, char *why) {
     PSID owner = NULL, user = r->user->User.Sid;
     PACL acl = NULL;
     PSECURITY_DESCRIPTOR sd = NULL;
-    if (GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION |
-        DACL_SECURITY_INFORMATION, &owner, NULL, &acl, NULL, &sd) != ERROR_SUCCESS)
+    char a[192], b[192];
+    DWORD error = GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION |
+        DACL_SECURITY_INFORMATION, &owner, NULL, &acl, NULL, &sd);
+    if (error != ERROR_SUCCESS) {
+        win_refuse(why, "its owner and DACL", error);
         return false;
+    }
     bool private = r->write || stage;
-    bool ok = owner && acl && (private ? EqualSid(owner, user) : trusted(owner, user));
+    bool ok = true;
+    if (!owner) ok = file_root_refuse(why, "it has no owner");
+    else if (!acl) ok = file_root_refuse(why, "it has a NULL DACL, which grants everyone full access");
+    else if (private ? !EqualSid(owner, user) : !trusted(owner, user))
+        ok = file_root_refuse(why, private ? "owner %s is not the host user %s" :
+                              "owner %s is not the host user %s, SYSTEM or Administrators",
+                              sid_text(owner, a), sid_text(user, b));
     if (ok && stage) {
         SECURITY_DESCRIPTOR_CONTROL control;
         DWORD revision;
-        ok = acl->AceCount == 1 && GetSecurityDescriptorControl(sd, &control, &revision) &&
-            (control & SE_DACL_PROTECTED);
+        ok = (acl->AceCount == 1 && GetSecurityDescriptorControl(sd, &control, &revision) &&
+              (control & SE_DACL_PROTECTED)) ||
+            file_root_refuse(why, "staging DACL is not one protected entry (%u entries)", acl->AceCount);
     }
     for (DWORD i = 0; ok && i < acl->AceCount; ++i) {
         void *entry;
-        if (!GetAce(acl, i, &entry)) { ok = false; break; }
+        if (!GetAce(acl, i, &entry)) { ok = file_root_refuse(why, "cannot read DACL entry %lu", i); break; }
         ACCESS_ALLOWED_ACE *ace = entry;
         if (!stage && ace->Header.AceType == ACCESS_DENIED_ACE_TYPE) continue;
-        if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE) { ok = false; break; }
+        if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE) {
+            ok = file_root_refuse(why, "DACL entry %lu has unsupported ACE type %u", i, ace->Header.AceType);
+            break;
+        }
         if (stage) {
-            ok = !ace->Header.AceFlags && EqualSid(&ace->SidStart, user) &&
-                ace->Mask == FILE_ALL_ACCESS;
+            ok = (!ace->Header.AceFlags && EqualSid(&ace->SidStart, user) &&
+                  ace->Mask == FILE_ALL_ACCESS) ||
+                file_root_refuse(why, "staging DACL entry is not full access for the host user only");
         } else if (!(ace->Header.AceFlags & INHERIT_ONLY_ACE)) {
             const DWORD mutation = FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD |
                 FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | DELETE | WRITE_DAC | WRITE_OWNER |
                 GENERIC_ALL | GENERIC_WRITE | MAXIMUM_ALLOWED;
-            ok = private ? EqualSid(&ace->SidStart, user) :
-                !(ace->Mask & mutation) || trusted(&ace->SidStart, user);
+            PSID sid = &ace->SidStart;
+            if (private && !EqualSid(sid, user))
+                ok = file_root_refuse(why, "DACL entry %lu grants %s access (mask 0x%08lx); write roots may "
+                                      "grant access only to the host user", i, sid_text(sid, a), ace->Mask);
+            else if (!private && (ace->Mask & mutation) && !trusted(sid, user))
+                ok = file_root_refuse(why, "DACL entry %lu lets %s modify it (mask 0x%08lx)",
+                                      i, sid_text(sid, a), ace->Mask);
         }
     }
     LocalFree(sd);
     return ok;
+}
+
+static bool controlled(FileRoot *r, HANDLE file, bool stage) {
+    return controlled_why(r, file, stage, NULL);
 }
 
 static PSECURITY_DESCRIPTOR private_descriptor(PSID user) {
@@ -168,13 +213,24 @@ static bool utf16(const char *path, wchar_t *out, int cap) {
     return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, out, cap) != 0;
 }
 
-static FileRoot *pin_root(const char *path, HostFileDirection direction, bool clipboard) {
+static FileRoot *pin_root(const char *path, HostFileDirection direction, bool clipboard, char *why) {
     wchar_t copy[MD_POLICY_PATH_MAX];
     if (!utf16(path, copy, MD_POLICY_PATH_MAX) ||
         !((copy[0] >= L'A' && copy[0] <= L'Z') || (copy[0] >= L'a' && copy[0] <= L'z')) ||
-        copy[1] != L':' || copy[2] != L'/' || (!copy[3] && !clipboard)) return NULL;
+        copy[1] != L':' || copy[2] != L'/') {
+        file_root_refuse(why, "path is not an absolute drive path such as C:/Folder");
+        return NULL;
+    }
+    if (!copy[3] && !clipboard) {
+        file_root_refuse(why, "a drive root cannot be a file root");
+        return NULL;
+    }
     wchar_t drive[] = {copy[0], L':', L'\\', 0};
-    if (GetDriveTypeW(drive) != DRIVE_FIXED) return NULL;
+    UINT type = GetDriveTypeW(drive);
+    if (type != DRIVE_FIXED) {
+        file_root_refuse(why, "drive %lc: is not a fixed local drive (drive type %u)", (wint_t)copy[0], type);
+        return NULL;
+    }
     size_t capacity = 2;
     for (const wchar_t *p = copy + 3; *p; ++p) if (*p == L'/') ++capacity;
 
@@ -189,34 +245,72 @@ static FileRoot *pin_root(const char *path, HostFileDirection direction, bool cl
     r->user = current_user();
     r->dirs = calloc(capacity, sizeof(*r->dirs));
     r->ids = calloc(capacity, sizeof(*r->ids));
-    if (!r->create || !r->set_info || !r->error || !r->user || !r->dirs || !r->ids) goto fail;
-    if (r->write && !(r->private_sd = private_descriptor(r->user->User.Sid))) goto fail;
+    if (!r->create || !r->set_info || !r->error || !r->dirs || !r->ids) {
+        file_root_refuse(why, "out of memory or native file API unavailable");
+        goto fail;
+    }
+    if (!r->user) {
+        file_root_refuse(why, "cannot read the host user's token (Windows error %lu)", GetLastError());
+        goto fail;
+    }
+    if (r->write && !(r->private_sd = private_descriptor(r->user->User.Sid))) {
+        file_root_refuse(why, "cannot build the private staging DACL (Windows error %lu)", GetLastError());
+        goto fail;
+    }
 
+    char name[MD_POLICY_PATH_MAX];
+    snprintf(name, sizeof(name), "drive %lc:", (wint_t)copy[0]);
     HANDLE h = CreateFileW(drive, FILE_TRAVERSE | FILE_READ_ATTRIBUTES, DIR_SHARE, NULL,
         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (h == INVALID_HANDLE_VALUE) goto fail;
+    if (h == INVALID_HANDLE_VALUE) {
+        win_refuse(why, name, GetLastError());
+        goto fail;
+    }
     r->dirs[r->count++] = h;
     wchar_t fs[16], volume[128];
     DWORD len = GetFinalPathNameByHandleW(h, volume, 128, VOLUME_NAME_GUID);
+    if (!info(h, &r->ids[0], true)) {
+        file_root_refuse(why, "%s is a reparse point or not a directory", name);
+        goto fail;
+    }
+    if (!GetVolumeInformationByHandleW(h, NULL, 0, NULL, NULL, NULL, fs, 16)) {
+        win_refuse(why, "its volume's filesystem", GetLastError());
+        goto fail;
+    }
+    if (wcscmp(fs, L"NTFS")) {
+        file_root_refuse(why, "filesystem '%ls' is not NTFS", fs);
+        goto fail;
+    }
     /* A SUBST drive may point to a directory, not a physical volume root. */
-    if (!info(h, &r->ids[0], true) ||
-        !GetVolumeInformationByHandleW(h, NULL, 0, NULL, NULL, NULL, fs, 16) ||
-        wcscmp(fs, L"NTFS") || len < 13 || len >= 128 ||
-        wcsncmp(volume, L"\\\\?\\Volume{", 11) || wcscmp(volume + len - 2, L"}\\")) goto fail;
+    if (len < 13 || len >= 128 ||
+        wcsncmp(volume, L"\\\\?\\Volume{", 11) || wcscmp(volume + len - 2, L"}\\")) {
+        file_root_refuse(why, "%s is not a volume root (a SUBST or mapped alias)", name);
+        goto fail;
+    }
 
     for (wchar_t *part = copy + 3; copy[3];) {
         wchar_t *slash = wcschr(part, L'/');
         if (slash) *slash = 0;
+        snprintf(name, sizeof(name), "path component '%ls'", part);
         h = open_dir(r, h, part, !clipboard && !slash);
-        if (h == INVALID_HANDLE_VALUE) goto fail;
+        if (h == INVALID_HANDLE_VALUE) {
+            win_refuse(why, name, GetLastError());
+            goto fail;
+        }
         size_t i = r->count++;
         r->dirs[i] = h;
-        if (!info(h, &r->ids[i], true) ||
-            r->ids[i].dwVolumeSerialNumber != r->ids[0].dwVolumeSerialNumber) goto fail;
+        if (!info(h, &r->ids[i], true)) {
+            file_root_refuse(why, "%s is a reparse point (symbolic link, junction or mount point)", name);
+            goto fail;
+        }
+        if (r->ids[i].dwVolumeSerialNumber != r->ids[0].dwVolumeSerialNumber) {
+            file_root_refuse(why, "%s is on another volume (a mount point)", name);
+            goto fail;
+        }
         if (!slash) break;
         part = slash + 1;
     }
-    if (!clipboard && !controlled(r, h, false)) goto fail;
+    if (!clipboard && !controlled_why(r, h, false, why)) goto fail;
     atomic_init(&r->enabled, true);
     return r;
 fail:
@@ -224,11 +318,11 @@ fail:
     return NULL;
 }
 
-FileRoot *file_root_pin(const char *path, HostFileDirection direction) {
-    return pin_root(path, direction, false);
+FileRoot *file_root_pin(const char *path, HostFileDirection direction, char *why) {
+    return pin_root(path, direction, false, why);
 }
 FileRoot *file_root_pin_clipboard(const char *path) {
-    return pin_root(path, HOST_FILE_READ, true);
+    return pin_root(path, HOST_FILE_READ, true, NULL);
 }
 
 void file_root_close(FileRoot *r) {
@@ -245,15 +339,22 @@ bool file_root_ready(const FileRoot *r) {
     return r && atomic_load(&r->enabled);
 }
 
-static bool root_current(FileRoot *r) {
-    if (!file_root_ready(r)) return false;
+static bool root_current_why(FileRoot *r, char *why) {
+    if (!file_root_ready(r)) return file_root_refuse(why, "it was disabled after pinning");
     BY_HANDLE_FILE_INFORMATION id;
     for (size_t i = 0; i < r->count; ++i)
-        if (!info(r->dirs[i], &id, true) || !same(&id, &r->ids[i])) goto lost;
-    if (r->clipboard || controlled(r, r->dirs[r->count - 1], false)) return true;
+        if (!info(r->dirs[i], &id, true) || !same(&id, &r->ids[i])) {
+            file_root_refuse(why, "its path now names a different directory than the one pinned");
+            goto lost;
+        }
+    if (r->clipboard || controlled_why(r, r->dirs[r->count - 1], false, why)) return true;
 lost:
     atomic_store(&r->enabled, false);
     return false;
+}
+
+static bool root_current(FileRoot *r) {
+    return root_current_why(r, NULL);
 }
 
 bool file_root_overlap(FileRoot *a, FileRoot *b) {
@@ -355,28 +456,41 @@ static bool recover_dir(FileRoot *r, HANDLE dir, unsigned depth) {
     return ok;
 }
 
-bool file_root_recover(FileRoot *r) {
+bool file_root_recover(FileRoot *r, char *why) {
     HANDLE dir = r->dirs[r->count - 1];
-    if (!r->write || !root_current(r) || !recover_dir(r, dir, 0)) return false;
+    if (!r->write) return file_root_refuse(why, "it is not a write root");
+    if (!root_current_why(r, why)) return false;
+    if (!recover_dir(r, dir, 0))
+        return file_root_refuse(why, "leftover .metadesk-stage-* files could not be removed");
     unsigned char random[16];
     wchar_t a[STAGE_NAME_SIZE], b[STAGE_NAME_SIZE];
-    if (RAND_bytes(random, sizeof(random)) != 1) return false;
+    if (RAND_bytes(random, sizeof(random)) != 1) return file_root_refuse(why, "the random source failed");
     wcscpy(a, STAGE_PREFIX);
     for (size_t i = 0; i < sizeof(random); ++i)
         swprintf(a + STAGE_NAME_SIZE - 33 + 2*i, 3, L"%02x", random[i]);
     wcscpy(b, a);
     b[STAGE_NAME_SIZE - 2] = a[STAGE_NAME_SIZE - 2] == L'0' ? L'1' : L'0';
     HANDLE first = make_stage(r, dir, a);
-    if (first == INVALID_HANDLE_VALUE) return false;
+    if (first == INVALID_HANDLE_VALUE) {
+        win_refuse(why, "a staging file in it", GetLastError());
+        return false;
+    }
     HANDLE second = make_stage(r, dir, b);
     bool ok = false;
-    if (second != INVALID_HANDLE_VALUE) {
-        ok = controlled(r, first, true) && !rename_exclusive(r, first, b) && collision(GetLastError());
-        ok = remove_file(second) && ok;
+    if (second == INVALID_HANDLE_VALUE) {
+        win_refuse(why, "a staging file in it", GetLastError());
+    } else {
+        ok = controlled_why(r, first, true, why);
+        if (ok && rename_exclusive(r, first, b))
+            ok = file_root_refuse(why, "exclusive rename replaced an existing file");
+        else if (ok && !collision(GetLastError()))
+            ok = file_root_refuse(why, "exclusive rename is unsupported (Windows error %lu)", GetLastError());
+        if (!remove_file(second)) ok = file_root_refuse(why, "cannot remove a staging file");
         CloseHandle(second);
     }
-    if (ok) ok = rename_exclusive(r, first, b);
-    ok = remove_file(first) && ok;
+    if (ok && !rename_exclusive(r, first, b))
+        ok = file_root_refuse(why, "exclusive rename failed (Windows error %lu)", GetLastError());
+    if (!remove_file(first)) ok = file_root_refuse(why, "cannot remove a staging file");
     CloseHandle(first);
     return ok;
 }

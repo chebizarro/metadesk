@@ -975,6 +975,10 @@ if host_files_sources.length() > 0
     host_files_sources + host_files_test_sources + files('tests/test_file_security.c'),
     c_args : ['-DHOST_FILES_TEST'], dependencies : [dep_metadesk, dep_crypto, dep_threads] + host_files_deps)
   test('file transfer security', test_file_security, timeout : 60, workdir : meson.current_build_dir())
+  test('host file root refusal reasons', executable('test_file_root_reasons',
+    host_files_sources + host_files_test_sources + files('tests/test_file_root_reasons.c'),
+    c_args : ['-DHOST_FILES_TEST'], dependencies : [dep_metadesk, dep_crypto, dep_threads] + host_files_deps),
+    timeout : 30, workdir : meson.current_build_dir())
 endif
 # Second capability-host refusal on every platform with an isolatable lock
 # directory. macOS uses the fixed per-user temp dir; test_cohost.py covers it.

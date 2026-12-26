@@ -158,7 +158,8 @@ blocks (160 ms) of credit, so a shorter stall delays audio without dropping it.
 File roots are optional arrays of `{"id":"drop","path":"/absolute/path"}`
 entries in `read_roots` and `write_roots`; `clipboard_drop` can name one write
 root. The host checks each root's ownership at startup and logs
-`host[files]: write root 'ID' disabled` (or `read root`) for one it refuses:
+`host[files]: write root 'ID' disabled: REASON` (or `read root`) for one it
+refuses:
 
 - A write root must be a directory owned by you with no group or other
   access (`mkdir -m 700`, or `chmod 700`); on Windows, owned by you with no
@@ -168,6 +169,35 @@ root. The host checks each root's ownership at startup and logs
 - On macOS neither kind may carry ACL entries (check with `ls -led`). The
   standard `~/Desktop`, `~/Documents` and `~/Downloads` folders have one, so
   use a subfolder you create.
+
+REASON names the check that failed and the value the host saw. The status
+surfaces (`list_roots`, management `feature_status`) list only usable roots
+and carry no reason, so this log line is where to look. The reasons are:
+
+| Reason | Meaning |
+| --- | --- |
+| `owner uid U is not the host user (uid H)` | Write root not owned by you. |
+| `owner uid U is neither the host user (uid H) nor root` | Read root owned by someone else. |
+| `mode 0755 allows group or other access; write roots need 0700` | Write root mode, as observed. |
+| `mode 0775 lets group or other write; read roots must not` | Read root is group- or other-writable. |
+| `it carries an ACL (N entries; see ls -led)` | macOS: remove the ACL (`chmod -N`) or use a new subfolder. |
+| `path component 'NAME' is a symbolic link` | POSIX: no symlinks anywhere in the configured path. |
+| `path component 'NAME' is not a directory` / `does not exist` / `cannot open path component 'NAME': ERROR` | The path does not resolve to a directory. |
+| `path has an empty, '.' or '..' component` | Use a canonical absolute path. |
+| `path is not absolute …` / `path is not an absolute drive path such as C:/Folder` | Use an absolute path (`C:/...` with `/` on Windows). |
+| `the filesystem root / cannot be a file root` / `a drive root cannot be a file root` | Pick a folder. |
+| `filesystem 'NAME' is not local APFS or HFS+` / `filesystem type 0xT is not ext2/3/4, XFS, Btrfs or tmpfs` / `filesystem 'NAME' is not NTFS` | Unsupported or network filesystem. |
+| `drive X: is not a fixed local drive (drive type T)` / `drive X: is not a volume root (a SUBST or mapped alias)` | Windows: removable, network or SUBST drive. |
+| `path component 'NAME' is a reparse point (symbolic link, junction or mount point)` / `is on another volume (a mount point)` | Windows: no reparse points or volume changes in the path. |
+| `owner SID is not the host user SID` | Windows write root: owner is another account (for example Administrators). |
+| `owner SID is not the host user SID, SYSTEM or Administrators` | Windows read root owner. |
+| `DACL entry N grants SID access (mask 0xM); write roots may grant access only to the host user` | Windows write root: an allow entry (often inherited SYSTEM, Administrators or Users) names someone else. Protect the folder's DACL and keep only your own entry. |
+| `DACL entry N lets SID modify it (mask 0xM)` | Windows read root: another principal may change it. |
+| `it has a NULL DACL, which grants everyone full access` / `DACL entry N has unsupported ACE type T` | Windows: the DACL can't be accepted or interpreted. |
+| `another process (a second host or desktop profile) holds its lock` | Write root already pinned by another host. |
+| `another host process holds the per-user file recovery lock` | Another host owns write-root recovery; this one runs without write roots. |
+| `it overlaps read root 'ID' (one contains the other)` | A write root may not be inside, or contain, a read root. |
+| `cannot create a staging file in it: ERROR`, `exclusive rename (…) is unsupported: ERROR`, `leftover .metadesk-stage-* files could not be removed` | The startup write probe failed (for example a `0500` folder). |
 
 `shell_executable` and `shell_cwd` optionally replace the shell's login
 shell and starting directory with absolute paths (`C:/...` with `/` separators

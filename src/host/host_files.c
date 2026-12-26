@@ -3,6 +3,7 @@
 
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -122,7 +123,29 @@ struct HostFiles {
 
 #ifdef HOST_FILES_TEST
 bool (*host_files_test_hook)(FileTestPoint);
+void (*host_files_test_log)(const char *line);
 #endif
+
+bool file_root_refuse(char *why, const char *fmt, ...) {
+    if (why && !why[0]) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(why, FILE_ROOT_WHY_MAX, fmt, ap);
+        va_end(ap);
+    }
+    return false;
+}
+
+/* Operators see one line per refused root, with the check that failed. */
+static void root_disabled(HostFileDirection d, const char *id, const char *why) {
+    char line[64 + 33 + FILE_ROOT_WHY_MAX];
+    snprintf(line, sizeof(line), "host[files]: %s root '%s' disabled: %s",
+             d == HOST_FILE_READ ? "read" : "write", id, why[0] ? why : "unknown reason");
+    fprintf(stderr, "%s\n", line);
+#ifdef HOST_FILES_TEST
+    if (host_files_test_log) host_files_test_log(line);
+#endif
+}
 
 static uint32_t feature(HostFileDirection d) {
     return d == HOST_FILE_READ ? MD_FEATURE_FILES_READ : MD_FEATURE_FILES_WRITE;
@@ -544,6 +567,7 @@ HostFiles *host_files_create(const MdCapabilityPolicy *p, uint64_t generation,
 #endif
     strcpy(f->clipboard_drop, p->clipboard_drop);
     f->clipboard_read = !!(p->enabled & MD_FEATURE_FILES_READ);
+    char why[2][MD_POLICY_ROOT_MAX][FILE_ROOT_WHY_MAX] = {{{0}}};
     for (size_t d = 0; d < 2; ++d) {
         /* Pin even opposite-direction roots for the physical overlap check. */
         size_t count = d == HOST_FILE_READ ? p->read_count : p->write_count;
@@ -553,22 +577,25 @@ HostFiles *host_files_create(const MdCapabilityPolicy *p, uint64_t generation,
             strcpy(r->id, configs[i].id);
             strcpy(r->path, configs[i].path);
             if (d == HOST_FILE_READ || can_recover)
-                r->backend = file_root_pin(configs[i].path, d);
+                r->backend = file_root_pin(configs[i].path, d, why[d][i]);
+            else
+                file_root_refuse(why[d][i], "another host process holds the per-user file recovery lock");
         }
     }
     unsigned ready = 0;
     for (size_t i = 0; i < p->write_count; ++i) {
         Root *r = &f->roots[HOST_FILE_WRITE][i];
-        bool overlap = false;
         for (size_t j = 0; j < p->read_count; ++j)
-            overlap |= file_root_overlap(r->backend, f->roots[HOST_FILE_READ][j].backend);
-        if (overlap || (r->backend && !file_root_recover(r->backend))) {
+            if (file_root_overlap(r->backend, f->roots[HOST_FILE_READ][j].backend))
+                file_root_refuse(why[HOST_FILE_WRITE][i], "it overlaps read root '%s' (one contains the other)",
+                                 f->roots[HOST_FILE_READ][j].id);
+        if (why[HOST_FILE_WRITE][i][0] || (r->backend && !file_root_recover(r->backend, why[HOST_FILE_WRITE][i]))) {
             file_root_close(r->backend);
             r->backend = NULL;
         }
         if (r->backend) ++ready;
         else if (p->enabled & MD_FEATURE_FILES_WRITE)
-            fprintf(stderr, "host[files]: write root '%s' disabled\n", r->id);
+            root_disabled(HOST_FILE_WRITE, r->id, why[HOST_FILE_WRITE][i]);
     }
 #ifdef _WIN32
     if (!ready && f->recovery_handle) {
@@ -587,7 +614,7 @@ HostFiles *host_files_create(const MdCapabilityPolicy *p, uint64_t generation,
             file_root_close(r->backend);
             r->backend = NULL;
         } else if (r->backend) ++ready;
-        else fprintf(stderr, "host[files]: read root '%s' disabled\n", r->id);
+        else root_disabled(HOST_FILE_READ, r->id, why[HOST_FILE_READ][i]);
     }
     if (!ready && !(p->enabled & MD_FEATURE_FILES_READ)) { release_files(f); return NULL; }
     atomic_fetch_add(&f->refs, 1);

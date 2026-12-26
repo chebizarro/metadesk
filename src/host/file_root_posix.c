@@ -45,22 +45,37 @@ static bool same(const struct stat *a, const struct stat *b) {
     return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
 }
 
-static bool controlled_dir(int fd, const struct stat *st, bool write) {
-    if (write ? (st->st_uid != geteuid() || (st->st_mode & 077)) :
-                ((st->st_uid != geteuid() && st->st_uid != 0) || (st->st_mode & 022))) return false;
+static bool controlled_why(int fd, const struct stat *st, bool write, char *why) {
+    unsigned uid = (unsigned)st->st_uid, me = (unsigned)geteuid(), mode = st->st_mode & 07777;
+    if (write && uid != me)
+        return file_root_refuse(why, "owner uid %u is not the host user (uid %u)", uid, me);
+    if (write && (mode & 077))
+        return file_root_refuse(why, "mode %04o allows group or other access; write roots need 0700", mode);
+    if (!write && uid != me && uid != 0)
+        return file_root_refuse(why, "owner uid %u is neither the host user (uid %u) nor root", uid, me);
+    if (!write && (mode & 022))
+        return file_root_refuse(why, "mode %04o lets group or other write; read roots must not", mode);
 #ifdef __APPLE__
     acl_t acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
-    if (!acl) return errno == ENOENT;
+    if (!acl) return errno == ENOENT || file_root_refuse(why, "cannot read its ACL: %s", strerror(errno));
     acl_entry_t entry;
-    int rc = acl_get_entry(acl, ACL_FIRST_ENTRY, &entry);
+    unsigned entries = 0;
+    int rc;
+    while ((rc = acl_get_entry(acl, entries ? ACL_NEXT_ENTRY : ACL_FIRST_ENTRY, &entry)) == 0) ++entries;
     int error = errno;
     acl_free(acl);
     /* Darwin returns 0 for an entry and -1/EINVAL at end. */
-    return rc == -1 && error == EINVAL;
+    if (error != EINVAL) return file_root_refuse(why, "cannot read its ACL: %s", strerror(error));
+    return !entries || file_root_refuse(why, "it carries an ACL (%u entr%s; see ls -led)",
+                                        entries, entries == 1 ? "y" : "ies");
 #else
     (void)fd;
     return true;
 #endif
+}
+
+static bool controlled_dir(int fd, const struct stat *st, bool write) {
+    return controlled_why(fd, st, write, NULL);
 }
 
 static int beneath(int parent, const char *name, int flags) {
@@ -75,14 +90,15 @@ static int beneath(int parent, const char *name, int flags) {
 #endif
 }
 
-static bool local_fs(int fd) {
+static bool local_fs(int fd, char *why) {
+    struct statfs fs;
+    if (fstatfs(fd, &fs)) return file_root_refuse(why, "cannot read its filesystem: %s", strerror(errno));
 #ifdef __APPLE__
-    struct statfs fs;
-    return fstatfs(fd, &fs) == 0 && (fs.f_flags & MNT_LOCAL) &&
-        (!strcmp(fs.f_fstypename, "apfs") || !strcmp(fs.f_fstypename, "hfs"));
+    if ((fs.f_flags & MNT_LOCAL) &&
+        (!strcmp(fs.f_fstypename, "apfs") || !strcmp(fs.f_fstypename, "hfs"))) return true;
+    return file_root_refuse(why, "filesystem '%s'%s is not local APFS or HFS+", fs.f_fstypename,
+                            fs.f_flags & MNT_LOCAL ? "" : " (not local)");
 #else
-    struct statfs fs;
-    if (fstatfs(fd, &fs)) return false;
     switch ((unsigned long)fs.f_type) {
     case 0xef53:       /* ext family */
     case 0x58465342:   /* XFS */
@@ -90,15 +106,29 @@ static bool local_fs(int fd) {
     case 0x1021994:    /* tmpfs */
         return true;
     default:
-        return false;
+        return file_root_refuse(why, "filesystem type 0x%lx is not ext2/3/4, XFS, Btrfs or tmpfs",
+                                (unsigned long)fs.f_type);
     }
 #endif
 }
 
+static void component_refused(int parent, const char *name, int error, char *why) {
+    struct stat st;
+    if (!fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) && S_ISLNK(st.st_mode))
+        file_root_refuse(why, "path component '%s' is a symbolic link", name);
+    else if (error == ENOTDIR || (!fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) && !S_ISDIR(st.st_mode)))
+        file_root_refuse(why, "path component '%s' is not a directory", name);
+    else
+        file_root_refuse(why, "cannot open path component '%s': %s", name, strerror(error));
+}
+
 /* Config paths are trusted, but aliases through symlink ancestors undermine
  * direction/config separation. Pin using no-follow on every component. */
-static int pin_absolute(const char *path) {
-    if (path[0] != '/' || strlen(path) >= MD_POLICY_PATH_MAX) return -1;
+static int pin_absolute(const char *path, char *why) {
+    if (path[0] != '/' || strlen(path) >= MD_POLICY_PATH_MAX) {
+        file_root_refuse(why, "path is not absolute or is longer than %d bytes", MD_POLICY_PATH_MAX - 1);
+        return -1;
+    }
     if (!path[1]) return open("/", DIR_FLAGS);
     char copy[MD_POLICY_PATH_MAX];
     strcpy(copy, path + 1);
@@ -107,8 +137,11 @@ static int pin_absolute(const char *path) {
     while (fd >= 0) {
         char *slash = strchr(part, '/');
         if (slash) *slash = 0;
-        int next = !*part || !strcmp(part, ".") || !strcmp(part, "..")
-            ? -1 : openat(fd, part, DIR_FLAGS);
+        int next = -1;
+        if (!*part || !strcmp(part, ".") || !strcmp(part, ".."))
+            file_root_refuse(why, "path has an empty, '.' or '..' component");
+        else if ((next = openat(fd, part, DIR_FLAGS)) < 0)
+            component_refused(fd, part, errno, why);
         close(fd);
         fd = next;
         if (!slash) break;
@@ -117,20 +150,31 @@ static int pin_absolute(const char *path) {
     return fd;
 }
 
-static FileRoot *pin_root(const char *path, HostFileDirection dir, bool clipboard) {
-    if (!clipboard && !strcmp(path, "/")) return NULL;
-    FileRoot *r = calloc(1, sizeof(*r));
-    if (!r) return NULL;
-    r->write = dir == HOST_FILE_WRITE;
-    r->clipboard = clipboard;
-    r->fd = pin_absolute(path);
-    if (r->fd < 0 || fstat(r->fd, &r->identity) || !local_fs(r->fd) ||
-        (!clipboard && !controlled_dir(r->fd, &r->identity, r->write)) ||
-        (r->write && flock(r->fd, LOCK_EX | LOCK_NB))) {
-        file_root_close(r);
+static FileRoot *pin_root(const char *path, HostFileDirection dir, bool clipboard, char *why) {
+    if (!clipboard && !strcmp(path, "/")) {
+        file_root_refuse(why, "the filesystem root / cannot be a file root");
         return NULL;
     }
-    int probe = beneath(r->fd, ".", DIR_FLAGS);
+    FileRoot *r = calloc(1, sizeof(*r));
+    if (!r) {
+        file_root_refuse(why, "out of memory");
+        return NULL;
+    }
+    r->write = dir == HOST_FILE_WRITE;
+    r->clipboard = clipboard;
+    r->fd = pin_absolute(path, why);
+    bool ok = r->fd >= 0;
+    if (ok && fstat(r->fd, &r->identity))
+        ok = file_root_refuse(why, "cannot stat it: %s", strerror(errno));
+    ok = ok && local_fs(r->fd, why) &&
+        (clipboard || controlled_why(r->fd, &r->identity, r->write, why));
+    if (ok && r->write && flock(r->fd, LOCK_EX | LOCK_NB))
+        ok = errno == EWOULDBLOCK ?
+            file_root_refuse(why, "another process (a second host or desktop profile) holds its lock") :
+            file_root_refuse(why, "cannot lock it: %s", strerror(errno));
+    int probe = ok ? beneath(r->fd, ".", DIR_FLAGS) : -1;
+    if (ok && probe < 0)
+        file_root_refuse(why, "cannot reopen it beneath itself: %s", strerror(errno));
     if (probe < 0) { file_root_close(r); return NULL; }
     close(probe);
     strcpy(r->path, path);
@@ -138,11 +182,11 @@ static FileRoot *pin_root(const char *path, HostFileDirection dir, bool clipboar
     return r;
 }
 
-FileRoot *file_root_pin(const char *path, HostFileDirection dir) {
-    return pin_root(path, dir, false);
+FileRoot *file_root_pin(const char *path, HostFileDirection dir, char *why) {
+    return pin_root(path, dir, false, why);
 }
 FileRoot *file_root_pin_clipboard(const char *path) {
-    return pin_root(path, HOST_FILE_READ, true);
+    return pin_root(path, HOST_FILE_READ, true, NULL);
 }
 
 void file_root_close(FileRoot *r) {
@@ -155,16 +199,21 @@ bool file_root_ready(const FileRoot *r) {
     return r && atomic_load(&r->enabled);
 }
 
-static bool root_current(FileRoot *r) {
+static bool root_current_why(FileRoot *r, char *why) {
     struct stat st, pinned;
-    if (!file_root_ready(r)) return false;
+    if (!file_root_ready(r)) return file_root_refuse(why, "it was disabled after pinning");
+    bool ok = true;
     if (lstat(r->path, &st) || !S_ISDIR(st.st_mode) || !same(&st, &r->identity) ||
-        fstat(r->fd, &pinned) || !same(&pinned, &r->identity) ||
-        (!r->clipboard && !controlled_dir(r->fd, &pinned, r->write))) {
-        atomic_store(&r->enabled, false);
-        return false;
-    }
-    return true;
+        fstat(r->fd, &pinned) || !same(&pinned, &r->identity))
+        ok = file_root_refuse(why, "its path now names a different directory than the one pinned");
+    else if (!r->clipboard)
+        ok = controlled_why(r->fd, &pinned, r->write, why);
+    if (!ok) atomic_store(&r->enabled, false);
+    return ok;
+}
+
+static bool root_current(FileRoot *r) {
+    return root_current_why(r, NULL);
 }
 
 static bool ancestor(const FileRoot *a, const FileRoot *b) {
@@ -252,31 +301,51 @@ static bool recover_dir(int parent, dev_t device, unsigned depth) {
     return ok;
 }
 
-bool file_root_recover(FileRoot *r) {
-    if (!r->write || !root_current(r)) return false;
-    if (!recover_dir(r->fd, r->identity.st_dev, 0)) return false;
+#ifdef __APPLE__
+#define EXCLUSIVE_RENAME "renameatx_np RENAME_EXCL"
+#else
+#define EXCLUSIVE_RENAME "renameat2 RENAME_NOREPLACE"
+#endif
+
+bool file_root_recover(FileRoot *r, char *why) {
+    if (!r->write) return file_root_refuse(why, "it is not a write root");
+    if (!root_current_why(r, why)) return false;
+    if (!recover_dir(r->fd, r->identity.st_dev, 0))
+        return file_root_refuse(why, "leftover " STAGE_PREFIX "* files could not be removed");
     /* Qualify the native primitive on this filesystem. No replacing fallback. */
     unsigned char random[16];
     char a[STAGE_NAME_SIZE], b[STAGE_NAME_SIZE];
-    if (RAND_bytes(random, sizeof(random)) != 1) return false;
+    if (RAND_bytes(random, sizeof(random)) != 1) return file_root_refuse(why, "the random source failed");
     strcpy(a, STAGE_PREFIX);
     for (size_t i = 0; i < sizeof(random); ++i)
         snprintf(a + sizeof(STAGE_PREFIX) - 1 + 2*i, 3, "%02x", random[i]);
     strcpy(b, a);
     b[sizeof(b)-2] = a[sizeof(a)-2] == '0' ? '1' : '0';
     int first = make_stage(r->fd, a);
-    if (first < 0) return false;
+    if (first < 0) return file_root_refuse(why, "cannot create a staging file in it: %s", strerror(errno));
     int second = make_stage(r->fd, b);
     bool ok = false;
-    if (second >= 0) {
-        ok = !fchmod(first, 0600) && !fchmod(second, 0600) &&
-            rename_exclusive(r->fd, a, b) == -1 && errno == EEXIST;
+    if (second < 0) {
+        file_root_refuse(why, "cannot create a staging file in it: %s", strerror(errno));
+    } else {
+        if (fchmod(first, 0600) || fchmod(second, 0600)) {
+            file_root_refuse(why, "cannot set staging file mode 0600: %s", strerror(errno));
+        } else if (rename_exclusive(r->fd, a, b) == 0) {
+            file_root_refuse(why, "exclusive rename (" EXCLUSIVE_RENAME ") replaced an existing file");
+        } else {
+            ok = errno == EEXIST ||
+                file_root_refuse(why, "exclusive rename (" EXCLUSIVE_RENAME ") is unsupported: %s", strerror(errno));
+        }
         close(second);
-        ok = (unlinkat(r->fd, b, 0) == 0) && ok;
+        if (unlinkat(r->fd, b, 0))
+            ok = file_root_refuse(why, "cannot remove a staging file: %s", strerror(errno));
     }
     close(first);
-    if (ok && rename_exclusive(r->fd, a, b) == 0)
-        return unlinkat(r->fd, b, 0) == 0;
+    if (ok && rename_exclusive(r->fd, a, b) == 0) {
+        if (!unlinkat(r->fd, b, 0)) return true;
+        return file_root_refuse(why, "cannot remove a staging file: %s", strerror(errno));
+    }
+    if (ok) file_root_refuse(why, "exclusive rename (" EXCLUSIVE_RENAME ") failed: %s", strerror(errno));
     unlinkat(r->fd, a, 0);
     return false;
 }

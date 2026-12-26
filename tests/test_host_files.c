@@ -786,7 +786,7 @@ int main(void) {
     junction(fixture_path(root, "drop-alias", a), wr);
     char alias[MD_POLICY_PATH_MAX];
     snprintf(alias, sizeof(alias), "%s/drop-alias", path);
-    FileRoot *alias_root = file_root_pin(alias, HOST_FILE_WRITE);
+    FileRoot *alias_root = file_root_pin(alias, HOST_FILE_WRITE, NULL);
     MD_CHECK(!alias_root);
     file_root_close(alias_root);
     HostInstanceLock lock = {0};
