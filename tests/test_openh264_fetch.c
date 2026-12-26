@@ -3,6 +3,9 @@
 #ifdef __APPLE__
 #include <membership.h>
 #endif
+#ifdef _WIN32
+#include <shlobj.h>
+#endif
 /* Fixture assertions stay enabled even under release builds. */
 #undef assert
 #define assert(x) do { if (!(x)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
@@ -99,9 +102,13 @@ int main(void) {
 #endif
     assert(rmdir(home) == 0);
 #else
-    wchar_t root[32768], temp[32768]; char utf8[32768];
-    assert(GetTempPathW(32000, root));
+    /* Scratch below the profile's real LocalAppData, the product's cache
+     * parent: TEMP may be an attacker-writable ancestor (MSYS2's C:\msys64\tmp
+     * grants Authenticated Users Modify), which the cache rightly refuses. */
+    wchar_t *root = NULL, temp[32768]; char utf8[32768];
+    assert(SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, NULL, &root) == S_OK);
     assert(GetTempFileNameW(root, L"mdo", 0, temp));
+    CoTaskMemFree(root);
     assert(DeleteFileW(temp)); assert(CreateDirectoryW(temp, NULL));
     assert(WideCharToMultiByte(CP_UTF8, 0, temp, -1, utf8, sizeof(utf8), NULL, NULL));
     /* Force a Unicode cache path even with a non-UTF-8 CRT environment. */
@@ -121,6 +128,23 @@ int main(void) {
     GetTokenInformation(token, TokenUser, NULL, 0, &bytes);
     TOKEN_USER *user = malloc(bytes); assert(user);
     assert(GetTokenInformation(token, TokenUser, user, bytes, &bytes));
+    /* The cache and binary belong to the user even when the token's default
+     * owner is Administrators (elevated, e.g. UAC-disabled CI runners). */
+    TOKEN_OWNER *fallback = NULL; bytes = 0;
+    GetTokenInformation(token, TokenOwner, NULL, 0, &bytes);
+    fallback = malloc(bytes); assert(fallback);
+    assert(GetTokenInformation(token, TokenOwner, fallback, bytes, &bytes));
+    printf("token default owner is %s\n",
+           EqualSid(fallback->Owner, user->User.Sid) ? "the user" : "not the user (elevated)");
+    free(fallback);
+    const wchar_t *owned[] = {vendor, leaf, file};
+    for (unsigned i = 0; i < 3; i++) {
+        PSID owner = NULL; PSECURITY_DESCRIPTOR osd = NULL;
+        assert(GetNamedSecurityInfoW(owned[i], SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                                     &owner, NULL, NULL, NULL, &osd) == ERROR_SUCCESS);
+        assert(owner && EqualSid(owner, user->User.Sid));
+        LocalFree(osd);
+    }
     HANDLE held = open_directory(leaf, user->User.Sid, true);
     assert(held != INVALID_HANDLE_VALUE);
     wchar_t moved[32768]; swprintf(moved, 32768, L"%ls-moved", leaf);

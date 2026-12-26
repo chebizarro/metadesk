@@ -282,8 +282,10 @@ static bool install_binary(const void *buf, size_t size) {
             if (!saved) break;
         }
     }
-    wchar_t sddl[256];
-    if (swprintf(sddl, 256, L"D:P(A;OICI;FA;;;%ls)", sid) < 0 ||
+    /* Explicit owner: an elevated token's default owner is Administrators,
+     * which the private-directory check below must not accept. */
+    wchar_t sddl[512];
+    if (swprintf(sddl, 512, L"O:%lsD:P(A;OICI;FA;;;%ls)", sid, sid) < 0 ||
         !ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL)) goto end;
     SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
     const wchar_t *parts[] = {L"\\metadesk", L"\\openh264"};

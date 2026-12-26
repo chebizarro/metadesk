@@ -2102,7 +2102,8 @@ endif
 # without adding network overrides or unauthenticated install APIs to the CLI.
 test_oh_fetch = executable('test_openh264_fetch', 'tests/test_openh264_fetch.c',
   include_directories : [core_inc] + (_sys_inc_dirs.length() > 0 ? [include_directories(_sys_inc_dirs[0])] : []),
-  dependencies : dep_oh_fetch)
+  dependencies : dep_oh_fetch + (host_os == 'windows' ?
+    [cc.find_library('shell32'), cc.find_library('ole32'), cc.find_library('uuid')] : []))
 test('OpenH264 offline fetch', test_oh_fetch)
 
 test('OpenH264 explicit fetch CLI offline', find_program('python3'),
