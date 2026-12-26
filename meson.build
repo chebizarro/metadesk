@@ -1110,10 +1110,14 @@ if host_os == 'windows'
     depend_files : files('tools/win/metadesk.manifest'))
 endif
 
+# packaging/windows/stage.py proves libvterm is static from the linker's own
+# map, which stripping cannot remove (md-enae).
+vterm_link_map = host_os == 'windows' and vterm_dep.found()
 metadesk_host = executable('metadesk-host', host_sources,
   include_directories : host_includes,
   dependencies : host_deps,
   c_args : host_c_args,
+  link_args : vterm_link_map ? ['-Wl,-Map=' + (meson.current_build_dir() / 'metadesk-host.map')] : [],
   install : true,
   install_rpath : _product_exe_rpath,
 )
@@ -1228,6 +1232,7 @@ if enable_client
     c_args : client_audio_args + terminal_args, cpp_args : terminal_args,
     include_directories : [core_inc],
     dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps + client_audio_deps + terminal_deps,
+    link_args : vterm_link_map ? ['-Wl,-Map=' + (meson.current_build_dir() / 'metadesk-client.map')] : [],
     install : true,
     install_rpath : _product_exe_rpath,
   )
