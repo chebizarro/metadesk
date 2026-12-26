@@ -253,7 +253,7 @@ static MdDesktopAccessStatus start(MdDesktopAccess *d) {
 
 void md_desktop_access_init(MdDesktopAccess *d, bool automatic) {
     *d = (MdDesktopAccess){.automatic = automatic, .dir = -1, .lock = -1,
-        .status = {"idle", "No active agent session", false}};
+        .grace_ms = MD_DESKTOP_ACCESS_GRACE_MS, .status = {"idle", "No active agent session", false}};
 #ifdef __linux__
     if (automatic && recovery_pending(d)) {
         d->status = (MdDesktopAccessStatus){"unavailable", "Accessibility recovery pending or owned by another host", false};
@@ -270,7 +270,8 @@ int md_desktop_access_group_init(MdDesktopAccessGroup *group, bool automatic) {
 }
 
 void md_desktop_access_group_attach(MdDesktopAccessGroup *group, MdDesktopAccess *scope) {
-    *scope = (MdDesktopAccess){ .group = group, .status = group->backend.status };
+    *scope = (MdDesktopAccess){ .group = group, .status = group->backend.status,
+                                .grace_ms = MD_DESKTOP_ACCESS_GRACE_MS };
 }
 
 void md_desktop_access_group_destroy(MdDesktopAccessGroup *group) {
@@ -280,6 +281,7 @@ void md_desktop_access_group_destroy(MdDesktopAccessGroup *group) {
 
 void md_desktop_access_update(MdDesktopAccess *d, uint32_t grants) {
     bool agent = (grants & MD_CAP_AGENT) != 0;
+    if (!agent) d->grace_until_ms = 0;
     if (agent == d->active) return;
     d->active = agent;
     if (d->group) {
@@ -315,4 +317,17 @@ void md_desktop_access_update(MdDesktopAccess *d, uint32_t grants) {
         unlock_state(d);
     }
 #endif
+}
+
+void md_desktop_access_hold(MdDesktopAccess *d, bool busy, MdDesktopHold event, int64_t now_ms) {
+    if (event == MD_DESKTOP_HOLD_ACTIVITY && d->grace_ms)
+        d->grace_until_ms = now_ms + d->grace_ms;
+    if (event == MD_DESKTOP_HOLD_END_GRACE || now_ms >= d->grace_until_ms)
+        d->grace_until_ms = 0;
+    md_desktop_access_update(d, busy || d->grace_until_ms ? MD_CAP_AGENT : 0);
+}
+
+int64_t md_desktop_access_grace_left(const MdDesktopAccess *d, int64_t now_ms) {
+    if (!d->grace_until_ms) return -1;
+    return d->grace_until_ms > now_ms ? d->grace_until_ms - now_ms : 0;
 }

@@ -118,13 +118,32 @@ struct MdMcpHttp {
 
 /* The handler owns the socket through EOF. Removing a stream wakes that
  * handler without closing (and potentially recycling) a descriptor under it. */
-static void desktop_sync_locked(MdMcpHttp *h)
+/* In-flight POSTs and open authorised streams hold the lease; a finished
+ * POST leaves it held for the idle grace, so a burst toggles it once. */
+static void desktop_hold_locked(MdMcpHttp *h, MdDesktopHold event)
 {
     if (!h->desktop) return;
-    bool active = h->desktop_posts != 0;
-    for (int i = 0; !active && i < h->sse_count; ++i)
-        active = h->sse_clients[i].active;
-    md_desktop_access_update(h->desktop, active ? MD_CAP_AGENT : 0);
+    bool busy = h->desktop_posts != 0;
+    for (int i = 0; !busy && i < h->sse_count; ++i)
+        busy = h->sse_clients[i].active;
+    md_desktop_access_hold(h->desktop, busy, event, md_now_ms());
+}
+
+static void desktop_sync_locked(MdMcpHttp *h)
+{
+    desktop_hold_locked(h, MD_DESKTOP_HOLD_SYNC);
+}
+
+/* The grace is a deadline on the accept loop's own wait, not a thread: end
+ * a due grace and bound the next wait by what remains of a pending one. */
+static int desktop_grace_wait(MdMcpHttp *h, int wait_ms)
+{
+    if (!h->desktop) return wait_ms;
+    pthread_mutex_lock(&h->sse_mu);
+    int64_t left = md_desktop_access_grace_left(h->desktop, md_now_ms());
+    if (left == 0) desktop_sync_locked(h);
+    pthread_mutex_unlock(&h->sse_mu);
+    return left > 0 && left < wait_ms ? (int)left : wait_ms;
 }
 
 static void sse_remove_locked(MdMcpHttp *h, int i)
@@ -921,7 +940,9 @@ static void handle_client(MdMcpHttp *h, MdSocket client_fd)
                                         http_capture_write, &capture, caller, &reply);
             pthread_mutex_lock(&h->sse_mu);
             h->desktop_posts--;
-            desktop_sync_locked(h);
+            /* Shutdown ended the grace; a late completion must not restart it. */
+            desktop_hold_locked(h, atomic_load(&h->fenced) || atomic_load(&h->shutdown) ?
+                                MD_DESKTOP_HOLD_END_GRACE : MD_DESKTOP_HOLD_ACTIVITY);
             pthread_mutex_unlock(&h->sse_mu);
 
             char *resp = capture_take_body(&capture);
@@ -1229,6 +1250,8 @@ void md_mcp_http_refresh_tools(MdMcpHttp *h)
     if (!h) return;
     pthread_mutex_lock(&h->sse_mu);
     if (!atomic_load(&h->fenced) && !atomic_load(&h->shutdown)) sse_regrant_locked(h, -1);
+    /* A grace outlives its requests, not their grants: any change ends it. */
+    desktop_hold_locked(h, MD_DESKTOP_HOLD_END_GRACE);
     pthread_mutex_unlock(&h->sse_mu);
 }
 
@@ -1278,7 +1301,7 @@ static void close_sse_clients(MdMcpHttp *http)
             i++; /* header writer owns this fd and observes shutdown */
         }
     }
-    desktop_sync_locked(http);
+    desktop_hold_locked(http, MD_DESKTOP_HOLD_END_GRACE);
     pthread_mutex_unlock(&http->sse_mu);
 }
 
@@ -1409,7 +1432,7 @@ int md_mcp_http_run(MdMcpHttp *http)
 
     while (!atomic_load(&http->shutdown)) {
         MdPollFd pfd = { .fd = http->listen_fd, .events = POLLIN };
-        int ret = md_socket_poll(&pfd, 1, 1000);
+        int ret = md_socket_poll(&pfd, 1, desktop_grace_wait(http, 1000));
         if (ret < 0) {
             if (errno == EINTR) continue;
             return -1;

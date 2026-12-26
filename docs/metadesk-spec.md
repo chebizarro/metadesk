@@ -961,7 +961,9 @@ Screenshot requests are not supported over `MD_PKT_ACTION`.
 The a11y HAL normalises platform accessibility APIs into the same tree
 format. Coverage depends on the application, toolkit, platform and desktop
 configuration. On Linux, a bound Agent grant (not video-only) enables
-`org.a11y.Status.IsEnabled` on `org.a11y.Bus` **on the session bus**. Apps
+`org.a11y.Status.IsEnabled` on `org.a11y.Bus` **on the session bus**. An
+authorized MCP HTTP request holds the same lease, which lasts until an
+idle grace after the last such request. Apps
 publish trees on the separate AT-SPI bus discovered through `GetAddress`.
 The [AT-SPI 2.52 launcher](https://github.com/GNOME/at-spi2-core/blob/AT_SPI2_CORE_2_52_0/bus/at-spi-bus-launcher.c)
 also updates the GNOME toolkit accessibility key if the schema is installed,

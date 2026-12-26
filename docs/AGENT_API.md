@@ -384,7 +384,9 @@ Tool-level errors return `"isError": true` in the result:
 ## GNOME host prerequisites
 
 The host enables GNOME desktop accessibility when an agent session needs it
-and restores the previous setting after the last lease ends. To manage the
+and restores the previous setting after the last lease ends. Over MCP HTTP,
+the lease covers a burst of requests and ends after an idle grace, 60
+seconds by default (`--accessibility-grace SECONDS`). To manage the
 setting yourself, start the host with `--no-enable-accessibility`; if the
 setting is off, enable it before trying agent actions. Already-running
 Chromium or Electron apps may need a restart after enabling it. See

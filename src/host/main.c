@@ -2527,6 +2527,8 @@ static void usage(const char *argv0) {
     fprintf(stderr, "  --with-stream        Serve the viewer alongside one MCP transport\n");
     fprintf(stderr, "  --managed            Session-supervised, no consent UI; provision account first\n");
     fprintf(stderr, "  --no-enable-accessibility  Detect only; never change desktop accessibility\n");
+    fprintf(stderr, "  --accessibility-grace SECONDS  Keep accessibility on this long after the\n"
+                    "                   last MCP HTTP request (0..3600, default 60)\n");
     fprintf(stderr, "  --management-socket PATH  Private same-user management endpoint\n");
     fprintf(stderr, "  --mcp-allow-host-list  Also authorize NIP-98 signers granted 'agent' by the saved\n"
                     "                   host role's live metadesk-allowlist (uses --relay);\n"
@@ -2791,7 +2793,7 @@ static void host_mcp_capture_failed(void *data) {
 #endif
 
 static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
-                        bool auto_accessibility,
+                        bool auto_accessibility, uint32_t accessibility_grace_ms,
                         const char *bind_addr, bool no_input,
                         const MdInputConfig *input_options,
                         MdMcpTreeFormat tree_format,
@@ -2813,6 +2815,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     }
     MdDesktopAccess desktop;
     md_desktop_access_init(&desktop, auto_accessibility);
+    desktop.grace_ms = accessibility_grace_ms;
     if (stdio_mode) md_desktop_access_update(&desktop, MD_CAP_AGENT);
     MdA11yCtx *a11y = host_mcp_a11y_open();
     MdInput *input = NULL;
@@ -3318,6 +3321,7 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
     bool use_nvenc = true;
     const char *openh264_path = NULL, *encoder_name = NULL;
     bool managed = false, auto_accessibility = true;
+    uint32_t accessibility_grace_ms = MD_DESKTOP_ACCESS_GRACE_MS;
     bool publish_session_log = false;
     bool do_capture = true;
     /* Capture policy options: keep this block independent of input selection. */
@@ -3377,6 +3381,15 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
         }
         else if (strcmp(argv[i], "--no-enable-accessibility") == 0)
             auto_accessibility = false;
+        else if (strcmp(argv[i], "--accessibility-grace") == 0) {
+            char *end = NULL;
+            unsigned long seconds = ++i < argc && argv[i][0] ? strtoul(argv[i], &end, 10) : 0;
+            if (!end || *end || seconds > 3600) {
+                fprintf(stderr, "ERROR: --accessibility-grace requires 0..3600 seconds\n");
+                return 1;
+            }
+            accessibility_grace_ms = (uint32_t)seconds * 1000u;
+        }
         else if (strcmp(argv[i], "--managed") == 0)
             managed = true;
         else if (strcmp(argv[i], "--publish-session-log") == 0)
@@ -3636,6 +3649,7 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
             .max_height = capture_max_h,
         };
         return host_run_mcp(mcp_stdio, mcp_http, mcp_http_port, auto_accessibility,
+                            accessibility_grace_ms,
                             mcp_http_bind, no_input, &input_options, mcp_tree_format,
                             &http_auth, mcp_allow_host_list ? relay_urls : NULL,
                             relay_count, do_capture, &services,
@@ -3964,6 +3978,7 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
         desktop_group_ready = true;
         md_desktop_access_group_attach(&desktop_group, &ctx.desktop_access);
         md_desktop_access_group_attach(&desktop_group, &mcp_desktop);
+        mcp_desktop.grace_ms = accessibility_grace_ms;
         md_host_access_desktop(&access, ctx.desktop_access.status);
     }
     if (!early_capture || !do_capture) goto start_signaling;
