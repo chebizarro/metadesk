@@ -110,6 +110,12 @@ The runtime inventory executable checks **the staged** avcodec/avutil DLLs.
 reviewed library license families and original package metadata. It records the
 node's locked source, linkage and notices, hashes the PE that contains it, and
 hashes the exact GLib source and MSYS2 build inputs in `sources/glib2/`.
+The node's static linkage is proved as libvterm's is, so it survives a
+stripped `libmetadesk-0.dll`: the DLL's linker map (`libmetadesk-0.map`) must
+match its loaded sections and define `fips_node_create` in `.text` from a
+member of the `libfipsnode-static` archive (`stage.py --fipsnode`) with that member's
+exact size, and no node DLL may be imported. `build-msi.ps1` requires the
+recorded proof.
 Windows is not an input to the current GitHub release assembler; Windows
 staging and MSI authoring enforce its lock and manifest. The VM's
 libidn2 package omits license texts: the producer therefore requires hash-pinned

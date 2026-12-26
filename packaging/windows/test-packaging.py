@@ -156,6 +156,57 @@ class PackagingTests(unittest.TestCase):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message.strip()):
                 stage_module.require_static_vterm('metadesk-client.exe', imports, link_map, image, archive)
 
+    # libmetadesk-0.dll's map: the node and its private runtime come from
+    # libfipsnode-static members; metadesk's own objects carry full paths.
+    NODE_MAP = '\n'.join([
+        'Address  Size     Align Out     In      Symbol',
+        '00001000 00004000  4096 .text',
+        '00001000 00001000    16         C:/b/libmetadesk-0.dll.p/src_core_fips_embed.c.obj:(.text)',
+        '00001000 00000000     0                 md_fips_embed_start',
+        '00002000 00002000     4         node.c.obj:(.text)',
+        '00002000 00000000     0                 fips_node_create',
+        '00004000 00001000     4         json.c.obj:(.text)',
+        '00004000 00000000     0                 nostr_json_parse',
+        '00005000 00000200  4096 .rdata',
+        '00005000 00000200     8         node.c.obj:(.rdata)',
+        ''])
+
+    def node_archive(self, node_text=0x2000):
+        lib = 'C:/b/fipsnode/lib/fipsnode-static/libfipsnode.a'
+        return self.readobj({f'{lib}(node.c.obj)': [('.text', 0, 0, node_text), ('.rdata', 0, 0, 0x200)],
+                             f'{lib}(json.c.obj)': [('.text', 0, 0, 0x1000)]})
+
+    def test_static_node_link_map_proof_survives_strip(self):
+        stripped = self.image(('.text', 0x1000, 0x4000), ('.rdata', 0x5000, 0x200))
+        imports = ['KERNEL32.dll', 'libnostr-json.dll', 'avcodec-63.dll']
+        proof = stage_module.require_static_node(imports, self.NODE_MAP, stripped, self.node_archive())
+        self.assertEqual(proof, {'link_map_sha256': hashlib.sha256(self.NODE_MAP.encode()).hexdigest(),
+                                 'objects': ['json.c.obj', 'node.c.obj'], 'defining_object': 'node.c.obj'})
+        unstripped = self.image(('.text', 0x1000, 0x4000), ('.rdata', 0x5000, 0x200), ('.debug_info', 0x6000, 0x80))
+        self.assertEqual(stage_module.require_static_node(imports, self.NODE_MAP, unstripped, self.node_archive()),
+                         proof)
+
+    def test_static_node_link_map_proof_refusals(self):
+        sections = self.image(('.text', 0x1000, 0x4000), ('.rdata', 0x5000, 0x200))
+        cases = {
+            'imports a FIPS node DLL': (['libfipsnode.dll'], self.NODE_MAP, sections, self.node_archive()),
+            'does not match its linker map': ([], self.NODE_MAP, self.image(
+                ('.text', 0x1000, 0x4010), ('.rdata', 0x5010, 0x200)), self.node_archive()),
+            'does not match its linker map ': ([], '', sections, self.node_archive()),
+            # A same-named member of a different node build.
+            'embedded FIPS node': ([], self.NODE_MAP, sections, self.node_archive(node_text=0x2004)),
+            # fips_embed.c stubs (no node): the symbol is absent.
+            'embedded FIPS node ': ([], self.NODE_MAP.replace(' fips_node_create', ' fips_node_stub'),
+                                    sections, self.node_archive()),
+            # Defined by metadesk's own object rather than the archive.
+            'embedded FIPS node  ': ([], self.NODE_MAP.replace('node.c.obj:(.text)', 'C:/b/x.c.obj:(.text)'),
+                                     sections, self.node_archive()),
+            'embedded FIPS node   ': ([], self.NODE_MAP, sections, ''),
+        }
+        for message, (imports, link_map, image, archive) in cases.items():
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message.strip()):
+                stage_module.require_static_node(imports, link_map, image, archive)
+
     def test_msi_version_order(self):
         versions = ['0.1.0-dev', '0.1.0-alpha.5', '0.1.0-alpha.6', '0.1.0-alpha.63',
                     '0.1.0-beta.1', '0.1.0-beta.63', '0.1.0-rc.1', '0.1.0-rc.63',

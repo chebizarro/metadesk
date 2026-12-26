@@ -51,16 +51,13 @@ NIP11_PATCH = '0001-nip11-use-windows-ca.patch'
 NIP11_PATCHED_SHA256 = '297acd9fd6d90cdddb5477e7220e6358ed542b25b29cea369eb102a61060701a'
 
 
-def stage_node(repo, nostrc, build, out, nm, lock):
+def stage_node(repo, nostrc, out, lock):
     require(sha(nostrc / 'nips/nip11/src/nip11.c') == NIP11_PATCHED_SHA256,
             'pinned nostrc NIP-11 Windows CA patch missing or modified')
     patch_source = repo / 'packaging/windows/patches' / NIP11_PATCH
     patch_path = f'sources/nostrc/{NIP11_PATCH}'
     (out / patch_path).parent.mkdir(parents=True)
     shutil.copy2(patch_source, out / patch_path)
-    symbols = run(nm, '--defined-only', build / NODE_LIBRARY)
-    require(re.search(r'^\S+ T fips_node_create$', symbols, re.M),
-            'libmetadesk does not define the statically linked embedded FIPS node')
     for source, dest in NODE_NOTICES.items():
         shutil.copy2(nostrc / source, out / dest)
     return {'linkage': 'static', 'library': NODE_LIBRARY, 'source': lock['nostrc'],
@@ -146,21 +143,37 @@ def parse_link_map(text):
     return sections, inputs, symbols
 
 
-def require_static_vterm(executable, imports, link_map, sections, archive):
-    """Strip-proof static-link proof: no libvterm DLL import, and the linker's
-    own map of this exact image (the same loaded sections, which stripping and
-    Authenticode leave intact) defines vterm_new in .text from a member of the
-    libvterm archive, with that member's exact .text size."""
-    require(not any('vterm' in dll.lower() for dll in imports), f'{executable} imports a libvterm DLL')
+def require_static_member(image, link_map, sections, archive, symbol, failure):
+    """The linker's own map of this exact image (the same loaded sections,
+    which stripping and Authenticode leave intact) defines symbol in .text
+    from a member of archive, with that member's exact section size.
+    Returns the map's hash, the archive objects linked and the defining one."""
     linked, inputs, symbols = parse_link_map(link_map)
     require(linked and linked == pe_sections(sections),
-            f'{executable} does not match its linker map (stale or missing -Wl,-Map?)')
+            f'{image} does not match its linker map (stale or missing -Wl,-Map?)')
     members = archive_members(archive)
-    require(any(out == '.text' and chunk and (chunk[1], chunk[2]) in members.get(chunk[0], ())
-                for out, chunk in symbols.get('vterm_new', [])),
-            f'{executable} does not statically link libvterm (shell/terminal disabled?)')
+    defining = [chunk[0] for out, chunk in symbols.get(symbol, [])
+                if out == '.text' and chunk and (chunk[1], chunk[2]) in members.get(chunk[0], ())]
+    require(defining, f'{image} {failure}')
     return {'link_map_sha256': hashlib.sha256(link_map.encode()).hexdigest(),
-            'libvterm_objects': sorted(inputs & members.keys())}
+            'objects': sorted(inputs & members.keys()), 'defining_object': defining[0]}
+
+
+def require_static_vterm(executable, imports, link_map, sections, archive):
+    """Strip-proof static-link proof: no libvterm DLL import, and vterm_new
+    linked from the libvterm archive (require_static_member)."""
+    require(not any('vterm' in dll.lower() for dll in imports), f'{executable} imports a libvterm DLL')
+    proof = require_static_member(executable, link_map, sections, archive, 'vterm_new',
+                                  'does not statically link libvterm (shell/terminal disabled?)')
+    return {'link_map_sha256': proof['link_map_sha256'], 'libvterm_objects': proof['objects']}
+
+
+def require_static_node(imports, link_map, sections, archive):
+    """Strip-proof proof that libmetadesk carries the embedded FIPS node: no
+    node DLL import, and fips_node_create linked from libfipsnode-static."""
+    require(not any('fipsnode' in dll.lower() for dll in imports), f'{NODE_LIBRARY} imports a FIPS node DLL')
+    return require_static_member(NODE_LIBRARY, link_map, sections, archive, 'fips_node_create',
+                                 'does not define the statically linked embedded FIPS node')
 
 
 def stage_glib_source(inputs, out, lock):
@@ -202,7 +215,7 @@ def check_ffmpeg(ff, repo):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ('repo', 'build', 'nostrc', 'secp', 'ffmpeg', 'vterm', 'inputs', 'prefix', 'output'):
+    for name in ('repo', 'build', 'nostrc', 'secp', 'ffmpeg', 'vterm', 'fipsnode', 'inputs', 'prefix', 'output'):
         p.add_argument('--' + name, type=Path, required=True)
     a = p.parse_args()
     require(os.name == 'nt', 'use native CLANGARM64 Python on Windows')
@@ -228,7 +241,7 @@ def main():
     shutil.copy2(lock, out / 'source-inputs.json')
     lock = json.loads(lock.read_text())
     ca_bundle = stage_ca(a.repo, a.build, out)
-    node = stage_node(a.repo, a.nostrc, a.build, out, a.prefix / 'bin/llvm-nm.exe', lock)
+    node = stage_node(a.repo, a.nostrc, out, lock)
     vterm = stage_vterm(a.inputs, out, lock)
     vterm['archive_sha256'] = sha(a.vterm)
     vterm_archive = run(readobj, '--sections', a.vterm)
@@ -314,6 +327,13 @@ def main():
     shutil.copy2(a.inputs / 'libidn2.tar.gz', out / 'sources/libidn2.tar.gz')
     require('libglib-2.0-0.dll' in inventory, 'expected dynamically linked GLib')
     require(not any('vterm' in k for k in inventory), 'libvterm must be static, not a DLL')
+    require(not any('fipsnode' in k for k in inventory), 'the FIPS node must be static, not a DLL')
+    node_map = (a.build / NODE_LIBRARY).with_suffix('.map')
+    require(node_map.is_file(), f'no linker map for {NODE_LIBRARY}: {node_map}')
+    node['archive_sha256'] = sha(a.fipsnode)
+    node['link_proof'] = require_static_node(
+        inventory[NODE_LIBRARY]['imports'], node_map.read_text(errors='replace'),
+        run(readobj, '--sections', a.build / NODE_LIBRARY), run(readobj, '--sections', a.fipsnode))
     vterm['link_proof'] = {}
     for exe in VTERM_EXECUTABLES:
         link_map = (a.build / exe).with_suffix('.map')

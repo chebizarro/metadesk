@@ -877,10 +877,14 @@ summary('embedded FIPS node',
   dep_fipsnode.found() ? _fips_embed_pc + ' ' + dep_fipsnode.version() : 'no (daemon/TUN and direct TCP only)',
   section : 'Transport')
 
+# packaging/windows/stage.py proves the node is linked in from the linker's
+# own map, which stripping cannot remove (as for libvterm below).
+fips_link_map = host_os == 'windows' and dep_fipsnode.found() and get_option('fips_embedded_link') == 'static'
 libmetadesk = shared_library('metadesk', core_sources,
   include_directories : core_inc,
   dependencies : core_deps + core_private_deps,
   c_args : signer_c_args + mcp_c_args + accounts_c_args + fips_embed_c_args + storage_c_args,
+  link_args : fips_link_map ? ['-Wl,-Map=' + (meson.current_build_dir() / 'libmetadesk-0.map')] : [],
   install : true,
   install_rpath : _darwin_lib_rpath,
   version : meson.project_version(),

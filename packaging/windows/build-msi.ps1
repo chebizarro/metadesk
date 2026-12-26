@@ -34,6 +34,15 @@ if ($node.linkage -cne 'static' -or $node.library -cne 'libmetadesk-0.dll' -or
     $node.source.commit -cne $lock.nostrc.commit -or $node.source.tree -cne $lock.nostrc.tree) {
     throw 'Missing embedded FIPS node or mismatch with the locked nostrc source'
 }
+# stage.py's strip-proof record: libmetadesk's linker map defined
+# fips_node_create from libfipsnode-static, and it imports no node DLL.
+$nodeProof = $node.link_proof
+if (!$nodeProof -or $nodeProof.link_map_sha256 -cnotmatch '^[0-9a-f]{64}$' -or
+    $node.archive_sha256 -cnotmatch '^[0-9a-f]{64}$' -or !$nodeProof.defining_object -or
+    @($nodeProof.objects) -cnotcontains $nodeProof.defining_object -or
+    @($manifest.files.'libmetadesk-0.dll'.imports | Where-Object { $_ -match 'fipsnode' }).Count) {
+    throw 'Missing static embedded FIPS node link proof for libmetadesk-0.dll'
+}
 $vterm = $manifest.static_libraries.libvterm
 if ($vterm.linkage -cne 'static' -or $vterm.license_path -cne 'licenses/libvterm-LICENSE' -or
     $vterm.source.url -cne $lock.libvterm.url -or $vterm.source.sha256 -cne $lock.libvterm.sha256) {
