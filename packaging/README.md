@@ -166,11 +166,23 @@ and `screenshot` grants (see [MCP authentication](../docs/mcp-auth.md#screenshot
 Bearer or static npub authorization is not sufficient. Do not use a shared
 desktop or grant capture permissions to the OCI profile for this check.
 
-Use a full-frame high-entropy RGB pattern roughly 1310×1320 **capture
-pixels** (not logical points), without scaling or interpolation. Set the
-test display or pattern geometry to deliver a PNG over 5,100,000 bytes and
-at most 5 MiB. A tiny image verifies neither the large response nor the proxy
-transport boundary.
+Show a full-screen high-entropy RGB pattern at the display's native
+**capture pixels** (not logical points), without scaling or interpolation.
+Any display size works: the probe takes the capture width, height and
+geometry from the host's first, full-frame screenshot reply (a `too_large`
+reply reports them too) and derives the remaining cases from them:
+
+- **full frame**: a PNG matching the source when it fits the 5 MiB cap,
+  otherwise `too_large`;
+- **region**: a centred crop of at most half of each dimension and 1 MiB of
+  scanlines, checked against the requested rectangle;
+- **near-cap**: a full-width band sized to a PNG over 5,100,000 bytes and at
+  most 5 MiB, which exercises the large response through the proxy.
+
+A display holding fewer than about 5.2 MB of RGB scanlines (for example
+1512×982) cannot produce a near-cap PNG. The probe then prints an explicit
+`SKIP: near-cap case` line and runs the other cases. Qualify the large
+response on a display that is large enough.
 
 ```sh
 python3 packaging/smoke-screenshot.py /path/to/installed/metadesk-host \
@@ -181,7 +193,8 @@ Use the package-manager-installed executable on Linux, the host under
 `Metadesk.app/Contents/MacOS` on macOS, or the installed `metadesk-host.exe`
 on Windows. Run both the server and this proxy from the same installed
 artifact; a build-tree or fixture server is not package acceptance. The
-probe prints the PNG byte count, never the pixels or credential.
+probe prints each case's region and PNG byte count, never the pixels or
+credential.
 
 
 ### Installed host audio smoke

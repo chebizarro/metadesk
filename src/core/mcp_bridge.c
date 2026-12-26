@@ -64,8 +64,8 @@ static MdDesktopAccessStatus bridge_http_desktop_status(void *opaque) {
 
 MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *config)
 {
-    /* a11y is required (see mcp_bridge.h); input stays optional */
-    if (!config || !config->a11y) return NULL;
+    /* a11y and input are optional (see mcp_bridge.h) */
+    if (!config) return NULL;
 
     MdMcpBridge *b = calloc(1, sizeof(*b));
     if (!b) return NULL;
@@ -81,13 +81,15 @@ MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *config)
     b->input = config->input;
     b->before_supervised_stop = config->before_supervised_stop;
     b->supervised_stop_userdata = config->supervised_stop_userdata;
-    b->snapshot = md_a11y_snapshot_create(config->a11y);
-    if (!b->snapshot) goto fail;
+    if (config->a11y && !(b->snapshot = md_a11y_snapshot_create(config->a11y)))
+        goto fail;
 
-    /* 1. Initialize session */
+    /* 1. Initialize session. Input is reachable only through the
+     * accessibility action tools. */
     md_session_init(&b->session);
     b->session.capabilities = MD_CAP_AGENT;
-    if (md_input_is_ready(config->input)) b->session.capabilities |= MD_CAP_INPUT;
+    if (config->a11y && md_input_is_ready(config->input))
+        b->session.capabilities |= MD_CAP_INPUT;
     b->session.state = MD_SESSION_NEGOTIATING;
 
     /* Generate session ID */
@@ -105,7 +107,7 @@ MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *config)
     uuid_unparse_lower(uuid, b->session.session_id);
 #endif
 
-    /* 2. Create agent */
+    /* 2. Create the accessibility action agent */
     MdAgentConfig agent_cfg = {
         .a11y = config->a11y,
         .input = config->input,
@@ -115,8 +117,7 @@ MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *config)
         .settle_ms = config->settle_ms > 0 ? config->settle_ms
                                             : MD_AGENT_DEFAULT_SETTLE_MS,
     };
-    b->agent = md_agent_create(&agent_cfg);
-    if (!b->agent)
+    if (config->a11y && !(b->agent = md_agent_create(&agent_cfg)))
         goto fail;
 
     /* 3. Create MCP server. The notification write_fn is wired once a
@@ -136,14 +137,14 @@ MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *config)
     if (!b->server)
         goto fail;
 
-    /* 4. Register tools */
+    /* 4. Register tools; accessibility tools need the tree. */
     b->tool_ctx.agent = b->agent;
     b->tool_ctx.input = config->input;
     b->tool_ctx.snapshot = b->snapshot;
     b->tool_ctx.desktop_access = config->desktop_access;
     b->tool_ctx.host_providers = config->host_providers;
     b->tool_ctx.host_provider_context = config->host_provider_context;
-    if (md_mcp_register_tools(b->server, &b->tool_ctx) != 0 ||
+    if ((config->a11y && md_mcp_register_tools(b->server, &b->tool_ctx) != 0) ||
         md_mcp_register_screenshot_tools(b->server, &b->tool_ctx) != 0)
         goto fail;
 
@@ -153,15 +154,17 @@ MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *config)
     b->resource_ctx.session = &b->session;
     b->resource_ctx.agent = b->agent;
     b->resource_ctx.tree_format = tree_format;
-    if (md_mcp_register_resources(b->server, &b->resource_ctx) != 0)
+    if ((config->a11y ? md_mcp_register_resources(b->server, &b->resource_ctx)
+                      : md_mcp_register_session_info(b->server, &b->resource_ctx)) != 0)
         goto fail;
 
-    /* 6. Subscribe to a11y changes for notifications */
-    if (md_a11y_subscribe_changes(config->a11y,
-                                  bridge_a11y_change_cb, b) < 0) {
+    /* 6. Subscribe to a11y changes for ui-tree notifications */
+    int subscribed = config->a11y
+        ? md_a11y_subscribe_changes(config->a11y, bridge_a11y_change_cb, b) : 0;
+    if (subscribed < 0) {
         MD_LOG_W("accessibility change subscription failed; refreshing on every read");
         md_a11y_snapshot_set_caching(b->snapshot, false);
-    } else {
+    } else if (config->a11y) {
         b->a11y_subscribed = true;
         if (!config->notify_sync) {
             uint32_t quiet_ms = config->notify_coalesce_ms
@@ -319,9 +322,11 @@ int md_mcp_bridge_run_supervised(MdMcpBridge *bridge)
     int rc = -1;
     pthread_t signal_thread, desktop_thread;
     bool signal_started = pthread_create(&signal_thread, NULL, bridge_signal_wait, &life) == 0;
-    bool desktop_started = signal_started &&
+    /* Without accessibility there is no desktop liveness to supervise. */
+    bool supervise_desktop = bridge->a11y != NULL;
+    bool desktop_started = signal_started && supervise_desktop &&
         pthread_create(&desktop_thread, NULL, bridge_watch_desktop, &life) == 0;
-    if (desktop_started) {
+    if (signal_started && (desktop_started || !supervise_desktop)) {
         rc = md_mcp_bridge_run(bridge);
     } else {
         MD_LOG_E("failed to start lifecycle threads");
@@ -334,7 +339,7 @@ int md_mcp_bridge_run_supervised(MdMcpBridge *bridge)
     if (desktop_started)
         pthread_join(desktop_thread, NULL);
     /* Also catch a disconnect coincident with transport EOF. */
-    if (life.desktop_lost || !md_a11y_is_connected(bridge->a11y))
+    if (life.desktop_lost || (supervise_desktop && !md_a11y_is_connected(bridge->a11y)))
         rc = -1;
     if (signal_started) {
         /* Wake a still-waiting sigwait on normal EOF. Bridge stays alive

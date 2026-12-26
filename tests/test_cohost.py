@@ -138,6 +138,81 @@ def verify_screenshot(call):
     assert len(pixels) == 64 * (1 + 64 * 3) and pixels[1:4] == b'EEE'
 
 
+NO_A11Y = 'host[mcp]: accessibility backend unavailable ('
+AX_TOOLS = ('metadesk_windows', 'metadesk_find', 'metadesk_click')
+FILES_READ_TOOLS = ['metadesk_files_list_roots', 'metadesk_files_stat', 'metadesk_files_open_read',
+                    'metadesk_files_read_status', 'metadesk_files_read', 'metadesk_files_finish_read',
+                    'metadesk_files_cancel_read']
+
+
+def assert_no_a11y_log(err, serving):
+    """Exactly one startup line, naming the missing permission (md-72z1.40)."""
+    lines = [line for line in err if NO_A11Y in line]
+    assert len(lines) == 1, err
+    permission = {'darwin': 'macOS Accessibility permission', 'win32': 'UI Automation'}.get(
+        sys.platform, 'AT-SPI accessibility bus')
+    assert permission in lines[0], lines
+    tail = 'accessibility tools omitted, serving feature tools' if serving else 'no feature tools to serve'
+    assert lines[0].rstrip().endswith(tail), lines
+
+
+def assert_ax_tools_absent(agent, first_id):
+    for rid, tool in enumerate(AX_TOOLS, first_id):
+        reply = agent.call(rid, tool, {})
+        assert reply['error']['message'] == 'Unknown tool', reply
+
+
+def verify_standalone_without_a11y(fixture, env, root, run):
+    """Standalone MCP with a failing accessibility backend."""
+    noax = [fixture, '--no-a11y-fixture', '-1', '--no-input', '--no-enable-accessibility', '--no-capture']
+    refused = run([*noax, '--mcp'], 1)  # no feature policy: nothing to serve
+    assert_no_a11y_log(refused.stderr.splitlines(), serving=False)
+    export = root / 'export'
+    export.mkdir(mode=0o700)
+    (export / 'fixture').write_bytes(b'abc')
+    files_policy = root / 'files-policy.json'
+    files_policy.write_text(json.dumps({"v": 1, "enabled": ["files-read"],
+                                        "read_roots": [{"id": "export", "path": str(export)}]}))
+    files_policy.chmod(0o600)
+    with Host([*noax, '--capability-policy', str(files_policy), '--mcp'], env) as agent:
+        agent.wait('serving on stdio', agent.err)
+        agent.initialize()
+        assert [tool['name'] for tool in agent.tools()] == FILES_READ_TOOLS
+        roots = agent.call(3, 'metadesk_files_list_roots', {'direction': 'read'})['result']
+        assert json.loads(roots['content'][0]['text'])['roots'] == ['export'], roots
+        assert_ax_tools_absent(agent, 4)
+        agent.p.stdin.close()
+        agent.finish(0)
+        assert_no_a11y_log(agent.err, serving=True)
+    print('PASS: standalone MCP without accessibility serves exactly the file tools; '
+          'refuses to start with no feature tool')
+
+
+def verify_cohost_without_a11y(fixture, env, run, managed, capable, screenshot):
+    """Managed co-host (--with-stream) with a failing accessibility backend."""
+    noax = [fixture, '--no-a11y-fixture', '-1', *managed]
+    refused = run([*noax, '--mcp', '--with-stream'], 1)  # no feature policy
+    assert_no_a11y_log(refused.stderr.splitlines(), serving=False)
+    if not screenshot:  # the screenshot policy's only tool is unavailable here
+        refused = run([*noax, *capable, '--mcp', '--with-stream'], 1)
+        assert_no_a11y_log(refused.stderr.splitlines(), serving=False)
+        return
+    with Host([*noax, *capable, '--mcp', '--with-stream'], env) as combined:
+        combined.wait('co-host serving on stdio', combined.err)
+        combined.initialize()
+        names = [tool['name'] for tool in combined.tools()]
+        assert names == ['metadesk_screenshot', 'metadesk_screenshot_get', 'metadesk_capability_cancel'], names
+        combined.wait('stream worker published frame 2', combined.err)
+        verify_screenshot(combined.call)
+        assert_ax_tools_absent(combined, 900)
+
+        combined.p.stdin.close()
+        combined.finish(0)
+        assert_no_a11y_log(combined.err, serving=True)
+    print('PASS: managed co-host without accessibility serves screenshot from the stream worker; '
+          'refuses to start with no feature tool')
+
+
 def main():
     host, fixture, crypto = map(os.path.abspath, sys.argv[1:4])
     screenshot = '--screenshot' in sys.argv[4:]
@@ -175,6 +250,7 @@ def main():
             agent.p.stdin.close()
             agent.finish(0)
             assert not any('listening on' in line for line in agent.out + agent.err)
+        verify_standalone_without_a11y(fixture, env, root, run)
 
         relay = Relay()
         signer = PrivateUnixServer(env['NOSTR_SIGNER_SOCK'], Signer)
@@ -227,6 +303,7 @@ def main():
                 finally:
                     os.close(read_fd)
                     os.close(write_fd)
+            verify_cohost_without_a11y(fixture, env, run, managed, capable, screenshot)
             # Reclaim after a crash without removing the file or guessing PIDs.
             with Host([*standalone, *capable, '--mcp'], env) as agent:
                 agent.initialize()
