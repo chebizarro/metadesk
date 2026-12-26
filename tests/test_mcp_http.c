@@ -11,6 +11,8 @@
 #include "md_test_win_private.h"
 #include "jsonrpc.h"
 #include "session.h"
+#define MD_LOG_TAG "test"
+#include "log.h"
 #include <nostr-event.h>
 #include <nostr-keys.h>
 #include <nostr/nip98/nip98.h>
@@ -1972,6 +1974,9 @@ static void test_grant_change_list_changed(void)
         cJSON_GetObjectItem(resp, "result"), "capabilities"), "tools");
     MD_CHECK(status == 200 && cJSON_IsTrue(cJSON_GetObjectItem(tool_caps, "listChanged")));
     cJSON_Delete(resp);
+    /* The POST's idle grace holds the lease; any grant change ends it. */
+    MD_CHECK(strcmp(md_mcp_http_desktop_status(http).state, "idle") != 0);
+    watch_acl_change(&acl, 1, MD_CAP_AGENT);
     MD_CHECK(!strcmp(md_mcp_http_desktop_status(http).state, "idle"));
 
     /* The first live NIP-98 SSE holds the same lease as a bearer SSE. */
@@ -2204,6 +2209,159 @@ out:
 
 /* ── Main ────────────────────────────────────────────────────── */
 
+/* md-3oxu: a burst of authorised POSTs holds one desktop lease, released
+ * by the accept loop once the idle grace passes; shutdown ends it at once. */
+static unsigned lease_starts;
+static void lease_sink(MdLogLevel level, const char *tag, const char *message, void *data)
+{
+    (void)level; (void)data;
+    const char *prefix = "desktop accessibility: ";
+    if (!strcmp(tag, "desktop-access") && !strncmp(message, prefix, strlen(prefix)) &&
+        strstr(message + strlen(prefix), ": "))
+        ++lease_starts; /* one "<state>: <reason>" line per activation */
+}
+
+static bool lease_idle(MdMcpHttp *http)
+{
+    return !strcmp(md_mcp_http_desktop_status(http).state, "idle");
+}
+
+static void test_post_burst_lease(void)
+{
+    enum { GRACE = 1500, BURST = 6 };
+    MdDesktopAccess desktop;
+    md_desktop_access_init(&desktop, false); /* Detect only. No test mutates the desktop. */
+    desktop.grace_ms = GRACE;
+    MdMcpServer *mcp = make_mcp_server();
+    MdMcpHttpConfig cfg = { .server = mcp, .desktop = &desktop, .ephemeral_port = true };
+    MdMcpHttp *http = md_mcp_http_create(&cfg);
+    REQUIRE_HTTP(http, mcp);
+    wire_server_to_http(mcp, http);
+    uint16_t port = md_mcp_http_port(http);
+    ServerArgs sa = { .http = http, .result = -1 };
+    pthread_t tid;
+    pthread_create(&tid, NULL, server_thread, &sa);
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv;
+    md_cond_init_monotonic(&cv);
+    lease_starts = 0;
+    md_log_set_level(MD_LOG_DEBUG);
+    md_log_set_sink(lease_sink, NULL);
+
+    static const char ping[] = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}";
+    int status;
+    MD_CHECK(lease_idle(http));
+    int64_t last = 0;
+    for (int i = 0; i < BURST; i++) {
+        cJSON_Delete(rpc_post(port, 0, NULL, ping, &status));
+        last = md_now_ms();
+        MD_CHECK(status == 200 && !lease_idle(http));
+    }
+    MD_CHECK(lease_starts == 1);
+
+    /* The accept loop releases the lease when the grace passes. */
+    pthread_mutex_lock(&mu);
+    while (!lease_idle(http) && md_now_ms() < last + GRACE + 3000)
+        md_cond_timedwait_until(&cv, &mu, md_monotonic_ns() + 20 * 1000000ULL);
+    pthread_mutex_unlock(&mu);
+    int64_t held = md_now_ms() - last;
+    MD_CHECK(lease_idle(http));
+    MD_CHECK(held >= GRACE - 200);
+    fprintf(stderr, "  %d POSTs: %u activation, released %lld ms after the last\n",
+            BURST, lease_starts, (long long)held);
+
+    /* A request after the grace starts a new lease; shutdown ends its grace. */
+    cJSON_Delete(rpc_post(port, 0, NULL, ping, &status));
+    MD_CHECK(status == 200 && !lease_idle(http) && lease_starts == 2);
+    md_mcp_http_shutdown(http);
+    MD_CHECK(lease_idle(http));
+    md_log_set_sink(NULL, NULL);
+    shutdown_http(http);
+    pthread_join(tid, NULL);
+    MD_CHECK(sa.result == 0);
+    md_mcp_http_destroy(http);
+    md_mcp_server_destroy(mcp);
+    md_desktop_access_update(&desktop, 0);
+    pthread_cond_destroy(&cv);
+    PASS("POST burst holds one desktop lease until the idle grace");
+}
+
+/* A tool that parks its dispatch until the test releases it. */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool entered, released;
+} DispatchGate;
+
+static cJSON *gated_tool(const cJSON *args, bool *is_error, char **msg, void *ud)
+{
+    (void)args; (void)is_error; (void)msg;
+    DispatchGate *g = ud;
+    pthread_mutex_lock(&g->mu);
+    g->entered = true;
+    pthread_cond_broadcast(&g->cv);
+    while (!g->released) pthread_cond_wait(&g->cv, &g->mu);
+    pthread_mutex_unlock(&g->mu);
+    return caps_text("gated ok");
+}
+
+typedef struct { uint16_t port; int status; } GatedPost;
+
+static void *gated_post(void *arg)
+{
+    GatedPost *p = arg;
+    cJSON_Delete(rpc_post(p->port, 0, NULL,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"gated\",\"arguments\":{}}}", &p->status));
+    return NULL;
+}
+
+/* A grant change while a POST dispatches may revoke its caller: that POST's
+ * completion must not start a new grace. */
+static void test_grant_change_during_post(void)
+{
+    DispatchGate gate = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+    MdDesktopAccess desktop;
+    md_desktop_access_init(&desktop, false); /* Detect only. No test mutates the desktop. */
+    desktop.grace_ms = 60000;
+    MdMcpServer *mcp = make_mcp_server();
+    MdMcpTool tool = { .name = "gated", .description = "gated", .handler = gated_tool,
+                       .userdata = &gate, .input_schema = cJSON_CreateObject(),
+                       .required_caps = MD_CAP_AGENT };
+    MD_CHECK(md_mcp_server_register_tool(mcp, &tool) == 0);
+    md_test_mcp_handshake(mcp);
+    MdMcpHttpConfig cfg = { .server = mcp, .desktop = &desktop, .ephemeral_port = true };
+    MdMcpHttp *http = md_mcp_http_create(&cfg);
+    REQUIRE_HTTP(http, mcp);
+    wire_server_to_http(mcp, http);
+    ServerArgs sa = { .http = http, .result = -1 };
+    pthread_t tid, post_tid;
+    pthread_create(&tid, NULL, server_thread, &sa);
+
+    GatedPost post = { .port = md_mcp_http_port(http), .status = -1 };
+    pthread_create(&post_tid, NULL, gated_post, &post);
+    pthread_mutex_lock(&gate.mu);
+    while (!gate.entered) pthread_cond_wait(&gate.cv, &gate.mu);
+    pthread_mutex_unlock(&gate.mu);
+    md_mcp_http_refresh_tools(http);        /* the live grant source changed */
+    MD_CHECK(!lease_idle(http));            /* the dispatch still holds it */
+    pthread_mutex_lock(&gate.mu);
+    gate.released = true;
+    pthread_cond_broadcast(&gate.cv);
+    pthread_mutex_unlock(&gate.mu);
+    pthread_join(post_tid, NULL);
+    MD_CHECK(post.status == 200);
+    MD_CHECK(lease_idle(http));
+    MD_CHECK(md_desktop_access_grace_left(&desktop, md_now_ms()) == -1);
+
+    shutdown_http(http);
+    pthread_join(tid, NULL);
+    md_mcp_http_destroy(http);
+    md_mcp_server_destroy(mcp);
+    md_desktop_access_update(&desktop, 0);
+    PASS("grant change during a POST ends the lease at its completion");
+}
+
 int main(void)
 {
     printf("test_mcp_http: HTTP+SSE transport tests\n");
@@ -2215,6 +2373,8 @@ int main(void)
     test_http_contextual();
     test_grant_change_list_changed();
     test_grant_outage_holds_streams();
+    test_post_burst_lease();
+    test_grant_change_during_post();
     test_unauthenticated_guards_and_read_budget();
     test_create_null();
     test_create_invalid_bind_addr();

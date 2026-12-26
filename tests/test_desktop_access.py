@@ -166,6 +166,44 @@ def main(exe):
                 assert line(p) == "idle" and enabled(env) and marker.exists()
             with driver(exe, env) as p:
                 assert line(p) == "idle" and not enabled(env) and not marker.exists()
+        with private_bus(root / "grace") as env:
+            # md-3oxu: MCP HTTP requests share one lease across a burst; the
+            # idle grace ends it, and the user's own changes still win.
+            marker = root / "grace/state/metadesk/desktop-access.restore"
+            assert not enabled(env) and key(env, "get") == "false"
+            with driver(exe, env) as p:
+                assert line(p) == "idle"
+                for _ in range(5):
+                    assert send(p, "request") == "enabled_by_host"
+                    assert enabled(env) and key(env, "get") == "true" and marker.exists()
+                assert send(p, "expire") == "idle" and not enabled(env) and not marker.exists()
+                assert key(env, "get") == "false"
+                # A screen reader started during the grace keeps accessibility on.
+                assert send(p, "request") == "enabled_by_host" and enabled(env)
+                bus_call(env, "org.freedesktop.DBus.Properties.Set", "org.a11y.Status",
+                         "ScreenReaderEnabled", "<true>")
+                assert send(p, "request") == "enabled_by_host"
+                assert send(p, "expire") == "idle" and enabled(env) and not marker.exists()
+                bus_call(env, "org.freedesktop.DBus.Properties.Set", "org.a11y.Status",
+                         "ScreenReaderEnabled", "<false>")
+                set_enabled(env, "false")
+                subprocess.run(["gsettings", "reset", "org.gnome.desktop.interface",
+                                "toolkit-accessibility"], env=env, check=True)
+                # Turned off by the user mid-lease: later requests in the
+                # same lease do not turn it back on.
+                assert send(p, "request") == "enabled_by_host" and enabled(env)
+                set_enabled(env, "false")
+                assert send(p, "request") == "enabled_by_host" and not enabled(env)
+                assert send(p, "expire") == "idle" and not enabled(env) and not marker.exists()
+                assert key(env, "get") == "false"
+                # Revocation and grant loss during the grace restore at once.
+                assert send(p, "request") == "enabled_by_host" and enabled(env)
+                assert send(p, "revoke") == "idle" and not enabled(env) and not marker.exists()
+                assert send(p, "request") == "enabled_by_host" and enabled(env)
+                assert send(p, "end") == "idle" and not enabled(env) and not marker.exists()
+                # Host stop during the grace.
+                assert send(p, "request") == "enabled_by_host" and enabled(env)
+            assert not enabled(env) and not marker.exists() and key(env, "get") == "false"
         with private_bus(root / "logs") as env:
             # md-j65y: every MCP HTTP request activates the lease. Unchanged
             # statuses repeat at DEBUG; the first line and real changes stay INFO.
@@ -199,7 +237,7 @@ def main(exe):
                 marker = root / "generic/state/metadesk/desktop-access.restore"
                 assert marker.read_text().startswith("bus:")
                 assert send(p, "end") == "idle" and not enabled(env) and not marker.exists()
-        print("PASS: private launcher: video, grant enable/loss, clean stop, already on, opt-out, crash recovery, status logged on change only, denied setter, no GNOME schema")
+        print("PASS: private launcher: video, grant enable/loss, clean stop, already on, opt-out, crash recovery, request burst and idle grace (screen reader, user off, revoke, stop), status logged on change only, denied setter, no GNOME schema")
     return 0
 
 

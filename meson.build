@@ -1450,6 +1450,8 @@ test_atspi = executable('test_atspi',
 test('a11y tree serialisation', test_atspi)
 test('a11y desktop access logs status changes once', executable('test_desktop_access_log',
   files('tests/test_desktop_access_log.c'), dependencies : [dep_metadesk]))
+test('a11y desktop access lease survives a request burst', executable('test_desktop_access_grace',
+  files('tests/test_desktop_access_grace.c'), dependencies : [dep_metadesk]))
 if host_machine.system() == 'linux'
   test_desktop_access = executable('test_desktop_access', files('tests/test_desktop_access.c'),
     dependencies : [dep_metadesk])

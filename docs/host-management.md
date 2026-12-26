@@ -184,13 +184,30 @@ host does not turn it off. If a screen reader takes over during the session,
 the host leaves accessibility on.
 
 For unattended MCP HTTP hosts, the same Linux policy applies to bearer
-tokens, static Nostr allowlists, and live Nostr authorizations. An authorized
-POST owns a lease only during MCP dispatch; keep an authorized SSE stream
-open to retain accessibility between POSTs. The final stream disconnect or
-dispatch completion releases it; listener shutdown closes streams and
-drains in-flight requests. A live grant temporarily unavailable holds its SSE
-connection without an accessibility lease. Health checks and rejected
-requests do not acquire a lease. There is no SSE idle expiry.
+tokens, static Nostr allowlists, and live Nostr authorizations. HTTP POSTs
+carry no end-of-session signal, so the lease outlives the last authorized
+POST by an idle grace: 60 seconds by default, set with
+`--accessibility-grace SECONDS` (0 to 3600). Each authorized POST restarts
+the grace, so a burst of requests turns accessibility on once and restores
+it once, rather than toggling it, and making applications re-register, per
+request. An authorized SSE stream holds the lease while it is open. The
+lease ends when no POST is in flight, no authorized stream is open, and the
+grace has passed. The host's own listener loop times the grace; there is no
+separate timer thread. Any change to the live Nostr grants ends the grace at
+once, as do listener shutdown and host stop (including SIGTERM); a stream
+or POST still authorized keeps its lease. With `--accessibility-grace 0`,
+a POST holds the lease only during MCP dispatch. A live grant that is
+temporarily unavailable keeps its SSE connection open without an
+accessibility lease. Health checks and rejected requests do not acquire a
+lease. There is no SSE idle expiry. Stdio MCP holds the lease for the life
+of its connection. When the host also serves the viewer
+(`--with-stream`), the viewer and MCP share one lease: it ends when both
+have finished.
+
+Changes made during a lease are respected when it ends. If a screen reader
+has started, the host leaves accessibility on. If someone turns
+accessibility off during a lease, later requests in that lease do not turn
+it back on, and the host restores the previous setting when the lease ends.
 
 Specify `--no-enable-accessibility` for detect-only operation, including
 skipping crash recovery. The host does not set the screen-reader flag. The

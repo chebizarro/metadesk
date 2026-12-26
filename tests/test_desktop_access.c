@@ -2,6 +2,7 @@
 #include "desktop_access.h"
 #include "session.h"
 #include "a11y.h"
+#include "md_time.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,7 +24,18 @@ int main(int argc, char **argv) {
             free(json);
             md_a11y_node_free(root);
         } else {
-            if (!strcmp(line, "agent\n")) md_desktop_access_update(&desktop, MD_CAP_VIDEO | MD_CAP_AGENT);
+            /* MCP HTTP: one request, then the idle grace; "expire" is the
+             * owner's loop waking when that grace is due. */
+            if (!strcmp(line, "request\n")) {
+                md_desktop_access_hold(&desktop, true, MD_DESKTOP_HOLD_SYNC, md_now_ms());
+                md_desktop_access_hold(&desktop, false, MD_DESKTOP_HOLD_ACTIVITY, md_now_ms());
+            } else if (!strcmp(line, "expire\n")) {
+                int64_t now = md_now_ms(), left = md_desktop_access_grace_left(&desktop, now);
+                md_desktop_access_hold(&desktop, false, MD_DESKTOP_HOLD_SYNC, now + (left > 0 ? left : 0));
+            } else if (!strcmp(line, "revoke\n")) {
+                md_desktop_access_hold(&desktop, false, MD_DESKTOP_HOLD_END_GRACE, md_now_ms());
+            }
+            else if (!strcmp(line, "agent\n")) md_desktop_access_update(&desktop, MD_CAP_VIDEO | MD_CAP_AGENT);
             else if (!strcmp(line, "video\n")) md_desktop_access_update(&desktop, MD_CAP_VIDEO);
             else if (!strcmp(line, "end\n")) md_desktop_access_update(&desktop, 0);
             else return 2;

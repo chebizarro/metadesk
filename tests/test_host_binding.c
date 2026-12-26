@@ -267,7 +267,7 @@ static void test_mcp_capture_failure_keeps_a11y(void) {
     MD_CHECK(mkdtemp(dir));
     snprintf(endpoint,sizeof(endpoint),"%s/control.sock",dir);
 #endif
-    MD_CHECK(host_run_mcp(false, false, 0, false, NULL, true, NULL,
+    MD_CHECK(host_run_mcp(false, false, 0, false, 0, NULL, true, NULL,
                           MD_MCP_TREE_FORMAT_JSON, &(MdMcpBridgeConfig){0}, NULL, 0,
                           true, &services, &(MdCaptureConfig){.unattended=true}, endpoint) == 0);
 #ifndef _WIN32
@@ -4124,7 +4124,7 @@ static int run_mcp_without_a11y(HostServices *services, bool capture) {
     unsigned attempts = a11y_open_attempts, inputs = input_creates;
     mcp_no_a11y_services = services;
     /* Input allowed: it serves only the omitted action tools, so it is not opened. */
-    int rc = host_run_mcp(false, false, 0, false, NULL, false, &(MdInputConfig){0},
+    int rc = host_run_mcp(false, false, 0, false, 0, NULL, false, &(MdInputConfig){0},
                           MD_MCP_TREE_FORMAT_JSON, &(MdMcpBridgeConfig){0}, NULL, 0, capture,
                           services, &(MdCaptureConfig){.unattended = true}, endpoint);
     MD_CHECK(a11y_open_attempts == attempts + 1 && input_creates == inputs);

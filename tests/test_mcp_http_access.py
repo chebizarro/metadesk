@@ -14,9 +14,14 @@ import tempfile
 
 sys.dont_write_bytecode = True
 from test_atspi_late import stop
-from test_desktop_access import enabled, private_bus
+from test_desktop_access import enabled, key as gsetting, private_bus
 
 TOKEN = "Bearer owned-http-fixture"
+GRACE = 2  # seconds of idle grace after the last POST (md-3oxu)
+
+
+def key(env):
+    return gsetting(env, "get")
 
 
 def run(host, root, stack):
@@ -33,7 +38,7 @@ def run(host, root, stack):
         reserve.bind(("127.0.0.1", 0))
         port = reserve.getsockname()[1]
     host = subprocess.Popen([host, "--mcp-http", str(port), "--mcp-http-bind", "127.0.0.1",
-                             "--mcp-token-file", str(token),
+                             "--mcp-token-file", str(token), "--accessibility-grace", str(GRACE),
                              "--no-input"], env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True)
     stack.callback(stop, host)
@@ -89,22 +94,40 @@ def run(host, root, stack):
         context = off.get_context()
         while context.pending():
             context.iteration(False)
+    def await_off(what):
+        # The PropertiesChanged signal is the event; the watchdog only bounds it.
+        watchdog = GLib.timeout_source_new_seconds(GRACE + 6)
+        watchdog.set_callback(lambda *_: (off.quit(), False)[1])
+        watchdog.attach(off.get_context())
+        try:
+            off.run()
+        finally:
+            watchdog.destroy()
+        assert transitions[-1] is False and not enabled(env), what
 
     c = connect()
     c.request("GET", "/healthz")
     assert c.getresponse().status == 200
     c.close()
     assert post("tools/list", {}, auth="Bearer invalid")[0] == 401 and not enabled(env)
-    assert post("initialize", dict(protocolVersion="2024-11-05", capabilities={},
-        clientInfo=dict(name="fixture", version="1")))[0] == 200
-    assert not enabled(env), "POST-only initialization is not a persistent HTTP session"
-    assert post("notifications/initialized", {})[0] == 202
     def windows():
         code, response = post("tools/call", dict(name="metadesk_windows", arguments={}))
         assert code == 200 and "result" in response, response
         return response["result"]["_meta"]["metadesk/desktop_accessibility"]["state"]
-    assert windows() == "enabled_by_host" and not enabled(env)
+    marker = root / "bus/state/metadesk/desktop-access.restore"
+    # A burst of POSTs holds one lease: accessibility stays on throughout and
+    # toggles exactly once each way, ending when the idle grace passes.
+    assert post("initialize", dict(protocolVersion="2024-11-05", capabilities={},
+        clientInfo=dict(name="fixture", version="1")))[0] == 200
+    assert enabled(env) and marker.exists()
+    assert post("notifications/initialized", {})[0] == 202
+    for _ in range(8):
+        assert windows() == "enabled_by_host" and enabled(env)
+        assert key(env) == "true"
+    await_off("the idle grace must restore the previous state")
     drain()
+    assert transitions == [True, False], transitions
+    assert not marker.exists() and key(env) == "false"
 
     a, b = open_sse(), open_sse()
     assert enabled(env) and windows() == "enabled_by_host"
@@ -113,21 +136,16 @@ def run(host, root, stack):
     drain()
     assert transitions[-1] is True
     close_sse(b)
-    watchdog = GLib.timeout_source_new_seconds(6)
-    watchdog.set_callback(lambda *_: (off.quit(), False)[1])
-    watchdog.attach(off.get_context())
-    try:
-        off.run()
-    finally:
-        watchdog.destroy()
-    assert transitions[-1] is False and not enabled(env), "last EOF must restore without a broadcast"
+    await_off("last EOF and grace must restore without a broadcast")
+    assert transitions == [True, False, True, False], transitions
 
+    # SIGTERM during a stream and a POST's grace restores.
     c = open_sse()
-    assert enabled(env)
+    assert windows() == "enabled_by_host" and enabled(env)
     host.send_signal(signal.SIGTERM)
     assert host.wait(timeout=8) == 0 and not enabled(env)
     close_sse(c)
-    print("PASS: idle/health/401 untouched, POST-only scope, concurrent SSE, last EOF, shutdown, live tool metadata")
+    print("PASS: idle/health/401 untouched, POST burst holds one lease until the idle grace, concurrent SSE, last EOF, shutdown in grace, live tool metadata")
     return 0
 
 
