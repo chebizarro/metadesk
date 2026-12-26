@@ -22,7 +22,8 @@ Branch commits (all `md-72z1.37:`):
 | `98ced9d` | CF_HDROP layout, foreign-list and Explorer-copy assertions |
 | `3f7a95f` | own the Windows OpenH264 cache as the user under elevated tokens |
 | `8dfff28` | Windows MSI SBOM generator (`packaging/windows/sbom.py`) |
-| this commit | Windows screenshot-smoke prerequisites in `packaging/README.md`; this record |
+| `65df6d4` | Windows screenshot-smoke prerequisites in `packaging/README.md`; this record |
+| `72099d7` | SBOM: read the `-Sign` path's BOM-prefixed manifest |
 
 ## Verdicts
 
@@ -141,9 +142,10 @@ Fixed during the suite runs:
 
 macOS (this branch, `meson test -C build-agent --num-processes 4`):
 **134 OK, 0 FAIL, 4 SKIP** (POSIX escape fallback, FIPS embedded node,
-FIPS native LAN, AX live). Packaging units: `test-packaging.py` 9 OK on
-macOS and as `Windows MSI packaging authoring` on Windows (includes the
-SBOM tests), `test_notices.py` OK.
+FIPS native LAN, AX live). Packaging units: `test-packaging.py` 10 OK on
+macOS after the final SBOM commit (`72099d7`, BOM-tolerant manifest read for
+the `-Sign` path); on Windows `Windows MSI packaging authoring` passed with
+the earlier 9 (including the SBOM tests). `test_notices.py` OK.
 
 ## 2. MSI, installed smokes and SBOM
 
