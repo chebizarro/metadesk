@@ -10,13 +10,14 @@ url='https://github.com/chebizarro/metadesk'
 license=('MIT' 'Apache-2.0')
 provides=('metadesk')
 conflicts=('metadesk')
-# One entry per package that supplies a NEEDED soname of the shipped ELF files;
+# Every package that supplies a NEEDED soname of the shipped ELF files;
 # package() refuses a tree that needs anything else. Arch's ffmpeg package
-# supplies libswresample.
-depends=('glibc' 'gcc-libs' 'bzip2' 'ffmpeg' 'sdl2' 'pipewire' 'at-spi2-core' 'glib2' 'libsecret'
-         'systemd-libs' 'dbus' 'libxcb>=1.15' 'libxau' 'libxkbcommon' 'libei' 'util-linux-libs' 'curl'
-         'libwebsockets' 'openssl' 'libsecp256k1' 'libsodium' 'nsync' 'jansson' 'cjson' 'libyaml'
-         'libyuv' 'libpng' 'libvterm>=0.3.3' 'opus' 'libogg' 'speexdsp')
+# supplies libswresample. pipewire is the daemon that capture and playback
+# talk to; libpipewire is the library linked against.
+depends=('glibc' 'libgcc' 'libstdc++' 'bzip2' 'ffmpeg' 'sdl2' 'pipewire' 'libpipewire' 'at-spi2-core'
+         'glib2' 'libsecret' 'systemd-libs' 'dbus' 'libxcb>=1.15' 'libxau' 'libxkbcommon' 'libei'
+         'util-linux-libs' 'curl' 'libwebsockets' 'openssl' 'libsecp256k1' 'libsodium' 'nsync' 'jansson'
+         'cjson' 'libyaml' 'libyuv' 'libpng' 'libvterm>=0.3.3' 'opus' 'libogg' 'speexdsp')
 # Match the signed archive selected for this release. Never ship a Manager
 # ELF without its runtime dependency list (or add GUI deps to a CLI tree).
 _with_manager=false
