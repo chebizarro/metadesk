@@ -178,6 +178,20 @@ metadata and approved endpoint). A self-signed certificate is **not** a release
 identity and does not establish SmartScreen reputation. No production keys or
 credentials belong in this repository.
 
+After the MSI is built, write its CycloneDX SBOM from the same stage. The
+hosted release assembler only covers the release matrix, so `sbom.py` describes
+the natively built MSI with the same component shapes: every staged PE with its
+SHA-256 and MSYS2 package, FFmpeg, nostrc (embedded FIPS node), secp256k1,
+static libvterm, Dear ImGui and the CA bundle. It refuses a stage whose PE files
+no longer match `runtime-manifest.json` or whose source inputs are not the
+reviewed lock. Pass the full commit the stage was built from:
+
+```powershell
+& $python .\metadesk\packaging\windows\sbom.py --stage .\build\stage `
+  --msi .\unsigned\metadesk-0.1.0-alpha.6-arm64.msi --revision <commit> `
+  --signing unsigned --output .\unsigned\metadesk-0.1.0-alpha.6-arm64.cdx.json
+```
+
 `test-signing.ps1 -Run` demonstrates the same path using a one-day throwaway
 CurrentUser certificate, temporarily trusts only that certificate in
 CurrentUser\Root, and deletes both entries and the private key in `finally`. The current VM's SSH

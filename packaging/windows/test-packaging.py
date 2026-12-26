@@ -6,6 +6,9 @@ import shutil
 import tempfile
 import unittest
 from msi_version import product_version
+import hashlib
+import json
+import sbom
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).parent
@@ -134,6 +137,77 @@ class PackagingTests(unittest.TestCase):
         remove = package.find("w:CustomAction[@Id='RemoveHostTask']", N)
         self.assertIsNotNone(remove)
         self.assertIn('-File "[INSTALLDIR]host-task.ps1"', remove.get('ExeCommand'))
+
+
+class SbomTests(unittest.TestCase):
+    def fixture(self, root):
+        stage = root / 'stage'
+        stage.mkdir()
+        lock = json.loads(sbom.LOCK.read_text())
+        shutil.copy2(sbom.LOCK, stage / 'source-inputs.json')
+        files = {}
+        for name, extra in (('metadesk-host.exe', {}),
+                            ('libfoo-1.dll', {'package': 'mingw-w64-clang-aarch64-foo 1.2-1', 'license': 'Zlib'})):
+            (stage / name).write_bytes(name.encode())
+            files[name] = {'sha256': hashlib.sha256(name.encode()).hexdigest(), 'imports': [], **extra}
+        manifest = {
+            'files': files, 'ffmpeg_source_sha256': 'f' * 64,
+            'ca_bundle': {'version': '2026-12-03', 'source': 'https://curl.se/ca/cacert-2026-12-03.pem',
+                          'sha256': 'c' * 64, 'license': 'MPL-2.0'},
+            'embedded_fips_node': {'linkage': 'static', 'library': 'libmetadesk-0.dll', 'source': lock['nostrc'],
+                                   'source_patch': {'path': 'sources/nostrc/p.patch', 'sha256': 'b' * 64}},
+            'static_libraries': {'libvterm': {
+                'linkage': 'static', 'license': 'MIT', 'license_path': 'licenses/libvterm-LICENSE',
+                'source': {'url': lock['libvterm']['url'], 'sha256': lock['libvterm']['sha256']}}}}
+        (stage / 'runtime-manifest.json').write_text(json.dumps(manifest))
+        msi = root / 'metadesk-0.1.0-alpha.7-arm64.msi'
+        msi.write_bytes(b'msi fixture')
+        return stage, msi
+
+    def test_msi_sbom_lists_payload_packages_and_static_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage, msi = self.fixture(Path(tmp))
+            bom = sbom.build(stage, msi, 'a' * 40, 'unsigned')
+            self.assertEqual((bom['bomFormat'], bom['specVersion']), ('CycloneDX', '1.6'))
+            self.assertEqual(bom['metadata']['component']['version'], '0.1.0-alpha.7')
+            self.assertIn({'name': 'org.metadesk:git-revision', 'value': 'a' * 40},
+                          bom['metadata']['component']['properties'])
+            [package] = bom['components']
+            self.assertEqual(package['hashes'][0]['content'], hashlib.sha256(b'msi fixture').hexdigest())
+            self.assertIn({'name': 'org.metadesk:signing', 'value': 'unsigned'}, package['properties'])
+            parts = {c['name']: c for c in package['components']}
+            foo = parts['libfoo-1.dll']
+            self.assertEqual((foo['type'], foo['version'], foo['licenses']),
+                             ('library', '1.2-1', [{'license': {'name': 'Zlib'}}]))
+            self.assertIn({'name': 'org.metadesk:msys2-package', 'value': 'mingw-w64-clang-aarch64-foo'},
+                          foo['properties'])
+            self.assertEqual(parts['metadesk-host.exe']['type'], 'application')
+            vterm = parts['libvterm']
+            self.assertEqual((vterm['version'], vterm['licenses']), ('0.3.3', [{'license': {'id': 'MIT'}}]))
+            self.assertIn({'name': 'org.metadesk:linkage', 'value': 'static'}, vterm['properties'])
+            lock = json.loads(sbom.LOCK.read_text())
+            self.assertEqual(parts['nostrc']['version'], lock['nostrc']['commit'])
+            self.assertEqual(parts['FFmpeg']['version'], lock['ffmpeg']['commit'])
+            self.assertEqual(parts['secp256k1']['version'], lock['secp256k1']['commit'])
+            self.assertEqual(parts['cacert.pem']['hashes'][0]['content'], 'c' * 64)
+
+    def test_msi_sbom_refuses_modified_stage_lock_and_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage, msi = self.fixture(Path(tmp))
+            (stage / 'libfoo-1.dll').write_bytes(b'modified')
+            with self.assertRaisesRegex(ValueError, 'libfoo-1.dll does not match'):
+                sbom.build(stage, msi, 'a' * 40, 'unsigned')
+        with tempfile.TemporaryDirectory() as tmp:
+            stage, msi = self.fixture(Path(tmp))
+            (stage / 'source-inputs.json').write_text('{}')
+            with self.assertRaisesRegex(ValueError, 'source inputs'):
+                sbom.build(stage, msi, 'a' * 40, 'unsigned')
+            with self.assertRaisesRegex(ValueError, 'full git commit'):
+                sbom.build(stage, msi, 'HEAD', 'unsigned')
+            renamed = msi.with_name('metadesk-0.1.0-x64.msi')
+            msi.rename(renamed)
+            with self.assertRaisesRegex(ValueError, 'ARM64 MSI name'):
+                sbom.build(stage, renamed, 'a' * 40, 'unsigned')
 
 
 if __name__ == '__main__':
