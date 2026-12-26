@@ -2098,6 +2098,9 @@ if host_os != 'windows'
   test('Release Flatpak loaded-library gate', find_program('python3'),
     args : ['-B', '-m', 'unittest', 'discover', '-s', meson.project_source_root() / 'packaging/release',
             '-p', 'test_flatpak_loaded.py'])
+  test('Release DMG mount without deprecated hdiutil verbs', find_program('python3'),
+    args : ['-B', '-m', 'unittest', 'discover', '-s', meson.project_source_root() / 'packaging/release',
+            '-p', 'test_macos_image.py'])
   test('AppImage and Flatpak packaging policy', find_program('python3'),
     args : ['-B', files('packaging/appimage/tests/test_packaging.py')])
 endif
