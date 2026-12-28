@@ -22,6 +22,15 @@ void md_terminal_clear(MdTerminalView *t, const char *status)
     *t = (MdTerminalView){.visible = visible, .status = status};
 }
 
+/* Forget input not yet sent: typed bytes and any paste still draining. */
+static void drop_input(MdTerminalView *t)
+{
+    t->input_len = 0;
+    free(t->paste);
+    t->paste = NULL;
+    t->paste_len = t->paste_off = 0;
+}
+
 bool md_terminal_start(MdTerminalView *t, MdFeatureOperations *ops, uint64_t id,
                        uint32_t bound, uint32_t current, MdTerminalSend send, void *user)
 {
@@ -46,10 +55,7 @@ bool md_terminal_stop(MdTerminalView *t)
 {
     t->focused = t->focus_pending = false;
     if (!t->op || t->closing) return true;
-    t->input_len = 0;
-    free(t->paste);
-    t->paste = NULL;
-    t->paste_len = t->paste_off = 0;
+    drop_input(t);
     t->closing = true;
     t->status = "Stopping…";
     const char body[] = "{\"op\":\"close\"}";
@@ -88,7 +94,7 @@ bool md_terminal_receive(MdTerminalView *t, const MdFeatureFrame *f, const cJSON
             md_feature_retire(t->op);
             t->op = NULL;
             t->focused = t->focus_pending = false;
-            t->input_len = 0;
+            drop_input(t);
             t->status = "Terminal exited (EOF)";
         }
         return true;
@@ -96,7 +102,7 @@ bool md_terminal_receive(MdTerminalView *t, const MdFeatureFrame *f, const cJSON
     if (!strcmp(state, "pending")) {
         t->focused = t->focus_pending = false;
         t->closing = true;
-        t->input_len = 0;
+        drop_input(t);
         t->status = "Stopping…";
         return true;
     }
