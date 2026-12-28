@@ -32,8 +32,9 @@ start `metadesk-host` from a terminal with your relay/account settings (see
 `metadesk-host --help` and the [Manager guide](../../docs/manager-macos.md)).
 The cask does not register or start the bundled LaunchAgent. Give Screen
 Recording (Screen & System Audio Recording on newer macOS) and Accessibility
-to the responsible process shown in System Settings, which may be the terminal
-for a CLI launch. Allow Local Network access if prompted and needed for LAN
+(Device Control and Data Access on macOS 27) to the responsible process shown
+in System Settings, which may be the terminal for a CLI launch. The bundled
+LaunchAgent host is listed as **Metadesk**. Allow Local Network access if prompted and needed for LAN
 peers or relays; a background process may not present the same prompt as an
 interactive app (md-tjo2). See [host lifecycle](../../docs/host-lifecycle.md#macos-bundle).
 

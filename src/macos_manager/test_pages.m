@@ -2,6 +2,7 @@
 #import "hosts_page.h"
 #import "hosts_model.h"
 #import "access_page.h"
+#import "model.h"
 #import "identity_page.h"
 #import "native_relay_store.h"
 #import "main_window.h"
@@ -1412,6 +1413,11 @@ static NSDictionary *FeatureSnapshot(NSInteger revision, NSTimeInterval now) {
     return s;
 }
 static BOOL ShellGrant(MDLocalHostPages *page, FixtureLink *link, NSWindow *window) {
+    /* md-bvuw: Open Settings names the list this macOS shows, and the host's entry. */
+    NSString *pane=MDPermissionPaneName(MDAccessibility,NSProcessInfo.processInfo.operatingSystemVersion);
+    NSButton *axSettings=(NSButton *)Find(page.computerView,^BOOL(NSView *v){
+        return [v isKindOfClass:NSButton.class] && [v.accessibilityLabel isEqual:[NSString stringWithFormat:@"Open %@ settings",pane]]; });
+    CHECK(axSettings && [axSettings.toolTip containsString:pane] && [axSettings.toolTip containsString:@"listed as Metadesk"]);
     NSTimeInterval now=NSDate.date.timeIntervalSince1970;
     NSString *confirmTitle=@"I understand that shell access runs commands as me";
     NSString *warning=@"This grant runs arbitrary commands as you.";

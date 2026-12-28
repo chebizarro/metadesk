@@ -223,9 +223,14 @@ or capture readiness. If unreachable, the agent's process state is unknown.
 occupied slot is not proof of a bound stream.
 
 **Recheck Permissions** asks the authenticated host to report Screen Recording
-and Accessibility preflights. **Unknown** means no trusted report. Open the
-matching System Settings pane and grant access to the responsible host identity,
-not the manager. These buttons don't request permissions or enable sharing.
+and Accessibility preflights. **Unknown** means no trusted report. **Open
+Settings** opens the matching list under System Settings → Privacy & Security:
+**Screen & System Audio Recording** (Screen Recording before macOS 15) and
+**Accessibility**, which macOS 27 calls **Device Control and Data Access**.
+Grant access to the responsible host identity there, not the manager. The host
+launched from the app bundle (its LaunchAgent) is listed as **Metadesk**, and
+its prompts say "Metadesk Host". A host started from a terminal is attributed
+to the terminal app. These buttons don't request permissions or enable sharing.
 
 In **Access**, select a pending request and choose **Review Request…**. Check the
 request's public key, fingerprint, requested permissions and remaining time. Only

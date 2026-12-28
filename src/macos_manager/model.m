@@ -8,6 +8,16 @@ NSURL *MDPermissionSettingsURL(MDPermissionKind kind) {
                                  stringByAppendingString:anchor]];
 }
 
+NSString *MDPermissionPaneName(MDPermissionKind kind, NSOperatingSystemVersion version) {
+    if (kind == MDScreenRecording) return version.majorVersion >= 15 ? @"Screen & System Audio Recording" : @"Screen Recording";
+    return version.majorVersion >= 27 ? @"Device Control and Data Access" : @"Accessibility";
+}
+NSString *MDPermissionSettingsHelp(MDPermissionKind kind, NSOperatingSystemVersion version) {
+    return [NSString stringWithFormat:@"Opens System Settings → Privacy & Security → %@. Turn on the host there: "
+        @"it’s listed as Metadesk when it runs from the app, or as the app that started it, such as Terminal.",
+        MDPermissionPaneName(kind, version)];
+}
+
 NSString *MDRoutePreview(NSString *address, NSString *relay) {
     if ([address containsString:@"@"]) return @"Live NIP-05 lookup is not part of this offline preview.";
     if (address.length > 8192 || relay.length > MD_RELAY_URL_MAX) return @"Identity or relay URL is too long.";

@@ -220,8 +220,10 @@ not give a client the Agent or Input grant.
 Check `metadesk-host session --socket "$SOCKET" list` →
 `host.desktop_accessibility`, or read the host log. The status includes
 `state`, `reason`, and `restart_may_be_needed`. On macOS the host checks
-Accessibility permission without prompting; grant it in System Settings if
-needed. Windows UI Automation has no equivalent enable switch; application
+Accessibility permission without prompting; grant it in System Settings →
+Privacy & Security → Accessibility (**Device Control and Data Access** on
+macOS 27) if needed. The host launched from the app bundle is listed there as
+**Metadesk**. Windows UI Automation has no equivalent enable switch; application
 and privilege boundaries still apply.
 
 ## Private availability

@@ -55,7 +55,9 @@ not grant capabilities, enable input, or weaken relay/stream authorization.
 * **macOS:** managed SCK preflights Screen Recording permission before enumeration.
   Missing authorization refuses without requesting it. AX already preflights
   trust. Permission for a Terminal-launched binary is not permission for a
-  bundled host. The independent signed helper/TCC identity and actual
+  bundled host. System Settings lists the bundled host as **Metadesk** (its
+  prompts say "Metadesk Host"), under **Screen & System Audio Recording** and
+  **Accessibility** (**Device Control and Data Access** on macOS 27). The independent signed helper/TCC identity and actual
   SMAppService registration UI remain **md-wdi3**; this lane provides the agent
   layout, not that qualification. OS-mandated privacy reminders are OS policy.
 * **Windows:** use the logged-in user's desktop, never session 0. Local

@@ -609,7 +609,7 @@ Required on Linux, macOS, and Windows.
 
 macOS backend files are Objective-C++ (`.m` / `.mm`). Meson must enable `objcpp` for these targets.
 
-> **macOS permission requirements:** ScreenCaptureKit requires Screen Recording permission. AXUIElement requires Accessibility permission. Both must be granted to `metadesk-host` in System Settings. For headless daemon use, see OQ-6 and OQ-7.
+> **macOS permission requirements:** ScreenCaptureKit requires Screen Recording permission. AXUIElement requires Accessibility permission. Both must be granted to the host in System Settings → Privacy & Security (Accessibility is **Device Control and Data Access** on macOS 27). The host launched from the app bundle is listed as **Metadesk**; a host started from a terminal is attributed to the terminal app. For headless daemon use, see OQ-6 and OQ-7.
 
 #### Windows
 

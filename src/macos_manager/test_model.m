@@ -9,6 +9,15 @@ int main(void) {
             @"x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture"]);
         MD_CHECK([MDPermissionSettingsURL(MDAccessibility).absoluteString isEqualToString:
             @"x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"]);
+        /* md-bvuw: the list names System Settings shows on each macOS. */
+        NSOperatingSystemVersion v14={14,0,0}, v15={15,0,0}, v26={26,4,0}, v27={27,0,0};
+        MD_CHECK([MDPermissionPaneName(MDAccessibility,v26) isEqual:@"Accessibility"]);
+        MD_CHECK([MDPermissionPaneName(MDAccessibility,v27) isEqual:@"Device Control and Data Access"]);
+        MD_CHECK([MDPermissionPaneName(MDScreenRecording,v14) isEqual:@"Screen Recording"]);
+        MD_CHECK([MDPermissionPaneName(MDScreenRecording,v15) isEqual:@"Screen & System Audio Recording"]);
+        MD_CHECK([MDPermissionPaneName(MDScreenRecording,v27) isEqual:@"Screen & System Audio Recording"]);
+        NSString *help=MDPermissionSettingsHelp(MDAccessibility,v27);
+        MD_CHECK([help containsString:@"Privacy & Security → Device Control and Data Access"] && [help containsString:@"listed as Metadesk"]);
         NSString *text=MDRoutePreview(@KEY,@"");
         MD_CHECK([text hasPrefix:@"npub1"] && [text containsString:@"79be 667e f9dc bbac"]);
         MD_CHECK([text containsString:@"No bootstrap relay selected"]);

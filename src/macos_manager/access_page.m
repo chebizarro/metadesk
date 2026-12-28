@@ -197,7 +197,11 @@ static NSTableView *AccessTable(id owner, NSString *label) {
     _screen = [MDStatusView new]; _ax = [MDStatusView new];
     NSButton *screen = MDButton(@"Open Settings", self, @selector(screen:));
     NSButton *ax = MDButton(@"Open Settings", self, @selector(ax:));
-    screen.accessibilityLabel = @"Open Screen Recording settings"; ax.accessibilityLabel = @"Open Accessibility settings";
+    NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+    screen.accessibilityLabel = [NSString stringWithFormat:@"Open %@ settings", MDPermissionPaneName(MDScreenRecording, os)];
+    ax.accessibilityLabel = [NSString stringWithFormat:@"Open %@ settings", MDPermissionPaneName(MDAccessibility, os)];
+    screen.toolTip = MDPermissionSettingsHelp(MDScreenRecording, os);
+    ax.toolTip = MDPermissionSettingsHelp(MDAccessibility, os);
     _recheck = MDButton(@"Recheck Permissions", self, @selector(permissions:));
     NSStackView *screenRow = MDRow(@[_screen, screen]), *axRow = MDRow(@[_ax, ax]);
     screenRow.alignment = axRow.alignment = NSLayoutAttributeCenterY;
@@ -642,7 +646,8 @@ static NSString *MDFeatureOwner(NSDictionary *op, NSString **npub) {
 - (void)refreshPolicy:(id)sender { (void)sender; [_link command:@{@"v":@1,@"method":@"access.list"}]; }
 - (void)settings:(MDPermissionKind)kind {
     if (![NSWorkspace.sharedWorkspace openURL:MDPermissionSettingsURL(kind)])
-        [self showStatus:@"System Settings couldn’t be opened. Open Privacy & Security in System Settings and allow the host app there."];
+        [self showStatus:[NSString stringWithFormat:@"System Settings couldn’t be opened. Open Privacy & Security → %@ in System Settings and turn on the host there (listed as Metadesk when it runs from the app).",
+            MDPermissionPaneName(kind, NSProcessInfo.processInfo.operatingSystemVersion)]];
 }
 - (void)screen:(id)sender { (void)sender; [self settings:MDScreenRecording]; }
 - (void)ax:(id)sender { (void)sender; [self settings:MDAccessibility]; }
