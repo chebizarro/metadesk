@@ -719,16 +719,29 @@ static void read_exact(int fd, char *buf, size_t len)
     }
 }
 
-/* Let the fake PTY take len bytes and check they are exactly want. */
+/* Let the fake PTY take len bytes and check they are exactly want. Drain
+ * the socket as the host writes: like a PTY it holds only so much (Linux
+ * charges each of the fake's 2-byte writes a whole buffer). */
 static void expect_input(Fake *f, uint64_t gen, unsigned *total, const char *want, size_t len)
 {
-    atomic_store(&f->budget, (unsigned)len);
-    notify(f, gen, HOST_PTY_WRITABLE, 0);
-    *total += (unsigned)len;
-    WAIT(f, atomic_load(&f->input) == *total);
     char got[8192];
     MD_CHECK(len <= sizeof(got));
-    read_exact(f->sockets[1], got, len);
+    if (len > sizeof(got)) return;
+    atomic_store(&f->budget, (unsigned)len);
+    size_t have = 0;
+    while (have < len) {
+        size_t seen = atomic_load(&f->input) - *total;
+        if (seen == have) {
+            notify(f, gen, HOST_PTY_WRITABLE, 0);
+            WAIT(f, atomic_load(&f->input) - *total > have);
+            seen = atomic_load(&f->input) - *total;
+        }
+        MD_CHECK(seen <= len);
+        if (seen > len) return;
+        read_exact(f->sockets[1], got + have, seen - have);
+        have = seen;
+    }
+    *total += (unsigned)len;
     MD_CHECK(!memcmp(got, want, len));
 }
 

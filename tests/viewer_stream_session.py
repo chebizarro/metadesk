@@ -71,6 +71,10 @@ def run(binding, viewer, crypto):
         (root / config).mkdir(mode=0o700, parents=True)
         (root / ".config").mkdir(mode=0o700, exist_ok=True)
         env = env_for(str(root))
+        if sys.platform != "darwin":
+            # The capability host's instance lock lives in a private runtime dir.
+            (root / "run").mkdir(mode=0o700)
+            env["XDG_RUNTIME_DIR"] = str(root / "run")
         shell = root / "terminal.sh"
         shell.write_text("#!/bin/sh\ni=0\nwhile :; do i=$((i+1)); echo \"fixture terminal line $i\"; "
                          "sleep 0.2; done\n")
