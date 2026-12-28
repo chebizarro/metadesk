@@ -15,19 +15,22 @@ at `07a8c73`. It lives in `~/Library/Caches/metadesk-md-72z1.37-macos/app-int/`
 (`Metadesk.app`, `Metadesk Manager.app`, `Metadesk-0.1.0.dmg`). The helper
 scripts are in `<worktree>/qual-out/tools/`.
 
-> **Before you run this:** read the corrections in
-> [macos-interactive-results-2026-12-27.md](macos-interactive-results-2026-12-27.md#checklist-corrections)
-> (macOS 27 permission names, the viewer/CLI one-session rule, and relay restarts).
+> The corrections from the [2026-12-27 hand-run](macos-interactive-results-2026-12-27.md#checklist-corrections)
+> are folded in: macOS 27 permission names, all six features armed, the
+> Manager's client account for step 15, the real home in step 20, the short
+> script for step 21, the one-session rule for Part F and relay restarts. To
+> pick up that run at step 22, see [Resuming at step 22](#resuming-at-step-22).
 
 ## Before you start
 
 **Ground rules**
 
-- Only allow prompts that name **metadesk-host** or **Metadesk**. If a prompt
-  names Terminal, `sh`, `launchd`, Python, Claude or any other app, choose
-  **Deny** and record a FAIL for that step.
-- Leave **Accessibility** off for Metadesk for the whole session. Step 39
-  checks that MCP works without it.
+- Only allow prompts that name **Metadesk Host**, **Metadesk** or
+  **metadesk-host**. If a prompt names Terminal, `sh`, `launchd`, Python,
+  Claude or any other app, choose **Deny** and record a FAIL for that step.
+- Leave **Accessibility** off for Metadesk for the whole session. On macOS 27
+  this list is **Privacy & Security → Device Control and Data Access**. Step
+  39 checks that MCP works without it.
 - Every product process gets a private home folder under
   `~/md-qual-72z1.37`. Your own Metadesk settings, Keychain items and relays
   are never touched. Everything runs on loopback (127.0.0.1).
@@ -39,12 +42,60 @@ apps are signed ad hoc. macOS ties each privacy grant to this exact binary.
 The host's code identifier is generated (`metadesk-host-<hash>`), and its
 designated requirement is its code hash. As a result:
 
-- Prompts and System Settings show **metadesk-host**, not "Metadesk".
+- On macOS 27 the prompt names **Metadesk Host**, and System Settings lists
+  the host as **Metadesk** (the app bundle's name), not `metadesk-host`. The
+  entry is still tied to this exact binary.
 - Any rebuild of `app-int`, even from the same source, gets a new identifier.
   The old grant stays listed but no longer applies, and macOS prompts again.
 - Do not reuse a grant from an earlier build. Step 3 removes stale entries,
   and step 2 records which build you are testing. A stable signed identity is
   tracked as md-wdi3.
+
+## Resuming at step 22
+
+The 2026-12-27 run stopped before step 22 and kept `~/md-qual-72z1.37`: the
+variables, keys, private homes, policies, export files and `host.plist` are
+all there. Its processes are stopped, and the fixture's relay history went
+with them. To resume from that state:
+
+1. **Build.** If `app-int` was rebuilt (for md-ky28, which steps 22–35 need),
+   run step 2 again and record the new identifier. A rebuilt host is a new
+   binary to macOS: remove the old **Metadesk** entries (step 3), and answer
+   the Screen Recording prompt again when the host starts (step 7).
+2. **T1, relay and signers:**
+
+   ```sh
+   . "$HOME/md-qual-72z1.37/vars.sh"
+   rm -f "$Q/host/signer.sock" "$Q/client/signer.sock"
+   python3 -u -B "$WT/deploy/containers/reference/client-fixture.py" --tests "$WT/tests" \
+     --crypto "$Q/nip5f-crypto" --relay 127.0.0.1:47110 --sockets "$Q" \
+     --signer "host=$Q/host.key" --signer "client=$Q/client.key" --no-store-ephemeral
+   ```
+
+   Wait for `fixture ready`. If `vars.sh` points at a removed worktree, fix
+   `WT` in it first (step 1).
+3. **T2, allowlist, host and grants.** The allowlist was in relay memory, so
+   add the principals and their features again:
+
+   ```sh
+   . "$HOME/md-qual-72z1.37/vars.sh"
+   NOSTR_SIGNER_SOCK="$Q/host/signer.sock" H access --relay "$RELAY" add "$CLIENT_NPUB" video,agent
+   NOSTR_SIGNER_SOCK="$Q/host/signer.sock" H access --relay "$RELAY" add "$AGENT_NPUB" agent
+   host_job policy-b "${MCP[@]}"
+   until grep -q 'serving' "$Q/host.err"; do sleep 1; done
+   H access --socket "$Q/host.sock" grant-features "$CLIENT_NPUB" \
+     screenshot audio-live files-read files-write shell --i-understand-shell-runs-commands
+   H access --socket "$Q/host.sock" grant-features "$AGENT_NPUB" files-read screenshot audio-record
+   ```
+
+   The first grant prints the client's row with all five features, the second
+   the agent's with three.
+4. **Manager:** open it and connect with the custom socket (step 10). Check
+   that **Host Features** shows all six rows armed (step 12).
+5. **T3, viewer and terminal:** start the viewer (step 16), then open a
+   terminal (steps 19–20), so step 22 has a `shell` operation row to stop.
+6. Continue at step 22. Steps 36–40 already passed. Run step 41 only if you
+   are ready to change the display settings it needs.
 
 ## Part A: setup
 
@@ -96,9 +147,10 @@ rebuilt. Continue with it, but record the new identifier in the results table.
 ### 3. No stale privacy entries
 
 Open **System Settings → Privacy & Security → Screen & System Audio
-Recording**, then **Accessibility**.
+Recording**, then **Accessibility** (on macOS 27: **Device Control and Data
+Access**).
 
-**You should see:** no `metadesk-host` or Metadesk entry in either list.
+**You should see:** no Metadesk or `metadesk-host` entry in either list.
 **Pass if:** both lists are clean. Remove any old entry by selecting it and
 clicking **−**.
 
@@ -122,6 +174,17 @@ python3 -u -B "$WT/deploy/containers/reference/client-fixture.py" --tests "$WT/t
 **You should see:** `fixture ready`.
 **Pass if:** it prints that line and keeps running. Control-C at the end
 prints its counters.
+
+**If you restart the fixture.** Its relay history is in memory, and a stopped
+fixture can leave its signer sockets behind:
+
+1. Remove the stale sockets first:
+   `rm -f "$Q/host/signer.sock" "$Q/client/signer.sock"`.
+2. Start it again with the last command above (`python3 -u -B … client-fixture.py …`).
+3. In T2, run the two `access … add` commands from step 5 again. Re-grant any
+   features from steps 13 and 14, because the allowlist that held them is gone.
+4. Restart the host with `host_job policy-b "${MCP[@]}"`, and quit and reopen
+   the viewer and the Manager, so each reconnects to its signer.
 
 ### 5. Accounts, access, files and policies (T2)
 
@@ -231,15 +294,15 @@ host_job policy-a
 ```
 
 **You should see:** within a few seconds, macOS asks whether
-**"metadesk-host"** may record this computer's screen and audio. The buttons
+**"Metadesk Host"** may record this computer's screen and audio. The buttons
 are **Open System Settings** and **Deny**. If nothing appears within 15
 seconds, continue to step 8. The prompt then appears when the viewer
 connects in step 16; come back and finish this step at that point.
-**Pass if:** the prompt names `metadesk-host` (or Metadesk), not Terminal,
-`sh`, `launchd`, Python or Claude. Record the exact title. Choose **Open
-System Settings** and turn on the `metadesk-host` entry under **Screen & System
-Audio Recording**. If macOS offers to quit and reopen the app, choose
-**Later**.
+**Pass if:** the prompt names Metadesk Host (or Metadesk, or
+`metadesk-host`), not Terminal, `sh`, `launchd`, Python or Claude. Record the
+exact title. Choose **Open System Settings** and turn on the **Metadesk**
+entry under **Screen & System Audio Recording**. If macOS offers to quit and
+reopen the app, choose **Later**.
 
 ### 8. Restart with audio and MCP, without Accessibility (T2)
 
@@ -305,10 +368,11 @@ Manager's, which proves macOS attributes the launchd host to itself.
 
 Same page, **Host Features** section.
 
-**You should see:** rows `screenshot · ready · Armed`,
+**You should see:** six rows, all armed: `screenshot · ready · Armed`,
 `audio-live · ready · Armed`, `audio-record · ready · Armed`,
-`files-read · ready`, `files-write · ready` and `shell · ready`. Armed rows
-have a **Stop** button.
+`files-read · ready · Armed`, `files-write · ready · Armed` and
+`shell · ready · Armed`. Each has a **Stop** button. Step 8's `features`
+output already shows all six armed.
 **Pass if:** all six rows appear in these states.
 
 ### 13. Grant the client its features (Manager)
@@ -316,11 +380,16 @@ have a **Stop** button.
 Choose the sidebar item **Access**, select the client's row (its fingerprint
 matches the start of `echo "$CLIENT_HEX"`), then click **Edit Access…**.
 Tick **Take screenshots**, **Listen to live audio**, **Read exported files**,
-**Write files to drop folders** and **Open an interactive shell**, then save.
+**Write files to drop folders** and **Open an interactive shell**. Then tick
+**I understand that shell access runs commands as me**, and save.
 
-**You should see:** the shell checkbox shows "This grant runs arbitrary
-commands as you."
-**Pass if:** the client's **Access** column lists the five features.
+**You should see:** "This grant runs arbitrary commands as you." under the
+shell checkbox. Once shell is ticked, **Save Access** stays off until the
+confirmation is ticked too, just as the CLI needs
+`--i-understand-shell-runs-commands` (md-amq6; the `07a8c73` build had
+neither).
+**Pass if:** the warning and the confirmation appear, and the client's
+**Access** column lists the five features.
 
 ### 14. Grant the agent with the CLI, not the Manager (T2)
 
@@ -349,10 +418,32 @@ agent's new features without being refreshed.
 
 ### 15. Native open dialog in the Manager
 
-Use the Manager menu **File → Import Hosts…**.
+Import Hosts adds hosts to the Manager's encrypted host list, which opens with
+a client account. Without one, the command says **Add a Client Account First**
+(md-n44v). Set one up for the Manager's private home first. In T2:
+
+```sh
+M() { env HOME="$Q/home-mgr" CFFIXED_USER_HOME="$Q/home-mgr" "$HOSTX" "$@"; }
+M account add nip5f "$CLIENT_HEX" 'md-72z1.37 manager client'
+NOSTR_SIGNER_SOCK="$Q/client/signer.sock" M account bind-role client nip5f "$CLIENT_HEX"
+echo "$RELAY"
+```
+
+Quit the Manager (⌘Q) and reopen it so it can reach the client signer:
+
+```sh
+open -n -a "$MANAGER" --env HOME="$Q/home-mgr" --env CFFIXED_USER_HOME="$Q/home-mgr" \
+  --env NOSTR_SIGNER_SOCK="$Q/client/signer.sock"
+```
+
+In the Manager's **Relays** section, enter the printed relay URL under
+**Address Book Relays** and click **Save**. Then choose **Hosts** and wait
+until it has synced. Finally, use the Manager menu **File → Import Hosts…**.
 
 **You should see:** a native open panel.
-**Pass if:** the panel opens. Click **Cancel**; nothing is imported.
+**Pass if:** the panel opens. Click **Cancel**; nothing is imported. On the
+**This Computer** page, reconnect with the custom socket (step 10) if the
+Manager reopened there disconnected.
 
 ## Part D: viewer, live audio and the terminal pane
 
@@ -405,21 +496,32 @@ shell grants command execution as the host desktop user." and the buttons
 Click **Open terminal**, click inside the terminal pane, type
 `id -un; echo "$HOME"; tty` and press Return.
 
-**You should see:** a login shell prompt, then your user name, a path ending
-in `md-qual-72z1.37/home-host`, and a `/dev/ttys…` device. The Manager shows
-`shell · Operation N · viewer <fingerprint> · stream · …` with **Stop**.
+**You should see:** a login shell prompt, then your user name, your account's
+real home folder (`/Users/<you>`, not the host's private `home-host`: the
+terminal is a login shell of your account), and a `/dev/ttys…` device. The
+Manager shows `shell · Operation N · viewer <fingerprint> · stream · …` with
+**Stop**.
 **Pass if:** the output and the Manager row are both correct.
 
 ### 21. Shell child's privacy attribution (viewer, then T2)
 
-In the terminal pane run `/usr/sbin/screencapture -x "$HOME/pty-shot.png"; echo rc=$?`.
-Then in T2 run `open "$Q/home-host/pty-shot.png"`.
+The terminal pane can't paste, so put the command in a short script first. In
+T2:
+
+```sh
+printf '/usr/sbin/screencapture -x "%s/pty-shot.png"; echo rc=$?\n' "$Q" > "$Q/shot.sh"
+cat "$Q/shot.sh"
+```
+
+In the terminal pane, type `sh ~/md-qual-72z1.37/shot.sh` and press Return
+(the pane's shell has your real home, step 20). Then in T2 run
+`open "$Q/pty-shot.png"`.
 
 **You should see:** most likely no prompt and `rc=0`. The shell is the
 host's child and inherits its Screen Recording grant. Preview opens an
 image showing real windows. An image of only the wallpaper is macOS's
 output without permission.
-**Pass if:** there is no prompt (or only one naming `metadesk-host`), `rc=0`
+**Pass if:** there is no prompt (or only one naming Metadesk Host), `rc=0`
 and real windows appear in the image. Record exactly what happened. Deny any
 prompt that names another app.
 
@@ -582,7 +684,9 @@ Quit the viewer (⌘Q in its window) before Part F.
 
 ## Part F: `metadesk-client --send-file` / `--receive-file` exit codes (T2)
 
-Each command prints its exit code. See
+First quit the viewer if it is still open. The host serves one session at a
+time: while the viewer is connected, each `cli` command is refused with "host
+is busy". Each command prints its exit code. See
 [access.md](../../access.md#viewer-file-transfer) for the table.
 
 ### 36. Successful transfers
@@ -631,7 +735,8 @@ with `exit=6`, at once, before connecting.
 ### 39. Feature tools without the Accessibility grant
 
 First confirm that **System Settings → Privacy & Security → Accessibility**
-has no `metadesk-host` entry, or that it is off.
+(on macOS 27: **Device Control and Data Access**) has no Metadesk or
+`metadesk-host` entry, or that it is off.
 
 ```sh
 shasum -a 256 "$Q/export/hello.txt"
@@ -764,13 +869,14 @@ tccutil reset ScreenCapture dev.metadesk.Manager
 ```
 
 Then open **System Settings → Privacy & Security → Screen & System Audio
-Recording** (and **Accessibility**) and remove any remaining
-`metadesk-host` entry with **−**.
+Recording** (and **Accessibility**, which macOS 27 calls **Device Control and
+Data Access**) and remove any remaining **Metadesk** or `metadesk-host` entry
+with **−**.
 
 **You should see:** each `tccutil` line prints "Successfully reset …
 approval status for dev.metadesk.…". `tccutil` works by bundle ID, but the
 launchd host is a helper executable that macOS records by path, so its
-`metadesk-host` entry may survive. `tccutil reset ScreenCapture
+entry (listed as **Metadesk**) may survive. `tccutil reset ScreenCapture
 metadesk-host-…` fails with "No such bundle identifier", which is why the
 manual removal is needed.
 **Pass if:** neither list contains `metadesk-host` or Metadesk.
@@ -797,7 +903,7 @@ Fill in one row per step. Verdict is PASS, FAIL or BLOCKED; put the evidence
 | 4 | Relay and signers | | |
 | 5 | Accounts, access, policies | | |
 | 6 | Host launcher | | |
-| 7 | Screen Recording prompt names `metadesk-host` | | |
+| 7 | Screen Recording prompt names the host (Metadesk Host) | | |
 | 8 | Audio and MCP host without Accessibility | | |
 | 9 | CLI before grant exits 4 | | |
 | 10 | Manager connects | | |

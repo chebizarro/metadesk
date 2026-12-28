@@ -61,7 +61,8 @@ A second host was tried as a computer-use driver: a renamed, re-signed copy
 
 ## Checklist corrections
 
-Fold these into `macos-interactive-plan.md`:
+These are folded into [the checklist](macos-interactive-plan.md), which also
+has a section on [resuming at step 22](macos-interactive-plan.md#resuming-at-step-22):
 
 1. **Steps 3 and 7:**
    - On macOS 27 the Accessibility app list is **Privacy & Security → Device Control and
