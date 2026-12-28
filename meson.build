@@ -1227,6 +1227,7 @@ if enable_client
     'src/client/rates.c',
     'src/client/render.c',
     'src/client/ui.cpp',
+    'src/client/overlay_font.cpp',
   )
   client_sources = client_support_sources + files('src/client/main.c')
   terminal_sources = []
@@ -1305,11 +1306,17 @@ if enable_client
     files('tests/test_client_session.c', 'src/client/viewer_input.c', 'src/client/rates.c',
           'src/client/viewer_screenshot.c', 'src/client/file_actions.c', 'src/client/clipboard_files.c',
           'src/client/viewer_files.c', 'src/client/file_picker.c', file_picker,
-          'src/client/render.c', 'src/client/ui.cpp') + client_audio_sources + terminal_sources,
+          'src/client/render.c', 'src/client/ui.cpp', 'src/client/overlay_font.cpp') +
+          client_audio_sources + terminal_sources,
     c_args : client_audio_args + terminal_args, cpp_args : terminal_args,
     include_directories : [core_inc, include_directories('src/client')],
     dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps + client_audio_deps + terminal_deps)
   test('client session refusal', test_client_session)
+  test_overlay_glyphs = executable('test_overlay_glyphs',
+    files('tests/test_overlay_glyphs.cpp', 'src/client/overlay_font.cpp'),
+    include_directories : include_directories('src/client'), dependencies : [dep_imgui])
+  test('overlay strings have font glyphs', test_overlay_glyphs,
+    args : client_sources + client_audio_sources + terminal_sources)
 endif
 
 # Client process contracts without a TTY or display (md-rk4, md-33e).
