@@ -2,6 +2,7 @@
 #include "pty_vt_profile.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static bool send_frame(MdTerminalView *t, MdFeatureKind kind, uint64_t position,
@@ -17,6 +18,7 @@ void md_terminal_clear(MdTerminalView *t, const char *status)
     bool visible = t->visible;
     if (t->op) md_feature_retire(t->op);
     if (t->vt) vterm_free(t->vt);
+    free(t->paste);
     *t = (MdTerminalView){.visible = visible, .status = status};
 }
 
@@ -45,6 +47,9 @@ bool md_terminal_stop(MdTerminalView *t)
     t->focused = t->focus_pending = false;
     if (!t->op || t->closing) return true;
     t->input_len = 0;
+    free(t->paste);
+    t->paste = NULL;
+    t->paste_len = t->paste_off = 0;
     t->closing = true;
     t->status = "Stopping…";
     const char body[] = "{\"op\":\"close\"}";
@@ -111,7 +116,11 @@ bool md_terminal_receive(MdTerminalView *t, const MdFeatureFrame *f, const cJSON
         vterm_set_size(t->vt, rows, cols);
     }
     t->op->opened = true;
-    if (!t->closing) t->status = "Click the terminal to type. Escape releases focus.";
+#ifdef __APPLE__
+    if (!t->closing) t->status = "Click the terminal to type; Cmd+V pastes. Escape releases focus.";
+#else
+    if (!t->closing) t->status = "Click the terminal to type; Ctrl+Shift+V pastes. Escape releases focus.";
+#endif
     return true;
 }
 
@@ -134,22 +143,101 @@ void md_terminal_pump(MdTerminalView *t)
             t->sent_rows = t->want_rows;
         }
     }
-    if (t->input_len && in->cap - in->next >= t->input_len &&
-        send_frame(t, MD_FEATURE_DATA, in->next, 0, t->input, t->input_len, MD_SEND_ORDERED)) {
+    for (;;) {
+        if (t->paste) {
+            size_t n = t->paste_len - t->paste_off;
+            if (n > sizeof(t->input) - t->input_len) n = sizeof(t->input) - t->input_len;
+            memcpy(t->input + t->input_len, t->paste + t->paste_off, n);
+            t->input_len += n;
+            t->paste_off += n;
+            if (t->paste_off == t->paste_len) {
+                free(t->paste);
+                t->paste = NULL;
+                t->paste_len = t->paste_off = 0;
+            }
+        }
+        if (!t->input_len || in->cap - in->next < t->input_len ||
+            !send_frame(t, MD_FEATURE_DATA, in->next, 0, t->input, t->input_len, MD_SEND_ORDERED))
+            return;
         md_feature_data(in, false, in->next, t->input_len);
         t->input_len = 0;
         t->input_full = false;
     }
 }
 
+/* Append to the paste in progress; false if it would exceed the limit. */
+static bool paste_append(MdTerminalView *t, const void *bytes, size_t len)
+{
+    const size_t limit = 2 * (size_t)MD_TERM_PASTE_MAX;
+    if (t->paste_len > limit || len > limit - t->paste_len) return false;
+    uint8_t *grown = realloc(t->paste, t->paste_len + len);
+    if (!grown) return false;
+    memcpy(grown + t->paste_len, bytes, len);
+    t->paste = grown;
+    t->paste_len += len;
+    return true;
+}
+
 static void append(MdTerminalView *t, const char *bytes, size_t len)
 {
+    if (t->paste) {
+        if (!paste_append(t, bytes, len)) t->input_full = true;
+        return;
+    }
     if (len > sizeof(t->input) - t->input_len) {
         t->input_full = true;
         return;
     }
     memcpy(t->input + t->input_len, bytes, len);
     t->input_len += len;
+}
+
+bool md_terminal_paste(MdTerminalView *t, const char *utf8)
+{
+    if (!t->op || !t->op->opened || t->closing || !t->vt || !utf8 || !*utf8) return false;
+    size_t len = strlen(utf8);
+    if (len > MD_TERM_PASTE_MAX) {
+        t->status = "Paste is larger than 1 MiB; nothing was sent.";
+        return false;
+    }
+    /* libvterm emits the brackets only while the host's terminal has
+     * bracketed paste (DECSET 2004) on. */
+    char open[16], close[16];
+    vterm_keyboard_start_paste(t->vt);
+    size_t open_len = vterm_output_read(t->vt, open, sizeof(open));
+    vterm_keyboard_end_paste(t->vt);
+    size_t close_len = vterm_output_read(t->vt, close, sizeof(close));
+    uint8_t *chunk = malloc(open_len + len + close_len);
+    if (!chunk) return false;
+    memcpy(chunk, open, open_len);
+    size_t n = open_len;
+    /* Lines end in CR, as typed. Inside brackets, drop ESC so the text
+     * cannot hold an end marker that ends the paste early and runs the rest. */
+    for (size_t i = 0; i < len; ++i) {
+        if ((close_len && utf8[i] == '\x1b') || (utf8[i] == '\r' && utf8[i + 1] == '\n')) continue;
+        chunk[n++] = utf8[i] == '\n' ? '\r' : (uint8_t)utf8[i];
+    }
+    bool queued = n > open_len;
+    memcpy(chunk + n, close, close_len);
+    n += close_len;
+    /* Input already typed goes first; keys typed during the paste follow
+     * it (append()). */
+    if (queued && !paste_append(t, chunk, n)) {
+        t->status = "Paste not sent: out of memory or another large paste is still sending.";
+        queued = false;
+    }
+    free(chunk);
+    md_terminal_pump(t);
+    return queued;
+}
+
+static bool paste_chord(SDL_Keycode sym, unsigned mods)
+{
+#ifdef __APPLE__
+    return sym == SDLK_v && (mods & 15) == 8; /* Cmd+V */
+#else
+    return sym == SDLK_v && (mods & 15) == (1 | 2); /* Ctrl+Shift+V */
+#endif
 }
 
 bool md_terminal_event(MdTerminalView *t, const SDL_Event *ev, unsigned mods)
@@ -180,6 +268,12 @@ bool md_terminal_event(MdTerminalView *t, const SDL_Event *ev, unsigned mods)
     }
     if (ev->type != SDL_KEYDOWN && ev->type != SDL_KEYUP) return false;
     SDL_Keycode sym = ev->key.keysym.sym;
+    if (ev->type == SDL_KEYDOWN && paste_chord(sym, mods)) {
+        char *text = SDL_GetClipboardText();
+        md_terminal_paste(t, text);
+        SDL_free(text);
+        return true;
+    }
     if (ev->type == SDL_KEYUP || (mods & 8)) return true;
     VTermModifier mod = (VTermModifier)(((mods & 1) ? VTERM_MOD_CTRL : 0) |
         ((mods & 2) ? VTERM_MOD_SHIFT : 0) | ((mods & 4) ? VTERM_MOD_ALT : 0));
