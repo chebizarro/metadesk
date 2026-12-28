@@ -60,6 +60,30 @@ bool md_a11y_target_at_point(MdA11yCtx *ctx, const char *id, int x, int y) {
     return matches;
 }
 
+MdA11yNode *md_a11y_resolve(MdA11yCtx *ctx, const char *id, int depth) {
+    if (!ctx || !id || !*id || !ctx->vtable || !ctx->vtable->resolve) return NULL;
+    return ctx->vtable->resolve(ctx, id, depth);
+}
+
+MdA11yNode *md_a11y_focused_node(MdA11yCtx *ctx) {
+    if (!ctx || !ctx->vtable || !ctx->vtable->focused) return NULL;
+    return ctx->vtable->focused(ctx);
+}
+
+static MdA11yNode *clone_node_shallow(const MdA11yNode *src);
+
+MdA11yNode *md_a11y_node_clone(const MdA11yNode *node, int depth) {
+    MdA11yNode *copy = clone_node_shallow(node);
+    if (!copy || depth == 0 || node->child_count <= 0 || !node->children) return copy;
+    copy->children = calloc((size_t)node->child_count, sizeof(*copy->children));
+    if (!copy->children) return copy;
+    for (int i = 0; i < node->child_count; i++) {
+        MdA11yNode *child = md_a11y_node_clone(node->children[i], depth < 0 ? -1 : depth - 1);
+        if (child) copy->children[copy->child_count++] = child;
+    }
+    return copy;
+}
+
 /* ── Shared diff engine ──────────────────────────────────────
  * Computes deltas between the previous snapshot and a fresh tree from
  * vtable->get_tree. Operates only on platform-neutral MdA11yNode, so

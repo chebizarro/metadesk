@@ -90,6 +90,11 @@
 #include <openssl/crypto.h>
 
 #include "lifecycle.h"
+#ifdef __APPLE__
+#include "macos_permissions.h"
+#include <CoreFoundation/CoreFoundation.h>
+#include <sys/resource.h>
+#endif
 #define MD_LOG_TAG "host"
 static atomic_bool g_running = true;
 static bool host_running(void) {
@@ -2731,8 +2736,14 @@ static MdMcpBridge *host_mcp_create_bridge(MdMcpBridgeConfig *config, HostServic
 }
 
 #if defined(__APPLE__)
-#define HOST_A11Y_REQUIREMENT "macOS Accessibility permission not granted to this executable: " \
-    "System Settings > Privacy & Security > Accessibility"
+/* The list is named Device Control and Data Access from macOS 27. */
+#define HOST_A11Y_REQUIREMENT host_macos_a11y_requirement()
+static const char *host_macos_a11y_requirement(void) {
+    static char text[160];
+    snprintf(text, sizeof(text), "macOS Accessibility permission not granted to this executable: %s",
+             md_macos_accessibility_pane());
+    return text;
+}
 #elif defined(_WIN32)
 #define HOST_A11Y_REQUIREMENT "Windows UI Automation unavailable in this session"
 #else
@@ -2753,7 +2764,7 @@ static MdA11yCtx *host_mcp_a11y_open(void) {
  * feature tool either (bridge NULL: no feature policy), refuse as before. */
 static bool host_mcp_serve_without_a11y(const MdMcpBridge *bridge) {
     bool features = md_mcp_server_tool_count(md_mcp_bridge_get_server(bridge)) > 0;
-    fprintf(stderr, "host[mcp]: accessibility backend unavailable (%s); %s\n", HOST_A11Y_REQUIREMENT,
+    fprintf(stderr, "host[mcp]: accessibility backend unavailable (%s); %s\n", (const char *)HOST_A11Y_REQUIREMENT,
             features ? "accessibility tools omitted, serving feature tools"
                      : "no feature tools to serve");
     return features;
@@ -4850,6 +4861,76 @@ static int check_audio(void) {
 #endif
 }
 
+#ifdef __APPLE__
+/* macOS: run the host on a worker thread and give the main thread a run
+ * loop. NSWorkspace keeps runningApplications current, and posts its app
+ * launch/termination KVO, only while the main run loop runs; without it the
+ * accessibility backend never sees apps launched after startup (md-2keg).
+ * Nothing in the host dispatches to the main queue. */
+typedef struct {
+    int argc;
+    char **argv;
+    HostInstanceLock *instance;
+    int *protocol_fd;
+    int status;
+    atomic_bool done;
+} HostRunThread;
+
+static void host_main_loop_keepalive(void *info) { (void)info; }
+
+static void *host_run_thread(void *data) {
+    HostRunThread *run = data;
+    run->status = host_run(run->argc, run->argv, run->instance, run->protocol_fd);
+    atomic_store(&run->done, true);
+    CFRunLoopRef main_loop = CFRunLoopGetMain();
+    /* A stop enqueued as a block is kept until the loop runs, so it is not
+     * lost if the main thread has not entered CFRunLoopRun yet. */
+    CFRunLoopPerformBlock(main_loop, kCFRunLoopDefaultMode, ^{ CFRunLoopStop(CFRunLoopGetCurrent()); });
+    CFRunLoopWakeUp(main_loop);
+    return NULL;
+}
+
+static int host_run_with_main_run_loop(int argc, char **argv, HostInstanceLock *instance,
+                                       int *protocol_fd) {
+    HostRunThread run = { argc, argv, instance, protocol_fd, 1, false };
+    /* host_run used the main thread's stack; keep at least as much. */
+    size_t stack = 8u << 20;
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_STACK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY &&
+        limit.rlim_cur > stack)
+        stack = (size_t)limit.rlim_cur;
+    pthread_attr_t attr;
+    pthread_t thread;
+    bool started = pthread_attr_init(&attr) == 0;
+    if (started) {
+        started = pthread_attr_setstacksize(&attr, stack) == 0 &&
+                  pthread_create(&thread, &attr, host_run_thread, &run) == 0;
+        pthread_attr_destroy(&attr);
+    }
+    if (!started) return host_run(argc, argv, instance, protocol_fd);
+
+    /* Process-directed signals keep going to the host's threads, which
+     * consume them with sigwait or handlers exactly as before. */
+    sigset_t async;
+    sigfillset(&async);
+    const int synchronous[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT, SIGSYS };
+    for (size_t i = 0; i < sizeof(synchronous) / sizeof(synchronous[0]); i++)
+        sigdelset(&async, synchronous[i]);
+    pthread_sigmask(SIG_BLOCK, &async, NULL);
+
+    CFRunLoopSourceContext context = { .perform = host_main_loop_keepalive };
+    CFRunLoopSourceRef keepalive = CFRunLoopSourceCreate(NULL, 0, &context);
+    if (keepalive) CFRunLoopAddSource(CFRunLoopGetMain(), keepalive, kCFRunLoopCommonModes);
+    while (!atomic_load(&run.done)) CFRunLoopRun();
+    if (keepalive) {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), keepalive, kCFRunLoopCommonModes);
+        CFRelease(keepalive);
+    }
+    pthread_join(thread, NULL);
+    return run.status;
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--check-audio")) return check_audio();
 #ifdef HAVE_PTY_POSIX
@@ -4867,7 +4948,11 @@ int main(int argc, char **argv) {
     HostInstanceLock instance;
     host_instance_lock(&instance, false);
     int protocol_fd = -1;
+#ifdef __APPLE__
+    int status = host_run_with_main_run_loop(argc, argv, &instance, &protocol_fd);
+#else
     int status = host_run(argc, argv, &instance, &protocol_fd);
+#endif
     /* Drain the process-wide network runtime before ExitProcess kills its
      * threads. DLL atexit handlers run too late to join them on Windows. */
     md_nostr_shutdown();

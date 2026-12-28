@@ -120,10 +120,20 @@ int main(int argc, char **argv) {
         cJSON_Delete(call);
         cJSON *doc = cJSON_Parse(mcp_response);
         cJSON *content = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(doc, "result"), "content");
-        reply = strdup(field(cJSON_GetArrayItem(content, 0), "text"));
-        guarantee = strstr(field(cJSON_GetArrayItem(content, 1), "text"),
-                           "action_guarantee=occlusion-unverified") != NULL;
-        delta = *reply == '[';
+        /* MCP replies are compact (md-t18t): the outcome, method, guarantee
+         * and target, never a tree. Read the counter as an agent would,
+         * with a fresh read after the reply. */
+        cJSON *report = cJSON_Parse(field(cJSON_GetArrayItem(content, 0), "text"));
+        guarantee = report && !strcmp(field(report, "outcome"), "ok") &&
+                    !strcmp(field(report, "guarantee"), "occlusion-unverified") &&
+                    !strcmp(field(report, "method"), "atspi-action-occlusion-unverified") &&
+                    !strcmp(field(report, "target_id"), id) &&
+                    !cJSON_HasObjectItem(report, "root") && cJSON_GetArraySize(content) == 1;
+        cJSON_Delete(report);
+        MdA11yNode *now = md_a11y_walk(a11y);
+        reply = now ? md_a11y_to_json(now) : strdup("{}");
+        md_a11y_node_free(now);
+        delta = false;
         cJSON_Delete(doc);
         md_mcp_server_destroy(server);
         md_mcp_tools_cleanup(&tools);
@@ -134,7 +144,8 @@ int main(int argc, char **argv) {
     char next[64];
     snprintf(next, sizeof(next), "%s1", prefix);
     bool updated = window && named(window, next, NULL);
-    printf("%s type=%s guarantee=%s counter=%d events=%d elapsed=%lldms reply@%lld\n", argv[1], delta ? "delta" : "full",
+    printf("%s type=%s guarantee=%s counter=%d events=%d elapsed=%lldms reply@%lld\n", argv[1],
+           strcmp(argv[1], "wire") ? "compact" : delta ? "delta" : "full",
            guarantee ? "occlusion-unverified" : "missing", updated ? 1 : 0,
            __atomic_load_n(&changes, __ATOMIC_RELAXED), (long long)(finished - start), (long long)finished);
     free(mcp_response);

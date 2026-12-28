@@ -4,17 +4,16 @@
  *
  * Flow per action:
  *   1. Parse MD_PKT_ACTION JSON → MdAction
- *   2. If action has target_id, resolve to screen coordinates by
- *      walking the accessibility tree and finding the matching node
- *   3. Inject the action via md_input_execute_action()
+ *   2. Pointer actions with a target_id: when the backend has a semantic
+ *      action, it locates the exact native element and presses, picks,
+ *      focuses or selects it, or returns a point whose native hit it has
+ *      just verified. Otherwise the node is resolved (single-node lookup or
+ *      a fresh walk) and the hit at its centre must be the target.
+ *   3. Inject input via md_input_execute_action() where needed
  *   4. Wait settle_ms for the UI to update
- *   5. Compute accessibility tree delta
- *   6. Send MD_PKT_UI_TREE_DELTA (or full tree if delta is too large)
- *
- * Target resolution: accessibility nodes are identified by their node ID
- * (e.g. "n42"). The agent handler searches the current tree snapshot
- * to find the node's bounding box center, then uses those coordinates
- * for mouse-based actions (click, dbl_click, right_click).
+ *   5. Stream: compute the tree delta and send MD_PKT_UI_TREE_DELTA (or a
+ *      full tree). MCP: a compact result naming the outcome, the method and
+ *      the target node, never the desktop tree.
  */
 #include "agent.h"
 #include "a11y_query.h"
@@ -28,12 +27,17 @@
 #include <stdio.h>
 #include <time.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <pthread.h>
 #include "log.h"
+#include "md_time.h"
 #define MD_LOG_TAG "agent"
 
 /* Maximum delta JSON size before falling back to full tree (64 KB) */
 #define MD_AGENT_MAX_DELTA_SIZE (64 * 1024)
+
+/* Children of the target listed in an MCP action result */
+#define MD_AGENT_RESULT_MAX_CHILDREN 24
 
 struct MdAgent {
     MdA11yCtx    *a11y;
@@ -48,35 +52,62 @@ struct MdAgent {
     MdA11yNode   *cached_tree;
 };
 
+/* ── Per-action record ───────────────────────────────────────── */
+
+typedef struct {
+    MdActionType type;
+    char         target_id[sizeof(((MdAction *)0)->target_id)];
+    const char  *method;      /* static name of the method that ran, or NULL */
+    char         reason[256]; /* refusal or failure reason, or a fallback note */
+    bool         refused;     /* nothing was done */
+    bool         unconfirmed; /* the application did not acknowledge in time */
+    bool         occlusion_unverified;
+    MdA11yNode  *before;      /* owned: the target as resolved before acting */
+} AgentRun;
+
+static void run_refuse(AgentRun *run, const char *fmt, ...)
+    __attribute__((format(printf, 2, 3)));
+static void run_refuse(AgentRun *run, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(run->reason, sizeof(run->reason), fmt, ap);
+    va_end(ap);
+    run->refused = true;
+    MD_LOG_E("action refused: %s", run->reason);
+}
+
 /* ── Target resolution ───────────────────────────────────────── */
 
-/* Resolve a target_id to the center of the node's bounding box.
- * Returns 0 on success, -1 if node not found. */
+/* Resolve a target_id to the center of the node's bounding box, for
+ * backends without a semantic action. Bounds and native identity come from
+ * a current lookup, not a stale snapshot after the user moved a window or
+ * another app covered it: the backend's single-node resolve when it has
+ * one, otherwise a fresh walk. Returns 0 on success, -1 (refused) if not. */
 static int resolve_target(MdAgent *agent, const char *target_id,
-                          int *x_out, int *y_out, bool verify_hit) {
-    if (!target_id || target_id[0] == '\0')
-        return -1;
-
-    /* Bounds and native identity must come from a current walk, not a stale
-     * snapshot after the user moved a window or another app covered it. */
+                          int *x_out, int *y_out, bool verify_hit, AgentRun *run) {
     md_a11y_node_free(agent->cached_tree);
     agent->cached_tree = NULL;
-    if (agent->a11y) {
-        agent->cached_tree = md_a11y_walk(agent->a11y);
+    const MdA11yNode *node = NULL;
+    if (agent->a11y && agent->a11y->vtable && agent->a11y->vtable->resolve) {
+        agent->cached_tree = md_a11y_resolve(agent->a11y, target_id, 1);
+        node = agent->cached_tree;
+    } else {
+        if (agent->a11y) agent->cached_tree = md_a11y_walk(agent->a11y);
+        if (!agent->cached_tree) {
+            run_refuse(run, "accessibility tree unavailable");
+            return -1;
+        }
+        node = md_a11y_find_node_by_id(agent->cached_tree, target_id);
     }
-
-    if (!agent->cached_tree) {
-        MD_LOG_E("target resolution refused: accessibility tree unavailable");
-        return -1;
-    }
-
-    const MdA11yNode *node = md_a11y_find_node_by_id(agent->cached_tree, target_id);
     if (!node) {
-        MD_LOG_E("target resolution refused: ID not in current tree");
+        run_refuse(run, "target %s is not in the current accessibility tree "
+                   "(it may have closed or changed; find it again)", target_id);
         return -1;
     }
+    md_a11y_node_free(run->before);
+    run->before = md_a11y_node_clone(node, 1);
     if (node->w <= 0 || node->h <= 0) {
-        MD_LOG_E("target resolution refused: empty bounds");
+        run_refuse(run, "target %s has no on-screen bounds", target_id);
         return -1;
     }
 
@@ -84,14 +115,16 @@ static int resolve_target(MdAgent *agent, const char *target_id,
     int64_t x = (int64_t)node->x + node->w / 2;
     int64_t y = (int64_t)node->y + node->h / 2;
     if (x < INT_MIN || x > INT_MAX || y < INT_MIN || y > INT_MAX) {
-        MD_LOG_E("target resolution refused: centre out of range");
+        run_refuse(run, "target %s centre is out of range", target_id);
         return -1;
     }
     *x_out = (int)x;
     *y_out = (int)y;
     if (!verify_hit || md_a11y_target_at_point(agent->a11y, target_id, *x_out, *y_out))
         return 0;
-    MD_LOG_E("target resolution refused: no matching global native hit");
+    run_refuse(run, "no matching native hit: the point (%d,%d) at the centre of target %s "
+               "is covered by another element, or this platform cannot confirm the hit",
+               *x_out, *y_out, target_id);
     return -1;
 }
 
@@ -219,102 +252,172 @@ MdAgent *md_agent_create(const MdAgentConfig *cfg) {
 static int md_agent_send_tree_locked(MdAgent *agent, MdStream *stream,
                                      uint32_t *seq, bool missing_ok);
 
+static bool agent_input_ready(MdAgent *agent) {
+    if (agent->input_mu) pthread_mutex_lock(agent->input_mu);
+    bool ready = md_input_is_ready(agent->input);
+    if (agent->input_mu) pthread_mutex_unlock(agent->input_mu);
+    return ready;
+}
+
+static bool is_pointer_action(MdActionType type) {
+    return type == MD_ACTION_CLICK || type == MD_ACTION_DBL_CLICK ||
+           type == MD_ACTION_RIGHT_CLICK || type == MD_ACTION_FOCUS;
+}
+
+/* Name of the plain input path for an action, reported in results. */
+static const char *input_method(MdActionType type) {
+    switch (type) {
+    case MD_ACTION_CLICK: case MD_ACTION_DBL_CLICK:
+    case MD_ACTION_RIGHT_CLICK: case MD_ACTION_FOCUS:
+        return "coordinate-click";
+    case MD_ACTION_TYPE:      return "type-text";
+    case MD_ACTION_KEY_COMBO: return "key-events";
+    case MD_ACTION_SCROLL:    return "scroll-events";
+    case MD_ACTION_SET_VALUE: return "select-all-and-type";
+    default:                  return "input";
+    }
+}
+
+/* Semantic path: the backend locates the exact element natively and either
+ * performs the action, or returns a point it has just verified for a pointer
+ * click. Caller holds agent->mu. */
+static int agent_act_semantic_locked(MdAgent *agent, MdAction *action, AgentRun *run) {
+    MdA11yVerb verb = action->type == MD_ACTION_CLICK ? MD_A11Y_VERB_CLICK
+                    : action->type == MD_ACTION_FOCUS ? MD_A11Y_VERB_FOCUS
+                    : MD_A11Y_VERB_POINT;
+    MdA11yActResult res;
+    memset(&res, 0, sizeof(res));
+    if (agent->input_mu) pthread_mutex_lock(agent->input_mu);
+    if (!md_input_is_ready(agent->input)) {
+        if (agent->input_mu) pthread_mutex_unlock(agent->input_mu);
+        run_refuse(run, "input capability unavailable");
+        return -1;
+    }
+    MdA11yActOutcome outcome = agent->a11y->vtable->act(agent->a11y, action->target_id, verb, &res);
+    int ret = 0;
+    if (outcome == MD_A11Y_ACT_POINT) {
+        action->region[0] = res.x;
+        action->region[1] = res.y;
+        if (action->type == MD_ACTION_FOCUS) action->type = MD_ACTION_CLICK;
+        ret = md_input_execute_action(agent->input, action);
+    }
+    if (agent->input_mu) pthread_mutex_unlock(agent->input_mu);
+
+    if (outcome == MD_A11Y_ACT_REFUSED) {
+        run_refuse(run, "%s", res.reason[0] ? res.reason : "the accessibility backend refused the target");
+        return -1;
+    }
+    run->method = res.method ? res.method
+                : outcome == MD_A11Y_ACT_POINT ? "coordinate-click" : "accessibility-action";
+    run->unconfirmed = res.unconfirmed;
+    snprintf(run->reason, sizeof(run->reason), "%s", res.reason);
+    if (ret < 0) {
+        snprintf(run->reason, sizeof(run->reason),
+                 "pointer injection at the verified point (%d,%d) failed", res.x, res.y);
+        MD_LOG_I("action injection failed: %s", run->reason);
+        return -1;
+    }
+    MD_LOG_I("action=%s target=%s method=%s%s%s", md_action_type_str(run->type),
+             action->target_id, run->method, run->reason[0] ? " note=" : "", run->reason);
+    return 0;
+}
+
 /* ── Shared action pipeline ──────────────────────────────────────
  * Steps 1–5: parse JSON → resolve target → inject → settle →
  * invalidate the cached tree. Caller holds agent->mu.
- * Returns 0 on success, -1 on failure. */
+ * Returns 0 on success, -1 on failure; run says which method ran and why
+ * an action was refused or failed. */
 static int agent_execute_locked(MdAgent *agent,
                                 const uint8_t *payload, uint32_t payload_len,
-                                bool *occlusion_unverified) {
+                                AgentRun *run) {
     MdAction action;
     memset(&action, 0, sizeof(action));
 
     int ret = md_action_parse(&action, (const char *)payload, payload_len);
     if (ret < 0) {
-        MD_LOG_E("failed to parse action JSON");
+        run_refuse(run, "failed to parse action JSON");
         return -1;
     }
+    run->type = action.type;
+    snprintf(run->target_id, sizeof(run->target_id), "%s", action.target_id);
 
     MD_LOG_I("action=%s target=%s", md_action_type_str(action.type), action.target_id[0] ? action.target_id : "(none)");
 
-    *occlusion_unverified = false;
+    /* Fail fast, before any accessibility work, when input is gone. */
+    if (!agent_input_ready(agent)) {
+        run_refuse(run, "input capability unavailable");
+        md_action_cleanup(&action);
+        return -1;
+    }
+
+    bool has_target = action.target_id[0] != '\0';
     bool atspi_click = false, wayland_click = false;
 #ifdef __linux__
-    atspi_click = action.type == MD_ACTION_CLICK && action.target_id[0] &&
+    atspi_click = action.type == MD_ACTION_CLICK && has_target &&
                   md_atspi_is_backend(agent->a11y);
     wayland_click = atspi_click && md_atspi_wayland_session();
 #endif
-    /* AT-SPI verifies the hit as part of exact-element activation below.
-     * No other action can use these coordinates without a native hit. */
-    if (action.target_id[0] != '\0' && !wayland_click) {
-        int tx, ty;
-        if (resolve_target(agent, action.target_id, &tx, &ty, !atspi_click) == 0) {
-            switch (action.type) {
-            case MD_ACTION_CLICK:
-            case MD_ACTION_DBL_CLICK:
-            case MD_ACTION_RIGHT_CLICK:
-                action.region[0] = tx;
-                action.region[1] = ty;
-                break;
-            case MD_ACTION_FOCUS:
-                /* Focus by clicking the element center */
-                action.region[0] = tx;
-                action.region[1] = ty;
-                action.type = MD_ACTION_CLICK;
-                break;
-            default:
-                break;
-            }
-        } else {
+    bool semantic = has_target && is_pointer_action(action.type) && !atspi_click &&
+                    agent->a11y && agent->a11y->vtable && agent->a11y->vtable->act;
+
+    if (semantic) {
+        ret = agent_act_semantic_locked(agent, &action, run);
+        md_action_cleanup(&action);
+        if (ret < 0) return -1;
+    } else {
+        /* AT-SPI verifies the hit as part of exact-element activation below.
+         * No other pointer action can use these coordinates without a native
+         * hit. Keyboard actions do not use the target's coordinates at all. */
+        if (has_target && is_pointer_action(action.type) && !wayland_click) {
+            int tx, ty;
             /* Coordinate actions with an unresolvable target must not fall
              * through to a click at stale or (0,0) coordinates. */
-            switch (action.type) {
-            case MD_ACTION_CLICK:
-            case MD_ACTION_DBL_CLICK:
-            case MD_ACTION_RIGHT_CLICK:
-            case MD_ACTION_FOCUS:
-                MD_LOG_E("could not resolve target '%s'", action.target_id);
+            if (resolve_target(agent, action.target_id, &tx, &ty, !atspi_click, run) < 0) {
                 md_action_cleanup(&action);
                 return -1;
-            default:
-                /* key_combo, type, etc. don't need coordinates */
-                break;
             }
+            action.region[0] = tx;
+            action.region[1] = ty;
+            if (action.type == MD_ACTION_FOCUS)
+                action.type = MD_ACTION_CLICK; /* focus by clicking the element centre */
+        }
+
+        /* Do not acknowledge an action that could not be injected. */
+        if (agent->input_mu) pthread_mutex_lock(agent->input_mu);
+        if (!md_input_is_ready(agent->input)) {
+            if (agent->input_mu) pthread_mutex_unlock(agent->input_mu);
+            run_refuse(run, "input capability unavailable");
+            md_action_cleanup(&action);
+            return -1;
+        }
+        run->method = input_method(run->type);
+#ifdef __linux__
+        if (wayland_click) {
+            run->method = "atspi-action-occlusion-unverified";
+            ret = md_atspi_wayland_click(agent->a11y, action.target_id, true);
+        } else if (atspi_click) {
+            run->method = "atspi-action";
+            ret = md_atspi_resolve_click(agent->a11y, action.target_id,
+                                         action.region[0], action.region[1], true);
+        } else
+#endif
+        ret = md_input_execute_action(agent->input, &action);
+        if (agent->input_mu) pthread_mutex_unlock(agent->input_mu);
+        md_action_cleanup(&action);
+        if (ret < 0) {
+            if (atspi_click) {
+                run->refused = true;
+                snprintf(run->reason, sizeof(run->reason),
+                         "the AT-SPI backend refused the click (see the host log)");
+            } else {
+                snprintf(run->reason, sizeof(run->reason), "input injection failed");
+            }
+            MD_LOG_I("action injection failed: %s", run->reason);
+            return -1;
         }
     }
 
-    /* Do not acknowledge an action that could not be injected. */
-    if (agent->input_mu) pthread_mutex_lock(agent->input_mu);
-    if (!md_input_is_ready(agent->input)) {
-        if (agent->input_mu) pthread_mutex_unlock(agent->input_mu);
-        MD_LOG_E("input capability unavailable");
-        md_action_cleanup(&action);
-        return -1;
-    }
-
-#ifdef __linux__
-    if (wayland_click)
-        ret = md_atspi_wayland_click(agent->a11y, action.target_id, true);
-    else if (atspi_click)
-        ret = md_atspi_resolve_click(agent->a11y, action.target_id,
-                                     action.region[0], action.region[1], true);
-    else
-#endif
-    if (action.type == MD_ACTION_CLICK && action.target_id[0] &&
-        agent->a11y && agent->a11y->vtable->click_target)
-        ret = agent->a11y->vtable->click_target(agent->a11y, action.target_id,
-                                               action.region[0], action.region[1]);
-    else
-        ret = md_input_execute_action(agent->input, &action);
-    if (agent->input_mu) pthread_mutex_unlock(agent->input_mu);
-    if (ret < 0) {
-        MD_LOG_I("action injection failed");
-        md_action_cleanup(&action);
-        return -1;
-    }
-
-    *occlusion_unverified = wayland_click;
-    md_action_cleanup(&action);
+    run->occlusion_unverified = wayland_click;
     agent->action_count++;
 
     /* The Wayland action already observed target-app changes, or reached
@@ -368,10 +471,13 @@ static int agent_action_update_locked(MdAgent *agent, const uint8_t *payload, ui
                                       char **update, bool *is_delta) {
     *update = NULL;
     *is_delta = false;
-    bool occlusion_unverified;
-    if (!payload || !payload_len ||
-        agent_execute_locked(agent, payload, payload_len, &occlusion_unverified) < 0)
-        return -1;
+    if (!payload || !payload_len) return -1;
+    AgentRun run;
+    memset(&run, 0, sizeof(run));
+    int rc = agent_execute_locked(agent, payload, payload_len, &run);
+    md_a11y_node_free(run.before);
+    if (rc < 0) return -1;
+    bool occlusion_unverified = run.occlusion_unverified;
     if (agent->a11y) *update = agent_render_update_locked(agent, is_delta, occlusion_unverified);
 #ifdef __linux__
     /* Compact headers are not extensible. A Wayland JSON reply always
@@ -416,32 +522,84 @@ int md_agent_handle_action(MdAgent *agent, MdStream *stream, uint32_t *seq,
     return rc;
 }
 
-/* ── MCP variant: returns delta as string instead of writing to stream ── */
+/* ── MCP: compact action result ──────────────────────────────────
+ * One node (or the focused node) and its direct children, never the
+ * desktop tree. */
 
-char *md_agent_handle_action_mcp_with_guarantee(MdAgent *agent,
-        const uint8_t *payload, uint32_t payload_len, const char **guarantee) {
-    if (guarantee) *guarantee = NULL;
-    if (!agent || !payload || payload_len == 0)
-        return NULL;
-
-    pthread_mutex_lock(&agent->mu);
-    bool occlusion_unverified;
-    if (agent_execute_locked(agent, payload, payload_len, &occlusion_unverified) < 0) {
-        pthread_mutex_unlock(&agent->mu);
-        return NULL;
+static cJSON *compact_node_json(const MdA11yNode *node) {
+    cJSON *obj = md_a11y_node_to_json(node, 1);
+    if (!obj) return NULL;
+    cJSON *children = cJSON_GetObjectItemCaseSensitive(obj, "children");
+    int count = cJSON_GetArraySize(children);
+    if (count > MD_AGENT_RESULT_MAX_CHILDREN) {
+        while (cJSON_GetArraySize(children) > MD_AGENT_RESULT_MAX_CHILDREN)
+            cJSON_DeleteItemFromArray(children, MD_AGENT_RESULT_MAX_CHILDREN);
+        cJSON_AddBoolToObject(obj, "children_truncated", true);
     }
+    cJSON_AddNumberToObject(obj, "child_count", node->child_count);
+    return obj;
+}
 
-    if (occlusion_unverified && guarantee) *guarantee = MD_AGENT_OCCLUSION_UNVERIFIED;
-    bool is_delta = false;
-    char *out = agent_render_update_locked(agent, &is_delta, occlusion_unverified);
+static char *agent_act_report_locked(MdAgent *agent, const AgentRun *run, int rc, int64_t start_ms) {
+    cJSON *doc = cJSON_CreateObject();
+    if (!doc) return NULL;
+    cJSON_AddStringToObject(doc, "outcome", rc == 0 ? "ok" : run->refused ? "refused" : "failed");
+    cJSON_AddStringToObject(doc, "action", md_action_type_str(run->type));
+    if (run->target_id[0]) cJSON_AddStringToObject(doc, "target_id", run->target_id);
+    if (run->method) cJSON_AddStringToObject(doc, "method", run->method);
+    if (rc == 0 && run->unconfirmed) cJSON_AddFalseToObject(doc, "confirmed");
+    if (rc == 0 && run->occlusion_unverified)
+        cJSON_AddStringToObject(doc, "guarantee", MD_AGENT_OCCLUSION_UNVERIFIED);
+    if (run->reason[0]) cJSON_AddStringToObject(doc, rc == 0 ? "note" : "reason", run->reason);
 
+    /* The target as it is now, read from the element itself when the
+     * backend can; otherwise as resolved just before the action. */
+    MdA11yNode *node = run->target_id[0] ? md_a11y_resolve(agent->a11y, run->target_id, 1) : NULL;
+    const MdA11yNode *shown = node ? node : run->before;
+    if (shown) {
+        cJSON *item = compact_node_json(shown);
+        if (item) {
+            cJSON_AddItemToObject(doc, "target", item);
+            cJSON_AddStringToObject(doc, "observed", node ? "after" : "before");
+        }
+    } else if (!run->target_id[0] && rc == 0) {
+        MdA11yNode *focused = md_a11y_focused_node(agent->a11y);
+        cJSON *item = focused ? compact_node_json(focused) : NULL;
+        if (item) cJSON_AddItemToObject(doc, "focused", item);
+        md_a11y_node_free(focused);
+    }
+    md_a11y_node_free(node);
+    cJSON_AddNumberToObject(doc, "elapsed_ms", (double)(md_now_ms() - start_ms));
+    char *out = cJSON_PrintUnformatted(doc);
+    cJSON_Delete(doc);
+    return out;
+}
+
+char *md_agent_act(MdAgent *agent, const uint8_t *payload, uint32_t payload_len, bool *ok) {
+    if (ok) *ok = false;
+    if (!agent) return NULL;
+    int64_t start = md_now_ms();
+    AgentRun run;
+    memset(&run, 0, sizeof(run));
+    run.type = MD_ACTION_UNKNOWN;
+    pthread_mutex_lock(&agent->mu);
+    int rc = payload && payload_len
+        ? agent_execute_locked(agent, payload, payload_len, &run) : -1;
+    if (rc < 0 && !run.reason[0]) run_refuse(&run, "empty action");
+    char *out = agent_act_report_locked(agent, &run, rc, start);
     pthread_mutex_unlock(&agent->mu);
-    return out;  /* caller frees */
+    md_a11y_node_free(run.before);
+    if (ok) *ok = rc == 0;
+    return out;
 }
 
 char *md_agent_handle_action_mcp(MdAgent *agent,
                                  const uint8_t *payload, uint32_t payload_len) {
-    return md_agent_handle_action_mcp_with_guarantee(agent, payload, payload_len, NULL);
+    bool ok;
+    char *out = md_agent_act(agent, payload, payload_len, &ok);
+    if (ok) return out;
+    free(out);
+    return NULL;
 }
 
 static int md_agent_send_tree_locked(MdAgent *agent, MdStream *stream,

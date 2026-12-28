@@ -264,26 +264,24 @@ static cJSON *tool_handler(const cJSON *arguments,
         return make_text_content("Error: input capability unavailable");
     }
 
-    /* Full path: dispatch through agent pipeline and return delta */
-    const char *guarantee;
-    char *result_str = md_agent_handle_action_mcp_with_guarantee(
-        ctx->agent, (const uint8_t *)action_json, (uint32_t)strlen(action_json), &guarantee);
+    /* Dispatch through the agent pipeline. The result is compact: outcome,
+     * method, reason and the target node, never the desktop tree. */
+    bool ok = false;
+    char *result_str = md_agent_act(ctx->agent, (const uint8_t *)action_json,
+                                    (uint32_t)strlen(action_json), &ok);
     md_a11y_snapshot_invalidate(ctx->snapshot);
     free(action_json);
 
-    if (!result_str && !guarantee) {
+    if (!result_str) {
         *is_error = true;
-        *error_msg = strdup("Input capability unavailable or action execution failed");
-        return make_text_content("Error: input capability unavailable or action execution failed");
+        *error_msg = strdup("Action result unavailable");
+        return make_text_content("Error: action result unavailable");
     }
-
-    cJSON *result = result_str ? make_text_content(result_str) : cJSON_CreateArray();
-    if (guarantee) {
-        char text[160];
-        snprintf(text, sizeof(text), "action_guarantee=%s (activated the named element; "
-                 "the host cannot verify whether it is covered)", guarantee);
-        append_text_content(result, text);
+    if (!ok) {
+        *is_error = true;
+        *error_msg = strdup("Action refused or failed");
     }
+    cJSON *result = make_text_content(result_str);
     free(result_str);
     return result;
 }

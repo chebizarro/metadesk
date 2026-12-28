@@ -4,11 +4,13 @@
  *
  * This module orchestrates the agent interaction loop on the host side:
  *   1. Parse incoming MD_PKT_ACTION JSON
- *   2. Resolve target_id to screen coordinates via accessibility tree
- *   3. Inject the action via input injection backend
+ *   2. Act on target_id: a backend semantic action on the exact native
+ *      element when the backend has one (press, pick, focus, select), else
+ *      resolve it to verified screen coordinates
+ *   3. Inject pointer or keyboard input where needed
  *   4. Wait briefly for the UI to settle
- *   5. Walk the accessibility tree for deltas
- *   6. Send MD_PKT_UI_TREE or MD_PKT_UI_TREE_DELTA back to client
+ *   5. Stream sessions: walk the tree for deltas and send MD_PKT_UI_TREE or
+ *      MD_PKT_UI_TREE_DELTA. MCP: report a compact result for the target.
  *
  * See spec §10.2 for the interaction loop and §3.2 for action format.
  */
@@ -87,18 +89,24 @@ char *md_agent_tree_finish(MdAgentTreeJob *job);
  * -1 on invalid arguments, serialization failure, or stream send failure. */
 int md_agent_send_delta(MdAgent *agent, MdStream *stream, uint32_t *seq);
 
-/* Handle an action and return the result as a string (for MCP integration).
- * Unlike md_agent_handle_action(), this does NOT write to a stream.
- * Returns a newly-allocated JSON string with the UI tree delta (or full tree),
- * or NULL on error. Caller must free(). */
+/* MCP action: execute and return a compact owned JSON result, never the
+ * desktop tree (docs/AGENT_API.md, "Action results"):
+ *   {"outcome":"ok"|"refused"|"failed","action":...,"target_id":...,
+ *    "method":...,"reason"|"note":...,"target":{node + children},
+ *    "observed":"after"|"before","focused":{...},"elapsed_ms":n, ...}
+ * *ok is true only when the action ran. Returns NULL only for a NULL agent
+ * or allocation failure. Does not walk the desktop when the backend can
+ * resolve single nodes. Caller frees. */
+char *md_agent_act(MdAgent *agent, const uint8_t *payload, uint32_t payload_len, bool *ok);
+
+/* md_agent_act() for callers that only need success: the compact result,
+ * or NULL when the action was refused or failed. Caller must free(). */
 char *md_agent_handle_action_mcp(MdAgent *agent,
                                  const uint8_t *payload, uint32_t payload_len);
 
-/* Optional per-call guarantee; borrowed constant, NULL for legacy paths.
- * A guarantee with no tree update still means the action succeeded. */
+/* Guarantee reported for Wayland AT-SPI activation, which cannot verify
+ * occlusion: stream replies tag action_guarantee, MCP results guarantee. */
 #define MD_AGENT_OCCLUSION_UNVERIFIED "occlusion-unverified"
-char *md_agent_handle_action_mcp_with_guarantee(MdAgent *agent,
-        const uint8_t *payload, uint32_t payload_len, const char **guarantee);
 
 /* Get the number of actions handled. */
 uint32_t md_agent_get_action_count(const MdAgent *agent);

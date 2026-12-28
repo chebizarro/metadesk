@@ -62,6 +62,32 @@ typedef struct {
 typedef void (*MdA11yChangeCb)(const MdA11yDelta *deltas, int count,
                                void *userdata);
 
+/* ── Semantic actions on one exact element ───────────────────── */
+
+typedef enum {
+    MD_A11Y_VERB_CLICK,  /* primary activation: press, pick, select a row */
+    MD_A11Y_VERB_FOCUS,  /* keyboard focus: focus, select a row, raise */
+    MD_A11Y_VERB_POINT,  /* verify a point for a pointer-only action */
+} MdA11yVerb;
+
+typedef enum {
+    MD_A11Y_ACT_REFUSED = -1, /* nothing was done; reason says why        */
+    MD_A11Y_ACT_DONE    = 0,  /* a native semantic action ran             */
+    MD_A11Y_ACT_POINT   = 1,  /* caller injects a pointer click at (x, y),
+                               * a point the backend verified hits this
+                               * element (or a part of it)                */
+} MdA11yActOutcome;
+
+typedef struct {
+    const char *method;   /* static name of the native method that ran (DONE)
+                           * or is to run (POINT); NULL when refused      */
+    int         x, y;     /* verified point for MD_A11Y_ACT_POINT          */
+    bool        unconfirmed; /* the app did not acknowledge in time; the
+                              * action may still have happened, so callers
+                              * must not retry it another way              */
+    char        reason[256]; /* why it was refused, or why a fallback ran  */
+} MdA11yActResult;
+
 /* ── Backend vtable (spec §2.3.2) ────────────────────────────── */
 
 typedef struct MdA11yBackend {
@@ -85,9 +111,19 @@ typedef struct MdA11yBackend {
      * or NULL if the platform cannot establish the hit. Never enumerate
      * overlapping windows and guess. Coordinates are global desktop units. */
     char *(*hit_test)(MdA11yCtx *ctx, int x, int y);
-    /* Optional semantic primary click. Must revalidate the native hit and
-     * activate that exact element; failure must never fall back to input. */
-    int (*click_target)(MdA11yCtx *ctx, const char *id, int x, int y);
+    /* Optional semantic action on the exact element named by id, located
+     * natively rather than by coordinates. Never acts on another element:
+     * a POINT outcome carries a point whose native hit the backend has just
+     * verified, and a semantic method that fails is only followed by another
+     * method when the first one provably did nothing. */
+    MdA11yActOutcome (*act)(MdA11yCtx *ctx, const char *id, MdA11yVerb verb,
+                            MdA11yActResult *result);
+    /* Optional: a fresh copy of one node and its descendants to `depth`
+     * (0 = the node alone), read without walking the desktop. NULL when the
+     * id names no live element. Caller frees with md_a11y_node_free(). */
+    MdA11yNode *(*resolve)(MdA11yCtx *ctx, const char *id, int depth);
+    /* Optional: a fresh node for the element with keyboard focus, or NULL. */
+    MdA11yNode *(*focused)(MdA11yCtx *ctx);
 } MdA11yBackend;
 
 /* ── A11y context ────────────────────────────────────────────── */
@@ -133,6 +169,14 @@ MdA11yNode *md_a11y_walk(MdA11yCtx *ctx);
 
 /* Fail closed if a native hit test cannot identify this exact target. */
 bool md_a11y_target_at_point(MdA11yCtx *ctx, const char *id, int x, int y);
+
+/* Backend resolve/focused, or NULL when the backend has no cheap lookup.
+ * Neither walks the desktop. Caller frees. */
+MdA11yNode *md_a11y_resolve(MdA11yCtx *ctx, const char *id, int depth);
+MdA11yNode *md_a11y_focused_node(MdA11yCtx *ctx);
+
+/* Deep copy of a node and its descendants to depth (-1 = unbounded). */
+MdA11yNode *md_a11y_node_clone(const MdA11yNode *node, int depth);
 
 /* Compute delta between previous and current tree state.
  * Returns delta array (caller frees with md_a11y_delta_free()).
