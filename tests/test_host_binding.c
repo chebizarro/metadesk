@@ -225,7 +225,10 @@ static MdCaptureCtx *injected_capture; /* transferred to the owner by the next c
 MdCaptureCtx *md_capture_create(const MdCaptureConfig *cfg);
 static int output_start(MdCaptureCtx *c) {
 #ifndef _WIN32
+#ifdef __APPLE__
+    /* ScreenCaptureKit's audio output; Linux arms through test_audio_pipewire_start. */
     if (stream_fixture && c->config.sck_audio) stream_fixture_audio_start(c->config.sck_audio, NULL, 0);
+#endif
     if (cohost_fixture) {
         if (!c->config.no_interaction || !c->config.unattended) return MD_CAPTURE_INTERACTION_REQUIRED;
         cohost_arming_thread = pthread_self();
