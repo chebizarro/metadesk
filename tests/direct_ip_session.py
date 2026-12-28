@@ -397,6 +397,15 @@ def run(host, client, crypto, route_recovery=False, live_grants=None):
                     sock.shutdown(socket.SHUT_RDWR)
             hp.wait("ready for next authorized session request")
             cp.wait("client: reconnected")
+            # md-ky28: neither side ends a session silently. Both name the cause.
+            hp.wait("host: client #1 disconnected")
+            assert any("host: client #1 disconnected" in line and "peer closed the connection" in line
+                       for line in hp.lines), hp.lines
+            assert any("session_log: disconnect" in line and "peer closed the connection" in line
+                       for line in hp.lines), hp.lines
+            assert any("client: session closed: peer closed the connection" in line
+                       for line in cp.lines), cp.lines
+            print("PASS: forced transport loss: host and viewer both log the peer close")
             hp.wait("host: streaming to client #2")  # active-stream extras do not increment this counter
             with proxy.lock:
                 assert len(proxy.proofs) == 2
@@ -418,6 +427,10 @@ def run(host, client, crypto, route_recovery=False, live_grants=None):
                 proxy.blackholed.add(1)
             hp.wait("host: client silent for 6000 ms")
             cp.wait("client: host silent for 6000 ms")
+            hp.wait("disconnected after", count=2)
+            assert any("host: client #2 disconnected" in line and "peer silent" in line
+                       for line in hp.lines), hp.lines
+            cp.wait("client: session closed: peer silent")
             hp.wait("ready for next authorized session request", count=2)
             cp.wait("client: reconnected", count=2)
             hp.wait("host: streaming to client #3")

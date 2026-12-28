@@ -313,6 +313,8 @@ int md_renderer_open_display(void) {
         return -1;
     }
     const char *driver = SDL_GetCurrentVideoDriver();
+    /* tests/viewer_stream_fixture.c renders offscreen at simulated vsync. */
+#ifndef MD_RENDER_HEADLESS_TEST
     for (size_t i = 0; i < sizeof(k_headless_video_drivers) / sizeof(*k_headless_video_drivers); i++) {
         if (driver && SDL_strcasecmp(driver, k_headless_video_drivers[i]) == 0) {
             fprintf(stderr, "render: SDL video driver '%s' has no visible output\n", driver);
@@ -320,6 +322,7 @@ int md_renderer_open_display(void) {
             return -1;
         }
     }
+#endif
     fprintf(stderr, "render: SDL video driver '%s'\n", driver ? driver : "?");
     g_display_open = true;
     return 0;

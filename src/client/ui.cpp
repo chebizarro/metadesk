@@ -20,6 +20,7 @@
  * text measurement.
  */
 #include "ui.h"
+#include "overlay_font.h"
 
 #include <imgui.h>
 #include <backends/imgui_impl_sdl2.h>
@@ -107,6 +108,7 @@ MdOverlay *md_overlay_create(void *sdl_window, void *sdl_renderer) {
 
     ImGuiIO &io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    md_overlay_font_build(io.Fonts);
 
     /* Dark theme with transparency */
     ImGui::StyleColorsDark();

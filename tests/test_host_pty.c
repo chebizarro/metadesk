@@ -708,6 +708,136 @@ static void test_terminal_viewer(void)
     md_feature_operations_clear(&t.host);
     clear(&f);
 }
+
+static void read_exact(int fd, char *buf, size_t len)
+{
+    for (size_t got = 0; got < len;) {
+        ssize_t n = read(fd, buf + got, len - got);
+        MD_CHECK(n > 0);
+        if (n <= 0) return;
+        got += (size_t)n;
+    }
+}
+
+/* Let the fake PTY take len bytes and check they are exactly want. Drain
+ * the socket as the host writes: like a PTY it holds only so much (Linux
+ * charges each of the fake's 2-byte writes a whole buffer). */
+static void expect_input(Fake *f, uint64_t gen, unsigned *total, const char *want, size_t len)
+{
+    char got[8192];
+    MD_CHECK(len <= sizeof(got));
+    if (len > sizeof(got)) return;
+    atomic_store(&f->budget, (unsigned)len);
+    size_t have = 0;
+    while (have < len) {
+        size_t seen = atomic_load(&f->input) - *total;
+        if (seen == have) {
+            notify(f, gen, HOST_PTY_WRITABLE, 0);
+            WAIT(f, atomic_load(&f->input) - *total > have);
+            seen = atomic_load(&f->input) - *total;
+        }
+        MD_CHECK(seen <= len);
+        if (seen > len) return;
+        read_exact(f->sockets[1], got + have, seen - have);
+        have = seen;
+    }
+    *total += (unsigned)len;
+    MD_CHECK(!memcmp(got, want, len));
+}
+
+/* md-z9jj: pasted text reaches the host's terminal as typed input. */
+static void test_terminal_paste(void)
+{
+    Fake f = {0};
+    init(&f);
+    MD_CHECK(host_pty_register(f.pty, &launcher, &f));
+    TerminalFixture t = {.fake = &f};
+    MdTerminalView *v = &t.terminal;
+    MD_CHECK(!md_terminal_paste(v, "no terminal yet"));
+    MD_CHECK(md_terminal_start(v, &t.client, 1, MD_FEATURE_SHELL, MD_FEATURE_SHELL, viewer_send, &t));
+    WAIT(&f, atomic_load(&f.gen) != 0);
+    uint64_t gen = atomic_load(&f.gen);
+    notify(&f, gen, HOST_PTY_SPAWNED, 0);
+    host_pty_stream_pump(f.pty, 3, &t.host, viewer_recv, &t);
+    MD_CHECK(v->op->opened);
+    md_terminal_pump(v);
+    unsigned total = 0;
+
+    /* Lines end in CR, as typed. */
+    MD_CHECK(md_terminal_paste(v, "echo a\nb\r\nc"));
+    expect_input(&f, gen, &total, "echo a\rb\rc", 10);
+    MD_CHECK(!md_terminal_paste(v, ""));
+
+    /* The host's program asks for bracketed paste (DECSET 2004). */
+    const char on[] = "\033[?2004h";
+    MD_CHECK(write(f.sockets[1], on, sizeof(on) - 1) == sizeof(on) - 1);
+    notify(&f, gen, HOST_PTY_READABLE, 0);
+    WAIT(&f, atomic_load(&f.drained) == sizeof(on) - 1);
+    host_pty_stream_pump(f.pty, 3, &t.host, viewer_recv, &t);
+    md_terminal_pump(v);
+    /* An end marker inside the text cannot close the paste early. */
+    MD_CHECK(md_terminal_paste(v, "x\033[201~y\n"));
+    expect_input(&f, gen, &total, "\033[200~x[201~y\r\033[201~", 20);
+
+    /* More than the 4 KiB input buffer arrives whole and in order, and a
+     * key typed after it follows it. */
+    static char big[6001], want[6013];
+    for (size_t i = 0; i < 6000; ++i) big[i] = (char)('a' + i % 26);
+    memcpy(want, "\033[200~", 6);
+    memcpy(want + 6, big, 6000);
+    memcpy(want + 6006, "\033[201~k", 7);
+    MD_CHECK(md_terminal_paste(v, big));
+    v->w = v->h = 50;
+    SDL_Event click = {.button = {.type = SDL_MOUSEBUTTONDOWN, .button = SDL_BUTTON_LEFT, .x = 5, .y = 5}};
+    MD_CHECK(md_terminal_event(v, &click, 0));
+    md_terminal_resolve_focus(v, true);
+    SDL_Event text = {.text = {.type = SDL_TEXTINPUT, .text = "k"}};
+    MD_CHECK(v->focused && md_terminal_event(v, &text, 0));
+    md_terminal_pump(v);
+    expect_input(&f, gen, &total, want, sizeof(want));
+
+    /* The platform chord pastes the clipboard; Ctrl+V alone is ^V. */
+    SDL_SetHint(SDL_HINT_VIDEODRIVER, "dummy");
+    MD_CHECK(SDL_Init(SDL_INIT_VIDEO) == 0);
+    MD_CHECK(SDL_SetClipboardText("from clipboard") == 0);
+    SDL_Event paste = {.key = {.type = SDL_KEYDOWN,
+        .keysym = {.sym = SDLK_v, .scancode = SDL_SCANCODE_V}}};
+#ifdef __APPLE__
+    const unsigned chord = 8;       /* Cmd */
+#else
+    const unsigned chord = 1 | 2;   /* Ctrl+Shift */
+#endif
+    MD_CHECK(md_terminal_event(v, &paste, chord));
+    expect_input(&f, gen, &total, "\033[200~from clipboard\033[201~", 26);
+    MD_CHECK(md_terminal_event(v, &paste, 1));
+    md_terminal_pump(v);
+    expect_input(&f, gen, &total, "\026", 1);
+    SDL_Quit();
+
+    char *huge = malloc(MD_TERM_PASTE_MAX + 2);
+    MD_CHECK(huge != NULL);
+    if (huge) {
+        memset(huge, 'h', MD_TERM_PASTE_MAX + 1);
+        huge[MD_TERM_PASTE_MAX + 1] = '\0';
+        MD_CHECK(!md_terminal_paste(v, huge) && strstr(v->status, "1 MiB"));
+        free(huge);
+    }
+    md_terminal_pump(v);
+    MD_CHECK(atomic_load(&f.input) == total && !v->paste && !v->input_len);
+
+    MD_CHECK(md_terminal_stop(v) && v->closing);
+    MD_CHECK(!md_terminal_paste(v, "after stop"));
+    WAIT(&f, atomic_load(&f.stop) == 1);
+    notify(&f, gen, HOST_PTY_EXITED, 0);
+    notify(&f, gen, HOST_PTY_CLEANED, 0);
+    WAIT(&f, atomic_load(&f.released) == 1);
+    host_pty_stream_pump(f.pty, 3, &t.host, viewer_recv, &t);
+    host_pty_stream_terminal_dequeued(f.pty, 3, &t.host, 1);
+    md_terminal_clear(v, NULL);
+    md_feature_operations_clear(&t.client);
+    md_feature_operations_clear(&t.host);
+    clear(&f);
+}
 #endif
 
 static void test_stream(void)
@@ -1183,6 +1313,11 @@ static void expected_probe(const char *const *env, char *out, size_t size)
     };
     size_t n = 0;
     while (names[n]) ++n;
+    /* sdl2-compat (the viewer terminal's clipboard) likewise sets these at
+     * load in this binary, which is also the supervisor and the probe. */
+    static const char *const load_time[] = {"SDL2_COMPAT", "SDL3_VERSION"};
+    for (size_t i = 0; i < sizeof(load_time) / sizeof(*load_time); ++i)
+        if (getenv(load_time[i])) names[n++] = load_time[i];
     char storage[32][64];
     for (size_t i = 0; env[i]; ++i) {
         MD_CHECK(i < 32 && strcspn(env[i], "=") < sizeof(storage[i]));
@@ -1445,6 +1580,7 @@ int main(int argc, char **argv)
     test_stream();
 #ifdef MD_HAVE_VIEWER_TERMINAL
     test_terminal_viewer();
+    test_terminal_paste();
 #endif
     test_limits();
     test_cohost();

@@ -115,6 +115,8 @@ typedef MdSendQueue HostSendQueue;
 
 typedef struct {
     HostSendPacket control_slots[HOST_CONTROL_PACKETS], video_slots[HOST_VIDEO_PACKETS];
+    uint8_t close_type;      /* packet whose enqueue set close_pending */
+    bool close_queue_full;
     HostSendPacket feature_slots[MD_FEATURE_QUEUE_SLOTS];
     HostSendQueue control, video, feature;
     MdFeatureFileBucket files; /* both directions, client_mu */
@@ -315,6 +317,8 @@ static void host_enqueue(HostCtx *ctx, uint8_t type, uint32_t required_caps,
 fail:
     /* The writer owns the stream until joined. Wake it to close outside client_mu. */
     w->close_pending = true;
+    w->close_type = type;
+    w->close_queue_full = len <= MD_STREAM_MAX_PAYLOAD && !(len && !data);
     pthread_cond_signal(&w->ready);
 }
 
@@ -332,6 +336,11 @@ static MdHostGrantUpdate host_grant_update(HostCtx *ctx) {
 #ifdef HAVE_HOST_PTY
 static bool host_pty_send(void *, const MdFeatureFrame *, MdFeatureSendClass, bool);
 
+/* NULL without host services, which the host_pty_stream_* calls accept. */
+static HostPty *host_ctx_pty(const HostCtx *ctx) {
+    return ctx->services ? ctx->services->pty.instance : NULL;
+}
+
 static void host_pty_changed(void *data) {
     HostCtx *ctx = data;
     pthread_mutex_lock(&ctx->client_mu);
@@ -341,7 +350,7 @@ static void host_pty_changed(void *data) {
 
 /* client_mu held; retire stream IDs as well as terminating their processes. */
 static void host_pty_revoke_binding(HostCtx *ctx) {
-    host_pty_stream_revoke(ctx->services->pty.instance, ctx->control_epoch);
+    host_pty_stream_revoke(host_ctx_pty(ctx), ctx->control_epoch);
     for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i) {
         MdFeatureOperation *op = &ctx->feature_ops.active[i];
         if (op->id && op->feature == MD_WIRE_SHELL) {
@@ -375,7 +384,8 @@ static void *host_write_packets(void *arg) {
                 (uint64_t)md_now_ms() + MD_STREAM_WRITE_STALL_MS) : -1;
             free(json);
             if (rc || update.send_end) {
-                md_stream_close(client);
+                if (update.send_end) md_stream_close_because(client, "host ended the session (access revoked)");
+                else md_stream_close(client);
                 return NULL;
             }
             sent_revision = update.grants.revision;
@@ -389,7 +399,7 @@ static void *host_write_packets(void *arg) {
             md_feature_queue_prune(&w->feature, update.grants.features, ctx->control_epoch);
 #ifdef HAVE_HOST_PTY
             if (update.grants.features & MD_FEATURE_SHELL)
-                host_pty_stream_pump(ctx->services->pty.instance, ctx->control_epoch, &ctx->feature_ops, host_pty_send, ctx);
+                host_pty_stream_pump(host_ctx_pty(ctx), ctx->control_epoch, &ctx->feature_ops, host_pty_send, ctx);
 #endif
             if (!md_feature_queue_take(&w->feature, w->video.count != 0, &w->files,
                                       md_monotonic_ns(), &pkt, &ready_ns)) {
@@ -421,7 +431,7 @@ static void *host_write_packets(void *arg) {
 #endif
 #ifdef HAVE_HOST_PTY
         if (feature == MD_FEATURE_SHELL && pkt.terminal)
-            host_pty_stream_terminal_dequeued(ctx->services->pty.instance, pkt.epoch,
+            host_pty_stream_terminal_dequeued(host_ctx_pty(ctx), pkt.epoch,
                                               &ctx->feature_ops, pkt.feature.operation_id);
 #endif
         uint8_t stamp[MD_FEATURE_HEADER_SIZE + 128];
@@ -475,8 +485,13 @@ static void *host_write_packets(void *arg) {
         if (pkt.type == MD_PKT_VIDEO_FRAME) ctx->frames_sent++;
     }
     bool close_pending = w->close_pending;
+    uint8_t close_type = w->close_type;
+    bool queue_full = w->close_queue_full;
     pthread_mutex_unlock(&ctx->client_mu);
-    if (close_pending) md_stream_close(client);
+    if (close_pending)
+        md_stream_close_because(client, "host could not queue packet type 0x%02x (%s)", close_type,
+                                queue_full ? "control queue full: the viewer is not reading" :
+                                "invalid packet or out of memory");
     return NULL;
 }
 
@@ -1516,7 +1531,8 @@ static void *host_watch_connection_policy(void *data) {
          * independent role/grant revocation must still close immediately. */
         if (atomic_load(&ctx->capture_stopping)) break;
         if (!(update.grants.granted & MD_CAP_INPUT)) host_release_input(ctx);
-        if (!update.grants.granted && !update.send_end) md_stream_close(ctx->policy_stream);
+        if (!update.grants.granted && !update.send_end)
+            md_stream_close_because(ctx->policy_stream, "host access policy removed every grant");
         pthread_mutex_lock(&ctx->client_mu);
         host_file_revoke_binding(ctx, update.grants.features);
         if (!(update.grants.granted & MD_CAP_MONITOR) && ctx->output_pending) {
@@ -1646,7 +1662,7 @@ static bool host_pty_send(void *data, const MdFeatureFrame *frame, MdFeatureSend
 
 static void host_handle_pty(HostCtx *ctx, const MdFeatureFrame *f, MdFeatureOperation *op,
                             const cJSON *json, MdFeatureAdmission admission) {
-    host_pty_stream_receive(ctx->services->pty.instance, ctx->control_epoch, ctx->pending_client_pk,
+    host_pty_stream_receive(host_ctx_pty(ctx), ctx->control_epoch, ctx->pending_client_pk,
         f, op, json, admission, host_pty_send, ctx);
 }
 #endif
@@ -2229,7 +2245,11 @@ static void host_handle_feature(HostCtx *ctx, const MdPacketHeader *hdr, const u
         }
     }
     pthread_mutex_unlock(&ctx->client_mu);
-    if (result == MD_FEATURE_CLOSE) md_stream_close(ctx->client);
+    if (result == MD_FEATURE_CLOSE)
+        md_stream_close_because(ctx->client, "host rejected viewer %s %s frame (operation %llu): %s",
+                                md_feature_wire_name(frame.feature), md_feature_kind_name(frame.kind),
+                                (unsigned long long)frame.operation_id,
+                                ctx->feature_ops.close_reason ? ctx->feature_ops.close_reason : "protocol violation");
     cJSON_Delete(json);
 }
 
@@ -2247,7 +2267,8 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
         !md_stream_has_capability(ctx->client, needed)) {
         fprintf(stderr, "host: rejecting stream packet type=0x%02x: capability/proof violation\n",
                 hdr->type);
-        md_stream_close(ctx->client);
+        md_stream_close_because(ctx->client, "host rejected viewer packet type 0x%02x: not granted to this session",
+                                hdr->type);
         return;
     }
     /* A packet authorized by the bind may already be in flight when a bit
@@ -2260,13 +2281,13 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
     case MD_PKT_CLIPBOARD:
         if (md_clipboard_receive(ctx->clipboard,payload,hdr->payload_len)) {
             fprintf(stderr,"host: clipboard update rejected (direction, size, UTF-8 or platform error)\n");
-            md_stream_close(ctx->client);
+            md_stream_close_because(ctx->client, "host rejected viewer clipboard update");
         } else fprintf(stderr,"host: clipboard received (%u bytes)\n",hdr->payload_len);
         break;
     case MD_PKT_SESSION_CONTROL: {
         if (!payload || !hdr->payload_len ||
             hdr->payload_len > MD_SESSION_JSON_MAX || memchr(payload, 0, hdr->payload_len)) {
-            md_stream_close(ctx->client); break;
+            md_stream_close_because(ctx->client, "host rejected malformed viewer session control"); break;
         }
         char json[MD_SESSION_JSON_MAX + 1];
         memcpy(json, payload, hdr->payload_len); json[hdr->payload_len] = 0;
@@ -2284,7 +2305,7 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
                 if (!strcmp(output->valuestring,ctx->outputs.items[i].id)) known=true;
             if (!allowed || !host_policy_permit(ctx, MD_CAP_MONITOR)) {
                 pthread_mutex_unlock(&ctx->client_mu);
-                if (!allowed) md_stream_close(ctx->client);
+                if (!allowed) md_stream_close_because(ctx->client, "host rejected viewer monitor switch");
                 cJSON_Delete(root);
                 break;
             }
@@ -2307,7 +2328,9 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
             !cJSON_IsObject(root) || cJSON_GetArraySize(root) != 2 ||
             !cJSON_IsString(type) || strcmp(type->valuestring, "quality") ||
             md_quality_read(root, &requested, &present) || !present) {
-            cJSON_Delete(root); md_stream_close(ctx->client); break;
+            cJSON_Delete(root);
+            md_stream_close_because(ctx->client, "host rejected viewer session control");
+            break;
         }
         pthread_mutex_lock(&ctx->client_mu);
         if (!host_policy_permit(ctx, MD_CAP_VIDEO)) {
@@ -2469,7 +2492,7 @@ input_done:
         if (rc < 0) {
             fprintf(stderr, "host: input edge injection failed; ending session\n");
             host_release_input(ctx);
-            md_stream_close(ctx->client);
+            md_stream_close_because(ctx->client, "host input injection failed");
         }
         break;
     }
@@ -4715,6 +4738,12 @@ start_listener:
 
         if (md_stream_silence_expired(client))
             fprintf(stderr, "host: client silent for %u ms; dropping connection\n", MD_SESSION_SILENCE_MS);
+        /* Snapshot before teardown adds its own "closed locally". */
+        const char *close_reason = md_stream_close_reason(client);
+        char disconnect_reason[200];
+        snprintf(disconnect_reason, sizeof(disconnect_reason), "%s",
+                 close_reason ? close_reason : !host_running() ? "host shutting down" :
+                 atomic_load(&ctx.capture_failed) ? "capture failed" : "closed locally");
         host_desktop_access(&ctx, false);
         host_stop_writer(&ctx, client);
         char *discarded_tree = NULL;
@@ -4732,17 +4761,18 @@ start_listener:
 
         /* Log disconnection */
         if (host_running() && session_log) {
-            char disc_detail[128];
+            char disc_detail[256];
             snprintf(disc_detail, sizeof(disc_detail),
-                     "disconnected after %u frames", ctx.frames_sent);
+                     "disconnected after %u frames: %s", ctx.frames_sent, disconnect_reason);
             md_session_log_event(session_log, MD_SESSION_LOG_DISCONNECT,
                                  session.session_id,
                                  session.peer_npub[0] ? session.peer_npub : NULL,
                                  disc_detail);
         }
 
-        printf("host: client #%u disconnected (sent %u frames)\n",
-               client_num, ctx.frames_sent);
+        printf("host: client #%u disconnected (sent %u frames): %s\n",
+               client_num, ctx.frames_sent, disconnect_reason);
+        fflush(stdout);
 
         /* Do NOT flush the encoder here: md_encoder_flush() sends an EOF to the
          * persistent encoder, which then refuses further frames and leaves the
