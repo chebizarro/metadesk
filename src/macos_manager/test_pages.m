@@ -1380,6 +1380,85 @@ static BOOL LateBadge(void) {
     CHECK(Await(^BOOL{ return pending==0; }));
     return YES;
 }
+/* md-amq6: granting shell needs the same deliberate step as the CLI's
+ * --i-understand-shell-runs-commands. The warning is on screen, not only in a
+ * tooltip; an existing shell grant can be kept without confirming again. */
+static NSDictionary *FeatureSnapshot(NSInteger revision, NSTimeInterval now) {
+    NSMutableDictionary *s=[Snapshot(revision,MD_CAP_VIDEO,now+60,NO) mutableCopy];
+    s[@"features_v1"]=@[@"screenshot",@"audio-live",@"audio-record",@"files-read",@"files-write",@"shell"];
+    s[@"supported_features"]=@(MD_FEATURE_SCREENSHOT|MD_FEATURE_SHELL);
+    NSMutableArray *requests=[s[@"requests"] mutableCopy];
+    NSMutableDictionary *r=[requests[0] mutableCopy]; r[@"requested_features"]=@(MD_FEATURE_SCREENSHOT|MD_FEATURE_SHELL);
+    requests[0]=r; s[@"requests"]=requests;
+    return s;
+}
+static BOOL ShellGrant(MDLocalHostPages *page, FixtureLink *link, NSWindow *window) {
+    NSTimeInterval now=NSDate.date.timeIntervalSince1970;
+    NSString *confirmTitle=@"I understand that shell access runs commands as me";
+    NSString *warning=@"This grant runs arbitrary commands as you.";
+    NSDictionary *policy=@{@"policy_available":@YES,@"policy_version":@5,@"generation":@GEN,@"clients":@[]};
+    link.push(@"Fixture",FeatureSnapshot(20,now),policy,nil,NO);
+    NSUInteger before=link.commands.count;
+    CHECK(Send(Button(page.accessView,@"Review Request…")) && Await(^BOOL{ return window.attachedSheet!=nil; }));
+    NSView *sheet=window.attachedSheet.contentView;
+    NSButton *shell=Button(sheet,MDAccessFeatureName(MD_FEATURE_SHELL)), *confirm=Button(sheet,confirmTitle);
+    NSButton *once=Button(sheet,@"Approve Once"), *remember=Button(sheet,@"Approve and Remember");
+    CHECK(shell && shell.enabled && shell.state==NSControlStateValueOff && confirm);
+    CHECK(LabelContains(sheet,warning) && !Visible(confirm) && once.enabled);
+    [shell performClick:nil];
+    CHECK(Visible(confirm) && confirm.state==NSControlStateValueOff && !once.enabled && !remember.enabled);
+    /* Approve Once can't be chosen by any route while unconfirmed. */
+    CHECK(EndSheet(window,NSAlertSecondButtonReturn) && link.commands.count==before);
+    CHECK(Send(Button(page.accessView,@"Review Request…")) && Await(^BOOL{ return window.attachedSheet!=nil; }));
+    sheet=window.attachedSheet.contentView;
+    shell=Button(sheet,MDAccessFeatureName(MD_FEATURE_SHELL)); confirm=Button(sheet,confirmTitle);
+    once=Button(sheet,@"Approve Once");
+    [shell performClick:nil]; [confirm performClick:nil];
+    CHECK(once.enabled && Button(sheet,@"Approve and Remember").enabled);
+    /* Unchecking shell clears the confirmation, so re-checking asks again. */
+    [shell performClick:nil];
+    CHECK(!Visible(confirm) && confirm.state==NSControlStateValueOff && once.enabled);
+    [shell performClick:nil];
+    CHECK(!once.enabled); [confirm performClick:nil]; CHECK(once.enabled);
+    CHECK(EndSheet(window,NSAlertSecondButtonReturn) && link.commands.count==before+1);
+    CHECK([link.commands.lastObject[@"features"] unsignedIntValue]==MD_FEATURE_SHELL);
+
+    /* Edit Access…: adding shell asks; keeping an existing grant doesn't. */
+    for (int existing=0; existing<2; ++existing) {
+        NSDictionary *client=@{@"peer":@KEY,@"caps":@"video",@"review_required":@NO,@"features":@(existing ? MD_FEATURE_SHELL : 0)};
+        policy=@{@"policy_available":@YES,@"policy_version":@(6+existing),@"generation":@GEN,@"clients":@[client]};
+        link.push(@"Fixture",FeatureSnapshot(21+existing,now),policy,nil,NO);
+        NSTableView *clients=(NSTableView *)Find(page.accessView,^BOOL(NSView *v){ return [v isKindOfClass:NSTableView.class] && [v.accessibilityLabel isEqual:@"Remembered clients"]; });
+        CHECK(clients.numberOfRows==1);
+        [clients selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+        before=link.commands.count;
+        CHECK(Send(Button(page.accessView,@"Edit Access…")) && Await(^BOOL{ return window.attachedSheet!=nil; }));
+        sheet=window.attachedSheet.contentView;
+        shell=Button(sheet,MDAccessFeatureName(MD_FEATURE_SHELL)); confirm=Button(sheet,confirmTitle);
+        NSButton *save=Button(sheet,@"Save Access");
+        CHECK(shell && LabelContains(sheet,warning) && !Visible(confirm) && save.enabled);
+        if (!existing) {
+            [shell performClick:nil];
+            CHECK(Visible(confirm) && !save.enabled);
+            CHECK(EndSheet(window,NSAlertSecondButtonReturn) && link.commands.count==before);
+            CHECK(Send(Button(page.accessView,@"Edit Access…")) && Await(^BOOL{ return window.attachedSheet!=nil; }));
+            sheet=window.attachedSheet.contentView;
+            shell=Button(sheet,MDAccessFeatureName(MD_FEATURE_SHELL)); confirm=Button(sheet,confirmTitle);
+            save=Button(sheet,@"Save Access");
+            [shell performClick:nil]; [confirm performClick:nil];
+        } else {
+            CHECK(shell.state==NSControlStateValueOn);
+            [Button(sheet,MDAccessFeatureName(MD_FEATURE_SCREENSHOT)) performClick:nil];
+            CHECK(!Visible(confirm));
+        }
+        CHECK(save.enabled);
+        CHECK(EndSheet(window,NSAlertSecondButtonReturn) && link.commands.count==before+1);
+        NSDictionary *cmd=link.commands.lastObject;
+        CHECK([cmd[@"method"] isEqual:@"access.set"] &&
+              [cmd[@"features"] unsignedIntValue]==(existing ? (MD_FEATURE_SHELL|MD_FEATURE_SCREENSHOT) : MD_FEATURE_SHELL));
+    }
+    return YES;
+}
 /* Round 4 #1: a fresh app that goes straight to Relays, never opening Hosts,
  * shows the saved list; Save stays off until it has loaded, writes exactly
  * the list shown, and an empty list contacts no relay. */
@@ -2033,6 +2112,7 @@ static BOOL Run(NSString *directory) {
     CHECK(Onboarding(app,window,hosts,worker,identity,directory));
     [app showSection:@"Access"];
     CHECK(Access(access,link,window));
+    CHECK(ShellGrant(access,link,window));
     CHECK(ComputerRole(app,access,link,window,identity));
     CHECK(ClientRole(app,hosts,worker));
     CHECK(OpeningState(app,window,hosts,worker));

@@ -19,6 +19,12 @@ static GtkCheckButton *find_check(GtkWidget *root,const char *text) {
     }
     return NULL;
 }
+static gboolean has_label(GtkWidget *root,const char *text) {
+    if (GTK_IS_LABEL(root) && !g_strcmp0(gtk_label_get_text(GTK_LABEL(root)),text)) return TRUE;
+    for(GtkWidget *child=gtk_widget_get_first_child(root);child;child=gtk_widget_get_next_sibling(child))
+        if(has_label(child,text)) return TRUE;
+    return FALSE;
+}
 static gboolean frame(GtkWidget *widget,GdkFrameClock *clock,gpointer data) {
     (void)widget; (void)clock; *(gboolean *)data=TRUE; return G_SOURCE_REMOVE;
 }
@@ -223,6 +229,55 @@ int main(int argc,char **argv) {
         gtk_check_button_set_active(find_check(adw_alert_dialog_get_extra_child(ADW_ALERT_DIALOG(dialog)),"_Video"),TRUE);
         MD_CHECK(!adw_alert_dialog_get_response_enabled(ADW_ALERT_DIALOG(dialog),"save"));
         click(cancel_unknown);
+        MANAGER_WAIT(!adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)));
+        // md-amq6: granting shell needs the same deliberate step as the CLI's
+        // --i-understand-shell-runs-commands, with the warning on screen; an
+        // existing shell grant is kept without confirming again.
+        fake.unknown_caps=FALSE;
+        cJSON *featured=fake_snapshot(4,FALSE);
+        cJSON_AddItemToObject(featured,"features_v1",cJSON_Parse("[\"screenshot\",\"audio-live\",\"audio-record\",\"files-read\",\"files-write\",\"shell\"]"));
+        cJSON_AddNumberToObject(featured,"supported_features",MD_FEATURE_SCREENSHOT|MD_FEATURE_SHELL);
+        fake_push(&fake,featured);
+        MANAGER_WAIT(md_manager_json_uint(md_manager_host_snapshot(host),"revision")==4);
+        for (int existing=0;existing<2;++existing) {
+            fake.client_features=existing?MD_FEATURE_SHELL:0;
+            md_manager_host_refresh_access(host);
+            MANAGER_WAIT(!md_manager_host_busy(host));
+            click(find_button(GTK_WIDGET(window),"_Edit Access…"));
+            dialog=adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)); MD_CHECK(dialog);
+            if (!dialog) break;
+            MANAGER_WAIT(dialog_has_focus(window,dialog));
+            AdwAlertDialog *edit=ADW_ALERT_DIALOG(dialog);
+            GtkWidget *extra=adw_alert_dialog_get_extra_child(edit);
+            GtkCheckButton *shell=find_check(extra,"Open an interactive shell");
+            GtkCheckButton *confirm=find_check(extra,"I understand that shell access runs commands as me");
+            MD_CHECK(shell && confirm && has_label(extra,"This grant runs arbitrary commands as you."));
+            if (!shell || !confirm) break;
+            MD_CHECK(!gtk_widget_get_visible(GTK_WIDGET(confirm)) && adw_alert_dialog_get_response_enabled(edit,"save"));
+            if (!existing) {
+                gtk_check_button_set_active(shell,TRUE);
+                MD_CHECK(gtk_widget_get_visible(GTK_WIDGET(confirm)) && !adw_alert_dialog_get_response_enabled(edit,"save"));
+                gtk_check_button_set_active(confirm,TRUE);
+                MD_CHECK(adw_alert_dialog_get_response_enabled(edit,"save"));
+                gtk_check_button_set_active(shell,FALSE);
+                MD_CHECK(!gtk_widget_get_visible(GTK_WIDGET(confirm)) && !gtk_check_button_get_active(confirm));
+                gtk_check_button_set_active(shell,TRUE);
+                MD_CHECK(!adw_alert_dialog_get_response_enabled(edit,"save"));
+                gtk_check_button_set_active(confirm,TRUE);
+            } else {
+                MD_CHECK(gtk_check_button_get_active(shell));
+                gtk_check_button_set_active(find_check(extra,"Take screenshots"),TRUE);
+                MD_CHECK(!gtk_widget_get_visible(GTK_WIDGET(confirm)));
+            }
+            MD_CHECK(adw_alert_dialog_get_response_enabled(edit,"save"));
+            GtkWidget *save=find_button(GTK_WIDGET(dialog),"_Save");
+            MANAGER_WAIT(presented(window,save));
+            guint before=fake.commands; click(save); MANAGER_WAIT(fake.commands>before);
+            MD_CHECK(!strcmp(md_manager_json_string(fake.last,"method"),"access.set"));
+            MD_CHECK(md_manager_json_uint(fake.last,"features")==(existing?(MD_FEATURE_SHELL|MD_FEATURE_SCREENSHOT):MD_FEATURE_SHELL));
+            MANAGER_WAIT(!md_manager_host_busy(host));
+            MANAGER_WAIT(!adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)));
+        }
     }
     MANAGER_WAIT(!metadata_busy(window));
     gtk_window_close(window);
@@ -233,6 +288,6 @@ int main(int argc,char **argv) {
     // Existing account worker owns the application until completion.
     while(g_main_context_pending(NULL)) g_main_context_iteration(NULL,FALSE);
     g_autofree char *lock=g_build_filename(directory,".management.lock",NULL); MD_CHECK(!g_unlink(lock)); MD_CHECK(!g_rmdir(directory));
-    if(!live) puts("PASS: production Access controls, no implicit grants, exact approve, stale review refusal, private revoke and narrow render");
+    if(!live) puts("PASS: production Access controls, no implicit grants, exact approve, stale review refusal, private revoke, narrow render and confirmed shell grants");
     return md_test_report();
 }

@@ -28,10 +28,16 @@ static BOOL DistributionSigned(void) {
 @property(nonatomic) MDStatusView *lifetime;
 @property(nonatomic) MDSheet *sheet;
 @property(nonatomic, copy) dispatch_block_t update;
+/* Shown only while shell is being newly granted: the Manager's equivalent of
+ * the CLI's --i-understand-shell-runs-commands (md-amq6). */
+@property(nonatomic) NSButton *shellConfirm;
+@property(nonatomic) uint32_t grantedFeatures;
 - (NSView *)viewWithAllowed:(uint32_t)allowed initial:(uint32_t)initial
               featureAllowed:(uint32_t)features featureInitial:(uint32_t)actual;
 - (uint32_t)selected;
 - (uint32_t)selectedFeatures;
+/* NO while shell is newly selected and its confirmation is not checked. */
+- (BOOL)shellConfirmed;
 @end
 @implementation MDCapChooser
 static const uint32_t Caps[] = {MD_CAP_VIDEO, MD_CAP_AGENT, MD_CAP_INPUT, MD_CAP_MONITOR, MD_CAP_CLIPBOARD};
@@ -51,15 +57,32 @@ static const uint32_t Caps[] = {MD_CAP_VIDEO, MD_CAP_AGENT, MD_CAP_INPUT, MD_CAP
         NSButton *b = [NSButton checkboxWithTitle:MDAccessFeatureName((MdFeature)bit) target:self action:@selector(changed:)];
         b.tag = bit;
         b.state = (actual & bit) ? NSControlStateValueOn : NSControlStateValueOff;
-        if (bit == MD_FEATURE_SHELL) b.toolTip = @"This grant runs arbitrary commands as you. Cleanup is not isolation; deliberately detached processes can outlive the terminal on macOS or when Linux falls back to process-group cleanup.";
         [list addObject:b]; [checks addObject:b];
+        if (bit != MD_FEATURE_SHELL) continue;
+        b.toolTip = @"This grant runs arbitrary commands as you. Cleanup is not isolation; deliberately detached processes can outlive the terminal on macOS or when Linux falls back to process-group cleanup.";
+        MDStatusView *warning = [MDStatusView new];
+        [warning setText:@"This grant runs arbitrary commands as you." kind:MDStatusWarning];
+        warning.toolTip = b.toolTip;
+        [list addObject:warning];
+        self.shellConfirm = [NSButton checkboxWithTitle:@"I understand that shell access runs commands as me"
+                                                 target:self action:@selector(changed:)];
+        [list addObject:self.shellConfirm];
     }
+    self.grantedFeatures = actual;
     self.featureChoices = [checks copy];
+    [self syncShell];
     NSStackView *boxes = [NSStackView stackViewWithViews:list];
     boxes.orientation = NSUserInterfaceLayoutOrientationVertical; boxes.alignment = NSLayoutAttributeLeading; boxes.spacing = 6;
     return boxes;
 }
-- (void)changed:(id)sender { (void)sender; if (self.update) self.update(); }
+- (BOOL)addingShell { return (self.selectedFeatures & ~self.grantedFeatures & MD_FEATURE_SHELL) != 0; }
+- (void)syncShell {
+    BOOL adding = self.addingShell;
+    if (!adding) self.shellConfirm.state = NSControlStateValueOff;
+    self.shellConfirm.hidden = !adding;
+}
+- (BOOL)shellConfirmed { return !self.addingShell || self.shellConfirm.state == NSControlStateValueOn; }
+- (void)changed:(id)sender { (void)sender; [self syncShell]; if (self.update) self.update(); }
 - (uint32_t)selected {
     uint32_t mask = 0;
     for (NSUInteger i=0;i<self.choices.count;++i) if (self.choices[i].state == NSControlStateValueOn) mask |= Caps[i];
@@ -843,8 +866,8 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
         if (current) [form.lifetime setText:[NSString stringWithFormat:@"This request expires in %@.",
             remaining >= 60 ? [NSString stringWithFormat:@"%lld min %02lld s", remaining / 60, remaining % 60] : [NSString stringWithFormat:@"%lld s", remaining]] kind:MDStatusInfo];
         else [form.lifetime setText:@"This request expired, was cancelled or changed, so it can’t be approved. Choose Cancel." kind:MDStatusError];
-        [form.sheet buttonWithResponse:NSAlertSecondButtonReturn].enabled = current && form.selected;
-        [form.sheet buttonWithResponse:NSAlertThirdButtonReturn].enabled = current && form.selected && [policy[@"policy_available"] boolValue] &&
+        [form.sheet buttonWithResponse:NSAlertSecondButtonReturn].enabled = current && form.selected && form.shellConfirmed;
+        [form.sheet buttonWithResponse:NSAlertThirdButtonReturn].enabled = current && form.selected && form.shellConfirmed && [policy[@"policy_available"] boolValue] &&
             [page->_policy[@"policy_version"] isEqual:policy[@"policy_version"]];
         [form.sheet buttonWithResponse:NSAlertThirdButtonReturn+1].enabled = current;
     };
@@ -857,6 +880,7 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
         if (self->_closed || self->_busy || epoch != self->_linkEpoch || response < NSAlertSecondButtonReturn || response > NSAlertThirdButtonReturn+1 ||
             ![snapshot[@"revision"] isEqual:self->_snapshot[@"revision"]]) return;
         BOOL deny = response == NSAlertThirdButtonReturn+1, remember = response == NSAlertThirdButtonReturn;
+        if (!deny && !chooser.shellConfirmed) return;
         if (remember && (![self->_policy[@"policy_available"] boolValue] || ![policy[@"policy_version"] isEqual:self->_policy[@"policy_version"]])) return;
         NSTimeInterval now = Now();
         NSDictionary *current = MDRequestForToken(self->_snapshot,token,now);
@@ -916,18 +940,19 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
     sheet.accessory = form;
     [sheet addButton:@"Cancel" role:MDSheetCancel response:NSAlertFirstButtonReturn];
     [sheet addButton:reallow ? @"Allow Again" : @"Save Access" role:reallow ? MDSheetAction : MDSheetDefault response:NSAlertSecondButtonReturn];
-    if (reallow) {
-        __weak MDCapChooser *form = chooser;
-        chooser.update = ^{
-            [form.sheet buttonWithResponse:NSAlertSecondButtonReturn].enabled = (form.selected || form.selectedFeatures);
-        };
-        chooser.update();
-    }
+    __weak MDCapChooser *weakForm = chooser;
+    chooser.update = ^{
+        MDCapChooser *form = weakForm;
+        [form.sheet buttonWithResponse:NSAlertSecondButtonReturn].enabled =
+            (!reallow || form.selected || form.selectedFeatures) && form.shellConfirmed;
+    };
+    chooser.update();
     NSUInteger epoch = _linkEpoch;
     _decision = sheet.window;
     [sheet beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
         if (self->_decision == sheet.window) self->_decision = nil;
-        if (!self->_closed && epoch == self->_linkEpoch && response == NSAlertSecondButtonReturn) [self->_link command:MDPolicyWithFeatures(s,p,c,chooser.selected,chooser.selectedFeatures,NO,nil)];
+        if (!self->_closed && epoch == self->_linkEpoch && response == NSAlertSecondButtonReturn && chooser.shellConfirmed)
+            [self->_link command:MDPolicyWithFeatures(s,p,c,chooser.selected,chooser.selectedFeatures,NO,nil)];
     }];
 }
 

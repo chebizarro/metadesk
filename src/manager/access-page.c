@@ -105,8 +105,12 @@ typedef struct {
     cJSON *command;
     GtkCheckButton *checks[5], *features[MD_FEATURE_COUNT];
     gboolean feature_vocabulary;
-    gboolean policy, reallow;
+    gboolean policy, reallow, editable;
     GtkCheckButton *remember;
+    /* Shown only while shell is being newly granted: the Manager's equivalent
+     * of the CLI's --i-understand-shell-runs-commands (md-amq6). */
+    GtkCheckButton *shell_confirm;
+    guint32 granted_features;
     gboolean valid;
 } Decision;
 static void decision_free(gpointer data,GClosure *closure) {
@@ -135,15 +139,32 @@ static gboolean feature_editable(const cJSON *snapshot,const cJSON *item) {
 }
 static const char *feature_names[]={"Take screenshots","Listen to live audio","Record audio",
     "Read exported files","Write files to drop folders","Open an interactive shell"};
+static gboolean adding_shell(const Decision *d) {
+    return (selected_features(d) & ~d->granted_features & MD_FEATURE_SHELL)!=0;
+}
+static gboolean shell_confirmed(const Decision *d) {
+    return !adding_shell(d) || (d->shell_confirm && gtk_check_button_get_active(d->shell_confirm));
+}
+static void sync_shell(Decision *d) {
+    if (!d->shell_confirm) return;
+    gboolean adding=adding_shell(d);
+    if (!adding && gtk_check_button_get_active(d->shell_confirm)) gtk_check_button_set_active(d->shell_confirm,FALSE);
+    gtk_widget_set_visible(GTK_WIDGET(d->shell_confirm),adding);
+}
 static void selection_changed(GtkCheckButton *button,gpointer data) {
     (void)button; AdwAlertDialog *dialog=data;
     Decision *d=g_object_get_data(G_OBJECT(dialog),"decision");
-    adw_alert_dialog_set_response_enabled(dialog,d->reallow?"save":"once",d->valid && (selected(d)!=0 || (d->reallow && selected_features(d))));
-
+    if (!d) return;
+    sync_shell(d);
+    gboolean confirmed=d->valid && shell_confirmed(d);
+    if (d->reallow) adw_alert_dialog_set_response_enabled(dialog,"save",confirmed && (selected(d)!=0 || selected_features(d)));
+    else if (d->policy) adw_alert_dialog_set_response_enabled(dialog,"save",confirmed && d->editable);
+    else adw_alert_dialog_set_response_enabled(dialog,"once",confirmed && selected(d)!=0);
 }
 static void response(AdwAlertDialog *dialog,const char *name,gpointer data) {
     (void)dialog; Decision *d=data;
     if (!strcmp(name,"cancel") || !d->valid) return;
+    if ((!strcmp(name,"once") || !strcmp(name,"save")) && !shell_confirmed(d)) return;
     if (d->policy) {
         if (d->reallow && !selected(d) && !selected_features(d)) return;
         if (!strcmp(name,"revoke")) cJSON_SetValuestring(cJSON_GetObjectItemCaseSensitive(d->command,"method"),"access.remove");
@@ -183,6 +204,7 @@ static void review(MdManagerAccess *self,const cJSON *item,gboolean policy,gbool
     g_autofree char *npub=md_manager_npub(md_manager_json_string(item,"peer"));
     gtk_box_append(GTK_BOX(box),label(npub?npub:md_manager_json_string(item,"peer")));
     gboolean editable=TRUE;
+    d->editable=TRUE;
     if (kick) gtk_box_append(GTK_BOX(box),label("This ends the current session, not the remembered grant. A new request can still be authorized."));
     else {
         guint32 requested=(guint32)md_manager_json_uint(item,"requested");
@@ -202,6 +224,7 @@ static void review(MdManagerAccess *self,const cJSON *item,gboolean policy,gbool
         if (policy && !reallow) {
             editable=md_nostr_parse_caps(md_manager_json_string(item,"caps"),&current)==0 &&
                 feature_editable(snapshot,item);
+            d->editable=editable;
             if (!editable) gtk_box_append(GTK_BOX(box),label("This manager cannot edit unknown permissions. Revoke Access is still available."));
         }
         for (guint i=0;i<G_N_ELEMENTS(d->checks);++i) {
@@ -212,6 +235,7 @@ static void review(MdManagerAccess *self,const cJSON *item,gboolean policy,gbool
         }
         if (d->feature_vocabulary) {
             guint32 actual=policy?(guint32)md_manager_json_uint(item,"features"):0;
+            d->granted_features=actual;
             guint32 offered=(guint32)md_manager_json_uint(snapshot,"supported_features");
             guint32 allowed=policy?(offered | actual):
                 offered & (guint32)md_manager_json_uint(item,"requested_features");
@@ -220,11 +244,20 @@ static void review(MdManagerAccess *self,const cJSON *item,gboolean policy,gbool
                 if (!(allowed & bit)) continue;
                 d->features[i]=GTK_CHECK_BUTTON(gtk_check_button_new_with_label(feature_names[i]));
                 gtk_check_button_set_active(d->features[i],(actual & bit)!=0);
-                if (bit==MD_FEATURE_SHELL) gtk_widget_set_tooltip_text(GTK_WIDGET(d->features[i]),
-                    "This grant runs arbitrary commands as you. Cleanup is not isolation; deliberately detached processes can outlive the terminal on macOS or when Linux falls back to process-group cleanup.");
                 gtk_box_append(GTK_BOX(box),GTK_WIDGET(d->features[i]));
                 g_signal_connect_object(d->features[i],"toggled",G_CALLBACK(selection_changed),alert,0);
+                if (bit!=MD_FEATURE_SHELL) continue;
+                const char *detail="This grant runs arbitrary commands as you. Cleanup is not isolation; deliberately detached processes can outlive the terminal on macOS or when Linux falls back to process-group cleanup.";
+                gtk_widget_set_tooltip_text(GTK_WIDGET(d->features[i]),detail);
+                GtkWidget *warning=label("This grant runs arbitrary commands as you.");
+                gtk_widget_add_css_class(warning,"warning");
+                gtk_widget_set_tooltip_text(warning,detail);
+                gtk_box_append(GTK_BOX(box),warning);
+                d->shell_confirm=GTK_CHECK_BUTTON(gtk_check_button_new_with_label("I understand that shell access runs commands as me"));
+                gtk_box_append(GTK_BOX(box),GTK_WIDGET(d->shell_confirm));
+                g_signal_connect_object(d->shell_confirm,"toggled",G_CALLBACK(selection_changed),alert,0);
             }
+            sync_shell(d);
         }
         if (!policy) {
             d->remember=GTK_CHECK_BUTTON(gtk_check_button_new_with_mnemonic("_Remember this exact grant"));

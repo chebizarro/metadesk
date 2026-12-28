@@ -15,6 +15,7 @@ typedef struct {
     char *directory, *path;
     guint commands;
     gboolean wrong_version, hold, unknown_caps;
+    guint32 client_features; /* reported only when the snapshot has features_v1 */
 } ManagerFakeHost;
 static cJSON *fake_snapshot(guint revision,gboolean pending) {
     cJSON *j=cJSON_Parse("{\"v\":1,\"ok\":true,\"generation\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"revision\":1,\"supported\":27,\"requests\":[],\"session\":null}");
@@ -55,6 +56,8 @@ static void fake_line(GObject *source,GAsyncResult *result,gpointer data) {
             cJSON *clients=cJSON_AddArrayToObject(reply,"clients");
             cJSON_AddItemToArray(clients,cJSON_Parse("{\"peer\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"caps\":\"video,agent,monitor,clipboard\",\"review_required\":false}"));
             if (fake->unknown_caps) cJSON_SetValuestring(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(clients,0),"caps"),"video,unknown_future_cap");
+            if (cJSON_GetObjectItemCaseSensitive(fake->snapshot,"features_v1"))
+                cJSON_AddNumberToObject(cJSON_GetArrayItem(clients,0),"features",fake->client_features);
         }
         if (!fake->hold) MD_CHECK(fake_write(connection,reply));
         cJSON_Delete(reply);

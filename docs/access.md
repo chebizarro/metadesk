@@ -88,8 +88,13 @@ Feature rights are not base capabilities. The canonical feature vocabulary is
 **Shell: This grant runs arbitrary commands as you.** It is separate from
 `launch`, `input`, `agent` and the file grants. Grant it only to principals
 you trust with everything your desktop account can do. Cleanup is not
-isolation. Both Managers show the warning for an active or remembered shell
-grant.
+isolation. Both Managers show the warning next to the shell checkbox in the
+approval and Edit Access sheets, and for an active or remembered shell grant.
+To grant shell to a principal that doesn't have it, you must also check **I
+understand that shell access runs commands as me**. The approve and save
+buttons stay off until you do. This is the Manager's equivalent of the CLI's
+`--i-understand-shell-runs-commands`. Keeping an existing shell grant while
+you edit other rights doesn't ask again.
 
 Feature rights are an optional separate private tag; the third field of a
 `p` tag remains a relay hint, never a grant:
@@ -706,7 +711,8 @@ Endpoint selection matches `access features`: `--socket PATH` or `--host-key HEX
 - **Policy ceiling:** a new feature must be enabled by the host capability
   policy. Otherwise the host refuses it and names the enabled set.
 - **Shell:** granting `shell` requires `--i-understand-shell-runs-commands`.
-  This grant runs arbitrary commands as you.
+  This grant runs arbitrary commands as you. The Managers ask for the same
+  confirmation with a checkbox.
 - **Existing principals only:** add a principal first with `access add`. A
   change that would leave no caps and no features is refused; use
   `access remove` for that.
