@@ -1318,8 +1318,15 @@ static void render(Hosts *p) {
     sync_lan(p);
     gtk_widget_set_visible(p->presence_controls, p->view && p->view->presence_eligible);
     gtk_widget_set_sensitive(GTK_WIDGET(p->review), !p->busy && can_review_key(p));
-    gtk_widget_set_sensitive(GTK_WIDGET(p->export_button), !p->busy && p->view && p->view->store && readable(&p->view->doc[HOSTS]) && readable(&p->view->doc[META]));
-    gtk_widget_set_sensitive(GTK_WIDGET(p->import_button), !p->busy && writable(p, META) && writable(p, HOSTS));
+    gboolean can_export = !p->busy && p->view && p->view->store && readable(&p->view->doc[HOSTS]) && readable(&p->view->doc[META]);
+    gboolean can_import = !p->busy && writable(p, META) && writable(p, HOSTS);
+    gtk_widget_set_sensitive(GTK_WIDGET(p->export_button), can_export);
+    gtk_widget_set_sensitive(GTK_WIDGET(p->import_button), can_import);
+    /* A disabled Import or Export says which setup step it needs (md-n44v). */
+    const char *needs = !p->key ? "Add a client account in Identity first" :
+        !p->view || !p->view->store ? "Your host list isn’t available. Check the client signer." : NULL;
+    gtk_widget_set_tooltip_text(GTK_WIDGET(p->export_button), can_export ? NULL : needs);
+    gtk_widget_set_tooltip_text(GTK_WIDGET(p->import_button), can_import ? NULL : needs);
 #ifdef MD_HAVE_MANAGER_QR
     gtk_widget_set_sensitive(GTK_WIDGET(p->scan_button), !p->busy);
 #endif

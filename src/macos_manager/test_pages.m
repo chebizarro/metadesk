@@ -1146,7 +1146,26 @@ static BOOL Onboarding(MDManagerApp *app, NSWindow *window, MDHostsPage *hosts, 
     CHECK(Await(^BOOL{ return Visible(panel) && [panel.titleLabel.stringValue isEqual:@"Add Your Signer Account"]; }));
     CHECK(!Visible(Field(hosts.view,@"Host npub")));
     /* P2: Connect to Host can't focus a hidden field, so it is disabled. */
-    CHECK(!Enabled(window,@selector(connectToHost:)) && !Enabled(window,@selector(importHosts:)));
+    CHECK(!Enabled(window,@selector(connectToHost:)));
+    /* md-n44v: Import Hosts… is offered the same way on every section, and
+     * choosing it says what it needs and offers that step. */
+    CHECK(Enabled(window,@selector(importHosts:)));
+    [app showSection:@"Access"];
+    CHECK(Enabled(window,@selector(importHosts:)) && Enabled(window,@selector(exportHosts:)));
+    CHECK(Choose(window,@selector(importHosts:)));
+    CHECK(Await(^BOOL{ return window.attachedSheet!=nil; }) && [window.title isEqual:@"Hosts"]);
+    CHECK(LabelContains(window.attachedSheet.contentView,@"Add a Client Account First"));
+    CHECK(Button(window.attachedSheet.contentView,@"Add Signer Account…") && Escapes(Button(window.attachedSheet.contentView,@"Cancel")));
+    CHECK(!Enabled(window,@selector(importHosts:)));
+    CHECK(EndSheet(window,NSAlertSecondButtonReturn) && [window.title isEqual:@"Hosts"]);
+    CHECK(Enabled(window,@selector(importHosts:)) && Choose(window,@selector(importHosts:)));
+    CHECK(Await(^BOOL{ return window.attachedSheet!=nil; }));
+    CHECK(EndSheet(window,NSAlertFirstButtonReturn));
+    /* Its button opens Identity's Add Account sheet, like the panel's. */
+    CHECK(Await(^BOOL{ return window.attachedSheet!=nil && [window.title isEqual:@"Identity"]; }));
+    CHECK(Field(window.attachedSheet.contentView,@"Public key"));
+    CHECK(EndSheet(window,NSModalResponseCancel));
+    [app showSection:@"Hosts"];
     /* The panel's button opens Identity's Add Account sheet. */
     [panel.primary performClick:nil];
     CHECK(Await(^BOOL{ return window.attachedSheet!=nil; }) && [window.title isEqual:@"Identity"]);
@@ -1634,14 +1653,15 @@ static BOOL HostCommands(void) {
     CHECK([window.title isEqual:@"Hosts"] && [[hosts valueForKey:@"started"] boolValue]);
     MDSetupPanel *panel=(MDSetupPanel *)SetupPanel(hosts.view);
     CHECK(Await(^BOOL{ return Visible(panel) && [hosts canPerform:@selector(refresh:)]; }));
-    /* Import from another section: goes to Hosts, where the page's own
-     * check (nothing to import into yet) stops it. On Hosts it's disabled. */
+    /* Import from another section (md-n44v): goes to Hosts, which says it
+     * needs a client account first. The same is offered on Hosts itself. */
     [app showSection:@"Access"];
     CHECK(Enabled(window,@selector(importHosts:)) && Enabled(window,@selector(exportHosts:)) && Enabled(window,@selector(scanQR:)));
     CHECK(Choose(window,@selector(importHosts:)));
-    Turn();
-    CHECK([window.title isEqual:@"Hosts"] && !window.attachedSheet);
-    CHECK(!Enabled(window,@selector(importHosts:)) && !Enabled(window,@selector(connectToHost:)));
+    CHECK(Await(^BOOL{ return window.attachedSheet!=nil; }) && [window.title isEqual:@"Hosts"]);
+    CHECK(LabelContains(window.attachedSheet.contentView,@"Add a Client Account First"));
+    CHECK(EndSheet(window,NSAlertSecondButtonReturn));
+    CHECK(Enabled(window,@selector(importHosts:)) && !Enabled(window,@selector(connectToHost:)));
     /* Ready: ⌘K from another section focuses the Host field. */
     worker.state=MDHostsSynced;
     [NSApp sendAction:@selector(refresh:) to:hosts from:nil];
@@ -1670,6 +1690,40 @@ static BOOL HostCommands(void) {
     [hosts close:^{ --pending; }]; [local close:^{ --pending; }]; [identity close:^{ --pending; }];
     CHECK(Await(^BOOL{ return pending==0; }));
     [window close];
+    return YES;
+}
+/* md-n44v: Import Hosts… chosen before Hosts has opened the host list goes
+ * there, waits for it to open, then explains the missing client account or
+ * opens the file panel; it never silently does nothing. */
+static BOOL ImportBeforeHosts(void) {
+    for (int ready=0; ready<2; ++ready) {
+        FixtureHosts *worker=[[FixtureHosts alloc] initWithChange:nil];
+        worker.state=ready ? MDHostsSynced : MDHostsNoClientRole;
+        MDHostsPage *hosts=[[MDHostsPage alloc] initWithWorker:worker];
+        hosts.accountCount=^NSUInteger{ return 0; };
+        FixtureLink *link=[[FixtureLink alloc] initWithUpdate:nil]; link.commands=[NSMutableArray array]; link.paths=[NSMutableArray array];
+        MDLocalHostPages *local=[[MDLocalHostPages alloc] initWithLinkFactory:^MDHostLink *(MDHostUpdate update) { link.push=update; return link; }];
+        local.discover=^NSString *(NSString **hostKey) { *hostKey=nil; return nil; };
+        MDIdentityPage *identity=[[MDIdentityPage alloc] initWithHosts:hosts directory:@"/nonexistent" connect:Connect credentials:nil];
+        MDManagerApp *app=[[MDManagerApp alloc] initWithHosts:hosts local:local identity:identity];
+        app.initialSection=@"Access";
+        NSWindow *window=[app makeMainWindow]; window.alphaValue=0;
+        id delegate=NSApp.delegate; NSApp.delegate=app;
+        CHECK(![[hosts valueForKey:@"started"] boolValue]);
+        CHECK(Enabled(window,@selector(importHosts:)) && Choose(window,@selector(importHosts:)));
+        CHECK([window.title isEqual:@"Hosts"] && [[hosts valueForKey:@"started"] boolValue]);
+        CHECK(Await(^BOOL{ return window.attachedSheet!=nil; }));
+        NSView *sheet=window.attachedSheet.contentView;
+        if (ready) CHECK([window.attachedSheet isKindOfClass:NSOpenPanel.class] || LabelContains(sheet,@"metadesk-hosts/1"));
+        else CHECK(LabelContains(sheet,@"Add a Client Account First"));
+        if (ready) { [(NSOpenPanel *)window.attachedSheet cancel:nil]; CHECK(Await(^BOOL{ return window.attachedSheet==nil; })); }
+        else CHECK(EndSheet(window,NSAlertSecondButtonReturn));
+        NSApp.delegate=delegate; KeyWindowOverride=nil;
+        __block int pending=3;
+        [hosts close:^{ --pending; }]; [local close:^{ --pending; }]; [identity close:^{ --pending; }];
+        CHECK(Await(^BOOL{ return pending==0; }));
+        [window close];
+    }
     return YES;
 }
 /* ---- Round 6: the new user's journey, end to end, with fixtures ----
@@ -2135,6 +2189,7 @@ static BOOL Run(NSString *directory) {
     CHECK(RelaysFirst());
     CHECK(LaunchOnHosts());
     CHECK(HostCommands());
+    CHECK(ImportBeforeHosts());
     CHECK(Journeys(directory,LocalBackend()));
     return YES;
 }

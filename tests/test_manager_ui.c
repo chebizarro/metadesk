@@ -258,6 +258,14 @@ static int fake_pair(MdNip46Pairing *p, const char *link, const char *const *rel
     return rc ? rc : md_nip46_credentials_parse("{\"version\":1,\"user_pubkey\":\"" USER "\",\"remote_pubkey\":\"" REMOTE
         "\",\"client_secret\":\"0000000000000000000000000000000000000000000000000000000000000001\",\"relays\":[\"wss://fixture.invalid/\"]}", out);
 }
+static GtkWidget *labeled_button(GtkWidget *root, const char *label) {
+    if (GTK_IS_BUTTON(root) && !g_strcmp0(gtk_button_get_label(GTK_BUTTON(root)), label)) return root;
+    for (GtkWidget *c = gtk_widget_get_first_child(root); c; c = gtk_widget_get_next_sibling(c)) {
+        GtkWidget *found = labeled_button(c, label);
+        if (found) return found;
+    }
+    return NULL;
+}
 static GtkWidget *named(GtkWidget *root, const char *name) {
     if (!strcmp(gtk_widget_get_name(root), name)) return root;
     for (GtkWidget *c = gtk_widget_get_first_child(root); c; c = gtk_widget_get_next_sibling(c)) {
@@ -447,6 +455,13 @@ int main(void) {
     if (GTK_IS_LABEL(lan)) {
         MD_CHECK(!strcmp(gtk_label_get_text(GTK_LABEL(lan)), MD_FIPS_LAN_UNAVAILABLE));
         MD_CHECK(gtk_widget_get_visible(lan) == !md_fips_embed_lan_supported());
+    }
+    /* md-n44v: with no client account, Import and Export are off and say why. */
+    GtkWidget *hosts_page = gtk_stack_get_child_by_name(pages, "Hosts");
+    for (guint i = 0; i < 2; ++i) {
+        GtkWidget *command = labeled_button(hosts_page, i ? "_Export Hosts…" : "_Import Hosts…");
+        MD_CHECK(command && !gtk_widget_get_sensitive(command));
+        if (command) MD_CHECK(!g_strcmp0(gtk_widget_get_tooltip_text(command), "Add a client account in Identity first"));
     }
     GtkWidget *computer = gtk_stack_get_child_by_name(pages, "This Computer");
     MD_CHECK(ADW_IS_STATUS_PAGE(computer));

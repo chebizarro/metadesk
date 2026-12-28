@@ -130,6 +130,7 @@ static NSTextField *Field(NSString *placeholder, NSString *value) {
     NSDictionary<NSString *, NSNumber *> *_presence;
     atomic_bool _closing, _dirty, _wakeQueued;
     BOOL _busy, _launched, _started, _roleEditing;
+    SEL _pendingCommand;             /* host-list command chosen before the list opened */
     NSUInteger _generation, _launchGeneration;
     NSArray<NSDictionary *> *_rows;
     NSString *_lastOwner, *_savedBootstrap, *_relayDraft, *_directoryDraft, *_query, *_diagnosticText;
@@ -689,6 +690,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
      * explained by the callout above the form. */
     BOOL quiet = !_banner.hidden || _roleEditing || !_book || _book.state != MDHostsSynced;
     _sync.hidden = quiet; _sync.superview.hidden = quiet;
+    [self resolvePendingCommand];
 }
 - (NSDictionary *)selected { NSInteger index = _table.selectedRow; return index >= 0 && (NSUInteger)index < _rows.count ? _rows[index] : nil; }
 - (NSArray<NSDictionary *> *)sorted:(NSArray<NSDictionary *> *)rows {
@@ -949,7 +951,77 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
     return [self respondsToSelector:action];
 }
 - (BOOL)canPerform:(SEL)action { return [self can:action sheet:YES]; }
-- (BOOL)validateUserInterfaceItem:(id<NSValidatedUserInterfaceItem>)item { return [self canPerform:item.action]; }
+/* Host-list commands (md-n44v) are offered the same way from every section:
+ * when they can run now, before Hosts has opened the list (they then run or
+ * explain once it has), or when a setup step they need is missing, which
+ * choosing them explains. Busy, a sheet or a client-role edit turn them off. */
+static BOOL HostListCommand(SEL action) {
+    return action == @selector(importHosts:) || action == @selector(exportHosts:) || action == @selector(scanQR:);
+}
+- (BOOL)offers:(SEL)action {
+    if ([self canPerform:action]) return YES;
+    if (!HostListCommand(action) || self.closing || _roleEditing || _busy || self.sheetWindow.attachedSheet) return NO;
+    return !_started || [self setupFor:action] != nil;
+}
+/* The missing setup step behind an unavailable host-list command, as
+ * @[title, text, button, action], or nil when there is none. */
+- (NSArray<NSString *> *)setupFor:(SEL)action {
+    if (!HostListCommand(action) || !_book || [self canPerform:action]) return nil;
+    NSString *task = action == @selector(importHosts:) ? @"To import hosts" :
+        action == @selector(exportHosts:) ? @"To export hosts" : @"To connect from a QR code";
+    NSString *needs = [task stringByAppendingString:@", Metadesk opens your encrypted host list with the signer account you use for connecting. "];
+    switch (_book.state) {
+        case MDHostsNoClientRole:
+            return _accounts == 0 ?
+                @[@"Add a Client Account First", [needs stringByAppendingString:@"Add that account first, then try again."],
+                  @"Add Signer Account…", NSStringFromSelector(@selector(beginAddingSignerAccount:))] :
+                @[@"Choose an Account for Connecting First", [needs stringByAppendingString:@"In Identity, select one of your signer accounts and choose Use for Client, then try again."],
+                  @"Open Identity", NSStringFromSelector(@selector(openIdentity:))];
+        case MDHostsSignerUnavailable:
+            return @[@"Your Signer Isn’t Available", [needs stringByAppendingString:@"Unlock your signer or start it, then try again."],
+                     @"Open Identity", NSStringFromSelector(@selector(openIdentity:))];
+        case MDHostsCredentialFailed:
+            return @[@"Remote Signer Pairing Unavailable", [needs stringByAppendingString:@"If the pairing is missing, pair the signer again in Identity."],
+                     @"Open Identity", NSStringFromSelector(@selector(openIdentity:))];
+        case MDHostsCacheUnavailable:
+            return @[@"Can’t Open Your Host List", [needs stringByAppendingString:@"If another copy of Metadesk Manager is open, quit it, then try again."],
+                     @"Storage Settings…", NSStringFromSelector(@selector(editRelays:))];
+        default: return nil;
+    }
+}
+/* Gate for the host-list command handlers: YES to run now. Otherwise explains
+ * the missing setup step, or waits for the list to open and decides then. */
+- (BOOL)begin:(SEL)action {
+    if ([self canPerform:action]) return YES;
+    NSWindow *window = self.sheetWindow;
+    if (!HostListCommand(action) || self.closing || _roleEditing || !window || window.attachedSheet) return NO;
+    if (!_book || _book.state == MDHostsOpening) { _pendingCommand = action; [self resolvePendingCommand]; return NO; }
+    NSArray<NSString *> *setup = _busy ? nil : [self setupFor:action];
+    if (!setup) return NO;
+    NSAlert *alert = MDAlert(setup[0], setup[1]);
+    [alert addButtonWithTitle:setup[2]];
+    [alert addButtonWithTitle:@"Cancel"].keyEquivalent = @"\e";
+    [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
+        /* After the alert has gone, so the next step can present its own sheet. */
+        if (response == NSAlertFirstButtonReturn) dispatch_async(dispatch_get_main_queue(), ^{
+            if (!self.closing) [NSApp sendAction:NSSelectorFromString(setup[3]) to:self from:nil];
+        });
+    }];
+    return NO;
+}
+/* A command chosen while the list was still opening runs, or explains what it
+ * needs, once the list has opened; it doesn't wait past that. */
+- (void)resolvePendingCommand {
+    SEL action = _pendingCommand;
+    if (!action || _busy || self.closing || _roleEditing || !_book || _book.state == MDHostsOpening) return;
+    _pendingCommand = NULL;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.closing) return;
+        if ([self canPerform:action] || [self setupFor:action]) [NSApp sendAction:action to:self from:nil];
+        else if (!self.blocked) [self note:@"That command is available once your host list has synced." kind:MDStatusInfo];
+    });
+}
+- (BOOL)validateUserInterfaceItem:(id<NSValidatedUserInterfaceItem>)item { return [self offers:item.action]; }
 /* Relay setup has one home, the Relays section; Hosts links to it. */
 - (void)editRelays:(id)sender {
     (void)sender;
@@ -1161,7 +1233,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
 - (void)scanQR:(id)sender {
     (void)sender;
     NSWindow *window = self.sheetWindow;
-    if (![self canPerform:_cmd] || !window) return;
+    if (![self begin:_cmd] || !window) return;
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.canChooseDirectories = NO;
     panel.allowsMultipleSelection = NO;
@@ -1440,7 +1512,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
 }
 - (void)importHosts:(id)sender {
     (void)sender;
-    if (![self canPerform:_cmd] || !self.sheetWindow) return;
+    if (![self begin:_cmd] || !self.sheetWindow) return;
     MDHostsBook *book = _book;
     NSUInteger generation = _generation;
     NSOpenPanel *panel = [NSOpenPanel openPanel];
@@ -1480,7 +1552,7 @@ static bool IsClosing(void *context) { return [(__bridge MDHostsPage *)context c
 }
 - (void)exportHosts:(id)sender {
     (void)sender;
-    if (![self canPerform:_cmd] || !self.sheetWindow) return;
+    if (![self begin:_cmd] || !self.sheetWindow) return;
     MDHostsBook *book = _book;
     NSUInteger generation = _generation;
     NSAlert *alert = MDAlert(@"Export Hosts as Plain Text?",

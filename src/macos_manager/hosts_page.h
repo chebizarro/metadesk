@@ -20,6 +20,9 @@
 - (void)setSearchText:(NSString *)text;
 /* The single predicate for each command (menus, buttons and handlers). */
 - (BOOL)canPerform:(SEL)action;
+/* Whether a menu offers the command, the same on every section: it can run,
+ * or choosing it explains the missing setup step (md-n44v). */
+- (BOOL)offers:(SEL)action;
 /* Commands may bring Hosts forward (not closing, no client-role edit). */
 @property(nonatomic, readonly) BOOL canNavigate;
 /* Relay setup, hosted by the Relays section (its one home). */

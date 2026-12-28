@@ -17,8 +17,13 @@ clients in Access and reloads accounts in Identity. Edit > Find > Find Hosts
 (Command-F) searches saved hosts. File has Connect to Host (Command-K), Scan QR
 Code, Import Hosts and Export Hosts. From any section they go to Hosts (opening
 it if needed) and then apply its usual checks there: Connect to Host focuses
-the Host field when Hosts is ready, or leaves you on its setup panel. They are
-unavailable while a sheet is open or the client role is being changed.
+the Host field when Hosts is ready, or leaves you on its setup panel. Scan QR
+Code, Import Hosts and Export Hosts are enabled or disabled the same way on
+every section. They need your encrypted host list, which opens with your client
+account. If that account is missing, or its signer isn't available, choosing one
+says so (for example, **Add a Client Account First**) and offers the next step.
+They are unavailable while Hosts is busy, while a sheet is open or while the
+client role is being changed.
 
 Cut, Copy, Paste, Delete, Select All, Undo and Redo work in every field and in
 the contextual menu. With a saved host selected, Edit > Copy copies its public

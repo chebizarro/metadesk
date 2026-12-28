@@ -306,8 +306,11 @@ static NSMenu *Submenu(NSMenu *bar, NSString *title) {
 }
 - (BOOL)forwardToHosts:(SEL)action from:(id)sender {
     if (!self.canNavigateToHosts) return NO;
+    BOOL listCommand = action == @selector(importHosts:) || action == @selector(exportHosts:) || action == @selector(scanQR:);
+    if (listCommand && ![_hostsPage offers:action]) return NO;
     [self showSection:@"Hosts"];
-    return [_hostsPage canPerform:action] && [NSApp sendAction:action to:_hostsPage from:sender];
+    /* A host-list command explains a missing setup step on Hosts (md-n44v). */
+    return (listCommand || [_hostsPage canPerform:action]) && [NSApp sendAction:action to:_hostsPage from:sender];
 }
 - (void)connectToHost:(id)sender { if ([self forwardToHosts:@selector(focusHostEntry:) from:sender]) return; }
 - (void)scanQR:(id)sender { [self forwardToHosts:@selector(scanQR:) from:sender]; }
@@ -347,9 +350,11 @@ static NSMenu *Submenu(NSMenu *bar, NSString *title) {
     SEL forwarded[] = {@selector(focusHostEntry:), @selector(scanQR:), @selector(importHosts:), @selector(exportHosts:), @selector(focusSearch:)};
     for (size_t i = 0; i < sizeof(hosts) / sizeof(*hosts); ++i) if (action == hosts[i]) {
         if (!self.canNavigateToHosts) return NO;
-        /* From another section the command takes you to Hosts; on Hosts the
-         * page decides. */
-        return ![self.currentSection isEqual:@"Hosts"] || [_hostsPage canPerform:forwarded[i]];
+        /* The Hosts page decides, the same way on every section (md-n44v). ⌘K
+         * and Find always go to Hosts, which explains what it needs. */
+        if (action == @selector(connectToHost:) || action == @selector(findHosts:))
+            return ![self.currentSection isEqual:@"Hosts"] || [_hostsPage canPerform:forwarded[i]];
+        return [_hostsPage offers:forwarded[i]];
     }
     return [self respondsToSelector:action];
 }
