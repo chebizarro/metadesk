@@ -218,6 +218,17 @@ bool md_stream_has_capability(const MdStream *s, uint32_t capabilities);
 int md_stream_start_liveness(MdStream *s);
 bool md_stream_silence_expired(const MdStream *s);
 void md_stream_close(MdStream *s);
+/* Close with a reason. The first reason recorded on a stream wins: the
+ * transport records its own (peer EOF, write stall, invalid header,
+ * silence), and a bare md_stream_close() records "closed locally". Both
+ * peers log md_stream_close_reason() when a session ends, so a drop is
+ * never silent. NULL until the stream is closed. */
+void md_stream_close_because(MdStream *s, const char *fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
+const char *md_stream_close_reason(const MdStream *s);
 
 /* Send a ping packet. Records send timestamp for RTT measurement. */
 int md_stream_send_ping(MdStream *s);

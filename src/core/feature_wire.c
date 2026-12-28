@@ -26,6 +26,23 @@ uint32_t md_feature_grant(MdWireFeature feature) {
     return (unsigned)feature < MD_WIRE_FEATURE_END ? grants[feature] : 0;
 }
 
+const char *md_feature_wire_name(MdWireFeature feature) {
+    static const char *const names[MD_WIRE_FEATURE_END] = {
+        [MD_WIRE_SCREENSHOT] = "screenshot", [MD_WIRE_AUDIO_LIVE] = "audio-live",
+        [MD_WIRE_AUDIO_RECORD] = "audio-record", [MD_WIRE_FILES_READ] = "files-read",
+        [MD_WIRE_FILES_WRITE] = "files-write", [MD_WIRE_SHELL] = "shell",
+    };
+    return (unsigned)feature < MD_WIRE_FEATURE_END && names[feature] ? names[feature] : "?";
+}
+
+const char *md_feature_kind_name(MdFeatureKind kind) {
+    static const char *const names[] = {
+        [MD_FEATURE_START] = "START", [MD_FEATURE_STATE] = "STATE", [MD_FEATURE_COMMAND] = "COMMAND",
+        [MD_FEATURE_DATA] = "DATA", [MD_FEATURE_CREDIT] = "CREDIT", [MD_FEATURE_CANCEL] = "CANCEL",
+    };
+    return (unsigned)kind < sizeof(names) / sizeof(*names) && names[kind] ? names[kind] : "?";
+}
+
 static bool data_sender(MdWireFeature feature, MdFeatureSender sender) {
     if (feature == MD_WIRE_SHELL) return true;
     return sender == (feature == MD_WIRE_FILES_WRITE ? MD_FEATURE_VIEWER : MD_FEATURE_HOST);
@@ -259,14 +276,21 @@ static bool was_issued(const MdFeatureOperations *ops, const MdFeatureFrame *f) 
     return false;
 }
 
+static MdFeatureAdmission close_because(MdFeatureOperations *ops, const char *reason) {
+    ops->close_reason = reason;
+    return MD_FEATURE_CLOSE;
+}
+
 MdFeatureAdmission md_feature_admit(MdFeatureOperations *ops, const MdFeatureFrame *f,
     MdFeatureSender sender, uint32_t bound, uint32_t current, MdFeatureOperation **out) {
     *out = NULL;
     uint32_t bit = md_feature_grant(f->feature);
-    if (!envelope_valid(f) || !md_feature_direction(f, sender) || !(bound & bit)) return MD_FEATURE_CLOSE;
+    if (!envelope_valid(f)) return close_because(ops, "invalid feature envelope");
+    if (!md_feature_direction(f, sender)) return close_because(ops, "frame kind sent in the wrong direction");
+    if (!(bound & bit)) return close_because(ops, "feature not bound to this session");
     if (!(current & bit)) return MD_FEATURE_DROP;
     if (f->kind == MD_FEATURE_START) {
-        if (!remember_start(ops, f)) return MD_FEATURE_CLOSE;
+        if (!remember_start(ops, f)) return close_because(ops, "START reuses or lowers an operation ID");
         for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; i++) {
             MdFeatureOperation *op = &ops->active[i];
             if (op->id) continue;
@@ -279,7 +303,7 @@ MdFeatureAdmission md_feature_admit(MdFeatureOperations *ops, const MdFeatureFra
     for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; i++) {
         MdFeatureOperation *op = &ops->active[i];
         if (op->id != f->operation_id) continue;
-        if (op->feature != f->feature) return MD_FEATURE_CLOSE;
+        if (op->feature != f->feature) return close_because(ops, "operation ID used by another feature");
         if (f->kind == MD_FEATURE_CANCEL) {
             md_feature_retire(op);
             return MD_FEATURE_CANCELLED;
@@ -296,7 +320,7 @@ MdFeatureAdmission md_feature_admit(MdFeatureOperations *ops, const MdFeatureFra
         }
         return MD_FEATURE_DISPATCH;
     }
-    return was_issued(ops, f) ? MD_FEATURE_DROP : MD_FEATURE_CLOSE;
+    return was_issued(ops, f) ? MD_FEATURE_DROP : close_because(ops, "frame for an operation ID never started");
 }
 
 MdFeatureAdmission md_feature_receive(MdFeatureOperations *ops, const uint8_t *wire, size_t len,
@@ -304,10 +328,18 @@ MdFeatureAdmission md_feature_receive(MdFeatureOperations *ops, const uint8_t *w
     MdFeatureOperation **op, cJSON **json) {
     *json = NULL;
     *op = NULL;
-    if (!md_feature_decode(frame, wire, len)) return MD_FEATURE_CLOSE;
+    if (!md_feature_decode(frame, wire, len)) {
+        *frame = (MdFeatureFrame){0};
+        if (len >= MD_FEATURE_HEADER_SIZE) {
+            frame->feature = wire[1];
+            frame->kind = wire[2];
+            frame->operation_id = read_le(wire + 4, 8);
+        }
+        return close_because(ops, "undecodable feature frame");
+    }
     if (frame->kind <= MD_FEATURE_COMMAND) {
         *json = md_feature_parse_json(frame);
-        if (!*json) return MD_FEATURE_CLOSE;
+        if (!*json) return close_because(ops, "invalid JSON body");
     }
     return md_feature_admit(ops, frame, sender, bound, current, op);
 }

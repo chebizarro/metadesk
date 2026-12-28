@@ -691,8 +691,11 @@ static int test_feature_admission(void) {
     MdFeatureFrame f = {.feature = MD_WIRE_SHELL, .kind = MD_FEATURE_START,
         .operation_id = 5, .body = (const uint8_t *)"{}", .body_len = 2};
     REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_VIEWER, 0, bit, &op) == MD_FEATURE_CLOSE);
+    /* Each CLOSE verdict says why, so a dropped session can name it. */
+    REQUIRE(ops.close_reason && strstr(ops.close_reason, "not bound"));
     REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_VIEWER, bit, 0, &op) == MD_FEATURE_DROP);
     REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_HOST, bit, bit, &op) == MD_FEATURE_CLOSE);
+    REQUIRE(strstr(ops.close_reason, "wrong direction"));
     REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_VIEWER, bit, bit, &op) == MD_FEATURE_DISPATCH && op);
     MdFeatureOperation *active = op;
     REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_VIEWER, bit, bit, &op) == MD_FEATURE_CLOSE);
@@ -712,6 +715,17 @@ static int test_feature_admission(void) {
     REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_VIEWER, bit, bit, &op) == MD_FEATURE_DROP);
     f.operation_id = 4;
     REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_VIEWER, bit, bit, &op) == MD_FEATURE_CLOSE);
+    REQUIRE(strstr(ops.close_reason, "never started"));
+    REQUIRE(!strcmp(md_feature_wire_name(MD_WIRE_AUDIO_LIVE), "audio-live") &&
+            !strcmp(md_feature_kind_name(MD_FEATURE_STATE), "STATE") &&
+            !strcmp(md_feature_wire_name(MD_WIRE_FEATURE_END), "?") &&
+            !strcmp(md_feature_kind_name((MdFeatureKind)0), "?"));
+    uint8_t junk[MD_FEATURE_HEADER_SIZE] = {2, MD_WIRE_SHELL, MD_FEATURE_DATA};
+    MdFeatureFrame decoded;
+    cJSON *json = NULL;
+    REQUIRE(md_feature_receive(&ops, junk, sizeof(junk), MD_FEATURE_HOST, bit, bit, &decoded, &op, &json) ==
+            MD_FEATURE_CLOSE && strstr(ops.close_reason, "undecodable") &&
+            decoded.feature == MD_WIRE_SHELL && decoded.kind == MD_FEATURE_DATA && !json);
     f.operation_id = 5; f.feature = MD_WIRE_SCREENSHOT;
     REQUIRE(md_feature_admit(&ops, &f, MD_FEATURE_VIEWER, MD_FEATURE_ALL, MD_FEATURE_ALL, &op) == MD_FEATURE_CLOSE);
     md_feature_operations_clear(&ops);
@@ -1189,6 +1203,81 @@ static int test_acceptor_and_adopt(void) {
 #ifndef _WIN32
 #include <sys/wait.h>
 
+/* md-ky28: a session must never end silently. Each transport failure
+ * records the first reason, and both peers log it. */
+static int test_close_reasons(void) {
+    printf("  test_close_reasons... ");
+    int sv[2];
+    MdPacketHeader hdr;
+    uint8_t *in = NULL;
+    uint8_t out[64] = {1, 2, 3};
+
+    /* Peer end of stream, after a delivered packet. */
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    MdStream *a = md_stream_adopt(sv[0]), *b = md_stream_adopt(sv[1]);
+    REQUIRE(a && b && !md_stream_close_reason(a) && !md_stream_close_reason(NULL));
+    REQUIRE(md_stream_send(a, MD_PKT_UI_TREE, 1, out, sizeof(out)) == 0);
+    md_stream_destroy(a);
+    REQUIRE(md_stream_recv(b, &hdr, &in, 5000) == 0);
+    free(in);
+    in = NULL;
+    REQUIRE(md_stream_recv(b, &hdr, &in, 5000) < 0);
+    REQUIRE(md_stream_close_reason(b) && strstr(md_stream_close_reason(b), "peer closed the connection"));
+    md_stream_destroy(b);
+
+    /* An invalid header names its type and length. */
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    b = md_stream_adopt(sv[1]);
+    uint8_t bad[MD_PACKET_HEADER_SIZE] = {0xee, 0x42};
+    REQUIRE(write(sv[0], bad, sizeof(bad)) == (ssize_t)sizeof(bad));
+    REQUIRE(md_stream_recv(b, &hdr, &in, 5000) < 0);
+    REQUIRE(md_stream_close_reason(b) && strstr(md_stream_close_reason(b), "invalid packet header"));
+    close(sv[0]);
+    md_stream_destroy(b);
+
+    /* A reader that stops reading: the progress watchdog names the stall,
+     * the packet type and its size, never a bare disconnect. */
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    a = md_stream_adopt(sv[0]);
+    REQUIRE(md_stream_limit_send_backlog(a) == 0);
+    size_t big = 1024 * 1024;
+    uint8_t *payload = calloc(1, big);
+    REQUIRE(payload);
+    REQUIRE(md_stream_send_progress(a, MD_PKT_VIDEO_FRAME, 1, payload, (uint32_t)big) < 0);
+    free(payload);
+    const char *why = md_stream_close_reason(a);
+    REQUIRE(why && strstr(why, "send stalled") && strstr(why, "type 0x01") && strstr(why, "1048576 bytes"));
+    /* The first reason wins over later closes, explicit or not. */
+    md_stream_close_because(a, "later reason");
+    md_stream_close(a);
+    REQUIRE(md_stream_close_reason(a) == why && strstr(why, "send stalled"));
+    md_stream_destroy(a);
+    close(sv[1]);
+
+    /* An explicit application reason, and a bare close. */
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    a = md_stream_adopt(sv[0]);
+    b = md_stream_adopt(sv[1]);
+    md_stream_close_because(a, "viewer rejected host %s frame", "audio-live STATE");
+    REQUIRE(!md_stream_is_connected(a) &&
+            !strcmp(md_stream_close_reason(a), "viewer rejected host audio-live STATE frame"));
+    REQUIRE(md_stream_recv(b, &hdr, &in, 5000) < 0);
+    REQUIRE(strstr(md_stream_close_reason(b), "peer closed the connection"));
+    md_stream_destroy(a);
+    md_stream_destroy(b);
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    a = md_stream_adopt(sv[0]);
+    b = md_stream_adopt(sv[1]);
+    md_stream_close(a);
+    REQUIRE(!strcmp(md_stream_close_reason(a), "closed locally"));
+    REQUIRE(md_stream_recv(b, &hdr, &in, 5000) < 0);
+    REQUIRE(strstr(md_stream_close_reason(b), "peer closed"));
+    md_stream_destroy(a);
+    md_stream_destroy(b);
+    PASS();
+    return 0;
+}
+
 /* What a process that has NOT ignored SIGPIPE must survive (md-yqcl.8): the
  * library's TLS writes go to a peer that has gone. Returns only if no
  * signal killed it; the number says which step failed. */
@@ -1326,6 +1415,7 @@ int main(void) {
     failures += test_reject_without_handshake();
 #ifndef _WIN32
     failures += test_acceptor_and_adopt();
+    failures += test_close_reasons();
     failures += test_tls_handshake_sees_peer_close();
     failures += test_tls_writes_raise_no_sigpipe();
 #endif

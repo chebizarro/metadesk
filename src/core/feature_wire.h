@@ -39,6 +39,9 @@ typedef struct {
 } MdFeatureFrame;
 
 uint32_t md_feature_grant(MdWireFeature feature);
+/* Log names: "audio-live", "STATE"; "?" when out of range. */
+const char *md_feature_wire_name(MdWireFeature feature);
+const char *md_feature_kind_name(MdFeatureKind kind);
 bool md_feature_direction(const MdFeatureFrame *frame, MdFeatureSender sender);
 bool md_feature_is_file_data(const MdFeatureFrame *frame);
 /* Check envelope and kind-specific bounds, not JSON syntax. */
@@ -70,6 +73,8 @@ typedef struct {
     MdFeatureOperation active[MD_FEATURE_ACTIVE_MAX];
     MdFeatureIdRun *issued;
     size_t issued_count, issued_capacity;
+    /* Why the last MD_FEATURE_CLOSE verdict closed (static text). */
+    const char *close_reason;
 } MdFeatureOperations;
 
 typedef enum {

@@ -43,6 +43,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdarg.h>
 
 /* TLS via OpenSSL */
 #include <openssl/ssl.h>
@@ -108,6 +109,10 @@ struct MdStream {
     _Atomic uint64_t bytes_recv;
     _Atomic uint32_t packets_sent;
     _Atomic uint32_t packets_recv;
+
+    /* First close reason: 0 none, 1 being written, 2 published. */
+    atomic_int   reason_state;
+    char         reason[192];
 };
 
 struct MdStreamServer {
@@ -126,6 +131,33 @@ uint32_t md_stream_now_ms(void) {
 }
 
 /* ── Internal helpers ────────────────────────────────────────── */
+
+/* Record why the stream ends; only the first reason is kept. */
+static void stream_note_v(MdStream *s, const char *fmt, va_list ap) {
+    int expected = 0;
+    if (!atomic_compare_exchange_strong(&s->reason_state, &expected, 1)) return;
+    vsnprintf(s->reason, sizeof(s->reason), fmt, ap);
+    atomic_store_explicit(&s->reason_state, 2, memory_order_release);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 2, 3)))
+#endif
+static void stream_note(MdStream *s, const char *fmt, ...) {
+    /* A failure seen after another owner closed is that close's echo. */
+    if (!RLX_LOAD(s->connected)) return;
+    va_list ap;
+    va_start(ap, fmt);
+    stream_note_v(s, fmt, ap);
+    va_end(ap);
+}
+
+static void stream_note_errno(MdStream *s, const char *what, int err) {
+    if (err == ECANCELED) return; /* another owner closed the stream */
+    if (err == EPIPE || err == ECONNRESET || err == ECONNABORTED)
+        stream_note(s, "peer closed the connection (%s: %s)", what, strerror(err));
+    else stream_note(s, "%s failed: %s", what, err ? strerror(err) : "unknown error");
+}
 
 #ifdef _WIN32
 /* Local shutdown does not wake a pending WSAPoll on Windows. A private TCP
@@ -196,6 +228,17 @@ static int ssl_retry_wait(MdStream *s, int ssl_err, int timeout_ms) {
     } else if (ssl_err == SSL_ERROR_WANT_WRITE) {
         events = POLLOUT;
     } else {
+        /* This thread's queue still holds the failed call's error. */
+        unsigned long e = ERR_peek_error();
+        if (ssl_err == SSL_ERROR_SYSCALL) errno = errno ? errno : EPIPE;
+#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
+        else if (ERR_GET_REASON(e) == SSL_R_UNEXPECTED_EOF_WHILE_READING) errno = EPIPE;
+#endif
+        else {
+            const char *why = e ? ERR_reason_error_string(e) : NULL;
+            stream_note(s, "TLS error: %s", why ? why : "unknown");
+            errno = EPROTO;
+        }
         return -1;
     }
 
@@ -213,6 +256,7 @@ static int ssl_retry_wait(MdStream *s, int ssl_err, int timeout_ms) {
          * close_notify); the next SSL call reports the end. */
         if (!(revents & POLLNVAL) && (revents & events))
             return 0;
+        errno = EPIPE;
         return -1;
     }
 }
@@ -293,9 +337,12 @@ static int read_exact_progress(MdStream *s, uint8_t *buf, size_t n,
                     return -1;
                 continue;
             }
-            if (err == SSL_ERROR_ZERO_RETURN)
+            if (err == SSL_ERROR_ZERO_RETURN) {
+                stream_note(s, "peer closed the connection (TLS close_notify)");
                 return -1;  /* clean TLS close */
+            }
             int wr = ssl_retry_wait(s, err, wait_ms);
+            if (wr < 0) stream_note_errno(s, "receive", errno);
             if (wr != 0) return wr;
             continue;
         }
@@ -306,19 +353,25 @@ static int read_exact_progress(MdStream *s, uint8_t *buf, size_t n,
             if (pr == 0) return 1;   /* timeout */
             if (pr < 0) {
                 if (errno == EINTR) continue;
+                stream_note_errno(s, "receive", errno);
                 return -1;
             }
             /* A peer that wrote and then closed reports POLLIN with POLLHUP
              * (always so on a local stream pair): read what is queued and let
              * recv() report the end of stream after it. */
             if ((revents & (POLLERR | POLLNVAL)) ||
-                ((revents & POLLHUP) && !(revents & POLLIN)))
+                ((revents & POLLHUP) && !(revents & POLLIN))) {
+                stream_note(s, "peer closed the connection (socket %s)",
+                            revents & POLLHUP ? "hangup" : "error");
                 return -1;
+            }
         }
 
         ssize_t r = md_socket_recv(fd, buf + total, n - total, 0);
         if (r <= 0) {
             if (r < 0 && (errno == EINTR || errno == EWOULDBLOCK || errno == EAGAIN)) continue;
+            if (r == 0) stream_note(s, "peer closed the connection (end of stream)");
+            else stream_note_errno(s, "receive", errno);
             return -1;
         }
         total += (size_t)r;
@@ -358,7 +411,7 @@ static int write_exact(MdStream *s, const uint8_t *buf, size_t n,
     bool logged_stall = false;
 
     while (total < n) {
-        if (!RLX_LOAD(s->connected)) return -1;
+        if (!RLX_LOAD(s->connected)) { errno = ECANCELED; return -1; }
         int wait_ms;
         if (write_wait_ms(*deadline_ms, &wait_ms)) {
             MD_LOG_D("write deadline after %zu of %zu bytes", total, n);
@@ -371,8 +424,10 @@ static int write_exact(MdStream *s, const uint8_t *buf, size_t n,
             int w = ssl_io(s, true, (void *)(buf + total), n - total, &err,
                            progress_deadline ? deadline_ms : NULL);
             if (w <= 0) {
-                if (err == SSL_ERROR_ZERO_RETURN)
+                if (err == SSL_ERROR_ZERO_RETURN) {
+                    errno = EPIPE;
                     return -1;  /* clean TLS close */
+                }
                 if (err == SSL_ERROR_WANT_WRITE && !logged_stall) {
                     logged_stall = true;
                     MD_LOG_D("TLS write waiting (WANT_WRITE)");
@@ -449,6 +504,7 @@ static MdStream *stream_from_socket(MdSocket fd, SSL *ssl, bool tcp) {
     s->fd = fd;
     s->ssl = ssl;
     atomic_init(&s->connected, true);
+    atomic_init(&s->reason_state, 0);
     atomic_init(&s->ping_send_ms, 0);
 #ifdef _WIN32
     if (stream_wake_init(s) < 0) {
@@ -1165,6 +1221,15 @@ static int send_packet(MdStream *s, uint8_t type, uint32_t seq,
     if (type == MD_PKT_PING) RLX_STORE(s->ping_send_ms, hdr.timestamp_ms);
     if (write_exact(s, hdr_buf, sizeof(hdr_buf), &deadline_ms, progress_deadline) < 0 ||
         (payload_len && write_exact(s, payload, payload_len, &deadline_ms, progress_deadline) < 0)) {
+        int err = errno;
+        if (err == ETIMEDOUT)
+            stream_note(s, "send stalled: the peer read nothing for %u ms (packet type 0x%02x, %u bytes)",
+                        progress_deadline ? MD_STREAM_WRITE_STALL_MS : 0u, type, payload_len);
+        else {
+            char what[48];
+            snprintf(what, sizeof(what), "send of packet type 0x%02x", type);
+            stream_note_errno(s, what, err);
+        }
         md_stream_close(s);
         return -1;
     }
@@ -1235,6 +1300,7 @@ static bool liveness_due(MdStream *s, uint64_t now) {
     if (now < s->liveness->deadline_ns) return false;
     if (RLX_LOAD(s->connected)) {
         RLX_STORE(s->liveness->expired, true);
+        stream_note(s, "peer silent: no keepalive or packet for %u ms", (unsigned)MD_SESSION_SILENCE_MS);
         md_stream_close(s);
     }
     return true;
@@ -1333,12 +1399,15 @@ int md_stream_recv(MdStream *s, MdPacketHeader *hdr,
             (s->recv_header.type==MD_PKT_FEATURE && s->recv_header.payload_len>MD_FEATURE_PAYLOAD_MAX) ||
             ((s->recv_header.type==MD_PKT_SESSION_CONTROL || s->recv_header.type==MD_PKT_SESSION_STATE) &&
              s->recv_header.payload_len>MD_SESSION_JSON_MAX)) {
+            stream_note(s, "invalid packet header from peer (type 0x%02x, %u bytes)",
+                        s->recv_header.type, s->recv_header.payload_len);
             ret = -1;
             goto incomplete;
         }
         if (s->recv_header.payload_len > 0) {
             s->recv_payload = malloc(s->recv_header.payload_len);
             if (!s->recv_payload) {
+                stream_note(s, "out of memory receiving %u bytes", s->recv_header.payload_len);
                 ret = -1;
                 goto incomplete;
             }
@@ -1399,13 +1468,31 @@ static uint64_t stream_now_ms64(void) {
 void md_stream_close(MdStream *s) {
     /* The binding fields are immutable after handoff. Only the atomic
      * connected flag is shared with concurrent close and I/O owners. */
-    if (!s || !atomic_exchange(&s->connected, false)) return;
+    if (!s) return;
+    stream_note(s, "closed locally");
+    if (!atomic_exchange(&s->connected, false)) return;
 #ifdef _WIN32
     /* Never drain this byte: closure must also win a race with entering poll. */
     if (md_socket_send(s->wake_write, "", 1, 0) < 0 && errno != EWOULDBLOCK)
         MD_LOG_W("failed to signal stream closure: %s", strerror(errno));
 #endif
     if (s->fd >= 0) md_socket_shutdown(s->fd, SHUT_RDWR);
+}
+
+void md_stream_close_because(MdStream *s, const char *fmt, ...) {
+    if (!s) return;
+    if (RLX_LOAD(s->connected)) {
+        va_list ap;
+        va_start(ap, fmt);
+        stream_note_v(s, fmt, ap);
+        va_end(ap);
+    }
+    md_stream_close(s);
+}
+
+const char *md_stream_close_reason(const MdStream *s) {
+    return s && atomic_load_explicit(&((MdStream *)s)->reason_state, memory_order_acquire) == 2
+        ? s->reason : NULL;
 }
 
 bool md_stream_has_capability(const MdStream *s, uint32_t caps) {

@@ -1478,7 +1478,7 @@ static bool client_send_control(ClientCtx *ctx, uint8_t type, uint32_t caps,
         }
         if (q->count < q->capacity && len <= MD_STREAM_MAX_PAYLOAD - q->bytes) {
             uint8_t *copy = len ? malloc(len) : NULL;
-            if (len && !copy) { md_stream_close(w->stream); break; }
+            if (len && !copy) { md_stream_close_because(w->stream, "viewer out of memory queueing a packet"); break; }
             if (len) memcpy(copy, data, len);
             queued = md_send_queue_push(q, (MdSendPacket){
                 .type = type, .required_caps = caps, .data = copy, .len = len,
@@ -1557,7 +1557,8 @@ static void client_clipboard_retire(void *data, uint64_t id, MdWireFeature featu
         MdFeatureFrame f = {.kind = MD_FEATURE_CANCEL, .feature = feature, .operation_id = id};
         if (!client_clipboard_send(ctx, &f, MD_SEND_TERMINAL) && w->stream &&
             (ctx->granted_features & md_feature_grant(feature)) && (ctx->granted_caps & MD_CAP_CLIPBOARD))
-            md_stream_close(w->stream);
+            md_stream_close_because(w->stream, "viewer could not queue clipboard CANCEL (operation %llu)",
+                                    (unsigned long long)id);
     }
     pthread_mutex_lock(&w->mu);
     if (!cancel) md_feature_queue_cancel(&w->feature, id);
@@ -1827,7 +1828,9 @@ static void client_terminal_release(ClientCtx *ctx, uint64_t id, bool cancel) {
             /* Preserve any queued START ahead of the reserved CANCEL. */
             const MdFeatureFrame f = {.feature = MD_WIRE_SHELL, .kind = MD_FEATURE_CANCEL,
                 .operation_id = id};
-            if (!client_queue_feature(ctx, &f, MD_SEND_TERMINAL)) md_stream_close(w->stream);
+            if (!client_queue_feature(ctx, &f, MD_SEND_TERMINAL))
+                md_stream_close_because(w->stream, "viewer could not queue terminal CANCEL (operation %llu)",
+                                        (unsigned long long)id);
         }
         pthread_mutex_lock(&w->mu);
         if (!cancel) md_feature_queue_cancel(&w->feature, id);
@@ -1950,7 +1953,11 @@ static void client_handle_feature(ClientCtx *ctx, const MdPacketHeader *hdr, con
     cJSON *json;
     MdFeatureAdmission result = md_feature_receive(&ctx->feature_ops, payload, hdr->payload_len,
         MD_FEATURE_HOST, ctx->bound_features, ctx->granted_features, &frame, &op, &json);
-    if (result == MD_FEATURE_CLOSE) md_stream_close(ctx->stream);
+    if (result == MD_FEATURE_CLOSE)
+        md_stream_close_because(ctx->stream, "viewer rejected host %s %s frame (operation %llu): %s",
+                                md_feature_wire_name(frame.feature), md_feature_kind_name(frame.kind),
+                                (unsigned long long)frame.operation_id,
+                                ctx->feature_ops.close_reason ? ctx->feature_ops.close_reason : "protocol violation");
     else if (result != MD_FEATURE_DROP && client_clipboard_files_receive(ctx->clipboard_files,
         ctx->clipboard, &frame, result, json, md_monotonic_ns())) { /* owned by clipboard adapter */ }
 #ifdef MD_HAVE_VIEWER_TERMINAL
@@ -3281,6 +3288,8 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             if (stream) {
                 if (md_stream_silence_expired(stream))
                     fprintf(stderr, "client: host silent for %u ms; treating connection as lost\n", MD_SESSION_SILENCE_MS);
+                const char *why = md_stream_close_reason(stream);
+                fprintf(stderr, "client: session closed: %s\n", why ? why : "closed locally");
                 ctx.stream = NULL;
                 client_stop_writer(&ctx);
                 md_stream_destroy(stream);
@@ -3339,13 +3348,16 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
 
         /* The bind worker handed off write ownership before this point. */
         if (!ctx.writer.stream && !client_start_writer(&ctx, stream)) {
-            md_stream_close(stream);
+            md_stream_close_because(stream, "viewer could not start its writer");
             continue;
         }
         ctx.stream = stream;
         if (!ctx.clipboard && (ctx.granted_caps&MD_CAP_CLIPBOARD)) {
             ctx.clipboard=md_clipboard_create(ctx.granted_caps,ctx.clipboard_directions);
-            if (!ctx.clipboard) { fprintf(stderr,"client: %s\n",md_clipboard_unavailable_reason()); md_stream_close(stream); }
+            if (!ctx.clipboard) {
+                fprintf(stderr,"client: %s\n",md_clipboard_unavailable_reason());
+                md_stream_close_because(stream, "viewer clipboard unavailable");
+            }
         }
         if (ctx.clipboard && !ctx.clipboard_files) {
             ClientClipboardWire wire = {&ctx, client_clipboard_start, client_clipboard_send, client_clipboard_retire};
@@ -3405,7 +3417,10 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
         /* Handle packet by type */
         switch (hdr.type) {
         case MD_PKT_VIDEO_FRAME: {
-            if (ctx.live_grants && !(ctx.granted_caps & MD_CAP_VIDEO)) { md_stream_close(stream); break; }
+            if (ctx.live_grants && !(ctx.granted_caps & MD_CAP_VIDEO)) {
+                md_stream_close_because(stream, "viewer got video after the video grant was removed");
+                break;
+            }
             video_packets++;
 
             /* Forward input queued while the current frame is on screen
@@ -3448,7 +3463,10 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             break;
 
         case MD_PKT_UI_TREE:
-            if (ctx.live_grants && !(ctx.granted_caps & MD_CAP_AGENT)) { md_stream_close(stream); break; }
+            if (ctx.live_grants && !(ctx.granted_caps & MD_CAP_AGENT)) {
+                md_stream_close_because(stream, "viewer got a UI tree after the agent grant was removed");
+                break;
+            }
             /* Full UI tree snapshot from host agent.
              * Store the JSON for agent interaction / overlay display. */
             if (payload && hdr.payload_len > 0) {
@@ -3468,7 +3486,10 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             break;
 
         case MD_PKT_UI_TREE_DELTA:
-            if (ctx.live_grants && !(ctx.granted_caps & MD_CAP_AGENT)) { md_stream_close(stream); break; }
+            if (ctx.live_grants && !(ctx.granted_caps & MD_CAP_AGENT)) {
+                md_stream_close_because(stream, "viewer got a UI tree after the agent grant was removed");
+                break;
+            }
             /* Incremental UI tree delta from host agent.
              * Parse delta JSON and patch ui_tree_json in-place. */
             if (payload && hdr.payload_len > 0 && ctx.ui_tree_json) {
@@ -3501,7 +3522,8 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
 
         case MD_PKT_CLIPBOARD:
             if (!(ctx.granted_caps&MD_CAP_CLIPBOARD) || md_clipboard_receive(ctx.clipboard,payload,hdr.payload_len)) {
-                fprintf(stderr,"client: clipboard update rejected (grant, direction, size, UTF-8 or platform error)\n"); md_stream_close(stream);
+                fprintf(stderr,"client: clipboard update rejected (grant, direction, size, UTF-8 or platform error)\n");
+                md_stream_close_because(stream, "viewer rejected host clipboard update");
             } else fprintf(stderr,"client: clipboard received (%u bytes)\n",hdr.payload_len);
             break;
         case MD_PKT_FEATURE:
@@ -3509,7 +3531,10 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             break;
         case MD_PKT_SESSION_STATE: {
             if (hdr.payload_len > MD_SESSION_JSON_MAX || !hdr.payload_len ||
-                memchr(payload, 0, hdr.payload_len)) { md_stream_close(stream); break; }
+                memchr(payload, 0, hdr.payload_len)) {
+                md_stream_close_because(stream, "viewer rejected malformed host session state");
+                break;
+            }
             char json[MD_SESSION_JSON_MAX + 1];
             memcpy(json, payload, hdr.payload_len); json[hdr.payload_len] = 0;
             cJSON *root = md_session_json_strings_safe(json) ? cJSON_ParseWithOpts(json, NULL, true) : NULL;
@@ -3522,14 +3547,14 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
                 MdSessionGrantResult result = md_session_grants_receive(root, ctx.live_grants,
                     session.session_id, &grants);
                 cJSON_Delete(root);
-                if (result == MD_GRANTS_INVALID) md_stream_close(stream);
+                if (result == MD_GRANTS_INVALID) md_stream_close_because(stream, "viewer rejected invalid host grants");
                 else if (result == MD_GRANTS_REVOKED) {
                     ctx.recovery.end_reason = MD_CLIENT_END_REVOKED;
                     ctx.recovery.retrying = false;
                     fprintf(stderr, "client: session ended: revoked by host\n");
                     ctx.granted_caps = 0;
                     g_running = 0;
-                    md_stream_close(stream);
+                    md_stream_close_because(stream, "host revoked the session");
                 } else {
                     ctx.grant_revision = grants.revision;
                     ctx.granted_caps = grants.granted;
@@ -3578,7 +3603,8 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             }
             if (cJSON_IsString(type) && !strcmp(type->valuestring,"outputs")) {
                 bool present;
-                if (md_session_outputs_read(root,&ctx.outputs,&present) || !present) md_stream_close(stream);
+                if (md_session_outputs_read(root,&ctx.outputs,&present) || !present)
+                    md_stream_close_because(stream, "viewer rejected invalid host outputs");
                 else {
                     cJSON *error=cJSON_GetObjectItemCaseSensitive(root,"error");
                     snprintf(ctx.control_error,sizeof(ctx.control_error),"%s",cJSON_IsString(error) ? error->valuestring : "");
@@ -3590,7 +3616,8 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             }
             bool present; MdQuality applied;
             if (!cJSON_IsString(type) || strcmp(type->valuestring,"quality") ||
-                md_quality_read(root, &applied, &present) || !present) md_stream_close(stream);
+                md_quality_read(root, &applied, &present) || !present)
+                md_stream_close_because(stream, "viewer rejected invalid host session state");
             else {
                 cJSON *error=cJSON_GetObjectItemCaseSensitive(root,"error");
                 snprintf(ctx.control_error,sizeof(ctx.control_error),"%s",cJSON_IsString(error) ? error->valuestring : "");
