@@ -53,7 +53,7 @@ The host reads JSON-RPC 2.0 messages from stdin and writes responses to stdout, 
 
 ## Available Tools
 
-All tools are prefixed with `metadesk_`. Read tools take a fresh accessibility snapshot; actions target accessibility node IDs.
+All tools are prefixed with `metadesk_`. Read tools query the accessibility tree; actions target accessibility node IDs.
 
 The action tools below exist only when the host has input: they are absent under
 `--no-input` or with no input backend. Over authenticated MCP HTTP they also
@@ -70,17 +70,17 @@ need the caller's `input` grant. A host-allowlist principal granted only
 | `metadesk_key_combo` | Press a key combination | `keys` (array) |
 | `metadesk_scroll` | Scroll at an element | `target_id`, optional `dx`/`dy` |
 | `metadesk_focus` | Focus an element | `target_id` |
-| `metadesk_set_value` | Set a value directly | `target_id`, `text` |
+| `metadesk_set_value` | Replace the text in the focused element | `target_id`, `text` |
 
 ### Accessibility read tools
 
 | Tool | Arguments | Result (inside text content) |
 |------|-----------|------------------------------|
-| `metadesk_find` | optional `role`, `label_contains`, `state`, `limit` (default 50), `format` | Flat matching nodes: compact lines or a JSON array of node details |
-| `metadesk_subtree` | required `id`; optional `depth` (default 2), `format` | Subtree: compact text or a JSON node object with children |
+| `metadesk_find` | optional `role`, `label_contains`, `state`, `limit` (default 50), `format`, `scope` | Flat matching nodes: compact lines or a JSON array of node details |
+| `metadesk_subtree` | required `id`; optional `depth` (default 2), `format`, `scope` | Subtree: compact text or a JSON node object with children |
 | `metadesk_node` | required `id` | JSON detail: `id`, `role`, `label`, `state` array, `bounds`, `child_count` |
 | `metadesk_focused` | none | JSON `{node, window}`: first focused node and nearest frame/window/dialog/alert ancestor (or null window) |
-| `metadesk_windows` | none | JSON array of top-level frames/windows and modal dialogs/alerts: `id`, `role`, `label`, `bounds` |
+| `metadesk_windows` | optional `scope` | JSON array of top-level frames/windows and modal dialogs/alerts: `id`, `role`, `label`, `bounds` |
 
 `role` and `state` use case-insensitive exact matches; `label_contains` is a
 case-insensitive substring. Filters combine with AND; matches follow tree order.
@@ -89,6 +89,14 @@ counting child edges from the selected root (0 returns only that node). An empty
 `label_contains` is equivalent to omitting the filter, including unlabelled nodes.
 Top-level windows may be nested under desktop/application containers; nested
 ordinary windows are excluded, but dialogs and alerts are included even when nested.
+
+On macOS, `find`, `windows`, and `subtree` with `id="desktop"` default to
+`scope="frontmost"`: they only inspect the current frontmost app. Use
+`scope="all"` to include background GUI apps and windows (for example, when
+looking for a window in another app). This can still take tens of seconds for
+`find` or `windows` on a busy desktop. Desktop subtrees walk only to the
+requested depth. A subtree by a non-desktop ID, `node`, `focused`, the
+`metadesk://ui-tree` resource, and other platforms are unaffected by this scope.
 
 ### Role vocabulary
 
@@ -187,9 +195,16 @@ Subscribe to get notified when the UI tree changes:
 Each action tool returns one text item holding a compact JSON report of a few
 hundred bytes. An action never walks the desktop: it locates the target from
 the last read (or a bounded search of the target's application) and reports
-only the target. Read tools still walk, so `metadesk_find` and
-`metadesk_windows` can take tens of seconds on a busy desktop; an action takes
-about 100–200 ms plus the settle delay.
+only a small target neighbourhood. On macOS, focus the target before calling
+`type` or `set_value`. The host checks the requested target holds AX focus before
+posting keys, then reads its AXValue back. A matching **change** confirms a
+replacement (`set_value`, including clearing with an empty string) or insertion
+at the previous selection (`type`). An unchanged value, masked or unavailable
+value, or unexpected transformation by the app does not confirm delivery.
+An arbitrary `key_combo` has no declared effect to verify and always reports
+unconfirmed on macOS when posted. A reported focused node is not evidence of
+shortcut delivery. Inspect the UI before retrying any unconfirmed action: the
+app may still have handled it.
 
 ```json
 {"outcome":"ok","action":"click","target_id":"ax812:6f2a1c40","method":"AXSelected",
@@ -201,13 +216,13 @@ about 100–200 ms plus the settle delay.
 
 | Field | Meaning |
 |-------|---------|
-| `outcome` | `ok`; `refused` (nothing was sent, `reason` says why); or `failed` (the target was accepted but injection failed) |
+| `outcome` | `ok`; `refused` (nothing was sent, `reason` says why); or `failed` (the target was accepted but injection failed); or `unconfirmed` (macOS keyboard delivery could not be verified; MCP sets `isError: true`, but keys may have reached the app) |
 | `action`, `target_id` | The action and target as requested |
 | `method` | How the action was carried out (table below); absent when refused before any method ran |
-| `confirmed` | `false` when the platform accepted the action without confirming it (a macOS `AXPress` that returns "cannot complete", which many apps do while still handling it). It is never retried with another method |
+| `confirmed` | `false` when a macOS keyboard action cannot be verified, or when a native `AXPress`/`AXPick` returns "cannot complete". The host does not automatically retry |
 | `guarantee` | `occlusion-unverified` for Linux Wayland click-by-ID, which cannot tell whether another window covers the control |
-| `note` / `reason` | On success, why a fallback ran; on refusal or failure, why |
-| `target` | The target node: `id`, `role`, `label`, `value`, `state`, `bounds`, up to 24 direct children, and `child_count` with `children_truncated` when there are more. `observed` is `after` when read after the action, or `before` when it could no longer be read (a closed menu item, a removed row) |
+| `note` / `reason` | On success, why a fallback ran; on refusal, failure, or unconfirmed keyboard delivery, why |
+| `target` | The target node: `id`, `role`, `label`, `state`, `bounds`, up to 24 direct children, and `child_count` with `children_truncated` when there are more. `observed` is `after` when read after the action, or `before` when it could no longer be read (a closed menu item, a removed row) |
 | `focused` | For actions without a target (`key_combo`), the node holding focus afterwards, where the backend can report it |
 | `elapsed_ms` | Time taken by the host, including the settle delay |
 
@@ -404,6 +419,10 @@ Tool-level errors return `"isError": true` in the result:
 ```json
 ← {"jsonrpc":"2.0","id":9,"result":{"content":[{"type":"text","text":"Error: missing target_id"}],"isError":true}}
 ```
+
+For action tools, check the report's outcome even when the tool returns an
+error. In particular, an unconfirmed keyboard action may already have changed
+the UI; read the UI before deciding whether to retry.
 
 ## Architecture
 

@@ -1111,6 +1111,93 @@ static cJSON *query_json(MdMcpServer *server, const char *name, const char *args
     return value;
 }
 
+static MdA11yNode *query_scoped_desktop(MdA11yCtx *ctx, bool all_apps, int depth)
+{
+    (void)ctx;
+    MdA11yNode *root = query_node("desktop", "desktop", "Desktop",
+                                 depth == 0 ? 0 : all_apps ? 2 : 1);
+    for (int i = 0; i < root->child_count; i++) {
+        MdA11yNode *app = root->children[i] =
+            query_node(i ? "back" : "front", "application", "App", depth == 1 ? 0 : 1);
+        if (app->child_count)
+            app->children[0] = query_node(i ? "backwin" : "frontwin", "window",
+                                          i ? "Background" : "Frontmost", 0);
+    }
+    return root;
+}
+
+static int query_all_desktop(MdA11yCtx *ctx, MdA11yNode **out)
+{
+    QueryFixture *fixture = ctx->backend_data;
+    fixture->walks++;
+    *out = query_scoped_desktop(ctx, true, -1);
+    return 0;
+}
+
+static void test_a11y_desktop_scope(void)
+{
+    QueryFixture fixture = {0};
+    static const MdA11yBackend backend = {
+        .get_tree = query_all_desktop, .query_desktop = query_scoped_desktop,
+    };
+    MdA11yCtx a11y = { .vtable = &backend, .backend_data = &fixture };
+    MdA11ySnapshot *snapshot = md_a11y_snapshot_create(&a11y);
+    MdMcpToolCtx ctx = { .snapshot = snapshot };
+    MdMcpServer *server = make_server();
+    MD_CHECK(md_mcp_register_tools(server, &ctx) == 0);
+    do_init(server);
+
+    cJSON *value = query_json(server, "metadesk_windows", "{}");
+    MD_CHECK(cJSON_GetArraySize(value) == 1 && fixture.walks == 0);
+    cJSON_Delete(value);
+    value = query_json(server, "metadesk_windows", "{\"scope\":\"all\"}");
+    MD_CHECK(cJSON_GetArraySize(value) == 2);
+    cJSON_Delete(value);
+    value = query_json(server, "metadesk_find", "{\"role\":\"window\",\"format\":\"json\"}");
+    MD_CHECK(cJSON_GetArraySize(value) == 1);
+    cJSON_Delete(value);
+    value = query_json(server, "metadesk_find",
+                       "{\"role\":\"window\",\"scope\":\"all\",\"format\":\"json\"}");
+    MD_CHECK(cJSON_GetArraySize(value) == 2);
+    cJSON_Delete(value);
+    value = query_json(server, "metadesk_subtree",
+                       "{\"id\":\"desktop\",\"depth\":1,\"scope\":\"all\",\"format\":\"json\"}");
+    const cJSON *apps = cJSON_GetObjectItemCaseSensitive(value, "children");
+    MD_CHECK(cJSON_GetArraySize(apps) == 2);
+    cJSON_Delete(value);
+    cJSON_Delete(query_call(server, "metadesk_windows", "{\"scope\":\"bogus\"}", true));
+    MD_CHECK(fixture.walks == 1); /* all find/windows reuse the full snapshot */
+
+    value = query_json(server, "metadesk_subtree", "{\"id\":\"backwin\",\"format\":\"json\"}");
+    MD_CHECK(cJSON_IsObject(value) && fixture.walks == 1);
+    cJSON_Delete(value);
+
+    md_mcp_server_destroy(server);
+    md_mcp_tools_cleanup(&ctx);
+    md_a11y_snapshot_destroy(snapshot);
+}
+
+static cJSON *query_shortcut_report(MdMcpServer *server)
+{
+#ifdef __APPLE__
+    const bool unconfirmed = true;
+#else
+    const bool unconfirmed = false;
+#endif
+    cJSON *content = query_call(server, "metadesk_key_combo",
+                                "{\"keys\":[\"ctrl\",\"s\"]}", unconfirmed);
+    cJSON *report = cJSON_Parse(query_text(content));
+    MD_CHECK(cJSON_IsObject(report));
+    const char *outcome = cJSON_GetStringValue(cJSON_GetObjectItem(report, "outcome"));
+    MD_CHECK(outcome && !strcmp(outcome, unconfirmed ? "unconfirmed" : "ok"));
+    if (unconfirmed) {
+        MD_CHECK(cJSON_IsFalse(cJSON_GetObjectItem(report, "confirmed")));
+        MD_CHECK(cJSON_IsString(cJSON_GetObjectItem(report, "reason")));
+    }
+    cJSON_Delete(content);
+    return report;
+}
+
 static void test_a11y_read_tools(void)
 {
     QueryFixture fixture = {0};
@@ -1423,10 +1510,9 @@ static void test_resource_tree_formats(void)
         for (int k = 0; k < 2; k++) {
             fixture.no_focus = k == 1;   /* the UI changes between actions */
             int keys_before = input_key_calls;
-            cJSON *report = query_json(server, "metadesk_key_combo", "{\"keys\":[\"ctrl\",\"s\"]}");
+            cJSON *report = query_shortcut_report(server);
             MD_CHECK(input_key_calls == keys_before + 4);
             MD_CHECK(cJSON_IsObject(report) && !cJSON_GetObjectItem(report, "root"));
-            MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(report, "outcome")), "ok"));
             MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(report, "method")), "key-events"));
             cJSON_Delete(report);
         }
@@ -1567,7 +1653,12 @@ static void test_caller_caps_gate_tools(void)
     MD_CHECK(!err && strstr(text, "LBL[label]"));
     free(text);
     text = call_as(server, "metadesk_key_combo", actions[0].args, agent_input, &err);
-    MD_CHECK(!err && input_key_calls == keys_before + 4);
+#ifdef __APPLE__
+    MD_CHECK(err && strstr(text, "unconfirmed"));
+#else
+    MD_CHECK(!err);
+#endif
+    MD_CHECK(input_key_calls == keys_before + 4);
     free(text);
     /* The very next request applies a narrower grant (no cached state). */
     text = call_as(server, "metadesk_key_combo", actions[0].args, agent, &err);
@@ -1677,7 +1768,7 @@ static void test_shared_a11y_snapshot(void)
     cJSON_Delete(content);
     MD_CHECK(fixture.walks == 2);
 
-    value = query_json(server, "metadesk_key_combo", "{\"keys\":[\"ctrl\",\"s\"]}");
+    value = query_shortcut_report(server);
     cJSON_Delete(value);
     int walks = fixture.walks; /* action pipeline has its own direct walks */
     value = query_json(server, "metadesk_node", "{\"id\":\"save\"}");
@@ -3024,6 +3115,7 @@ int main(int argc, char **argv)
 #endif
     if (argc == 2 && strcmp(argv[1], "--a11y-queries") == 0) {
         test_a11y_read_tools();
+        test_a11y_desktop_scope();
         test_a11y_modal_and_label_queries();
         test_shared_a11y_snapshot();
         test_snapshot_invalidation_and_time();

@@ -61,6 +61,7 @@ typedef struct {
     char         reason[256]; /* refusal or failure reason, or a fallback note */
     bool         refused;     /* nothing was done */
     bool         unconfirmed; /* the application did not acknowledge in time */
+    bool         keyboard_unconfirmed; /* posting keys is not proof of delivery */
     bool         occlusion_unverified;
     MdA11yNode  *before;      /* owned: the target as resolved before acting */
 } AgentRun;
@@ -360,6 +361,15 @@ static int agent_execute_locked(MdAgent *agent,
     bool semantic = has_target && is_pointer_action(action.type) && !atspi_click &&
                     agent->a11y && agent->a11y->vtable && agent->a11y->vtable->act;
 
+    const MdA11yBackend *backend = agent->a11y ? agent->a11y->vtable : NULL;
+    bool verify_keys = backend && backend->prepare_text_edit && backend->finish_text_edit;
+#ifdef __APPLE__
+    /* Without AX there is no delivery observation, even if input is ready. */
+    verify_keys = true;
+#endif
+    bool text_edit = verify_keys &&
+        (action.type == MD_ACTION_TYPE || action.type == MD_ACTION_SET_VALUE);
+    void *edit = NULL;
     if (semantic) {
         ret = agent_act_semantic_locked(agent, &action, run);
         md_action_cleanup(&action);
@@ -390,6 +400,14 @@ static int agent_execute_locked(MdAgent *agent,
             md_action_cleanup(&action);
             return -1;
         }
+        if (text_edit && backend && backend->prepare_text_edit && backend->finish_text_edit &&
+            !backend->prepare_text_edit(agent->a11y, action.target_id, action.text,
+                                        action.type == MD_ACTION_SET_VALUE, &edit)) {
+            if (agent->input_mu) pthread_mutex_unlock(agent->input_mu);
+            run_refuse(run, "the requested target could not be verified as holding keyboard focus");
+            md_action_cleanup(&action);
+            return -1;
+        }
         run->method = input_method(run->type);
 #ifdef __linux__
         if (wayland_click) {
@@ -405,6 +423,7 @@ static int agent_execute_locked(MdAgent *agent,
         if (agent->input_mu) pthread_mutex_unlock(agent->input_mu);
         md_action_cleanup(&action);
         if (ret < 0) {
+            if (edit) backend->finish_text_edit(edit, false);
             if (atspi_click) {
                 run->refused = true;
                 snprintf(run->reason, sizeof(run->reason),
@@ -423,6 +442,18 @@ static int agent_execute_locked(MdAgent *agent,
     /* The Wayland action already observed target-app changes, or reached
      * its bounded no-change deadline. Do not sleep again before sampling. */
     if (!wayland_click) sleep_ms(agent->settle_ms);
+
+    const char *unconfirmed = NULL;
+    if (text_edit) {
+        unconfirmed = backend && backend->prepare_text_edit && backend->finish_text_edit
+            ? backend->finish_text_edit(edit, true) : "no AX text readback available";
+    } else if (verify_keys && run->type == MD_ACTION_KEY_COMBO) {
+        unconfirmed = "key events were posted but the shortcut has no verifiable result";
+    }
+    if (unconfirmed) {
+        run->keyboard_unconfirmed = true;
+        snprintf(run->reason, sizeof(run->reason), "%s", unconfirmed);
+    }
 
     /* Invalidate cached tree (UI changed) */
     if (agent->cached_tree) {
@@ -543,14 +574,16 @@ static cJSON *compact_node_json(const MdA11yNode *node) {
 static char *agent_act_report_locked(MdAgent *agent, const AgentRun *run, int rc, int64_t start_ms) {
     cJSON *doc = cJSON_CreateObject();
     if (!doc) return NULL;
-    cJSON_AddStringToObject(doc, "outcome", rc == 0 ? "ok" : run->refused ? "refused" : "failed");
+    cJSON_AddStringToObject(doc, "outcome", run->keyboard_unconfirmed ? "unconfirmed" :
+                            rc == 0 ? "ok" : run->refused ? "refused" : "failed");
     cJSON_AddStringToObject(doc, "action", md_action_type_str(run->type));
     if (run->target_id[0]) cJSON_AddStringToObject(doc, "target_id", run->target_id);
     if (run->method) cJSON_AddStringToObject(doc, "method", run->method);
-    if (rc == 0 && run->unconfirmed) cJSON_AddFalseToObject(doc, "confirmed");
+    if (rc == 0 && (run->unconfirmed || run->keyboard_unconfirmed))
+        cJSON_AddFalseToObject(doc, "confirmed");
     if (rc == 0 && run->occlusion_unverified)
         cJSON_AddStringToObject(doc, "guarantee", MD_AGENT_OCCLUSION_UNVERIFIED);
-    if (run->reason[0]) cJSON_AddStringToObject(doc, rc == 0 ? "note" : "reason", run->reason);
+    if (run->reason[0]) cJSON_AddStringToObject(doc, rc == 0 && !run->keyboard_unconfirmed ? "note" : "reason", run->reason);
 
     /* The target as it is now, read from the element itself when the
      * backend can; otherwise as resolved just before the action. */
@@ -589,7 +622,7 @@ char *md_agent_act(MdAgent *agent, const uint8_t *payload, uint32_t payload_len,
     char *out = agent_act_report_locked(agent, &run, rc, start);
     pthread_mutex_unlock(&agent->mu);
     md_a11y_node_free(run.before);
-    if (ok) *ok = rc == 0;
+    if (ok) *ok = rc == 0 && !run.keyboard_unconfirmed;
     return out;
 }
 

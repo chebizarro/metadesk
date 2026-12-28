@@ -47,6 +47,15 @@ const MdA11yNode *md_a11y_snapshot_acquire(MdA11ySnapshot *snapshot)
     return snapshot->root;
 }
 
+bool md_a11y_snapshot_query(MdA11ySnapshot *snapshot, bool all_apps, int depth,
+                            MdA11yNode **root)
+{
+    if (!snapshot || !snapshot->a11y->vtable || !snapshot->a11y->vtable->query_desktop)
+        return false;
+    *root = snapshot->a11y->vtable->query_desktop(snapshot->a11y, all_apps, depth);
+    return true;
+}
+
 void md_a11y_snapshot_release(MdA11ySnapshot *snapshot)
 {
     if (snapshot) pthread_mutex_unlock(&snapshot->mu);

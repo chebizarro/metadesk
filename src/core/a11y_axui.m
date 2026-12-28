@@ -84,6 +84,7 @@ typedef struct {
     /* id (CFString) → AXUIElementRef, rebuilt by every full walk. */
     pthread_mutex_t    registry_lock;
     CFMutableDictionaryRef registry;
+    CFMutableDictionaryRef query_registry; /* last scoped/depth-limited walk */
     /* Observers, the event thread and app tracking. */
     pthread_mutex_t    lock;
     AXObserverRecord  *observers;
@@ -640,6 +641,8 @@ static AXUIElementRef axui_copy_element(AXUIState *st, const char *id) {
     CFStringRef key = CFStringCreateWithCString(NULL, id, kCFStringEncodingUTF8);
     pthread_mutex_lock(&st->registry_lock);
     const void *value = st->registry && key ? CFDictionaryGetValue(st->registry, key) : NULL;
+    if (!value && st->query_registry && key)
+        value = CFDictionaryGetValue(st->query_registry, key);
     if (value) elem = (AXUIElementRef)CFRetain(value);
     pthread_mutex_unlock(&st->registry_lock);
     if (elem && !axui_element_alive(elem)) {
@@ -672,27 +675,118 @@ static MdA11yNode *axui_resolve(MdA11yCtx *ctx, const char *id, int depth) {
     }
 }
 
+static AXUIElementRef axui_copy_focused_element(void) {
+    AXUIElementRef desktop = AXUIElementCreateSystemWide();
+    if (!desktop) return NULL;
+    AXUIElementRef focused = axui_copy_element_attr(desktop, kAXFocusedUIElementAttribute);
+    if (!focused) {
+        AXUIElementRef app = axui_copy_element_attr(desktop, kAXFocusedApplicationAttribute);
+        if (app) {
+            focused = axui_copy_element_attr(app, kAXFocusedUIElementAttribute);
+            CFRelease(app);
+        }
+    }
+    CFRelease(desktop);
+    return focused;
+}
+
 static MdA11yNode *axui_focused(MdA11yCtx *ctx) {
     AXUIState *st = ctx ? ctx->backend_data : NULL;
     if (!st || !st->connected || !md_macos_accessibility_allowed()) return NULL;
     @autoreleasepool {
-        AXUIElementRef desktop = AXUIElementCreateSystemWide();
-        if (!desktop) return NULL;
-        AXUIElementRef focused = axui_copy_element_attr(desktop, kAXFocusedUIElementAttribute);
-        if (!focused) {
-            AXUIElementRef app = axui_copy_element_attr(desktop, kAXFocusedApplicationAttribute);
-            if (app) {
-                focused = axui_copy_element_attr(app, kAXFocusedUIElementAttribute);
-                CFRelease(app);
-            }
-        }
-        CFRelease(desktop);
+        AXUIElementRef focused = axui_copy_focused_element();
         if (!focused) return NULL;
         WalkLimits lim = { 1, MD_AX_RESOLVE_MAX_CHILDREN, NULL };
         MdA11yNode *node = walk_element(st, focused, 0, &lim);
         CFRelease(focused);
         return node;
     }
+}
+
+typedef struct {
+    AXUIElementRef target;
+    CFStringRef expected;
+} AxTextEdit;
+
+static bool axui_prepare_text_edit(MdA11yCtx *ctx, const char *id, const char *text,
+                                   bool replace, void **out) {
+    *out = NULL;
+    if (!ctx->backend_data || !md_macos_accessibility_allowed()) return false;
+    AXUIElementRef focused = axui_copy_focused_element();
+    if (!focused) return false;
+    if (!axui_id_matches(focused, id)) {
+        CFRelease(focused);
+        return false;
+    }
+
+    CFTypeRef subrole = axui_copy_attr(focused, kAXSubroleAttribute);
+    bool secure = subrole && CFEqual(subrole, kAXSecureTextFieldSubrole);
+    if (subrole) CFRelease(subrole);
+    CFTypeRef before = secure ? NULL : axui_copy_attr(focused, kAXValueAttribute);
+    CFStringRef request = CFStringCreateWithCString(NULL, text, kCFStringEncodingUTF8);
+    CFMutableStringRef expected = NULL;
+    if (request && before && CFGetTypeID(before) == CFStringGetTypeID()) {
+        CFIndex len = CFStringGetLength((CFStringRef)before);
+        CFRange range = CFRangeMake(0, len);
+        bool known = replace;
+        if (!replace) {
+            /* AX selection offsets and CFString indices are both UTF-16. */
+            CFTypeRef selection = axui_copy_attr(focused, kAXSelectedTextRangeAttribute);
+            known = selection && CFGetTypeID(selection) == AXValueGetTypeID() &&
+                    AXValueGetValue((AXValueRef)selection, kAXValueCFRangeType, &range) &&
+                    range.location >= 0 && range.location <= len &&
+                    range.length >= 0 && range.length <= len - range.location;
+            if (selection) CFRelease(selection);
+        }
+        if (known) {
+            expected = CFStringCreateMutableCopy(NULL, 0, (CFStringRef)before);
+            if (expected) CFStringReplace(expected, range, request);
+        }
+        /* A value that already matched proves nothing about delivery. */
+        if (expected && !CFEqual(expected, before)) {
+            AxTextEdit *edit = malloc(sizeof(*edit));
+            if (edit) {
+                *edit = (AxTextEdit){ focused, expected };
+                *out = edit;
+            }
+        }
+    }
+    if (request) CFRelease(request);
+    if (before) CFRelease(before);
+
+    /* Sampling itself takes IPC; narrow the race between the focus check
+     * and posting global keys. AX and CGEvent are not an atomic operation. */
+    AXUIElementRef current = axui_copy_focused_element();
+    bool still_focused = current && CFEqual(current, focused);
+    if (current) CFRelease(current);
+    if (!*out) {
+        if (expected) CFRelease(expected);
+        CFRelease(focused);
+    } else if (!still_focused) {
+        free(*out);
+        *out = NULL;
+        CFRelease(expected);
+        CFRelease(focused);
+    }
+    return still_focused;
+}
+
+static const char *axui_finish_text_edit(void *data, bool check) {
+    AxTextEdit *edit = data;
+    if (!edit) return "no observable AX text change to verify";
+    const char *reason = NULL;
+    if (check) {
+        CFTypeRef after = axui_copy_attr(edit->target, kAXValueAttribute);
+        if (!after || CFGetTypeID(after) != CFStringGetTypeID())
+            reason = "target AXValue could not be read back";
+        else if (!CFEqual(after, edit->expected))
+            reason = "target AXValue did not reflect the requested edit";
+        if (after) CFRelease(after);
+    }
+    CFRelease(edit->target);
+    CFRelease(edit->expected);
+    free(edit);
+    return reason;
 }
 
 static const char *axui_ax_error_name(AXError err) {
@@ -1575,7 +1669,8 @@ static int axui_init(MdA11yCtx *ctx) {
     return 0;
 }
 
-static int axui_get_tree_unlocked(MdA11yCtx *ctx, MdA11yNode **out_root) {
+static int axui_get_tree_unlocked(MdA11yCtx *ctx, MdA11yNode **out_root,
+                                  bool all_apps, int max_depth) {
     AXUIState *st = ctx->backend_data;
     if (!st || !st->connected || !out_root) return -1;
 
@@ -1591,12 +1686,13 @@ static int axui_get_tree_unlocked(MdA11yCtx *ctx, MdA11yNode **out_root) {
 
     CFMutableDictionaryRef registry = CFDictionaryCreateMutable(NULL, 0,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    WalkLimits lim = { MD_AX_MAX_DEPTH, MD_AX_MAX_CHILDREN, registry };
+    WalkLimits lim = { max_depth, MD_AX_MAX_CHILDREN, registry };
 
-    /* Get all running applications */
     @autoreleasepool {
-        NSArray<NSRunningApplication *> *apps =
-            [[NSWorkspace sharedWorkspace] runningApplications];
+        NSWorkspace *ws = NSWorkspace.sharedWorkspace;
+        NSRunningApplication *front = all_apps ? nil : ws.frontmostApplication;
+        NSArray<NSRunningApplication *> *apps = all_apps ? ws.runningApplications :
+            front ? @[front] : @[];
 
         /* Count GUI apps (those with an activation policy of regular or accessory) */
         NSMutableArray<NSRunningApplication *> *guiApps = [NSMutableArray array];
@@ -1607,7 +1703,7 @@ static int axui_get_tree_unlocked(MdA11yCtx *ctx, MdA11yNode **out_root) {
             }
         }
 
-        int app_count = (int)guiApps.count;
+        int app_count = max_depth ? (int)guiApps.count : 0;
         if (app_count > MD_AX_MAX_CHILDREN)
             app_count = MD_AX_MAX_CHILDREN;
 
@@ -1639,27 +1735,38 @@ static int axui_get_tree_unlocked(MdA11yCtx *ctx, MdA11yNode **out_root) {
         }
     }
 
-    /* Ids handed out by this walk resolve without another walk. */
-    if (registry) {
+    /* Ids handed out by this walk resolve without another walk. A
+     * desktop-only response has no native ids and must not evict the cache. */
+    if (registry && root->child_count) {
         pthread_mutex_lock(&st->registry_lock);
-        CFMutableDictionaryRef old = st->registry;
-        st->registry = registry;
+        CFMutableDictionaryRef *slot = all_apps && max_depth == MD_AX_MAX_DEPTH
+            ? &st->registry : &st->query_registry;
+        CFMutableDictionaryRef old = *slot;
+        *slot = registry;
         pthread_mutex_unlock(&st->registry_lock);
         if (old) CFRelease(old);
+    } else if (registry) {
+        CFRelease(registry);
     }
 
     *out_root = root;
     return 0;
 }
 
-static int axui_get_tree(MdA11yCtx *ctx, MdA11yNode **out_root) {
+static MdA11yNode *axui_query_desktop(MdA11yCtx *ctx, bool all_apps, int depth) {
     AXUIState *st = ctx ? ctx->backend_data : NULL;
-    if (!st) return -1;
-
+    if (!st || !md_macos_accessibility_allowed()) return NULL;
+    int max_depth = depth < 0 || depth > MD_AX_MAX_DEPTH ? MD_AX_MAX_DEPTH : depth;
+    MdA11yNode *root = NULL;
     pthread_mutex_lock(&st->walk_lock);
-    int ret = axui_get_tree_unlocked(ctx, out_root);
+    axui_get_tree_unlocked(ctx, &root, all_apps, max_depth);
     pthread_mutex_unlock(&st->walk_lock);
-    return ret;
+    return root;
+}
+
+static int axui_get_tree(MdA11yCtx *ctx, MdA11yNode **out_root) {
+    *out_root = axui_query_desktop(ctx, true, -1);
+    return *out_root ? 0 : -1;
 }
 
 static void axui_forget_apps(AXUIState *st) {
@@ -1840,6 +1947,7 @@ static void axui_destroy(MdA11yCtx *ctx) {
     pthread_mutex_lock(&st->walk_lock);
     pthread_mutex_unlock(&st->walk_lock);
     if (st->registry) CFRelease(st->registry);
+    if (st->query_registry) CFRelease(st->query_registry);
     pthread_mutex_destroy(&st->registry_lock);
     pthread_mutex_destroy(&st->walk_lock);
     pthread_mutex_destroy(&st->lock);
@@ -1861,8 +1969,11 @@ static const MdA11yBackend axui_backend = {
     .act               = axui_act,
     .resolve           = axui_resolve,
     .focused           = axui_focused,
+    .prepare_text_edit = axui_prepare_text_edit,
+    .finish_text_edit  = axui_finish_text_edit,
     .init              = axui_init,
     .get_tree          = axui_get_tree,
+    .query_desktop     = axui_query_desktop,
     .subscribe_changes   = axui_subscribe_changes,
     .unsubscribe_changes = axui_unsubscribe_changes,
     .destroy             = axui_destroy,

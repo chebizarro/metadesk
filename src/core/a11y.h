@@ -124,6 +124,15 @@ typedef struct MdA11yBackend {
     MdA11yNode *(*resolve)(MdA11yCtx *ctx, const char *id, int depth);
     /* Optional: a fresh node for the element with keyboard focus, or NULL. */
     MdA11yNode *(*focused)(MdA11yCtx *ctx);
+    /* Optional desktop query walk. Negative depth means the native limit. */
+    MdA11yNode *(*query_desktop)(MdA11yCtx *ctx, bool all_apps, int depth);
+    /* Optional keyboard delivery verification. Prepare returns false when
+     * the requested target does not hold keyboard focus. With no observation
+     * possible, it returns true and leaves *edit NULL. Finish consumes the
+     * observation; check=false discards it after an injection failure. */
+    bool (*prepare_text_edit)(MdA11yCtx *ctx, const char *id, const char *text,
+                              bool replace, void **edit);
+    const char *(*finish_text_edit)(void *edit, bool check); /* NULL = confirmed */
 } MdA11yBackend;
 
 /* ── A11y context ────────────────────────────────────────────── */

@@ -294,13 +294,15 @@ static cJSON *tool_handler(const cJSON *arguments,
 enum { READ_FIND = 1, READ_SUBTREE, READ_NODE, READ_FOCUSED, READ_WINDOWS };
 
 #define READ_STRING(nm, req) { nm, FIELD_STRING, req, NULL, 0, 0 }
+static const FieldDef fields_windows[] = { READ_STRING("scope", false) };
 static const FieldDef fields_find[] = {
+    READ_STRING("scope", false),
     READ_STRING("role", false), READ_STRING("label_contains", false),
     READ_STRING("state", false), READ_STRING("format", false),
     { "limit", FIELD_INT, false, NULL, 0, 0 },
 };
 static const FieldDef fields_subtree[] = {
-    READ_STRING("id", true), READ_STRING("format", false),
+    READ_STRING("id", true), READ_STRING("format", false), READ_STRING("scope", false),
     { "depth", FIELD_INT, false, NULL, 0, 0 },
 };
 static const FieldDef fields_node[] = { READ_STRING("id", true) };
@@ -314,6 +316,15 @@ static cJSON *build_read_schema(const FieldDef *fields, int count)
         cJSON *values = cJSON_CreateStringArray((const char *[]){"compact", "json"}, 2);
         cJSON_AddItemToObject(format, "enum", values);
         cJSON_AddStringToObject(format, "default", "compact");
+    }
+    cJSON *scope = cJSON_GetObjectItemCaseSensitive(props, "scope");
+    if (scope) {
+        cJSON_AddItemToObject(scope, "enum",
+            cJSON_CreateStringArray((const char *[]){"frontmost", "all"}, 2));
+        cJSON_AddStringToObject(scope, "default", "frontmost");
+        cJSON_AddStringToObject(scope, "description",
+            "macOS desktop queries: frontmost app only, or all GUI apps (slower). "
+            "Other platforms and subtrees selected by a non-desktop id are unaffected.");
     }
     const char *names[] = { "limit", "depth" };
     for (int i = 0; i < 2; i++) {
@@ -395,6 +406,7 @@ static cJSON *read_tool_handler(const cJSON *args, bool *is_error,
     const char *error = NULL;
     const MdA11yNode *root = NULL;
     bool acquired = false;
+    MdA11yNode *query_root = NULL;
     cJSON *value = NULL;
     char *text = NULL;
     char validation_error[256];
@@ -405,8 +417,22 @@ static cJSON *read_tool_handler(const cJSON *args, bool *is_error,
         error = validation_error;
         goto done;
     }
-    root = md_a11y_snapshot_acquire(hctx->ctx->snapshot);
-    acquired = true;
+    const char *id = read_string(args, "id");
+    bool desktop_subtree = hctx->read_kind == READ_SUBTREE && id && strcmp(id, "desktop") == 0;
+    bool desktop_query = desktop_subtree || hctx->read_kind == READ_FIND ||
+                         hctx->read_kind == READ_WINDOWS;
+    const cJSON *depth_arg = cJSON_GetObjectItemCaseSensitive(args, "depth");
+    int depth = depth_arg ? depth_arg->valueint : 2;
+    const char *scope = read_string(args, "scope");
+    bool all_apps = scope && strcmp(scope, "all") == 0;
+    if ((desktop_subtree || (desktop_query && !all_apps)) &&
+        md_a11y_snapshot_query(hctx->ctx->snapshot, all_apps,
+                               desktop_subtree ? depth : -1, &query_root)) {
+        root = query_root;
+    } else {
+        root = md_a11y_snapshot_acquire(hctx->ctx->snapshot);
+        acquired = true;
+    }
     if (!root) {
         error = "Accessibility snapshot unavailable";
         goto done;
@@ -415,7 +441,7 @@ static cJSON *read_tool_handler(const cJSON *args, bool *is_error,
     bool json = format && strcmp(format, "json") == 0;
     const MdA11yNode *node = NULL;
     if (hctx->read_kind == READ_NODE || hctx->read_kind == READ_SUBTREE) {
-        node = md_a11y_find_node_by_id(root, read_string(args, "id"));
+        node = md_a11y_find_node_by_id(root, id);
         if (!node) {
             error = "Accessibility node not found";
             goto done;
@@ -444,13 +470,10 @@ static cJSON *read_tool_handler(const cJSON *args, bool *is_error,
         free(nodes);
         break;
     }
-    case READ_SUBTREE: {
-        const cJSON *arg = cJSON_GetObjectItemCaseSensitive(args, "depth");
-        int depth = arg ? arg->valueint : 2;
+    case READ_SUBTREE:
         if (json) value = md_a11y_node_to_json(node, depth);
         else text = md_a11y_query_to_compact(node, depth);
         break;
-    }
     case READ_NODE:
         value = node_detail(node);
         break;
@@ -473,6 +496,7 @@ static cJSON *read_tool_handler(const cJSON *args, bool *is_error,
     if (!text && !error) error = "Failed to serialize accessibility query";
 done:
     if (acquired) md_a11y_snapshot_release(hctx->ctx->snapshot);
+    md_a11y_node_free(query_root);
     cJSON_Delete(value);
     if (error) {
         *is_error = true;
@@ -514,7 +538,7 @@ static const ToolDef tool_defs[] = {
          MD_ACTION_SCROLL,      fields_scroll),
     TOOL("metadesk_focus",       "Move focus to a UI element",
          MD_ACTION_FOCUS,       fields_target_only),
-    TOOL("metadesk_set_value",   "Set the value of a UI element directly",
+    TOOL("metadesk_set_value",   "Replace the text in the focused UI element",
          MD_ACTION_SET_VALUE,   fields_set_value),
     READ_TOOL("metadesk_find", "Find nodes by role, label substring and state (case-insensitive)",
               READ_FIND, fields_find),
@@ -524,8 +548,8 @@ static const ToolDef tool_defs[] = {
               READ_NODE, fields_node),
     { "metadesk_focused", "Read the focused node and its nearest frame/window/dialog/alert ancestor as JSON",
       0, NULL, 0, READ_FOCUSED },
-    { "metadesk_windows", "List top-level frames/windows and modal dialogs/alerts as JSON",
-      0, NULL, 0, READ_WINDOWS },
+    READ_TOOL("metadesk_windows", "List top-level frames/windows and modal dialogs/alerts as JSON",
+              READ_WINDOWS, fields_windows),
 };
 
 #define TOOL_DEF_COUNT (sizeof(tool_defs) / sizeof(tool_defs[0]))

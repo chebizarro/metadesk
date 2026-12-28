@@ -214,6 +214,35 @@ static cJSON *act(MdAgent *agent, const char *action, const char *id, const char
     return doc;
 }
 
+/* Simulate a successful event post whose keystrokes never arrive without
+ * sending any keyboard input outside this test's fixture. */
+static int dropped_text(MdInputCtx *ctx, const char *text) {
+    (*(int *)ctx->backend_data)++;
+    (void)text;
+    return 0;
+}
+
+static int dropped_key(MdInputCtx *ctx, uint32_t key, int pressed) {
+    (*(int *)ctx->backend_data)++;
+    (void)key; (void)pressed;
+    return 0;
+}
+
+static int observed_text(MdInputCtx *ctx, const char *text) {
+    AXUIElementRef field = *(AXUIElementRef *)ctx->backend_data;
+    CFStringRef value = CFStringCreateWithCString(NULL, text, kCFStringEncodingUTF8);
+    AXError rc = AXUIElementSetAttributeValue(field, kAXValueAttribute, value);
+    CFRelease(value);
+    return rc == kAXErrorSuccess ? 0 : -1;
+}
+
+static void check_unconfirmed(cJSON *doc) {
+    const char *outcome = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(doc, "outcome"));
+    MD_CHECK(outcome && !strcmp(outcome, "unconfirmed"));
+    MD_CHECK(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(doc, "confirmed")));
+    MD_CHECK(cJSON_IsString(cJSON_GetObjectItemCaseSensitive(doc, "reason")));
+}
+
 static int test_status;
 static void *run_test(void *unused) {
     (void)unused;
@@ -285,17 +314,71 @@ static void *run_test(void *unused) {
 
     doc = act(agent, "focus", field, NULL, true, "AXFocused");
     cJSON_Delete(doc);
+    static const MdInputBackend drop_backend = { .type_text = dropped_text, .key_event = dropped_key };
+    int dropped = 0;
+    MdInput drop_input = { .vtable = &drop_backend, .ready = true, .backend_data = &dropped };
+    MdAgentConfig drop_cfg = cfg;
+    drop_cfg.input = &drop_input;
+    MdAgent *drop_agent = md_agent_create(&drop_cfg);
+    doc = act(drop_agent, "type", button, "\"text\":\"blocked\"", false, NULL);
+    const char *refusal = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(doc, "reason"));
+    MD_CHECK(refusal && strstr(refusal, "keyboard focus") && dropped == 0);
+    cJSON_Delete(doc);
+    doc = act(drop_agent, "type", field, "\"text\":\"blocked\"", false, "type-text");
+    check_unconfirmed(doc);
+    const char *reason = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(doc, "reason"));
+    MD_CHECK(reason && strstr(reason, "AXValue did not reflect"));
+    cJSON_Delete(doc);
+    MD_CHECK(dropped == 1);
+    doc = act(drop_agent, "set_value", field, "\"text\":\"blocked\"", false, "select-all-and-type");
+    check_unconfirmed(doc);
+    reason = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(doc, "reason"));
+    MD_CHECK(reason && strstr(reason, "AXValue did not reflect"));
+    cJSON_Delete(doc);
+    MD_CHECK(dropped > 1);
+    doc = act(drop_agent, "key_combo", NULL, "\"keys\":[\"meta\",\"a\"]", false, "key-events");
+    check_unconfirmed(doc);
+    cJSON_Delete(doc);
+    md_agent_destroy(drop_agent);
+
+    /* Exercise positive readback while the overlay prevents real keystrokes.
+     * The synthetic input backend edits only the owned fixture AX field. */
     if (overlay[0]) {
-        /* Keystrokes go to whoever holds the keyboard, which AX cannot see. */
-    } else if (fixture_frontmost()) {
+        AXUIElementRef fixture_app = AXUIElementCreateApplication(fixture_pid);
+        AXUIElementRef fixture_field = find_elem(fixture_app, "AXTextField", "Fixture field", 0);
+        MD_CHECK(fixture_field != NULL);
+        if (fixture_field) {
+            static const MdInputBackend observed_backend = {
+                .type_text = observed_text,
+            };
+            MdInput observed_input = { .vtable = &observed_backend, .ready = true,
+                                      .backend_data = &fixture_field };
+            MdAgentConfig observed_cfg = cfg;
+            observed_cfg.input = &observed_input;
+            MdAgent *observed_agent = md_agent_create(&observed_cfg);
+            cJSON_Delete(act(observed_agent, "type", field, "\"text\":\"observed\"", true, "type-text"));
+            md_agent_destroy(observed_agent);
+            CFRelease(fixture_field);
+        }
+        CFRelease(fixture_app);
+    }
+
+    if (!overlay[0] && fixture_frontmost() && !foreign_overlay(overlay, sizeof(overlay))) {
         cJSON_Delete(act(agent, "type", field, "\"text\":\"hello\"", true, "type-text"));
         MD_CHECK(expect_line("TEXT hello"));
-        doc = act(agent, "key_combo", NULL, "\"keys\":[\"meta\",\"a\"]", true, "key-events");
+        cJSON_Delete(act(agent, "set_value", field, "\"text\":\"world\"", true, "select-all-and-type"));
+        MD_CHECK(expect_line("TEXT world"));
+        doc = act(agent, "key_combo", NULL, "\"keys\":[\"meta\",\"a\"]", false, "key-events");
+        check_unconfirmed(doc);
         cJSON *focused = cJSON_GetObjectItemCaseSensitive(doc, "focused");
         MD_CHECK(focused && cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(focused, "id")));
         cJSON_Delete(doc);
+        cJSON_Delete(act(agent, "type", field, "\"text\":\"next\"", true, "type-text"));
+        MD_CHECK(expect_line("TEXT next"));
+        cJSON_Delete(act(agent, "set_value", field, "\"text\":\"\"", true, "select-all-and-type"));
+        MD_CHECK(expect_line("TEXT "));
     } else {
-        MD_CHECK(!"fixture is not frontmost after focus; keystrokes not sent");
+        printf("LIVE real keyboard delivery skipped: fixture is not unobstructed and frontmost\n");
     }
 
     /* A stale id is refused with a reason, without acting. */

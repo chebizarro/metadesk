@@ -16,6 +16,10 @@ MdA11ySnapshot *md_a11y_snapshot_create(MdA11yCtx *a11y);
  * The returned tree is borrowed and must not be modified or freed. */
 const MdA11yNode *md_a11y_snapshot_acquire(MdA11ySnapshot *snapshot);
 void md_a11y_snapshot_release(MdA11ySnapshot *snapshot);
+/* If the backend supports desktop queries, return true and supply an owned
+ * result (NULL on failure). Otherwise the caller can use the full snapshot. */
+bool md_a11y_snapshot_query(MdA11ySnapshot *snapshot, bool all_apps, int depth,
+                            MdA11yNode **root);
 /* Marks stale without taking the read lock; the next acquire refreshes.
  * Safe from a change callback during a walk/read. NULL is a no-op. */
 void md_a11y_snapshot_invalidate(MdA11ySnapshot *snapshot);
