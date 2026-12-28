@@ -2,11 +2,10 @@
 """md-ky28: the real viewer keeps live audio and a terminal open on a busy stream.
 
 The host is the real host main() (test_host_binding --stream-fixture): changing
-content offered at 60 fps (~35 fps reach the wire on macOS VideoToolbox) and a
-synthetic audio source feeding the real encoder, writer lane, audio service and
-PTY. The viewer is the real
-metadesk-client main loop (viewer_stream_fixture), which presses "Unmute host
-audio" and "Open terminal" itself. SDL's dummy video driver with simulated
+content offered at 60 fps and a synthetic audio source feeding the real encoder,
+writer lane, audio service and PTY. The viewer runs the real metadesk-client
+main loop (viewer_stream_fixture), which presses "Unmute host audio" and
+"Open terminal" itself. SDL's dummy video driver with simulated
 vsync paces its renders as a display does, without a window, and SDL's dummy
 audio driver plays out in real time without a sound. Private NIP-17 relay and
 NIP-5F signers, loopback TCP only. The terminal runs a private script, not the
@@ -17,7 +16,8 @@ stream: its RTT climbed and the host's write-stall watchdog dropped the session
 within seconds. Pass: for HOLD_S seconds after both features start there is no
 reconnect and no disconnect on either side, audio is still playing, the
 terminal is still open, the host's measured RTT stays small and keys typed into
-the terminal echo promptly (md-z9jj).
+the terminal echo promptly (md-z9jj). The viewer counts video packets on the
+wire to check that the host delivers close to the source rate (md-rdn7).
 
 Invoked by meson with HOST_BINDING VIEWER_FIXTURE CRYPTO.
 """
@@ -40,6 +40,8 @@ from direct_ip_session import Process
 HOLD_S = 45
 RTT_LIMIT_MS = 250
 ECHO_P95_LIMIT_MS = 250
+SOURCE_FPS = 60
+VIDEO_FPS_TOLERANCE = 5
 VIEWER_FAILURES = ("client: session closed", "client: connection lost", "reconnecting in",
                    "fixture: audio stopped", "fixture: terminal closed", "fixture: echo lost")
 HOST_FAILURES = ("disconnected (sent", "reason=session_end")
@@ -141,6 +143,11 @@ def run(binding, viewer, crypto):
             assert max(rtts[-(HOLD_S // 5):]) < RTT_LIMIT_MS, rtts
             print(f"PASS: {held:.0f} s with live audio and a terminal: no reconnect, no disconnect, "
                   f"host RTT {min(rtts)}-{max(rtts)} ms")
+            rates = [float(m.group(1)) for line in client.lines
+                     for m in [re.search(r"fixture: delivered video ([0-9.]+) fps", line)] if m]
+            assert len(rates) == 1, f"missing or repeated stream FPS sample: {rates}"
+            print(f"Delivered video: {rates[0]:.2f} fps (source: {SOURCE_FPS} fps)")
+            assert abs(rates[0] - SOURCE_FPS) <= VIDEO_FPS_TOLERANCE, rates[0]
             echoes = sorted(float(m.group(1)) for line in client.lines
                             for m in [re.search(r"fixture: echo ([0-9.]+) ms", line)] if m)
             assert len(echoes) >= HOLD_S, echoes

@@ -8,8 +8,10 @@
 #include <stdio.h>
 #include "stream.h"
 #include "ui.h"
+static int fixture_recv(MdStream *, MdPacketHeader *, uint8_t **, uint32_t);
 static MdOverlayAction fixture_take_action(void *ctx, MdStream *stream, MdOverlay *overlay);
 #define main md_client_main_not_run
+#define md_stream_recv fixture_recv
 /* Only pump_client_ui calls this; ctx and stream are its parameters. */
 #define md_overlay_take_action(overlay) fixture_take_action(ctx, stream, overlay)
 /* terminal_view.h's declaration becomes fixture_terminal_receive's. */
@@ -17,7 +19,28 @@ static MdOverlayAction fixture_take_action(void *ctx, MdStream *stream, MdOverla
 #include "../src/client/main.c"
 #undef md_terminal_receive
 #undef md_overlay_take_action
+#undef md_stream_recv
 #undef main
+
+/* Count video packets received from the wire, not frames shown at vsync. */
+#define VIDEO_SAMPLE_INTERVALS 600u
+static bool sample_video;
+static unsigned video_intervals;
+static uint64_t first_video_ns;
+
+static int fixture_recv(MdStream *stream, MdPacketHeader *hdr, uint8_t **payload,
+                        uint32_t timeout_ms) {
+    int rc = md_stream_recv(stream, hdr, payload, timeout_ms);
+    if (!rc && hdr->type == MD_PKT_VIDEO_FRAME && sample_video &&
+        video_intervals < VIDEO_SAMPLE_INTERVALS) {
+        uint64_t now = md_monotonic_ns();
+        if (!first_video_ns) first_video_ns = now;
+        else if (++video_intervals == VIDEO_SAMPLE_INTERVALS)
+            printf("fixture: delivered video %.2f fps\n",
+                   1e9 * video_intervals / (double)(now - first_video_ns));
+    }
+    return rc;
+}
 
 #ifdef MD_HAVE_VIEWER_TERMINAL
 #define TYPE_NS UINT64_C(300000000)
@@ -71,7 +94,10 @@ static MdOverlayAction fixture_take_action(void *data, MdStream *stream, MdOverl
         else printf("fixture: terminal closed: %s\n", ctx->terminal.status ? ctx->terminal.status : "");
         terminal_open = open;
     }
-    if (open && !ctx->terminal.closing) fixture_type(ctx, md_monotonic_ns());
+    if (open && !ctx->terminal.closing) {
+        sample_video = true;
+        fixture_type(ctx, md_monotonic_ns());
+    }
 #endif
     if (action || !stream) return action;
     uint64_t now = md_monotonic_ns();
