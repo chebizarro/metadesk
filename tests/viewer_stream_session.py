@@ -16,7 +16,8 @@ Before md-ky28 the viewer handled one packet per render and fell behind this
 stream: its RTT climbed and the host's write-stall watchdog dropped the session
 within seconds. Pass: for HOLD_S seconds after both features start there is no
 reconnect and no disconnect on either side, audio is still playing, the
-terminal is still open and the host's measured RTT stays small.
+terminal is still open, the host's measured RTT stays small and keys typed into
+the terminal echo promptly (md-z9jj).
 
 Invoked by meson with HOST_BINDING VIEWER_FIXTURE CRYPTO.
 """
@@ -38,8 +39,9 @@ from direct_ip_session import Process
 
 HOLD_S = 45
 RTT_LIMIT_MS = 250
+ECHO_P95_LIMIT_MS = 250
 VIEWER_FAILURES = ("client: session closed", "client: connection lost", "reconnecting in",
-                   "fixture: audio stopped", "fixture: terminal closed")
+                   "fixture: audio stopped", "fixture: terminal closed", "fixture: echo lost")
 HOST_FAILURES = ("disconnected (sent", "reason=session_end")
 
 
@@ -135,6 +137,14 @@ def run(binding, viewer, crypto):
             assert max(rtts[-(HOLD_S // 5):]) < RTT_LIMIT_MS, rtts
             print(f"PASS: {held:.0f} s with live audio and a terminal: no reconnect, no disconnect, "
                   f"host RTT {min(rtts)}-{max(rtts)} ms")
+            echoes = sorted(float(m.group(1)) for line in client.lines
+                            for m in [re.search(r"fixture: echo ([0-9.]+) ms", line)] if m)
+            assert len(echoes) >= HOLD_S, echoes
+            p50, p95 = echoes[len(echoes) // 2], echoes[(len(echoes) * 95 + 99) // 100 - 1]
+            print(f"keystroke-to-echo over {len(echoes)} keys: median {p50:.1f} ms, "
+                  f"p95 {p95:.1f} ms, max {echoes[-1]:.1f} ms")
+            assert p95 < ECHO_P95_LIMIT_MS, echoes
+            print(f"PASS: typed keys echo within {ECHO_P95_LIMIT_MS} ms (p95)")
         finally:
             for child in reversed(children):
                 child.stop()
