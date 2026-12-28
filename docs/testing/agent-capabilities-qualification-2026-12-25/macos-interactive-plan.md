@@ -15,6 +15,10 @@ at `07a8c73`. It lives in `~/Library/Caches/metadesk-md-72z1.37-macos/app-int/`
 (`Metadesk.app`, `Metadesk Manager.app`, `Metadesk-0.1.0.dmg`). The helper
 scripts are in `<worktree>/qual-out/tools/`.
 
+> **Before you run this:** read the corrections in
+> [macos-interactive-results-2026-12-27.md](macos-interactive-results-2026-12-27.md#checklist-corrections)
+> (macOS 27 permission names, the viewer/CLI one-session rule, and relay restarts).
+
 ## Before you start
 
 **Ground rules**
