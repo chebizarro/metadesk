@@ -12,7 +12,8 @@ typedef struct { uint32_t max_width, max_height, bitrate, fps; } MdQuality;
 #define MD_QUALITY_MAX_DIMENSION 16384u
 #define MD_QUALITY_MAX_FPS 240u
 bool md_quality_valid(const MdQuality *q);
-bool md_quality_frame_due(uint32_t fps, uint64_t last_ns, uint64_t now_ns);
+/* True admits one frame and advances the monotonic slot. Start/reset at zero. */
+bool md_quality_pace_frame(uint32_t fps, uint64_t now_ns, uint64_t *slot_ns);
 bool md_quality_accepts(const MdQuality *requested, const MdQuality *effective);
 MdQuality md_quality_clamp(const MdQuality *requested, const MdQuality *policy);
 /* Strict optional quality member. Missing is legacy; malformed never defaults. */

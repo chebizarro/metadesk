@@ -10,8 +10,22 @@ bool md_quality_valid(const MdQuality *q) {
         (!q->bitrate || (q->bitrate >= MD_ENCODER_MIN_BITRATE && q->bitrate <= MD_ENCODER_MAX_BITRATE)) &&
         q->fps <= MD_QUALITY_MAX_FPS;
 }
-bool md_quality_frame_due(uint32_t fps,uint64_t last,uint64_t now) {
-    return fps && (!last || (now>=last && now-last>=1000000000u/fps));
+bool md_quality_pace_frame(uint32_t fps, uint64_t now_ns, uint64_t *slot_ns) {
+    if (!fps) return false;
+    if (*slot_ns) {
+        uint64_t interval_ns = UINT64_C(1000000000) / fps;
+        uint64_t jitter_ns = interval_ns / 4;
+        uint64_t next_ns = *slot_ns + interval_ns;
+        /* Spend one slot per frame, even for slightly early/late arrivals.
+         * Rebase after a larger gap instead of catching up missed slots.
+         * Derive the deadline from the last slot so live FPS edits cannot
+         * refill the pacer before the next frame. */
+        if (now_ns < next_ns && next_ns - now_ns > jitter_ns) return false;
+        if (now_ns <= next_ns || now_ns - next_ns <= jitter_ns)
+            now_ns = next_ns;
+    }
+    *slot_ns = now_ns;
+    return true;
 }
 bool md_quality_accepts(const MdQuality *r,const MdQuality *e) {
     return md_quality_valid(e) && e->bitrate && e->fps &&

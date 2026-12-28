@@ -237,7 +237,7 @@ typedef struct {
     bool quality_state_pending;       /* client_mu */
     uint8_t *quality_pixels;           /* capture thread only */
     size_t quality_capacity;
-    uint64_t last_quality_frame_ns;
+    uint64_t quality_frame_slot_ns;
 
 
     /* Session log for agent monitoring (M2.4) */
@@ -1031,9 +1031,10 @@ static void host_encode_frame(CaptureThread *ct, const HostCaptureFrame *capture
             host_quality_failed(ctx,&q,revision,epoch); return;
         }
         atomic_store(&ctx->sync.bitrate_req, 0);
+        if (epoch != ctx->applied_quality_epoch)
+            ctx->quality_frame_slot_ns = 0;
         ctx->applied_quality = q;
         ctx->applied_quality_revision=revision;
-        if (epoch!=ctx->applied_quality_epoch) ctx->last_quality_frame_ns=0;
         ctx->applied_quality_epoch=epoch;
         pthread_mutex_lock(&ctx->client_mu);
         if (ctx->control_epoch==epoch && ctx->quality_revision==revision && ctx->quality_pending) {
@@ -1042,7 +1043,7 @@ static void host_encode_frame(CaptureThread *ct, const HostCaptureFrame *capture
         pthread_mutex_unlock(&ctx->client_mu);
     }
     uint64_t start_ns = md_monotonic_ns();
-    if (!md_quality_frame_due(q.fps,ctx->last_quality_frame_ns,start_ns)) {
+    if (has_client && !md_quality_pace_frame(q.fps, start_ns, &ctx->quality_frame_slot_ns)) {
         /* A live control cannot bypass the host/session FPS ceiling. Keep
          * an initial/changed-frame request pending until the media cadence. */
         if (force) atomic_store(&ctx->initial_frame_requested,true);
@@ -1054,7 +1055,6 @@ static void host_encode_frame(CaptureThread *ct, const HostCaptureFrame *capture
     }
     frame = &scaled;
     if (!has_client) return;
-    ctx->last_quality_frame_ns = start_ns;
     pthread_mutex_lock(&ctx->client_mu);
     bool report_quality = ctx->client && ctx->quality_state_pending &&
         ctx->quality_revision==revision && ctx->control_epoch==epoch;
