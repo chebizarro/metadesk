@@ -386,7 +386,14 @@ static int test_mcp_tool_requires_a11y_returns_error(void) {
     MD_CHECK(cJSON_IsArray(content));
     const char *text = cJSON_GetObjectItem(cJSON_GetArrayItem(content, 0),
                                            "text")->valuestring;
-    MD_CHECK(strstr(text, "action execution failed") != NULL);
+    /* Compact result naming the refusal, not a bare failure string. */
+    cJSON *report = cJSON_Parse(text);
+    MD_CHECK(report != NULL);
+    MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(report, "outcome")), "refused"));
+    MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(report, "target_id")), "btn_missing"));
+    MD_CHECK(strstr(cJSON_GetStringValue(cJSON_GetObjectItem(report, "reason")),
+                    "accessibility tree unavailable") != NULL);
+    cJSON_Delete(report);
     cJSON_Delete(resp);
 
     MD_CHECK(md_agent_get_action_count(agent) == 0);
@@ -726,6 +733,236 @@ static int test_target_hit_verification(void) {
     return 0;
 }
 
+/* ── Compact MCP action results (md-t18t) ─────────────────────────
+ * A backend with a semantic act and a single-node resolve: an action must
+ * report its outcome, method and target node without walking the desktop,
+ * and a refusal must carry the backend's reason. */
+typedef struct {
+    MdA11yActOutcome outcome;
+    const char *method, *reason;
+    bool unconfirmed;
+    MdA11yVerb last_verb;
+    int acts, resolves, walks, focused_reads;
+    int moves, buttons, keys, last_x, last_y;
+} CompactFixture;
+
+static int compact_walk(MdA11yCtx *ctx, MdA11yNode **out) {
+    CompactFixture *f = ctx->backend_data;
+    f->walks++;
+    *out = NULL;
+    return -1; /* a whole desktop: must never be needed */
+}
+static MdA11yNode *compact_node(const char *id, const char *role, int children) {
+    MdA11yNode *node = calloc(1, sizeof(*node));
+    node->id = strdup(id);
+    node->role = strdup(role);
+    node->label = strdup("Target");
+    node->x = 100; node->y = 200; node->w = 80; node->h = 40;
+    if (children) node->children = calloc((size_t)children, sizeof(*node->children));
+    for (int i = 0; i < children; i++) {
+        char child[32];
+        snprintf(child, sizeof(child), "%s/%d", id, i);
+        node->children[node->child_count++] = compact_node(child, "label", 0);
+    }
+    return node;
+}
+static MdA11yNode *compact_resolve(MdA11yCtx *ctx, const char *id, int depth) {
+    CompactFixture *f = ctx->backend_data;
+    f->resolves++;
+    MD_CHECK(depth == 1);
+    return strcmp(id, "ax1:gone") ? compact_node(id, "button", 30) : NULL;
+}
+static MdA11yNode *compact_focused(MdA11yCtx *ctx) {
+    CompactFixture *f = ctx->backend_data;
+    f->focused_reads++;
+    return compact_node("ax1:field", "text", 0);
+}
+static MdA11yActOutcome compact_act(MdA11yCtx *ctx, const char *id, MdA11yVerb verb,
+                                    MdA11yActResult *res) {
+    CompactFixture *f = ctx->backend_data;
+    (void)id;
+    f->acts++;
+    f->last_verb = verb;
+    res->method = f->method;
+    res->unconfirmed = f->unconfirmed;
+    snprintf(res->reason, sizeof(res->reason), "%s", f->reason ? f->reason : "");
+    res->x = 140;
+    res->y = 220;
+    return f->outcome;
+}
+static int compact_move(MdInputCtx *ctx, int x, int y) {
+    CompactFixture *f = ctx->backend_data;
+    f->moves++;
+    f->last_x = x;
+    f->last_y = y;
+    return 0;
+}
+static int compact_button(MdInputCtx *ctx, int button, int pressed) {
+    CompactFixture *f = ctx->backend_data;
+    (void)button;
+    if (pressed) f->buttons++;
+    return 0;
+}
+static int compact_key(MdInputCtx *ctx, uint32_t keysym, int pressed) {
+    CompactFixture *f = ctx->backend_data;
+    (void)keysym;
+    if (pressed) f->keys++;
+    return 0;
+}
+
+static cJSON *compact_act_json(MdAgent *agent, const char *json, bool *ok) {
+    char *text = md_agent_act(agent, (const uint8_t *)json, (uint32_t)strlen(json), ok);
+    MD_CHECK(text != NULL);
+    MD_CHECK(text && strlen(text) < 4096);
+    cJSON *doc = text ? cJSON_Parse(text) : NULL;
+    MD_CHECK(doc != NULL);
+    free(text);
+    return doc;
+}
+static const char *jstr(const cJSON *doc, const char *key) {
+    return cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(doc, key));
+}
+
+static int test_compact_action_results(void) {
+    CompactFixture f = { .outcome = MD_A11Y_ACT_DONE, .method = "AXPress" };
+    MdA11yBackend backend = { .get_tree = compact_walk, .act = compact_act,
+                              .resolve = compact_resolve, .focused = compact_focused };
+    MdA11yCtx a11y = { .vtable = &backend, .backend_data = &f,
+                       .snapshot_mu = PTHREAD_MUTEX_INITIALIZER };
+    const MdInputBackend input_backend = { .mouse_move = compact_move,
+        .mouse_button = compact_button, .key_event = compact_key };
+    MdInput input = { .vtable = &input_backend, .backend_data = &f, .ready = true };
+    MdAgentConfig cfg = { .a11y = &a11y, .input = &input,
+                          .tree_format = MD_TREE_FORMAT_JSON, .settle_ms = 1 };
+    MdAgent *agent = md_agent_create(&cfg);
+    bool ok = false;
+
+    /* Semantic click: method, target and its children, no desktop walk. */
+    cJSON *doc = compact_act_json(agent, "{\"v\":1,\"action\":\"click\",\"target_id\":\"ax1:btn\",\"payload\":{}}", &ok);
+    MD_CHECK(ok && !strcmp(jstr(doc, "outcome"), "ok") && !strcmp(jstr(doc, "action"), "click"));
+    MD_CHECK(!strcmp(jstr(doc, "method"), "AXPress") && !strcmp(jstr(doc, "target_id"), "ax1:btn"));
+    MD_CHECK(!strcmp(jstr(doc, "observed"), "after") && !cJSON_HasObjectItem(doc, "reason"));
+    cJSON *target = cJSON_GetObjectItemCaseSensitive(doc, "target");
+    MD_CHECK(!strcmp(jstr(target, "id"), "ax1:btn") && !strcmp(jstr(target, "role"), "button"));
+    MD_CHECK(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(target, "children")) == 24);
+    MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(target, "children_truncated")));
+    MD_CHECK(cJSON_GetObjectItemCaseSensitive(target, "child_count")->valueint == 30);
+    MD_CHECK(cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(doc, "elapsed_ms")));
+    MD_CHECK(f.walks == 0 && f.moves == 0 && f.last_verb == MD_A11Y_VERB_CLICK);
+    cJSON_Delete(doc);
+
+    /* Unanswered press: reported, not retried. */
+    f.unconfirmed = true;
+    f.reason = "the application did not acknowledge AXPress in time";
+    doc = compact_act_json(agent, "{\"v\":1,\"action\":\"click\",\"target_id\":\"ax1:btn\",\"payload\":{}}", &ok);
+    MD_CHECK(ok && cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(doc, "confirmed")));
+    MD_CHECK(strstr(jstr(doc, "note"), "did not acknowledge") && f.moves == 0);
+    cJSON_Delete(doc);
+    f.unconfirmed = false;
+
+    /* Focus that falls back to a verified point: a click there, reported. */
+    f.outcome = MD_A11Y_ACT_POINT;
+    f.method = "coordinate-click";
+    f.reason = "AXFocused did not take focus; clicked the verified centre (hit: the target)";
+    doc = compact_act_json(agent, "{\"v\":1,\"action\":\"focus\",\"target_id\":\"ax1:btn\",\"payload\":{}}", &ok);
+    MD_CHECK(ok && f.last_verb == MD_A11Y_VERB_FOCUS && f.buttons == 1);
+    MD_CHECK(f.last_x == 140 && f.last_y == 220);
+    MD_CHECK(!strcmp(jstr(doc, "method"), "coordinate-click") && strstr(jstr(doc, "note"), "AXFocused"));
+    cJSON_Delete(doc);
+
+    /* Pointer-only actions ask for a verified point and keep their type. */
+    f.reason = NULL;
+    doc = compact_act_json(agent, "{\"v\":1,\"action\":\"dbl_click\",\"target_id\":\"ax1:btn\",\"payload\":{}}", &ok);
+    MD_CHECK(ok && f.last_verb == MD_A11Y_VERB_POINT && f.buttons == 3);
+    cJSON_Delete(doc);
+
+    /* Refusal: the backend's reason, nothing injected, not counted. */
+    uint32_t count = md_agent_get_action_count(agent);
+    int buttons = f.buttons;
+    f.outcome = MD_A11Y_ACT_REFUSED;
+    f.method = NULL;
+    f.reason = "the point (140,220) at the centre of target ax1:btn hits another element";
+    doc = compact_act_json(agent, "{\"v\":1,\"action\":\"click\",\"target_id\":\"ax1:btn\",\"payload\":{}}", &ok);
+    MD_CHECK(!ok && !strcmp(jstr(doc, "outcome"), "refused"));
+    MD_CHECK(strstr(jstr(doc, "reason"), "hits another element") && !cJSON_HasObjectItem(doc, "method"));
+    MD_CHECK(f.buttons == buttons && md_agent_get_action_count(agent) == count);
+    MD_CHECK(md_agent_handle_action_mcp(agent, (const uint8_t *)"{\"v\":1,\"action\":\"click\","
+             "\"target_id\":\"ax1:btn\",\"payload\":{}}", 56) == NULL);
+    cJSON_Delete(doc);
+
+    /* Keyboard action without a target: the focused element, no walk. */
+    doc = compact_act_json(agent, "{\"v\":1,\"action\":\"key_combo\",\"payload\":{\"keys\":[\"a\"]}}", &ok);
+    MD_CHECK(ok && !strcmp(jstr(doc, "method"), "key-events") && f.keys == 1);
+    MD_CHECK(!strcmp(jstr(cJSON_GetObjectItemCaseSensitive(doc, "focused"), "id"), "ax1:field"));
+    MD_CHECK(!cJSON_HasObjectItem(doc, "target_id"));
+    cJSON_Delete(doc);
+
+    /* Over MCP: compact text, isError only for the refusal. */
+    MdMcpToolCtx tool_ctx = { .agent = agent, .input = &input };
+    MdMcpServer *server = make_agent_mcp_server(&tool_ctx);
+    const char *call = "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":7,"
+                       "\"params\":{\"name\":\"metadesk_click\",\"arguments\":{\"target_id\":\"ax1:btn\"}}}";
+    md_mcp_server_handle_message(server, call, strlen(call));
+    cJSON *resp = cJSON_Parse(g_agent_mcp_response);
+    cJSON *result = cJSON_GetObjectItem(resp, "result");
+    MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItem(result, "isError")));
+    cJSON *content = cJSON_GetObjectItem(result, "content");
+    MD_CHECK(cJSON_GetArraySize(content) == 1);
+    cJSON *text = cJSON_Parse(jstr(cJSON_GetArrayItem(content, 0), "text"));
+    MD_CHECK(text && strstr(jstr(text, "reason"), "hits another element"));
+    cJSON_Delete(text);
+    cJSON_Delete(resp);
+    f.outcome = MD_A11Y_ACT_DONE;
+    f.method = "AXPress";
+    md_mcp_server_handle_message(server, call, strlen(call));
+    resp = cJSON_Parse(g_agent_mcp_response);
+    result = cJSON_GetObjectItem(resp, "result");
+    MD_CHECK(!cJSON_HasObjectItem(result, "isError"));
+    text = cJSON_Parse(jstr(cJSON_GetArrayItem(cJSON_GetObjectItem(result, "content"), 0), "text"));
+    MD_CHECK(text && !strcmp(jstr(text, "method"), "AXPress"));
+    cJSON_Delete(text);
+    cJSON_Delete(resp);
+    clear_agent_mcp_response();
+    md_mcp_tools_cleanup(&tool_ctx);
+    md_mcp_server_destroy(server);
+
+    MD_CHECK(f.walks == 0);
+    md_agent_destroy(agent);
+    pthread_mutex_destroy(&a11y.snapshot_mu);
+    puts("  PASS: action results are compact, name the method, carry refusal reasons, never walk");
+    return 0;
+}
+
+/* A backend without act falls back to the verified coordinate path and
+ * reports the target as resolved before the action. */
+static int test_fallback_result_reports_before(void) {
+    HitFixture f = { .target = "atspi::1.23:/x", .front = "atspi::1.23:/x" };
+    const MdInputBackend input_backend = { .mouse_move = hit_fixture_move,
+                                            .mouse_button = hit_fixture_button };
+    MdA11yBackend backend = { .get_tree = hit_fixture_tree, .hit_test = hit_fixture_point };
+    MdA11yCtx a11y = { .vtable = &backend, .backend_data = &f,
+                       .snapshot_mu = PTHREAD_MUTEX_INITIALIZER };
+    MdInput input = { .vtable = &input_backend, .backend_data = &f, .ready = true };
+    MdAgentConfig cfg = { .a11y = &a11y, .input = &input,
+                          .tree_format = MD_TREE_FORMAT_JSON, .settle_ms = 1 };
+    MdAgent *agent = md_agent_create(&cfg);
+    bool ok;
+    cJSON *doc = compact_act_json(agent, "{\"v\":1,\"action\":\"click\",\"target_id\":\"atspi::1.23:/x\",\"payload\":{}}", &ok);
+    MD_CHECK(ok && !strcmp(jstr(doc, "method"), "coordinate-click") && f.target_clicks == 1);
+    MD_CHECK(!strcmp(jstr(doc, "observed"), "before"));
+    MD_CHECK(!strcmp(jstr(cJSON_GetObjectItemCaseSensitive(doc, "target"), "label"), "Owned target"));
+    cJSON_Delete(doc);
+    f.front = "owned-occluder";
+    doc = compact_act_json(agent, "{\"v\":1,\"action\":\"click\",\"target_id\":\"atspi::1.23:/x\",\"payload\":{}}", &ok);
+    MD_CHECK(!ok && strstr(jstr(doc, "reason"), "no matching native hit") && f.occluder_clicks == 0);
+    cJSON_Delete(doc);
+    md_agent_destroy(agent);
+    md_a11y_node_free(a11y.last_snapshot);
+    pthread_mutex_destroy(&a11y.snapshot_mu);
+    puts("  PASS: coordinate fallback reports method, pre-action target and refusals");
+    return 0;
+}
+
 /* A tree walk held on an event, not a guessed sleep, must not hold the
  * transport. Both JSON and compact must still return a complete tree. */
 typedef struct {
@@ -837,6 +1074,8 @@ int main(void) {
     failures += test_format_aware_updates();
     failures += test_initial_tree_does_not_block_video();
     failures += test_target_hit_verification();
+    failures += test_compact_action_results();
+    failures += test_fallback_result_reports_before();
 
     clear_agent_mcp_response();
     printf("\n%s\n", failures == 0 ? "ALL TESTS PASSED" : "SOME TESTS FAILED");

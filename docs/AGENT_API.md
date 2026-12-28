@@ -108,8 +108,10 @@ An unmatched find returns an empty list/text; no windows returns an empty array.
 
 ```json
 → {"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"metadesk_click","arguments":{"target_id":"btn_save"}}}
-← {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"[{\"op\":\"update\",\"node\":{\"id\":\"btn_save\",\"state\":[\"pressed\"]}}]"}]}}
+← {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"outcome\":\"ok\",\"action\":\"click\",\"target_id\":\"btn_save\",\"method\":\"AXPress\",\"target\":{\"id\":\"btn_save\",\"role\":\"button\",\"label\":\"Save\",\"state\":[\"enabled\",\"visible\",\"showing\"],\"bounds\":{\"x\":100,\"y\":50,\"w\":80,\"h\":30},\"child_count\":0},\"observed\":\"after\",\"elapsed_ms\":118}"}]}}
 ```
+
+The result is a compact report, described under [Action results](#action-results).
 
 ### Example: Type text
 
@@ -134,7 +136,7 @@ The UI tree resource defaults to compact (`text/plain`). Start the host with
 `--mcp-tree-format=json` to select JSON (`application/json`), or
 `--mcp-tree-format=compact` to select compact explicitly. This option also works
 with `--mcp-http`; it does not change read-tool defaults. MCP action-tool results
-always remain JSON, whether a delta array or a fallback full tree; this option
+are always a compact JSON report ([Action results](#action-results)); this option
 only controls the UI tree resource. Existing clients should pass
 `--mcp-tree-format=json` to retain the previous JSON resource format.
 
@@ -176,16 +178,65 @@ Subscribe to get notified when the UI tree changes:
 2. Read metadesk://ui-tree to get the full accessibility tree
 3. Reason about the UI tree, decide on an action
 4. Call the appropriate tool (e.g. metadesk_click)
-5. Read the tool result (tree delta or replacement snapshot)
-6. Repeat from step 3
+5. Read the tool result (a compact action report)
+6. Repeat from step 3, reading more of the tree with the read tools when needed
 ```
 
-The tool result contains a JSON UI tree delta (or a fallback full JSON tree) after the action was executed. On Linux Wayland, native click-by-ID replies
-use a full snapshot after a relevant accessibility change from the target
-application, or after a bounded observation deadline if no change arrives.
-This reports the state observed, not proof that an application completed an
-operation. On the stream API, JSON sessions receive delta packets or full tree
-replacements; compact sessions always receive full compact replacements.
+### Action results
+
+Each action tool returns one text item holding a compact JSON report of a few
+hundred bytes. An action never walks the desktop: it locates the target from
+the last read (or a bounded search of the target's application) and reports
+only the target. Read tools still walk, so `metadesk_find` and
+`metadesk_windows` can take tens of seconds on a busy desktop; an action takes
+about 100–200 ms plus the settle delay.
+
+```json
+{"outcome":"ok","action":"click","target_id":"ax812:6f2a1c40","method":"AXSelected",
+ "note":"selected the row containing the target",
+ "target":{"id":"ax812:6f2a1c40","role":"label","label":"Drafts","state":["visible","showing"],
+           "bounds":{"x":140,"y":300,"w":48,"h":16},"child_count":0},
+ "observed":"after","elapsed_ms":112}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `outcome` | `ok`; `refused` (nothing was sent, `reason` says why); or `failed` (the target was accepted but injection failed) |
+| `action`, `target_id` | The action and target as requested |
+| `method` | How the action was carried out (table below); absent when refused before any method ran |
+| `confirmed` | `false` when the platform accepted the action without confirming it (a macOS `AXPress` that returns "cannot complete", which many apps do while still handling it). It is never retried with another method |
+| `guarantee` | `occlusion-unverified` for Linux Wayland click-by-ID, which cannot tell whether another window covers the control |
+| `note` / `reason` | On success, why a fallback ran; on refusal or failure, why |
+| `target` | The target node: `id`, `role`, `label`, `value`, `state`, `bounds`, up to 24 direct children, and `child_count` with `children_truncated` when there are more. `observed` is `after` when read after the action, or `before` when it could no longer be read (a closed menu item, a removed row) |
+| `focused` | For actions without a target (`key_combo`), the node holding focus afterwards, where the backend can report it |
+| `elapsed_ms` | Time taken by the host, including the settle delay |
+
+| Method | Platform and meaning |
+|--------|----------------------|
+| `AXPress`, `AXPick` | macOS click: the element's press action, or pick for menu items |
+| `AXSelected` | macOS click or focus on a table or outline row, or on a cell or label inside one: the row is selected (AXSelected or the table's AXSelectedRows) and the selection checked |
+| `AXFocused` | macOS focus: the app and window are raised, AXFocused set and checked |
+| `AXRaise` | macOS focus on a window |
+| `coordinate-click` | A pointer click at the target's centre. macOS uses it for `dbl_click` and `right_click`, and for click or focus only when no accessibility action applies. It first requires the native hit test there to return the target, an element inside it, or a close non-container ancestor, and the window server to report the target's own window frontmost at that point. Windows uses it after the UI Automation hit test |
+| `atspi-action` | Linux X11 click by ID through AT-SPI, with the hit verified |
+| `atspi-action-occlusion-unverified` | Linux Wayland click by ID through AT-SPI (see `guarantee`) |
+| `type-text`, `key-events`, `select-all-and-type` | `type`, `key_combo` and `set_value`: keys go to the current keyboard focus, so focus the target first |
+| `scroll-events` | `scroll` at the current pointer position |
+
+A refusal acts on nothing and its `reason` names the cause, for example: the
+accessibility tree is unavailable (with the permission and pane to grant); the
+target is not in the current tree of its process (it closed or changed: find
+it again); the target is disabled or has no on-screen bounds; or the click
+point hits another element or lies under another process's window, which the
+reason names. Over MCP, `refused` and `failed` results set `isError: true` and
+still carry the report.
+
+On Linux Wayland, click-by-ID reports after a relevant accessibility change
+from the target application, or after a bounded observation deadline if no
+change arrives. The report shows the state observed, not proof that an
+application completed an operation. On the stream API, JSON sessions receive
+delta packets or full tree replacements; compact sessions always receive full
+compact replacements.
 
 For accessibility text, use tree tools such as `metadesk_find` and
 `metadesk_subtree`. Screenshots return pixels, not a tree or OCR text.
@@ -373,7 +424,7 @@ Tool-level errors return `"isError": true` in the result:
 │  ├─ Parse action → resolve target via a11y tree         │
 │  ├─ Inject input via platform HAL                       │
 │  ├─ Observe accessibility change or settle             │
-│  └─ Return tree delta or replacement                    │
+│  └─ Return a compact action report                      │
 ├─────────────────────────────────────────────────────────┤
 │  Platform HAL                                           │
 │  ├─ A11y: AT-SPI2 (Linux), AXUIElement (macOS), UIA    │

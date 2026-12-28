@@ -2062,6 +2062,15 @@ if host_os == 'darwin'
     files('tests/test_agent_axui.m'), dependencies : [dep_metadesk] + core_private_deps)
   test('AX owned clicks and native video', test_agent_axui,
     timeout : 300, suite : 'live')
+  # md-m5um/md-2keg: semantic actions on AppKit controls in a fixture app
+  # launched after the backend subscribed. Opt-in, like the test above.
+  ax_controls_fixture = executable('ax_controls_fixture',
+    files('tests/ax_controls_fixture.m'),
+    link_args : ['-framework', 'AppKit'])
+  test_axui_live_controls = executable('test_axui_live_controls',
+    files('tests/test_axui_live_controls.m'), dependencies : [dep_metadesk] + core_private_deps)
+  test('AX actions on AppKit controls (live)', test_axui_live_controls,
+    args : [ax_controls_fixture], timeout : 300, suite : 'live')
 endif
 
 test_ipc = executable('test_ipc',

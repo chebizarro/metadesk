@@ -1454,7 +1454,7 @@ static const MdA11yBackend uia_backend = {
     uia_destroy,
     uia_is_connected,
     uia_hit_test,
-    nullptr, /* coordinate click after a native hit test */
+    nullptr, /* act: coordinate click after a native hit test instead */
 };
 
 extern "C"

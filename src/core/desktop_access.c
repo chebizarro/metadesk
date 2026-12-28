@@ -237,12 +237,17 @@ static bool recovery_pending(MdDesktopAccess *d) {
 }
 
 #elif defined(__APPLE__)
-#include <ApplicationServices/ApplicationServices.h>
+#include "macos_permissions.h"
 static MdDesktopAccessStatus start(MdDesktopAccess *d) {
     (void)d;
-    return AXIsProcessTrusted() ?
-        (MdDesktopAccessStatus){"already_enabled", "macOS Accessibility permission granted", false} :
-        (MdDesktopAccessStatus){"unavailable", "Grant Accessibility permission in System Settings; the host cannot grant it", false};
+    if (md_macos_accessibility_allowed())
+        return (MdDesktopAccessStatus){"already_enabled", "macOS Accessibility permission granted", false};
+    /* macOS 27 names the list Device Control and Data Access. */
+    return md_macos_major_version() >= 27 ?
+        (MdDesktopAccessStatus){"unavailable", "Grant Accessibility permission in System Settings > "
+            "Privacy & Security > Device Control and Data Access; the host cannot grant it", false} :
+        (MdDesktopAccessStatus){"unavailable", "Grant Accessibility permission in System Settings > "
+            "Privacy & Security > Accessibility; the host cannot grant it", false};
 }
 #else
 static MdDesktopAccessStatus start(MdDesktopAccess *d) {

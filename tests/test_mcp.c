@@ -1418,21 +1418,18 @@ static void test_resource_tree_formats(void)
         cJSON *content = query_call(server, "metadesk_find", "{\"role\":\"label\"}", false);
         MD_CHECK(strstr(query_text(content), "LBL[label]") != NULL);
         cJSON_Delete(content);
-        /* First action has no diff baseline, forcing the full-tree fallback. */
-        MD_CHECK(a11y.last_snapshot == NULL);
-        int keys_before = input_key_calls;
-        cJSON *update = query_json(server, "metadesk_key_combo", "{\"keys\":[\"ctrl\",\"s\"]}");
-        MD_CHECK(input_key_calls == keys_before + 4);
-        MD_CHECK(cJSON_IsObject(update));
-        MD_CHECK(cJSON_GetObjectItem(update, "v")->valueint == 1);
-        MD_CHECK(cJSON_IsObject(cJSON_GetObjectItem(update, "root")));
-        cJSON_Delete(update);
-        /* Subsequent changes still produce JSON deltas in compact sessions. */
-        fixture.no_focus = true;
-        update = query_json(server, "metadesk_key_combo", "{\"keys\":[\"ctrl\",\"s\"]}");
-        MD_CHECK(cJSON_IsArray(update));
-        MD_CHECK(cJSON_GetArraySize(update) > 0);
-        cJSON_Delete(update);
+        /* Every tree format gets the same compact JSON action report: never
+         * a tree or a delta, whatever the UI did (md-t18t). */
+        for (int k = 0; k < 2; k++) {
+            fixture.no_focus = k == 1;   /* the UI changes between actions */
+            int keys_before = input_key_calls;
+            cJSON *report = query_json(server, "metadesk_key_combo", "{\"keys\":[\"ctrl\",\"s\"]}");
+            MD_CHECK(input_key_calls == keys_before + 4);
+            MD_CHECK(cJSON_IsObject(report) && !cJSON_GetObjectItem(report, "root"));
+            MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(report, "outcome")), "ok"));
+            MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(report, "method")), "key-events"));
+            cJSON_Delete(report);
+        }
         fixture.no_focus = false;
         md_mcp_bridge_destroy(bridge);
         md_a11y_node_free(a11y.last_snapshot);
@@ -1440,7 +1437,7 @@ static void test_resource_tree_formats(void)
     }
     MD_CHECK(fixture.unsubscribes == 3);
     query_a11y_fini(&a11y);
-    PASS("resource formats and JSON action fallback/deltas for default/compact/JSON bridges");
+    PASS("resource formats and compact JSON action reports for default/compact/JSON bridges");
 }
 
 /* ── Per-caller capability gating (md-5km) ────────────────────── */
