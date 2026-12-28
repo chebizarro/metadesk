@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""md-lyku: Manager-less feature grants against a live managed co-host.
+"""md-lyku: Manager-less feature grants against a live managed co-host, and
+md-l3n0: the same edits against a standalone MCP HTTP host's allowlist.
 
 `metadesk-host access grant-features|revoke-features|set-features|show-features`
 edit through the host's management access.list/access.set path. The host
@@ -291,6 +292,63 @@ def main():
                 frames.close()
                 combined.p.send_signal(signal.SIGTERM)
                 combined.finish(0)
+
+            # md-l3n0: the same edits through a standalone MCP HTTP host (no
+            # --with-stream), whose allowlist comes from its own relay REQ.
+            # Its management endpoint used to answer policy_unavailable here.
+            fresh = sign(crypto, env, grants('v1:agent'),
+                         max(e['created_at'] for e in host_events()) + 1, feature_writer=True)
+            with relay.lock:
+                relay.events = {fresh['id']: fresh}
+                oks = relay.oks
+            http_port = free_port()
+            standalone = [fixture, '--no-a11y-fixture', '-1', '--no-input', '--no-enable-accessibility',
+                          '--no-capture', '--relay', f'ws://127.0.0.1:{relay.server_address[1]}',
+                          '--management-socket', str(sock), '--capability-policy', str(policy),
+                          '--mcp-http', http_port, '--mcp-http-bind', '127.0.0.1', '--mcp-allow-host-list']
+            with Host(standalone, env) as alone:
+                alone.wait('serving on HTTP', alone.err)
+                alone.wait('host allowlist loaded', alone.err)
+                assert not any('with-stream' in line for line in alone.err), alone.err
+
+                def alone_updates(count):
+                    with alone.changed:
+                        assert alone.changed.wait_for(
+                            lambda: sum('host allowlist updated' in line for line in alone.err) >= count
+                            or alone.p.poll() is not None, timeout=20), alone.err
+                        assert sum('host allowlist updated' in line for line in alone.err) >= count, alone.err
+
+                rpc(dict(jsonrpc="2.0", id=1, method="initialize",
+                         params={"protocolVersion": "2024-11-05", "capabilities": {},
+                                 "clientInfo": {"name": "fixture", "version": "1"}}))
+                rpc(dict(jsonrpc="2.0", method="notifications/initialized"), 202)
+                err, meta, reply = files('open_read', {"root": "export", "path": "big.bin"})
+                assert err, reply
+                assert access('show-features', CLIENT_PK).stdout == row('none')
+                refused = access('grant-features', CLIENT_PK, 'shell', code=2)
+                assert '--i-understand-shell-runs-commands' in refused.stderr, refused
+                published = len(host_events())
+                granted = access('grant-features', CLIENT_NPUB, 'files-read')
+                assert granted.stdout == row('files-read'), granted
+                events = host_events()
+                assert len(events) == published + 1, events
+                tags = private_tags(events[-1])
+                assert ["metadesk-features", CLIENT_PK, "v1:files-read"] in tags, tags
+                with relay.lock:
+                    assert relay.oks > oks
+                alone_updates(1)
+                err, meta, reply = files('open_read', {"root": "export", "path": "big.bin"})
+                assert not err and meta.get('handle'), reply
+                print('PASS: standalone MCP host: grant-features publishes with relay OK and the '
+                      'NIP-98 caller can open an exported file')
+                revoked = access('revoke-features', CLIENT_PK, 'files-read')
+                assert revoked.stdout == row('none'), revoked
+                alone_updates(2)
+                err, meta, reply = files('open_read', {"root": "export", "path": "big.bin"})
+                assert err, reply
+                print('PASS: standalone MCP host: revoke-features refuses new opens')
+                alone.p.send_signal(signal.SIGTERM)
+                alone.finish(0)
         finally:
             for server in servers:
                 server.shutdown()

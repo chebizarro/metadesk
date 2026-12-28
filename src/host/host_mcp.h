@@ -23,6 +23,12 @@ typedef struct HostMcpAcl HostMcpAcl;
  * SIGINT/SIGTERM already (bridge threads inherit the mask). */
 HostMcpAcl *host_mcp_acl_start(const char *const *relay_urls, int relay_count);
 
+/* The started bridge, for the standalone host's management endpoint: its
+ * access edits sign and publish the replacement allowlist through it (NULL
+ * without an ACL). host_mcp_acl_halt stops it ahead of md_management_stop. */
+MdNostr *host_mcp_acl_nostr(HostMcpAcl *acl);
+void host_mcp_acl_halt(HostMcpAcl *acl);
+
 /* Watch the stream host's existing projection. No new account or REQ.
  * Caller must stop nostr before joining the borrowed watcher. */
 HostMcpAcl *host_mcp_acl_create_borrowed(void);

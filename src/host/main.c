@@ -2850,6 +2850,13 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         if (!md_input_is_ready(input))
             fprintf(stderr, "host[mcp]: input unavailable; action tools disabled\n");
     }
+    /* Optional live NIP-98 source; outlives the bridge's HTTP handlers. It
+     * starts before management, which edits the same loaded allowlist
+     * (md-l3n0): feature grants then work as they do on a co-host. */
+    if (acl_relays) {
+        acl = host_mcp_acl_start(acl_relays, acl_relay_count);
+        if (!acl) goto cleanup;
+    }
     /* Local startup only, before any transport can admit a caller. Capture
      * is optional: failure never changes accessibility or input status. */
     if (services->policy->enabled || management_socket) {
@@ -2864,7 +2871,8 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         const MdAccount *role = NULL;
         if (!management_socket && !md_accounts_open_snapshot(NULL,NULL,&accounts))
             role = md_accounts_role(accounts,MD_ACCOUNT_HOST);
-        management = md_management_start(&access,NULL,role ? role->pubkey : MD_MANAGEMENT_MCP_KEY,
+        management = md_management_start(&access,host_mcp_acl_nostr(acl),
+                                          role ? role->pubkey : MD_MANAGEMENT_MCP_KEY,
                                           management_socket,0,NULL,NULL);
         md_accounts_destroy(accounts);
         if (!management && management_socket) goto cleanup;
@@ -2937,11 +2945,6 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         .http_allow_npub_count = http_auth->http_allow_npub_count,
         .http_allow_file = http_auth->http_allow_file,
     };
-    /* Optional live NIP-98 source; outlives the bridge's HTTP handlers. */
-    if (acl_relays) {
-        acl = host_mcp_acl_start(acl_relays, acl_relay_count);
-        if (!acl) goto cleanup;
-    }
 #ifdef MD_HAVE_SCREENSHOT
     services->screenshot = host_screenshot_service_slot(services);
 #endif
@@ -2978,6 +2981,12 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     rc = md_mcp_bridge_run_supervised(bridge) < 0 ? 1 : 0;
 
 cleanup:
+#ifdef _WIN32
+    md_management_quiesce(management);
+#endif
+    /* As on a co-host: stop the allowlist bridge before joining management,
+     * whose pending feature edit may be waiting for a relay OK. */
+    host_mcp_acl_halt(acl);
     md_management_stop(management);
     md_mcp_bridge_fence(bridge);
     host_mcp_stop_services(md_mcp_bridge_get_server(bridge), &mcp);

@@ -4,7 +4,8 @@
  * (md-ah9.3, container-runtime plan §7.7 item 4).
  *
  * Cost, made explicit: enabling this source in MCP mode restores the saved
- * host role (its signer must be reachable; signing is never requested),
+ * host role (its signer must be reachable; signing is requested only when the
+ * owner edits the allowlist over the management endpoint, md-l3n0),
  * opens one WebSocket per --relay and issues exactly one REQ
  * {kinds:[30000], authors:[host], #d:[metadesk-allowlist], limit:1} that is
  * kept open for live replacements. No gift-wrap DM subscription, session log,
@@ -188,6 +189,12 @@ bool host_mcp_acl_watch_borrowed(HostMcpAcl *acl, MdNostr *nostr) {
     acl->nostr = nostr;
     acl->watch_started = pthread_create(&acl->watch_thread, NULL, acl_watch_thread, acl) == 0;
     return acl->watch_started;
+}
+
+MdNostr *host_mcp_acl_nostr(HostMcpAcl *acl) { return acl ? acl->nostr : NULL; }
+
+void host_mcp_acl_halt(HostMcpAcl *acl) {
+    if (acl && !acl->borrowed) md_nostr_stop(acl->nostr);
 }
 
 uint32_t host_mcp_acl_grant(const char *pubkey_hex, void *userdata) {
