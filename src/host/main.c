@@ -331,6 +331,11 @@ static MdHostGrantUpdate host_grant_update(HostCtx *ctx) {
 #ifdef HAVE_HOST_PTY
 static bool host_pty_send(void *, const MdFeatureFrame *, MdFeatureSendClass, bool);
 
+/* NULL without host services, which the host_pty_stream_* calls accept. */
+static HostPty *host_ctx_pty(const HostCtx *ctx) {
+    return ctx->services ? ctx->services->pty.instance : NULL;
+}
+
 static void host_pty_changed(void *data) {
     HostCtx *ctx = data;
     pthread_mutex_lock(&ctx->client_mu);
@@ -340,7 +345,7 @@ static void host_pty_changed(void *data) {
 
 /* client_mu held; retire stream IDs as well as terminating their processes. */
 static void host_pty_revoke_binding(HostCtx *ctx) {
-    host_pty_stream_revoke(ctx->services->pty.instance, ctx->control_epoch);
+    host_pty_stream_revoke(host_ctx_pty(ctx), ctx->control_epoch);
     for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i) {
         MdFeatureOperation *op = &ctx->feature_ops.active[i];
         if (op->id && op->feature == MD_WIRE_SHELL) {
@@ -389,7 +394,7 @@ static void *host_write_packets(void *arg) {
             md_feature_queue_prune(&w->feature, update.grants.features, ctx->control_epoch);
 #ifdef HAVE_HOST_PTY
             if (update.grants.features & MD_FEATURE_SHELL)
-                host_pty_stream_pump(ctx->services->pty.instance, ctx->control_epoch, &ctx->feature_ops, host_pty_send, ctx);
+                host_pty_stream_pump(host_ctx_pty(ctx), ctx->control_epoch, &ctx->feature_ops, host_pty_send, ctx);
 #endif
             if (!md_feature_queue_take(&w->feature, w->video.count != 0, &w->files,
                                       md_monotonic_ns(), &pkt, &ready_ns)) {
@@ -421,7 +426,7 @@ static void *host_write_packets(void *arg) {
 #endif
 #ifdef HAVE_HOST_PTY
         if (feature == MD_FEATURE_SHELL && pkt.terminal)
-            host_pty_stream_terminal_dequeued(ctx->services->pty.instance, pkt.epoch,
+            host_pty_stream_terminal_dequeued(host_ctx_pty(ctx), pkt.epoch,
                                               &ctx->feature_ops, pkt.feature.operation_id);
 #endif
         uint8_t stamp[MD_FEATURE_HEADER_SIZE + 128];
@@ -1652,7 +1657,7 @@ static bool host_pty_send(void *data, const MdFeatureFrame *frame, MdFeatureSend
 
 static void host_handle_pty(HostCtx *ctx, const MdFeatureFrame *f, MdFeatureOperation *op,
                             const cJSON *json, MdFeatureAdmission admission) {
-    host_pty_stream_receive(ctx->services->pty.instance, ctx->control_epoch, ctx->pending_client_pk,
+    host_pty_stream_receive(host_ctx_pty(ctx), ctx->control_epoch, ctx->pending_client_pk,
         f, op, json, admission, host_pty_send, ctx);
 }
 #endif

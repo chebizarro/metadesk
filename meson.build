@@ -1215,12 +1215,12 @@ if enable_client
       cc.find_library('uuid'),
     ]
   endif
-  client_sources = files(
+  # Everything but main.c, which tests/viewer_stream_fixture.c includes.
+  client_support_sources = files(
     'src/client/clipboard_files.c',
     'src/client/file_actions.c',
     'src/client/file_picker.c',
     file_picker,
-    'src/client/main.c',
     'src/client/viewer_files.c',
     'src/client/viewer_input.c',
     'src/client/viewer_screenshot.c',
@@ -1228,6 +1228,7 @@ if enable_client
     'src/client/render.c',
     'src/client/ui.cpp',
   )
+  client_sources = client_support_sources + files('src/client/main.c')
   terminal_sources = []
   terminal_deps = []
   terminal_args = []
@@ -1874,6 +1875,18 @@ if host_binding_av_route
   host_binding_deps += [dep_sdl2] + client_audio_deps
   host_binding_args += client_audio_args
 endif
+if is_variable('dep_audio_pipewire') and dep_audio_pipewire.found()
+  # The real host's Linux audio-live source; --stream-fixture replaces its capture.
+  host_binding_sources += files('src/host/audio_pipewire.c')
+  host_binding_deps += dep_audio_pipewire
+  host_binding_args += '-DMD_HAVE_AUDIO_PIPEWIRE'
+endif
+if vterm_dep.found() and host_os != 'windows'
+  # The shell feature, as the real host builds it (tests/viewer_stream_session.py).
+  host_binding_sources += pty_posix_sources + files('src/host/host_pty.c')
+  host_binding_deps += pty_posix_deps + [vterm_dep]
+  host_binding_args += pty_posix_args + ['-DHAVE_HOST_PTY']
+endif
 test_host_binding = executable('test_host_binding', host_binding_sources,
   c_args : host_binding_args + ['-DHOST_FILES_TEST'], dependencies : host_binding_deps)
 test('host_binding', test_host_binding, timeout : 30)
@@ -1921,6 +1934,19 @@ if enable_nip5f and enable_client and (host_os == 'linux' or host_os == 'darwin'
     args : [files('tests/direct_ip_session.py'), metadesk_host, metadesk_client,
             access_signer_fixture, '--live-grants', 'both-new'],
     timeout : 90)
+  if audio_found and client_audio_sources.length() > 0 and terminal_sources.length() > 0
+    # md-ky28: the real viewer main loop, its renders paced by SDL's
+    # simulated vsync on the offscreen driver, against the real host.
+    viewer_stream_fixture = executable('viewer_stream_fixture',
+      files('tests/viewer_stream_fixture.c') + client_support_sources + client_audio_sources + terminal_sources,
+      c_args : client_audio_args + terminal_args + ['-DMD_RENDER_HEADLESS_TEST'], cpp_args : terminal_args,
+      include_directories : [core_inc, include_directories('src/client')],
+      dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps + client_audio_deps + terminal_deps)
+    test('viewer keeps live audio and a terminal on a busy stream', accounts_python,
+      args : [files('tests/viewer_stream_session.py'), test_host_binding, viewer_stream_fixture,
+              access_signer_fixture],
+      timeout : 150, is_parallel : false)
+  endif
   test('host first FIPS route failure recovery', accounts_python,
     args : [files('tests/direct_ip_session.py'), metadesk_host, metadesk_client,
             access_signer_fixture, '--route-recovery'],

@@ -14,9 +14,16 @@
 #define md_stream_send_progress test_send_progress
 #define md_a11y_create test_host_a11y_create
 #define md_mcp_bridge_run_supervised test_host_mcp_run
+#ifdef MD_HAVE_AUDIO_PIPEWIRE
+#define host_audio_pipewire_start test_audio_pipewire_start
+#endif
 #include "../src/host/main.c"
 #undef md_a11y_create
 #undef md_mcp_bridge_run_supervised
+#ifdef MD_HAVE_AUDIO_PIPEWIRE
+#undef host_audio_pipewire_start
+bool host_audio_pipewire_start(HostServices *);
+#endif
 #include "../src/host/capture_owner.c" /* share the fixture's md_capture_create */
 #undef main
 #ifdef MD_HAVE_SCREENSHOT
@@ -80,6 +87,133 @@ int test_set_quality(MdEncoder *e,uint32_t w,uint32_t h,uint32_t fps,uint32_t br
 }
 static bool fake_output_capture, fail_output_capture;
 static bool cohost_fixture;
+
+#ifndef _WIN32
+#include "capture_sck_audio.h"
+#include <math.h>
+/* --stream-fixture (md-ky28): the real host serving a busy stream, as a
+ * mirrored desktop does: a 60 fps capture whose content always changes and,
+ * when the policy enables audio, a 20 ms tone block delivered the way the
+ * native source delivers it (ScreenCaptureKit's audio output on macOS, an
+ * armed endpoint elsewhere). The device clock runs on absolute deadlines. */
+static bool stream_fixture;
+#define STREAM_FIXTURE_W 640u
+#define STREAM_FIXTURE_H 360u
+#define STREAM_FIXTURE_FRAME_NS UINT64_C(16666667)
+#define STREAM_FIXTURE_BLOCK 960u /* 20 ms at 48 kHz */
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t thread;
+    bool started, stop;
+    const MdSckAudioSource *sck;
+    HostAudio *audio;
+    uint64_t generation;
+} stream_audio;
+
+static void *stream_fixture_audio_main(void *arg) {
+    (void)arg;
+    static float pcm[STREAM_FIXTURE_BLOCK * 2];
+    uint64_t next = md_monotonic_ns(), sample = 0;
+    pthread_mutex_lock(&stream_audio.mu);
+    while (!stream_audio.stop) {
+        next += UINT64_C(20000000);
+        while (!stream_audio.stop && md_monotonic_ns() < next)
+            md_cond_timedwait_until(&stream_audio.cv, &stream_audio.mu, next);
+        if (stream_audio.stop) break;
+        pthread_mutex_unlock(&stream_audio.mu);
+        for (unsigned i = 0; i < STREAM_FIXTURE_BLOCK; i++, sample++)
+            pcm[2 * i] = pcm[2 * i + 1] = 0.2f * sinf((float)(sample % 48000u) * 0.0575958653f); /* 440 Hz */
+        uint64_t ns = md_capture_clock_ns();
+        if (stream_audio.sck) {
+            const float *const planes[2] = {pcm, NULL};
+            if (stream_audio.sck->demand(stream_audio.sck->data))
+                stream_audio.sck->pcm(stream_audio.sck->data, 48000, 2, false, planes,
+                                      STREAM_FIXTURE_BLOCK, ns);
+        } else if (host_audio_demand(stream_audio.audio, stream_audio.generation)) {
+            HostAudioPcm block = {
+                .format = {48000, 2, HOST_AUDIO_FL_FR, HOST_AUDIO_F32, false},
+                .planes = {pcm, NULL}, .frames = STREAM_FIXTURE_BLOCK, .capture_ns = ns,
+            };
+            host_audio_push(stream_audio.audio, stream_audio.generation, &block);
+        }
+        pthread_mutex_lock(&stream_audio.mu);
+    }
+    pthread_mutex_unlock(&stream_audio.mu);
+    return NULL;
+}
+
+static void stream_fixture_audio_start(const MdSckAudioSource *sck, HostAudio *audio, uint64_t generation) {
+    if (stream_audio.started) return;
+    stream_audio.sck = sck;
+    stream_audio.audio = audio;
+    stream_audio.generation = generation;
+    stream_audio.stop = false;
+    MD_CHECK(!pthread_mutex_init(&stream_audio.mu, NULL));
+    MD_CHECK(!md_cond_init_monotonic(&stream_audio.cv));
+    MD_CHECK(!pthread_create(&stream_audio.thread, NULL, stream_fixture_audio_main, NULL));
+    stream_audio.started = true;
+    puts("fixture: synthetic audio source armed");
+}
+
+/* Capture stops before the audio service is destroyed. */
+static void stream_fixture_audio_stop(void) {
+    if (!stream_audio.started) return;
+    pthread_mutex_lock(&stream_audio.mu);
+    stream_audio.stop = true;
+    pthread_cond_signal(&stream_audio.cv);
+    pthread_mutex_unlock(&stream_audio.mu);
+    pthread_join(stream_audio.thread, NULL);
+    pthread_cond_destroy(&stream_audio.cv);
+    pthread_mutex_destroy(&stream_audio.mu);
+    stream_audio.started = false;
+}
+
+static int stream_fixture_frame(MdCaptureCtx *c, MdFrame *f, uint32_t timeout) {
+    static uint8_t pixels[STREAM_FIXTURE_W * STREAM_FIXTURE_H * 4];
+    static uint64_t next;
+    static uint32_t seq, noise = 2463534242u;
+    uint64_t now = md_monotonic_ns();
+    if (!next) next = now;
+    if (next > now) {
+        uint64_t wait_ms = (next - now + 999999) / 1000000;
+        if (wait_ms > timeout) {
+            poll(NULL, 0, (int)timeout);
+            return MD_CAPTURE_IDLE;
+        }
+        poll(NULL, 0, (int)wait_ms);
+    }
+    next += STREAM_FIXTURE_FRAME_NS;
+    seq++;
+    /* A moving block of noise on a flat background: every frame codes to a
+     * real, changing packet, as a mirrored desktop does. */
+    memset(pixels, 40, sizeof(pixels));
+    unsigned bx = (seq * 7u) % (STREAM_FIXTURE_W - 160u), by = (seq * 3u) % (STREAM_FIXTURE_H - 120u);
+    for (unsigned y = by; y < by + 120u; y++)
+        for (unsigned x = bx; x < bx + 160u; x++) {
+            noise ^= noise << 13; noise ^= noise >> 17; noise ^= noise << 5;
+            uint8_t *px = pixels + ((size_t)y * STREAM_FIXTURE_W + x) * 4;
+            px[0] = (uint8_t)noise; px[1] = (uint8_t)(noise >> 8); px[2] = (uint8_t)(noise >> 16); px[3] = 255;
+        }
+    c->width = STREAM_FIXTURE_W;
+    c->height = STREAM_FIXTURE_H;
+    c->output_rect = (MdCaptureRect){0, 0, STREAM_FIXTURE_W, STREAM_FIXTURE_H};
+    *f = (MdFrame){.width = STREAM_FIXTURE_W, .height = STREAM_FIXTURE_H, .stride = STREAM_FIXTURE_W * 4,
+        .data = pixels, .data_size = sizeof(pixels), .buf_type = MD_BUF_CPU,
+        .format = MD_PIX_CAPTURE_BGRA, .seq = seq, .timestamp_ns = md_capture_clock_ns()};
+    return 0;
+}
+
+#ifdef MD_HAVE_AUDIO_PIPEWIRE
+bool test_audio_pipewire_start(HostServices *s) {
+    if (!stream_fixture) return host_audio_pipewire_start(s);
+    uint64_t generation;
+    HostAudio *audio = host_audio_arm(s, s->policy->audio_source, &generation);
+    if (audio) stream_fixture_audio_start(NULL, audio, generation);
+    return audio != NULL;
+}
+#endif
+#endif
 #ifndef _WIN32
 static bool consent_fixture; /* --consent-host-fixture reads synthetic consent from stdin */
 static int capture_failure_fd = -1;
@@ -91,6 +225,7 @@ static MdCaptureCtx *injected_capture; /* transferred to the owner by the next c
 MdCaptureCtx *md_capture_create(const MdCaptureConfig *cfg);
 static int output_start(MdCaptureCtx *c) {
 #ifndef _WIN32
+    if (stream_fixture && c->config.sck_audio) stream_fixture_audio_start(c->config.sck_audio, NULL, 0);
     if (cohost_fixture) {
         if (!c->config.no_interaction || !c->config.unattended) return MD_CAPTURE_INTERACTION_REQUIRED;
         cohost_arming_thread = pthread_self();
@@ -112,6 +247,7 @@ static int output_start(MdCaptureCtx *c) {
 static int output_frame(MdCaptureCtx *c,MdFrame *f,uint32_t timeout) {
     uint32_t seq = 0;
 #ifndef _WIN32
+    if (stream_fixture) return stream_fixture_frame(c, f, timeout);
     if (cohost_fixture && cohost_frames < 2) {
         seq = ++cohost_frames;
         if ((seq == 1) != pthread_equal(cohost_arming_thread, pthread_self())) abort();
@@ -136,6 +272,9 @@ static void output_release(MdCaptureCtx *c,MdFrame *f) {
     if (cohost_fixture && f->seq == 2) puts("fixture: stream worker published frame 2");
 }
 static void output_stop(MdCaptureCtx *c) {
+#ifndef _WIN32
+    stream_fixture_audio_stop();
+#endif
     if (cohost_fixture && c->active) puts("fixture: capture stopped");
     c->active = false;
 }
@@ -196,7 +335,11 @@ MdA11yCtx *test_host_a11y_create(void) {
 #endif
         return ctx;
     }
-    if (!mcp_capture_failure_test && !cohost_fixture) return md_a11y_create();
+    if (!mcp_capture_failure_test && !cohost_fixture
+#ifndef _WIN32
+        && !stream_fixture
+#endif
+        ) return md_a11y_create();
     static const MdA11yBackend backend = { .get_tree = mcp_fixture_tree };
     MdA11yCtx *ctx = calloc(1, sizeof(*ctx));
     MD_CHECK(ctx);
@@ -4664,6 +4807,15 @@ int main(int argc, char **argv) {
         a11y_unavailable = !strcmp(argv[1], "--no-a11y-fixture");
         capture_failure_fd = atoi(argv[2]);
         return md_host_main_not_run(argc - 2, argv + 2);
+    }
+#ifdef HAVE_PTY_POSIX
+    /* The PTY launcher re-executes this binary as its supervisor. */
+    if (argc > 1 && !strcmp(argv[1], "--internal-pty-supervisor"))
+        return md_host_main_not_run(argc, argv);
+#endif
+    if (argc > 2 && !strcmp(argv[1], "--stream-fixture")) {
+        stream_fixture = fake_output_capture = true;
+        return md_host_main_not_run(argc - 1, argv + 1);
     }
     if (argc > 2 && !strcmp(argv[1], "--consent-host-fixture")) {
         fake_output_capture = consent_fixture = true;
