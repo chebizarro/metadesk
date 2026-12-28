@@ -20,9 +20,8 @@ of the same source that renders every scene once (light, default size).
    build doesn't include (read from the build's recorded options) must be
    reported as skipped and absent, and every other scene present.
    Without a window server the render is skipped and so is this test (77).
-Throughout, HOME and XDG_CONFIG_HOME point at a decoy holding a relay
-preferences file, and the real runtime directory (/private/tmp/metadesk-UID
-and any XDG_RUNTIME_DIR) must be neither created nor modified.
+Throughout, HOME, XDG_CONFIG_HOME and XDG_RUNTIME_DIR point at private
+canaries. The decoy relay preferences, home and runtime must stay unchanged.
 """
 import os
 import shutil
@@ -52,29 +51,34 @@ def state(path):
     return st.st_ino, st.st_mtime_ns, sorted(os.listdir(path)) if path.is_dir() else None
 
 
-runtime = [Path(f'/private/tmp/metadesk-{os.getuid()}')]
-if os.environ.get('XDG_RUNTIME_DIR'):
-    runtime.append(Path(os.environ['XDG_RUNTIME_DIR']))
-runtime_before = {p: state(p) for p in runtime}
-tmp_snapshots = Path('/private/tmp/snapshots')
-tmp_existed = tmp_snapshots.exists()
-
 scratch = Path(tempfile.mkdtemp(prefix='snapshot-guard-', dir=build))
 fake_root = None
-forged = build / 'snapshots' / 'run-forged-by-guard-test'
 try:
-    home, config = scratch / 'home', scratch / 'config'
+    home, config, runtime = scratch / 'home', scratch / 'config', scratch / 'runtime'
+    runtime.mkdir(mode=0o700)
+    runtime_before = state(runtime)
     prefs = config / 'metadesk' / 'manager-relays.ini'
     prefs.parent.mkdir(parents=True)
     home.mkdir()
     prefs.write_text('[relays]\nbootstrap=wss://user.example/;\n')
     before = prefs.read_bytes(), prefs.stat().st_mtime_ns
     env = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home), XDG_CONFIG_HOME=str(config),
-               XDG_STATE_HOME=str(scratch / 'state'), XDG_CACHE_HOME=str(scratch / 'cache'))
+               XDG_STATE_HOME=str(scratch / 'state'), XDG_CACHE_HOME=str(scratch / 'cache'),
+               XDG_RUNTIME_DIR=str(runtime))
+
+    # A separate process can write to the shared build or temp directory
+    # even when Meson runs this test serially.
+    refusal_root = scratch / 'build'
+    (refusal_root / 'meson-private').mkdir(parents=True)
+    (refusal_root / 'meson-private' / 'coredata.dat').touch()
+    (refusal_root / 'src').mkdir()
+    unmarked = scratch / 'unmarked'
+    unmarked.mkdir()
     link = scratch / 'build-link'
-    link.symlink_to(build)
-    (build / 'snapshots').mkdir(exist_ok=True)
-    runs = set((build / 'snapshots').glob('run-*'))
+    link.symlink_to(refusal_root)
+    snapshots = refusal_root / 'snapshots'
+    snapshots.mkdir()
+    forged = snapshots / 'run-forged-by-guard-test'
 
     # A forged run directory with matching token and environment: there is no
     # entry point that accepts it any more.
@@ -115,18 +119,18 @@ try:
         malformed.append(root)
     refusals = [
         *[([renderer, str(root)], env) for root in malformed],
-        ([renderer, str(build) + '/' + 'x' * (path_max + 16)], env),
+        ([renderer, str(refusal_root) + '/' + 'x' * (path_max + 16)], env),
         ([renderer, deep], env),
         ([renderer, str(scratch / 'ancestor-link' / 'root')], env),
         ([renderer], env),
-        ([renderer, '/private/tmp'], env),
+        ([renderer, str(unmarked)], env),
         ([renderer, str(home)], env),
-        ([renderer, str(build / '..' / build.name)], env),
+        ([renderer, str(refusal_root / '..' / refusal_root.name)], env),
         ([renderer, str(link)], env),
-        ([renderer, str(build / 'src')], env),
+        ([renderer, str(refusal_root / 'src')], env),
         ([renderer, str(forged)], forged_env),
         ([renderer, '--fixture-run', str(forged), 'token'], forged_env),
-        ([renderer, str(build), 'extra'], env),
+        ([renderer, str(refusal_root), 'extra'], env),
     ]
     for binary in (renderer, check_renderer):
         for case, case_env in refusals:
@@ -134,7 +138,9 @@ try:
             result = subprocess.run(case, env=case_env, capture_output=True, timeout=20)
             assert result.returncode == 2, (case, result.returncode, result.stdout, result.stderr)
     assert not any((forged / 'out').iterdir()) and not any((forged / 'home').iterdir()), 'forged run directory was used'
-    assert set((build / 'snapshots').glob('run-*')) - runs == {forged}, 'a refused call created a run directory'
+    assert set(snapshots.iterdir()) == {forged}, 'a refused call changed the snapshots directory'
+    assert not any(unmarked.iterdir()), 'the unmarked root was written'
+    assert not any((refusal_root / 'src').iterdir()), 'the source subdirectory was written'
     assert sorted(os.listdir(deep_fd)) == ['meson-private'], 'the overlong root was written'
     os.close(deep_fd)
     assert sorted(os.listdir(real_parent / 'root')) == ['meson-private'], 'the root behind a symlinked ancestor was written'
@@ -178,13 +184,11 @@ try:
 
     assert (prefs.read_bytes(), prefs.stat().st_mtime_ns) == before, 'decoy relay preferences changed'
     assert not any(home.iterdir()), 'decoy home was written'
-    assert {p: state(p) for p in runtime} == runtime_before, 'the real runtime directory was created or modified'
-    assert tmp_existed or not tmp_snapshots.exists(), 'renderer wrote under /private/tmp'
+    assert state(runtime) == runtime_before, 'decoy runtime directory changed'
     print('PASS: renderer refused every root it did not create')
     if skipped:
         sys.exit(77)  # the render did not run, so the guard as a whole is skipped
 finally:
     shutil.rmtree(scratch, ignore_errors=True)
-    shutil.rmtree(forged, ignore_errors=True)
     if fake_root:
         shutil.rmtree(fake_root, ignore_errors=True)
