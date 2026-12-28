@@ -486,6 +486,9 @@ enum { CLIENT_NEGOTIATION_BUSY = -2, CLIENT_NEGOTIATION_REFUSED = -3,
        CLIENT_NEGOTIATION_RELAY_FAILED = -4, CLIENT_NEGOTIATION_LEGACY_REFUSED = -5 };
 static pthread_mutex_t g_connect_mu = PTHREAD_MUTEX_INITIALIZER;
 
+/* Longest stretch of packet handling between two renders (md-ky28). */
+#define CLIENT_DRAIN_NS UINT64_C(8000000)
+
 #ifndef MD_CLIENT_CLOCK_MS
 #define MD_CLIENT_CLOCK_MS() ((uint64_t)md_now_ms())
 #endif
@@ -2164,7 +2167,8 @@ static bool client_in_flatpak(void) {
 #endif
 }
 
-static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
+/* Keep the device queue fed; cheap enough to run between packets. */
+static void pump_client_audio(ClientCtx *ctx) {
 #ifdef MD_HAVE_CLIENT_AUDIO
     if (ctx && ctx->audio) {
         uint64_t now = md_monotonic_ns();
@@ -2174,7 +2178,13 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
         else if (revision != md_audio_playback_revision(ctx->audio)) clear_video_clock(ctx);
         present_held_video(ctx, now);
     }
+#else
+    (void)ctx;
 #endif
+}
+
+static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
+    pump_client_audio(ctx);
     if (!ctx || !ctx->overlay)
         return;
 
@@ -3200,6 +3210,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
     }
 
     /* ── Main loop ───────────────────────────────────────────── */
+    uint64_t drain_until = 0; /* nonzero: draining ready packets before a render */
 
     uint32_t last_stats_ms = md_stream_now_ms();
     uint32_t video_packets = 0;
@@ -3352,38 +3363,52 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             continue;
         }
         ctx.stream = stream;
-        if (!ctx.clipboard && (ctx.granted_caps&MD_CAP_CLIPBOARD)) {
-            ctx.clipboard=md_clipboard_create(ctx.granted_caps,ctx.clipboard_directions);
-            if (!ctx.clipboard) {
-                fprintf(stderr,"client: %s\n",md_clipboard_unavailable_reason());
-                md_stream_close_because(stream, "viewer clipboard unavailable");
+        /* A render waits for the display, so one packet per render held the
+         * viewer near the refresh rate. A mirrored desktop alone sends about
+         * that much video; live audio (and its video clock) or terminal
+         * output then outran the viewer, the backlog filled the transport and
+         * the host's write-stall watchdog dropped the session (md-ky28).
+         * Drain the packets that are already here, within a budget that
+         * keeps input and the overlay responsive, then render once. */
+        bool draining = drain_until && md_monotonic_ns() < drain_until;
+        if (!draining) {
+            drain_until = 0;
+            if (!ctx.clipboard && (ctx.granted_caps&MD_CAP_CLIPBOARD)) {
+                ctx.clipboard=md_clipboard_create(ctx.granted_caps,ctx.clipboard_directions);
+                if (!ctx.clipboard) {
+                    fprintf(stderr,"client: %s\n",md_clipboard_unavailable_reason());
+                    md_stream_close_because(stream, "viewer clipboard unavailable");
+                }
+            }
+            if (ctx.clipboard && !ctx.clipboard_files) {
+                ClientClipboardWire wire = {&ctx, client_clipboard_start, client_clipboard_send, client_clipboard_retire};
+                ctx.clipboard_files = client_clipboard_files_create(wire);
+            }
+            client_clipboard_files_pump(ctx.clipboard_files, ctx.clipboard, ctx.granted_features,
+                                        md_monotonic_ns());
+            char *clipboard_text=NULL; size_t clipboard_size=0;
+            int clipboard_result=md_clipboard_poll(ctx.clipboard,&clipboard_text,&clipboard_size);
+            if (clipboard_result==1) {
+                if (client_send_control(&ctx, MD_PKT_CLIPBOARD, MD_CAP_CLIPBOARD, clipboard_text, clipboard_size))
+                    fprintf(stderr,"client: clipboard queued (%zu bytes)\n",clipboard_size);
+                free(clipboard_text);
+            } else if (clipboard_result<0) fprintf(stderr,"client: clipboard read rejected (size, UTF-8 or platform unavailable)\n");
+
+            if (ctx.file_cli && !ctx.file_cli_started) {
+                ctx.file_cli_started = true;
+                md_viewer_file_cli_start(&ctx.file, ctx.file_cli, ctx.granted_features, md_monotonic_ns());
+            }
+            pump_client_ui(&ctx, stream);
+            if (ctx.file_cli && ctx.file_cli_started && !md_viewer_file_busy(&ctx.file)) {
+                client_file_cli_end(&ctx, ctx.file.outcome, ctx.file.status);
+                deliberate_exit = true;
+                g_running = 0;
             }
         }
-        if (ctx.clipboard && !ctx.clipboard_files) {
-            ClientClipboardWire wire = {&ctx, client_clipboard_start, client_clipboard_send, client_clipboard_retire};
-            ctx.clipboard_files = client_clipboard_files_create(wire);
+        if (!g_running || ctx.paused || ctx.switch_requested) {
+            drain_until = 0;
+            continue;
         }
-        client_clipboard_files_pump(ctx.clipboard_files, ctx.clipboard, ctx.granted_features,
-                                    md_monotonic_ns());
-        char *clipboard_text=NULL; size_t clipboard_size=0;
-        int clipboard_result=md_clipboard_poll(ctx.clipboard,&clipboard_text,&clipboard_size);
-        if (clipboard_result==1) {
-            if (client_send_control(&ctx, MD_PKT_CLIPBOARD, MD_CAP_CLIPBOARD, clipboard_text, clipboard_size))
-                fprintf(stderr,"client: clipboard queued (%zu bytes)\n",clipboard_size);
-            free(clipboard_text);
-        } else if (clipboard_result<0) fprintf(stderr,"client: clipboard read rejected (size, UTF-8 or platform unavailable)\n");
-
-        if (ctx.file_cli && !ctx.file_cli_started) {
-            ctx.file_cli_started = true;
-            md_viewer_file_cli_start(&ctx.file, ctx.file_cli, ctx.granted_features, md_monotonic_ns());
-        }
-        pump_client_ui(&ctx, stream);
-        if (ctx.file_cli && ctx.file_cli_started && !md_viewer_file_busy(&ctx.file)) {
-            client_file_cli_end(&ctx, ctx.file.outcome, ctx.file.status);
-            deliberate_exit = true;
-            g_running = 0;
-        }
-        if (!g_running || ctx.paused || ctx.switch_requested) continue;
 
         /* Receive next packet */
         MdPacketHeader hdr;
@@ -3393,16 +3418,18 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
         /* Service the software audio queue more often than a video refresh. */
         if (ctx.audio) receive_ms = 5;
 #endif
+        if (draining) receive_ms = 1; /* only what is already arriving */
         int ret = md_stream_recv(stream, &hdr, &payload, receive_ms);
 
         if (ret == 1) {
-            render_client_overlay(&ctx, stream);
+            drain_until = 0; /* nothing ready: the next pass renders */
             continue;
         }
         if (ret < 0) {
             /* Unexpected connection loss — enter reconnect loop. */
             fprintf(stderr, "client: connection lost\n");
             md_stream_close(stream); /* common loss path owns withdrawal and rearm */
+            drain_until = 0;
             continue;
         }
 
@@ -3446,10 +3473,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
 
             int64_t dec_elapsed = now_us() - dec_start;
             ctx.total_decode_us += dec_elapsed;
-
-            /* Composite the freshly decoded frame + overlay and present now,
-             * rather than waiting for the next recv timeout. */
-            render_client_overlay(&ctx, stream);
+            /* The drain's single render presents the newest frame. */
             break;
         }
 
@@ -3649,8 +3673,8 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
 
         free(payload);
 
-        /* Update and render overlay */
-        render_client_overlay(&ctx, stream);
+        pump_client_audio(&ctx);
+        if (!drain_until) drain_until = md_monotonic_ns() + CLIENT_DRAIN_NS;
 
         /* Print stats every 5 seconds */
         uint32_t now = md_stream_now_ms();
