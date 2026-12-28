@@ -892,7 +892,14 @@ static int test_compact_action_results(void) {
 
     /* Keyboard action without a target: the focused element, no walk. */
     doc = compact_act_json(agent, "{\"v\":1,\"action\":\"key_combo\",\"payload\":{\"keys\":[\"a\"]}}", &ok);
-    MD_CHECK(ok && !strcmp(jstr(doc, "method"), "key-events") && f.keys == 1);
+#ifdef __APPLE__
+    MD_CHECK(!ok && !strcmp(jstr(doc, "outcome"), "unconfirmed"));
+    MD_CHECK(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(doc, "confirmed")));
+    MD_CHECK(jstr(doc, "reason"));
+#else
+    MD_CHECK(ok);
+#endif
+    MD_CHECK(!strcmp(jstr(doc, "method"), "key-events") && f.keys == 1);
     MD_CHECK(!strcmp(jstr(cJSON_GetObjectItemCaseSensitive(doc, "focused"), "id"), "ax1:field"));
     MD_CHECK(!cJSON_HasObjectItem(doc, "target_id"));
     cJSON_Delete(doc);
