@@ -52,6 +52,7 @@ static void fake_line(GObject *source,GAsyncResult *result,gpointer data) {
         ++fake->commands; cJSON_Delete(fake->last); fake->last=cJSON_Duplicate(j,TRUE);
         cJSON *reply=cJSON_Duplicate(fake->snapshot,TRUE);
         if (!strcmp(md_manager_json_string(j,"method"),"access.list")) {
+            cJSON_DeleteItemFromObjectCaseSensitive(reply,"feature_status");
             cJSON_AddBoolToObject(reply,"policy_available",TRUE); cJSON_AddNumberToObject(reply,"policy_version",8);
             cJSON *clients=cJSON_AddArrayToObject(reply,"clients");
             cJSON_AddItemToArray(clients,cJSON_Parse("{\"peer\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"caps\":\"video,agent,monitor,clipboard\",\"review_required\":false}"));

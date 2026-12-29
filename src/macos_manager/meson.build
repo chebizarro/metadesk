@@ -34,8 +34,9 @@ custom_target('macos-manager-app',
   build_by_default : true)
 
 macos_manager_test = executable('test_macos_manager', 'test_model.m',
-  link_with : macos_manager_model,
-  dependencies : [dep_metadesk.partial_dependency(compile_args : true, includes : true), dep_cjson],
+  objc_args : '-fobjc-arc',
+  link_with : [macos_manager_model, macos_hosts_model],
+  dependencies : [dep_metadesk, dep_macos_relay_store, dependency('jansson')],
   include_directories : [core_inc, include_directories('../../tests')])
 test('macos-manager model', macos_manager_test, suite : 'macos_manager')
 

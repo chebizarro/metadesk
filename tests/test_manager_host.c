@@ -54,20 +54,30 @@ int main(void) {
     if (!canonical) { fake_stop(&fake); return 1; }
     g_free(fake.path); fake.path=g_strdup(canonical); free(canonical);
 #endif
+    cJSON *activity=cJSON_AddArrayToObject(fake.snapshot,"feature_status");
+    cJSON_AddItemToArray(activity,cJSON_Parse("{\"feature\":\"shell\",\"armed\":true,\"state\":\"ready\",\"operations\":[]}"));
+    cJSON_AddNumberToObject(fake.snapshot,"supported_features",MD_FEATURE_ALL);
+    MD_CHECK(!md_features_write(fake.snapshot,MD_FEATURE_ALL));
     g_autoptr(MdManagerHost) host=md_manager_host_new();
     md_manager_host_connect(host,fake.path);
     MANAGER_WAIT(md_manager_host_policy(host)&&!md_manager_host_busy(host));
     MD_CHECK(md_manager_host_ready(host));
     MD_CHECK(md_manager_json_uint(md_manager_host_policy(host),"policy_version")==8);
+    MD_CHECK(!cJSON_GetObjectItemCaseSensitive(md_manager_host_policy(host),"feature_status"));
+    MD_CHECK(cJSON_Compare(cJSON_GetObjectItemCaseSensitive(md_manager_host_snapshot(host),"feature_status"),activity,TRUE));
+    md_manager_host_refresh_access(host);
+    MANAGER_WAIT(!md_manager_host_busy(host));
+    MD_CHECK(cJSON_Compare(cJSON_GetObjectItemCaseSensitive(md_manager_host_snapshot(host),"feature_status"),activity,TRUE));
     cJSON *command=md_manager_host_mutation(md_manager_host_snapshot(host),"requests.decide");
     cJSON_AddStringToObject(command,"request_id","bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
     cJSON_AddStringToObject(command,"decision","approve"); cJSON_AddNumberToObject(command,"caps",1); cJSON_AddBoolToObject(command,"remember",FALSE);
     md_manager_host_command(host,command);
-    MANAGER_WAIT(fake.commands>=2);
+    MANAGER_WAIT(fake.commands>=3);
     MD_CHECK(cJSON_Compare(command,fake.last,TRUE)); cJSON_Delete(command);
     MANAGER_WAIT(!md_manager_host_busy(host));
     fake_push(&fake,fake_snapshot(3,FALSE));
     MANAGER_WAIT(md_manager_json_uint(md_manager_host_snapshot(host),"revision")==3);
+    MD_CHECK(!cJSON_GetObjectItemCaseSensitive(md_manager_host_snapshot(host),"feature_status"));
     fake_push(&fake,fake_snapshot(2,TRUE));
     /* A following frame is a semantic barrier for the older one. */
     fake_push(&fake,fake_snapshot(4,FALSE));

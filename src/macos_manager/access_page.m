@@ -113,9 +113,9 @@ static const uint32_t Caps[] = {MD_CAP_VIDEO, MD_CAP_AGENT, MD_CAP_INPUT, MD_CAP
     dispatch_queue_t _discoveryQueue; /* serial: requests are answered in order */
     BOOL _located, _noHostRole, _activated, _custom, _locating;
     id _policyGeneration;            /* remembered clients loaded for this generation */
-    MDStatusView *_status, *_accessStatus, *_screen, *_ax;
+    MDStatusView *_status, *_accessStatus, *_accessEditStatus, *_screen, *_ax;
     NSTableView *_requests, *_clients;
-    NSStackView *_features;
+    NSStackView *_features, *_accessFeatures;
     NSMapTable<NSButton *,NSDictionary *> *_featureStops;
     NSArray<NSDictionary *> *_requestRows, *_clientRows;
     NSString *_selectedToken, *_selectedPeer;
@@ -325,6 +325,7 @@ static NSString *DefaultDiscovery(NSString **hostKey) {
     ++_linkEpoch;
     NSWindow *decision = _decision; _decision = nil;
     if (decision.sheetParent) [decision.sheetParent endSheet:decision returnCode:NSModalResponseAbort];
+    _accessEditStatus.hidden = YES;
     _snapshot = nil; _policy = nil; _permissions = nil; _policyGeneration = nil;
     _selectedToken = nil; _selectedPeer = nil;
 }
@@ -359,6 +360,12 @@ static NSString *DefaultDiscovery(NSString **hostKey) {
 }
 - (void)buildAccessView {
     _accessStatus = [MDStatusView new];
+    _accessEditStatus = [MDStatusView new];
+    _accessEditStatus.hidden = YES;
+    _accessFeatures = [NSStackView new];
+    _accessFeatures.orientation = NSUserInterfaceLayoutOrientationVertical;
+    _accessFeatures.alignment = NSLayoutAttributeLeading;
+    _accessFeatures.hidden = YES;
     _notificationStatus = MDNote(@"");
     _requests = AccessTable(self, @"Pending requests");
     MDColumnNamed(_requests, @"Client", @"Client", 175, nil);
@@ -389,7 +396,7 @@ static NSString *DefaultDiscovery(NSString **hostKey) {
     for (NSView *v in @[_edit, _revoke, _kickRevoke]) [clientRow addView:v inGravity:NSStackViewGravityTrailing];
     NSStackView *stack = nil;
     self.accessView = MDPage(@[_accessStatus, MDHeader(@"Pending Requests"), requests, requestRow, MDSeparator(),
-                               MDHeader(@"Remembered Clients"), clients, clientRow], &stack);
+                               MDHeader(@"Remembered Clients"), clients, clientRow, _accessEditStatus, _accessFeatures], &stack);
     [requests.heightAnchor constraintEqualToAnchor:clients.heightAnchor].active = YES;
     [stack setCustomSpacing:MDGroupSpacing afterView:_accessStatus];
     [stack setCustomSpacing:MDGroupSpacing afterView:requestRow];
@@ -601,12 +608,12 @@ static NSString *MDFeatureOwner(NSDictionary *op, NSString **npub) {
         return [NSString stringWithFormat:@"%@ connection %@",kind,connection];
     return kind;
 }
-- (void)addFeatureRow:(NSString *)text feature:(NSString *)feature operation:(NSString *)operation
+- (void)addFeatureRowTo:(NSStackView *)section text:(NSString *)text feature:(NSString *)feature operation:(NSString *)operation
                  stop:(BOOL)stop tooltip:(NSString *)tooltip {
     NSTextField *label = MDWrappingValue(text);
     label.toolTip = tooltip;
     if (!stop || ![_snapshot[@"generation"] isKindOfClass:NSString.class]) {
-        [_features addArrangedSubview:label];
+        [section addArrangedSubview:label];
         return;
     }
     NSButton *button = MDButton(@"Stop",self,@selector(stopFeature:));
@@ -616,27 +623,31 @@ static NSString *MDFeatureOwner(NSDictionary *op, NSString **npub) {
         @"generation":_snapshot[@"generation"], @"feature":feature} mutableCopy];
     if (operation) cmd[@"operation_id"] = operation;
     [_featureStops setObject:cmd forKey:button];
-    [_features addArrangedSubview:MDRow(@[label,button])];
+    [section addArrangedSubview:MDRow(@[label,button])];
 }
 - (void)renderFeatures {
-    for (NSView *view in _features.arrangedSubviews.copy) [view removeFromSuperview];
     [_featureStops removeAllObjects];
+    [self renderFeaturesIn:_features];
+    [self renderFeaturesIn:_accessFeatures];
+}
+- (void)renderFeaturesIn:(NSStackView *)section {
+    for (NSView *view in section.arrangedSubviews.copy) [view removeFromSuperview];
     id features = _snapshot[@"feature_status"];
-    _features.hidden = ![features isKindOfClass:NSArray.class];
-    if (_features.hidden) return;
-    [_features addArrangedSubview:MDHeader(@"Host Features")];
+    section.hidden = ![features isKindOfClass:NSArray.class];
+    if (section.hidden) return;
+    [section addArrangedSubview:MDHeader(@"Host Features")];
     for (NSDictionary *f in features) {
         if (![f isKindOfClass:NSDictionary.class] || ![f[@"feature"] isKindOfClass:NSString.class]) continue;
         NSString *name = f[@"feature"];
         id ops = f[@"operations"];
         if (![ops isKindOfClass:NSArray.class]) ops = @[];
         BOOL armed = [f[@"armed"] respondsToSelector:@selector(boolValue)] && [f[@"armed"] boolValue];
-        [self addFeatureRow:[NSString stringWithFormat:@"%@ · %@%@",name,f[@"state"] ?: @"",armed ? @" · Armed" : @""]
+        [self addFeatureRowTo:section text:[NSString stringWithFormat:@"%@ · %@%@",name,f[@"state"] ?: @"",armed ? @" · Armed" : @""]
             feature:name operation:nil stop:armed || [ops count] > 0 tooltip:nil];
         for (NSDictionary *op in ops) {
             if (![op isKindOfClass:NSDictionary.class] || ![op[@"operation_id"] isKindOfClass:NSString.class]) continue;
             NSString *npub = nil, *owner = MDFeatureOwner(op,&npub);
-            [self addFeatureRow:[NSString stringWithFormat:@"%@ · Operation %@ · %@ · %@ · %@",name,
+            [self addFeatureRowTo:section text:[NSString stringWithFormat:@"%@ · Operation %@ · %@ · %@ · %@",name,
                 op[@"operation_id"],owner,op[@"transport"],op[@"direction"]]
                 feature:name operation:op[@"operation_id"] stop:YES tooltip:npub];
         }
@@ -655,6 +666,9 @@ static NSString *MDFeatureOwner(NSDictionary *op, NSString **npub) {
 - (NSDictionary *)client {
     NSInteger row = _clients.selectedRow;
     NSString *key = row >= 0 && (NSUInteger)row < _clientRows.count ? _clientRows[(NSUInteger)row][@"peer"] : nil;
+    return [self clientForPeer:key];
+}
+- (NSDictionary *)clientForPeer:(NSString *)key {
     for (NSDictionary *c in _snapshot[@"locally_denied"]) if ([key isEqual:c[@"peer"]]) return c;
     for (NSDictionary *c in _policy[@"clients"]) if ([key isEqual:c[@"peer"]]) return c;
     return nil;
@@ -937,7 +951,7 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
           width:520];
     MDCapChooser *chooser=[MDCapChooser new]; chooser.sheet = sheet;
     uint32_t actual = [c[@"features"] unsignedIntValue];
-    uint32_t allowed = MDRecognizesFeatures(s) ? ([s[@"supported_features"] unsignedIntValue] | actual) & MD_FEATURE_ALL : 0;
+    uint32_t allowed = MDPolicyGrantableFeatures(s,p,c);
     NSView *boxes = [chooser viewWithAllowed:MD_HOST_ACCESS_CAPS initial:mask
         featureAllowed:allowed featureInitial:actual];
     NSGridView *form = MDForm(@[@[@"Client", MDKeyValue(MDHostFingerprint(c[@"peer"]) ?: @"Invalid key")],
@@ -956,8 +970,28 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
     _decision = sheet.window;
     [sheet beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
         if (self->_decision == sheet.window) self->_decision = nil;
-        if (!self->_closed && epoch == self->_linkEpoch && response == NSAlertSecondButtonReturn && chooser.shellConfirmed)
-            [self->_link command:MDPolicyWithFeatures(s,p,c,chooser.selected,chooser.selectedFeatures,NO,nil)];
+        if (self->_closed || epoch != self->_linkEpoch || response != NSAlertSecondButtonReturn || !chooser.shellConfirmed) return;
+        /* An unrelated activity update can advance the admission revision
+         * while the sheet is open. Use the latest revision only if the
+         * original host, policy version and exact target row still match. */
+        NSDictionary *current = self->_snapshot, *policy = self->_policy;
+        NSDictionary *client = [self clientForPeer:c[@"peer"]];
+        NSDictionary *cmd = nil;
+        if ([current[@"generation"] isEqual:s[@"generation"]] &&
+            [policy[@"policy_version"] isEqual:p[@"policy_version"]] && [client isEqual:c])
+            cmd = MDPolicyWithFeatures(current,policy,client,chooser.selected,chooser.selectedFeatures,NO,nil);
+        self->_accessEditStatus.hidden = NO;
+        if (!cmd) {
+            [self->_accessEditStatus setText:@"Access not saved. Host or policy changed; review current access before trying again."
+                                       kind:MDStatusWarning];
+            return;
+        }
+        [self->_accessEditStatus setText:@"Saving access…" kind:MDStatusWorking];
+        [self->_link command:cmd policyVersion:nil completion:^(NSString *error) {
+            if (self->_closed || epoch != self->_linkEpoch) return;
+            [self->_accessEditStatus setText:error ? [@"Access not confirmed. " stringByAppendingString:error] : @"Access saved."
+                                       kind:error ? MDStatusWarning : MDStatusOK];
+        }];
     }];
 }
 

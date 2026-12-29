@@ -174,6 +174,7 @@ static void Watchdog(void) {
 static int IPC(NSString *path) {
     __block MDHostLink *link;
     __block NSUInteger step=0;
+    __block BOOL editing=NO;
     link=[[MDHostLink alloc] initWithUpdate:^(NSString *status,NSDictionary *s,NSDictionary *p,NSDictionary *permissions,BOOL busy) {
         MD_CHECK(NSThread.isMainThread);
         if (busy) return;
@@ -182,6 +183,8 @@ static int IPC(NSString *path) {
         NSDictionary *request=[MDLiveRequests(s,now) firstObject];
         NSDictionary *cmd=nil;
         if (step==0 && revision==3 && [p[@"policy_available"] boolValue]) {
+            MD_CHECK([s[@"feature_status"] count]==MD_FEATURE_COUNT && !p[@"feature_status"]);
+            MD_CHECK(MDRecognizesFeatures(s) && [p[@"grantable_features"] unsignedIntValue]==MD_FEATURE_ALL);
             MD_CHECK(MDApprovalDefault(s,request)==MD_CAP_VIDEO);
             ++step; [link command:@{@"v":@1,@"method":@"host.permissions"}]; return;
         } else if (step==1 && revision==3 && permissions) {
@@ -194,9 +197,25 @@ static int IPC(NSString *path) {
             cmd=MDApprovalCommand(s,request,@"approve",MD_CAP_VIDEO,NO,now);
         } else if (step==4 && revision==5) {
             cmd=MDKickCommand(s,s[@"session"]);
-        } else if (step==5 && revision==6) {
-            cmd=MDPolicyCommand(s,p,[p[@"clients"] firstObject],0,NO,nil);
+        } else if (step==5 && revision==6 && !editing) {
+            editing=YES;
+            NSDictionary *set=MDPolicyWithFeatures(s,p,[p[@"clients"] firstObject],MD_CAP_VIDEO|MD_CAP_INPUT,
+                MD_FEATURE_ALL & ~MD_FEATURE_SCREENSHOT,NO,nil);
+            NSMutableDictionary *stale=[set mutableCopy]; stale[@"revision"]=@5;
+            [link command:stale policyVersion:nil completion:^(NSString *localError) {
+                MD_CHECK([localError containsString:@"changed"]);
+                [link command:set policyVersion:nil completion:^(NSString *hostError) {
+                    MD_CHECK([hostError containsString:@"Publication was not confirmed"]);
+                    step=6;
+                    [link command:set policyVersion:nil completion:^(NSString *success) {
+                        MD_CHECK(!success);
+                    }];
+                }];
+            }];
+            return;
         } else if (step==6 && revision==7) {
+            MD_CHECK([p[@"policy_version"] isEqual:@10] && [p[@"clients"][0][@"features"] isEqual:@62]);
+            MD_CHECK([s[@"feature_status"] count]==MD_FEATURE_COUNT);
             NSString *sid=s[@"session"][@"session_id"];
             MD_CHECK(!MDPolicyCommand(s,p,[p[@"clients"] firstObject],0,YES,@"stale-session"));
             cmd=MDPolicyCommand(s,p,[p[@"clients"] firstObject],0,YES,sid);

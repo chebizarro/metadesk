@@ -38,6 +38,7 @@ NSDictionary *MDParseHostFrame(NSData *data) {
     if (!Uint(j[@"v"], 1) || ![j[@"v"] isEqual:@1] || !Bool(j[@"ok"]) || !Hex(j[@"generation"], 32) ||
         !Uint(j[@"revision"], 9007199254740991.0) || (j[@"supported"] && !Uint(j[@"supported"], UINT32_MAX))) return nil;
     if (j[@"supported_features"] && !Uint(j[@"supported_features"], UINT32_MAX)) return nil;
+    if (j[@"grantable_features"] && !Uint(j[@"grantable_features"], UINT32_MAX)) return nil;
     NSArray *requests = j[@"requests"];
     if (![requests isKindOfClass:NSArray.class] || requests.count > 16) return nil;
     NSMutableSet *ids = [NSMutableSet set];
@@ -115,6 +116,11 @@ BOOL MDPolicyFeaturesEditable(NSDictionary *s, NSDictionary *c) {
     uint32_t bits = [c[@"features"] unsignedIntValue];
     return ![c[@"feature_locked"] boolValue] && (!bits || (MDRecognizesFeatures(s) && !(bits & ~MD_FEATURE_ALL)));
 }
+uint32_t MDPolicyGrantableFeatures(NSDictionary *s, NSDictionary *p, NSDictionary *c) {
+    if (!MDRecognizesFeatures(s)) return 0;
+    NSNumber *ceiling = p[@"grantable_features"] ?: s[@"supported_features"];
+    return ([ceiling unsignedIntValue] | [c[@"features"] unsignedIntValue]) & MD_FEATURE_ALL;
+}
 uint32_t MDApprovalFeatures(NSDictionary *s, NSDictionary *r) {
     return MDRecognizesFeatures(s) ?
         [s[@"supported_features"] unsignedIntValue] & [r[@"requested_features"] unsignedIntValue] & MD_FEATURE_ALL : 0;
@@ -181,7 +187,7 @@ NSDictionary *MDPolicyCommand(NSDictionary *s, NSDictionary *p, NSDictionary *c,
 NSDictionary *MDPolicyWithFeatures(NSDictionary *s, NSDictionary *p, NSDictionary *c,
     uint32_t caps, uint32_t features, BOOL remove, NSString *sessionID) {
     if (!MDPolicyFeaturesEditable(s,c) || (features & ~MD_FEATURE_ALL) ||
-        (features && (remove || !MDRecognizesFeatures(s)))) return nil;
+        (features && (remove || (features & ~MDPolicyGrantableFeatures(s,p,c))))) return nil;
     if (!c || ![p[@"policy_available"] boolValue] || ![p[@"generation"] isEqual:s[@"generation"]] ||
         [s[@"local_deny_unreadable"] boolValue] || (caps & ~MD_HOST_ACCESS_CAPS)) return nil;
     BOOL denied = [s[@"locally_denied"] containsObject:c];
@@ -248,9 +254,43 @@ static NSString *Failure(NSString *error) {
     if ([error isEqual:@"local_deny_limit"]) return @"The local removal list is full. No new removal was made.";
     if ([error isEqual:@"local_deny_unreadable"]) return @"Remembered clients are blocked until the host’s local access settings are repaired.";
     if ([error isEqual:@"publish_failed"]) return @"Publication was not confirmed. Refresh policy before retrying; a relay may already have the edit.";
+    if ([error isEqual:@"feature_not_enabled"]) return @"The host’s capability policy doesn’t allow a selected feature.";
+    if ([error isEqual:@"access_busy"]) return @"The host is applying another access edit. Review access before trying again.";
     if ([error isEqual:@"policy_unavailable"]) return @"Private policy is unavailable.";
     if ([error isEqual:@"deny_delivery_failed"]) return @"Request was closed, but delivery of the refusal was not confirmed.";
     return @"The host did not complete the operation. Review current state before trying again.";
+}
+
+NSDictionary *MDMergeHostSnapshot(NSDictionary *snapshot, NSDictionary *j) {
+    if (!j || (snapshot && ![j[@"generation"] isEqual:snapshot[@"generation"]])) return nil;
+    BOOL newAccess = !snapshot || Rev(j) >= Rev(snapshot);
+    NSDictionary *incoming = j[@"host"], *current = snapshot[@"host"];
+    unsigned long long revision = [incoming[@"discovery_revision"] unsignedLongLongValue];
+    unsigned long long previous = [current[@"discovery_revision"] unsignedLongLongValue];
+    NSMutableDictionary *s = [(newAccess ? j : snapshot) mutableCopy];
+    if ((newAccess && previous > revision) || (!newAccess && revision > previous)) {
+        NSMutableDictionary *host = [s[@"host"] mutableCopy];
+        NSDictionary *newest = newAccess ? current : incoming;
+        for (NSString *key in @[@"discovery_revision", @"public_announcement_enabled", @"public_announcement_status"])
+            host[key] = newest[key];
+        if (host) s[@"host"] = host;
+    }
+    unsigned long long presence = [incoming[@"private_presence_revision"] unsignedLongLongValue];
+    unsigned long long oldPresence = [current[@"private_presence_revision"] unsignedLongLongValue];
+    if ((newAccess && oldPresence > presence) || (!newAccess && presence > oldPresence)) {
+        NSMutableDictionary *host = [s[@"host"] mutableCopy];
+        NSDictionary *newest = newAccess ? current : incoming;
+        host[@"private_presence_revision"] = newest[@"private_presence_revision"];
+        host[@"private_presence_enabled"] = newest[@"private_presence_enabled"];
+        host[@"private_presence_off_unsaved"] = newest[@"private_presence_off_unsaved"];
+        if (host) s[@"host"] = host;
+    }
+    /* access.* replies carry admission state, not local feature activity.
+     * Only management frames can replace (or clear) that projection. */
+    if (newAccess && j[@"clients"]) s[@"feature_status"] = snapshot[@"feature_status"];
+    /* Command success is not the availability of the snapshot it carries. */
+    s[@"ok"] = @YES;
+    return s;
 }
 
 @implementation MDHostLink {
@@ -290,34 +330,11 @@ static NSString *Failure(NSString *error) {
 }
 - (void)fail:(NSString *)message { [self stop]; _status = message; [self emit]; }
 - (BOOL)apply:(NSDictionary *)j {
-    if (!j || (_snapshot && ![j[@"generation"] isEqual:_snapshot[@"generation"]])) {
+    NSDictionary *merged = MDMergeHostSnapshot(_snapshot,j);
+    if (!merged) {
         [self fail:@"Host reply invalid or host restarted. Reconnect before making decisions."]; return NO;
     }
-    BOOL newAccess = !_snapshot || Rev(j) >= Rev(_snapshot);
-    NSDictionary *incoming = j[@"host"], *current = _snapshot[@"host"];
-    unsigned long long revision = [incoming[@"discovery_revision"] unsignedLongLongValue];
-    unsigned long long previous = [current[@"discovery_revision"] unsignedLongLongValue];
-    NSMutableDictionary *s = [(newAccess ? j : _snapshot) mutableCopy];
-    if ((newAccess && previous > revision) || (!newAccess && revision > previous)) {
-        NSMutableDictionary *host = [s[@"host"] mutableCopy];
-        NSDictionary *newest = newAccess ? current : incoming;
-        for (NSString *key in @[@"discovery_revision", @"public_announcement_enabled", @"public_announcement_status"])
-            host[key] = newest[key];
-        if (host) s[@"host"] = host;
-    }
-    unsigned long long presence = [incoming[@"private_presence_revision"] unsignedLongLongValue];
-    unsigned long long oldPresence = [current[@"private_presence_revision"] unsignedLongLongValue];
-    if ((newAccess && oldPresence > presence) || (!newAccess && presence > oldPresence)) {
-        NSMutableDictionary *host = [s[@"host"] mutableCopy];
-        NSDictionary *newest = newAccess ? current : incoming;
-        host[@"private_presence_revision"] = newest[@"private_presence_revision"];
-        host[@"private_presence_enabled"] = newest[@"private_presence_enabled"];
-        host[@"private_presence_off_unsaved"] = newest[@"private_presence_off_unsaved"];
-        if (host) s[@"host"] = host;
-    }
-    /* Command success is not the availability of the snapshot it carries. */
-    s[@"ok"] = @YES;
-    _snapshot = s;
+    _snapshot = merged;
     return YES;
 }
 - (void)fetchPolicy {
@@ -409,9 +426,19 @@ static NSString *Failure(NSString *error) {
 }
 - (void)command:(NSDictionary *)command { [self command:command policyVersion:nil]; }
 - (void)command:(NSDictionary *)command policyVersion:(NSNumber *)expected {
-    if (!command) return;
+    [self command:command policyVersion:expected completion:nil];
+}
+- (void)command:(NSDictionary *)command policyVersion:(NSNumber *)expected
+     completion:(void (^)(NSString *))completion {
+    void (^finish)(NSString *) = ^(NSString *error) {
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
+    };
     dispatch_async(_queue, ^{ @autoreleasepool {
-        if (self->_closed || !self->_snapshot || self->_busy || self->_activeEpoch != atomic_load(&self->_requestedEpoch)) return;
+        if (!command || self->_closed || !self->_snapshot || self->_busy ||
+            self->_activeEpoch != atomic_load(&self->_requestedEpoch)) {
+            finish(@"The host connection or access state changed. Review access before trying again.");
+            return;
+        }
         NSString *method = command[@"method"];
         BOOL list = [method isEqual:@"access.list"], permissions = [method isEqual:@"host.permissions"];
         BOOL discovery = [method isEqual:@"host.set_discovery"];
@@ -444,30 +471,31 @@ static NSString *Failure(NSString *error) {
                 [command isEqual:MDPublicAnnouncementCommand(self->_snapshot,[command[@"public_announcement_enabled"] boolValue])];
         }
         if (![@[@"access.list",@"access.set",@"access.remove",@"host.permissions",@"requests.decide",@"session.kick",@"host.set_discovery",@"feature.stop"] containsObject:method ?: NSNull.null]) valid=NO;
-        if (!valid) { self->_status = Failure(@"conflict"); [self emit]; return; }
+        if (!valid) { self->_status = Failure(@"conflict"); [self emit]; finish(self->_status); return; }
         self->_busy = YES; [self emit];
         if (list) {
             [self fetchPolicy]; self->_busy = NO; if (self->_fd >= 0) { self->_status = self->_policy ? @"Private policy refreshed" : @"Private policy unavailable"; [self emit]; }
-            return;
+            finish(self->_policy ? nil : self->_status); return;
         }
         NSDictionary *reply = Call(self->_path, command);
         self->_busy = NO;
         if (permissions) {
             if (reply && ![reply[@"generation"] isEqual:self->_snapshot[@"generation"]]) {
-                [self fail:@"Host restarted. Reconnect before reviewing permissions."]; return;
+                [self fail:@"Host restarted. Reconnect before reviewing permissions."]; finish(self->_status); return;
             }
             NSDictionary *p = Dict(reply[@"permissions"]) ? reply[@"permissions"] : nil;
             self->_permissions = [reply[@"ok"] boolValue] && Bool(p[@"screen_recording"]) && Bool(p[@"accessibility"]) ? p : nil;
-            [self emit]; return;
+            [self emit]; finish(self->_permissions ? nil : @"Host permissions unavailable."); return;
         }
-        if (!reply) { [self fail:@"Host reply unavailable. An edit may already be durable; reconnect and review before retrying."]; return; }
-        if (![self apply:reply]) return;
+        if (!reply) { [self fail:@"Host reply unavailable. An edit may already be durable; reconnect and review before retrying."]; finish(self->_status); return; }
+        if (![self apply:reply]) { finish(self->_status); return; }
         NSString *outcome = [reply[@"ok"] boolValue] ? @"Host acknowledged the operation" : Failure(reply[@"error"]);
         if (!stop) {
             self->_policy = nil;
             [self fetchPolicy];
         }
         if (self->_fd >= 0) { self->_status = outcome; [self emit]; }
+        finish([reply[@"ok"] boolValue] ? nil : outcome);
     } });
 }
 - (void)close:(dispatch_block_t)drained {

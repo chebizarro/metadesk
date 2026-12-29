@@ -58,7 +58,7 @@ gboolean md_manager_host_validate(const cJSON *j, GError **error) {
           cJSON_IsString(cJSON_GetObjectItemCaseSensitive(session,"session_id")) &&
           strlen(md_manager_json_string(session,"session_id")) < 64))) goto invalid;
     if (cJSON_GetObjectItemCaseSensitive(j,"supported") && !uint_field(j,"supported",G_MAXUINT32)) goto invalid;
-    if (!optional_uint(j,"supported_features")) goto invalid;
+    if (!optional_uint(j,"supported_features") || !optional_uint(j,"grantable_features")) goto invalid;
     const cJSON *host = cJSON_GetObjectItemCaseSensitive(j,"host");
     if (cJSON_GetObjectItemCaseSensitive(host,"private_presence_revision") &&
         (!uint_field(host,"private_presence_revision",9007199254740991.0) ||
@@ -216,7 +216,15 @@ static gboolean apply(MdManagerHost *self, cJSON *j) {
             }
         }
     }
-    if (new_access) { cJSON_Delete(self->snapshot); self->snapshot = next; }
+    if (new_access) {
+        /* access.* replies don't carry the management feature projection. */
+        if (cJSON_GetObjectItemCaseSensitive(j,"clients")) {
+            cJSON *features = cJSON_DetachItemFromObjectCaseSensitive(self->snapshot,"feature_status");
+            cJSON_DeleteItemFromObjectCaseSensitive(next,"feature_status");
+            if (features && !cJSON_AddItemToObject(next,"feature_status",features)) cJSON_Delete(features);
+        }
+        cJSON_Delete(self->snapshot); self->snapshot = next;
+    }
     self->ready=TRUE;
     return TRUE;
 }

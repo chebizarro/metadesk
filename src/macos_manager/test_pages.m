@@ -581,10 +581,15 @@ static BOOL Hosts(MDHostsPage *page, FixtureHosts *worker, NSWindow *window) {
 @property(strong) NSMutableArray<NSDictionary *> *commands;
 @property(strong) NSMutableArray<NSString *> *paths;
 @property BOOL closed;
+@property(copy) NSString *editError;
 @end
 @implementation FixtureLink
 - (void)command:(NSDictionary *)cmd policyVersion:(NSNumber *)version {
     MD_CHECK(cmd!=nil && !version); if (cmd) [self.commands addObject:cmd];
+}
+- (void)command:(NSDictionary *)cmd policyVersion:(NSNumber *)version completion:(void (^)(NSString *))completion {
+    [self command:cmd policyVersion:version];
+    if (completion) completion(self.editError);
 }
 - (void)close:(dispatch_block_t)drained { self.closed=YES; drained(); }
 - (void)connect:(NSString *)path { [self.paths addObject:path ?: @""]; }
@@ -1807,7 +1812,7 @@ static MdCredentialStore *JourneyStore(void) {
 @interface Journey : NSObject
 @property(strong) MDManagerApp *app; @property(strong) MDHostsPage *hosts; @property(strong) JourneyHosts *worker;
 @property(strong) MDIdentityPage *identity; @property(strong) MDLocalHostPages *local; @property(strong) NSWindow *window;
-@property(copy) NSString *directory; @property MdSignerType backend;
+@property(copy) NSString *directory; @property MdSignerType backend; @property(strong) FixtureLink *link;
 @end
 @implementation Journey
 @end
@@ -1820,6 +1825,7 @@ static Journey *OpenJourney(NSString *root, NSString *name, MdSignerType backend
     NSString *directory=j.directory;
     j.hosts.accountCount=^NSUInteger{ return MDIdentityAccounts(directory,NULL).count; };
     FixtureLink *link=[[FixtureLink alloc] initWithUpdate:nil]; link.commands=[NSMutableArray array]; link.paths=[NSMutableArray array];
+    j.link=link;
     j.local=[[MDLocalHostPages alloc] initWithLinkFactory:^MDHostLink *(MDHostUpdate update) { link.push=update; return link; }];
     j.local.discover=^NSString *(NSString **hostKey) { *hostKey=nil; return nil; };
     j.identity=[[MDIdentityPage alloc] initWithHosts:j.hosts directory:directory connect:JourneyConnect credentials:^{ return JourneyStore(); }];
@@ -1835,6 +1841,79 @@ static BOOL CloseJourney(Journey *j) {
     [j.window close]; KeyWindowOverride=nil;
     NSString *error=nil; MDHostsBootstrap(@"",&error);
     return YES;
+}
+/* A bound NIP-5F client account is not the authority for the custom local
+ * management socket. Edit the remembered grant shown by that host. */
+static BOOL BoundClientAccess(NSString *root) {
+    Journey *j=OpenJourney(root,@"access-client",MD_SIGNER_NIP5F,NO);
+    CHECK(!MDIdentityAdd(j.directory,MD_SIGNER_NIP5F,@KEY,@"Fixture client").length);
+    MdCredentialStore *store=JourneyStore();
+    NSDictionary *account=MDIdentityAccounts(j.directory,NULL).firstObject;
+    NSString *error=MDIdentityBind(j.directory,store,MD_ACCOUNT_CLIENT,account,@"",NO,JourneyConnect,NULL,NULL,NULL);
+    md_credential_store_destroy(store);
+    CHECK(!error.length && [MDIdentityAccounts(j.directory,NULL).firstObject[@"client"] boolValue]);
+    CHECK(![MDIdentityAccounts(j.directory,NULL).firstObject[@"host"] boolValue]);
+
+    [j.app showSection:@"This Computer"];
+    NSTextField *custom=Field(j.local.computerView,@"Management socket");
+    CHECK(custom);
+    custom.stringValue=@"/fixture/co-host.sock";
+    [NSApp sendAction:@selector(connect:) to:j.local from:nil];
+    FixtureLink *link=j.link;
+    CHECK([link.paths.lastObject isEqual:custom.stringValue]);
+    [j.app showSection:@"Access"];
+    NSArray *names=@[@"screenshot",@"audio-live",@"audio-record",@"files-read",@"files-write",@"shell"];
+    NSMutableArray *rows=[NSMutableArray array];
+    for (NSString *name in names)
+        [rows addObject:@{@"feature":name,@"armed":@YES,@"state":@"ready",@"operations":@[]}];
+    NSDictionary *snapshot=@{@"v":@1,@"ok":@YES,@"generation":@GEN,@"revision":@24,@"session":NSNull.null,
+        @"requests":@[],@"features_v1":names,@"supported_features":@(MD_FEATURE_ALL),@"feature_status":rows};
+    NSDictionary *client=@{@"peer":@KEY,@"caps":@"video,agent",@"review_required":@NO,@"features":@0,@"feature_locked":@NO};
+    NSMutableDictionary *policy=[snapshot mutableCopy];
+    [policy removeObjectForKey:@"feature_status"];
+    [policy addEntriesFromDictionary:@{@"policy_available":@YES,@"policy_version":@7,@"clients":@[client],
+        @"grantable_features":@(MD_FEATURE_ALL)}];
+    link.push(@"Private policy refreshed",MDMergeHostSnapshot(snapshot,policy),policy,nil,NO);
+    CHECK(LabelContains(j.local.accessView,@"Host Features"));
+    for (NSString *name in names)
+        CHECK(LabelContains(j.local.accessView,[NSString stringWithFormat:@"%@ · ready · Armed",name]));
+    NSUInteger before=link.commands.count;
+    CHECK(Send(Button(j.local.accessView,@"Edit Access…")) && Await(^BOOL{ return j.window.attachedSheet!=nil; }));
+    NSView *sheet=j.window.attachedSheet.contentView;
+    for (NSUInteger i=1; i<MD_FEATURE_COUNT; ++i) {
+        NSButton *check=Button(sheet,MDAccessFeatureName((MdFeature)(1u<<i)));
+        CHECK(check && check.enabled);
+        [check performClick:nil];
+    }
+    [Button(sheet,@"I understand that shell access runs commands as me") performClick:nil];
+    /* A subscription update can arrive while the sheet is up, including
+     * changes to host feature activity that don't change this grant. */
+    NSMutableDictionary *next=[snapshot mutableCopy]; next[@"revision"]=@25;
+    link.push(@"Connected",next,policy,nil,NO);
+    NSButton *save=Button(sheet,@"Save Access");
+    CHECK(save.enabled);
+    link.editError=@"Publication was not confirmed.";
+    [save performClick:nil];
+    CHECK(Await(^BOOL{ return !j.window.attachedSheet && link.commands.count==before+1; }));
+    NSDictionary *cmd=link.commands.lastObject;
+    CHECK([cmd[@"method"] isEqual:@"access.set"] && [cmd[@"policy_version"] isEqual:@7]);
+    CHECK([cmd[@"generation"] isEqual:@GEN] && [cmd[@"revision"] isEqual:@25]);
+    CHECK([cmd[@"peer"] isEqual:@KEY] && [cmd[@"features_v1"] isEqual:names]);
+    CHECK([cmd[@"caps"] unsignedIntValue]==(MD_CAP_VIDEO|MD_CAP_AGENT));
+    CHECK([cmd[@"features"] unsignedIntValue]==(MD_FEATURE_ALL & ~MD_FEATURE_SCREENSHOT));
+    CHECK([link.paths.lastObject isEqual:@"/fixture/co-host.sock"]);
+    link.push(@"Private policy refreshed",MDMergeHostSnapshot(next,policy),[policy copy],nil,NO);
+    CHECK(LabelContains(j.local.accessView,@"Access not confirmed.") &&
+          LabelContains(j.local.accessView,@"Publication was not confirmed."));
+    /* A newer policy version is not an unrelated revision: don't apply
+     * changes reviewed against the old version. */
+    CHECK(Send(Button(j.local.accessView,@"Edit Access…")) && Await(^BOOL{ return j.window.attachedSheet!=nil; }));
+    policy[@"policy_version"]=@8;
+    link.push(@"Private policy refreshed",next,[policy copy],nil,NO);
+    [Button(j.window.attachedSheet.contentView,@"Save Access") performClick:nil];
+    CHECK(Await(^BOOL{ return !j.window.attachedSheet && LabelContains(j.local.accessView,@"Access not saved."); }));
+    CHECK(link.commands.count==before+1);
+    return CloseJourney(j);
 }
 /* One explicit deadline per journey wait (6 s: a step may chain several
  * worker round trips). On timeout it names the step and its line. */
@@ -2128,6 +2207,7 @@ static BOOL JourneySigner(NSString *root, MdSignerType backend) {
 }
 static BOOL Journeys(NSString *directory, MdSignerType backend) {
     if (!MDIdentitySupportsBackend(backend)) { puts("SKIP: no compiled local signer adapter for the journey fixtures"); return YES; }
+    if (backend==MD_SIGNER_NIP5F) CHECK(BoundClientAccess(directory));
     CHECK(JourneyInApp(directory,backend));
     CHECK(JourneyOutside(directory,backend));
     CHECK(JourneySigner(directory,backend));
@@ -2201,7 +2281,7 @@ static BOOL Run(NSString *directory) {
 }
 int main(int argc,char **argv) {
     @autoreleasepool {
-        MD_CHECK(argc==2 || (argc==3 && !strcmp(argv[2],"journeys")));
+        MD_CHECK(argc==2 || (argc==3 && (!strcmp(argv[2],"journeys") || !strcmp(argv[2],"access"))));
         CFDictionaryRef session=CGSessionCopyCurrentDictionary();
         if (!session || CGMainDisplayID()==kCGNullDirectDisplay) {
             if (session) CFRelease(session);
@@ -2211,7 +2291,10 @@ int main(int argc,char **argv) {
         CFRelease(session);
         [TestApplication sharedApplication];
         if (argc==2) Run(@(argv[1]));
-        else if (argc==3) RunJourneys(@(argv[1])); /* the new-user journeys alone (mutation checks) */
+        else if (argc==3 && !strcmp(argv[2],"access")) {
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+            BoundClientAccess(@(argv[1]));
+        } else if (argc==3) RunJourneys(@(argv[1])); /* the new-user journeys alone (mutation checks) */
         return md_test_report();
     }
 }
