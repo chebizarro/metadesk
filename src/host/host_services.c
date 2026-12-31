@@ -185,8 +185,9 @@ static void files_readiness(void *data, uint32_t feature, bool ready, unsigned l
         if (feature != (1u << i)) continue;
         HostFeatureState old_state = s->status[i];
         uint32_t old_armed = s->armed;
-        set_status(s, i, ready ? HOST_FEATURE_READY : HOST_FEATURE_FAILED,
-                   ready && (s->files_stream_armed & feature));
+        HostFeatureState state = !ready ? HOST_FEATURE_FAILED :
+                                 lost ? HOST_FEATURE_DEGRADED : HOST_FEATURE_READY;
+        set_status(s, i, state, ready && (s->files_stream_armed & feature));
         if (changed && old_state == s->status[i] && old_armed == s->armed)
             md_host_access_feature_changed(s->access);
     }
