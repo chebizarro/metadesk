@@ -577,8 +577,29 @@ static void test_local_stop(void)
     fixture_destroy(&f);
 }
 
+static void test_scaled_service_reservation(void)
+{
+    Fixture f;
+    fixture_init(&f, "near-cap-static", true);
+    uint64_t generation = host_screenshot_service_generation(f.service);
+    MD_CHECK(generation != 0 && host_screenshot_service_reserve(f.service) == MD_MCP_OK);
+    expect(call(&f, stdio_caller, START, "{}"), "code", "busy");
+    HostScreenshot image;
+    MD_CHECK(host_screenshot_service_capture_scaled(f.service, NULL, generation + 1,
+        "observation", 320, NULL, NULL, &image) == MD_MCP_STALE_GEOMETRY);
+    MD_CHECK(!image.png && !image.screenshot_id[0]);
+    MD_CHECK(host_screenshot_service_capture_scaled(f.service, NULL, generation,
+        "observation", 320, NULL, NULL, &image) == MD_MCP_OK);
+    MD_CHECK(image.width == 317 && image.height == 320 && image.generation == generation);
+    MD_CHECK(!strcmp(image.screenshot_id, "observation") && image.png && image.png_size <= MD_MCP_PNG_MAX);
+    free(image.png);
+    host_screenshot_service_release(f.service);
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
+    test_scaled_service_reservation();
     test_adapter();
     test_inflight();
     test_local_stop();

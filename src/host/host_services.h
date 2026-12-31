@@ -50,7 +50,8 @@ typedef struct {
 typedef struct {
     const MdCapabilityPolicy *policy;
     HostCaptureOwner *capture;
-    HostServiceSlot screenshot, audio, files, pty;
+    HostServiceSlot computer, screenshot, audio, files, pty;
+    bool computer_opt_in;
     atomic_uint_fast64_t generation;
     atomic_bool fenced;
     atomic_uint disarmed;

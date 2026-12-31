@@ -56,6 +56,7 @@
 #include "mcp_capture.h"
 #ifdef MD_HAVE_SCREENSHOT
 #include "screenshot_service.h"
+#include "host_computer.h"
 #endif
 #include "mcp_http.h"
 #include "bitrate_ctrl.h"
@@ -3008,6 +3009,9 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
         bool point = false;
         int rc = 0;
         if (ctx->sync.input_mu) pthread_mutex_lock(ctx->sync.input_mu);
+#ifdef MD_HAVE_SCREENSHOT
+        if (host_policy_permit(ctx, MD_CAP_INPUT)) host_computer_yield_input(ctx->services->computer.instance);
+#endif
         if (kind == MD_INPUT_EV_MOVE || kind == MD_INPUT_EV_BUTTON ||
             kind == MD_INPUT_EV_BUTTON_DOWN || kind == MD_INPUT_EV_BUTTON_UP) {
             if (ctx->sync.geometry_mu) pthread_mutex_lock(ctx->sync.geometry_mu);
@@ -3144,6 +3148,7 @@ static void usage(const char *argv0) {
     fprintf(stderr, "  --publish-session-log  Opt in to encrypted session log copies on configured relays\n");
     fprintf(stderr, "\nMCP agent interface:\n");
     fprintf(stderr, "  --mcp            Start MCP server on stdio (JSON-RPC 2.0)\n");
+    fprintf(stderr, "  --mcp-computer         Opt in to pixel input and one-call MCP screenshots\n");
     fprintf(stderr, "  --mcp-token-file PATH  MCP HTTP bearer token file (mode 0600)\n");
     fprintf(stderr, "  --mcp-public-url URL   Accepted exact NIP-98 /mcp URL (repeatable)\n");
     fprintf(stderr, "  --mcp-allow-npub NPUB  MCP HTTP authorized signer (repeatable)\n");
@@ -3255,6 +3260,22 @@ static int host_check_fips_daemon(const char *socket_path, uint32_t timeout_ms) 
 /* ── MCP lifecycle ───────────────────────────────────────────── */
 
 #ifdef MD_HAVE_SCREENSHOT
+static void destroy_computer(void *data) { host_computer_destroy(data); }
+
+static void host_mcp_computer_arm(HostServices *s, MdInput *input, pthread_mutex_t *native_mu, bool opt_in)
+{
+    if (!opt_in) return;
+    s->computer.instance = host_computer_create(s->screenshot.instance, s->capture, input, native_mu);
+    s->computer.destroy = destroy_computer;
+    if (!s->computer.instance) fprintf(stderr, "host[mcp]: pixel tool unavailable; requires armed screenshot and ready input\n");
+}
+
+static MdMcpOutcome host_mcp_computer_call(void *data, const MdMcpCaller *caller, const MdComputerArgs *args)
+{
+    HostServices *s = data;
+    return host_computer_call(s->computer.instance, caller, args);
+}
+
 static void screenshot_source_lost(void *data)
 {
     md_mcp_context_invalidate(data, MD_FEATURE_SCREENSHOT);
@@ -3299,6 +3320,9 @@ static void host_mcp_revoke(void *data, MdMcpContext *ctx, const MdMcpCaller *ow
                             uint32_t features, MdMcpLiveFeatures lookup, void *lookup_data) {
     HostServices *services = data;
     host_files_mcp_revoke(host_services_files(services), ctx, owner, features, lookup, lookup_data);
+#ifdef MD_HAVE_SCREENSHOT
+    if (features & MD_FEATURE_SCREENSHOT) host_computer_revoke(services->computer.instance, owner, lookup, lookup_data);
+#endif
 #ifdef HAVE_HOST_PTY
     host_pty_mcp_providers.revoke(services->pty.instance, ctx, owner, features, lookup, lookup_data);
 #endif
@@ -3320,6 +3344,7 @@ static void host_mcp_configure_services(MdMcpBridgeConfig *config, HostServices 
     if (services->screenshot.instance) {
         services->mcp_providers.screenshot_geometry = host_mcp_screenshot_geometry;
         services->mcp_providers.screenshot_start = host_mcp_screenshot_start;
+        if (services->computer.instance) services->mcp_providers.computer = host_mcp_computer_call;
     } else if (services->capture && (services->policy->enabled & MD_FEATURE_SCREENSHOT)) {
         fprintf(stderr, "host[mcp]: screenshot service unavailable\n");
     }
@@ -3393,7 +3418,7 @@ static bool host_mcp_serve_without_a11y(const MdMcpBridge *bridge) {
 typedef struct {
     HostServices *services;
     HostMcpCapture capture;
-    pthread_mutex_t mu;
+    pthread_mutex_t mu, input_mu;
 } HostMcpStandalone;
 
 static void host_mcp_stop_services(MdMcpServer *server, void *userdata) {
@@ -3433,6 +3458,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
                         bool capture_allowed, HostServices *services,
                         const MdCaptureConfig *capture_config, const char *management_socket) {
     int rc = 1;
+    bool computer = services->computer_opt_in;
     HostMcpStandalone mcp = { .services = services };
 #if defined(__APPLE__) && defined(MD_HAVE_HOST_AUDIO)
     MdSckAudioSource sck_audio;
@@ -3441,6 +3467,11 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     MdManagementIpc *management = NULL;
     bool access_ready = false;
     if (pthread_mutex_init(&mcp.mu, NULL) != 0) {
+        host_services_destroy(services);
+        return 1;
+    }
+    if (pthread_mutex_init(&mcp.input_mu, NULL)) {
+        pthread_mutex_destroy(&mcp.mu);
         host_services_destroy(services);
         return 1;
     }
@@ -3468,19 +3499,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         goto cleanup;
     }
 
-    /* Input serves only the accessibility action tools; without them it
-     * would just risk an input-permission prompt. */
-    if (!no_input && a11y) {
-        uint32_t width = 0, height = 0;
-        host_apply_fallback_dimensions(&width, &height,
-                                       "MCP input is independent of capture");
-        MdInputConfig input_cfg = *input_options;
-        input_cfg.screen_width = width;
-        input_cfg.screen_height = height;
-        input = md_input_create(&input_cfg);
-        if (!md_input_is_ready(input))
-            fprintf(stderr, "host[mcp]: input unavailable; action tools disabled\n");
-    }
+    MdInputConfig input_cfg = *input_options;
     /* Optional live NIP-98 source; outlives the bridge's HTTP handlers. It
      * starts before management, which edits the same loaded allowlist
      * (md-l3n0): feature grants then work as they do on a co-host. */
@@ -3518,6 +3537,15 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     uint32_t capture_features = 0;
 #ifdef MD_HAVE_SCREENSHOT
     capture_features = services->policy->enabled & MD_FEATURE_SCREENSHOT;
+#ifdef MD_HAVE_PORTAL_INPUT
+    if (computer && !no_input && capture_allowed && capture_features) {
+        const char *session_type = getenv("XDG_SESSION_TYPE");
+        bool automatic = !input_cfg.backend || !strcmp(input_cfg.backend, "auto");
+        local_capture.portal_input = automatic ?
+            session_type && !strcmp(session_type, "wayland") && md_input_portal_available() :
+            !strcmp(input_cfg.backend, "portal");
+    }
+#endif
 #endif
 #if defined(__APPLE__) && defined(MD_HAVE_HOST_AUDIO)
     if (capture_allowed && host_audio_prepare_sck(services, &sck_audio))
@@ -3556,8 +3584,21 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     (void)capture_config;
 #endif
 
+    if (!no_input && (a11y || (computer && services->capture))) {
+        host_apply_fallback_dimensions(&input_cfg.screen_width, &input_cfg.screen_height,
+                                       "MCP input startup");
+#if defined(MD_HAVE_PORTAL_INPUT) && defined(MD_HAVE_MCP_CAPTURE)
+        if (computer && services->capture && local_capture.portal_input) {
+            input_cfg.portal_session = host_capture_owner_portal_session(services->capture);
+            if (!input_cfg.portal_session) goto cleanup; /* never use unrelated portal authority */
+        }
+#endif
+        input = md_input_create(&input_cfg);
+        if (!md_input_is_ready(input)) fprintf(stderr, "host[mcp]: input unavailable; action tools disabled\n");
+    }
     MdMcpBridgeConfig cfg = {
         .a11y = a11y,
+        .input_mu = &mcp.input_mu,
         .before_supervised_stop = host_mcp_stop_services,
         .supervised_stop_userdata = &mcp,
         .input = input,
@@ -3578,6 +3619,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     };
 #ifdef MD_HAVE_SCREENSHOT
     services->screenshot = host_screenshot_service_slot(services);
+    host_mcp_computer_arm(services, input, &mcp.input_mu, computer);
 #endif
 #ifdef MD_HAVE_AUDIO_PIPEWIRE
     if (stdio_mode || management) host_audio_pipewire_start(services);
@@ -3627,6 +3669,7 @@ cleanup:
     md_mcp_bridge_destroy(bridge);
     host_mcp_acl_stop(acl);
     host_services_destroy(services);
+    pthread_mutex_destroy(&mcp.input_mu);
     if (access_ready) md_host_access_destroy(&access);
     md_desktop_access_update(&desktop, 0);
     if (input) md_input_destroy(input);
@@ -3996,6 +4039,7 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
     const char *capture_output = NULL;
     uint32_t capture_max_w = 0, capture_max_h = 0;
     bool mcp_stdio = false;
+    bool mcp_computer = false;
     bool mcp_http = false;
     const char *mcp_token_file = NULL, *mcp_allow_file = NULL;
     const char *mcp_public_urls[32], *mcp_allow_npubs[32];
@@ -4191,6 +4235,8 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
             with_stream = true;
         else if (strcmp(argv[i], "--mcp") == 0)
             mcp_stdio = true;
+        else if (strcmp(argv[i], "--mcp-computer") == 0)
+            mcp_computer = true;
         else if (strncmp(argv[i], "--mcp-tree-format=", 18) == 0 ||
                  strcmp(argv[i], "--mcp-tree-format") == 0) {
             const char *format = argv[i][17] == '=' ? argv[i] + 18
@@ -4259,6 +4305,16 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
     }
 
     bool mcp = mcp_stdio || mcp_http;
+    if (mcp_computer && (!mcp || no_input)) {
+        fprintf(stderr, "ERROR: --mcp-computer requires MCP and cannot be combined with --no-input\n");
+        return 1;
+    }
+#ifndef MD_HAVE_SCREENSHOT
+    if (mcp_computer) {
+        fprintf(stderr, "ERROR: --mcp-computer requires a screenshot-enabled build\n");
+        return 1;
+    }
+#endif
     if ((with_stream && !mcp) || (mcp_stdio && mcp_http) || (mcp_http_bind && !mcp_http) ||
         (mcp && !with_stream && signaling_option)) {
         fprintf(stderr, "ERROR: --with-stream requires one MCP transport; --mcp-http-bind requires HTTP; "
@@ -4314,6 +4370,7 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
             .max_width = capture_max_w,
             .max_height = capture_max_h,
         };
+        services.computer_opt_in = mcp_computer;
         return host_run_mcp(mcp_stdio, mcp_http, mcp_http_port, auto_accessibility,
                             accessibility_grace_ms,
                             mcp_http_bind, no_input, &input_options, mcp_tree_format,
@@ -5080,6 +5137,9 @@ start_listener:
             fprintf(stderr, "host[mcp]: cannot watch the stream host allowlist\n");
             goto shutdown;
         }
+#ifdef MD_HAVE_SCREENSHOT
+        host_mcp_computer_arm(&services, input, &ctx.input_mu, mcp_computer);
+#endif
         host_mcp_configure_services(&http_auth, &services, borrowed_acl);
         mcp_worker.bridge = host_mcp_create_bridge(&http_auth, &services);
         if (mcp_worker.bridge && !mcp_a11y && !host_mcp_serve_without_a11y(mcp_worker.bridge))

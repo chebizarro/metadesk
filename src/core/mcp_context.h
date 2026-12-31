@@ -11,6 +11,7 @@ extern "C" {
 typedef struct MdMcpContext MdMcpContext;
 typedef struct MdMcpLease MdMcpLease;
 typedef struct MdMcpBlob MdMcpBlob;
+struct MdComputerArgs;
 
 typedef enum {
     MD_MCP_LOOPBACK, MD_MCP_BEARER, MD_MCP_STATIC_NPUB,
@@ -57,6 +58,9 @@ typedef struct {
     /* Nonblocking admission, then use the contextual operation worker. */
     MdMcpOutcome (*screenshot_start)(void *host, const MdMcpCaller *caller,
                                     const uint32_t region[4], uint64_t geometry);
+    /* Optional opt-in synchronous-completion tool, called without registry locks. */
+    MdMcpOutcome (*computer)(void *host, const MdMcpCaller *caller,
+                            const struct MdComputerArgs *args);
 } MdMcpHostProviders;
 
 typedef struct {
@@ -85,6 +89,7 @@ struct MdMcpOutcome {
     char handle[33];
     MdMcpBlob *blob; /* held reference, released by the reply */
     uint64_t operation;
+    bool deferred; /* private one-call operation; transport completes it off dispatch */
     /* Optional bounded snapshot, encoded by the transport outside dispatch. */
     void *payload;
     cJSON *(*metadata)(const void *payload);
@@ -151,6 +156,10 @@ MdMcpOutcome md_mcp_operation_begin(const MdMcpCaller *caller, unsigned duration
 MdMcpOutcome md_mcp_operation_begin_notify(const MdMcpCaller *caller, unsigned duration_ms,
                                            bool large, MdMcpWork work, void *data,
                                            void (*destroy)(void *), void (*interrupt)(void *));
+/* The transport waits off dispatch before rendering. No public handle. On successful
+ * admission work owns data; otherwise destroy is called before returning. */
+MdMcpOutcome md_mcp_operation_one_shot(const MdMcpCaller *caller, unsigned budget_ms,
+    MdMcpWork work, void *data, void (*destroy)(void *), void (*interrupt)(void *));
 MdMcpOutcome md_mcp_operation_take(const MdMcpCaller *caller, const char *handle);
 MdMcpOutcome md_mcp_operation_cancel(const MdMcpCaller *caller, const char *handle);
 /* Record successful file progress or authorized shell owner interaction.
@@ -172,13 +181,19 @@ MdMcpBlob *md_mcp_lease_result(const MdMcpLease *lease, const char *state,
 /* Worker-only, before publishing: fence a screenshot blob to the selected
  * capture generation, through collection and final transport delivery. */
 void md_mcp_blob_screenshot_fence(MdMcpBlob *blob, uint64_t geometry);
+/* Called only after a successful guarded transport write; payload is owned by
+ * the blob. Callback runs under the context lock and must not reenter MCP. */
+void md_mcp_blob_on_delivery(MdMcpBlob *blob, void *payload,
+    void (*delivered)(void *, const MdMcpCaller *), void (*destroy)(void *));
+void md_mcp_reply_delivered(const MdMcpReply *reply);
 
 /* Transport-only. Join the JSON-RPC envelope to the result outside dispatch;
  * recheck authorization after assembling, just before handing off bytes. */
 bool md_mcp_reply_reserve(MdMcpReply *reply, const MdMcpCaller *caller);
 int md_mcp_reply_init(MdMcpReply *reply, const MdJsonRpcId *id,
                       MdMcpOutcome outcome, const MdMcpCaller *caller);
-char *md_mcp_reply_render(const MdMcpReply *reply, bool *guarded);
+void md_mcp_reply_complete(MdMcpReply *reply);
+char *md_mcp_reply_render(MdMcpReply *reply, bool *guarded);
 bool md_mcp_reply_can_deliver(const MdMcpReply *reply);
 void md_mcp_reply_clear(MdMcpReply *reply);
 

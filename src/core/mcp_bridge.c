@@ -84,11 +84,11 @@ MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *config)
     if (config->a11y && !(b->snapshot = md_a11y_snapshot_create(config->a11y)))
         goto fail;
 
-    /* 1. Initialize session. Input is reachable only through the
-     * accessibility action tools. */
+    /* Pixel input is independent of accessibility when explicitly armed. */
     md_session_init(&b->session);
     b->session.capabilities = MD_CAP_AGENT;
-    if (config->a11y && md_input_is_ready(config->input))
+    if ((config->a11y || (config->host_providers && config->host_providers->computer)) &&
+        md_input_is_ready(config->input))
         b->session.capabilities |= MD_CAP_INPUT;
     b->session.state = MD_SESSION_NEGOTIATING;
 
@@ -145,7 +145,8 @@ MdMcpBridge *md_mcp_bridge_create(const MdMcpBridgeConfig *config)
     b->tool_ctx.host_providers = config->host_providers;
     b->tool_ctx.host_provider_context = config->host_provider_context;
     if ((config->a11y && md_mcp_register_tools(b->server, &b->tool_ctx) != 0) ||
-        md_mcp_register_screenshot_tools(b->server, &b->tool_ctx) != 0)
+        md_mcp_register_screenshot_tools(b->server, &b->tool_ctx) != 0 ||
+        md_mcp_register_computer(b->server, &b->tool_ctx) != 0)
         goto fail;
 
     /* 5. Register resources */
