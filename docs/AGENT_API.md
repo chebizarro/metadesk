@@ -344,10 +344,13 @@ integer `[x,y]` pixels in the delivered image, with `[0,0]` at top left;
 accepts a half-open `region:[x1,y1,x2,y2]` in full-image pixels and keeps the
 original coordinate reference (`coordinate_reference:false` on the zoom).
 
-- `mouse_move`, `left_click`, `right_click`, `middle_click`, `left_mouse_down`,
-  and `scroll` take `coordinate` or `target_id`, plus `screenshot_id`.
-  Clicks optionally take up to four distinct `key_modifiers`. `left_click_drag`
-  takes either `start_coordinate` plus `coordinate` or `target_id` as its
+- `mouse_move`, `left_click`, `right_click`, `middle_click`, `double_click`,
+  `triple_click`, `left_mouse_down`, and `scroll` take `coordinate` or
+  `target_id`, plus `screenshot_id`. Clicks optionally take up to four distinct
+  `key_modifiers`. Double and triple clicks send two or three native
+  left-button press/release pairs at the same point, nominally 10 ms between
+  presses; application recognition is not verified. `left_click_drag` takes
+  `start_coordinate` plus either `coordinate` or `target_id` as its
   destination, or a `path` of 2–64 points. Scroll
   accepts signed `dx` and `dy` detents (−120…120, not both zero), or
   `scroll_direction:"up"|"down"|"left"|"right"` plus `scroll_amount:1…120`.
@@ -364,8 +367,16 @@ original coordinate reference (`coordinate_reference:false` on the zoom).
   marked `fresh:false`; `fresh:true` means the image was captured after the
   action, not that the desktop completed it. `screenshot_after:false`
   returns only the text block.
-- `cursor_position`, `double_click`, `triple_click`, and
-  `image_delivery:"resource_link"` return `unavailable` rather than falling
+- `cursor_position` takes no extra arguments and returns a text result with
+  `screenshot_id`, `coordinate:[x,y]`, `in_bounds:true`, and `source:"native"`
+  (macOS, Windows, or X11) or `source:"last_injected"` (for example on
+  Wayland). The fallback is the caller's last successful pointer injection
+  in the same capture geometry, not a live pointer reading. A native cursor
+  outside the image gives `coordinate:null` and `in_bounds:false`. Take a
+  screenshot or observe first: without a current reference it returns
+  `stale_geometry`; with a reference but neither position source, it returns
+  `unavailable`.
+- `image_delivery:"resource_link"` returns `unavailable` rather than falling
   back silently. `image_delivery` defaults to `inline`.
 
 Call `{"action":"observe"}` for the same scaled PNG plus accessibility marks

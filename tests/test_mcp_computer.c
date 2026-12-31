@@ -13,7 +13,7 @@
 
 #define COMPUTER "metadesk_computer"
 
-typedef struct { char type; int a, b; } Edge;
+typedef struct { char type; int a, b; uint64_t ns; } Edge;
 typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -21,6 +21,10 @@ typedef struct {
     Edge edges[80];
     bool fail_down;
     atomic_bool fail_up;
+    bool native_cursor;
+    unsigned click_series;
+    int series_button;
+    double cursor_x, cursor_y;
 } Recorder;
 typedef struct {
     Recorder recorder;
@@ -38,7 +42,7 @@ static int record(MdInput *input, char type, int a, int b)
     Recorder *r = input->backend_data;
     pthread_mutex_lock(&r->mu);
     if (r->n == sizeof(r->edges) / sizeof(r->edges[0])) abort();
-    r->edges[r->n++] = (Edge){type, a, b};
+    r->edges[r->n++] = (Edge){type, a, b, md_monotonic_ns()};
     pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
     return type == 'b' && (b ? r->fail_down : atomic_load(&r->fail_up)) ? -1 : 0;
@@ -48,6 +52,21 @@ static int move(MdInput *i, int x, int y) { return record(i, 'm', x, y); }
 static int button(MdInput *i, int b, int down) { return record(i, 'b', b, down); }
 static int key(MdInput *i, uint32_t k, int down) { return record(i, 'k', (int)k, down); }
 static int wheel(MdInput *i, int x, int y) { return record(i, 's', x, y); }
+static void begin_click_series(MdInput *i, int button_id)
+{
+    Recorder *r = i->backend_data;
+    r->click_series++;
+    r->series_button = button_id;
+}
+
+static bool cursor_position(MdInput *i, double *x, double *y)
+{
+    Recorder *r = i->backend_data;
+    if (!r->native_cursor) return false;
+    *x = r->cursor_x;
+    *y = r->cursor_y;
+    return true;
+}
 static uint64_t geometry(void *p) { return host_screenshot_service_generation(((Fixture *)p)->screenshots); }
 static uint32_t ready(void *p) { return geometry(p) ? MD_FEATURE_SCREENSHOT : 0; }
 static uint32_t grants(const char *key_id, uint32_t caps, void *p)
@@ -82,7 +101,9 @@ static void init_with_snapshot(Fixture *f, MdA11ySnapshot *snapshot)
     atomic_init(&f->live, MD_FEATURE_SCREENSHOT);
     atomic_init(&f->recorder.fail_up, false);
     if (pthread_mutex_init(&f->recorder.mu, NULL) || md_cond_init_monotonic(&f->recorder.cv)) abort();
-    static const MdInputBackend backend = {.mouse_move = move, .mouse_button = button, .key_event = key, .mouse_scroll = wheel};
+    static const MdInputBackend backend = {.mouse_move = move, .mouse_button = button,
+        .key_event = key, .mouse_scroll = wheel, .cursor_position = cursor_position,
+        .begin_click_series = begin_click_series};
     f->input = (MdInput){.vtable = &backend, .ready = true, .backend_data = &f->recorder};
     f->capture = host_capture_owner_create_bounded(&(MdCaptureConfig){.output = "near-cap-static"});
     HostCaptureFrame first;
@@ -270,6 +291,84 @@ static void test_computer(void)
     fini(&f);
 }
 
+static void check_cursor(Fixture *f, MdMcpCaller caller, const char *id, const char *source, int x, int y)
+{
+    cJSON *res = call(f, caller, "{\"action\":\"cursor_position\"}");
+    cJSON *meta = context_fixture_meta(res);
+    MD_CHECK(context_meta_is(meta, "source", source));
+    MD_CHECK(context_meta_is(meta, "screenshot_id", id));
+    MD_CHECK(context_meta_is(meta, "injection", "none"));
+    MD_CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(cJSON_GetObjectItem(res, "result"), "content")) == 1);
+    cJSON *coord = cJSON_GetObjectItem(meta, "coordinate");
+    if (x >= 0) {
+        MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItem(meta, "in_bounds")));
+        MD_CHECK(cJSON_GetNumberValue(cJSON_GetArrayItem(coord, 0)) == x);
+        MD_CHECK(cJSON_GetNumberValue(cJSON_GetArrayItem(coord, 1)) == y);
+    } else {
+        MD_CHECK(cJSON_IsFalse(cJSON_GetObjectItem(meta, "in_bounds")) && cJSON_IsNull(coord));
+    }
+    cJSON_Delete(meta);
+    cJSON_Delete(res);
+}
+
+static void test_click_series_and_cursor(void)
+{
+    Fixture f;
+    init(&f);
+    const char *shot = "{\"action\":\"screenshot\",\"max_long_edge\":320}";
+    const char *cursor = "{\"action\":\"cursor_position\"}";
+    char id[64], args[256];
+    expect_code(call(&f, stdio, cursor), "stale_geometry");
+    picture(call(&f, stdio, shot), id);
+    expect_code(call(&f, stdio, cursor), "unavailable");
+    snprintf(args, sizeof(args), "{\"action\":\"cursor_position\",\"screenshot_id\":\"%s\"}", id);
+    expect_code(call(&f, stdio, args), "invalid_args");
+    expect_code(call(&f, stdio, "{\"action\":\"cursor_position\",\"coordinate\":[0,0]}"), "invalid_args");
+    expect_code(call(&f, stdio, "{\"action\":\"cursor_position\",\"target_id\":\"1\"}"), "invalid_args");
+    size_t offset = 0;
+    for (unsigned count = 2; count <= 3; count++) {
+        snprintf(args, sizeof(args), "{\"action\":\"%s_click\",\"screenshot_id\":\"%s\","
+            "\"coordinate\":[0,0],\"key_modifiers\":[\"ctrl\"],\"screenshot_after\":false}",
+            count == 2 ? "double" : "triple", id);
+        cJSON *res = call(&f, stdio, args), *meta = context_fixture_meta(res);
+        MD_CHECK(context_meta_is(meta, "injection", "submitted"));
+        cJSON_Delete(meta);
+        cJSON_Delete(res);
+        int ctrl = (int)md_input_keysym_from_name("ctrl");
+        expect_edge(&f.recorder, offset++, 'k', ctrl, 1);
+        for (unsigned i = 0; i < count; i++, offset += 3) {
+            expect_edge(&f.recorder, offset, 'm', 2, 2);
+            expect_edge(&f.recorder, offset + 1, 'b', MD_MOUSE_LEFT, 1);
+            expect_edge(&f.recorder, offset + 2, 'b', MD_MOUSE_LEFT, 0);
+            if (i) {
+                uint64_t elapsed = f.recorder.edges[offset + 1].ns - f.recorder.edges[offset - 2].ns;
+                MD_CHECK(elapsed > 0 && elapsed < UINT64_C(250000000));
+#ifndef _WIN32
+                MD_CHECK(elapsed >= (2 * MD_INPUT_EVENT_SETTLE_MS - 1) * UINT64_C(1000000));
+#endif
+            }
+        }
+        expect_edge(&f.recorder, offset++, 'k', ctrl, 0);
+        MD_CHECK(f.recorder.n == offset);
+    }
+    check_cursor(&f, stdio, id, "last_injected", 0, 0);
+    f.recorder.native_cursor = true;
+    f.recorder.cursor_x = -332.5;
+    f.recorder.cursor_y = 341;
+    check_cursor(&f, stdio, id, "native", 158, 160);
+    f.recorder.cursor_x = -661;
+    check_cursor(&f, stdio, id, "native", -1, -1);
+    f.recorder.native_cursor = false;
+    picture(call(&f, stdio, shot), id);
+    check_cursor(&f, stdio, id, "last_injected", 0, 0);
+    MdMcpCaller other = stdio;
+    other.connection++;
+    picture(call(&f, other, shot), id);
+    expect_code(call(&f, other, cursor), "unavailable");
+    MD_CHECK(f.recorder.n == offset);
+    fini(&f);
+}
+
 static void test_key_interrupt(void)
 {
     Fixture f;
@@ -450,6 +549,29 @@ static void test_observe(void)
     cJSON_Delete(call(&f, stdio, click_args));
     MD_CHECK(f.recorder.n == 1 && d.activations == 1); /* no HAL click replay */
 
+    size_t offset = 1;
+    for (unsigned count = 2; count <= 3; count++) {
+        snprintf(click_args, sizeof(click_args), "{\"action\":\"%s_click\",\"screenshot_id\":\"%s\","
+            "\"target_id\":\"1\",\"screenshot_after\":false}", count == 2 ? "double" : "triple", id);
+        d.covered = true;
+        expect_code(call(&f, stdio, click_args), "stale_target");
+        MD_CHECK(f.recorder.n == offset && f.recorder.click_series == count - 2);
+        d.covered = false;
+        cJSON *res = call(&f, stdio, click_args);
+        meta = context_fixture_meta(res);
+        MD_CHECK(context_meta_is(meta, "injection", "submitted"));
+        cJSON_Delete(meta);
+        cJSON_Delete(res);
+        MD_CHECK(f.recorder.click_series == count - 1 && f.recorder.series_button == MD_MOUSE_LEFT);
+        for (unsigned i = 0; i < count; i++, offset += 3) {
+            expect_edge(&f.recorder, offset, 'm', 20, 20);
+            expect_edge(&f.recorder, offset + 1, 'b', MD_MOUSE_LEFT, 1);
+            expect_edge(&f.recorder, offset + 2, 'b', MD_MOUSE_LEFT, 0);
+        }
+        MD_CHECK(f.recorder.n == offset && d.activations == 1);
+    }
+    check_cursor(&f, stdio, id, "last_injected", 4, 4);
+
     d.root = NULL; /* backend goes away; do not serve the old snapshot */
     meta = observe(&f, "unavailable", id);
     MD_CHECK(cJSON_IsArray(cJSON_GetObjectItem(meta, "marks")) && cJSON_GetArraySize(cJSON_GetObjectItem(meta, "marks")) == 0);
@@ -459,7 +581,8 @@ static void test_observe(void)
     snprintf(move_args, sizeof(move_args), "{\"action\":\"mouse_move\",\"screenshot_id\":\"%s\","
         "\"target_id\":\"1\",\"screenshot_after\":false}", id);
     expect_code(call(&f, stdio, move_args), "stale_target");
-    MD_CHECK(f.recorder.n == 1);
+    MD_CHECK(f.recorder.n == offset);
+    check_cursor(&f, stdio, id, "last_injected", 4, 4);
     fini(&f);
     md_a11y_snapshot_destroy(snapshot);
 
@@ -479,6 +602,7 @@ int main(int argc, char **argv)
 #ifndef _WIN32
     test_stdio_eof_releases_key();
 #endif
+    test_click_series_and_cursor();
     test_delivery_and_failed_release();
     test_computer();
     test_key_interrupt();

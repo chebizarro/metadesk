@@ -40,6 +40,8 @@ typedef struct {
     int      mouse_fd;
     uint32_t screen_w;   /* ABS_X/ABS_Y range, fixed at device creation */
     uint32_t screen_h;
+    xcb_connection_t *x11;
+    xcb_window_t root;
 } UinputState;
 
 /* The device's absolute range is fixed when it is created. After
@@ -93,6 +95,7 @@ static bool uinput_is_our_event_node(struct udev_device *dev, const char *sysnam
  * creation semantics, without claiming desktop delivery. */
 typedef struct {
     xcb_connection_t *connection;
+    xcb_window_t root;
     uint8_t opcode;
     xcb_atom_t node_atom;
     int64_t deadline;
@@ -218,6 +221,7 @@ static bool consumer_watch(UinputConsumer *c) {
     xcb_screen_iterator_t it = xcb_setup_roots_iterator(xcb_get_setup(c->connection));
     while (screen-- > 0 && it.rem) xcb_screen_next(&it);
     if (!it.rem) return false;
+    c->root = it.data->root;
     struct { xcb_input_event_mask_t header; uint32_t bits; } mask = {
         { XCB_INPUT_DEVICE_ALL, 1 }, XCB_INPUT_XI_EVENT_MASK_HIERARCHY
     };
@@ -284,7 +288,7 @@ static bool consumer_wait(UinputConsumer *c, const char *node, const char *name)
     return false;
 }
 
-static int uinput_dev_create(int fd, const char *label, const char *name) {
+static int uinput_dev_create(int fd, const char *label, const char *name, UinputState *pointer) {
     struct udev *udev = udev_new();
     struct udev_monitor *mon = NULL;
     if (udev) {
@@ -343,6 +347,15 @@ static int uinput_dev_create(int fd, const char *label, const char *name) {
         ioctl(fd, UI_DEV_DESTROY);
         rc = -1;
     }
+    if (!rc && pointer && consumer.connection) {
+        /* Reuse the authenticated local connection for QueryPointer, but
+         * stop the startup-only XI2 subscription before handing it off. */
+        const xcb_input_event_mask_t none = {XCB_INPUT_DEVICE_ALL, 0};
+        xcb_input_xi_select_events(consumer.connection, consumer.root, 1, &none);
+        pointer->x11 = consumer.connection;
+        pointer->root = consumer.root;
+        consumer.connection = NULL;
+    }
     consumer_close(&consumer);
     if (mon) udev_monitor_unref(mon);
     if (udev) udev_unref(udev);
@@ -391,11 +404,12 @@ static int create_keyboard(void) {
     setup.id.version = 1;
 
     if (ioctl(fd, UI_DEV_SETUP, &setup) < 0) { close(fd); return -1; }
-    if (uinput_dev_create(fd, "keyboard", setup.name) < 0) { close(fd); return -1; }
+    if (uinput_dev_create(fd, "keyboard", setup.name, NULL) < 0) { close(fd); return -1; }
     return fd;
 }
 
-static int create_mouse(uint32_t screen_w, uint32_t screen_h) {
+static int create_mouse(UinputState *st) {
+    uint32_t screen_w = st->screen_w, screen_h = st->screen_h;
     int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
     if (fd < 0) {
         MD_LOG_I("cannot open /dev/uinput: %s", strerror(errno));
@@ -437,7 +451,7 @@ static int create_mouse(uint32_t screen_w, uint32_t screen_h) {
     setup.id.version = 1;
 
     if (ioctl(fd, UI_DEV_SETUP, &setup) < 0) { close(fd); return -1; }
-    if (uinput_dev_create(fd, "mouse", setup.name) < 0) { close(fd); return -1; }
+    if (uinput_dev_create(fd, "mouse", setup.name, st) < 0) { close(fd); return -1; }
     return fd;
 }
 
@@ -469,7 +483,7 @@ static int uinput_init(MdInputCtx *ctx) {
     if (st->kbd_fd < 0)
         MD_LOG_W("WARNING — keyboard device creation failed");
 
-    st->mouse_fd = create_mouse(st->screen_w, st->screen_h);
+    st->mouse_fd = create_mouse(st);
     if (st->mouse_fd < 0)
         MD_LOG_W("WARNING — mouse device creation failed");
 
@@ -496,6 +510,25 @@ static int uinput_mouse_move(MdInputCtx *ctx, int x, int y) {
         syn(st->mouse_fd) < 0)
         return -1;
     return 0;
+}
+
+static bool uinput_cursor_position(MdInputCtx *ctx, double *x, double *y) {
+    UinputState *st = ctx->backend_data;
+    if (!st || !st->x11) return false;
+    UinputConsumer query = {.connection = st->x11, .deadline = md_now_ms() + 25};
+    xcb_query_pointer_reply_t *reply = consumer_reply(&query,
+        xcb_query_pointer(st->x11, st->root).sequence);
+    if (!reply) {
+        /* Don't accumulate requests on a stalled or disconnected server. */
+        xcb_disconnect(st->x11);
+        st->x11 = NULL;
+        return false;
+    }
+    bool same_screen = reply->same_screen;
+    if (same_screen) { *x = reply->root_x; *y = reply->root_y; }
+    free(reply);
+    for (xcb_generic_event_t *event; (event = xcb_poll_for_queued_event(st->x11));) free(event);
+    return same_screen;
 }
 
 static int uinput_mouse_button(MdInputCtx *ctx, int button, int pressed) {
@@ -589,6 +622,7 @@ static void uinput_destroy(MdInputCtx *ctx) {
         close(st->mouse_fd);
     }
 
+    if (st->x11) xcb_disconnect(st->x11);
     free(st);
     ctx->backend_data = NULL;
 }
@@ -603,6 +637,7 @@ static const MdInputBackend uinput_backend = {
     .key_event    = uinput_key_event,
     .type_text    = uinput_type_text,
     .destroy      = uinput_destroy,
+    .cursor_position = uinput_cursor_position,
 };
 
 const MdInputBackend *md_input_backend_create(void) {

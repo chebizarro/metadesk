@@ -3,6 +3,7 @@
 #include "md_time.h"
 
 #include <openssl/evp.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +27,8 @@ typedef struct {
     HostScreenshot image;
     int64_t expires;
     MdComputerMarks marks;
+    MdComputerPoint last;
+    bool has_last;
 } Observation;
 
 typedef struct ComputerJob ComputerJob;
@@ -257,7 +260,12 @@ static void publish(void *ptr, const MdMcpCaller *caller)
         if (same_owner(caller, &c->observations[i].owner)) { slot = i; break; }
         if (c->observations[i].expires < c->observations[slot].expires) slot = i;
     }
-    c->observations[slot] = (Observation){owner_key(caller), p->image, md_now_ms() + OBSERVATION_MS, p->marks};
+    Observation *old = &c->observations[slot];
+    bool keep_last = old->has_last && same_owner(caller, &old->owner) &&
+        old->image.generation == p->image.generation;
+    *old = (Observation){.owner = owner_key(caller), .image = p->image,
+        .expires = md_now_ms() + OBSERVATION_MS, .marks = p->marks,
+        .last = old->last, .has_last = keep_last};
     pthread_mutex_unlock(&c->mu);
 }
 
@@ -323,6 +331,22 @@ static bool map_point(const HostScreenshot *image, bool normalized, MdComputerPo
     return true;
 }
 
+/* Record successful pointer movement, not an observation of where the OS
+ * placed the cursor. A replacement screenshot can reuse it on this geometry. */
+static void remember_position(ComputerJob *job, uint64_t generation, int x, int y)
+{
+    HostComputer *c = job->computer;
+    pthread_mutex_lock(&c->mu);
+    for (size_t i = 0; i < OBSERVATION_LIMIT; i++) {
+        Observation *o = &c->observations[i];
+        if (!same_owner(&job->caller, &o->owner) || o->image.generation != generation) continue;
+        o->last = (MdComputerPoint){(uint32_t)x, (uint32_t)y};
+        o->has_last = true;
+        break;
+    }
+    pthread_mutex_unlock(&c->mu);
+}
+
 static bool wait_ms(ComputerJob *job, unsigned duration)
 {
     HostComputer *c = job->computer;
@@ -336,11 +360,18 @@ static bool wait_ms(ComputerJob *job, unsigned duration)
     return valid;
 }
 
-static bool can_inject(ComputerJob *job, const MdMcpLease *lease, uint64_t geometry)
+static bool operation_current(ComputerJob *job, const MdMcpLease *lease, uint64_t geometry)
 {
     return !atomic_load(&job->interrupted) && md_mcp_lease_before_deadline(lease) &&
         host_screenshot_service_generation(job->computer->screenshots) == geometry &&
         md_input_is_ready(job->computer->input);
+}
+
+/* Single admission point for computer side effects, including native
+ * semantic activation. Called with native_mu held, before each submission. */
+static bool can_inject(ComputerJob *job, const MdMcpLease *lease, uint64_t geometry)
+{
+    return operation_current(job, lease, geometry);
 }
 
 static MdInputBounds observation_frame(const HostScreenshot *image)
@@ -379,7 +410,7 @@ static MdMcpCode inject(ComputerJob *job, const MdMcpLease *lease, const HostScr
     if (!md_mcp_lease_valid(lease)) return MD_MCP_CANCELLED;
     pthread_mutex_lock(c->native_mu);
     MdMcpCode code = MD_MCP_OK;
-    if (!can_inject(job, lease, geometry)) { code = MD_MCP_CANCELLED; goto unlock; }
+    if (!operation_current(job, lease, geometry)) { code = MD_MCP_CANCELLED; goto unlock; }
     if (count) {
         pthread_mutex_lock(&c->mu);
         bool current = current_image_locked(job, NULL);
@@ -407,18 +438,25 @@ static MdMcpCode inject(ComputerJob *job, const MdMcpLease *lease, const HostScr
     }
     swap_edges(input, &c->edges);
     int rc = 0;
-#define EDGE(expr) do { \
+#define REQUIRE_INJECTION() do { \
     if (!can_inject(job, lease, geometry)) { code = MD_MCP_CANCELLED; goto finish; } \
+} while (0)
+#define EDGE(expr) do { \
+    REQUIRE_INJECTION(); \
     *injection = MAY_BE_PARTIAL; \
     if ((rc = (expr)) < 0) { code = MD_MCP_IO_ERROR; goto finish; } \
 } while (0)
+#define POSITION(expr, p) do { \
+    EDGE(expr); \
+    remember_position(job, geometry, x[p], y[p]); \
+} while (0)
     if (a->target_id) {
         int gx, gy;
-        if (!can_inject(job, lease, geometry)) { code = MD_MCP_CANCELLED; goto finish; }
         if (a->action == MD_COMPUTER_LEFT_CLICK && !a->modifier_count && a11y->vtable->act) {
             /* Same exact-element semantic handler as metadesk_click. Keep it
              * inside the computer lease and native-input fence. */
             MdA11yActResult result = {0};
+            REQUIRE_INJECTION();
             MdA11yActOutcome outcome = a11y->vtable->act(a11y, job->target.node_id,
                                                         MD_A11Y_VERB_CLICK, &result);
             md_a11y_snapshot_invalidate(job->snapshot);
@@ -446,23 +484,36 @@ static MdMcpCode inject(ComputerJob *job, const MdMcpLease *lease, const HostScr
     }
     for (size_t i = 0; i < a->modifier_count; i++) EDGE(md_input_key_edge(input, a->modifiers[i], true));
     switch (a->action) {
-    case MD_COMPUTER_MOUSE_MOVE: EDGE(md_input_mouse_move(input, x[0], y[0])); break;
-    case MD_COMPUTER_LEFT_CLICK: case MD_COMPUTER_MIDDLE_CLICK: case MD_COMPUTER_RIGHT_CLICK: {
-        int button = a->action == MD_COMPUTER_LEFT_CLICK ? MD_MOUSE_LEFT :
-            (a->action == MD_COMPUTER_RIGHT_CLICK ? MD_MOUSE_RIGHT : MD_MOUSE_MIDDLE);
-        EDGE(md_input_button_down(input, x[0], y[0], button));
-        EDGE(md_input_button_up(input, button, false, 0, 0));
+    case MD_COMPUTER_MOUSE_MOVE: POSITION(md_input_mouse_move(input, x[0], y[0]), 0); break;
+    case MD_COMPUTER_LEFT_CLICK: case MD_COMPUTER_MIDDLE_CLICK: case MD_COMPUTER_RIGHT_CLICK:
+    case MD_COMPUTER_DOUBLE_CLICK: case MD_COMPUTER_TRIPLE_CLICK: {
+        int button = a->action == MD_COMPUTER_RIGHT_CLICK ? MD_MOUSE_RIGHT :
+            (a->action == MD_COMPUTER_MIDDLE_CLICK ? MD_MOUSE_MIDDLE : MD_MOUSE_LEFT);
+        unsigned clicks = a->action == MD_COMPUTER_TRIPLE_CLICK ? 3 : (a->action == MD_COMPUTER_DOUBLE_CLICK ? 2 : 1);
+        if (clicks > 1 && v->begin_click_series) {
+            REQUIRE_INJECTION();
+            v->begin_click_series(input, button);
+        }
+        for (unsigned i = 0; i < clicks; i++) {
+            POSITION(md_input_button_down(input, x[0], y[0], button), 0);
+            /* 5 ms per gap: nominally 10 ms between consecutive presses. */
+            if (clicks > 1) md_input_settle();
+            EDGE(md_input_button_up(input, button, false, 0, 0));
+            if (i + 1 < clicks) md_input_settle();
+        }
         break;
     }
     case MD_COMPUTER_LEFT_CLICK_DRAG:
-        EDGE(md_input_button_down(input, x[0], y[0], MD_MOUSE_LEFT));
-        for (size_t i = 1; i < count; i++) EDGE(md_input_mouse_move(input, x[i], y[i]));
+        POSITION(md_input_button_down(input, x[0], y[0], MD_MOUSE_LEFT), 0);
+        for (size_t i = 1; i < count; i++) POSITION(md_input_mouse_move(input, x[i], y[i]), i);
         EDGE(md_input_button_up(input, MD_MOUSE_LEFT, false, 0, 0));
         break;
-    case MD_COMPUTER_LEFT_MOUSE_DOWN: EDGE(md_input_button_down(input, x[0], y[0], MD_MOUSE_LEFT)); break;
+    case MD_COMPUTER_LEFT_MOUSE_DOWN:
+        POSITION(md_input_button_down(input, x[0], y[0], MD_MOUSE_LEFT), 0);
+        break;
     case MD_COMPUTER_LEFT_MOUSE_UP: EDGE(md_input_button_up(input, MD_MOUSE_LEFT, false, 0, 0)); break;
     case MD_COMPUTER_SCROLL:
-        EDGE(md_input_mouse_move(input, x[0], y[0]));
+        POSITION(md_input_mouse_move(input, x[0], y[0]), 0);
         EDGE(md_input_scroll(input, a->dx, a->dy));
         break;
     case MD_COMPUTER_TYPE: EDGE(md_input_type_text(input, a->text)); break;
@@ -487,7 +538,9 @@ static MdMcpCode inject(ComputerJob *job, const MdMcpLease *lease, const HostScr
     for (size_t i = a->modifier_count; i > 0; i--) EDGE(md_input_key_edge(input, a->modifiers[i-1], false));
     if (*injection != NO_INPUT) *injection = SUBMITTED;
 finish:
+#undef POSITION
 #undef EDGE
+#undef REQUIRE_INJECTION
     swap_edges(input, &c->edges);
     if (count) input->config = old;
     if (code && *injection != NO_INPUT) (void)release_edges(c);
@@ -548,6 +601,63 @@ static bool zoom_region(const MdComputerArgs *a, const HostScreenshot *ref, MdCa
     return true;
 }
 
+static MdMcpBlob *cursor_result(ComputerJob *job, const MdMcpLease *lease, uint64_t geometry)
+{
+    HostComputer *c = job->computer;
+    Observation ref = {0};
+    if (!md_mcp_lease_valid(lease))
+        return md_mcp_lease_result(lease, NULL, MD_MCP_CANCELLED, NULL, NULL, NULL, 0);
+    pthread_mutex_lock(c->native_mu);
+    pthread_mutex_lock(&c->mu);
+    for (size_t i = 0; i < OBSERVATION_LIMIT; i++) {
+        const Observation *o = &c->observations[i];
+        if (same_owner(&job->caller, &o->owner) && md_now_ms() < o->expires &&
+            o->image.generation == geometry) { ref = *o; break; }
+    }
+    pthread_mutex_unlock(&c->mu);
+    MdMcpCode code = MD_MCP_OK;
+    const char *source = NULL;
+    double x = 0, y = 0;
+    const HostScreenshot *image = &ref.image;
+    if (!operation_current(job, lease, geometry)) code = MD_MCP_CANCELLED;
+    else if (!ref.owner.context) code = MD_MCP_STALE_GEOMETRY;
+    else if (image->rect.width && image->rect.height && c->input->vtable->cursor_position &&
+        c->input->vtable->cursor_position(c->input, &x, &y) && isfinite(x) && isfinite(y)) {
+        source = "native";
+        x = (x - image->rect.x) * image->source_width / image->rect.width;
+        y = (y - image->rect.y) * image->source_height / image->rect.height;
+    } else if (ref.has_last) {
+        source = "last_injected";
+        x = ref.last.x + 0.5;
+        y = ref.last.y + 0.5;
+    } else code = MD_MCP_UNAVAILABLE;
+    pthread_mutex_unlock(c->native_mu);
+
+    cJSON *meta = NULL;
+    if (!code) {
+        x -= image->region.x;
+        y -= image->region.y;
+        bool in_bounds = x >= 0 && y >= 0 && x < image->region.width && y < image->region.height;
+        meta = cJSON_CreateObject();
+        int pixel[] = {0, 0};
+        if (in_bounds) {
+            pixel[0] = (int)(x * image->width / image->region.width);
+            pixel[1] = (int)(y * image->height / image->region.height);
+        }
+        cJSON *coord = in_bounds ? cJSON_CreateIntArray(pixel, 2) : cJSON_CreateNull();
+        if (!cJSON_AddItemToObject(meta, "coordinate", coord)) { cJSON_Delete(coord); code = MD_MCP_IO_ERROR; }
+        if (!code && (!cJSON_AddStringToObject(meta, "source", source) ||
+                      !cJSON_AddStringToObject(meta, "screenshot_id", image->screenshot_id) ||
+                      !cJSON_AddBoolToObject(meta, "in_bounds", in_bounds) ||
+                      !cJSON_AddStringToObject(meta, "effect", "none") ||
+                      !cJSON_AddStringToObject(meta, "injection", "none"))) code = MD_MCP_IO_ERROR;
+        if (code) { cJSON_Delete(meta); meta = NULL; }
+    }
+    MdMcpBlob *blob = md_mcp_lease_result(lease, "ready", code, meta, NULL, NULL, 0);
+    if (!code) md_mcp_blob_screenshot_fence(blob, geometry);
+    return blob;
+}
+
 static MdMcpBlob *work(const MdMcpLease *lease, void *data)
 {
     ComputerJob *job = data;
@@ -565,6 +675,7 @@ static MdMcpBlob *work(const MdMcpLease *lease, void *data)
     char id[36];
     bool fresh = false;
     uint64_t geometry = host_screenshot_service_generation(c->screenshots);
+    if (a->action == MD_COMPUTER_CURSOR_POSITION) return cursor_result(job, lease, geometry);
     if (!geometry || !md_input_is_ready(c->input)) { code = MD_MCP_UNAVAILABLE; goto result; }
     if (a->screenshot_id && (!find_image(job, &ref) || ref.generation != geometry)) {
         code = MD_MCP_STALE_GEOMETRY;
@@ -657,9 +768,7 @@ result:
 MdMcpOutcome host_computer_call(HostComputer *c, const MdMcpCaller *caller, const MdComputerArgs *args,
     MdA11ySnapshot *snapshot)
 {
-    if (!c || !md_input_is_ready(c->input) || args->action == MD_COMPUTER_DOUBLE_CLICK ||
-        args->action == MD_COMPUTER_TRIPLE_CLICK || args->action == MD_COMPUTER_CURSOR_POSITION ||
-        args->resource_link ||
+    if (!c || !md_input_is_ready(c->input) || args->resource_link ||
         ((args->action == MD_COMPUTER_LEFT_MOUSE_DOWN || args->action == MD_COMPUTER_HOLD_KEY) &&
          caller->provenance != MD_MCP_STDIO))
         return (MdMcpOutcome){.code = MD_MCP_UNAVAILABLE};
