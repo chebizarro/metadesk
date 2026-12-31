@@ -11,6 +11,7 @@ typedef struct {
     size_t len;
     uint8_t type;
     uint64_t capture_ns;
+    uint64_t perf_enqueued_ns;
     uint32_t required_caps, epoch, geometry;
     uint64_t enqueued_ns;
     MdFeatureFrame feature; /* metadata only; body pointer is not retained */

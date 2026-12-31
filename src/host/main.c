@@ -13,6 +13,7 @@
  *   6. Clean shutdown on SIGINT/SIGTERM
  */
 #include "md_host_version.h"
+#include "perf.h"
 #include "host_services.h"
 #include "host_files.h"
 #include "file_mcp.h"
@@ -308,6 +309,7 @@ static void host_enqueue(HostCtx *ctx, uint8_t type, uint32_t required_caps,
     q->slots[(q->head + q->count) % q->capacity] = (HostSendPacket){
         .data = owned, .len = len, .type = type, .required_caps = required_caps,
         .epoch = epoch, .geometry = (uint32_t)tag, .capture_ns = capture_ns,
+        .perf_enqueued_ns = type == MD_PKT_VIDEO_FRAME ? MD_PERF_START() : 0,
     };
     q->count++;
     q->bytes += len;
@@ -418,8 +420,10 @@ static void *host_write_packets(void *arg) {
 #endif
             if (!md_feature_queue_take(&w->feature, w->video.count != 0, &w->files,
                                       md_monotonic_ns(), &pkt, &ready_ns)) {
-                if (w->video.count) pkt = md_send_queue_pop(&w->video);
-                else {
+                if (w->video.count) {
+                    pkt = md_send_queue_pop(&w->video);
+                    MD_PERF_END(video_queue, pkt.perf_enqueued_ns);
+                } else {
                     if (ready_ns) md_cond_timedwait_until(&w->ready, &ctx->client_mu, ready_ns);
                     else pthread_cond_wait(&w->ready, &ctx->client_mu);
                     continue;
@@ -1038,7 +1042,10 @@ static void host_encode_frame(CaptureThread *ct, const HostCaptureFrame *capture
     MdQuality q = md_quality_clamp(&ctx->quality, &ctx->quality_policy);
     pthread_mutex_unlock(&ctx->client_mu);
     MdFrame scaled;
-    if (md_quality_scale(&q,frame,&scaled,&ctx->quality_pixels,&ctx->quality_capacity)) {
+    uint64_t scale_start = MD_PERF_START();
+    int scale_rc = md_quality_scale(&q,frame,&scaled,&ctx->quality_pixels,&ctx->quality_capacity);
+    MD_PERF_END(scale, scale_start);
+    if (scale_rc) {
         host_quality_failed(ctx,&q,revision,epoch); return;
     }
     if (epoch!=ctx->applied_quality_epoch || revision!=ctx->applied_quality_revision || memcmp(&q, &ctx->applied_quality, sizeof(q))) {
@@ -5016,6 +5023,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--managed-stop")) return md_host_lifecycle_stop();
     if (!md_windows_ca_init()) return 1;
 #endif
+    md_perf_init();
     HostInstanceLock instance;
     host_instance_lock(&instance, false);
     int protocol_fd = -1;
@@ -5029,5 +5037,6 @@ int main(int argc, char **argv) {
     md_nostr_shutdown();
     if (protocol_fd >= 0) close(protocol_fd);
     host_instance_unlock(&instance);
+    md_perf_finish();
     return md_host_lifecycle_finish(status);
 }

@@ -66,7 +66,8 @@ def first_failure(proc, markers):
     return next((line for line in proc.lines if any(m in line for m in markers)), None)
 
 
-def run(binding, viewer, crypto):
+def run(binding, viewer, crypto, *, case=None):
+    hold = HOLD_S if case is None else 13
     with tempfile.TemporaryDirectory(prefix="md-ky28-") as tmp:
         root = Path(tmp).resolve()
         config = "Library/Application Support" if sys.platform == "darwin" else ".config"
@@ -77,6 +78,15 @@ def run(binding, viewer, crypto):
             # The capability host's instance lock lives in a private runtime dir.
             (root / "run").mkdir(mode=0o700)
             env["XDG_RUNTIME_DIR"] = str(root / "run")
+        # Keep the correctness guard independent of benchmark controls.
+        for key in ("MD_PERF_REPORT", "MD_STREAM_FIXTURE_SIZE", "MD_STREAM_FIXTURE_STATIC"):
+            env.pop(key, None)
+        host_env = dict(env)
+        if case:
+            size, static = case
+            host_env.update(MD_STREAM_FIXTURE_SIZE=size, MD_PERF_REPORT=str(root / "host.json"))
+            if static:
+                host_env["MD_STREAM_FIXTURE_STATIC"] = "1"
         shell = root / "terminal.sh"
         shell.write_text("#!/bin/sh\ni=0\nwhile :; do i=$((i+1)); echo \"fixture terminal line $i\"; "
                          "sleep 0.2; done\n")
@@ -109,11 +119,13 @@ def run(binding, viewer, crypto):
                             "--bind", "127.0.0.1", "--port", port, "--no-input",
                             "--no-enable-accessibility", "--relay", url,
                             "--socket-signer", str(root / "host.sock"),
-                            "--capability-policy", str(policy)], env)
+                            "--capability-policy", str(policy)], host_env)
             children.append(host)
             host.wait("nostr bridge ready, waiting for session requests")
             viewer_env = dict(env, SDL_VIDEODRIVER="dummy", SDL_RENDER_VSYNC="1",
                               SDL_AUDIODRIVER="dummy")
+            if case:
+                viewer_env["MD_PERF_REPORT"] = str(root / "viewer.json")
             client = Process([viewer, "--host", "127.0.0.1", "--port", port, "--npub", HOST_NPUB,
                               "--relay", url, "--timeout", "10000",
                               "--socket-signer", str(root / "client.sock"),
@@ -126,31 +138,35 @@ def run(binding, viewer, crypto):
             host.wait("host[pty]: open")
             print("PASS: the viewer unmuted host audio and opened a terminal on a video stream")
 
+            if case:
+                client.wait(f"client: decoded frame size {size}")
             started = time.monotonic()
             def failed():
                 return (first_failure(client, VIEWER_FAILURES) or first_failure(host, HOST_FAILURES) or
                         client.p.poll() is not None or host.p.poll() is not None)
             with client.changed:
-                client.changed.wait_for(failed, timeout=HOLD_S)
+                client.changed.wait_for(failed, timeout=hold)
             held = time.monotonic() - started
             assert host.p.poll() is None and client.p.poll() is None, (host.lines, client.lines)
             assert not first_failure(client, VIEWER_FAILURES), first_failure(client, VIEWER_FAILURES)
             assert not first_failure(host, HOST_FAILURES), first_failure(host, HOST_FAILURES)
-            assert held >= HOLD_S - 1, held
+            assert held >= hold - 1, held
             rtts = [int(m.group(1)) for line in host.lines
                     for m in [re.search(r"\brtt=(\d+)ms", line)] if m]
-            assert len(rtts) >= HOLD_S // 5 - 1, rtts
-            assert max(rtts[-(HOLD_S // 5):]) < RTT_LIMIT_MS, rtts
+            assert len(rtts) >= hold // 5 - 1, rtts
+            assert max(rtts[-(hold // 5):]) < RTT_LIMIT_MS, rtts
             print(f"PASS: {held:.0f} s with live audio and a terminal: no reconnect, no disconnect, "
                   f"host RTT {min(rtts)}-{max(rtts)} ms")
             rates = [float(m.group(1)) for line in client.lines
                      for m in [re.search(r"fixture: delivered video ([0-9.]+) fps", line)] if m]
-            assert len(rates) == 1, f"missing or repeated stream FPS sample: {rates}"
-            print(f"Delivered video: {rates[0]:.2f} fps (source: {SOURCE_FPS} fps)")
-            assert abs(rates[0] - SOURCE_FPS) <= VIDEO_FPS_TOLERANCE, rates[0]
+            assert len(rates) == 1 or (case and not rates), f"missing or repeated stream FPS sample: {rates}"
+            if rates:
+                print(f"Delivered video: {rates[0]:.2f} fps (source: {SOURCE_FPS} fps)")
+            if not case:
+                assert abs(rates[0] - SOURCE_FPS) <= VIDEO_FPS_TOLERANCE, rates[0]
             echoes = sorted(float(m.group(1)) for line in client.lines
                             for m in [re.search(r"fixture: echo ([0-9.]+) ms", line)] if m)
-            assert len(echoes) >= HOLD_S, echoes
+            assert len(echoes) >= hold, echoes
             p50, p95 = echoes[len(echoes) // 2], echoes[(len(echoes) * 95 + 99) // 100 - 1]
             print(f"keystroke-to-echo over {len(echoes)} keys: median {p50:.1f} ms, "
                   f"p95 {p95:.1f} ms, max {echoes[-1]:.1f} ms")
@@ -167,6 +183,15 @@ def run(binding, viewer, crypto):
                 assert not thread.is_alive()
             for name, child in zip(("host", "viewer"), children):
                 print(f"--- {name} ---\n{''.join(child.lines[-80:])}")
+
+        if case:
+            reports = {role: json.loads((root / f"{role}.json").read_text())
+                       for role in ("host", "viewer")}
+            assert host.p.returncode == client.p.returncode == 0, (host.p.returncode, client.p.returncode)
+            assert reports["host"]["stages"]["video_send"]["count"]
+            assert reports["viewer"]["stages"]["capture_to_present"]["count"]
+            return dict(reports, wire_fps=rates[0] if rates else None,
+                        rtt_max_ms=max(rtts), terminal_echo_p95_ms=p95)
 
 
 if __name__ == "__main__":

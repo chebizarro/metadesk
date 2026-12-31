@@ -28,6 +28,7 @@
  * Plain streams never take ssl_mu.
  */
 #include "stream.h"
+#include "perf.h"
 #include "feature_wire.h"
 #include "md_time.h"
 #include "md_socket.h"
@@ -1254,8 +1255,11 @@ int md_stream_send_until(MdStream *s, uint8_t type, uint32_t seq,
 
 int md_stream_send_progress(MdStream *s, uint8_t type, uint32_t seq,
                             const uint8_t *payload, uint32_t payload_len) {
-    return send_packet(s, type, seq, payload, payload_len,
-                       (uint64_t)md_now_ms() + MD_STREAM_WRITE_STALL_MS, true);
+    uint64_t started = type == MD_PKT_VIDEO_FRAME ? MD_PERF_START() : 0;
+    int rc = send_packet(s, type, seq, payload, payload_len,
+                         (uint64_t)md_now_ms() + MD_STREAM_WRITE_STALL_MS, true);
+    if (!rc) MD_PERF_END(video_send, started);
+    return rc;
 }
 
 int md_stream_limit_send_backlog(MdStream *s) {

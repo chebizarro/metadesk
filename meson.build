@@ -755,6 +755,7 @@ core_sources = files(
   'src/core/md_compat.c',
   'src/core/md_interrupt.c',
   'src/core/md_time.c',
+  'src/core/perf.c',
   'src/core/agent.c',
   'src/core/action.c',
   'src/core/fips_addr.c',
@@ -1596,7 +1597,7 @@ test('capture geometry sync', test_capture_sync, timeout : 60)
 # Exercise the real HAL wrappers with a deterministic, non-desktop backend.
 test_capture_owner = executable('test_capture_owner',
   files('tests/test_capture_owner.c', 'src/host/capture_owner.c', 'src/host/mcp_capture.c',
-        'src/core/capture.c', 'src/core/md_time.c'),
+        'src/core/capture.c', 'src/core/md_time.c', 'src/core/perf.c'),
   include_directories : [core_inc, include_directories('src/host')],
   c_args : ['-UMD_HAVE_PORTAL_INPUT'],
   dependencies : [dep_threads, dep_cjson],
@@ -1630,7 +1631,7 @@ endif
 if dep_png.found()
   test_screenshot = executable('test_screenshot',
     files('tests/test_screenshot.c', 'src/host/host_screenshot.c',
-          'src/host/capture_owner.c', 'src/core/capture.c', 'src/core/md_time.c'),
+          'src/host/capture_owner.c', 'src/core/capture.c', 'src/core/md_time.c', 'src/core/perf.c'),
     include_directories : [core_inc, include_directories('src/host')],
     c_args : ['-UMD_HAVE_PORTAL_INPUT'],
     dependencies : [dep_threads, dep_png],
@@ -1953,6 +1954,10 @@ if enable_nip5f and enable_client and (host_os == 'linux' or host_os == 'darwin'
       args : [files('tests/viewer_stream_session.py'), test_host_binding, viewer_stream_fixture,
               access_signer_fixture],
       timeout : 150, is_parallel : false)
+    benchmark('stream performance', accounts_python,
+      args : [files('tests/stream_perf.py'), test_host_binding, viewer_stream_fixture,
+              access_signer_fixture],
+      timeout : 600)
   endif
   test('host first FIPS route failure recovery', accounts_python,
     args : [files('tests/direct_ip_session.py'), metadesk_host, metadesk_client,
@@ -2018,6 +2023,9 @@ if host_os != 'windows'
     dependencies : dep_metadesk)
   test('private local capability policy', test_capability_policy)
 endif
+test('performance histogram buckets', executable('test_perf', 'tests/test_perf.c',
+  dependencies : dep_metadesk))
+
 test_quality = executable('test_quality', 'tests/test_quality.c', dependencies : dep_metadesk)
 test('session quality policy + scaling', test_quality)
 test_outputs_deps = [dep_metadesk]

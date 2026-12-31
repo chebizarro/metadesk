@@ -1,5 +1,6 @@
 /* metadesk — platform H.264 encoders, runtime OpenH264, optional x264. */
 #include "encode.h"
+#include "perf.h"
 #include "encoder_chain.h"
 #include "encode_openh264.h"
 #include <libavutil/hwcontext.h>
@@ -37,7 +38,7 @@ struct MdEncoder {
 
     /* Frames the codec may still hold, oldest first, by codec pts: the tag
      * each was submitted with, for its packet (md-f7uc). */
-    struct { int64_t pts; uint64_t tag, capture_ns; } inflight[MD_ENCODER_INFLIGHT];
+    struct { int64_t pts; uint64_t tag, capture_ns, submit_ns; } inflight[MD_ENCODER_INFLIGHT];
     uint32_t             inflight_head, inflight_count;
 
     /* Encode callback — set during submit, used in receive loop */
@@ -115,7 +116,8 @@ static int convert_to_nv12(const uint8_t *src, uint32_t stride,
 
 /* ── Per-frame tags across the codec ─────────────────────────── */
 
-static void inflight_push(MdEncoder *enc, int64_t pts, uint64_t tag, uint64_t capture_ns) {
+static void inflight_push(MdEncoder *enc, int64_t pts, uint64_t tag, uint64_t capture_ns,
+                          uint64_t submit_ns) {
     if (enc->inflight_count == MD_ENCODER_INFLIGHT) {
         enc->inflight_head = (enc->inflight_head + 1u) % MD_ENCODER_INFLIGHT;
         enc->inflight_count--;
@@ -125,6 +127,7 @@ static void inflight_push(MdEncoder *enc, int64_t pts, uint64_t tag, uint64_t ca
     enc->inflight[i].pts = pts;
     enc->inflight[i].tag = tag;
     enc->inflight[i].capture_ns = capture_ns;
+    enc->inflight[i].submit_ns = submit_ns;
     enc->inflight_count++;
 }
 
@@ -140,6 +143,7 @@ static uint64_t inflight_take(MdEncoder *enc, int64_t pts, uint64_t *capture_ns)
             enc->inflight_head = (i + 1u) % MD_ENCODER_INFLIGHT;
             enc->inflight_count -= n + 1u;
             if (capture_ns) *capture_ns = enc->inflight[i].capture_ns;
+            MD_PERF_END(encode, enc->inflight[i].submit_ns);
             return enc->inflight[i].tag;
         }
     }
@@ -399,11 +403,13 @@ int md_encoder_submit_stamped(MdEncoder *enc, const uint8_t *data,
 
     if (av_frame_make_writable(enc->frame) < 0) return -1;
     /* Convert input pixels to NV12 via libyuv */
+    uint64_t convert_start = MD_PERF_START();
     int ret = convert_to_nv12(data, stride, input_fmt,
                               enc->config.width,
                               enc->config.height,
                               enc->frame->data[0], enc->frame->linesize[0],
                               enc->frame->data[1], enc->frame->linesize[1]);
+    MD_PERF_END(encode_convert, convert_start);
     if (ret < 0) {
         enc->cb = NULL;
         enc->cb_userdata = NULL;
@@ -424,6 +430,7 @@ int md_encoder_submit_stamped(MdEncoder *enc, const uint8_t *data,
     enc->frame->pts = codec_pts;
     enc->frame_idx = codec_pts + 1;
 
+    uint64_t submit_ns = MD_PERF_START();
     if (enc->openh264) {
         MdEncodedPacket out;
         bool force = enc->force_keyframe;
@@ -431,7 +438,7 @@ int md_encoder_submit_stamped(MdEncoder *enc, const uint8_t *data,
         ret = md_openh264_encode(enc->openh264, enc->frame->data[0], enc->frame->linesize[0],
                                  enc->frame->data[1], enc->frame->linesize[1], codec_pts, force, &out);
         if (ret == 0) {
-            inflight_push(enc, codec_pts, tag, capture_ns);
+            inflight_push(enc, codec_pts, tag, capture_ns, submit_ns);
             if (out.size) {
                 out.capture_ns = 0;
                 out.tag = inflight_take(enc, out.pts, &out.capture_ns);
@@ -466,7 +473,7 @@ int md_encoder_submit_stamped(MdEncoder *enc, const uint8_t *data,
         enc->cb = NULL; enc->cb_userdata = NULL;
         return -1;
     }
-    inflight_push(enc, codec_pts, tag, capture_ns);
+    inflight_push(enc, codec_pts, tag, capture_ns, submit_ns);
 
     /* Receive any available encoded packets */
     ret = receive_packets(enc);

@@ -97,8 +97,8 @@ static bool cohost_fixture;
  * native source delivers it (ScreenCaptureKit's audio output on macOS, an
  * armed endpoint elsewhere). The device clock runs on absolute deadlines. */
 static bool stream_fixture;
-#define STREAM_FIXTURE_W 640u
-#define STREAM_FIXTURE_H 360u
+static unsigned stream_fixture_w = 640, stream_fixture_h = 360;
+static bool stream_fixture_static;
 #define STREAM_FIXTURE_FRAME_NS UINT64_C(16666667)
 #define STREAM_FIXTURE_BLOCK 960u /* 20 ms at 48 kHz */
 static struct {
@@ -170,7 +170,8 @@ static void stream_fixture_audio_stop(void) {
 }
 
 static int stream_fixture_frame(MdCaptureCtx *c, MdFrame *f, uint32_t timeout) {
-    static uint8_t pixels[STREAM_FIXTURE_W * STREAM_FIXTURE_H * 4];
+    static uint8_t pixels[2560u * 1440u * 4];
+    const size_t size = (size_t)stream_fixture_w * stream_fixture_h * 4;
     static uint64_t next;
     static uint32_t seq, noise = 2463534242u;
     uint64_t now = md_monotonic_ns();
@@ -187,19 +188,21 @@ static int stream_fixture_frame(MdCaptureCtx *c, MdFrame *f, uint32_t timeout) {
     seq++;
     /* A moving block of noise on a flat background: every frame codes to a
      * real, changing packet, as a mirrored desktop does. */
-    memset(pixels, 40, sizeof(pixels));
-    unsigned bx = (seq * 7u) % (STREAM_FIXTURE_W - 160u), by = (seq * 3u) % (STREAM_FIXTURE_H - 120u);
-    for (unsigned y = by; y < by + 120u; y++)
-        for (unsigned x = bx; x < bx + 160u; x++) {
-            noise ^= noise << 13; noise ^= noise >> 17; noise ^= noise << 5;
-            uint8_t *px = pixels + ((size_t)y * STREAM_FIXTURE_W + x) * 4;
-            px[0] = (uint8_t)noise; px[1] = (uint8_t)(noise >> 8); px[2] = (uint8_t)(noise >> 16); px[3] = 255;
-        }
-    c->width = STREAM_FIXTURE_W;
-    c->height = STREAM_FIXTURE_H;
-    c->output_rect = (MdCaptureRect){0, 0, STREAM_FIXTURE_W, STREAM_FIXTURE_H};
-    *f = (MdFrame){.width = STREAM_FIXTURE_W, .height = STREAM_FIXTURE_H, .stride = STREAM_FIXTURE_W * 4,
-        .data = pixels, .data_size = sizeof(pixels), .buf_type = MD_BUF_CPU,
+    if (!stream_fixture_static || seq % 60u == 1u) {
+        memset(pixels, 40, size);
+        unsigned bx = (seq * 7u) % (stream_fixture_w - 160u), by = (seq * 3u) % (stream_fixture_h - 120u);
+        for (unsigned y = by; y < by + 120u; y++)
+            for (unsigned x = bx; x < bx + 160u; x++) {
+                noise ^= noise << 13; noise ^= noise >> 17; noise ^= noise << 5;
+                uint8_t *px = pixels + ((size_t)y * stream_fixture_w + x) * 4;
+                px[0] = (uint8_t)noise; px[1] = (uint8_t)(noise >> 8); px[2] = (uint8_t)(noise >> 16); px[3] = 255;
+            }
+    }
+    c->width = stream_fixture_w;
+    c->height = stream_fixture_h;
+    c->output_rect = (MdCaptureRect){0, 0, stream_fixture_w, stream_fixture_h};
+    *f = (MdFrame){.width = stream_fixture_w, .height = stream_fixture_h, .stride = stream_fixture_w * 4,
+        .data = pixels, .data_size = size, .buf_type = MD_BUF_CPU,
         .format = MD_PIX_CAPTURE_BGRA, .seq = seq, .timestamp_ns = md_capture_clock_ns()};
     return 0;
 }
@@ -4993,6 +4996,14 @@ int main(int argc, char **argv) {
 #endif
     if (argc > 2 && !strcmp(argv[1], "--stream-fixture")) {
         stream_fixture = fake_output_capture = true;
+        const char *size = getenv("MD_STREAM_FIXTURE_SIZE");
+        if (size) {
+            char tail;
+            MD_CHECK(sscanf(size, "%ux%u%c", &stream_fixture_w, &stream_fixture_h, &tail) == 2 &&
+                     stream_fixture_w >= 320 && stream_fixture_w <= 2560 &&
+                     stream_fixture_h >= 240 && stream_fixture_h <= 1440);
+        }
+        stream_fixture_static = getenv("MD_STREAM_FIXTURE_STATIC") != NULL;
         return md_host_main_not_run(argc - 1, argv + 1);
     }
     if (argc > 2 && !strcmp(argv[1], "--consent-host-fixture")) {

@@ -11,6 +11,7 @@
  * RGBA output buffer is managed internally and resized as needed.
  */
 #include "decode.h"
+#include "perf.h"
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/imgutils.h>
@@ -106,12 +107,14 @@ static int receive_frames(MdDecoder *dec, MdDecodeCallback cb, void *userdata) {
     int count = 0;
 
     while (1) {
+        uint64_t decode_start = MD_PERF_START();
         int ret = avcodec_receive_frame(dec->ctx, dec->frame);
         if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
             break;
         if (ret < 0)
             return -1;
 
+        MD_PERF_END(decode, decode_start);
         if (dec->frame->width <= 0 || dec->frame->height <= 0) {
             av_frame_unref(dec->frame);
             return -1;
@@ -127,7 +130,9 @@ static int receive_frames(MdDecoder *dec, MdDecodeCallback cb, void *userdata) {
         }
 
         /* Convert YUV → RGBA */
+        uint64_t convert_start = MD_PERF_START();
         ret = frame_to_rgba(dec->frame, dec->rgba_buf, dec->rgba_stride);
+        MD_PERF_END(decode_convert, convert_start);
         if (ret < 0) {
             av_frame_unref(dec->frame);
             return -1;
@@ -223,7 +228,9 @@ int md_decoder_submit(MdDecoder *dec, const uint8_t *data,
     dec->pkt->pts = pts;
     dec->pkt->dts = pts;
 
+    uint64_t decode_start = MD_PERF_START();
     ret = avcodec_send_packet(dec->ctx, dec->pkt);
+    MD_PERF_END(decode_submit, decode_start);
     av_packet_unref(dec->pkt);
 
     if (ret < 0)
