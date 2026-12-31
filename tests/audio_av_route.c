@@ -57,6 +57,7 @@ typedef struct {
     uint64_t duration_ns;
     double download_min_mib_s;
     bool download_progress_only;
+    bool direct_tcp;              /* external shaper owns the actual TCP path */
     bool video_overload;
     bool internet_jitter;         /* 50–500 ms base RTT, varying reverse delay */
     bool large_recovery;
@@ -186,6 +187,19 @@ static bool route_pair(RouteRelay *r, Pair *p) {
     MdStreamTlsConfig cfg = {.enabled = tls};
     MdStreamServer *srv = tls ? md_stream_server_create_tls("::1", 0, &cfg) :
         md_stream_server_create("::1", 0);
+    if (r->shape->direct_tcp) {
+        char pin[65];
+        RouteAccept a = {.server = srv};
+        pthread_t acceptor;
+        if (!srv || md_stream_server_tls_fingerprint(srv, pin) ||
+            pthread_create(&acceptor, NULL, route_accept_tls, &a)) return false;
+        cfg.cert_sha256 = pin;
+        p->peer = md_stream_connect_tls("::1", md_stream_server_port(srv), 3000, &cfg);
+        pthread_join(acceptor, NULL);
+        p->host = a.stream;
+        md_stream_server_destroy(srv);
+        return p->peer && p->host;
+    }
     int listener = socket(AF_INET6, SOCK_STREAM, 0);
     struct sockaddr_in6 addr = {.sin6_family = AF_INET6, .sin6_addr = in6addr_loopback};
     socklen_t len = sizeof(addr);
@@ -854,7 +868,8 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     md_stream_get_stats(p.host, &writer_sample);
     printf("  writer CPU ns: %llu over %llu framed bytes\n", (unsigned long long)writer_cpu_ns,
            (unsigned long long)writer_sample.bytes_sent);
-    route_relay_stop(&relay); /* both ends see EOF */
+    if (shape->direct_tcp) md_stream_close(p.peer);
+    else route_relay_stop(&relay); /* both ends see EOF */
     pthread_join(r->reader, NULL);
     host_stop_writer(&ctx, p.host);
     if (shape->delay_step_ns) {
@@ -1057,6 +1072,19 @@ static int test_audio_av_route(void) {
          * Keep the original saturation workload as the audio guard. */
         files.name = "md-alwg with download and video overload";
         files.video_overload = true;
+        route_run(&files, output);
+        return md_test_report();
+    }
+    const char *tcp_delay = getenv("MD_ROUTE_DOWNLOAD_DIRECT_TCP");
+    if (tcp_delay) {
+        /* The delay is applied by the kernel, not route_due. Keep the same
+         * startup/tail accounting and throughput floors as the proxy case. */
+        unsigned delay = !strcmp(tcp_delay, "0") ? 0 : !strcmp(tcp_delay, "25") ? 25 :
+                         !strcmp(tcp_delay, "75") ? 75 : 0;
+        if (!delay && strcmp(tcp_delay, "0")) { unlink(output); return 1; }
+        RouteShape files = {.name = "external TCP shaper", .direct_tcp = true,
+            .delay_ns = delay * ROUTE_MS, .idr_bytes = 12000, .duration_ns = 8000 * ROUTE_MS,
+            .download_min_mib_s = delay == 75 ? 0.25 : delay == 25 ? 0.55 : 0.75};
         route_run(&files, output);
         return md_test_report();
     }
