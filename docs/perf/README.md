@@ -73,3 +73,64 @@ The extra spot-check reran the cases with unusual presentation cadence. The
 first attempt hit the terminal echo guard; a separate serial repeat passed.
 The baseline records both outcomes but retains the original three-run
 medians, without replacing samples after looking at the results.
+
+## Live macOS host-video comparison
+
+The BGRA fixture does not exercise native capture. On an unlocked Mac, grant
+Screen Recording to both host binaries through System Settings and use the same
+display, capture/quality cap, bitrate, FPS, and repeatable desktop motion for both
+revisions. Run one capability-enabled host at a time. Use a same-machine viewer
+with live audio enabled so capture-to-present uses the shared clock. Set distinct
+`MD_PERF_REPORT` paths for host and viewer, gracefully stop both after each
+measurement window, and record `uptime` per run. Interleave three baseline and
+three candidate runs (A/B/A/B/A/B), with no other local builds or benchmarks.
+Set `MD_SCK_NATIVE_NV12=1` for the candidate host: the hardware-frame path
+is opt-in pending the 1080p latency investigation. Check the startup log for `h264_videotoolbox` and the negotiated dimensions;
+use matching capture and stream sizes with even dimensions to test the native
+pass-through rather than the CPU scaler. Repeat at 720p, 1080p and 1440p
+and take a screenshot (full frame and odd-origin crop) while video is active.
+Compare host CPU ms per successful send, encode p50/p99 and max, and viewer
+capture-to-present p95/p99. The candidate's native pass-through should not
+record owner-copy or encode-convert samples for those frames.
+
+The capture path asks for video-range NV12 (420v). The owner retains one latest
+surface for damage-idle and screenshot use; screenshots convert on demand and
+never get a native handle. The codec receives its own reference. CPU BGRA input
+remains supported, and negotiated downscaling uses the CPU NV12 scaler.
+
+### VideoToolbox latency diagnostics
+
+The VideoToolbox FFmpeg backend sets `RealTime` from `realtime=true`, and
+`max_b_frames=0` causes it to set `AllowFrameReordering=false`. Metadesk
+also sets `AV_CODEC_FLAG_LOW_DELAY`, which that backend uses to request
+low-latency rate control. Metadesk sets the FFmpeg framerate; the inspected
+backend does not forward it to VideoToolbox's `ExpectedFrameRate` or expose a
+`MaxFrameDelayCount` setting. The backend supports `prio_speed` (default
+auto); it is not forced here. FFmpeg advertises delay capability for draining;
+this does not itself demonstrate a fixed frame queue. On instrumented runs,
+capture the host info log and correlate `slow encode` (≥30 ms) with codec PTS
+and keyframe status. The histogram includes scheduling/packet retrieval, not just
+hardware execution, so neither a first IDR nor rate control can be inferred from
+an aggregate maximum.
+
+An encoder-only probe on the M4 Max used three interleaved runs per resolution,
+each 120 static frames paced at 60 Hz and 6 Mb/s. It measured from the public
+submit call to its tagged callback (so CPU BGRA conversion is included), and
+measured CPU separately on the submitting thread. This is **not** the
+end-to-end benchmark, and concurrent jobs were active (one-minute load
+7.78–8.98). Median [min–max] across runs, in ms:
+
+| Size | Submit → packet p50, BGRA baseline → native | p99, baseline → native | Submit-thread CPU/frame, baseline → native |
+|---|---|---|---|
+| 720p | 2.90 [2.83–2.92] → 2.67 [2.62–2.71] | 3.49 [3.46–4.15] → 2.90 [2.78–3.25] | 0.36 [0.33–0.37] → 0.10 [0.09–0.11] |
+| 1080p | 5.27 [5.25–5.35] → 66.64 [66.58–66.79] | 5.86 [5.78–8.95] → 70.24 [70.22–70.51] | 0.60 [0.59–0.64] → 0.06 [0.05–0.06] |
+| 1440p | 8.71 [8.67–8.79] → 7.82 [7.80–7.83] | 9.70 [9.64–10.97] → 8.18 [8.04–9.60] | 1.08 [1.05–1.08] → 0.11 [0.11–0.12] |
+
+The slowest sample in each probe run was the first keyframe, including
+baseline spikes of 34–76 ms. This identifies the frame in the probe, not
+whether initialization or rate control caused the original streaming spikes.
+At 1080p, ordinary interframes were delayed too. Uploading CPU BGRA-derived
+NV12 into FFmpeg hardware frames gave the same ~67 ms median, ruling out
+ScreenCaptureKit and the screenshot cache in this reproduction. The default
+CPU-input VideoToolbox path is unchanged; do not make the native path the
+default until the latency regression is understood and fixed.
