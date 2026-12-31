@@ -44,10 +44,13 @@ void md_log_emit(MdLogLevel level, const char *tag, const char *fmt, ...)
 #endif
     ;
 
-#define MD_LOG_E(...) md_log_emit(MD_LOG_ERROR, MD_LOG_TAG, __VA_ARGS__)
-#define MD_LOG_W(...) md_log_emit(MD_LOG_WARN,  MD_LOG_TAG, __VA_ARGS__)
-#define MD_LOG_I(...) md_log_emit(MD_LOG_INFO,  MD_LOG_TAG, __VA_ARGS__)
-#define MD_LOG_D(...) md_log_emit(MD_LOG_DEBUG, MD_LOG_TAG, __VA_ARGS__)
+#define MD_LOG_AT(level, ...) do { \
+    if ((level) <= md_log_level()) md_log_emit((level), MD_LOG_TAG, __VA_ARGS__); \
+} while (0)
+#define MD_LOG_E(...) MD_LOG_AT(MD_LOG_ERROR, __VA_ARGS__)
+#define MD_LOG_W(...) MD_LOG_AT(MD_LOG_WARN,  __VA_ARGS__)
+#define MD_LOG_I(...) MD_LOG_AT(MD_LOG_INFO,  __VA_ARGS__)
+#define MD_LOG_D(...) MD_LOG_AT(MD_LOG_DEBUG, __VA_ARGS__)
 
 #ifdef __cplusplus
 }
