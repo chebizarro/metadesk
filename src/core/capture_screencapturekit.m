@@ -94,9 +94,12 @@ typedef struct {
     CGRect                  seen_screen;   /* last SCK ScreenRect */
     double                  seen_scale;    /* last SCK ScaleFactor */
 
-    /* Configuration and audio state are owned by captureQueue. */
+    void *audioQueue;      /* dispatch_queue_t, audio samples only */
+    /* Configuration is owned by captureQueue; the sample handler reads
+     * the enable/failure flags on audioQueue. */
     uint32_t applied_w, applied_h;
-    bool updating, audio_output, audio_enabled, audio_failed, audio_watching;
+    bool updating, audio_output, audio_watching;
+    atomic_bool audio_enabled, audio_failed;
 
     /* Currently held sample buffer (retained until release_frame) */
     void                   *held_sample_buf;   /* CMSampleBufferRef */
@@ -467,10 +470,13 @@ static void sck_update(SCKState *sck, MdSCKDelegate *delegate) {
     bool audio = source && !sck->audio_failed && source->demand(source->data);
     if (@available(macOS 13.0, *)) {
         if (audio && !sck->audio_output) {
+            if (!sck->audioQueue)
+                sck->audioQueue = (__bridge_retained void *)
+                    dispatch_queue_create("com.metadesk.capture.sck.audio", DISPATCH_QUEUE_SERIAL);
             NSError *error = nil;
             if (!md_macos_screen_recording_allowed() ||
                 ![stream addStreamOutput:delegate type:SCStreamOutputTypeAudio
-                      sampleHandlerQueue:(__bridge dispatch_queue_t)sck->captureQueue error:&error]) {
+                      sampleHandlerQueue:(__bridge dispatch_queue_t)sck->audioQueue error:&error]) {
                 sck_audio_fail(sck, delegate, error);
                 audio = false;
             } else {
@@ -595,6 +601,8 @@ static void sck_check_geometry(SCKState *sck, MdSCKDelegate *delegate,
 static int sck_init(MdCaptureCtx *ctx) {
     SCKState *sck = calloc(1, sizeof(SCKState));
     if (!sck) return -1;
+    atomic_init(&sck->audio_enabled, false);
+    atomic_init(&sck->audio_failed, false);
 
     sck->ctx = ctx;
     pthread_mutex_init(&sck->frame_lock, NULL);
@@ -946,6 +954,8 @@ static void sck_stop(MdCaptureCtx *ctx) {
     }
     if (sck->captureQueue)
         dispatch_sync((__bridge dispatch_queue_t)sck->captureQueue, ^{});
+    if (sck->audioQueue)
+        dispatch_sync((__bridge dispatch_queue_t)sck->audioQueue, ^{});
 
 }
 
@@ -971,6 +981,7 @@ static void sck_destroy(MdCaptureCtx *ctx) {
     }
     if (sck->stream)       { CFRelease(sck->stream); }
     if (sck->captureQueue) { CFRelease(sck->captureQueue); }
+    if (sck->audioQueue)   { CFRelease(sck->audioQueue); }
 
     pthread_mutex_destroy(&sck->frame_lock);
     pthread_cond_destroy(&sck->frame_cond);
