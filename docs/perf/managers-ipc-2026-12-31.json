@@ -1,0 +1,281 @@
+{
+  "management_ipc": {
+    "method": "Mac; extracted production read_json and ready over socketpair; 200 prewritten frames per size and sample; receive and parse only (not full RPC).",
+    "runs": [
+      {
+        "variant": "base",
+        "samples": [
+          {
+            "bytes": 256,
+            "mean_us": 151.38,
+            "polls": 256,
+            "recvs": 256
+          },
+          {
+            "bytes": 4096,
+            "mean_us": 2379.17,
+            "polls": 4096,
+            "recvs": 4096
+          },
+          {
+            "bytes": 38000,
+            "mean_us": 22530.29,
+            "polls": 38000,
+            "recvs": 38000
+          }
+        ],
+        "uptime": "0:12  up 12 days, 14:02, 19 users, load averages: 9.82 13.35 12.70"
+      },
+      {
+        "variant": "new",
+        "samples": [
+          {
+            "bytes": 256,
+            "mean_us": 1.17,
+            "polls": 1,
+            "recvs": 1
+          },
+          {
+            "bytes": 4096,
+            "mean_us": 6.29,
+            "polls": 1,
+            "recvs": 1
+          },
+          {
+            "bytes": 38000,
+            "mean_us": 58.49,
+            "polls": 10,
+            "recvs": 10
+          }
+        ],
+        "uptime": "0:13  up 12 days, 14:02, 19 users, load averages: 9.67 13.26 12.68"
+      },
+      {
+        "variant": "base",
+        "samples": [
+          {
+            "bytes": 256,
+            "mean_us": 148.81,
+            "polls": 256,
+            "recvs": 256
+          },
+          {
+            "bytes": 4096,
+            "mean_us": 2387.66,
+            "polls": 4096,
+            "recvs": 4096
+          },
+          {
+            "bytes": 38000,
+            "mean_us": 21983.99,
+            "polls": 38000,
+            "recvs": 38000
+          }
+        ],
+        "uptime": "0:13  up 12 days, 14:02, 19 users, load averages: 9.67 13.26 12.68"
+      },
+      {
+        "variant": "new",
+        "samples": [
+          {
+            "bytes": 256,
+            "mean_us": 1.15,
+            "polls": 1,
+            "recvs": 1
+          },
+          {
+            "bytes": 4096,
+            "mean_us": 6.78,
+            "polls": 1,
+            "recvs": 1
+          },
+          {
+            "bytes": 38000,
+            "mean_us": 58.17,
+            "polls": 10,
+            "recvs": 10
+          }
+        ],
+        "uptime": "0:13  up 12 days, 14:02, 19 users, load averages: 9.30 13.12 12.63"
+      },
+      {
+        "variant": "base",
+        "samples": [
+          {
+            "bytes": 256,
+            "mean_us": 151.32,
+            "polls": 256,
+            "recvs": 256
+          },
+          {
+            "bytes": 4096,
+            "mean_us": 2373.58,
+            "polls": 4096,
+            "recvs": 4096
+          },
+          {
+            "bytes": 38000,
+            "mean_us": 22559.07,
+            "polls": 38000,
+            "recvs": 38000
+          }
+        ],
+        "uptime": "0:13  up 12 days, 14:02, 19 users, load averages: 9.30 13.12 12.63"
+      },
+      {
+        "variant": "new",
+        "samples": [
+          {
+            "bytes": 256,
+            "mean_us": 1.16,
+            "polls": 1,
+            "recvs": 1
+          },
+          {
+            "bytes": 4096,
+            "mean_us": 6.44,
+            "polls": 1,
+            "recvs": 1
+          },
+          {
+            "bytes": 38000,
+            "mean_us": 59.41,
+            "polls": 10,
+            "recvs": 10
+          }
+        ],
+        "uptime": "0:13  up 12 days, 14:02, 19 users, load averages: 9.20 13.04 12.60"
+      }
+    ]
+  },
+  "disabled_logging": {
+    "method": "Mac; suppressed stream.c TLS-connected log with SSL_get_version argument, 10M calls per sample.",
+    "runs": [
+      {
+        "variant": "base",
+        "samples": [
+          {
+            "ns_per_call": 3.28
+          }
+        ],
+        "uptime": "0:13  up 12 days, 14:03, 19 users, load averages: 8.56 12.53 12.44"
+      },
+      {
+        "variant": "new",
+        "samples": [
+          {
+            "ns_per_call": 1.508
+          }
+        ],
+        "uptime": "0:13  up 12 days, 14:03, 19 users, load averages: 8.56 12.53 12.44"
+      },
+      {
+        "variant": "base",
+        "samples": [
+          {
+            "ns_per_call": 3.29
+          }
+        ],
+        "uptime": "0:13  up 12 days, 14:03, 19 users, load averages: 8.56 12.53 12.44"
+      },
+      {
+        "variant": "new",
+        "samples": [
+          {
+            "ns_per_call": 1.533
+          }
+        ],
+        "uptime": "0:13  up 12 days, 14:03, 19 users, load averages: 8.56 12.53 12.44"
+      },
+      {
+        "variant": "base",
+        "samples": [
+          {
+            "ns_per_call": 3.313
+          }
+        ],
+        "uptime": "0:13  up 12 days, 14:03, 19 users, load averages: 8.56 12.53 12.44"
+      },
+      {
+        "variant": "new",
+        "samples": [
+          {
+            "ns_per_call": 1.526
+          }
+        ],
+        "uptime": "0:13  up 12 days, 14:03, 19 users, load averages: 8.56 12.53 12.44"
+      }
+    ]
+  },
+  "gtk_hosts_presence": {
+    "method": "Linux VM; GTK 4.14/libadwaita 1.5 Xvfb fixture with extracted row and presence idle code, stubbed store and unrelated actions, 200 Saved and 10 Quick rows, 50 presence notifications before draining one private GLib context. Does not include painting or live relays. The candidate header subsequently extracted the unchanged live-page idle scheduling into a helper with its own test.",
+    "runs": [
+      {
+        "variant": "base",
+        "samples": [
+          {
+            "new_rows": 10500,
+            "elapsed_ms": 14594.65,
+            "row_preserved": false
+          }
+        ],
+        "uptime": "08:17:37 up 9 days, 13:02,  3 users,  load average: 0.24, 0.27, 0.11"
+      },
+      {
+        "variant": "new",
+        "samples": [
+          {
+            "new_rows": 0,
+            "elapsed_ms": 0.785,
+            "row_preserved": true
+          }
+        ],
+        "uptime": "08:17:52 up 9 days, 13:03,  3 users,  load average: 0.41, 0.31, 0.13"
+      },
+      {
+        "variant": "base",
+        "samples": [
+          {
+            "new_rows": 10500,
+            "elapsed_ms": 12921.611,
+            "row_preserved": false
+          }
+        ],
+        "uptime": "08:17:53 up 9 days, 13:03,  3 users,  load average: 0.41, 0.31, 0.13"
+      },
+      {
+        "variant": "new",
+        "samples": [
+          {
+            "new_rows": 0,
+            "elapsed_ms": 0.868,
+            "row_preserved": true
+          }
+        ],
+        "uptime": "08:18:07 up 9 days, 13:03,  3 users,  load average: 0.54, 0.35, 0.14"
+      },
+      {
+        "variant": "base",
+        "samples": [
+          {
+            "new_rows": 10500,
+            "elapsed_ms": 13016.389,
+            "row_preserved": false
+          }
+        ],
+        "uptime": "08:18:07 up 9 days, 13:03,  3 users,  load average: 0.54, 0.35, 0.14"
+      },
+      {
+        "variant": "new",
+        "samples": [
+          {
+            "new_rows": 0,
+            "elapsed_ms": 0.848,
+            "row_preserved": true
+          }
+        ],
+        "uptime": "08:18:21 up 9 days, 13:03,  3 users,  load average: 0.64, 0.38, 0.16"
+      }
+    ]
+  }
+}
