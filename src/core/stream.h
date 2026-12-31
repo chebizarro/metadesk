@@ -180,14 +180,31 @@ int md_stream_send_until(MdStream *s, uint8_t type, uint32_t seq,
                          const uint8_t *payload, uint32_t payload_len,
                          uint64_t deadline_ms);
 
-/* Application writer: close after 2 s without write progress, not after
- * a fixed frame duration. Same failure/close contract as send_until. */
+/* Application writer: close after 2 s plus four measured RTTs (up to 6 s
+ * total) without write progress. Same failure/close contract as send_until. */
 #define MD_STREAM_WRITE_STALL_MS 2000u
 int md_stream_send_progress(MdStream *s, uint8_t type, uint32_t seq,
                             const uint8_t *payload, uint32_t payload_len);
 
+/* Install before starting the send owner. Called by that owner once per
+ * packet under sustained write pressure, without holding the TLS mutex. */
+typedef void (*MdStreamWritePressure)(void *);
+void md_stream_set_write_pressure(MdStream *s, MdStreamWritePressure cb, void *data);
+
+/* Writer: send bytes [offset, offset+count) from a negotiated video frame.
+ * Passing size=offset=count=0 aborts a frame already in progress. */
+int md_stream_send_video_chunk(MdStream *s, uint32_t seq, const uint8_t *data,
+                              uint32_t size, uint32_t offset, uint32_t count);
+
+/* Viewer: enable receive-side reassembly only after validating the bind ACK. */
+void md_stream_enable_video_chunks(MdStream *s);
+
 /* Limit queued kernel data before starting the application writer. */
 int md_stream_limit_send_backlog(MdStream *s);
+
+/* Writer-only: bound local TCP backlog when sending negotiated fragments. */
+void md_stream_budget_video_backlog(MdStream *s, uint32_t bitrate, uint32_t rtt_ms,
+                                   uint32_t chunk_bytes);
 
 /* Receive a framed packet from the stream.
  * Blocks until a complete packet is available, timeout, or error.

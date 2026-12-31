@@ -47,6 +47,7 @@ typedef struct {
     uint64_t delay_ns, jitter_ns; /* one-way base delay and uniform extra delay */
     uint64_t bytes_per_s;         /* host→viewer bottleneck rate; 0 is unlimited */
     size_t buffer;                /* bottleneck buffer before TCP backpressure */
+    unsigned idr_bytes;           /* zero uses the ordinary 30 KiB keyframe */
     uint64_t outage_every_ns, outage_ns;
     uint64_t duration_ns;
     enum { ROUTE_CLEAN, ROUTE_STALLS, ROUTE_CONGESTED } kind;
@@ -153,9 +154,20 @@ done:
     return NULL;
 }
 
+typedef struct { MdStreamServer *server; MdStream *stream; } RouteAccept;
+
+static void *route_accept_tls(void *data) {
+    RouteAccept *a = data;
+    a->stream = md_stream_server_accept(a->server, 3000);
+    return NULL;
+}
+
 /* host → relay → viewer, all over loopback TCP. */
 static bool route_pair(RouteRelay *r, Pair *p) {
-    MdStreamServer *srv = md_stream_server_create("::1", 0);
+    bool tls = r->shape->idr_bytes != 0;
+    MdStreamTlsConfig cfg = {.enabled = tls};
+    MdStreamServer *srv = tls ? md_stream_server_create_tls("::1", 0, &cfg) :
+        md_stream_server_create("::1", 0);
     int listener = socket(AF_INET6, SOCK_STREAM, 0);
     struct sockaddr_in6 addr = {.sin6_family = AF_INET6, .sin6_addr = in6addr_loopback};
     socklen_t len = sizeof(addr);
@@ -169,8 +181,7 @@ static bool route_pair(RouteRelay *r, Pair *p) {
     r->fd[1] = socket(AF_INET6, SOCK_STREAM, 0);
     if (!p->peer || r->fd[0] < 0 || r->fd[1] < 0 ||
         connect(r->fd[1], (struct sockaddr *)&host, sizeof(host))) return false;
-    p->host = md_stream_server_accept(srv, 1000);
-    md_stream_server_destroy(srv);
+    if (!tls) p->host = md_stream_server_accept(srv, 1000);
     /* The relay's buffer is the bottleneck queue, not the kernel's. */
     int small = 16384;
     for (unsigned i = 0; i < 2; ++i) {
@@ -179,7 +190,21 @@ static bool route_pair(RouteRelay *r, Pair *p) {
     }
     r->start = md_monotonic_ns();
     r->rng = UINT64_C(0x9e3779b97f4a7c15);
-    return p->host && !pipe(r->wake) && !pthread_create(&r->thread, NULL, route_relay_main, r);
+    if (pipe(r->wake) || pthread_create(&r->thread, NULL, route_relay_main, r)) return false;
+    if (tls) {
+        char pin[65];
+        RouteAccept a = {.server = srv};
+        pthread_t acceptor;
+        if (md_stream_server_tls_fingerprint(srv, pin) ||
+            pthread_create(&acceptor, NULL, route_accept_tls, &a)) return false;
+        cfg.cert_sha256 = pin;
+        int rc = md_stream_start_tls(p->peer, 3000, &cfg);
+        pthread_join(acceptor, NULL);
+        p->host = a.stream;
+        if (rc) return false;
+    }
+    md_stream_server_destroy(srv);
+    return p->host != NULL;
 }
 
 static void route_relay_stop(RouteRelay *r) {
@@ -204,7 +229,7 @@ typedef struct {
     MdStream *host_stream;
     const char *output;
     uint64_t marker_ns[ROUTE_MAX];
-    unsigned markers, frames_sent, blocks;
+    unsigned markers, frames_sent, blocks, idrs, video_received;
     float block[8][2 * HOST_AUDIO_BLOCK], silence[2 * HOST_AUDIO_BLOCK];
     /* Viewer side, owned by the test thread. */
     RouteSample samples[ROUTE_MAX * 2];
@@ -232,7 +257,7 @@ static void route_build_markers(Route *r) {
  * its first sample; video is stamped at capture and enqueued at once. */
 static void *route_source(void *arg) {
     Route *r = arg;
-    static uint8_t video[30000];
+    static uint8_t video[96 * 1024];
     uint64_t next_audio = r->start + ROUTE_BLOCK_NS, next_video = r->start;
     unsigned block = 0;
     pthread_mutex_lock(&r->mu);
@@ -256,9 +281,16 @@ static void *route_source(void *arg) {
             ++block;
         }
         if (now >= next_video) {
-            bool key = r->frames_sent % 60 == 0 || atomic_exchange(&r->ctx->initial_frame_requested, false);
+            bool requested = atomic_exchange(&r->ctx->initial_frame_requested, false);
+            bool periodic = r->frames_sent % 60 == 0;
+            bool key = requested || periodic;
+            r->idrs += key;
+            /* The periodic scene change is large. Recovery IDRs encode the
+             * now-static scene, not another synthetic scene change. */
+            unsigned idr_bytes = r->shape->idr_bytes ? (periodic ? r->shape->idr_bytes : 12000) : 30000;
             pthread_mutex_lock(&r->ctx->client_mu);
-            host_enqueue(r->ctx, MD_PKT_VIDEO_FRAME, MD_CAP_VIDEO, video, key ? sizeof(video) : 6000,
+            if (r->frames_sent % 30 == 0) host_enqueue_control(r->ctx, MD_PKT_PING, 0, NULL, 0);
+            host_enqueue(r->ctx, MD_PKT_VIDEO_FRAME, MD_CAP_VIDEO, video, key ? idr_bytes : 6000,
                          host_frame_tag(r->ctx->control_epoch, 0), next_video, key);
             pthread_mutex_unlock(&r->ctx->client_mu);
             ++r->frames_sent;
@@ -279,6 +311,7 @@ static void *route_host_reader(void *arg) {
         uint8_t *payload = NULL;
         if (md_stream_recv(r->host_stream, &h, &payload, 0)) break;
         if (h.type == MD_PKT_FEATURE) host_handle_feature(r->ctx, &h, payload);
+        else if (h.type == MD_PKT_PONG) md_stream_handle_pong(r->host_stream, &h);
         free(payload);
     }
     return NULL;
@@ -341,6 +374,7 @@ static uint64_t route_pct(const uint64_t *values, unsigned n, unsigned pct) {
 }
 
 static void route_print(const char *what, const uint64_t *v, unsigned n) {
+    if (!n) { printf("  %s: no samples\n", what); return; }
     printf("  %s: n=%u p50=%.1f p90=%.1f p95=%.1f max=%.1f ms\n", what, n,
            route_pct(v, n, 50) / 1e6, route_pct(v, n, 90) / 1e6, route_pct(v, n, 95) / 1e6,
            route_pct(v, n, 100) / 1e6);
@@ -434,6 +468,12 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     MD_CHECK(route_pair(&relay, &p));
     MdSession s;
     MdSessionAccept a = reserve_features(&s, MD_CAP_VIDEO, MD_FEATURE_AUDIO_LIVE);
+#ifdef MD_VIDEO_CHUNKS_TOKEN
+    if (!getenv("MD_ROUTE_LEGACY")) {
+        s.video_chunks = true;
+        md_stream_enable_video_chunks(p.peer);
+    }
+#endif
     send_proof(p, &a);
     MD_CHECK(!md_stream_accept_binding(p.host, &s));
     ack_features(p, MD_CAP_VIDEO, MD_FEATURE_AUDIO_LIVE);
@@ -441,6 +481,7 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     memset(&ctx, 0, sizeof(ctx));
     ctx.session = &s;
     ctx.services = &services;
+    ctx.quality.bitrate = shape->bytes_per_s ? (uint32_t)shape->bytes_per_s * 8 : MD_ENCODER_DEFAULT_BITRATE;
     MD_CHECK(!pthread_mutex_init(&ctx.client_mu, NULL));
     MD_CHECK(!host_start_writer(&ctx, p.host));
     r->ctx = &ctx;
@@ -474,8 +515,11 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
             incoming_stamp = 0;
             MdFeatureFrame f;
             if (h.type == MD_PKT_VIDEO_FRAME) {
+                ++r->video_received;
                 if (opened && !stamp) ++r->unpaired;
                 route_decoded(r, pb, stamp, now);
+            } else if (h.type == MD_PKT_PING) {
+                MD_CHECK(!md_stream_send(p.peer, MD_PKT_PONG, seq++, NULL, 0));
             } else if (h.type == MD_PKT_FEATURE && md_feature_decode(&f, payload, h.payload_len) &&
                        f.feature == MD_WIRE_AUDIO_LIVE) {
                 if (f.kind == MD_FEATURE_STATE) {
@@ -542,6 +586,10 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     route_relay_stop(&relay); /* both ends see EOF */
     pthread_join(r->reader, NULL);
     host_stop_writer(&ctx, p.host);
+    MdStreamStats transport;
+    md_stream_get_stats(p.host, &transport);
+    printf("  host wire bytes: %llu, mean RTT: %u ms\n",
+           (unsigned long long)transport.bytes_sent, transport.avg_rtt_ms);
     md_audio_playback_destroy(pb); /* SDL closes and flushes the output file */
     destroy_pair(p);
     host_services_destroy(&services);
@@ -562,9 +610,10 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     unsigned expected = 0;
     for (unsigned k = 0; k < r->markers; ++k) expected += r->marker_ns[k] >= r->start + ROUTE_WARMUP_NS;
     printf("audio/video route '%s': %u markers sent, %u detected, %u measured, %u mismatched; "
-           "%u of %u audio blocks delivered, %u starved, %u playout resets; video %u sent, %u shown, %u dropped, %u unpaired\n",
+           "%u of %u audio blocks delivered, %u starved, %u playout resets; "
+           "video %u offered (%u IDRs), %u completed writes, %u received, %u shown, %u playout drops, %u unpaired\n",
            shape->name, expected, res.found, res.measured, res.mismatched, r->packets, r->blocks, r->starved, r->resets,
-           r->frames_sent, r->nshown, r->dropped, r->unpaired);
+           r->frames_sent, r->idrs, ctx.frames_sent, r->video_received, r->nshown, r->dropped, r->unpaired);
     unsigned w = 0;
     while (w < r->nsamples && r->samples[w].t < r->start + ROUTE_WARMUP_NS) ++w;
     if (w + 1 < r->nsamples) {
@@ -605,6 +654,13 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     /* The viewer's credit (the wire's 160 ms window) outlasts a stall, so
      * the host never drops a block for want of it; four blocks did. */
     if (shape->kind == ROUTE_STALLS) MD_CHECK(!r->starved);
+#ifdef MD_VIDEO_CHUNKS_TOKEN
+    if (shape->idr_bytes && !getenv("MD_ROUTE_LEGACY")) {
+        MD_CHECK(route_pct(res.latency, res.measured, 95) <= 250 * ROUTE_MS);
+        MD_CHECK(res.skews >= 30 && route_pct(res.skew, res.skews, 95) <= 100 * ROUTE_MS);
+        MD_CHECK(!r->starved && !r->unpaired);
+    }
+#endif
     return (unsigned)atomic_load(&md_test_failures) - failures_before;
 }
 
@@ -637,8 +693,21 @@ static int test_audio_av_route(void) {
     static const RouteShape stalls = {.name = "stalls", .delay_ns = 1 * ROUTE_MS,
         .jitter_ns = 4 * ROUTE_MS, .buffer = 262144, .outage_every_ns = 1000 * ROUTE_MS,
         .outage_ns = 100 * ROUTE_MS, .duration_ns = 6000 * ROUTE_MS, .kind = ROUTE_STALLS};
+    /* A realistic large IDR alone takes ~393 ms at 2 Mbit/s, longer than
+     * the entire live-audio credit window. Run this profile standalone to
+     * compare performance counters without mixing in other workloads. */
+    static const RouteShape starvation = {.name = "md-alwg", .delay_ns = 10 * ROUTE_MS,
+        .jitter_ns = 10 * ROUTE_MS, .bytes_per_s = 250000, .buffer = 48000,
+        .idr_bytes = 96 * 1024, .duration_ns = 8000 * ROUTE_MS, .kind = ROUTE_CONGESTED};
+    if (getenv("MD_ROUTE_STARVATION")) {
+        md_perf_init();
+        route_run(&starvation, output);
+        md_perf_finish();
+        return md_test_report();
+    }
     route_run(&clean, output);
     route_run(&stalls, output);
     route_run(&congested, output);
+    route_run(&starvation, output);
     return md_test_report();
 }

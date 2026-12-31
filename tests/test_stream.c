@@ -1205,6 +1205,85 @@ static int test_acceptor_and_adopt(void) {
 
 /* md-ky28: a session must never end silently. Each transport failure
  * records the first reason, and both peers log it. */
+#if defined(__APPLE__) && defined(TCP_NOTSENT_LOWAT)
+static int test_darwin_send_backlog(void) {
+    printf("  test_darwin_send_backlog... ");
+    MdStreamServer *server = md_stream_server_create("127.0.0.1", 0);
+    REQUIRE(server);
+    MdStream *peer = md_stream_connect("127.0.0.1", md_stream_server_port(server), 1000);
+    MdStream *host = md_stream_server_accept(server, 1000);
+    REQUIRE(peer && host);
+    REQUIRE(md_stream_limit_send_backlog(host) == 0);
+    int lowat = 0;
+    socklen_t len = sizeof(lowat);
+    REQUIRE(md_socket_getopt(md_stream_get_fd(host), IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, &len) == 0);
+    REQUIRE(lowat == 128 * 1024);
+    md_stream_destroy(peer);
+    md_stream_destroy(host);
+    md_stream_server_destroy(server);
+
+    /* POSIX embedded FIPS hands the app one end of an AF_UNIX socketpair.
+     * TCP options do not reach lwIP through that descriptor. */
+    int sv[2];
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    host = md_stream_adopt(sv[0]);
+    REQUIRE(host);
+    REQUIRE(md_stream_limit_send_backlog(host) == 0);
+    len = sizeof(lowat);
+    REQUIRE(md_socket_getopt(sv[0], IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, &len) != 0);
+    REQUIRE(md_socket_getopt(sv[0], SOL_SOCKET, SO_SNDBUF, &lowat, &len) == 0);
+    REQUIRE(lowat <= 128 * 1024);
+    md_stream_destroy(host);
+    close(sv[1]);
+    PASS();
+    return 0;
+}
+#endif
+
+static int test_video_chunk_stream(void) {
+    printf("  test_video_chunk_stream... ");
+    uint8_t chunk[MD_VIDEO_CHUNK_PREFIX + 2] = {0};
+    int sv[2];
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    MdStream *sender = md_stream_adopt(sv[0]), *receiver = md_stream_adopt(sv[1]);
+    REQUIRE(sender && receiver);
+    md_stream_enable_video_chunks(receiver);
+    md_video_chunk_prefix(chunk, 4, 0);
+    memcpy(chunk + MD_VIDEO_CHUNK_PREFIX, "ab", 2);
+    REQUIRE(!md_stream_send(sender, MD_PKT_VIDEO_CHUNK, 1, chunk, sizeof(chunk)));
+    REQUIRE(!md_stream_send(sender, MD_PKT_PING, 2, NULL, 0));
+    md_video_chunk_prefix(chunk, 4, 2);
+    memcpy(chunk + MD_VIDEO_CHUNK_PREFIX, "cd", 2);
+    REQUIRE(!md_stream_send(sender, MD_PKT_VIDEO_CHUNK, 3, chunk, sizeof(chunk)));
+    MdPacketHeader h;
+    uint8_t *payload = NULL;
+    REQUIRE(!md_stream_recv(receiver, &h, &payload, 1000) && h.type == MD_PKT_PING && h.sequence == 2);
+    REQUIRE(!payload);
+    REQUIRE(!md_stream_recv(receiver, &h, &payload, 1000) && h.type == MD_PKT_VIDEO_FRAME && h.sequence == 3);
+    REQUIRE(h.payload_len == 4 && !memcmp(payload, "abcd", 4));
+    free(payload);
+    md_video_chunk_prefix(chunk, 4, 0);
+    REQUIRE(!md_stream_send(sender, MD_PKT_VIDEO_CHUNK, 4, chunk, sizeof(chunk)));
+    md_stream_destroy(sender);
+    REQUIRE(md_stream_recv(receiver, &h, &payload, 1000) < 0 && !payload);
+    md_stream_destroy(receiver);
+
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    sender = md_stream_adopt(sv[0]);
+    receiver = md_stream_adopt(sv[1]);
+    REQUIRE(sender && receiver);
+    REQUIRE(!md_stream_send(sender, MD_PKT_VIDEO_CHUNK, 1, chunk, sizeof(chunk)));
+    REQUIRE(md_stream_recv(receiver, &h, NULL, 1000) < 0);
+    md_stream_destroy(sender);
+    md_stream_destroy(receiver);
+    PASS();
+    return 0;
+}
+
+static void note_test_pressure(void *data) {
+    ++*(unsigned *)data;
+}
+
 static int test_close_reasons(void) {
     printf("  test_close_reasons... ");
     int sv[2];
@@ -1243,7 +1322,10 @@ static int test_close_reasons(void) {
     size_t big = 1024 * 1024;
     uint8_t *payload = calloc(1, big);
     REQUIRE(payload);
+    unsigned shed = 0;
+    md_stream_set_write_pressure(a, note_test_pressure, &shed);
     REQUIRE(md_stream_send_progress(a, MD_PKT_VIDEO_FRAME, 1, payload, (uint32_t)big) < 0);
+    REQUIRE(shed == 1);
     free(payload);
     const char *why = md_stream_close_reason(a);
     REQUIRE(why && strstr(why, "send stalled") && strstr(why, "type 0x01") && strstr(why, "1048576 bytes"));
@@ -1415,6 +1497,10 @@ int main(void) {
     failures += test_reject_without_handshake();
 #ifndef _WIN32
     failures += test_acceptor_and_adopt();
+    failures += test_video_chunk_stream();
+#if defined(__APPLE__) && defined(TCP_NOTSENT_LOWAT)
+    failures += test_darwin_send_backlog();
+#endif
     failures += test_close_reasons();
     failures += test_tls_handshake_sees_peer_close();
     failures += test_tls_writes_raise_no_sigpipe();

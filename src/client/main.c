@@ -358,6 +358,7 @@ typedef struct {
     uint32_t requested_features, granted_features;
     bool features_negotiated;
     bool input_edges;
+    bool video_chunks;
     MdViewerInput viewer_input;
     uint64_t grant_revision;
     MdTreeFormat  accepted_tree_format; /* confirmed tree format          */
@@ -606,6 +607,7 @@ static void on_session_dm(const char *sender_pubkey_hex, const char *content,
         ctx->granted_features = acc.features;
         ctx->features_negotiated = acc.features != 0;
         ctx->input_edges = acc.input_edges;
+        ctx->video_chunks = acc.video_chunks;
         ctx->granted_caps = acc.granted;
         ctx->accepted_tree_format = acc.tree_format;
         ctx->route_deadline_ms = route_deadline;
@@ -812,6 +814,7 @@ static void reset_session_accept_state(ClientCtx *ctx) {
     ctx->live_grants = ctx->features_negotiated = false;
     ctx->granted_features = 0;
     ctx->input_edges = false;
+    ctx->video_chunks = false;
     ctx->grant_revision = 0;
     ctx->accepted_tree_format = MD_TREE_FORMAT_COMPACT;
     ctx->session_accepted = 0;
@@ -836,6 +839,7 @@ static int negotiate_session(MdNostr *nostr, ClientCtx *ctx,
         .live_grants = true,
         .features = ctx->requested_features,
         .input_edges = true,
+        .video_chunks = true,
         .startup_wait = true,
         .quality = ctx->requested_quality, .quality_present = true,
     };
@@ -995,12 +999,15 @@ static int send_session_info(MdStream *stream, ClientCtx *ctx) {
             strcmp(ack.session_id, ctx->accepted_session_id) == 0 &&
             ack.granted == ctx->granted_caps && ack.features == ctx->granted_features &&
             ack.tree_format == ctx->accepted_tree_format &&
+            ack.video_chunks == ctx->video_chunks &&
             ack.clipboard_directions==ctx->clipboard_directions &&
             ack.quality_present==ctx->quality_supported &&
             (!ack.quality_present || !memcmp(&ack.quality,&ctx->effective_quality,sizeof(ack.quality))) && !ack.stream_token[0];
     }
     free(payload);
-    return valid && client_owner_current(ctx) && (uint64_t)md_now_ms() < bind_deadline ? 0 : -1;
+    if (!valid || !client_owner_current(ctx) || (uint64_t)md_now_ms() >= bind_deadline) return -1;
+    if (ctx->video_chunks) md_stream_enable_video_chunks(stream);
+    return 0;
 }
 
 static void cancel_client_connect(ClientCtx *ctx) {
