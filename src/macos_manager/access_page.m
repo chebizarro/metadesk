@@ -535,21 +535,16 @@ static NSString *DefaultDiscovery(NSString **hostKey) {
     [_status setText:text kind:kind];
     _retry.hidden = _busy || _snapshot != nil || !_located || (_noHostRole && !_custom);
     _openIdentity.hidden = _busy || _snapshot != nil || !_noHostRole;
-    NSString *access = _snapshot || _busy ? text : @"Not connected to the host on this Mac. Requests appear here once This Computer is connected.";
+    NSString *access = _snapshot || _busy || status.length ? text : @"Not connected to the host on this Mac. Requests appear here once This Computer is connected.";
     if ([_snapshot[@"local_deny_unreadable"] boolValue]) {
         access = @"Remembered clients are blocked. Repair the host’s local access settings and restart the host.";
         [_accessStatus setText:access kind:MDStatusWarning];
-    } else [_accessStatus setText:access kind:_snapshot || _busy ? kind : MDStatusInfo];
+    } else [_accessStatus setText:access kind:kind];
 }
 - (void)received:(NSString *)status snapshot:(NSDictionary *)s policy:(NSDictionary *)p permissions:(NSDictionary *)perms busy:(BOOL)busy {
     if (_closed) return;
     _snapshot = s; _policy = p; _permissions = perms; _busy = busy;
-    /* A failed or dropped link is explained by the page's own state (no host
-     * role, or not reachable); the transport detail stays in the tooltip. */
-    /* After the link was dropped (no path), its own failure isn't news:
-     * the page's state says what is happening (looking up, or no role). */
-    [self showStatus:(s || busy || !_located) && _linkPath.length ? status : nil];
-    _status.toolTip = s || busy ? nil : status;
+    [self showStatus:_linkPath.length ? status : nil];
     [self render];
     /* Read remembered clients once per host generation, so Access is never
      * waiting on a manual reload. A read, never a change. */
@@ -811,7 +806,7 @@ static void Permission(MDStatusView *view, NSDictionary *permissions, NSString *
     _edit.title = reallow ? @"Allow Again…" : @"Edit Access…";
     BOOL writable = MDPolicyFeaturesEditable(_snapshot,c);
     _edit.enabled = editable && ready && writable; _revoke.enabled = c && !reallow && ready && writable;
-    _kickRevoke.enabled = _revoke.enabled && [self.session[@"peer"] isEqual:c[@"peer"]];
+    _kickRevoke.enabled = _revoke.enabled && [self.session[@"session_id"] length] && [self.session[@"peer"] isEqual:c[@"peer"]];
 }
 - (void)tableViewSelectionDidChange:(NSNotification *)note { (void)note; [self selection:nil]; }
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)table {

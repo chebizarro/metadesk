@@ -174,15 +174,19 @@ static void Watchdog(void) {
 static int IPC(NSString *path) {
     __block MDHostLink *link;
     __block NSUInteger step=0;
-    __block BOOL editing=NO;
+    __block BOOL editing=NO, reconnecting=NO;
     link=[[MDHostLink alloc] initWithUpdate:^(NSString *status,NSDictionary *s,NSDictionary *p,NSDictionary *permissions,BOOL busy) {
         MD_CHECK(NSThread.isMainThread);
+        if (!s && [status containsString:@"Reconnecting"]) {
+            MD_CHECK(!p && !permissions);
+            reconnecting = YES;
+        }
         if (busy) return;
         NSUInteger revision=[s[@"revision"] unsignedIntegerValue];
         NSTimeInterval now=NSDate.date.timeIntervalSince1970;
         NSDictionary *request=[MDLiveRequests(s,now) firstObject];
         NSDictionary *cmd=nil;
-        if (step==0 && revision==3 && [p[@"policy_available"] boolValue]) {
+        if (step==0 && reconnecting && revision==3 && [p[@"policy_available"] boolValue]) {
             MD_CHECK([s[@"feature_status"] count]==MD_FEATURE_COUNT && !p[@"feature_status"]);
             MD_CHECK(MDRecognizesFeatures(s) && [p[@"grantable_features"] unsignedIntValue]==MD_FEATURE_ALL);
             MD_CHECK(MDApprovalDefault(s,request)==MD_CAP_VIDEO);
