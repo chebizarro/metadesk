@@ -1,0 +1,7 @@
+# Temporary TLS write outage (md-1ujr.28)
+
+`python3 tests/slow_link_session.py build/test_host_binding --outage` waits for an application RTT sample before queuing the first frame. An upload proxy with a bounded socketpair stops reading part way through that IDR; return-path chunks are delayed by 150 ms. The fixture requires a read gap above the legacy two-second timeout and below the unchanged six-second receive watchdog. It verifies both full IDRs, payloads and keepalives on the same connection.
+
+On the same Linux arm64 VM, the RTT-aware build survived a 2.370 s proxy read gap after a 134 ms RTT sample and delivered both IDRs (1,970,550 ciphertext bytes in 11.77 s). A scratch build changing only `write_stall_ms()` back to a fixed 2 s disconnected during the first IDR after 491,520 bytes of its remaining write call, with a 2.371 s proxy gap. The peer received zero complete frames; its receive-silence watchdog was not expired. The first version of the comparison paused too early with the default socket buffer and both builds survived; the final fixture limits the socket buffer and triggers halfway into the first IDR.
+
+This is one paired observation at one outage length, not a disconnect-rate curve. The succeeding path needed no reconnect and did not lose either IDR. The legacy comparison intentionally does not reconnect, so reconnect-to-first-frame time is not measured; queue shedding with additional dependent video queued is also not measured by this fixture.

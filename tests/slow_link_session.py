@@ -44,11 +44,11 @@ def forward(source, dest, paced, outage=False):
                 time.sleep(0.150)  # Model return-path delay, including the RTT probe.
             dest.sendall(data)
             delivered += len(data)
-            if outage and paced and not paused and delivered >= 128 * 1024:
+            if outage and paced and not paused and delivered >= FRAME_BYTES // 2:
                 # Stop reading the bounded socketpair mid-IDR, not merely
                 # delaying bytes after the writer has handed them to TCP.
                 paused = True
-                time.sleep(2.250)
+                time.sleep(2.350)
     finally:
         if paced:
             print(f"upload: read {read_bytes}, delivered {delivered} bytes; "
@@ -60,7 +60,7 @@ def forward(source, dest, paced, outage=False):
         if error.errno != errno.ENOTCONN:
             raise
     if outage and paced:
-        assert 2.250 <= max_read_gap < 6, max_read_gap
+        assert 2.350 <= max_read_gap < 6, max_read_gap
     return delivered, time.monotonic() - started
 
 
@@ -70,6 +70,8 @@ def main(binary, outage=False):
     # pair avoids putting a second autotuned TCP receive window *before* the
     # rate limiter, which would allow the host to send ahead of the link.
     with upstream, host_fd, socket.socket() as listener:
+        if outage:
+            host_fd.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16 * 1024)
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
         listener.settimeout(10)
