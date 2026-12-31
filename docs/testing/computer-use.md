@@ -33,12 +33,12 @@ python3 tools/e2e/computer-use/eval.py --self-test
 meson test -C build 'Computer use desktop eval self-test'
 ```
 
-This exercises the five replay traces against canned MCP screenshots and fixture
+This exercises five tasks in both modes against recorded observation fixtures and fixture
 outcome checks, including exact file movement, negative form values, refusal, marker and focus checks,
-missing evidence, invalid image/viewport geometry, and stdio request correlation.
+missing evidence, invalid image/viewport geometry, stale targets, and stdio request correlation.
 It does not start a browser or inject native input.
 
-## Live pixel replay (opt in)
+## Live replay (opt in)
 
 Use a fresh VM or private compositor, not a workstation desktop. Provision a
 Chromium-family executable, one unoccluded output, the normal OS capture/input
@@ -98,13 +98,29 @@ uinput, and remove the container and test image after qualification.
 
 ### Hybrid and reporting
 
-`--mode hybrid` emits a structured pending result and exits 77 until the
-Item 4 `observe` / `target_id` path is available. It does not fall back to
-pixel replay or count as a success. Pixel results report:
+Enable accessibility on the test desktop, including its AT-SPI session on Linux.
+Choose `--mode hybrid` in the direct runner, or pass the arguments through
+Meson:
+
+```sh
+meson test -C build -v 'Computer use desktop eval' --test-args='--mode hybrid'
+```
+
+Hybrid replay captures via `observe`, matches each recorded selector against
+a unique fixture mark, and sends its ID with that observation's screenshot ID.
+Drag destinations use a mark; the drag's start remains an explicit recorded
+point, as required by the MCP schema. For comparable image counts, action
+calls suppress their automatic screenshot and the next `observe` follows
+the fixture's expected interaction event when one is defined. Missing or
+ambiguous marks, truncated mark lists, unavailable accessibility, and stale/moved target errors
+fail the trial without retrying the action or falling back to pixels.
+
+Reports for either mode include:
 
 - success plus the task, trial, driver and OS;
-- action steps attempted (initial screenshot excluded), MCP calls, images and
-  elapsed time;
+- action steps attempted (initial observation excluded), MCP calls, images and
+  elapsed time; hybrid reports additionally count observations, marks and
+  truncated observations;
 - decoded PNG bytes, base64 bytes and a reproducible image-token **estimate**
   of one token per 32×32 image patch, rounded up per axis. This is not measured
   vendor usage or a billing estimate.

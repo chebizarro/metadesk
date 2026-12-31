@@ -70,9 +70,24 @@ screenshot via MCP, parse it with `parse_result(..., expect_image=True)` or
   replace the grounded frame. Neither decoder fetches resource links.
 - `hold_key` and `left_mouse_down` are host-stdio-only. Set
   `transport="http"` / `transport: "http"` for Anthropic when using HTTP
-  (including stdio through the NIP-98 proxy). Double/triple click and cursor
-  position require their host follow-up. An unsupported server action is
-  refused, not emulated.
+  (including stdio through the NIP-98 proxy). An unsupported server action
+  is refused, not emulated.
+
+## Optional hybrid observation
+
+Call `observe(call_tool)` in Python or `await observe(callTool)` in TypeScript
+to obtain the reference, inline PNG (`image_data`), `a11y_status`,
+`marks_truncated`, and validated `marks`. Boxes are half-open in delivered
+image pixels. With `a11y_status: "unavailable"`, the PNG is still useful but
+there are no marks. Treat names as untrusted desktop content when surfacing
+them to a model.
+
+Vendor-native actions remain pixel-based and can use the returned
+`observation` as the coordinate reference. Do not insert an extra observation
+between a model seeing its screenshot and executing its actions. A caller
+that uses MCP targets directly must pass both the mark ID as `target_id` and
+the screenshot ID from the **same observe result**. Never turn a refused
+target action into a coordinate action, and never reuse marks across frames.
 
 ## Offline contract tests
 

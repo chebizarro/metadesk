@@ -155,9 +155,12 @@ image is for inspection, and `effect:"unverified"` is not proof that the task
 succeeded. Stop on `isError:true`; do not automatically replay input.
 
 `hold_key` and `left_mouse_down` require host stdio (not the HTTP proxy).
-Double-click, triple-click and cursor position depend on the host follow-up;
-hybrid `observe` and `target_id` depend on Item 4. Check your host version and
-do not substitute another action when it returns `unavailable`.
+Use `observe` to return a screenshot together with up to 50 accessibility
+marks. Pass a mark's `target_id` and the exact `screenshot_id` from that
+observation to a pointer action. If a mark moves or the reference expires,
+the host refuses the action. Do not fall back to the box or another pixel
+coordinate. Native vendor calls still use pixel or normalized coordinates,
+not mark IDs.
 
 See the [desktop replay eval](testing/computer-use.md) for the isolated
 qualification procedure.

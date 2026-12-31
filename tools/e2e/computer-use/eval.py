@@ -23,6 +23,7 @@ from png_marker import check_markers
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "computer-adapters/python"))
 from metadesk_computer import AdapterError, parse_result
+from metadesk_computer.result import parse_marks
 
 TASKS = json.loads((HERE / "tasks.json").read_text(encoding="utf-8"))
 class Cancelled(BaseException):
@@ -34,7 +35,8 @@ def cancel(signum, _):
 
 
 MCP_MAX = 8 * 1024 * 1024 + 1
-POINTERS = {"left_click", "mouse_move", "scroll", "left_click_drag"}
+POINTERS = {"left_click", "right_click", "middle_click", "double_click", "triple_click",
+            "mouse_move", "scroll", "left_click_drag", "left_mouse_down"}
 
 
 @contextmanager
@@ -153,9 +155,13 @@ def require_fullscreen(viewport, shot, meta):
 
 
 def replay(computer, evidence, viewport, task, report, timeout, *, check_frame=check_markers):
-    def invoke(args):
+    hybrid = report["mode"] == "hybrid"
+
+    def invoke(args, *, image=True):
         report["mcp_calls"] += 1
-        meta, shot, data = parse_result(computer({**args, "max_long_edge": 1280}), expect_image=True)
+        meta, shot, data = parse_result(computer(args), expect_image=image)
+        if not image:
+            return None, (), False
         try:
             png, encoded, tokens = image_metrics(shot, data)
             report["images"] += 1
@@ -166,21 +172,53 @@ def replay(computer, evidence, viewport, task, report, timeout, *, check_frame=c
             check_frame(png, shot.width, shot.height, evidence.colors)
         except (ValueError, RuntimeError, zlib.error) as exc:
             raise AdapterError(str(exc), injection=meta["injection"]) from exc
-        return shot
+        if not hybrid:
+            return shot, (), False
+        status, truncated, marks = parse_marks(meta, shot)
+        report["observations"] += 1
+        report["marks_seen"] += len(marks)
+        report["truncated_observations"] += int(truncated)
+        if status != "ok":
+            raise AdapterError("Hybrid replay requires accessibility marks", code="a11y_unavailable")
+        return shot, marks, truncated
 
-    shot = invoke({"action": "screenshot"})
-    for step in task["trace"]:
+    def snapshot():
+        return invoke({"action": "observe" if hybrid else "screenshot", "max_long_edge": 1280})
+
+    shot, marks, truncated = snapshot()
+    for step in task["hybrid_trace" if hybrid else "trace"]:
         evidence.require_focus(step.get("focus_before"))
-        args = {k: v for k, v in step.items() if k not in ("event", "focus_before", "focus_after")}
+        args = {k: v for k, v in step.items()
+                if k not in ("event", "focus_before", "focus_after", "target_name")}
         if args["action"] in POINTERS:
-            args.update(coordinate_space="normalized_1000", screenshot_id=shot.screenshot_id)
-        args["screenshot_after"] = True
+            args["screenshot_id"] = shot.screenshot_id
+            if hybrid:
+                # Names are fixture selectors, not wire IDs. Never reuse an
+                # ID from another observation or use the box as a fallback.
+                if truncated:
+                    raise AdapterError("Cannot establish target uniqueness in truncated observation",
+                                       code="marks_truncated")
+                matches = [mark for mark in marks if mark.name == step["target_name"]]
+                if len(matches) != 1:
+                    raise AdapterError("Expected exactly one mark named " + step["target_name"],
+                                       code="mark_ambiguous" if matches else "mark_missing")
+                args["target_id"] = matches[0].id
+                if "start_coordinate" in args:
+                    args["coordinate_space"] = "normalized_1000"
+            else:
+                args["coordinate_space"] = "normalized_1000"
+        args["screenshot_after"] = not hybrid
+        if not hybrid:
+            args["max_long_edge"] = 1280
         report["steps"] += 1
-        shot = invoke(args)
+        shot, marks, truncated = invoke(args, image=not hybrid)
         if "event" in step:
             evidence.wait(step["event"], timeout)
         if "focus_after" in step:
             evidence.wait_focus(step["focus_after"], timeout)
+        if hybrid:
+            shot, marks, truncated = snapshot()
+
     evidence.wait(task["outcome"], timeout)
     report["success"] = evidence.success()
     if not report["success"]:
@@ -190,6 +228,7 @@ def replay(computer, evidence, viewport, task, report, timeout, *, check_frame=c
 def empty_report(task, mode, trial):
     return dict(task=task, trial=trial, mode=mode, os=platform.system(), driver="recorded-mcp-stdio",
                 success=False, steps=0, mcp_calls=0, images=0, image_bytes=0, image_base64_bytes=0,
+                observations=0, marks_seen=0, truncated_observations=0,
                 image_tokens_estimated=0, image_token_estimator="ceil(width/32)*ceil(height/32)")
 
 
@@ -208,6 +247,7 @@ def live_trial(args, name, trial):
             with fixture_server(evidence) as url, child([
                 args.browser, "--kiosk", "--no-first-run", "--no-default-browser-check",
                 "--disable-background-networking", "--disable-component-update",
+                *(["--force-renderer-accessibility"] if args.mode == "hybrid" else []),
                 f"--user-data-dir={work / 'browser'}", *args.browser_arg, url,
             ]):
                 viewport = evidence.wait("ready", args.timeout)
@@ -245,9 +285,6 @@ def main():
     if args.self_test:
         import self_test
         return self_test.run()
-    if args.mode == "hybrid":
-        print(json.dumps({"mode": "hybrid", "status": "pending", "reason": "Requires Item 4 observe/target_id"}))
-        return 77
     if os.environ.get("MD_COMPUTER_EVAL_ISOLATED") != "1":
         print("NOT RUN: set MD_COMPUTER_EVAL_ISOLATED=1 only in a disposable desktop session", file=sys.stderr)
         return 77

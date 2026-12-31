@@ -3,12 +3,13 @@ import argparse
 import json
 import subprocess
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent / "python"))
 sys.dont_write_bytecode = True
-from metadesk_computer import AdapterError, Observation, anthropic, gemini, openai
+from metadesk_computer import AdapterError, Observation, anthropic, gemini, observe, openai
 
 
 def check(case, replies):
@@ -29,12 +30,20 @@ def check(case, replies):
     options = {"approve": approve} if "approve" in case else {}
     if "transport" in case:
         options["transport"] = case["transport"]
-    adapter = {"anthropic": anthropic, "openai": openai, "gemini": gemini}[case["vendor"]]
+    adapter = {"anthropic": anthropic, "openai": openai, "gemini": gemini,
+               "observe": observe}[case["vendor"]]
     if adapter is gemini:
         options["current_url"] = lambda: "https://example.org/form"
     shot = Observation("seen", 800, 600)
     try:
-        output, observed = adapter(call, case["input"], shot, **options)
+        if "observed_reply" in case:
+            from metadesk_computer import parse_observe_result
+            shot = parse_observe_result(replies[case["observed_reply"]]).observation
+        if adapter is observe:
+            view = observe(call)
+            output, observed = json.loads(json.dumps(asdict(view))), view.observation
+        else:
+            output, observed = adapter(call, case["input"], shot, **options)
         assert "error" not in case, case["name"]
         assert output == case["output"], (case["name"], output)
         assert (observed.screenshot_id if observed else None) == case["observation"], case["name"]
