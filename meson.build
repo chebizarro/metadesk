@@ -423,7 +423,7 @@ elif host_os == 'darwin'
   # Do not inject them into every consumer's link command: doing so changes
   # Darwin's symbol-provider selection and can bind clocks to libnsync.
   core_private_deps += dependency('appleframeworks', modules : [
-    'ScreenCaptureKit', 'CoreGraphics', 'AppKit', 'CoreMedia', 'CoreVideo',
+    'ScreenCaptureKit', 'CoreGraphics', 'AppKit', 'CoreMedia', 'CoreVideo', 'VideoToolbox',
     'ApplicationServices',
   ])
 
@@ -835,7 +835,8 @@ endif
 
 # Append platform HAL backend sources
 if host_os == 'darwin'
-  core_sources += files('src/core/clipboard_macos.m', 'src/core/managed_launch_spawn_macos.c')
+  core_sources += files('src/core/clipboard_macos.m', 'src/core/managed_launch_spawn_macos.c',
+    'src/core/encode_videotoolbox.c')
 elif host_os == 'windows'
   core_sources += files('src/core/clipboard_windows.c')
   core_deps += cc.find_library('shell32', required : true)

@@ -84,10 +84,11 @@ with live audio enabled so capture-to-present uses the shared clock. Set distinc
 `MD_PERF_REPORT` paths for host and viewer, gracefully stop both after each
 measurement window, and record `uptime` per run. Interleave three baseline and
 three candidate runs (A/B/A/B/A/B), with no other local builds or benchmarks.
-Set `MD_SCK_NATIVE_NV12=1` for the candidate host: the hardware-frame path
-is opt-in pending the 1080p latency investigation. Check the startup log for `h264_videotoolbox` and the negotiated dimensions;
+Set `MD_SCK_NATIVE_NV12=1` for the candidate host: direct VideoToolbox is
+opt-in pending all-size latency and live qualification. Check the startup log
+for `h264_videotoolbox` and the negotiated dimensions;
 use matching capture and stream sizes with even dimensions to test the native
-pass-through rather than the CPU scaler. Repeat at 720p, 1080p and 1440p
+pass-through rather than the CPU scaler. Repeat at 720p, 1080p, 1440p and 1366×768
 and take a screenshot (full frame and odd-origin crop) while video is active.
 Compare host CPU ms per successful send, encode p50/p99 and max, and viewer
 capture-to-present p95/p99. The candidate's native pass-through should not
@@ -132,5 +133,60 @@ whether initialization or rate control caused the original streaming spikes.
 At 1080p, ordinary interframes were delayed too. Uploading CPU BGRA-derived
 NV12 into FFmpeg hardware frames gave the same ~67 ms median, ruling out
 ScreenCaptureKit and the screenshot cache in this reproduction. The default
-CPU-input VideoToolbox path is unchanged; do not make the native path the
-default until the latency regression is understood and fixed.
+CPU-input VideoToolbox path is unchanged.
+
+### md-1ujr.26: callback trace and direct-session results
+
+On the M4 Max, tracing FFmpeg 9.0.2 at the VT callback and at packet receipt
+separated the two delays. At 1920×1080 with no extended rows, the first IDR
+callback took 106 ms in one trace; FFmpeg first returned it on submission 3.
+Once warmed up, VT callbacks for PTS 60–65 took just 5.7–5.8 ms, but FFmpeg
+returned packets three submissions behind, 52–63 ms after their callbacks.
+`vtenc_frame` pops at most one queued sample per new input; once startup has
+built a backlog, steady-state submissions do not drain it. `AV_CODEC_CAP_DELAY`
+and FFmpeg's generic `delay` field are not controls for this queue.
+
+Keeping the visible dimensions at 1920×1080 and adding eight extended bottom
+rows changed this trace to same-submission output (callback-to-packet below
+0.1 ms). A 1920×1088 surface also avoided the backlog. At 1366×768 the width
+alone is not 16-aligned and the unpadded input reproduced the backlog. This
+isolates a surface-layout-sensitive startup effect followed by FFmpeg queue
+retention, not a steady-state four-frame hardware encode or an SCK effect.
+FFmpeg opens native sessions without source pixel-buffer attributes; with CPU
+input it creates buffers from VT's pool, which can supply the padding. The
+trace does not identify the hardware's internal reason for the startup cost.
+
+The FFmpeg native session read back `RealTime=true`, `AllowFrameReordering=false`,
+`MaximizePowerEfficiency=false` and `ExpectedFrameRate=30` despite 60 Hz input.
+Setting the expected rate to 60 or explicitly disabling power efficiency did
+not remove the queue. This hardware session rejected `MaxFrameDelayCount=0`
+and `PrioritizeEncodingSpeedOverQuality=true` (`prio_speed`) with -12900.
+Forcing completion through the submitted PTS eliminated the retained queue
+without padding; FFmpeg's VT backend exposes no per-frame completion option.
+
+The opt-in now uses direct VT with per-frame completion through that frame's
+PTS. The caller still receives Annex B with in-band SPS/PPS on keyframes; VT's
+parameter sets and their VUI are not rewritten. `ffprobe` reported the same
+video range and unspecified primaries, matrix and transfer for both VT paths
+on the synthetic 420v color probe. CPU input on the opt-in session uses its VT
+pool; failure to create a direct session falls back to the CPU-input encoder
+cascade. SCK format selection, screenshot handling and capture ownership are
+unchanged.
+
+[Per-run results](native-vt-2026-12-31.json): three interleaved runs per path
+(BGRA, direct native, old FFmpeg native, repeated), 120 synthetic frames each
+at 60 Hz/6 Mb/s. One-minute load was 7.92–10.40. Median [min–max], ms:
+
+| Size | BGRA → direct p50 | BGRA → direct p99 | BGRA → direct submit-thread CPU/frame |
+|---|---|---|---|
+| 1280×720 | 3.07 [2.90–3.15] → 3.11 [3.01–3.12] | 6.18 [5.00–7.13] → 7.36 [6.83–10.33] | 0.630 [0.345–0.666] → 0.245 [0.208–0.254] |
+| 1920×1080 | 5.25 [5.21–5.33] → 5.89 [5.86–6.06] | 7.37 [6.25–8.24] → 6.97 [6.59–10.01] | 0.630 [0.608–0.654] → 0.121 [0.118–0.189] |
+| 2560×1440 | 8.76 [8.74–8.79] → 8.39 [8.31–8.42] | 11.48 [10.09–12.38] → 10.81 [10.36–13.16] | 1.116 [1.116–1.321] → 0.195 [0.195–0.278] |
+| 1366×768 | 3.22 [3.21–3.25] → 3.68 [3.67–3.77] | 6.22 [5.66–7.13] → 4.67 [4.66–5.78] | 0.449 [0.437–0.459] → 0.119 [0.115–0.142] |
+
+Old FFmpeg-native p50 at the two affected sizes was 79.27 [61.32–81.03] ms
+(1080p) and 59.66 [59.65–79.67] ms (1366×768). The direct path removes the
+multi-frame backlog and reduces submit-thread CPU, but does not beat BGRA at
+every size on both percentiles. Leave the default unchanged. Host process CPU
+per delivered frame, live capture-to-present and screenshots under active
+native capture still need the TCC-approved comparison in md-1ujr.21.
