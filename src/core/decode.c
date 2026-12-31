@@ -48,25 +48,29 @@ static int frame_to_rgba(const AVFrame *frame, uint8_t *dst, uint32_t dst_stride
     int w = frame->width;
     int h = frame->height;
 
+    bool full = frame->color_range == AVCOL_RANGE_JPEG || frame->format == AV_PIX_FMT_YUVJ420P;
+    bool bt709 = frame->colorspace == AVCOL_SPC_BT709;
+    const struct YuvConstants *matrix = bt709
+        ? (full ? &kYvuF709Constants : &kYvuH709Constants)
+        : (full ? &kYvuJPEGConstants : &kYvuI601Constants);
+
     switch (frame->format) {
     case AV_PIX_FMT_NV12:
-        return NV12ToABGR(frame->data[0], frame->linesize[0],   /* Y  */
-                          frame->data[1], frame->linesize[1],   /* UV */
-                          dst, (int)dst_stride,
-                          w, h);
+        return NV21ToARGBMatrix(frame->data[0], frame->linesize[0],
+                               frame->data[1], frame->linesize[1],
+                               dst, (int)dst_stride, matrix, w, h);
 
     case AV_PIX_FMT_YUV420P:
-        return I420ToABGR(frame->data[0], frame->linesize[0],   /* Y  */
-                          frame->data[1], frame->linesize[1],   /* U  */
-                          frame->data[2], frame->linesize[2],   /* V  */
-                          dst, (int)dst_stride,
-                          w, h);
+    case AV_PIX_FMT_YUVJ420P:
+        return I420ToARGBMatrix(frame->data[0], frame->linesize[0],
+                               frame->data[2], frame->linesize[2],
+                               frame->data[1], frame->linesize[1],
+                               dst, (int)dst_stride, matrix, w, h);
 
     case AV_PIX_FMT_NV21:
-        return NV21ToABGR(frame->data[0], frame->linesize[0],
-                          frame->data[1], frame->linesize[1],
-                          dst, (int)dst_stride,
-                          w, h);
+        return NV12ToARGBMatrix(frame->data[0], frame->linesize[0],
+                               frame->data[1], frame->linesize[1],
+                               dst, (int)dst_stride, matrix, w, h);
 
     default:
         /* Unsupported pixel format from decoder */
