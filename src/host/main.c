@@ -504,18 +504,9 @@ static bool host_bulk_feature(MdWireFeature feature) {
 /* Idle credit for fragment-stream video pacing: about one frame at 60 fps. */
 #define HOST_VIDEO_PACE_BURST_NS UINT64_C(20000000)
 
-/* A local TCP send window cannot see bottlenecks beyond a relay. Keep a
- * small scavenger quantum on narrow A/V routes instead of feeding a full
- * file credit window into a standing queue. client_mu held. */
-static size_t host_download_chunk_limit(const HostCtx *ctx) {
-    bool foreground = ctx->frames_sent != 0 || ctx->writer.video.count || ctx->writer.video_fragment_active;
-#ifdef MD_HAVE_HOST_AUDIO
-    if (ctx->audio_live.op && host_video_rate(ctx) <= 2000000) return 1024;
-    foreground |= ctx->audio_live.op != NULL;
-#endif
-    return foreground && ctx->client && md_stream_avg_rtt_ms(ctx->client) >= 20
-        ? 1024 : MD_FEATURE_DATA_MAX;
-}
+/* Give continuously backlogged downloads a turn at 512 KiB/s even when
+ * video never leaves an idle turn. Idle turns can use the full peer credit. */
+#define HOST_DOWNLOAD_FLOOR_BPS (512u * 1024u)
 
 static void *host_write_packets(void *arg) {
     HostCtx *ctx = arg;
@@ -599,7 +590,8 @@ static void *host_write_packets(void *arg) {
                 host_pty_stream_pump(host_ctx_pty(ctx), ctx->control_epoch, &ctx->feature_ops, host_pty_send, ctx);
 #endif
             if (!w->feature.count || !md_feature_queue_take_scavenger(&w->feature, video_ready,
-                    md_stream_file_room, client, next_file_ns, now_ns, &pkt, &ready_ns)) {
+                    md_stream_file_room, client, next_file_ns ? next_file_ns : now_ns,
+                    now_ns, &pkt, &ready_ns)) {
                 if (video_ready) {
                     if (video_offset) pkt = pending_video;
                     else {
@@ -736,18 +728,14 @@ static void *host_write_packets(void *arg) {
         }
         bool file_data = pkt.type == MD_PKT_FEATURE && md_feature_is_file_data(&pkt.feature);
         bool bulk = chunks && pkt.type == MD_PKT_FEATURE && host_bulk_feature(pkt.feature.feature);
-        if (file_data && host_download_chunk_limit(ctx) < MD_FEATURE_DATA_MAX) {
-            /* About 6.7 KiB/s of eligible idle turns on a narrow route.
-             * Do not bank this credit or force a write ahead of A/V. */
-            next_file_ns = now_ns + UINT64_C(150000000);
-            bulk = false;
-        }
+        if (file_data)
+            next_file_ns = now_ns + (pkt.feature.body_len * UINT64_C(1000000000) +
+                HOST_DOWNLOAD_FLOOR_BPS - 1) / HOST_DOWNLOAD_FLOOR_BPS;
         if (video_budget && (update.grants.features &
                              (MD_FEATURE_FILES_READ | MD_FEATURE_SCREENSHOT | MD_FEATURE_SHELL))) {
             for (unsigned i = 0; i < MD_FEATURE_ACTIVE_MAX && !bulk; ++i) {
                 const MdFeatureOperation *op = &ctx->feature_ops.active[i];
-                bulk = op->id && host_bulk_feature(op->feature) &&
-                    (op->feature != MD_WIRE_FILES_READ || host_download_chunk_limit(ctx) == MD_FEATURE_DATA_MAX);
+                bulk = op->id && host_bulk_feature(op->feature);
             }
         }
         pthread_mutex_unlock(&ctx->client_mu);
@@ -2570,8 +2558,8 @@ static void host_file_pump(HostCtx *ctx) {
                         (flow->next < flow->cap || r.size == 0))) {
                 if (!*want) {
                     uint64_t window = flow->cap - flow->next;
-                    size_t chunk_limit = host_download_chunk_limit(ctx);
-                    *want = r.size == 0 ? 1 : window < chunk_limit ? (size_t)window : chunk_limit;
+                    *want = r.size == 0 ? 1 : window < MD_FEATURE_DATA_MAX ?
+                        (size_t)window : MD_FEATURE_DATA_MAX;
                 }
                 HostFileResult chunk = host_files_read(files, &owner, handle, flow->next, *want);
                 if (chunk.code) host_file_terminal(ctx, op, chunk.code, &chunk);

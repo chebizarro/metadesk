@@ -1453,18 +1453,38 @@ void md_stream_budget_video_backlog(MdStream *s, uint32_t bitrate, uint32_t rtt_
 
 size_t md_stream_file_room(void *stream) {
     MdStream *s = stream;
-    /* Leave at most one feature packet committed locally. A full-size
-     * packet can still make progress once the preceding bytes drain. */
-    int queued = 0;
+#ifdef SIOCOUTQNSD
+    int unsent = 0;
+    if (ioctl(s->fd, SIOCOUTQNSD, &unsent) == 0)
+        return unsent == 0 ? MD_FEATURE_PAYLOAD_MAX : 0;
+#endif
+#if defined(__APPLE__) && defined(TCP_CONNECTION_INFO)
+    struct tcp_connection_info info = {0};
+    socklen_t len = sizeof(info);
+    if (md_socket_getopt(s->fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &len) == 0) {
+        /* Darwin reports in-flight plus unsent bytes. On a WAN, use the
+         * smaller TCP window as an upper bound on flight, reserving space
+         * for the next chunk. Keep the loopback queue shallow. */
+        uint32_t flight = info.tcpi_snd_cwnd < info.tcpi_snd_wnd ?
+            info.tcpi_snd_cwnd : info.tcpi_snd_wnd;
+        uint32_t threshold = info.tcpi_srtt >= 5 && flight > MD_FEATURE_PAYLOAD_MAX ?
+            flight - MD_FEATURE_PAYLOAD_MAX : 0;
+        return info.tcpi_snd_sbbytes <= threshold ? MD_FEATURE_PAYLOAD_MAX : 0;
+    }
+#endif
 #ifdef SO_NWRITE
-    socklen_t len = sizeof(queued);
-    if (md_socket_getopt(s->fd, SOL_SOCKET, SO_NWRITE, &queued, &len) == 0)
-        return queued == 0 ? MD_FEATURE_PAYLOAD_MAX : 0;
+    {
+        int queued = 0;
+        socklen_t len = sizeof(queued);
+        if (md_socket_getopt(s->fd, SOL_SOCKET, SO_NWRITE, &queued, &len) == 0)
+            return queued <= (int)MD_FEATURE_PAYLOAD_MAX ? MD_FEATURE_PAYLOAD_MAX : 0;
+    }
 #elif defined(SIOCOUTQ)
-    if (ioctl(s->fd, SIOCOUTQ, &queued) == 0)
-        return queued == 0 ? MD_FEATURE_PAYLOAD_MAX : 0;
-#else
-    (void)queued;
+    {
+        int queued = 0;
+        if (ioctl(s->fd, SIOCOUTQ, &queued) == 0)
+            return queued <= (int)MD_FEATURE_PAYLOAD_MAX ? MD_FEATURE_PAYLOAD_MAX : 0;
+    }
 #endif
     short events = 0;
     return stream_poll(s, POLLOUT, 0, &events) > 0 && (events & POLLOUT)

@@ -56,9 +56,10 @@ void md_feature_queue_prune(MdSendQueue *queue, uint32_t grants, uint32_t epoch)
 bool md_feature_queue_take(MdSendQueue *queue, bool video_pending,
     MdFeatureFileBucket *files, uint64_t now_ns, MdSendPacket *packet, uint64_t *ready_ns);
 
-/* File DATA is eligible only after foreground lanes and only if it fits. */
+/* File DATA follows audio and reliable features, and uses idle video turns
+ * with socket room until file_due_ns. A zero deadline disables forced turns. */
 bool md_feature_queue_take_scavenger(MdSendQueue *queue, bool video_pending,
-    size_t (*file_room)(void *), void *file_context, uint64_t file_not_before_ns,
+    size_t (*file_room)(void *), void *file_context, uint64_t file_due_ns,
     uint64_t now_ns, MdSendPacket *packet, uint64_t *ready_ns);
 
 #endif
