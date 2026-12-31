@@ -291,11 +291,10 @@ int md_capture_get_output_rect(const MdCaptureCtx *ctx, MdCaptureRect *rect);
 
 /* ── Frame clock ─────────────────────────────────────────────── */
 
-/* Now, in nanoseconds, on the clock MdFrame.timestamp_ns uses: metadesk's
- * monotonic clock, md_monotonic_ns() (md_time.h) — CLOCK_MONOTONIC on Linux
- * and macOS (includes sleep there), QueryPerformanceCounter on Windows. The
- * origin is arbitrary; compare only with other frame timestamps and this
- * function. */
+/* Now, in nanoseconds, on the clock MdFrame.timestamp_ns uses. On macOS,
+ * this is the CoreMedia host clock (CLOCK_UPTIME_RAW, excludes sleep);
+ * elsewhere it is md_monotonic_ns(). The origin is arbitrary; compare only
+ * with other capture timestamps and this function, not deadline clocks. */
 uint64_t md_capture_clock_ns(void);
 
 /* Map src_ts from a backend's source clock onto the frame clock, given src_now

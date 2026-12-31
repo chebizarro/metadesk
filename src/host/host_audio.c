@@ -2,11 +2,14 @@
 #include "audio_clip.h"
 #include "audio_resampler.h"
 #include "mcp_context.h"
+#include "log.h"
 
 #include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define MD_LOG_TAG "host_audio"
 
 _Static_assert(HOST_AUDIO_RATE == AUDIO_RESAMPLE_RATE, "resampler output rate mismatch");
 
@@ -147,14 +150,15 @@ static void pipe_clear(Pipeline *p) {
     *p = (Pipeline){0};
 }
 
-static bool interrupted(const Pipeline *p, const SourceBlock *b, uint64_t first) {
-    if (b->gap || b->seq != (p->started ? p->seq + 1 : first)) return true;
-    if (!p->started) return false;
-    if (!same_format(&p->format, &b->format)) return true;
+static const char *interruption(const Pipeline *p, const SourceBlock *b, uint64_t first) {
+    if (b->gap) return "capture backend reported a PCM discontinuity";
+    if (b->seq != (p->started ? p->seq + 1 : first)) return "missing PCM block";
+    if (!p->started) return NULL;
+    if (!same_format(&p->format, &b->format)) return "PCM format changed";
     uint64_t expected = p->prev_ns + time_for(p->prev_frames, p->format.rate);
     uint64_t delta = b->ns > expected ? b->ns - expected : expected - b->ns;
     /* Sub-sample rounding is not a missing or duplicated sample. */
-    return delta > NS_PER_SEC / (2 * p->format.rate);
+    return delta > NS_PER_SEC / (2 * p->format.rate) ? "PCM timestamp discontinuity" : NULL;
 }
 
 static int convert(Worker *w, Pipeline *p, unsigned offset, const float **samples) {
@@ -217,7 +221,7 @@ bool host_audio_live_current(HostAudio *a, uint64_t generation, uint64_t id) {
 static void live_block(HostAudio *a, Worker *w, const Live *live) {
     Pipeline *p = &w->live;
     if (!live->id || w->source.seq < live->first) return;
-    if (interrupted(p, &w->source, live->first)) {
+    if (interruption(p, &w->source, live->first)) {
         pipe_clear(p);
         p->gap = true;
         if (w->opus && opus_encoder_ctl(w->opus, OPUS_RESET_STATE) != OPUS_OK) goto error;
@@ -249,7 +253,7 @@ error:
     pthread_mutex_unlock(&a->mu);
 }
 
-static HostAudioResult record_block(Worker *w, const Record *rec) {
+static HostAudioResult record_block(Worker *w, const Record *rec, const char **reason) {
     Pipeline *p = &w->record;
     const SourceBlock *b = &w->source;
     if (b->seq < rec->first) return HOST_AUDIO_PENDING;
@@ -262,7 +266,8 @@ static HostAudioResult record_block(Worker *w, const Record *rec) {
         offset = (unsigned)((delta * b->format.rate + NS_PER_SEC - 1) / NS_PER_SEC);
         if (offset >= b->frames) return HOST_AUDIO_PENDING;
     }
-    if (interrupted(p, b, p->started ? rec->first : b->seq)) return HOST_AUDIO_INTERRUPTED;
+    *reason = interruption(p, b, p->started ? rec->first : b->seq);
+    if (*reason) return HOST_AUDIO_INTERRUPTED;
     if (!w->clip.clip.bytes && !audio_clip_init(&w->clip, rec->format, rec->duration_ms))
         return HOST_AUDIO_ERROR;
     const float *samples;
@@ -339,7 +344,8 @@ static void *worker_main(void *arg) {
         if (revoke) md_mcp_context_invalidate(revoke, MD_FEATURE_AUDIO_RECORD);
         worker_reset(w, live.id, rec.id);
         HostAudioResult result = HOST_AUDIO_PENDING;
-        if (have_source && rec.id) result = record_block(w, &rec);
+        const char *reason = NULL;
+        if (have_source && rec.id) result = record_block(w, &rec, &reason);
 #ifdef MD_AUDIO_TEST
         if (result == HOST_AUDIO_OK) host_audio_test_before_record_publish();
 #endif
@@ -347,6 +353,11 @@ static void *worker_main(void *arg) {
         if (result != HOST_AUDIO_PENDING && usable(a) &&
             a->record.id == rec.id && a->result == HOST_AUDIO_PENDING) {
             a->result = result;
+            if (reason) {
+                MD_LOG_W("audio recording source lost: %s (previous timestamp=%llu ns, frames=%u; new timestamp=%llu ns)",
+                         reason, (unsigned long long)w->record.prev_ns, w->record.prev_frames,
+                         (unsigned long long)w->source.ns);
+            }
             if (result == HOST_AUDIO_OK) {
                 a->clip = w->clip.clip;
                 w->clip.clip.bytes = NULL;
@@ -368,7 +379,10 @@ static void *worker_main(void *arg) {
     return NULL;
 }
 
-static void invalidate_locked(HostAudio *a) {
+static void invalidate_locked(HostAudio *a, const char *reason) {
+    if (reason && !a->revoked && a->generation)
+        MD_LOG_W("audio source lost: %s (generation=%llu)", reason,
+                 (unsigned long long)a->generation);
     a->revoked = true;
     a->live = (Live){0};
     free(a->clip.bytes);
@@ -380,7 +394,7 @@ static void invalidate_locked(HostAudio *a) {
 static void audio_invalidate(void *instance) {
     HostAudio *a = instance;
     pthread_mutex_lock(&a->mu);
-    invalidate_locked(a);
+    invalidate_locked(a, "capture owner invalidated the source");
     pthread_mutex_unlock(&a->mu);
 }
 
@@ -389,7 +403,7 @@ static void audio_stop(void *instance) {
     if (a->joined) return;
     pthread_mutex_lock(&a->mu);
     a->stopping = true;
-    invalidate_locked(a);
+    invalidate_locked(a, NULL); /* orderly shutdown */
     a->source_notify = NULL;
     pthread_mutex_unlock(&a->mu);
     if (a->source_destroy) a->source_destroy(a->source_data);
@@ -522,13 +536,18 @@ bool host_audio_push(HostAudio *a, uint64_t generation, const HostAudioPcm *pcm)
     if (!usable(a) || generation != a->generation || !demand(a)) goto out;
     uint64_t seq = ++a->next_seq;
     if (!pcm || !valid_pcm(pcm)) {
-        if (demand(a) & MD_FEATURE_AUDIO_RECORD) a->result = HOST_AUDIO_INTERRUPTED;
+        if (demand(a) & MD_FEATURE_AUDIO_RECORD) {
+            MD_LOG_W("audio recording source lost: invalid PCM block");
+            a->result = HOST_AUDIO_INTERRUPTED;
+        }
         changed(a);
         goto out;
     }
     if (a->count == RING_SLOTS) {
-        if ((demand(a) & MD_FEATURE_AUDIO_RECORD) && a->ring[a->head].seq >= a->record.first)
+        if ((demand(a) & MD_FEATURE_AUDIO_RECORD) && a->ring[a->head].seq >= a->record.first) {
+            MD_LOG_W("audio recording source lost: PCM ingress ring overrun");
             a->result = HOST_AUDIO_INTERRUPTED;
+        }
         a->head = (a->head + 1) % RING_SLOTS;
         --a->count;
         changed(a);
@@ -554,7 +573,7 @@ out:
 
 void host_audio_source_lost(HostAudio *a, uint64_t generation) {
     pthread_mutex_lock(&a->mu);
-    if (generation == a->generation) invalidate_locked(a);
+    if (generation == a->generation) invalidate_locked(a, "capture backend ended the source");
     pthread_mutex_unlock(&a->mu);
 }
 

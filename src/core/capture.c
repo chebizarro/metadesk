@@ -13,6 +13,9 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <time.h>
+#endif
 
 MdCaptureCropResult md_capture_crop_bounds(const MdFrame *frame,
     const MdCaptureRegion *region) {
@@ -80,7 +83,14 @@ MdCaptureCropResult md_capture_crop_checked(const MdFrame *frame,
 /* ── Frame clock ─────────────────────────────────────────────── */
 
 uint64_t md_capture_clock_ns(void) {
+#ifdef __APPLE__
+    /* ScreenCaptureKit PTS and CoreMedia's host clock use mach_absolute_time.
+     * Read that same clock in nanoseconds rather than rebase every buffer
+     * across two clock reads (preemption then looks like a gap in the PCM). */
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
     return md_monotonic_ns();
+#endif
 }
 
 uint64_t md_capture_rebase_ns(uint64_t src_ts, uint64_t src_now,

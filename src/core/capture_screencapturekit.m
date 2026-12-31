@@ -123,20 +123,20 @@ typedef struct {
 
 /* ── Frame timestamps ──────────────────────────────────────── */
 
-/* SCK stamps a frame with its display time on the CoreMedia host clock
- * (mach_absolute_time, which stops during sleep), at times a few ms ahead of
- * delivery. CLOCK_MONOTONIC keeps counting through sleep, so the gap between
- * the clocks grows with every sleep: rebase against both clocks read now
- * instead of caching an offset. */
-static uint64_t sck_frame_clock_ns(CMTime pts) {
-    const CMTime host_now = CMClockGetTime(CMClockGetHostTimeClock());
-    const uint64_t now = md_capture_clock_ns();
-    if (!CMTIME_IS_NUMERIC(pts) || !CMTIME_IS_NUMERIC(host_now)) return now;
+/* Both SCK media types use CoreMedia's host clock, as does
+ * md_capture_clock_ns(). Convert only units; preserve the PCM sample time. */
+static bool sck_pts_ns(CMTime pts, uint64_t *ns) {
+    if (!CMTIME_IS_NUMERIC(pts)) return false;
     const CMTime p = CMTimeConvertScale(pts, 1000000000, kCMTimeRoundingMethod_Default);
-    const CMTime h = CMTimeConvertScale(host_now, 1000000000, kCMTimeRoundingMethod_Default);
-    if (!CMTIME_IS_NUMERIC(p) || !CMTIME_IS_NUMERIC(h) || p.value < 0 || h.value < 0)
-        return now;
-    return md_capture_rebase_ns((uint64_t)p.value, (uint64_t)h.value, now);
+    if (!CMTIME_IS_NUMERIC(p) || p.value < 0) return false;
+    *ns = (uint64_t)p.value;
+    return true;
+}
+
+static uint64_t sck_frame_clock_ns(CMTime pts) {
+    uint64_t ns, now = md_capture_clock_ns();
+    /* A video display time can be a few ms ahead of delivery. */
+    return sck_pts_ns(pts, &ns) && ns < now ? ns : now;
 }
 
 bool md_sck_audio_available(void) {
@@ -233,9 +233,9 @@ static void sck_check_geometry(SCKState *sck, MdSCKDelegate *delegate,
             const MdSckAudioSource *source = sck ? sck->ctx->config.sck_audio : NULL;
             if (!source || !sck->audio_enabled || sck->audio_failed || !source->demand(source->data))
                 return;
-            CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
-            if (!CMTIME_IS_NUMERIC(pts) ||
-                !md_sck_audio_deliver(sampleBuffer, source, sck_frame_clock_ns(pts)))
+            uint64_t ns;
+            if (!sck_pts_ns(CMSampleBufferGetPresentationTimeStamp(sampleBuffer), &ns) ||
+                !md_sck_audio_deliver(sampleBuffer, source, ns))
                 source->pcm(source->data, 0, 0, false, NULL, 0, 0);
             return;
         }

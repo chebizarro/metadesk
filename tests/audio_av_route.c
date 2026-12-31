@@ -190,7 +190,7 @@ static void route_relay_stop(RouteRelay *r) {
 }
 
 typedef struct { uint64_t t, frames; } RouteSample;
-typedef struct { uint64_t at, capture; } RouteShown;
+typedef struct { uint64_t output_frames, capture; } RouteShown;
 
 typedef struct {
     const RouteShape *shape;
@@ -202,6 +202,7 @@ typedef struct {
     bool stop;
     pthread_t source, reader;
     MdStream *host_stream;
+    const char *output;
     uint64_t marker_ns[ROUTE_MAX];
     unsigned markers, frames_sent, blocks;
     float block[8][2 * HOST_AUDIO_BLOCK], silence[2 * HOST_AUDIO_BLOCK];
@@ -236,7 +237,7 @@ static void *route_source(void *arg) {
     unsigned block = 0;
     pthread_mutex_lock(&r->mu);
     while (!r->stop) {
-        uint64_t next = next_audio < next_video ? next_audio : next_video, now = md_capture_clock_ns();
+        uint64_t next = next_audio < next_video ? next_audio : next_video, now = md_monotonic_ns();
         if (now < next) {
             md_cond_timedwait_until(&r->cv, &r->mu, next);
             continue;
@@ -289,8 +290,14 @@ static bool route_send(MdStream *peer, uint32_t *seq, const MdFeatureFrame *fram
     return len && !md_stream_send(peer, MD_PKT_FEATURE, (*seq)++, wire, (uint32_t)len);
 }
 
-static void route_show(Route *r, uint64_t stamp, uint64_t now) {
-    if (stamp && r->nshown < ROUTE_MAX) r->shown[r->nshown++] = (RouteShown){now, stamp};
+static void route_show(Route *r, uint64_t stamp) {
+    if (!stamp || r->nshown == ROUTE_MAX) return;
+    /* Reading the SDL playhead is the fixture's presentation event. Don't
+     * pair an earlier recv timestamp with a later stat: the viewer can be
+     * descheduled between those operations while the SDL thread plays on. */
+    struct stat st;
+    if (!stat(r->output, &st))
+        r->shown[r->nshown++] = (RouteShown){(uint64_t)st.st_size / (2 * sizeof(float)), stamp};
 }
 
 /* Mirrors present_held_video and on_decoded in src/client/main.c. */
@@ -299,7 +306,7 @@ static void route_present_held(Route *r, MdAudioPlayback *pb, uint64_t now) {
     MdAudioVideo action = md_audio_video_schedule(md_audio_playback_clock(pb, now), r->held_stamp,
                                                   now - r->held_since);
     if (action == MD_AUDIO_VIDEO_HOLD) return;
-    if (action == MD_AUDIO_VIDEO_SHOW) route_show(r, r->held_stamp, now);
+    if (action == MD_AUDIO_VIDEO_SHOW) route_show(r, r->held_stamp);
     else ++r->dropped;
     r->held = false;
 }
@@ -316,7 +323,7 @@ static void route_decoded(Route *r, MdAudioPlayback *pb, uint64_t stamp, uint64_
         return;
     }
     if (r->held) { ++r->dropped; r->held = false; }
-    route_show(r, stamp, now);
+    route_show(r, stamp);
 }
 
 static int route_compare(const void *a, const void *b) {
@@ -344,12 +351,6 @@ static uint64_t route_time_of(const Route *r, uint64_t o) {
     for (unsigned i = 0; i < r->nsamples; ++i)
         if (r->samples[i].frames > o) return r->samples[i].t;
     return 0;
-}
-
-static uint64_t route_frames_at(const Route *r, uint64_t t) {
-    uint64_t frames = 0;
-    for (unsigned i = 0; i < r->nsamples && r->samples[i].t <= t; ++i) frames = r->samples[i].frames;
-    return frames;
 }
 
 typedef struct {
@@ -396,7 +397,7 @@ static void route_measure(const Route *r, const float *pcm, uint64_t frames, Rou
         i += ROUTE_BURST;
     }
     for (unsigned k = 0; k < r->nshown; ++k) {
-        uint64_t o = route_frames_at(r, r->shown[k].at);
+        uint64_t o = r->shown[k].output_frames;
         if (!o || r->shown[k].capture < r->start + ROUTE_WARMUP_NS) continue;
         --o;
         unsigned m = UINT_MAX;
@@ -414,6 +415,7 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     Route *r = &route;
     memset(r, 0, sizeof(*r));
     r->shape = shape;
+    r->output = output;
     route_build_markers(r);
 
     const MdCapabilityPolicy policy = {.enabled = MD_FEATURE_AUDIO_LIVE, .audio_source = "fixture:audio"};
@@ -525,7 +527,8 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
         route_present_held(r, pb, now);
         struct stat st;
         if (!stat(output, &st) && r->nsamples < ROUTE_MAX * 2)
-            r->samples[r->nsamples++] = (RouteSample){now, (uint64_t)st.st_size / (2 * sizeof(float))};
+            r->samples[r->nsamples++] = (RouteSample){md_monotonic_ns(),
+                (uint64_t)st.st_size / (2 * sizeof(float))};
         uint64_t cursor = md_audio_playback_clock(pb, now);
         if (cursor && cursor <= now && r->nestimates < ROUTE_MAX * 4)
             r->estimates[r->nestimates++] = now - cursor;
