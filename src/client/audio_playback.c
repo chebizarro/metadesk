@@ -35,6 +35,7 @@ struct MdAudioPlayback {
     float pcm[MD_AUDIO_SAMPLES * 2], previous[2];
     double phase, step, drift;
     unsigned misses, revision;
+    MdAudioResetReason reset_reason;
     bool audio_init;
     float volume;
 #ifdef MD_AUDIO_CALLBACK_FIXTURE
@@ -93,12 +94,17 @@ void md_audio_playback_volume(MdAudioPlayback *a, float volume) {
     unlock(a);
 }
 
-unsigned md_audio_playback_revision(const MdAudioPlayback *a) {
+unsigned md_audio_playback_revision_reason(const MdAudioPlayback *a, MdAudioResetReason *reason) {
     if (!a) return 0;
     lock(a);
     unsigned revision = a->revision;
+    if (reason) *reason = a->reset_reason;
     unlock(a);
     return revision;
+}
+
+unsigned md_audio_playback_revision(const MdAudioPlayback *a) {
+    return md_audio_playback_revision_reason(a, NULL);
 }
 
 static bool callback_driven(const MdAudioPlayback *a) {
@@ -108,12 +114,13 @@ static bool callback_driven(const MdAudioPlayback *a) {
     return a->device != 0;
 }
 
-static void reset_playback(MdAudioPlayback *a) {
+static void reset_playback(MdAudioPlayback *a, MdAudioResetReason reason) {
     memset(a->ring, 0, sizeof(a->ring));
     a->due = a->played = a->cursor = 0;
     a->primed = false;
     a->misses = 0;
     ++a->revision;
+    a->reset_reason = reason;
     if (!callback_driven(a)) opus_decoder_ctl(a->decoder, OPUS_RESET_STATE);
 }
 
@@ -138,18 +145,21 @@ bool md_audio_playback_push(MdAudioPlayback *a, uint64_t pos, uint64_t stamp,
         unlock(a);
         return true; /* late */
     }
+    MdAudioResetReason reason = reset ? MD_AUDIO_RESET_SOURCE : MD_AUDIO_RESET_ANCHOR;
     if (a->due && !reset) {
         /* Reanchor only if the timeline jumped or playout stalled. */
         uint64_t gap = pos - a->position;
         uint64_t expected = a->stamp + gap * BLOCK;
-        reset = gap >= UINT64_MAX / BLOCK || (!callback_driven(a) && now >= a->due + JITTER) ||
+        bool deadline = !callback_driven(a) && now >= a->due + JITTER;
+        reset = gap >= UINT64_MAX / BLOCK || deadline ||
                 (expected > stamp ? expected - stamp : stamp - expected) > 5 * MS;
+        if (reset) reason = deadline ? MD_AUDIO_RESET_DEADLINE : MD_AUDIO_RESET_TIMELINE;
         /* Early past the ceiling (a late anchor, a faster path or a slow
          * device): shed the oldest audio and keep the newest. */
         if (!reset && gap >= RING) skip_blocks(a, gap - RING + 1);
     }
     if (reset || !a->due) {
-        reset_playback(a);
+        reset_playback(a, reason);
         a->position = pos;
         a->stamp = stamp;
         a->due = now + JITTER;
@@ -164,7 +174,7 @@ bool md_audio_playback_push(MdAudioPlayback *a, uint64_t pos, uint64_t stamp,
 uint64_t md_audio_playback_pull(MdAudioPlayback *a, uint64_t now, float *pcm, bool *plc) {
     if (!a || a->device || !a->due || now < a->due) return 0;
     if (now - a->due >= JITTER) {
-        reset_playback(a);
+        reset_playback(a, MD_AUDIO_RESET_DEADLINE);
         return 0;
     }
     Block *b = &a->ring[a->position % RING];
@@ -173,14 +183,14 @@ uint64_t md_audio_playback_pull(MdAudioPlayback *a, uint64_t now, float *pcm, bo
     if (md_perf_enabled && !found) md_perf_record(MD_PERF_audio_missing_block, 0);
     if (found) a->misses = 0;
     else if (++a->misses > 3) {
-        reset_playback(a);
+        reset_playback(a, MD_AUDIO_RESET_MISSING);
         memset(pcm, 0, MD_AUDIO_SAMPLES * 2 * sizeof(*pcm));
         return 0;
     }
     int n = opus_decode_float(a->decoder, found ? b->data : NULL,
         found ? (opus_int32)b->size : 0, pcm, MD_AUDIO_SAMPLES, 0);
     if (n != MD_AUDIO_SAMPLES) {
-        reset_playback(a);
+        reset_playback(a, MD_AUDIO_RESET_DECODE);
         return 0;
     }
     if (found) {
@@ -216,7 +226,7 @@ static bool next_pcm(MdAudioPlayback *a, uint64_t play_at, unsigned revision) {
 #endif
         if (md_perf_enabled) md_perf_record(MD_PERF_audio_missing_block, 0);
         if (++a->misses > 3) {
-            reset_playback(a);
+            reset_playback(a, MD_AUDIO_RESET_MISSING);
             unlock(a);
             return false;
         }
@@ -232,7 +242,7 @@ static bool next_pcm(MdAudioPlayback *a, uint64_t play_at, unsigned revision) {
         (opus_int32)b.size, a->pcm, MD_AUDIO_SAMPLES, 0);
     if (n != MD_AUDIO_SAMPLES) {
         lock(a);
-        if (a->revision == revision) reset_playback(a);
+        if (a->revision == revision) reset_playback(a, MD_AUDIO_RESET_DECODE);
         unlock(a);
         return false;
     }

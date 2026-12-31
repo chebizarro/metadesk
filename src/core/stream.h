@@ -191,6 +191,12 @@ int md_stream_send_progress(MdStream *s, uint8_t type, uint32_t seq,
 typedef void (*MdStreamWritePressure)(void *);
 void md_stream_set_write_pressure(MdStream *s, MdStreamWritePressure cb, void *data);
 
+/* Send an already encoded video-clock feature immediately before its frame.
+ * TLS may carry both application packets in one record. */
+int md_stream_send_stamped_video(MdStream *s, uint32_t stamp_seq,
+    const uint8_t *stamp, uint32_t stamp_len, uint32_t seq,
+    const uint8_t *data, uint32_t size);
+
 /* Writer: send bytes [offset, offset+count) from a negotiated video frame.
  * Passing size=offset=count=0 aborts a frame already in progress. */
 int md_stream_send_video_chunk(MdStream *s, uint32_t seq, const uint8_t *data,
