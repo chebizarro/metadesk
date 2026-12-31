@@ -11,9 +11,7 @@
 #define BLOCK MD_AUDIO_BLOCK_NS
 #define JITTER (3 * BLOCK)
 #define MS UINT64_C(1000000)
-/* Plan §live: a 60 ms target and a 120 ms ceiling including the SDL queue.
- * The ring holds 80 ms ahead of playout and the pump queues at most two
- * blocks to SDL. */
+/* Four encoded slots, including the next block to decode. */
 #define RING 4u
 _Static_assert(MD_AUDIO_CREDIT <= MD_FEATURE_AUDIO_WINDOW, "credit within the wire's audio window");
 
@@ -26,14 +24,29 @@ typedef struct {
 struct MdAudioPlayback {
     OpusDecoder *decoder;
     SDL_AudioDeviceID device;
-    SDL_AudioStream *convert;
+    SDL_mutex *mu;
     SDL_AudioSpec format;
     Block ring[RING];
-    uint64_t position, stamp, due, played, end;
+    uint64_t position, stamp, due, played, cursor, cursor_at;
+    bool primed;
+    /* Callback-owned decoder and fractional PCM cursor. */
+    unsigned decoded_revision;
+    uint64_t decoded_stamp;
+    float pcm[MD_AUDIO_SAMPLES * 2], previous[2];
+    double phase, step;
     unsigned misses, revision;
     bool audio_init;
     float volume;
 };
+
+static void SDLCALL playback_callback(void *arg, Uint8 *out, int len);
+
+static void lock(const MdAudioPlayback *a) { if (a->mu) SDL_LockMutex(a->mu); }
+static void unlock(const MdAudioPlayback *a) { if (a->mu) SDL_UnlockMutex(a->mu); }
+
+static uint64_t period_ns(const MdAudioPlayback *a) {
+    return (uint64_t)a->format.samples * UINT64_C(1000000000) / a->format.freq;
+}
 
 MdAudioPlayback *md_audio_playback_create(bool device) {
     MdAudioPlayback *a = calloc(1, sizeof(*a));
@@ -44,16 +57,14 @@ MdAudioPlayback *md_audio_playback_create(bool device) {
     if (device) {
         if (SDL_InitSubSystem(SDL_INIT_AUDIO)) goto fail;
         a->audio_init = true;
+        a->mu = SDL_CreateMutex();
+        if (!a->mu) goto fail;
         SDL_AudioSpec want = {.freq = 48000, .format = AUDIO_F32SYS, .channels = 2,
-                              .samples = 512};
-        a->device = SDL_OpenAudioDevice(NULL, 0, &want, &a->format, SDL_AUDIO_ALLOW_ANY_CHANGE);
+                              .samples = 512, .callback = playback_callback, .userdata = a};
+        /* SDL handles native format conversion outside our callback if needed. */
+        a->device = SDL_OpenAudioDevice(NULL, 0, &want, &a->format, 0);
         if (!a->device) goto fail;
-        if (a->format.freq != want.freq || a->format.channels != want.channels ||
-            a->format.format != want.format) {
-            a->convert = SDL_NewAudioStream(want.format, want.channels, want.freq,
-                a->format.format, a->format.channels, a->format.freq);
-            if (!a->convert) goto fail;
-        }
+        a->phase = MD_AUDIO_SAMPLES;
         SDL_PauseAudioDevice(a->device, 0);
     }
     return a;
@@ -65,32 +76,38 @@ fail:
 void md_audio_playback_destroy(MdAudioPlayback *a) {
     if (!a) return;
     if (a->device) SDL_CloseAudioDevice(a->device);
-    if (a->convert) SDL_FreeAudioStream(a->convert);
+    if (a->mu) SDL_DestroyMutex(a->mu);
     if (a->audio_init) SDL_QuitSubSystem(SDL_INIT_AUDIO);
     if (a->decoder) opus_decoder_destroy(a->decoder);
     free(a);
 }
 
 void md_audio_playback_volume(MdAudioPlayback *a, float volume) {
-    if (a && volume >= 0.f && volume <= 1.f) a->volume = volume;
+    if (!a || !(volume >= 0.f && volume <= 1.f)) return;
+    lock(a);
+    a->volume = volume;
+    unlock(a);
 }
 
 unsigned md_audio_playback_revision(const MdAudioPlayback *a) {
-    return a ? a->revision : 0;
+    if (!a) return 0;
+    lock(a);
+    unsigned revision = a->revision;
+    unlock(a);
+    return revision;
 }
 
 static void reset_playback(MdAudioPlayback *a) {
     memset(a->ring, 0, sizeof(a->ring));
-    a->due = a->played = a->end = 0;
+    a->due = a->played = a->cursor = 0;
+    a->primed = false;
     a->misses = 0;
     ++a->revision;
-    opus_decoder_ctl(a->decoder, OPUS_RESET_STATE);
-    if (a->device) SDL_ClearQueuedAudio(a->device);
-    if (a->convert) SDL_AudioStreamClear(a->convert);
+    if (!a->device) opus_decoder_ctl(a->decoder, OPUS_RESET_STATE);
 }
 
-/* Play forward over the oldest n buffered blocks: the next due slot plays
- * newer audio, so latency falls by n blocks without a rebuffer. */
+/* Hard overflow recovery only: reclaim slots before a burst would overwrite
+ * unread audio. Ordinary device skew is handled by fractional rate matching. */
 static void skip_blocks(MdAudioPlayback *a, uint64_t n) {
     for (uint64_t i = 0; i < n && i < RING; ++i) a->ring[(a->position + i) % RING].size = 0;
     a->position += n;
@@ -102,12 +119,16 @@ bool md_audio_playback_push(MdAudioPlayback *a, uint64_t pos, uint64_t stamp,
     if (!a || !stamp || stamp >= MD_FEATURE_AUDIO_RESET || !size ||
         size > MD_FEATURE_OPUS_MAX || opus_packet_get_nb_samples(data, (opus_int32)size, 48000) != MD_AUDIO_SAMPLES)
         return false;
-    if (!reset && a->due && pos < a->position) return true; /* late */
+    lock(a);
+    if (!reset && a->due && pos < a->position) {
+        unlock(a);
+        return true; /* late */
+    }
     if (a->due && !reset) {
         /* Reanchor only if the timeline jumped or playout stalled. */
         uint64_t gap = pos - a->position;
         uint64_t expected = a->stamp + gap * BLOCK;
-        reset = gap >= UINT64_MAX / BLOCK || now >= a->due + JITTER ||
+        reset = gap >= UINT64_MAX / BLOCK || (!a->device && now >= a->due + JITTER) ||
                 (expected > stamp ? expected - stamp : stamp - expected) > 5 * MS;
         /* Early past the ceiling (a late anchor, a faster path or a slow
          * device): shed the oldest audio and keep the newest. */
@@ -122,11 +143,12 @@ bool md_audio_playback_push(MdAudioPlayback *a, uint64_t pos, uint64_t stamp,
     Block *b = &a->ring[pos % RING];
     *b = (Block){.position = pos, .stamp = stamp, .size = size};
     memcpy(b->data, data, size);
+    unlock(a);
     return true;
 }
 
 uint64_t md_audio_playback_pull(MdAudioPlayback *a, uint64_t now, float *pcm, bool *plc) {
-    if (!a || !a->due || now < a->due) return 0;
+    if (!a || a->device || !a->due || now < a->due) return 0;
     if (now - a->due >= JITTER) {
         reset_playback(a);
         return 0;
@@ -153,59 +175,129 @@ uint64_t md_audio_playback_pull(MdAudioPlayback *a, uint64_t now, float *pcm, bo
     }
     for (unsigned i = 0; i < MD_AUDIO_SAMPLES * 2; ++i) pcm[i] *= a->volume;
     a->played = a->stamp;
-    a->end = a->played + BLOCK;
     a->stamp += BLOCK;
     ++a->position;
     a->due += BLOCK;
     return a->played;
 }
 
-static uint64_t queued_ns(const MdAudioPlayback *a) {
-    unsigned bytes_per_frame = (SDL_AUDIO_BITSIZE(a->format.format)/8) * a->format.channels;
-    return (uint64_t)SDL_GetQueuedAudioSize(a->device) * UINT64_C(1000000000) /
-           (bytes_per_frame * (uint64_t)a->format.freq);
+/* Decode outside the ring lock. A concurrent reset invalidates the result
+ * via revision; only the callback ever touches the device's decoder. */
+static bool next_pcm(MdAudioPlayback *a, uint64_t play_at, unsigned revision) {
+    lock(a);
+    if (a->revision != revision || !a->due || (!a->primed && play_at < a->due)) {
+        unlock(a);
+        return false;
+    }
+    Block *slot = &a->ring[a->position % RING];
+    bool found = slot->size && slot->position == a->position;
+    Block b = {.stamp = a->stamp};
+    if (found) {
+        b = *slot;
+        slot->size = 0;
+        a->misses = 0;
+    } else {
+        if (md_perf_enabled) md_perf_record(MD_PERF_audio_missing_block, 0);
+        if (++a->misses > 3) {
+            reset_playback(a);
+            unlock(a);
+            return false;
+        }
+    }
+    unsigned buffered = 0;
+    for (unsigned i = 0; i < RING; ++i) buffered += a->ring[i].size != 0;
+    a->primed = true;
+    a->stamp = b.stamp + BLOCK;
+    ++a->position;
+    unlock(a);
+
+    int n = opus_decode_float(a->decoder, found ? b.data : NULL,
+        (opus_int32)b.size, a->pcm, MD_AUDIO_SAMPLES, 0);
+    if (n != MD_AUDIO_SAMPLES) {
+        lock(a);
+        if (a->revision == revision) reset_playback(a);
+        unlock(a);
+        return false;
+    }
+    /* Smooth the occupancy feedback; bound the source rate to ±0.5%.
+     * Fractional phase and the previous stereo frame survive block boundaries. */
+    double target = 1.0 + ((double)buffered - 1.5) * 0.0025;
+    a->step += (target - a->step) * 0.125;
+    a->decoded_stamp = b.stamp;
+    if (md_perf_enabled && found) {
+        uint64_t now = md_monotonic_ns();
+        uint64_t estimated = md_capture_clock_ns() + (play_at > now ? play_at - now : 0);
+        MD_PERF_SINCE(audio_playout_estimate, b.stamp, estimated);
+    }
+    return true;
 }
 
-static uint64_t period_ns(const MdAudioPlayback *a) {
-    return (uint64_t)a->format.samples * UINT64_C(1000000000) / a->format.freq;
+static void SDLCALL playback_callback(void *arg, Uint8 *out, int len) {
+    MdAudioPlayback *a = arg;
+    /* Compare the startup deadline to estimated output time, not callback
+     * time: the device period is part of the target, not an extra queue. */
+    uint64_t play_at = md_monotonic_ns() + period_ns(a);
+    lock(a);
+    unsigned revision = a->revision;
+    float volume = a->volume;
+    unlock(a);
+    if (a->decoded_revision != revision) {
+        opus_decoder_ctl(a->decoder, OPUS_RESET_STATE);
+        a->decoded_revision = revision;
+        a->phase = MD_AUDIO_SAMPLES;
+        a->step = 1.0;
+        a->previous[0] = a->previous[1] = 0;
+    }
+    memset(out, 0, (size_t)len);
+    float *samples = (float *)out;
+    uint64_t first = 0;
+    for (unsigned i = 0; i < (unsigned)len / (2 * sizeof(float)); ++i) {
+        if (a->phase >= MD_AUDIO_SAMPLES) {
+            if (!next_pcm(a, play_at + i * UINT64_C(1000000000) / 48000, revision)) break;
+            a->phase -= MD_AUDIO_SAMPLES;
+        }
+        if (!i) first = a->decoded_stamp + (uint64_t)(a->phase * 1e9 / 48000);
+        unsigned frame = (unsigned)a->phase;
+        float fraction = (float)(a->phase - frame);
+        for (unsigned c = 0; c < 2; ++c) {
+            float before = frame ? a->pcm[(frame - 1) * 2 + c] : a->previous[c];
+            samples[i * 2 + c] = volume * (before + fraction * (a->pcm[frame * 2 + c] - before));
+        }
+        a->phase += a->step;
+        if (a->phase >= MD_AUDIO_SAMPLES) {
+            a->previous[0] = a->pcm[(MD_AUDIO_SAMPLES - 1) * 2];
+            a->previous[1] = a->pcm[(MD_AUDIO_SAMPLES - 1) * 2 + 1];
+        }
+    }
+    lock(a);
+    if (a->revision == revision) {
+        a->cursor = first;
+        a->cursor_at = play_at;
+    } else {
+        memset(out, 0, (size_t)len);
+    }
+    unlock(a);
 }
 
 bool md_audio_playback_pump(MdAudioPlayback *a, uint64_t now) {
-    if (!a || !a->device) return true;
-    /* The device's clock paces playout, not ours: a device still busy with
-     * queued audio is slow, not late, and one about to run dry is fast.
-     * Either way the jitter buffer absorbs the drift (catch-up or PLC). */
-    uint64_t queued = queued_ns(a);
-    if (queued > BLOCK) {
-        if (a->due && now > a->due) a->due = now;
-        return true;
-    }
-    if (a->played && a->due > now && queued < period_ns(a)) a->due = now;
-    if (SDL_GetAudioDeviceStatus(a->device) != SDL_AUDIO_PLAYING) return false;
-    float pcm[MD_AUDIO_SAMPLES * 2];
-    bool plc;
-    uint64_t stamp = md_audio_playback_pull(a, now, pcm, &plc);
-    if (!stamp) return true;
-    if (md_perf_enabled && !plc) {
-        uint64_t estimated_play = md_capture_clock_ns() + queued + period_ns(a);
-        MD_PERF_SINCE(audio_playout_estimate, stamp, estimated_play);
-    }
-    if (!a->convert) return SDL_QueueAudio(a->device, pcm, sizeof(pcm)) == 0;
-    if (SDL_AudioStreamPut(a->convert, pcm, sizeof(pcm))) return false;
-    uint8_t converted[8192];
-    int n;
-    while ((n = SDL_AudioStreamGet(a->convert, converted, sizeof(converted))) > 0)
-        if (SDL_QueueAudio(a->device, converted, (uint32_t)n)) return false;
-    return n == 0;
+    (void)now;
+    return !a || !a->device || SDL_GetAudioDeviceStatus(a->device) == SDL_AUDIO_PLAYING;
 }
 
 uint64_t md_audio_playback_clock(const MdAudioPlayback *a, uint64_t now) {
-    if (!a || !a->played || !a->due || now >= a->due + BLOCK) return 0;
-    if (!a->device) return a->played;
-    uint64_t remaining = queued_ns(a);
-    uint64_t period = period_ns(a);
-    /* SDL reports software queue depth, not the device's audible cursor. */
-    return a->end > remaining + period ? a->end - remaining - period : 0;
+    if (!a) return 0;
+    if (!a->device) return a->played && a->due && now < a->due + BLOCK ? a->played : 0;
+    lock(a);
+    uint64_t cursor = a->cursor;
+    if (cursor && now >= a->cursor_at) {
+        uint64_t elapsed = now - a->cursor_at;
+        cursor = elapsed < 2 * period_ns(a) ? cursor + elapsed : 0;
+    } else if (cursor) {
+        uint64_t lead = a->cursor_at - now;
+        cursor = cursor > lead ? cursor - lead : 0;
+    }
+    unlock(a);
+    return cursor;
 }
 
 MdAudioVideo md_audio_video_schedule(uint64_t audio, uint64_t video, uint64_t age) {
