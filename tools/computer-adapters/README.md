@@ -61,17 +61,55 @@ screenshot via MCP, parse it with `parse_result(..., expect_image=True)` or
   is not a promise of exact page displacement. Gemini legacy scroll
   magnitudes are viewport-relative. Waits are split at 10,000 ms; a
   duration exceeding the 5,000 ms hold-key limit is rejected, not split.
+  Longer text is split at UTF-8 scalar boundaries into at most 1,023 bytes
+  per call. Each chunk passes the host safety gate separately and may
+  require its own approval. On failure, earlier chunks may have been typed;
+  there is no rollback or replay.
 - Unsupported semantics are errors: e.g. browser navigation or document
-  scrolling, clearing a browser field, missing coordinates for positioned
-  actions, modified drags/scrolls, and OpenAI back/forward mouse buttons.
+  scrolling, missing coordinates for positioned actions, modified drags
+  and scrolls, and OpenAI back/forward mouse buttons. Anthropic modifier-held
+  scroll returns a specific error rather than dropping its modifiers.
   No substitute keyboard or pointer action is executed for those requests.
 - The result decoders read metadata JSON from `content[0]` and the optional
   inline PNG from `content[1]`. Only `coordinate_reference:true` images can
-  replace the grounded frame. Neither decoder fetches resource links.
+  replace the grounded frame. See below for explicit resource delivery.
 - `hold_key` and `left_mouse_down` are host-stdio-only. Set
   `transport="http"` / `transport: "http"` for Anthropic when using HTTP
-  (including stdio through the NIP-98 proxy). An unsupported server action
-  is refused, not emulated.
+  (including stdio through the NIP-98 proxy).
+
+### Compatibility behavior
+
+Anthropic press and release calls without coordinates use the host's
+current-pointer actions. During migration, if an older host rejects a
+coordinate-free press at schema admission, the adapter uses the last
+successful, still-grounded `mouse_move` once. It never retries an input or
+observation failure. To carry this fallback across calls, supply one
+`AnthropicPointer()` / `new AnthropicPointer()` as the `pointer` option per
+serial MCP session. Discard it on disconnect or host replacement.
+
+Gemini `type_text_at` clears by default. After clicking the target, the
+adapter sends select-all (Command on macOS, Ctrl on Linux/Windows) and
+Backspace before sending text. Set `host_platform` / `hostPlatform` to the
+**host** OS (`macos`, `linux`, or `windows`) for a remote desktop; otherwise
+the adapter uses the local runtime OS. Use `clear_before_typing: false` to
+append instead. This is keyboard editing of the focused field, not a
+browser DOM operation. An injected click is not proof of focus. In shared
+or sensitive sessions, supply `verify_field_focus` / `verifyFieldFocus`:
+a callback that checks the intended editable field gained focus after the
+click and returns exactly true before any clearing keys are sent.
+
+## Optional MCP resource delivery
+
+Adapters request inline PNGs by default. To use linked resources, pass
+`image_delivery="resource_link", read_resource=read_resource` in Python or
+`{imageDelivery: "resource_link", readResource}` in TypeScript. Provide a
+callback that runs MCP `resources/read` with `{"uri": uri}` on the **same**
+initialized transport and authenticated principal, returning the protocol
+result's `contents`, not its JSON-RPC envelope. The callback can be async in
+TypeScript. The adapters accept only Metadesk computer-image URIs and
+validate the returned URI, PNG, and dimensions. They still send ordinary
+PNG results to the vendor API, not a local MCP reference. A refusal or
+expired link aborts the turn; do not replay input automatically.
 
 ## Optional hybrid observation
 

@@ -437,8 +437,9 @@ original coordinate reference (`coordinate_reference:false` on the zoom).
   `unavailable`. The uinput backend refuses declared Wayland sessions even
   if `DISPLAY` points at XWayland; the Wayland backends do not use X11
   pointer queries as live readback.
-- `image_delivery:"resource_link"` returns `unavailable` rather than falling
-  back silently. `image_delivery` defaults to `inline`.
+- `image_delivery` defaults to `inline`. Set it to `"resource_link"` to
+  receive the same metadata and a link instead of the inline image block.
+  This applies only when a screenshot is returned.
 
 Call `{"action":"observe"}` for the same scaled PNG plus accessibility marks
 in the text metadata, for example:
@@ -467,6 +468,30 @@ return `stale_target`; expired, replaced, or foreign references return
 `stale_geometry`. No fallback to the recorded box or a supplied coordinate
 occurs. Unmodified primary clicks use the exact-element accessibility action
 when supported; pointer gestures require a fresh native hit on the target.
+
+### Read an image resource
+
+For a client that can read MCP resources but drops inline images, request
+`{"action":"screenshot","image_delivery":"resource_link"}`. The second
+tool-result block is `{"type":"resource_link","uri":"metadesk://computer-image/<id>",
+"name":"Metadesk screenshot","mimeType":"image/png"}`. Use that exact URI
+in `resources/read` on the same MCP connection/principal. The result has
+one `contents` item with `uri`, `mimeType:"image/png"`, and a base64
+`blob`. It is not a filesystem path or an HTTP GET endpoint.
+
+Links are published only after successful delivery of the tool result.
+The host retains at most two linked PNGs (up to 5 MiB decoded each) per
+MCP context for 30 seconds; reads do not extend expiry. A third link evicts
+the oldest. Links are not listed or subscribable. They are fenced to the
+issuing stdio connection or live NIP-98 signer, the capture generation,
+and the original `agent` + `input` + `screenshot` grants. Disconnecting
+stdio, closing a signer's last HTTP notification stream, loss of grants,
+changing capture geometry, or stopping the host invalidates the link.
+HTTP POSTs are stateless: normal completion of a POST is not a disconnect;
+clients without a notification stream rely on expiry and the other
+revocation fences. If the client no longer has access or a link expires,
+`resources/read` returns a resource-not-found error. Do not replay input to
+retrieve a missing image; ask for a new observation if needed.
 
 An input result with `injection:"submitted"` has `effect:"unverified"`.
 `injection:"possibly_partial"` means some input may have reached the desktop

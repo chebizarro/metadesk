@@ -1,6 +1,6 @@
 /** Translate completed vendor calls on a single authenticated MCP session. */
-import {AdapterError, object, parseObserveResult, parseResult} from "./result.ts";
-import type {HybridObservation, JsonObject, Observation} from "./result.ts";
+import {AdapterError, object, observeResult, parseObserveResult, parseResult, resolveResult} from "./result.ts";
+import type {HybridObservation, JsonObject, Observation, ReadResource} from "./result.ts";
 export {AdapterError, parseObserveResult, parseResult};
 export type {HybridObservation, Observation};
 
@@ -11,6 +11,10 @@ type Settings = {
     maxLongEdge?: number;
     pixelsPerDetent?: number;
     transport?: "stdio" | "http";
+    imageDelivery?: "inline" | "resource_link";
+    readResource?: ReadResource;
+    pointer?: AnthropicPointer;
+    hostPlatform?: string;
 };
 type Shot = Observation | undefined;
 
@@ -37,6 +41,32 @@ function string(value: unknown, limit = 1023): string {
         throw new AdapterError("Invalid string");
     return value;
 }
+function typeCommands(text: unknown): Command[] {
+    if (typeof text !== "string" || !text || text.includes("\0") || /[\uD800-\uDFFF]/u.test(text))
+        throw new AdapterError("Invalid string");
+    const result: Command[] = [];
+    const bytes = new TextEncoder().encode(text);
+    const decoder = new TextDecoder("utf-8", {ignoreBOM: true, fatal: true});
+    for (let start = 0; start < bytes.length;) {
+        let end = Math.min(start + 1023, bytes.length);
+        while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) --end;
+        result.push({action: "type", text: decoder.decode(bytes.subarray(start, end))});
+        start = end;
+    }
+    return result;
+}
+
+/** Optional fallback state owned by one serial MCP session, never shared. */
+export class AnthropicPointer {
+    observation?: Observation;
+    coordinate?: readonly [number, number];
+
+    clear() {
+        this.observation = this.coordinate = undefined;
+    }
+}
+const noPointer = "Host does not support coordinate-free left_mouse_down; move the pointer first";
+
 function keys(values: unknown, limit = 8): string[] {
     if (!Array.isArray(values) || values.length < 1 || values.length > limit)
         throw new AdapterError("Unsupported key count");
@@ -84,9 +114,13 @@ function direction(value: unknown) {
     if (typeof value !== "string" || !directions.includes(value)) throw new AdapterError("Invalid scroll direction");
     return value;
 }
-function emptyKeys(value: unknown) { return Array.isArray(value) && value.length === 0; }
+function emptyKeys(value: unknown) { return value == null || (Array.isArray(value) && value.length === 0); }
 
 function anthropicCommands(action: string, a: JsonObject, shot: Shot, ga: boolean): Command[] {
+    if (action === "left_mouse_down" && !("coordinate" in a)) {
+        fields(a);
+        return [{action}];
+    }
     if (clicks.includes(action) || action === "mouse_move" || action === "left_mouse_down") {
         fields(a, clicks.includes(action) ? "coordinate text" : "coordinate");
         const cmd = ground(action, shot, a.coordinate);
@@ -98,7 +132,9 @@ function anthropicCommands(action: string, a: JsonObject, shot: Shot, ga: boolea
             fields(a, "coordinate start_coordinate");
             return [{...ground(action, shot, a.coordinate), start_coordinate: point(a.start_coordinate, shot)}];
         case "scroll":
-            fields(a, "coordinate scroll_direction scroll_amount");
+            fields(a, "coordinate scroll_direction scroll_amount text");
+            if (a.text != null && a.text !== "")
+                throw new AdapterError("Modified Anthropic scroll is unsupported by Metadesk");
             return [{...ground(action, shot, a.coordinate), scroll_direction: direction(a.scroll_direction),
                 scroll_amount: integer(a.scroll_amount, 1, 120)}];
         case "zoom": {
@@ -111,7 +147,7 @@ function anthropicCommands(action: string, a: JsonObject, shot: Shot, ga: boolea
         }
         case "type":
             fields(a, "text");
-            return [{action, text: string(a.text)}];
+            return typeCommands(a.text);
         case "key":
             fields(a, ga ? "text repeat" : "text");
             return [{action, keys: keys(string(a.text).split("+")),
@@ -138,7 +174,7 @@ function openaiCommands(value: unknown, shot: Shot, ratio: number): Command[] {
         case "click":
         case "double_click":
         case "move": {
-            fields(a, {click: "x y button keys", double_click: "x y keys", move: "x y"}[type]);
+            fields(a, {click: "x y button keys", double_click: "x y keys", move: "x y keys"}[type]);
             let action: string = type === "move" ? "mouse_move" : type;
             if (type === "click") {
                 const button = "button" in a ? a.button : "left";
@@ -147,7 +183,10 @@ function openaiCommands(value: unknown, shot: Shot, ratio: number): Command[] {
                 action = button === "wheel" ? "middle_click" : button + "_click";
             }
             const cmd = ground(action, shot, xy(a));
-            if ("keys" in a && !emptyKeys(a.keys)) cmd.key_modifiers = modifiers(a.keys);
+            if (!emptyKeys(a.keys)) {
+                if (type === "move") throw new AdapterError("Modified mouse move is unsupported");
+                cmd.key_modifiers = modifiers(a.keys);
+            }
             return [cmd];
         }
         case "drag": {
@@ -170,7 +209,7 @@ function openaiCommands(value: unknown, shot: Shot, ratio: number): Command[] {
             return [{action: "key", keys: keys(a.keys)}];
         case "type":
             fields(a, "text");
-            return [{action: type, text: string(a.text)}];
+            return typeCommands(a.text);
         case "wait":
             fields(a, "duration_ms");
             return wait("duration_ms" in a ? a.duration_ms : 1000);
@@ -181,7 +220,7 @@ function openaiCommands(value: unknown, shot: Shot, ratio: number): Command[] {
     }
 }
 
-function geminiCommands(name: string, a: JsonObject, shot: Shot, ratio: number): Command[] {
+function geminiCommands(name: string, a: JsonObject, shot: Shot, ratio: number, hostPlatform?: string): Command[] {
     switch (name) {
         case "click_at":
         case "hover_at":
@@ -189,13 +228,22 @@ function geminiCommands(name: string, a: JsonObject, shot: Shot, ratio: number):
             return [ground(name === "click_at" ? "left_click" : "mouse_move", shot, xy(a), true)];
         case "type_text_at": {
             fields(a, "x y text press_enter clear_before_typing");
-            if (a.clear_before_typing !== false)
-                throw new AdapterError("Clearing a browser field is unsupported");
-            if ("press_enter" in a && typeof a.press_enter !== "boolean") throw new AdapterError("Invalid press_enter");
-            const commands: Command[] = [
-                ground("left_click", shot, xy(a), true), {action: "type", text: string(a.text)},
-            ];
-            if (!("press_enter" in a) || a.press_enter) commands.push({action: "key", keys: ["enter"]});
+            const clear = "clear_before_typing" in a ? a.clear_before_typing : true;
+            const enter = "press_enter" in a ? a.press_enter : true;
+            if (typeof clear !== "boolean") throw new AdapterError("Invalid clear_before_typing");
+            if (typeof enter !== "boolean") throw new AdapterError("Invalid press_enter");
+            const typing = typeCommands(a.text);
+            const commands: Command[] = [ground("left_click", shot, xy(a), true)];
+            if (clear) {
+                const platform = hostPlatform ?? (globalThis as {process?: {platform: string}}).process?.platform;
+                let modifier: string;
+                if (platform === "darwin" || platform === "macos") modifier = "super";
+                else if (platform === "win32" || platform === "windows" || platform === "linux") modifier = "ctrl";
+                else throw new AdapterError("Specify the host platform for Gemini field clearing");
+                commands.push({action: "key", keys: [modifier, "a"]}, {action: "key", keys: ["backspace"]});
+            }
+            commands.push(...typing);
+            if (enter) commands.push({action: "key", keys: ["enter"]});
             return commands;
         }
         case "scroll_at": {
@@ -221,13 +269,21 @@ function geminiCommands(name: string, a: JsonObject, shot: Shot, ratio: number):
     }
 }
 
-async function capture(call: Call, commands: Command[], shot: Shot, finalImage: boolean, maxLongEdge: number) {
+function delivery({imageDelivery = "inline", readResource}: Settings) {
+    if (imageDelivery !== "inline" && imageDelivery !== "resource_link")
+        throw new AdapterError("Unsupported image delivery");
+    if (imageDelivery === "resource_link" && typeof readResource !== "function")
+        throw new AdapterError("Image resource link requires MCP resources/read");
+    return imageDelivery;
+}
+
+async function capture(call: Call, commands: Command[], shot: Shot, finalImage: boolean, maxLongEdge: number, settings: Settings) {
     let result: ReturnType<typeof parseResult> = {metadata: {}};
     for (const [i, cmd] of commands.entries()) {
         const image = ["screenshot", "zoom"].includes(cmd.action) || (finalImage && i === commands.length - 1);
         if (!["screenshot", "zoom", "cursor_position"].includes(cmd.action)) cmd.screenshot_after = image;
-        if (image) Object.assign(cmd, {max_long_edge: maxLongEdge, image_delivery: "inline"});
-        result = parseResult(await call("metadesk_computer", cmd), image, cmd.action !== "zoom");
+        if (image) Object.assign(cmd, {max_long_edge: maxLongEdge, image_delivery: delivery(settings)});
+        result = await resolveResult(await call("metadesk_computer", cmd), image, cmd.action !== "zoom", settings.readResource);
         if (result.observation && cmd.action !== "zoom") shot = result.observation;
     }
     return {...result, observation: shot};
@@ -240,9 +296,11 @@ async function approve(callback: Settings["approve"], request: JsonObject) {
 
 export async function anthropic(call: Call, blocks: unknown[], observation?: Observation, settings: Settings = {}) {
     const edge = integer(settings.maxLongEdge ?? 1280, 320, 1568);
+    delivery(settings);
     if (settings.transport !== undefined && settings.transport !== "stdio" && settings.transport !== "http")
         throw new AdapterError("Unknown MCP transport");
     const grounded = observation;
+    const pointer = settings.pointer ?? new AnthropicPointer();
     const results: JsonObject[] = [];
     let failed = false;
     for (const [i, value] of blocks.entries()) {
@@ -263,12 +321,37 @@ export async function anthropic(call: Call, blocks: unknown[], observation?: Obs
             if (commands.some(cmd => "screenshot_id" in cmd) && observation !== grounded)
                 throw new AdapterError("Screenshot precedes a grounded action in the same batch");
             if (settings.approve) await approve(settings.approve, block);
-            const r = await capture(call, commands, observation,
-                !ga && action !== "cursor_position" && i === blocks.length - 1, edge);
+            const old = observation;
+            const finalImage = !ga && action !== "cursor_position" && i === blocks.length - 1;
+            const execute = (steps: Command[]) => capture(call, steps, old, finalImage, edge, settings);
+            let r;
+            try {
+                r = await execute(commands);
+            } catch (e) {
+                if (!(action === "left_mouse_down" && !("coordinate" in args) &&
+                    e instanceof AdapterError && e.admissionInvalidArgs))
+                    throw e;
+                // An older host rejects this shape before submitting input.
+                if (!grounded || old !== grounded || pointer.observation?.screenshot_id !== grounded.screenshot_id ||
+                    pointer.observation.width !== grounded.width || pointer.observation.height !== grounded.height ||
+                    !pointer.coordinate)
+                    throw new AdapterError(noPointer, {cause: e});
+                r = await execute([ground(action, grounded, pointer.coordinate)]);
+            }
             observation = r.observation;
+            // The move and its own post-action image share one host-fenced
+            // capture generation. Matching full-frame dimensions preserve the
+            // mapping. Do not carry the state across other captures.
+            if (action === "mouse_move" && r.metadata.injection === "submitted" && observation &&
+                grounded?.width === observation.width && grounded.height === observation.height) {
+                pointer.observation = observation;
+                pointer.coordinate = commands[0].coordinate as [number, number];
+            } else if (!["wait", "key", "type", "hold_key", "zoom", "cursor_position", "left_mouse_up"].includes(action) ||
+                old !== observation) pointer.clear();
             result.content = r.data ? [{type: "image", source: {type: "base64", media_type: "image/png", data: r.data}}] :
                 action === "cursor_position" ? JSON.stringify(point(r.metadata.coordinate, observation)) : "OK";
         } catch (e) {
+            pointer.clear();
             if (!(e instanceof AdapterError)) throw e;
             failed = true;
             observation = undefined;
@@ -281,6 +364,7 @@ export async function anthropic(call: Call, blocks: unknown[], observation?: Obs
 
 export async function openai(call: Call, value: unknown, observation?: Observation, settings: Settings = {}) {
     const edge = integer(settings.maxLongEdge ?? 1280, 320, 1568);
+    delivery(settings);
     const item = object(structuredClone(value));
     if (item.type !== "computer_call" || ("status" in item && item.status !== "completed"))
         throw new AdapterError("Expected a completed OpenAI computer_call");
@@ -303,15 +387,17 @@ export async function openai(call: Call, value: unknown, observation?: Observati
         ids.add(id);
     }
     if (checks.length) await approve(settings.approve, item);
-    const r = await capture(call, commands, observation, true, edge);
+    const r = await capture(call, commands, observation, true, edge, settings);
     return [{type: "computer_call_output", call_id,
         output: {type: "computer_screenshot", image_url: "data:image/png;base64," + r.data},
         ...(checks.length ? {acknowledged_safety_checks: structuredClone(checks)} : {})}, r.observation] as const;
 }
 
 export async function gemini(call: Call, value: unknown, observation: Shot,
-    settings: Settings & {currentUrl: () => string | Promise<string>}) {
+    settings: Settings & {currentUrl: () => string | Promise<string>;
+        verifyFieldFocus?: (request: JsonObject) => boolean | Promise<boolean>}) {
     const edge = integer(settings.maxLongEdge ?? 1280, 320, 1568);
+    delivery(settings);
     if (typeof settings.currentUrl !== "function") throw new AdapterError("Gemini requires a current URL provider");
     const item = object(value);
     const name = string(item.name);
@@ -321,9 +407,16 @@ export async function gemini(call: Call, value: unknown, observation: Shot,
     const decision = "safety_decision" in input ? object(safety_decision).decision : undefined;
     if ("safety_decision" in input && decision !== "allow" && decision !== "require_confirmation")
         throw new AdapterError("Gemini blocked this action or returned an unknown safety decision");
-    const commands = geminiCommands(name, args, observation, settings.pixelsPerDetent ?? 100);
+    let commands = geminiCommands(name, args, observation, settings.pixelsPerDetent ?? 100, settings.hostPlatform);
     if (decision === "require_confirmation") await approve(settings.approve, item);
-    const r = await capture(call, commands, observation, true, edge);
+    if (name === "type_text_at" && args.clear_before_typing !== false && settings.verifyFieldFocus) {
+        const focused = await capture(call, commands.slice(0, 1), observation, false, edge, settings);
+        observation = focused.observation;
+        if (await settings.verifyFieldFocus(structuredClone(item)) !== true)
+            throw new AdapterError("Gemini clear refused: intended editable field did not gain focus");
+        commands = commands.slice(1);
+    }
+    const r = await capture(call, commands, observation, true, edge, settings);
     return [{functionResponse: {
         name, ...(id ? {id} : {}),
         response: {url: string(await settings.currentUrl(), 8192),
@@ -334,8 +427,8 @@ export async function gemini(call: Call, value: unknown, observation: Shot,
 
 
 /** Optional MCP observation. Labels are untrusted; vendor input stays pixel-based. */
-export async function observe(call: Call, {maxLongEdge = 1280} = {}): Promise<HybridObservation> {
-    return parseObserveResult(await call("metadesk_computer", {
-        action: "observe", max_long_edge: integer(maxLongEdge, 320, 1568), image_delivery: "inline",
-    }));
+export async function observe(call: Call, settings: Settings = {}): Promise<HybridObservation> {
+    const args = {action: "observe", max_long_edge: integer(settings.maxLongEdge ?? 1280, 320, 1568),
+        image_delivery: delivery(settings)};
+    return observeResult(await resolveResult(await call("metadesk_computer", args), true, true, settings.readResource));
 }

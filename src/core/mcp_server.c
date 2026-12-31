@@ -3,6 +3,7 @@
  * MCP server core — method routing, capability handshake, tool/resource dispatch.
  */
 #include "mcp_server.h"
+#include "mcp_resources.h"
 #include "session.h"
 #include <stdlib.h>
 #include <string.h>
@@ -383,7 +384,8 @@ static int handle_resources_list(MdMcpServer *s, const MdJsonRpcId *id)
 }
 
 static int handle_resources_read(MdMcpServer *s, const MdJsonRpcId *id,
-                                 const cJSON *params)
+                                 const cJSON *params, const MdMcpCaller *caller,
+                                 MdMcpReply *reply, bool nul)
 {
     if (!params) {
         return send_error(s, id, MD_JSONRPC_INVALID_PARAMS, "Missing params");
@@ -393,6 +395,17 @@ static int handle_resources_read(MdMcpServer *s, const MdJsonRpcId *id,
     if (!cJSON_IsString(uri)) {
         return send_error(s, id, MD_JSONRPC_INVALID_PARAMS,
                           "Missing or invalid 'uri' in params");
+    }
+
+    if (!strncmp(uri->valuestring, MD_MCP_URI_COMPUTER_IMAGE, sizeof(MD_MCP_URI_COMPUTER_IMAGE) - 1)) {
+        static const char *const keys[] = {"uri", "_meta"};
+        if (id->type == MD_JSONRPC_ID_NONE) return 0;
+        if (!reply || nul || !md_mcp_args_exact(params, keys, 1, 2))
+            return send_error(s, id, MD_MCP_RESOURCE_NOT_FOUND, "Resource not found");
+        pthread_mutex_unlock(&s->dispatch_mu);
+        int rc = md_mcp_read_computer_image(reply, id, caller, uri->valuestring);
+        pthread_mutex_lock(&s->dispatch_mu);
+        return rc;
     }
 
     /* Find the resource */
@@ -433,6 +446,9 @@ static int handle_resources_subscribe(MdMcpServer *s, const MdJsonRpcId *id,
         return send_error(s, id, MD_JSONRPC_INVALID_PARAMS,
                           "Missing or invalid 'uri'");
     }
+
+    if (!strncmp(uri->valuestring, MD_MCP_URI_COMPUTER_IMAGE, sizeof(MD_MCP_URI_COMPUTER_IMAGE) - 1))
+        return send_error(s, id, MD_JSONRPC_INVALID_PARAMS, "Not a subscribable resource");
 
     /* Check if already subscribed */
     for (int i = 0; i < s->subscription_count; i++) {
@@ -589,6 +605,17 @@ int md_mcp_server_handle_message(MdMcpServer *server,
                                                   NULL, NULL);
 }
 
+/* cJSON cannot represent embedded NULs; reject aliases of private identifiers. */
+static bool has_escaped_nul(const char *json, size_t len)
+{
+    for (size_t i = 0; i + 6 <= len; ++i) {
+        if (json[i] != '\\') continue;
+        if (!memcmp(json + i, "\\u0000", 6)) return true;
+        ++i;
+    }
+    return false;
+}
+
 /* Shared dispatch body — caller holds dispatch_mu and has set any
  * per-request sink. */
 static int dispatch_message(MdMcpServer *server,
@@ -645,19 +672,12 @@ static int dispatch_message(MdMcpServer *server,
     } else if (strcmp(req.method, "tools/list") == 0) {
         rc = handle_tools_list(server, &req.id, caller);
     } else if (strcmp(req.method, "tools/call") == 0) {
-        /* cJSON strings cannot represent an embedded NUL. Don't let an
-         * escaped NUL alias a trusted contextual argument key or handle. */
-        bool nul = false;
-        for (size_t i = 0; i + 6 <= len; ++i) {
-            if (json[i] != '\\') continue;
-            if (!memcmp(json + i, "\\u0000", 6)) { nul = true; break; }
-            ++i;
-        }
-        rc = handle_tools_call(server, &req.id, req.params, caller, reply, nul);
+        rc = handle_tools_call(server, &req.id, req.params, caller, reply, has_escaped_nul(json, len));
     } else if (strcmp(req.method, "resources/list") == 0) {
         rc = handle_resources_list(server, &req.id);
     } else if (strcmp(req.method, "resources/read") == 0) {
-        rc = handle_resources_read(server, &req.id, req.params);
+        rc = handle_resources_read(server, &req.id, req.params, caller, reply,
+                                   has_escaped_nul(json, len));
     } else if (strcmp(req.method, "resources/subscribe") == 0) {
         pthread_mutex_lock(&server->sub_mu);
         rc = handle_resources_subscribe(server, &req.id, req.params);

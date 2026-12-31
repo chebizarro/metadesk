@@ -662,8 +662,6 @@ static MdMcpOutcome computer_call(const MdMcpCaller *caller, const cJSON *json, 
     MdMcpToolCtx *ctx = data;
     MdComputerArgs args;
     if (!md_mcp_computer_parse(json, &args)) return (MdMcpOutcome){.code = MD_MCP_INVALID_ARGS};
-    if (args.resource_link)
-        return (MdMcpOutcome){.code = MD_MCP_UNAVAILABLE};
     return ctx->host_providers->computer(ctx->host_provider_context, caller, &args, ctx->snapshot);
 }
 
@@ -672,7 +670,8 @@ int md_mcp_register_computer(MdMcpServer *server, MdMcpToolCtx *ctx)
     if (!ctx->host_providers || !ctx->host_providers->computer) return 0;
     MdMcpTool tool = {.name = "metadesk_computer",
         .description = "Capture the opted-in desktop, observe accessibility marks, or perform an input action. "
-                       "Use the latest screenshot_id for pointer coordinates or observe target IDs; input effects are unverified.",
+                       "Use the latest screenshot_id for pointer coordinates or observe target IDs; input effects are unverified. "
+                       "Images are inline by default; resource_link defers PNG retrieval to authenticated resources/read.",
         .required_caps = MD_CAP_AGENT | MD_CAP_INPUT, .required_feature = MD_FEATURE_SCREENSHOT,
         .concurrent = true, .large_reply = true, .parses_arguments = true,
         .contextual = computer_call, .userdata = ctx,

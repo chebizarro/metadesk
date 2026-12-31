@@ -104,6 +104,7 @@ struct MdMcpOutcome {
 
 typedef struct {
     char *prefix;
+    char *resource_error; /* JSON-RPC error for a contextual resources/read */
     MdMcpOutcome outcome;
     MdMcpCaller caller;
     unsigned dispatch_slot;
@@ -124,6 +125,8 @@ void md_mcp_context_destroy(MdMcpContext *ctx);
 bool md_mcp_context_wait_idle(MdMcpContext *ctx, int64_t deadline_ms);
 void md_mcp_caller_refresh(MdMcpCaller *caller);
 void md_mcp_caller_disconnect(const MdMcpCaller *caller);
+/* Logical HTTP SSE disconnect; does not retire unrelated tool operations. */
+void md_mcp_caller_revoke_resources(const MdMcpCaller *caller);
 /* Called at the source's ordered commit boundary. lookup is synchronous and
  * must read the supplied committed view, not re-enter its source lock.
  * NULL lookup invalidates all live HTTP leases (e.g. unknown readiness). */
@@ -179,6 +182,14 @@ const char *md_mcp_lease_handle(const MdMcpLease *lease);
 MdMcpBlob *md_mcp_lease_result(const MdMcpLease *lease, const char *state,
                               MdMcpCode code, cJSON *metadata,
                               const char *mime, const char *base64, size_t raw_size);
+
+/* Computer screenshot link. Takes metadata; builds both replies off-lock.
+ * The PNG is retained only once the tool result has been delivered. */
+MdMcpBlob *md_mcp_lease_screenshot_link(const MdMcpLease *lease, cJSON *metadata,
+    const char *base64, size_t raw_size, uint64_t geometry);
+/* Transport-bound resource lookup, performed off dispatch. */
+int md_mcp_resource_reply(MdMcpReply *reply, const MdJsonRpcId *id,
+    const MdMcpCaller *caller, const char *handle);
 
 /* Worker-only, before publishing: fence a screenshot blob to the selected
  * capture generation, through collection and final transport delivery. */

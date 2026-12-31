@@ -1,4 +1,13 @@
 {"replies": {
+  "submitted_image": {"content": [{"type": "text", "text": "{\"screenshot_id\":\"next\",\"width\":800,\"height\":600,\"scale\":{\"x\":0.5,\"y\":0.5},\"effect\":\"unverified\",\"state\":\"ready\",\"injection\":\"submitted\",\"fresh\":false,\"coordinate_reference\":true}"}, {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}]},
+  "old_no_coordinate": {"isError": true, "content": [{"type": "text", "text": "{\"state\":\"failed\",\"code\":\"invalid_args\"}"}]},
+  "partial_down": {"isError": true, "content": [{"type": "text", "text": "{\"code\":\"invalid_args\",\"injection\":\"possibly_partial\"}"}]},
+  "submitted_linked": {"content": [{"type": "text", "text": "{\"screenshot_id\":\"seen\",\"width\":800,\"height\":600,\"scale\":{\"x\":0.5,\"y\":0.5},\"effect\":\"unverified\",\"state\":\"ready\",\"injection\":\"submitted\",\"fresh\":false,\"coordinate_reference\":true,\"a11y_status\":\"ok\",\"marks_truncated\":false,\"marks\":[{\"id\":\"1\",\"role\":\"button\",\"name\":\"Save\",\"bbox\":[0,10,800,600]}]}"}, {"type": "resource_link", "name": "Metadesk screenshot", "mimeType": "image/png", "uri": "metadesk://computer-image/11111111111111111111111111111111"}]},
+  "header_only": {"contents": [{"uri": "metadesk://computer-image/11111111111111111111111111111111", "mimeType": "image/png", "blob": "iVBORw0KGgoAAAANSUhEUgAAAyAAAAJY"}]},
+  "resource_linked": {"content": [{"type": "text", "text": "{\"screenshot_id\":\"seen\",\"width\":800,\"height\":600,\"scale\":{\"x\":0.5,\"y\":0.5},\"effect\":\"none\",\"state\":\"ready\",\"injection\":\"none\",\"fresh\":false,\"coordinate_reference\":true,\"a11y_status\":\"ok\",\"marks_truncated\":false,\"marks\":[{\"id\":\"1\",\"role\":\"button\",\"name\":\"Save\",\"bbox\":[0,10,800,600]}]}"}, {"type": "resource_link", "name": "Metadesk screenshot", "mimeType": "image/png", "uri": "metadesk://computer-image/11111111111111111111111111111111"}]},
+  "external_link": {"content": [{"type": "text", "text": "{\"screenshot_id\":\"seen\",\"width\":800,\"height\":600,\"scale\":{\"x\":0.5,\"y\":0.5},\"effect\":\"none\",\"state\":\"ready\",\"injection\":\"none\",\"fresh\":false,\"coordinate_reference\":true,\"a11y_status\":\"ok\",\"marks_truncated\":false,\"marks\":[{\"id\":\"1\",\"role\":\"button\",\"name\":\"Save\",\"bbox\":[0,10,800,600]}]}"}, {"type": "resource_link", "name": "Metadesk screenshot", "mimeType": "image/png", "uri": "https://example.org/private.png"}]},
+  "read_link": {"contents": [{"uri": "metadesk://computer-image/11111111111111111111111111111111", "mimeType": "image/png", "blob": "iVBORw0KGgoAAAANSUhEUgAAAyAAAAJYCAIAAAAVFBUnAAAFi0lEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIBXA/yTAAHWtsLoAAAAAElFTkSuQmCC"}]},
+  "wrong_uri": {"contents": [{"uri": "metadesk://computer-image/11111111111111111111111111111112", "mimeType": "image/png", "blob": "iVBORw0KGgoAAAANSUhEUgAAAyAAAAJYCAIAAAAVFBUnAAAFi0lEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIBXA/yTAAHWtsLoAAAAAElFTkSuQmCC"}]},
   "observe_wrong_dimensions": {"content": [{"type": "text", "text": "{\"screenshot_id\":\"seen\",\"width\":800,\"height\":600,\"scale\":{\"x\":0.5,\"y\":0.5},\"effect\":\"none\",\"state\":\"ready\",\"injection\":\"none\",\"fresh\":false,\"coordinate_reference\":true,\"a11y_status\":\"ok\",\"marks_truncated\":false,\"marks\":[{\"id\":\"1\",\"role\":\"button\",\"name\":\"Save\",\"bbox\":[0,10,800,600]}]}"}, {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}]},
   "observed": {"content": [{"type": "text", "text": "{\"screenshot_id\":\"seen\",\"width\":800,\"height\":600,\"scale\":{\"x\":0.5,\"y\":0.5},\"effect\":\"none\",\"state\":\"ready\",\"injection\":\"none\",\"fresh\":false,\"coordinate_reference\":true,\"a11y_status\":\"ok\",\"marks_truncated\":false,\"marks\":[{\"id\":\"1\",\"role\":\"button\",\"name\":\"Save\",\"bbox\":[0,10,800,600]}]}"}, {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAyAAAAJYCAIAAAAVFBUnAAAFi0lEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIBXA/yTAAHWtsLoAAAAAElFTkSuQmCC"}]},
   "observe_unavailable": {"content": [{"type": "text", "text": "{\"screenshot_id\":\"seen\",\"width\":800,\"height\":600,\"scale\":{\"x\":0.5,\"y\":0.5},\"effect\":\"none\",\"state\":\"ready\",\"injection\":\"none\",\"fresh\":false,\"coordinate_reference\":true,\"a11y_status\":\"unavailable\",\"marks_truncated\":false,\"marks\":[]}"}, {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAyAAAAJYCAIAAAAVFBUnAAAFi0lEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIBXA/yTAAHWtsLoAAAAAElFTkSuQmCC"}]},
@@ -292,14 +301,6 @@
     "observation": "next"
   },
   {
-    "name": "Gemini omitted clear flag never becomes append",
-    "vendor": "gemini",
-    "input": {"name": "type_text_at", "id": "g1", "args": {"x": 0, "y": 999, "text": "hello"}},
-    "requests": [],
-    "replies": [],
-    "error": "Clearing a browser field is unsupported"
-  },
-  {
     "name": "Gemini navigation is not replaced with a shortcut",
     "vendor": "gemini",
     "input": {"name": "navigate", "id": "g1", "args": {"url": "https://example.org/"}},
@@ -410,5 +411,219 @@
     "requests": [{"action": "observe", "max_long_edge": 1280, "image_delivery": "inline"}],
     "replies": ["observe_wrong_dimensions"],
     "error": "Observation PNG dimensions do not match Metadesk metadata"
+  },
+  {
+    "name": "Observe resolves authorized resource on the same MCP callback",
+    "vendor": "observe",
+    "input": null,
+    "image_delivery": "resource_link",
+    "requests": [{"action": "observe", "max_long_edge": 1280, "image_delivery": "resource_link"}],
+    "replies": ["resource_linked"],
+    "resource_reply": "read_link",
+    "reads": ["metadesk://computer-image/11111111111111111111111111111111"],
+    "output": {"observation": {"screenshot_id": "seen", "width": 800, "height": 600}, "image_data": "iVBORw0KGgoAAAANSUhEUgAAAyAAAAJYCAIAAAAVFBUnAAAFi0lEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIBXA/yTAAHWtsLoAAAAAElFTkSuQmCC", "a11y_status": "ok", "marks_truncated": false, "marks": [{"id": "1", "role": "button", "name": "Save", "bbox": [0, 10, 800, 600]}]},
+    "observation": "seen"
+  },
+  {
+    "name": "Observe rejects wrong resource URI returned from resources/read",
+    "vendor": "observe",
+    "input": null,
+    "image_delivery": "resource_link",
+    "requests": [{"action": "observe", "max_long_edge": 1280, "image_delivery": "resource_link"}],
+    "replies": ["resource_linked"],
+    "resource_reply": "wrong_uri",
+    "reads": ["metadesk://computer-image/11111111111111111111111111111111"],
+    "error": "Invalid Metadesk image resource result",
+    "injection": "none"
+  },
+  {
+    "name": "Observe never follows an external image link",
+    "vendor": "observe",
+    "input": null,
+    "image_delivery": "resource_link",
+    "requests": [{"action": "observe", "max_long_edge": 1280, "image_delivery": "resource_link"}],
+    "replies": ["external_link"],
+    "resource_reply": "read_link",
+    "reads": [],
+    "error": "Invalid Metadesk image resource link",
+    "injection": "none"
+  },
+  {
+    "name": "Adapter does not execute without resource reader when link mode requested",
+    "vendor": "openai",
+    "input": {"type": "computer_call", "call_id": "call1", "actions": [{"type": "click", "x": 10, "y": 10}]},
+    "image_delivery": "resource_link",
+    "requests": [],
+    "replies": [],
+    "error": "Image resource link requires MCP resources/read"
+  },
+  {
+    "name": "OpenAI screenshot output remains an inline vendor PNG in link mode",
+    "vendor": "openai",
+    "input": {"type": "computer_call", "call_id": "call1", "actions": [{"type": "screenshot"}]},
+    "image_delivery": "resource_link",
+    "requests": [{"action": "screenshot", "max_long_edge": 1280, "image_delivery": "resource_link"}],
+    "replies": ["resource_linked"],
+    "resource_reply": "read_link",
+    "reads": ["metadesk://computer-image/11111111111111111111111111111111"],
+    "observation": "seen",
+    "output": {"type": "computer_call_output", "call_id": "call1", "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAyAAAAJYCAIAAAAVFBUnAAAFi0lEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIBXA/yTAAHWtsLoAAAAAElFTkSuQmCC"}}
+  },
+  {
+    "name": "Reader exception preserves input submission and is never replayed",
+    "vendor": "openai",
+    "input": {"type": "computer_call", "call_id": "test", "actions": [{"type": "type", "text": "x"}]},
+    "image_delivery": "resource_link",
+    "requests": [{"action": "type", "text": "x", "screenshot_after": true, "max_long_edge": 1280, "image_delivery": "resource_link"}],
+    "replies": ["submitted_linked"],
+    "reads": ["metadesk://computer-image/11111111111111111111111111111111"],
+    "injection": "submitted",
+    "resource_reply": "throw",
+    "error": "Metadesk image resource read failed"
+  },
+  {
+    "name": "A PNG header with no pixels cannot become an observation",
+    "vendor": "openai",
+    "input": {"type": "computer_call", "call_id": "test", "actions": [{"type": "type", "text": "x"}]},
+    "image_delivery": "resource_link",
+    "requests": [{"action": "type", "text": "x", "screenshot_after": true, "max_long_edge": 1280, "image_delivery": "resource_link"}],
+    "replies": ["submitted_linked"],
+    "reads": ["metadesk://computer-image/11111111111111111111111111111111"],
+    "injection": "submitted",
+    "resource_reply": "header_only",
+    "error": "Invalid or incomplete Metadesk PNG resource"
+  },
+  {
+    "name": "Anthropic native coordinate-free press and release",
+    "vendor": "anthropic",
+    "input": [{"type": "tool_use", "id": "d", "toolset_name": "computer", "name": "left_mouse_down", "input": {}}, {"type": "tool_use", "id": "u", "toolset_name": "computer", "name": "left_mouse_up", "input": {}}],
+    "requests": [{"action": "left_mouse_down", "screenshot_after": false}, {"action": "left_mouse_up", "screenshot_after": false}],
+    "replies": ["ok", "ok"],
+    "output": [{"type": "tool_result", "tool_use_id": "d", "content": "OK"}, {"type": "tool_result", "tool_use_id": "u", "content": "OK"}],
+    "observation": "seen"
+  },
+  {
+    "name": "Anthropic older host uses the last successful move within the same observation",
+    "vendor": "anthropic",
+    "input": [{"type": "tool_use", "id": "m", "toolset_name": "computer", "name": "mouse_move", "input": {"coordinate": [15, 17]}}, {"type": "tool_use", "id": "d", "toolset_name": "computer", "name": "left_mouse_down", "input": {}}, {"type": "tool_use", "id": "m2", "toolset_name": "computer", "name": "mouse_move", "input": {"coordinate": [30, 33]}}, {"type": "tool_use", "id": "u", "toolset_name": "computer", "name": "left_mouse_up", "input": {}}],
+    "requests": [{"action": "mouse_move", "screenshot_after": false, "screenshot_id": "seen", "coordinate": [15, 17]}, {"action": "left_mouse_down", "screenshot_after": false}, {"action": "left_mouse_down", "screenshot_after": false, "screenshot_id": "seen", "coordinate": [15, 17]}, {"action": "mouse_move", "screenshot_after": false, "screenshot_id": "seen", "coordinate": [30, 33]}, {"action": "left_mouse_up", "screenshot_after": false}],
+    "replies": ["ok", "old_no_coordinate", "ok", "ok", "ok"],
+    "output": [{"type": "tool_result", "tool_use_id": "m", "content": "OK"}, {"type": "tool_result", "tool_use_id": "d", "content": "OK"}, {"type": "tool_result", "tool_use_id": "m2", "content": "OK"}, {"type": "tool_result", "tool_use_id": "u", "content": "OK"}],
+    "observation": "seen"
+  },
+  {
+    "name": "Anthropic older host carries move state across beta turns on the same session",
+    "vendor": "anthropic",
+    "input": null,
+    "requests": [{"action": "mouse_move", "screenshot_after": true, "screenshot_id": "seen", "coordinate": [15, 17], "max_long_edge": 1280, "image_delivery": "inline"}, {"action": "left_mouse_down", "screenshot_after": true, "max_long_edge": 1280, "image_delivery": "inline"}, {"action": "left_mouse_down", "screenshot_after": true, "screenshot_id": "next", "coordinate": [15, 17], "max_long_edge": 1280, "image_delivery": "inline"}, {"action": "left_mouse_up", "screenshot_after": true, "max_long_edge": 1280, "image_delivery": "inline"}],
+    "replies": ["submitted_image", "old_no_coordinate", "submitted_image", "submitted_image"],
+    "turns": [[{"type": "tool_use", "id": "m", "name": "computer", "input": {"action": "mouse_move", "coordinate": [15, 17]}}], [{"type": "tool_use", "id": "d", "name": "computer", "input": {"action": "left_mouse_down"}}], [{"type": "tool_use", "id": "u", "name": "computer", "input": {"action": "left_mouse_up"}}]],
+    "output": [{"type": "tool_result", "tool_use_id": "m", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}}]}, {"type": "tool_result", "tool_use_id": "d", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}}]}, {"type": "tool_result", "tool_use_id": "u", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}}]}],
+    "observation": "next"
+  },
+  {
+    "name": "Anthropic old host without a tracked move returns a clear refusal",
+    "vendor": "anthropic",
+    "input": [{"type": "tool_use", "id": "d", "name": "computer", "input": {"action": "left_mouse_down"}}, {"type": "tool_use", "id": "u", "name": "computer", "input": {"action": "left_mouse_up"}}],
+    "requests": [{"action": "left_mouse_down", "screenshot_after": false}],
+    "replies": ["old_no_coordinate"],
+    "output": [{"type": "tool_result", "tool_use_id": "d", "content": "Host does not support coordinate-free left_mouse_down; move the pointer first", "is_error": true}, {"type": "tool_result", "tool_use_id": "u", "content": "Not executed: an earlier computer action in this turn failed.", "is_error": true}],
+    "observation": null
+  },
+  {
+    "name": "Anthropic partial mouse-down never falls back",
+    "vendor": "anthropic",
+    "input": [{"type": "tool_use", "id": "m", "toolset_name": "computer", "name": "mouse_move", "input": {"coordinate": [15, 17]}}, {"type": "tool_use", "id": "d", "toolset_name": "computer", "name": "left_mouse_down", "input": {}}],
+    "requests": [{"action": "mouse_move", "screenshot_after": false, "screenshot_id": "seen", "coordinate": [15, 17]}, {"action": "left_mouse_down", "screenshot_after": false}],
+    "replies": ["ok", "partial_down"],
+    "output": [{"type": "tool_result", "tool_use_id": "m", "content": "OK"}, {"type": "tool_result", "tool_use_id": "d", "content": "Metadesk refused or failed the call", "is_error": true}],
+    "observation": null
+  },
+  {
+    "name": "Anthropic scroll modifiers get an explicit refusal",
+    "vendor": "anthropic",
+    "input": [{"type": "tool_use", "id": "s", "toolset_name": "computer", "name": "scroll", "input": {"coordinate": [80, 80], "scroll_direction": "down", "scroll_amount": 3, "text": "ctrl+shift"}}],
+    "requests": [],
+    "replies": [],
+    "output": [{"type": "tool_result", "tool_use_id": "s", "content": "Modified Anthropic scroll is unsupported by Metadesk", "is_error": true}],
+    "observation": null
+  },
+  {
+    "name": "Anthropic splits long text at UTF-8 scalar boundaries and preserves an interior BOM",
+    "vendor": "anthropic",
+    "input": [{"type": "tool_use", "id": "t", "name": "computer", "input": {"action": "type", "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\ufeff\u00e9\ud83d\udca1"}}],
+    "requests": [{"action": "type", "screenshot_after": false, "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}, {"action": "type", "screenshot_after": true, "text": "\ufeff\u00e9\ud83d\udca1", "max_long_edge": 1280, "image_delivery": "inline"}],
+    "replies": ["ok", "submitted_image"],
+    "output": [{"type": "tool_result", "tool_use_id": "t", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}}]}],
+    "observation": "next"
+  },
+  {
+    "name": "OpenAI long text stops on second chunk refusal before later chunks or keys",
+    "vendor": "openai",
+    "input": {"type": "computer_call", "call_id": "call_1", "actions": [{"type": "type", "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\ud83d\udca1yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\u00e9"}, {"type": "keypress", "keys": ["enter"]}]},
+    "requests": [{"action": "type", "screenshot_after": false, "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}, {"action": "type", "screenshot_after": false, "text": "\ud83d\udca1yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"}],
+    "replies": ["ok", "refused"],
+    "error": "Metadesk refused or failed the call",
+    "code": "stale_geometry"
+  },
+  {
+    "name": "OpenAI null pointer keys are unmodified on every exposed pointer action",
+    "vendor": "openai",
+    "input": {"type": "computer_call", "call_id": "call_1", "actions": [{"type": "move", "x": 4, "y": 5, "keys": null}, {"type": "click", "x": 4, "y": 5, "keys": null}, {"type": "double_click", "x": 4, "y": 5, "keys": null}, {"type": "drag", "keys": null, "path": [{"x": 4, "y": 5}, {"x": 5, "y": 6}]}, {"type": "scroll", "x": 5, "y": 6, "keys": null, "scroll_x": 100, "scroll_y": -100}]},
+    "requests": [{"action": "mouse_move", "screenshot_after": false, "screenshot_id": "seen", "coordinate": [4, 5]}, {"action": "left_click", "screenshot_after": false, "screenshot_id": "seen", "coordinate": [4, 5]}, {"action": "double_click", "screenshot_after": false, "screenshot_id": "seen", "coordinate": [4, 5]}, {"action": "left_click_drag", "screenshot_after": false, "screenshot_id": "seen", "path": [[4, 5], [5, 6]]}, {"action": "scroll", "screenshot_after": true, "screenshot_id": "seen", "coordinate": [5, 6], "dx": 1, "dy": 1, "max_long_edge": 1280, "image_delivery": "inline"}],
+    "replies": ["ok", "ok", "ok", "ok", "submitted_image"],
+    "output": {"type": "computer_call_output", "call_id": "call_1", "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}},
+    "observation": "next"
+  },
+  {
+    "name": "Gemini default field clearing on macos",
+    "vendor": "gemini",
+    "input": {"name": "type_text_at", "id": "g1", "args": {"x": 0, "y": 999, "text": "hello", "press_enter": false}},
+    "requests": [{"action": "left_click", "screenshot_after": false, "screenshot_id": "seen", "coordinate": [0, 999], "coordinate_space": "normalized_1000"}, {"action": "key", "screenshot_after": false, "keys": ["super", "a"]}, {"action": "key", "screenshot_after": false, "keys": ["backspace"]}, {"action": "type", "screenshot_after": true, "text": "hello", "max_long_edge": 1280, "image_delivery": "inline"}],
+    "replies": ["ok", "ok", "ok", "submitted_image"],
+    "host_platform": "macos",
+    "output": {"functionResponse": {"name": "type_text_at", "id": "g1", "response": {"url": "https://example.org/form"}, "parts": [{"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}}]}},
+    "observation": "next"
+  },
+  {
+    "name": "Gemini default field clearing on linux",
+    "vendor": "gemini",
+    "input": {"name": "type_text_at", "id": "g1", "args": {"x": 0, "y": 999, "text": "hello"}},
+    "requests": [{"action": "left_click", "screenshot_after": false, "screenshot_id": "seen", "coordinate": [0, 999], "coordinate_space": "normalized_1000"}, {"action": "key", "screenshot_after": false, "keys": ["ctrl", "a"]}, {"action": "key", "screenshot_after": false, "keys": ["backspace"]}, {"action": "type", "screenshot_after": false, "text": "hello"}, {"action": "key", "screenshot_after": true, "keys": ["enter"], "max_long_edge": 1280, "image_delivery": "inline"}],
+    "replies": ["ok", "ok", "ok", "ok", "submitted_image"],
+    "host_platform": "linux",
+    "output": {"functionResponse": {"name": "type_text_at", "id": "g1", "response": {"url": "https://example.org/form"}, "parts": [{"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}}]}},
+    "observation": "next"
+  },
+  {
+    "name": "Gemini default field clearing on windows",
+    "vendor": "gemini",
+    "input": {"name": "type_text_at", "id": "g1", "args": {"x": 0, "y": 999, "text": "hello", "press_enter": false}},
+    "requests": [{"action": "left_click", "screenshot_after": false, "screenshot_id": "seen", "coordinate": [0, 999], "coordinate_space": "normalized_1000"}, {"action": "key", "screenshot_after": false, "keys": ["ctrl", "a"]}, {"action": "key", "screenshot_after": false, "keys": ["backspace"]}, {"action": "type", "screenshot_after": true, "text": "hello", "max_long_edge": 1280, "image_delivery": "inline"}],
+    "replies": ["ok", "ok", "ok", "submitted_image"],
+    "host_platform": "windows",
+    "output": {"functionResponse": {"name": "type_text_at", "id": "g1", "response": {"url": "https://example.org/form"}, "parts": [{"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}}]}},
+    "observation": "next"
+  },
+  {
+    "name": "Gemini clear stops when select-all is refused",
+    "vendor": "gemini",
+    "input": {"name": "type_text_at", "id": "g1", "args": {"x": 0, "y": 999, "text": "hello"}},
+    "requests": [{"action": "left_click", "screenshot_after": false, "screenshot_id": "seen", "coordinate": [0, 999], "coordinate_space": "normalized_1000"}, {"action": "key", "screenshot_after": false, "keys": ["ctrl", "a"]}],
+    "replies": ["ok", "refused"],
+    "error": "Metadesk refused or failed the call",
+    "code": "stale_geometry",
+    "host_platform": "linux"
+  },
+  {
+    "name": "Gemini focus verifier stops before any deletion key",
+    "vendor": "gemini",
+    "input": {"name": "type_text_at", "id": "g1", "args": {"x": 0, "y": 999, "text": "hello"}},
+    "host_platform": "linux",
+    "verify_field_focus": false,
+    "focus_checks": 1,
+    "requests": [{"action": "left_click", "coordinate": [0, 999], "coordinate_space": "normalized_1000", "screenshot_id": "seen", "screenshot_after": false}],
+    "replies": ["ok"],
+    "error": "Gemini clear refused: intended editable field did not gain focus"
   }
 ]}

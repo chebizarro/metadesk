@@ -1,4 +1,5 @@
 #include "mcp_context.h"
+#include "mcp_resources.h"
 #include "md_time.h"
 
 #include <openssl/rand.h>
@@ -12,6 +13,7 @@
 #define PRINCIPAL_LIMIT 4
 #define BUILD_LIMIT 4
 #define MEDIA_LIMIT 2
+#define RESOURCE_LIMIT 2
 #define TOMBSTONE_LIMIT 32
 /* Active operations plus the independent per-service retention budgets. */
 #define TABLE_LIMIT (OP_LIMIT + 2 * MEDIA_LIMIT + 2 * TOMBSTONE_LIMIT)
@@ -27,7 +29,7 @@ struct MdMcpBlob {
     size_t len;
     uint64_t screenshot_geometry;
     bool open, complete;
-    MdMcpBlob *tombstone;
+    MdMcpBlob *tombstone, *linked_resource;
     void *delivery_data;
     void (*delivered)(void *, const MdMcpCaller *);
     void (*destroy_delivery)(void *);
@@ -38,7 +40,7 @@ struct MdMcpLease {
     uint64_t serial;
     char handle[33];
     int64_t deadline, expires, hard_limit, payload_expires;
-    bool running, large, retired, open, closed, reported, one_shot;
+    bool running, large, retired, open, closed, reported, one_shot, resource_revoked;
     MdMcpCode error;
     MdMcpBlob *result;
     MdMcpWork work;
@@ -47,6 +49,14 @@ struct MdMcpLease {
     void (*interrupt)(void *); /* guarded by ctx->mu */
 };
 
+typedef struct {
+    MdMcpCaller owner;
+    MdMcpBlob *blob;
+    char handle[33];
+    int64_t expires;
+    uint64_t order;
+} ImageResource;
+
 struct MdMcpContext {
     MdMcpContextConfig config;
     pthread_mutex_t mu;
@@ -54,9 +64,10 @@ struct MdMcpContext {
     pthread_t reaper;
     bool stopping;
     unsigned workers, builds;
-    uint64_t next, projection;
+    uint64_t next, projection, resource_order;
     MdMcpLease ops[TABLE_LIMIT];
     MdMcpCaller dispatch[OP_LIMIT];
+    ImageResource resources[RESOURCE_LIMIT];
 };
 
 static int64_t now_ms(const MdMcpContext *ctx)
@@ -68,6 +79,7 @@ static void blob_release(MdMcpBlob *blob)
 {
     if (blob && atomic_fetch_sub(&blob->refs, 1) == 1) {
         blob_release(blob->tombstone);
+        blob_release(blob->linked_resource);
         if (blob->destroy_delivery) blob->destroy_delivery(blob->delivery_data);
         cJSON_free(blob->json);
         free(blob);
@@ -124,8 +136,40 @@ static bool same_owner(const MdMcpCaller *a, const MdMcpCaller *b)
          !strcmp(a->pubkey, b->pubkey));
 }
 
+static MdMcpCode blob_fence(const MdMcpContext *ctx, const MdMcpBlob *blob);
+
+static void clear_resource(ImageResource *res)
+{
+    blob_release(res->blob);
+    *res = (ImageResource){0};
+}
+
+static void publish_resource(MdMcpContext *ctx, const MdMcpLease *op, int64_t now)
+{
+    MdMcpBlob *blob = op->result->linked_resource;
+    if (!blob || op->resource_revoked) return;
+    ImageResource *slot = &ctx->resources[0];
+    for (size_t i = 0; i < RESOURCE_LIMIT; ++i) {
+        ImageResource *res = &ctx->resources[i];
+        if (res->blob == blob) return; /* delivery cannot extend retention */
+        if (!res->blob || (slot->blob && res->order < slot->order)) slot = res;
+    }
+    clear_resource(slot);
+    atomic_fetch_add(&blob->refs, 1);
+    slot->owner = op->owner; /* retained owner key has no transport pointers */
+    slot->blob = blob;
+    slot->expires = now + MEDIA_RETAIN_MS;
+    slot->order = ++ctx->resource_order;
+    memcpy(slot->handle, op->handle, sizeof(slot->handle));
+    pthread_cond_broadcast(&ctx->cv);
+}
+
 static void expire(MdMcpContext *ctx, int64_t now)
 {
+    for (size_t i = 0; i < RESOURCE_LIMIT; ++i) {
+        ImageResource *res = &ctx->resources[i];
+        if (res->blob && (now >= res->expires || blob_fence(ctx, res->blob))) clear_resource(res);
+    }
     for (size_t i = 0; i < TABLE_LIMIT; ++i) {
         MdMcpLease *op = &ctx->ops[i];
         if (!op->serial || op->retired) continue;
@@ -152,6 +196,9 @@ static void *reap(void *data)
         int64_t now = now_ms(ctx);
         expire(ctx, now);
         int64_t next = INT64_MAX;
+        for (size_t i = 0; i < RESOURCE_LIMIT; ++i)
+            if (ctx->resources[i].blob && ctx->resources[i].expires < next)
+                next = ctx->resources[i].expires;
         for (size_t i = 0; i < TABLE_LIMIT; ++i) {
             MdMcpLease *op = &ctx->ops[i];
             if (!op->serial || op->retired) continue;
@@ -204,6 +251,7 @@ void md_mcp_context_stop(MdMcpContext *ctx)
     pthread_mutex_lock(&ctx->mu);
     if (!ctx->stopping) revoke_provider(ctx, NULL, MD_FEATURE_ALL, NULL, NULL);
     ctx->stopping = true;
+    for (size_t i = 0; i < RESOURCE_LIMIT; ++i) clear_resource(&ctx->resources[i]);
     for (size_t i = 0; i < TABLE_LIMIT; ++i) retire(&ctx->ops[i]);
     pthread_cond_broadcast(&ctx->cv);
     pthread_mutex_unlock(&ctx->mu);
@@ -284,6 +332,12 @@ void md_mcp_context_project(MdMcpContext *ctx, MdMcpLiveFeatures lookup, void *d
         if (!lookup || !(lookup(op->owner.pubkey, op->owner.required_caps, data) & op->owner.required_feature))
             retire(op);
     }
+    for (size_t i = 0; i < RESOURCE_LIMIT; ++i) {
+        ImageResource *res = &ctx->resources[i];
+        if (res->blob && res->owner.provenance == MD_MCP_LIVE_NIP98 &&
+            (!lookup || !(lookup(res->owner.pubkey, res->owner.required_caps, data) & MD_FEATURE_SCREENSHOT)))
+            clear_resource(res);
+    }
     revoke_provider(ctx, NULL, MD_FEATURE_ALL, lookup ? lookup : no_live_features, data);
     pthread_cond_broadcast(&ctx->cv);
     pthread_mutex_unlock(&ctx->mu);
@@ -297,6 +351,8 @@ void md_mcp_context_invalidate(MdMcpContext *ctx, uint32_t features)
     for (size_t i = 0; i < TABLE_LIMIT; ++i)
         if (ctx->ops[i].serial && (ctx->ops[i].owner.required_feature & features))
             retire(&ctx->ops[i]);
+    if (features & MD_FEATURE_SCREENSHOT)
+        for (size_t i = 0; i < RESOURCE_LIMIT; ++i) clear_resource(&ctx->resources[i]);
     revoke_provider(ctx, NULL, features, NULL, NULL);
     pthread_cond_broadcast(&ctx->cv);
     pthread_mutex_unlock(&ctx->mu);
@@ -319,6 +375,30 @@ bool md_mcp_context_invalidate_operation(MdMcpContext *ctx, uint32_t feature, ui
     return stopped;
 }
 
+/* Ordered with publication; a late write ack cannot restore a revoked link. */
+static void revoke_resources(const MdMcpCaller *caller)
+{
+    MdMcpContext *ctx = caller->context;
+    for (size_t i = 0; i < RESOURCE_LIMIT; ++i)
+        if (ctx->resources[i].blob && same_owner(caller, &ctx->resources[i].owner))
+            clear_resource(&ctx->resources[i]);
+    for (size_t i = 0; i < TABLE_LIMIT; ++i) {
+        MdMcpLease *op = &ctx->ops[i];
+        if (op->serial && op->one_shot && same_owner(caller, &op->owner))
+            op->resource_revoked = true;
+    }
+}
+
+void md_mcp_caller_revoke_resources(const MdMcpCaller *caller)
+{
+    MdMcpContext *ctx = caller->context;
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->mu);
+    revoke_resources(caller);
+    pthread_cond_broadcast(&ctx->cv);
+    pthread_mutex_unlock(&ctx->mu);
+}
+
 void md_mcp_caller_disconnect(const MdMcpCaller *caller)
 {
     MdMcpContext *ctx = caller->context;
@@ -327,6 +407,7 @@ void md_mcp_caller_disconnect(const MdMcpCaller *caller)
     for (size_t i = 0; i < TABLE_LIMIT; ++i)
         if (ctx->ops[i].serial && same_owner(caller, &ctx->ops[i].owner))
             retire(&ctx->ops[i]);
+    revoke_resources(caller);
     revoke_provider(ctx, caller, MD_FEATURE_ALL, NULL, NULL);
     pthread_cond_broadcast(&ctx->cv);
     pthread_mutex_unlock(&ctx->mu);
@@ -753,8 +834,11 @@ static char *result_json(const MdMcpOutcome *out, cJSON *meta,
         cJSON *media = cJSON_CreateObject();
         if (media) cJSON_AddItemToArray(arr, media);
         ok = media && cJSON_AddStringToObject(media, "type", type) &&
-            cJSON_AddStringToObject(media, "mimeType", mime) &&
-            cJSON_AddStringToObject(media, "data", encoded);
+            cJSON_AddStringToObject(media, "mimeType", mime);
+        if (ok && !strcmp(type, "resource_link"))
+            ok = cJSON_AddStringToObject(media, "uri", encoded) &&
+                cJSON_AddStringToObject(media, "name", "Metadesk screenshot");
+        else if (ok) ok = cJSON_AddStringToObject(media, "data", encoded);
     }
     char *json = ok ? cJSON_PrintUnformatted(result) : NULL;
     cJSON_free(text);
@@ -895,6 +979,32 @@ MdMcpBlob *md_mcp_lease_result(const MdMcpLease *lease, const char *state,
     return blob;
 }
 
+MdMcpBlob *md_mcp_lease_screenshot_link(const MdMcpLease *lease, cJSON *metadata,
+    const char *base64, size_t raw_size, uint64_t geometry)
+{
+    size_t decoded;
+    if (!geometry || !lease->one_shot || lease->owner.required_feature != MD_FEATURE_SCREENSHOT ||
+        !base64 || !raw_size || raw_size > MD_MCP_PNG_MAX ||
+        md_mcp_base64_size(base64, raw_size, &decoded) || decoded != raw_size) {
+        cJSON_Delete(metadata);
+        return NULL;
+    }
+    char uri[sizeof(MD_MCP_URI_COMPUTER_IMAGE) + 32] = MD_MCP_URI_COMPUTER_IMAGE;
+    memcpy(uri + sizeof(MD_MCP_URI_COMPUTER_IMAGE) - 1, lease->handle, sizeof(lease->handle));
+    MdMcpBlob *resource = new_blob(md_mcp_computer_image_contents(uri, base64));
+    if (!resource || resource->len > MD_MCP_REPLY_MAX - 1024) {
+        blob_release(resource);
+        cJSON_Delete(metadata);
+        return NULL;
+    }
+    MdMcpOutcome out = {.state = "ready"};
+    MdMcpBlob *link = new_blob(result_json(&out, metadata, "resource_link", "image/png", uri));
+    if (!link) { blob_release(resource); return NULL; }
+    link->linked_resource = resource;
+    link->screenshot_geometry = resource->screenshot_geometry = geometry;
+    return link;
+}
+
 bool md_mcp_reply_reserve(MdMcpReply *reply, const MdMcpCaller *caller)
 {
     MdMcpContext *ctx = caller->context;
@@ -933,6 +1043,54 @@ int md_mcp_reply_init(MdMcpReply *reply, const MdJsonRpcId *id,
     return 0;
 }
 
+int md_mcp_resource_reply(MdMcpReply *reply, const MdJsonRpcId *id,
+    const MdMcpCaller *caller, const char *handle)
+{
+    MdMcpCaller bound = *caller;
+    bound.required_caps = MD_CAP_AGENT | MD_CAP_INPUT;
+    bound.required_feature = MD_FEATURE_SCREENSHOT;
+    md_mcp_caller_refresh(&bound);
+    MdMcpOutcome out = {.code = MD_MCP_NOT_FOUND};
+    if (handle && authorized(&bound)) {
+        reply->large_build = true;
+        MdMcpContext *ctx = bound.context;
+        if (md_mcp_reply_reserve(reply, &bound)) {
+            pthread_mutex_lock(&ctx->mu);
+            while (!ctx->stopping && connected(&bound) && bound.projection == ctx->projection) {
+                int64_t now = now_ms(ctx);
+                expire(ctx, now);
+                for (size_t i = 0; i < RESOURCE_LIMIT; ++i) {
+                    const ImageResource *res = &ctx->resources[i];
+                    if (res->blob && same_owner(&bound, &res->owner) && !strcmp(res->handle, handle)) {
+                        out = (MdMcpOutcome){.blob = res->blob};
+                        atomic_fetch_add(&out.blob->refs, 1);
+                        break;
+                    }
+                }
+                if (out.blob) break;
+                /* A POST may race the transport's write acknowledgement.
+                 * Wait only for this owner's matching, completed link. */
+                int64_t deadline = 0;
+                for (size_t i = 0; i < TABLE_LIMIT; ++i) {
+                    const MdMcpLease *op = &ctx->ops[i];
+                    if (op->serial && !op->retired && !op->resource_revoked && op->result &&
+                        op->result->linked_resource && same_owner(&bound, &op->owner) &&
+                        !strcmp(op->handle, handle)) { deadline = op->expires; break; }
+                }
+                if (deadline <= now) break;
+                if (md_cond_timedwait_until(&ctx->cv, &ctx->mu,
+                    md_monotonic_ns() + (uint64_t)(deadline - now) * 1000000u) != 0) break;
+            }
+            pthread_mutex_unlock(&ctx->mu);
+        }
+    }
+    if (md_mcp_reply_init(reply, id, out, &bound) != 0) return -1;
+    reply->resource_error = md_jsonrpc_make_error_simple(id, MD_MCP_RESOURCE_NOT_FOUND, "Resource not found");
+    if (reply->resource_error) return 0;
+    md_mcp_reply_clear(reply);
+    return -1;
+}
+
 static MdMcpCode delivery_code(const MdMcpReply *reply)
 {
     if (!reply->caller.context || (reply->outcome.code && !reply->outcome.operation))
@@ -947,7 +1105,16 @@ static MdMcpCode delivery_code(const MdMcpReply *reply)
     if (!authorized(&caller) || ctx->stopping ||
         (!reply->outcome.operation && caller.projection != ctx->projection))
         code = MD_MCP_DENIED;
-    else if (reply->outcome.operation) {
+    else if (reply->resource_error) {
+        code = MD_MCP_NOT_FOUND;
+        for (size_t i = 0; i < RESOURCE_LIMIT; ++i) {
+            const ImageResource *res = &ctx->resources[i];
+            if (res->blob && res->blob == reply->outcome.blob && same_owner(&caller, &res->owner)) {
+                code = MD_MCP_OK; /* expire() already checked time and geometry */
+                break;
+            }
+        }
+    } else if (reply->outcome.operation) {
         code = MD_MCP_NOT_FOUND;
         for (size_t i = 0; i < TABLE_LIMIT; ++i)
             if (!ctx->ops[i].retired && ctx->ops[i].serial == reply->outcome.operation) {
@@ -955,6 +1122,7 @@ static MdMcpCode delivery_code(const MdMcpReply *reply)
                 MdMcpCode fence = blob_fence(ctx, reply->outcome.blob);
                 if (fence) { code = fence; break; }
                 if (reply->outcome.blob && op->result != reply->outcome.blob) break;
+                if (op->resource_revoked && op->result && op->result->linked_resource) break;
                 code = op->error == reply->outcome.code ? MD_MCP_OK : op->error;
                 if (op->closed && (!reply->outcome.state || strcmp(reply->outcome.state, "closed")))
                     code = MD_MCP_CANCELLED;
@@ -1010,6 +1178,7 @@ char *md_mcp_reply_render(MdMcpReply *reply, bool *guarded)
         }
         free(body);
     }
+    if (reply->resource_error) return strdup(reply->resource_error);
     MdMcpOutcome out = { .code = code ? code : MD_MCP_TOO_LARGE };
     char *result = result_json(&out, NULL, NULL, NULL, NULL);
     body = result ? join_reply(reply->prefix, result, strlen(result)) : NULL;
@@ -1028,17 +1197,21 @@ void md_mcp_blob_on_delivery(MdMcpBlob *blob, void *payload,
 
 void md_mcp_reply_delivered(const MdMcpReply *reply)
 {
-    if (!reply || !reply->outcome.blob || !reply->outcome.blob->delivered) return;
+    if (!reply || !reply->outcome.blob ||
+        (!reply->outcome.blob->delivered && !reply->outcome.blob->linked_resource)) return;
     MdMcpCaller caller = reply->caller;
     caller.features = caller_authority(&caller);
     MdMcpContext *ctx = caller.context;
     pthread_mutex_lock(&ctx->mu);
+    expire(ctx, now_ms(ctx));
     if (authorized(&caller) && !ctx->stopping && !blob_fence(ctx, reply->outcome.blob)) {
         for (size_t i = 0; i < TABLE_LIMIT; i++) {
             MdMcpLease *op = &ctx->ops[i];
             if (op->serial == reply->outcome.operation && !op->retired &&
-                op->result == reply->outcome.blob && !op->error) {
-                op->result->delivered(op->result->delivery_data, &caller);
+                op->result == reply->outcome.blob && !op->error &&
+                !(op->resource_revoked && op->result->linked_resource)) {
+                publish_resource(ctx, op, now_ms(ctx));
+                if (op->result->delivered) op->result->delivered(op->result->delivery_data, &caller);
                 break;
             }
         }
@@ -1057,9 +1230,11 @@ void md_mcp_reply_clear(MdMcpReply *reply)
         }
         ctx->dispatch[reply->dispatch_slot - 1] = (MdMcpCaller){0};
         if (reply->large_build) --ctx->builds;
+        pthread_cond_broadcast(&ctx->cv);
         pthread_mutex_unlock(&ctx->mu);
     }
     free(reply->prefix);
+    free(reply->resource_error);
     blob_release(reply->outcome.blob);
     if (reply->outcome.free_payload) reply->outcome.free_payload(reply->outcome.payload);
     *reply = (MdMcpReply){0};

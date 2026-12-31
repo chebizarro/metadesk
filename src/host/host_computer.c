@@ -871,7 +871,9 @@ result:
             pthread_mutex_unlock(&c->mu);
         }
     }
-    if (ok) blob = md_mcp_lease_result(lease, "ready", code, meta,
+    if (ok && !code && encoded && a->resource_link)
+        blob = md_mcp_lease_screenshot_link(lease, meta, encoded, image.png_size, image.generation);
+    else if (ok) blob = md_mcp_lease_result(lease, "ready", code, meta,
         !code && encoded ? "image/png" : NULL, encoded, image.png_size);
     else cJSON_Delete(meta);
     if (blob && !code && encoded) md_mcp_blob_screenshot_fence(blob, image.generation);
@@ -899,7 +901,7 @@ static MdMcpBlob *recover_release(const MdMcpLease *lease, void *data)
 MdMcpOutcome host_computer_call(HostComputer *c, const MdMcpCaller *caller, const MdComputerArgs *args,
     MdA11ySnapshot *snapshot)
 {
-    if (!c || !md_input_is_ready(c->input) || args->resource_link ||
+    if (!c || !md_input_is_ready(c->input) ||
         ((args->action == MD_COMPUTER_LEFT_MOUSE_DOWN || args->action == MD_COMPUTER_HOLD_KEY) &&
          caller->provenance != MD_MCP_STDIO))
         return (MdMcpOutcome){.code = MD_MCP_UNAVAILABLE};
