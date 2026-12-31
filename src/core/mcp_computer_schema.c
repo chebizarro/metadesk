@@ -176,7 +176,9 @@ static cJSON *field_schema(Field f, bool normalized)
             if (!choices) break;
             for (size_t i = 0; d->choices[i]; i++)
                 if (!put(choices, NULL, cJSON_CreateString(d->choices[i]))) goto fail;
-            if (f != DELIVERY || cJSON_AddStringToObject(s, "default", deliveries[0])) return s;
+            if (f != DELIVERY || (cJSON_AddStringToObject(s, "default", deliveries[0]) &&
+                cJSON_AddStringToObject(s, "description",
+                    "Inline PNG, or a short-lived caller-bound link read with MCP resources/read."))) return s;
         }
         break;
     }

@@ -6,13 +6,20 @@ const {cases, replies} = JSON.parse(readFileSync(new URL("./contracts.json", imp
 for (const c of cases) {
     const requests: unknown[] = [];
     const advice: unknown[] = [];
+    const reads: string[] = [];
     const call = (name: string, args: unknown) => {
         assert.equal(name, "metadesk_computer", c.name);
         const index = requests.push(structuredClone(args)) - 1;
         assert.ok(index < c.replies.length, c.name);
         return replies[c.replies[index]];
     };
-    const settings = {...("transport" in c ? {transport: c.transport} : {}), ...("approve" in c ? {approve: (request: unknown) => {
+    const settings = {...("transport" in c ? {transport: c.transport} : {}),
+        ...("image_delivery" in c ? {imageDelivery: c.image_delivery} : {}),
+        ...("resource_reply" in c ? {readResource: async (uri: string) => {
+            reads.push(uri);
+            if (c.resource_reply === "throw") throw new Error("MCP read failed");
+            return replies[c.resource_reply];
+        }} : {}), ...("approve" in c ? {approve: (request: unknown) => {
         advice.push(request);
         return c.approve;
     }} : {})};
@@ -21,7 +28,7 @@ for (const c of cases) {
     const run = async () => {
         switch (c.vendor) {
             case "observe": {
-                const view = await observe(call);
+                const view = await observe(call, settings);
                 return [view, view.observation] as const;
             }
             case "anthropic": return anthropic(call, c.input, shot, settings);
@@ -39,6 +46,7 @@ for (const c of cases) {
         assert.equal(observed?.screenshot_id ?? null, c.observation, c.name);
     }
     assert.deepEqual(requests, c.requests, c.name);
+    assert.deepEqual(reads, c.reads ?? [], c.name);
     assert.equal(advice.length, c.prompts ?? 0, c.name);
 }
 console.log(`TypeScript: ${cases.length} fixture cases passed`);

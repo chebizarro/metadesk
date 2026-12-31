@@ -150,6 +150,21 @@ static int desktop_grace_wait(MdMcpHttp *h, int wait_ms)
 static void sse_remove_locked(MdMcpHttp *h, int i)
 {
     SseClient *client = &h->sse_clients[i];
+    if (client->ready && client->live_auth) {
+        bool another = false;
+        for (int j = 0; j < h->sse_count; ++j) {
+            const SseClient *peer = &h->sse_clients[j];
+            if (j != i && peer->ready && peer->live_auth &&
+                !strcmp(peer->pubkey, client->pubkey)) { another = true; break; }
+        }
+        if (!another) {
+            MdMcpCaller caller = {.context = md_mcp_server_context(h->mcp_server),
+                .provenance = MD_MCP_LIVE_NIP98};
+            memcpy(caller.pubkey, client->pubkey, sizeof(caller.pubkey));
+            md_mcp_caller_revoke_resources(&caller);
+            MD_LOG_I("live MCP notification principal disconnected");
+        }
+    }
     md_socket_shutdown(client->fd, SHUT_RDWR);
     *client = h->sse_clients[--h->sse_count];
 }

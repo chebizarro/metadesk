@@ -1,6 +1,6 @@
 /** Translate completed vendor calls on a single authenticated MCP session. */
-import {AdapterError, object, parseObserveResult, parseResult} from "./result.ts";
-import type {HybridObservation, JsonObject, Observation} from "./result.ts";
+import {AdapterError, object, observeResult, parseObserveResult, parseResult, resolveResult} from "./result.ts";
+import type {HybridObservation, JsonObject, Observation, ReadResource} from "./result.ts";
 export {AdapterError, parseObserveResult, parseResult};
 export type {HybridObservation, Observation};
 
@@ -11,6 +11,8 @@ type Settings = {
     maxLongEdge?: number;
     pixelsPerDetent?: number;
     transport?: "stdio" | "http";
+    imageDelivery?: "inline" | "resource_link";
+    readResource?: ReadResource;
 };
 type Shot = Observation | undefined;
 
@@ -221,13 +223,21 @@ function geminiCommands(name: string, a: JsonObject, shot: Shot, ratio: number):
     }
 }
 
-async function capture(call: Call, commands: Command[], shot: Shot, finalImage: boolean, maxLongEdge: number) {
+function delivery({imageDelivery = "inline", readResource}: Settings) {
+    if (imageDelivery !== "inline" && imageDelivery !== "resource_link")
+        throw new AdapterError("Unsupported image delivery");
+    if (imageDelivery === "resource_link" && typeof readResource !== "function")
+        throw new AdapterError("Image resource link requires MCP resources/read");
+    return imageDelivery;
+}
+
+async function capture(call: Call, commands: Command[], shot: Shot, finalImage: boolean, maxLongEdge: number, settings: Settings) {
     let result: ReturnType<typeof parseResult> = {metadata: {}};
     for (const [i, cmd] of commands.entries()) {
         const image = ["screenshot", "zoom"].includes(cmd.action) || (finalImage && i === commands.length - 1);
         if (!["screenshot", "zoom", "cursor_position"].includes(cmd.action)) cmd.screenshot_after = image;
-        if (image) Object.assign(cmd, {max_long_edge: maxLongEdge, image_delivery: "inline"});
-        result = parseResult(await call("metadesk_computer", cmd), image, cmd.action !== "zoom");
+        if (image) Object.assign(cmd, {max_long_edge: maxLongEdge, image_delivery: delivery(settings)});
+        result = await resolveResult(await call("metadesk_computer", cmd), image, cmd.action !== "zoom", settings.readResource);
         if (result.observation && cmd.action !== "zoom") shot = result.observation;
     }
     return {...result, observation: shot};
@@ -240,6 +250,7 @@ async function approve(callback: Settings["approve"], request: JsonObject) {
 
 export async function anthropic(call: Call, blocks: unknown[], observation?: Observation, settings: Settings = {}) {
     const edge = integer(settings.maxLongEdge ?? 1280, 320, 1568);
+    delivery(settings);
     if (settings.transport !== undefined && settings.transport !== "stdio" && settings.transport !== "http")
         throw new AdapterError("Unknown MCP transport");
     const grounded = observation;
@@ -264,7 +275,7 @@ export async function anthropic(call: Call, blocks: unknown[], observation?: Obs
                 throw new AdapterError("Screenshot precedes a grounded action in the same batch");
             if (settings.approve) await approve(settings.approve, block);
             const r = await capture(call, commands, observation,
-                !ga && action !== "cursor_position" && i === blocks.length - 1, edge);
+                !ga && action !== "cursor_position" && i === blocks.length - 1, edge, settings);
             observation = r.observation;
             result.content = r.data ? [{type: "image", source: {type: "base64", media_type: "image/png", data: r.data}}] :
                 action === "cursor_position" ? JSON.stringify(point(r.metadata.coordinate, observation)) : "OK";
@@ -281,6 +292,7 @@ export async function anthropic(call: Call, blocks: unknown[], observation?: Obs
 
 export async function openai(call: Call, value: unknown, observation?: Observation, settings: Settings = {}) {
     const edge = integer(settings.maxLongEdge ?? 1280, 320, 1568);
+    delivery(settings);
     const item = object(structuredClone(value));
     if (item.type !== "computer_call" || ("status" in item && item.status !== "completed"))
         throw new AdapterError("Expected a completed OpenAI computer_call");
@@ -303,7 +315,7 @@ export async function openai(call: Call, value: unknown, observation?: Observati
         ids.add(id);
     }
     if (checks.length) await approve(settings.approve, item);
-    const r = await capture(call, commands, observation, true, edge);
+    const r = await capture(call, commands, observation, true, edge, settings);
     return [{type: "computer_call_output", call_id,
         output: {type: "computer_screenshot", image_url: "data:image/png;base64," + r.data},
         ...(checks.length ? {acknowledged_safety_checks: structuredClone(checks)} : {})}, r.observation] as const;
@@ -312,6 +324,7 @@ export async function openai(call: Call, value: unknown, observation?: Observati
 export async function gemini(call: Call, value: unknown, observation: Shot,
     settings: Settings & {currentUrl: () => string | Promise<string>}) {
     const edge = integer(settings.maxLongEdge ?? 1280, 320, 1568);
+    delivery(settings);
     if (typeof settings.currentUrl !== "function") throw new AdapterError("Gemini requires a current URL provider");
     const item = object(value);
     const name = string(item.name);
@@ -323,7 +336,7 @@ export async function gemini(call: Call, value: unknown, observation: Shot,
         throw new AdapterError("Gemini blocked this action or returned an unknown safety decision");
     const commands = geminiCommands(name, args, observation, settings.pixelsPerDetent ?? 100);
     if (decision === "require_confirmation") await approve(settings.approve, item);
-    const r = await capture(call, commands, observation, true, edge);
+    const r = await capture(call, commands, observation, true, edge, settings);
     return [{functionResponse: {
         name, ...(id ? {id} : {}),
         response: {url: string(await settings.currentUrl(), 8192),
@@ -334,8 +347,8 @@ export async function gemini(call: Call, value: unknown, observation: Shot,
 
 
 /** Optional MCP observation. Labels are untrusted; vendor input stays pixel-based. */
-export async function observe(call: Call, {maxLongEdge = 1280} = {}): Promise<HybridObservation> {
-    return parseObserveResult(await call("metadesk_computer", {
-        action: "observe", max_long_edge: integer(maxLongEdge, 320, 1568), image_delivery: "inline",
-    }));
+export async function observe(call: Call, settings: Settings = {}): Promise<HybridObservation> {
+    const args = {action: "observe", max_long_edge: integer(settings.maxLongEdge ?? 1280, 320, 1568),
+        image_delivery: delivery(settings)};
+    return observeResult(await resolveResult(await call("metadesk_computer", args), true, true, settings.readResource));
 }

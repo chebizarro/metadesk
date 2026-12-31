@@ -20,6 +20,8 @@ extern "C" {
 /* Canonical resource URIs */
 #define MD_MCP_URI_UI_TREE     "metadesk://ui-tree"
 #define MD_MCP_URI_SESSION_INFO "metadesk://session-info"
+#define MD_MCP_URI_COMPUTER_IMAGE "metadesk://computer-image/"
+#define MD_MCP_RESOURCE_NOT_FOUND (-32002)
 
 typedef struct MdMcpNotifyCoalescer MdMcpNotifyCoalescer;
 
@@ -32,6 +34,11 @@ typedef struct {
     MdMcpNotifyCoalescer *notifier; /* optional; NULL = synchronous hints */
     MdTreeFormat  tree_format; /* negotiated tree format              */
 } MdMcpResourceCtx;
+
+/* Private link-only resources are intentionally not listed or subscribed. */
+int md_mcp_read_computer_image(MdMcpReply *reply, const MdJsonRpcId *id,
+    const MdMcpCaller *caller, const char *uri);
+char *md_mcp_computer_image_contents(const char *uri, const char *base64);
 
 /* Register all metadesk resources with the MCP server.
  * The res_ctx must remain valid for the lifetime of the server.
