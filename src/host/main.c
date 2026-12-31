@@ -378,6 +378,9 @@ static void host_pty_revoke_binding(HostCtx *ctx) {
 }
 #endif
 
+/* Idle credit for fragment-stream video pacing: about one frame at 60 fps. */
+#define HOST_VIDEO_PACE_BURST_NS UINT64_C(20000000)
+
 static void *host_write_packets(void *arg) {
     HostCtx *ctx = arg;
     HostWriter *w = &ctx->writer;
@@ -583,8 +586,17 @@ static void *host_write_packets(void *arg) {
             goto done_unlocked;
         }
         if (video_rate) {
+            /* Schedule from the previous deadline, not from when this write
+             * returned: counting the write's own blocking time as well paced
+             * video below its target (busy stream fell to ~47 fps, md-1ujr.33).
+             * Pacing stays at 1x the target, which keeps video from bloating a
+             * bottleneck queue ahead of audio (md-alwg); idle time banks at
+             * most HOST_VIDEO_PACE_BURST_NS so larger frames still pass. */
             uint64_t bytes = fragment_bytes ? fragment_bytes + MD_VIDEO_CHUNK_PREFIX : pkt.len;
-            next_video_ns = md_monotonic_ns() + bytes * UINT64_C(8000000000) / video_rate;
+            uint64_t sent_ns = md_monotonic_ns();
+            uint64_t floor_ns = sent_ns > HOST_VIDEO_PACE_BURST_NS ? sent_ns - HOST_VIDEO_PACE_BURST_NS : 0;
+            next_video_ns = (next_video_ns > floor_ns ? next_video_ns : floor_ns) +
+                bytes * UINT64_C(8000000000) / video_rate;
         }
         if (fragment_bytes && !more_video) MD_PERF_END(video_send, video_send_started);
         pthread_mutex_lock(&ctx->client_mu);
