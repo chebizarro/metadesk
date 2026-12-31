@@ -102,7 +102,9 @@ def main():
         for part in ('home', 'config', 'r'):
             (root / part).mkdir(mode=0o700)
         env.update(HOME=str(root / 'home'), XDG_CONFIG_HOME=str(root / 'config'),
-                   XDG_RUNTIME_DIR=str(root / 'r'))
+                   XDG_RUNTIME_DIR=str(root / 'r'),
+                   # The shipped host must use the private XDG runtime instead.
+                   MD_TEST_INSTANCE_LOCK_DIR=str(root / 'nonexistent'))
         export = root / 'export'
         export.mkdir(mode=0o700)
         (export / 'fixture').write_bytes(b'abc')

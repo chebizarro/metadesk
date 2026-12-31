@@ -228,6 +228,7 @@ def main():
                k not in ('DBUS_SESSION_BUS_ADDRESS', 'DISPLAY', 'WAYLAND_DISPLAY')}
         env.update(HOME=str(home), XDG_CONFIG_HOME=str(home/'config'),
                    XDG_RUNTIME_DIR=str(runtime), XDG_SESSION_ID='md-cohost-fixture',
+                   MD_TEST_INSTANCE_LOCK_DIR=str(root),
                    XDG_STATE_HOME=str(home/'state'),
                    NOSTR_SIGNER_SOCK=str(root/'signer.sock'),
                    DBUS_SESSION_BUS_ADDRESS='unix:path='+str(root/'no-bus'))
@@ -235,8 +236,8 @@ def main():
         policy.write_text('{"v":1,"enabled":["screenshot"]}')
         policy.chmod(0o600)
 
-        def run(args, code):
-            p = subprocess.run(args, env=env, text=True, input='', capture_output=True, timeout=20)
+        def run(args, code, child_env=env):
+            p = subprocess.run(args, env=child_env, text=True, input='', capture_output=True, timeout=20)
             assert p.returncode == code, (args, p.returncode, p.stdout, p.stderr)
             return p
 
@@ -251,6 +252,17 @@ def main():
             agent.finish(0)
             assert not any('listening on' in line for line in agent.out + agent.err)
         verify_standalone_without_a11y(fixture, env, root, run)
+
+        public = root / 'public'
+        public.mkdir(mode=0o755)
+        public.chmod(0o755)
+        alias = root / 'alias'
+        alias.symlink_to(runtime, target_is_directory=True)
+        (runtime / 'nested').mkdir(mode=0o700)
+        for invalid in ('relative', public, alias, alias / 'nested'):
+            refused = run([*standalone, '--capability-policy', str(policy), '--mcp'], 1,
+                          dict(env, MD_TEST_INSTANCE_LOCK_DIR=str(invalid)))
+            assert 'cannot acquire a private capability host lock' in refused.stderr, refused.stderr
 
         relay = Relay()
         signer = PrivateUnixServer(env['NOSTR_SIGNER_SOCK'], Signer)

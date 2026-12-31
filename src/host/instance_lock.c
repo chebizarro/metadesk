@@ -117,6 +117,31 @@ static bool private_entry(int fd, bool directory) {
         (directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode) && st.st_nlink == 1);
 }
 
+#ifdef MD_TEST_INSTANCE_LOCK
+/* Walk from / so O_NOFOLLOW applies to ancestors as well as the leaf. */
+static int open_test_runtime(const char *path, int flags) {
+    if (path[0] != '/') return -1;
+    char *copy = strdup(path);
+    if (!copy) return -1;
+    int fd = open("/", flags);
+    char *save = NULL;
+    for (char *part = strtok_r(copy, "/", &save); fd >= 0 && part;
+         part = strtok_r(NULL, "/", &save)) {
+        int next = strcmp(part, ".") && strcmp(part, "..") ? openat(fd, part, flags) : -1;
+        close(fd);
+        fd = next;
+    }
+    free(copy);
+    struct stat st;
+    if (fd >= 0 && (fstat(fd, &st) != 0 || st.st_uid != geteuid() ||
+                    (st.st_mode & 07777) != 0700)) {
+        close(fd);
+        fd = -1;
+    }
+    return fd;
+}
+#endif
+
 static bool lock_acquire(HostInstanceLock *lock, bool *busy) {
     char name[128] = "host-default.lock";
 #ifdef __APPLE__
@@ -139,9 +164,18 @@ static bool lock_acquire(HostInstanceLock *lock, bool *busy) {
         snprintf(name, sizeof(name), "host-session-%s.lock", session);
     }
 #endif
-    if (!dir || dir[0] != '/') return false;
     int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
-    int parent = open(dir, flags), child = -1, fd = -1;
+    int parent, child = -1, fd = -1;
+#ifdef MD_TEST_INSTANCE_LOCK
+    const char *test_dir = getenv("MD_TEST_INSTANCE_LOCK_DIR");
+    if (test_dir)
+        parent = open_test_runtime(test_dir, flags);
+    else
+#endif
+    {
+        if (!dir || dir[0] != '/') return false;
+        parent = open(dir, flags);
+    }
     if (parent < 0 || !private_entry(parent, true)) goto done;
     if (mkdirat(parent, "metadesk", 0700) != 0 && errno != EEXIST) goto done;
     child = openat(parent, "metadesk", flags);

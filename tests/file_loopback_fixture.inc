@@ -83,12 +83,23 @@ static bool fx_same(const char *path, const void *want, size_t len) {
     return same;
 }
 
-/* POSIX pins a private lock file in dir; Windows takes the real per-session
- * instance lock, as metadesk-host does (no second host may run meanwhile). */
+#ifdef _WIN32
+static wchar_t *fx_saved_localappdata;
+#endif
+
+/* POSIX pins a private file; Windows uses the real lock under a private
+ * LOCALAPPDATA for this fixture process. */
 static void fx_lock(HostInstanceLock *lock, const char *dir) {
 #ifdef _WIN32
-    (void)dir;
-    if (!host_instance_lock(lock, true)) abort();
+    char native[MD_POLICY_PATH_MAX];
+    memcpy(native, dir, strlen(dir) + 1);
+    fx_native(native);
+    DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", NULL, 0);
+    if (len) {
+        fx_saved_localappdata = malloc(len * sizeof(wchar_t));
+        if (!fx_saved_localappdata || !GetEnvironmentVariableW(L"LOCALAPPDATA", fx_saved_localappdata, len)) abort();
+    }
+    if (!SetEnvironmentVariableA("LOCALAPPDATA", native) || !host_instance_lock(lock, true)) abort();
 #else
     char path[MD_POLICY_PATH_MAX];
     fx_join(path, dir, "instance.lock");
@@ -100,8 +111,20 @@ static void fx_lock(HostInstanceLock *lock, const char *dir) {
 
 static void fx_unlock(HostInstanceLock *lock, const char *dir) {
 #ifdef _WIN32
-    (void)dir;
     host_instance_unlock(lock);
+    if (!SetEnvironmentVariableW(L"LOCALAPPDATA", fx_saved_localappdata)) abort();
+    free(fx_saved_localappdata);
+    fx_saved_localappdata = NULL;
+    DWORD session;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) abort();
+    char path[MD_POLICY_PATH_MAX], name[64];
+    snprintf(name, sizeof(name), "metadesk/host-%lu.lock", (unsigned long)session);
+    fx_join(path, dir, name);
+    MD_CHECK(!unlink(path));
+    fx_join(path, dir, "metadesk/host-files.lock");
+    MD_CHECK(!unlink(path) || errno == ENOENT);
+    fx_join(path, dir, "metadesk");
+    MD_CHECK(!rmdir(path));
 #else
     char path[MD_POLICY_PATH_MAX];
     fx_join(path, dir, "instance.lock");

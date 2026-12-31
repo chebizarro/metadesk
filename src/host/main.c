@@ -408,6 +408,9 @@ static void host_pty_revoke_binding(HostCtx *ctx) {
 }
 #endif
 
+/* Idle credit for fragment-stream video pacing: about one frame at 60 fps. */
+#define HOST_VIDEO_PACE_BURST_NS UINT64_C(20000000)
+
 static void *host_write_packets(void *arg) {
     HostCtx *ctx = arg;
     HostWriter *w = &ctx->writer;
@@ -529,16 +532,13 @@ static void *host_write_packets(void *arg) {
         bool more_video = false;
         if (pkt.type == MD_PKT_VIDEO_FRAME && chunks) {
             video_rate = ctx->quality.bitrate;
-            /* Pacer needs room above the encoder target for bursts and wire
-             * overhead; never raise the negotiated pacing ceiling. */
-            uint32_t pace = w->video_bitrate + w->video_bitrate / 4;
-            if (pace && (!video_rate || pace < video_rate)) video_rate = pace;
+            if (w->video_bitrate && (!video_rate || w->video_bitrate < video_rate))
+                video_rate = w->video_bitrate;
             if (!video_rate) video_rate = MD_ENCODER_DEFAULT_BITRATE;
             MdStreamStats stats;
             md_stream_get_stats(client, &stats);
             /* At most 24–30 ms of target bitrate per scheduling turn and
-             * never more than two 8 KiB fragments. Pace committed video
-             * without banking credit while idle or blocked in TCP. */
+             * never more than two 8 KiB fragments. */
             video_rtt = stats.avg_rtt_ms;
             uint32_t ms = video_rtt / 2;
             if (ms < 24) ms = 24;
@@ -635,8 +635,17 @@ static void *host_write_packets(void *arg) {
             goto done_unlocked;
         }
         if (video_rate) {
+            /* Schedule from the previous deadline, not from when this write
+             * returned: counting the write's own blocking time as well paced
+             * video below its target (busy stream fell to ~47 fps, md-1ujr.33).
+             * Pacing stays at 1x the target, which keeps video from bloating a
+             * bottleneck queue ahead of audio (md-alwg); idle time banks at
+             * most HOST_VIDEO_PACE_BURST_NS so larger frames still pass. */
             uint64_t bytes = fragment_bytes ? fragment_bytes + fragments * MD_VIDEO_CHUNK_PREFIX : pkt.len;
-            next_video_ns = md_monotonic_ns() + bytes * UINT64_C(8000000000) / video_rate;
+            uint64_t sent_ns = md_monotonic_ns();
+            uint64_t floor_ns = sent_ns > HOST_VIDEO_PACE_BURST_NS ? sent_ns - HOST_VIDEO_PACE_BURST_NS : 0;
+            next_video_ns = (next_video_ns > floor_ns ? next_video_ns : floor_ns) +
+                bytes * UINT64_C(8000000000) / video_rate;
         }
         if (fragment_bytes && !more_video) MD_PERF_END(video_send, video_send_started);
         pthread_mutex_lock(&ctx->client_mu);
@@ -3406,7 +3415,7 @@ static bool host_prepare_request(HostCtx *ctx, MdNostr *nostr, bool no_input) {
         MdFipsPeerReadiness ready;
         MdFipsPeerReadinessState state = md_fips_control_wait_peer_ready(
             route->control_socket, route->peer, route->timeout_ms,
-            MD_FIPS_CONTROL_DEFAULT_PEER_POLL_MS, &ready);
+            0, &ready);
         route_ready = state == MD_FIPS_PEER_READY;
         if (route_ready)
             printf("host: FIPS peer ready: %s\n", ready.detail);
@@ -3574,6 +3583,30 @@ static void host_stop_services(HostCtx *ctx, HostServices *services, MdMcpBridge
     host_services_stop(services);
     if (worker_started) pthread_join(worker, NULL);
     host_capture_owner_stop(services->capture);
+}
+
+static void host_wait_rendezvous(HostCtx *ctx, MdFipsEmbed *node, const char *config) {
+    if (!node) return;
+    MdFipsRendezvous meeting = {0};
+    char text[320];
+    MdFipsRendezvousState met = MD_FIPS_RENDEZVOUS_UNKNOWN;
+    /* The node's events end the wait. Bound each turn for stop requests. */
+    for (int turn = 0; turn < 40 && host_running(); ++turn) {
+        met = md_fips_embed_wait_rendezvous(node, 250, &meeting);
+        if (met != MD_FIPS_RENDEZVOUS_CONNECTING &&
+            (met != MD_FIPS_RENDEZVOUS_UP || meeting.advert_published)) break;
+    }
+    md_fips_rendezvous_describe(&meeting, text, sizeof(text));
+    if (met == MD_FIPS_RENDEZVOUS_FAILED && !config) {
+        fprintf(stderr, "WARNING: embedded FIPS rendezvous degraded; correct relay configuration and restart: %s\n", text);
+        ctx->route.embedded_unavailable = true;
+    } else if (md_fips_rendezvous_reachable(&meeting)) {
+        printf("host: FIPS node rendezvous: %s\n", text);
+    } else if (met == MD_FIPS_RENDEZVOUS_FAILED) {
+        fprintf(stderr, "WARNING: embedded FIPS node has no relay rendezvous (only the peers --fips-config lists): %s\n", text);
+    } else if (met == MD_FIPS_RENDEZVOUS_UP || met == MD_FIPS_RENDEZVOUS_CONNECTING) {
+        fprintf(stderr, "WARNING: embedded FIPS node cannot be found by clients yet: %s\n", text);
+    }
 }
 
 static int host_run(int argc, char **argv, HostInstanceLock *instance, int *protocol_fd) {
@@ -4426,32 +4459,6 @@ start_signaling:
         ctx.fips_embed = fips_node;
         printf("host: embedded FIPS node %s (%s)\n", ctx.fips_node,
                fips_config ? "configured by --fips-config" : "meets each session's client node over the relays");
-        /* Whether clients can find it (md-yqcl.14): said now, not left for a
-         * client's connect to time out on. The node's events end the wait. */
-        MdFipsRendezvous meeting = {0};
-        char meeting_text[320];
-        MdFipsRendezvousState met = MD_FIPS_RENDEZVOUS_UNKNOWN;
-        /* In short turns, so that a stop request is not kept waiting. */
-        for (int turn = 0; turn < 40 && host_running(); ++turn) {
-            met = md_fips_embed_wait_rendezvous(fips_node, 250, &meeting);
-            if (met != MD_FIPS_RENDEZVOUS_CONNECTING &&
-                (met != MD_FIPS_RENDEZVOUS_UP || meeting.advert_published)) break;
-        }
-        md_fips_rendezvous_describe(&meeting, meeting_text, sizeof(meeting_text));
-        if (met == MD_FIPS_RENDEZVOUS_FAILED && !fips_config) {
-            /* The built-in configuration has no other way to meet anyone. */
-            fprintf(stderr, "WARNING: embedded FIPS rendezvous degraded; correct relay configuration and restart: %s\n",
-                    meeting_text);
-            ctx.route.embedded_unavailable = true;
-        } else if (md_fips_rendezvous_reachable(&meeting)) {
-            printf("host: FIPS node rendezvous: %s\n", meeting_text);
-        } else if (met == MD_FIPS_RENDEZVOUS_FAILED) {
-            /* A file may list peers as well: those are still worth trying. */
-            fprintf(stderr, "WARNING: embedded FIPS node has no relay rendezvous (only the peers --fips-config lists): %s\n",
-                    meeting_text);
-        } else if (met == MD_FIPS_RENDEZVOUS_UP || met == MD_FIPS_RENDEZVOUS_CONNECTING) {
-            fprintf(stderr, "WARNING: embedded FIPS node cannot be found by clients yet: %s\n", meeting_text);
-        }
     }
     if (signer) {
         if (relay_count == 0) {
@@ -4497,6 +4504,10 @@ start_signaling:
             /* Wire nostr into session log for relay publishing */
             if (session_log)
                 md_session_log_set_nostr(session_log, nostr);
+
+            /* Relay connect and ACL replay progress while the node advertises.
+             * Still decide reachability before management or admission replies. */
+            host_wait_rendezvous(&ctx, fips_node, fips_config);
 
             char *host_key = NULL;
             if (md_signer_get_pubkey(signer, &host_key) == 0)
@@ -4641,16 +4652,8 @@ start_listener:
                display_width, display_height);
     }
 
-    /* Initialize accessibility tree walker (persistent) */
-    a11y = md_a11y_create();
-    if (!md_a11y_is_connected(a11y)) {
-        fprintf(stderr, "WARNING: accessibility tree unavailable at startup\n");
-        md_a11y_destroy(a11y);
-        a11y = NULL;
-    } else {
-        printf("host: accessibility tree connected\n");
-    }
-
+    /* Open the accessibility backend only after a bound session has the
+     * agent grant. The agent can handle input separately in the meantime. */
     /* Initialize agent action handler (persistent) */
     MdAgentConfig agent_cfg = {
         .a11y        = a11y,
@@ -4856,7 +4859,7 @@ start_listener:
         if (current_caps & MD_CAP_AGENT) {
             desktop = host_desktop_access(&ctx, true);
             if (!md_a11y_is_connected(a11y) && host_policy_permit(&ctx, MD_CAP_AGENT)) {
-                /* The bus may not have been ready at host startup. */
+                /* First granted session, or retry a disconnected backend. */
                 md_agent_destroy(agent);
                 md_a11y_destroy(a11y);
                 a11y = md_a11y_create();

@@ -75,13 +75,13 @@ def run(binding, viewer, crypto, *, case=None):
         (root / ".config").mkdir(mode=0o700, exist_ok=True)
         env = env_for(str(root))
         if sys.platform != "darwin":
-            # The capability host's instance lock lives in a private runtime dir.
+            # Keep other Linux runtime files private as well.
             (root / "run").mkdir(mode=0o700)
             env["XDG_RUNTIME_DIR"] = str(root / "run")
         # Keep the correctness guard independent of benchmark controls.
         for key in ("MD_PERF_REPORT", "MD_STREAM_FIXTURE_SIZE", "MD_STREAM_FIXTURE_STATIC"):
             env.pop(key, None)
-        host_env = dict(env)
+        host_env = dict(env, MD_TEST_INSTANCE_LOCK_DIR=str(root))
         if case:
             size, static = case
             host_env.update(MD_STREAM_FIXTURE_SIZE=size, MD_PERF_REPORT=str(root / "host.json"))
