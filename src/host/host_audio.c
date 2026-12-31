@@ -63,18 +63,20 @@ struct HostAudio {
     bool native_wanted;
 #endif
     pthread_cond_t cv, record_cv;
-    pthread_t worker;
-    struct Worker *scratch;
+    pthread_t worker, recorder;
+    struct Worker *scratch, *record_scratch;
     bool revoked, stopping, joined;
     unsigned head, count;
     SourceBlock ring[RING_SLOTS];
+    unsigned record_head, record_count;
+    SourceBlock record_ring[RING_SLOTS];
     Live live;
     Record record;
     HostAudioResult result;
     HostAudioClip clip;
 #ifdef MD_AUDIO_TEST
     unsigned record_starts;
-    bool working;
+    bool working, recording;
 #endif
 };
 
@@ -193,6 +195,8 @@ static bool usable(const HostAudio *a);
 static void changed(HostAudio *a) {
     if (!a->live.id && (!a->record.id || a->result != HOST_AUDIO_PENDING))
         a->head = a->count = 0;
+    if (!a->record.id || a->result != HOST_AUDIO_PENDING)
+        a->record_head = a->record_count = 0;
 #ifdef __APPLE__
     bool wanted = usable(a) && demand(a);
     if (wanted != a->native_wanted) {
@@ -327,7 +331,6 @@ static void *worker_main(void *arg) {
         MdMcpContext *revoke = a->revoked ? a->mcp : NULL;
         if (revoke) a->mcp = NULL;
         Live live = a->live;
-        Record rec = a->result == HOST_AUDIO_PENDING ? a->record : (Record){0};
         bool have_source = a->count != 0;
         if (have_source) {
             SourceBlock *src = &a->ring[a->head];
@@ -342,7 +345,60 @@ static void *worker_main(void *arg) {
         pthread_mutex_unlock(&a->mu);
         if (report_loss) report_source_lost(a);
         if (revoke) md_mcp_context_invalidate(revoke, MD_FEATURE_AUDIO_RECORD);
-        worker_reset(w, live.id, rec.id);
+        worker_reset(w, live.id, 0);
+        if (have_source && live.id) live_block(a, w, &live);
+
+        pthread_mutex_lock(&a->mu);
+        if (have_source && (demand(a) & MD_FEATURE_AUDIO_RECORD) &&
+            w->source.seq >= a->record.first) {
+            if (a->record_count == RING_SLOTS) {
+                a->result = HOST_AUDIO_INTERRUPTED;
+                changed(a);
+            } else {
+                unsigned tail = (a->record_head + a->record_count) % RING_SLOTS;
+                size_t used = w->source.frames * w->source.format.channels *
+                              sample_bytes(&w->source.format);
+                memcpy(&a->record_ring[tail], &w->source, offsetof(SourceBlock, bytes) + used);
+                ++a->record_count;
+                pthread_cond_broadcast(&a->record_cv);
+            }
+        }
+#ifdef MD_AUDIO_TEST
+        a->working = false;
+        pthread_cond_broadcast(&a->cv);
+#endif
+    }
+    pthread_mutex_unlock(&a->mu);
+    worker_reset(w, 0, 0);
+    return NULL;
+}
+
+/* Recording may allocate, encode or stall without blocking capture or live.
+ * Overflow fails only the recording; no consumer waits for queue space. */
+static void *recorder_main(void *arg) {
+    HostAudio *a = arg;
+    Worker *w = a->record_scratch;
+    uint64_t seen = 0;
+    pthread_mutex_lock(&a->mu);
+    while (!a->stopping) {
+        while (!a->stopping && !a->record_count && seen == a->revision)
+            pthread_cond_wait(&a->record_cv, &a->mu);
+        if (a->stopping) break;
+        seen = a->revision;
+        Record rec = a->result == HOST_AUDIO_PENDING ? a->record : (Record){0};
+        bool have_source = a->record_count != 0;
+        if (have_source) {
+            SourceBlock *src = &a->record_ring[a->record_head];
+            size_t used = src->frames * src->format.channels * sample_bytes(&src->format);
+            memcpy(&w->source, src, offsetof(SourceBlock, bytes) + used);
+            a->record_head = (a->record_head + 1) % RING_SLOTS;
+            --a->record_count;
+        }
+#ifdef MD_AUDIO_TEST
+        a->recording = true;
+#endif
+        pthread_mutex_unlock(&a->mu);
+        worker_reset(w, 0, rec.id);
         HostAudioResult result = HOST_AUDIO_PENDING;
         const char *reason = NULL;
         if (have_source && rec.id) result = record_block(w, &rec, &reason);
@@ -364,13 +420,8 @@ static void *worker_main(void *arg) {
             }
             changed(a);
         }
-        if (have_source && live.id) {
-            pthread_mutex_unlock(&a->mu);
-            live_block(a, w, &live);
-            pthread_mutex_lock(&a->mu);
-        }
 #ifdef MD_AUDIO_TEST
-        a->working = false;
+        a->recording = false;
         pthread_cond_broadcast(&a->cv);
 #endif
     }
@@ -408,6 +459,7 @@ static void audio_stop(void *instance) {
     pthread_mutex_unlock(&a->mu);
     if (a->source_destroy) a->source_destroy(a->source_data);
     pthread_join(a->worker, NULL);
+    pthread_join(a->recorder, NULL);
     a->joined = true;
 }
 
@@ -418,6 +470,7 @@ static void audio_destroy(void *instance) {
     pthread_cond_destroy(&a->record_cv);
     pthread_cond_destroy(&a->cv);
     pthread_mutex_destroy(&a->mu);
+    free(a->record_scratch);
     free(a->scratch);
     free(a);
 }
@@ -429,10 +482,19 @@ bool host_audio_init_slot(HostServices *s) {
     if (!a) return false;
     a->services = s;
     a->scratch = calloc(1, sizeof(*a->scratch));
-    if (!a->scratch || pthread_mutex_init(&a->mu, NULL)) goto fail_alloc;
+    a->record_scratch = calloc(1, sizeof(*a->record_scratch));
+    if (!a->scratch || !a->record_scratch || pthread_mutex_init(&a->mu, NULL)) goto fail_alloc;
     if (pthread_cond_init(&a->cv, NULL)) goto fail_mutex;
     if (pthread_cond_init(&a->record_cv, NULL)) goto fail_cv;
     if (pthread_create(&a->worker, NULL, worker_main, a)) goto fail_record_cv;
+    if (pthread_create(&a->recorder, NULL, recorder_main, a)) {
+        pthread_mutex_lock(&a->mu);
+        a->stopping = true;
+        pthread_cond_signal(&a->cv);
+        pthread_mutex_unlock(&a->mu);
+        pthread_join(a->worker, NULL);
+        goto fail_record_cv;
+    }
     s->audio = (HostServiceSlot){ .instance = a, .invalidate = audio_invalidate,
                                   .stop = audio_stop, .destroy = audio_destroy };
     return true;
@@ -443,6 +505,7 @@ fail_cv:
 fail_mutex:
     pthread_mutex_destroy(&a->mu);
 fail_alloc:
+    free(a->record_scratch);
     free(a->scratch);
     free(a);
     return false;
@@ -702,7 +765,7 @@ void host_audio_test_wait_record(HostAudio *a) {
 /* Synthetic tests only: wait until all pushed input has been processed. */
 void host_audio_test_drain(HostAudio *a) {
     pthread_mutex_lock(&a->mu);
-    while (a->working || a->count) pthread_cond_wait(&a->cv, &a->mu);
+    while (a->working || a->count || a->recording || a->record_count) pthread_cond_wait(&a->cv, &a->mu);
     pthread_mutex_unlock(&a->mu);
 }
 #endif

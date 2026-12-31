@@ -397,6 +397,42 @@ static void test_live_overflow(void) {
     pthread_mutex_destroy(&s.mu);
 }
 
+static void test_record_stall_does_not_block_live(void) {
+    Fixture f = {0};
+    setup(&f);
+    Sink s = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+    uint64_t live;
+    MD_CHECK(host_audio_live_begin(f.audio, &f.viewer, LIVE, 0, sink_packet, &s, &live) == HOST_AUDIO_OK);
+    ContextGate gate;
+    context_gate_init(&gate);
+    atomic_store(&publish_gate, &gate);
+    uint64_t id = record(&f, HOST_AUDIO_WAV, 100);
+    float silence[960] = {0};
+    HostAudioPcm pcm = mono(silence, 960, f.ns);
+    for (unsigned i = 0; i < 15; ++i) {
+        MD_CHECK(push(&f, &pcm));
+        pcm.capture_ns += BLOCK_NS;
+        pthread_mutex_lock(&s.mu);
+        while (s.count <= i) pthread_cond_wait(&s.cv, &s.mu);
+        pthread_mutex_unlock(&s.mu);
+        if (i == 4) context_gate_wait(&gate, 1);
+    }
+    HostAudioClip clip = {0};
+    MD_CHECK(take(&f, id, &clip) == HOST_AUDIO_INTERRUPTED && !clip.bytes);
+    context_gate_release(&gate);
+    host_audio_test_drain(f.audio);
+    atomic_store(&publish_gate, NULL);
+    context_gate_destroy(&gate);
+    MD_CHECK(s.count == 15);
+    for (unsigned i = 0; i < s.count; ++i) {
+        MD_CHECK(!s.packets[i].discontinuity);
+        MD_CHECK(s.packets[i].capture_ns == f.ns + i * BLOCK_NS);
+    }
+    teardown(&f);
+    pthread_cond_destroy(&s.cv);
+    pthread_mutex_destroy(&s.mu);
+}
+
 static void test_record_during_live(void) {
     Fixture f = {0};
     setup(&f);
@@ -1375,6 +1411,7 @@ int main(int argc, char **argv) {
     test_ogg();
     test_live_overflow();
     test_record_during_live();
+    test_record_stall_does_not_block_live();
     test_interrupt();
     test_mcp_record();
     test_local_stop();
