@@ -3197,7 +3197,7 @@ static bool host_prepare_request(HostCtx *ctx, MdNostr *nostr, bool no_input) {
         MdFipsPeerReadiness ready;
         MdFipsPeerReadinessState state = md_fips_control_wait_peer_ready(
             route->control_socket, route->peer, route->timeout_ms,
-            MD_FIPS_CONTROL_DEFAULT_PEER_POLL_MS, &ready);
+            0, &ready);
         route_ready = state == MD_FIPS_PEER_READY;
         if (route_ready)
             printf("host: FIPS peer ready: %s\n", ready.detail);

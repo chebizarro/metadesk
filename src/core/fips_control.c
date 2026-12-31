@@ -347,11 +347,13 @@ md_fips_control_wait_peer_ready(const char *socket_override,
 
     if (total_timeout_ms == 0)
         total_timeout_ms = MD_FIPS_CONTROL_DEFAULT_TIMEOUT_MS;
-    if (poll_interval_ms == 0)
+    /* A zero interval selects the adaptive default; explicit intervals keep
+     * their fixed cadence. TODO(nostrc-r4kw7): subscribe to daemon readiness. */
+    uint32_t interval = poll_interval_ms;
+    if (interval == 0) {
+        interval = 25;
         poll_interval_ms = MD_FIPS_CONTROL_DEFAULT_PEER_POLL_MS;
-
-    /* TODO(nostrc-r4kw7): wait for the daemon's readiness event instead. */
-    uint32_t interval = poll_interval_ms < 25 ? poll_interval_ms : 25;
+    }
     uint64_t deadline = md_now_ms() + total_timeout_ms;
     MdFipsPeerReadinessState last_state = MD_FIPS_PEER_NOT_FOUND;
     MdFipsControlResult last_result = MD_FIPS_CONTROL_OK;
