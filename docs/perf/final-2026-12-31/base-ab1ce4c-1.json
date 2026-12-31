@@ -1,0 +1,1570 @@
+{
+  "cases": {
+    "1080p-motion": [
+      {
+        "host": {
+          "cpu_ns": 1034560000,
+          "stages": {
+            "acquire": {
+              "count": 989,
+              "max_ns": 19122000,
+              "p50_ns": 11534335,
+              "p95_ns": 13631487,
+              "p99_ns": 18874367
+            },
+            "audio_missing_block": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_playout_estimate": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "capture_to_present": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode_convert": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode_submit": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "encode": {
+              "count": 904,
+              "max_ns": 38356000,
+              "p50_ns": 5242879,
+              "p95_ns": 5242879,
+              "p99_ns": 5767167
+            },
+            "encode_convert": {
+              "count": 904,
+              "max_ns": 1564000,
+              "p50_ns": 393215,
+              "p95_ns": 425983,
+              "p99_ns": 786431
+            },
+            "first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "frame_interval": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "owner_copy": {
+              "count": 989,
+              "max_ns": 568000,
+              "p50_ns": 114687,
+              "p95_ns": 131071,
+              "p99_ns": 327679
+            },
+            "present": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "reconnect_first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "scale": {
+              "count": 987,
+              "max_ns": 1000,
+              "p50_ns": 0,
+              "p95_ns": 1000,
+              "p99_ns": 1000
+            },
+            "upload": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_queue": {
+              "count": 903,
+              "max_ns": 20000,
+              "p50_ns": 7167,
+              "p95_ns": 10239,
+              "p99_ns": 13311
+            },
+            "video_receive": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_send": {
+              "count": 903,
+              "max_ns": 151000,
+              "p50_ns": 40959,
+              "p95_ns": 73727,
+              "p99_ns": 98303
+            }
+          },
+          "wall_ns": 16578235000
+        },
+        "load_after": [
+          4.873046875,
+          4.35205078125,
+          4.38818359375
+        ],
+        "load_before": [
+          5.05810546875,
+          4.35498046875,
+          4.3896484375
+        ],
+        "rtt_max_ms": 5,
+        "terminal_echo_p95_ms": 2.6,
+        "viewer": {
+          "cpu_ns": 8161554000,
+          "stages": {
+            "acquire": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_missing_block": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_playout_estimate": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "capture_to_present": {
+              "count": 841,
+              "max_ns": 27584084,
+              "p50_ns": 27262975,
+              "p95_ns": 27262975,
+              "p99_ns": 27584084
+            },
+            "decode": {
+              "count": 901,
+              "max_ns": 4000,
+              "p50_ns": 0,
+              "p95_ns": 1023,
+              "p99_ns": 1023
+            },
+            "decode_convert": {
+              "count": 901,
+              "max_ns": 1410000,
+              "p50_ns": 589823,
+              "p95_ns": 655359,
+              "p99_ns": 851967
+            },
+            "decode_submit": {
+              "count": 901,
+              "max_ns": 5466000,
+              "p50_ns": 1703935,
+              "p95_ns": 2621439,
+              "p99_ns": 3670015
+            },
+            "encode": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "encode_convert": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "first_frame": {
+              "count": 1,
+              "max_ns": 1264014000,
+              "p50_ns": 1264014000,
+              "p95_ns": 1264014000,
+              "p99_ns": 1264014000
+            },
+            "frame_interval": {
+              "count": 897,
+              "max_ns": 33334000,
+              "p50_ns": 16777215,
+              "p95_ns": 16777215,
+              "p99_ns": 20971519
+            },
+            "owner_copy": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "present": {
+              "count": 898,
+              "max_ns": 12013000,
+              "p50_ns": 6291455,
+              "p95_ns": 9437183,
+              "p99_ns": 11534335
+            },
+            "reconnect_first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "scale": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "upload": {
+              "count": 901,
+              "max_ns": 712000,
+              "p50_ns": 147455,
+              "p95_ns": 163839,
+              "p99_ns": 655359
+            },
+            "video_queue": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_receive": {
+              "count": 901,
+              "max_ns": 14745000,
+              "p50_ns": 26623,
+              "p95_ns": 9437183,
+              "p99_ns": 12582911
+            },
+            "video_send": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            }
+          },
+          "wall_ns": 16295830000
+        },
+        "wire_fps": 60.0
+      }
+    ],
+    "1080p-static": [
+      {
+        "host": {
+          "cpu_ns": 952761000,
+          "stages": {
+            "acquire": {
+              "count": 990,
+              "max_ns": 18018000,
+              "p50_ns": 11534335,
+              "p95_ns": 13631487,
+              "p99_ns": 18018000
+            },
+            "audio_missing_block": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_playout_estimate": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "capture_to_present": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode_convert": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode_submit": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "encode": {
+              "count": 904,
+              "max_ns": 43669000,
+              "p50_ns": 5242879,
+              "p95_ns": 5767167,
+              "p99_ns": 5767167
+            },
+            "encode_convert": {
+              "count": 904,
+              "max_ns": 981000,
+              "p50_ns": 393215,
+              "p95_ns": 786431,
+              "p99_ns": 851967
+            },
+            "first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "frame_interval": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "owner_copy": {
+              "count": 990,
+              "max_ns": 909000,
+              "p50_ns": 122879,
+              "p95_ns": 360447,
+              "p99_ns": 393215
+            },
+            "present": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "reconnect_first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "scale": {
+              "count": 988,
+              "max_ns": 3000,
+              "p50_ns": 0,
+              "p95_ns": 1023,
+              "p99_ns": 1023
+            },
+            "upload": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_queue": {
+              "count": 904,
+              "max_ns": 44000,
+              "p50_ns": 6143,
+              "p95_ns": 10239,
+              "p99_ns": 13311
+            },
+            "video_receive": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_send": {
+              "count": 904,
+              "max_ns": 98000,
+              "p50_ns": 5119,
+              "p95_ns": 40959,
+              "p99_ns": 65535
+            }
+          },
+          "wall_ns": 16603109000
+        },
+        "load_after": [
+          4.6279296875,
+          4.35693359375,
+          4.388671875
+        ],
+        "load_before": [
+          4.83837890625,
+          4.376953125,
+          4.39599609375
+        ],
+        "rtt_max_ms": 2,
+        "terminal_echo_p95_ms": 2.9,
+        "viewer": {
+          "cpu_ns": 7573106000,
+          "stages": {
+            "acquire": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_missing_block": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_playout_estimate": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "capture_to_present": {
+              "count": 833,
+              "max_ns": 50590458,
+              "p50_ns": 37748735,
+              "p95_ns": 37748735,
+              "p99_ns": 37748735
+            },
+            "decode": {
+              "count": 901,
+              "max_ns": 3000,
+              "p50_ns": 0,
+              "p95_ns": 1023,
+              "p99_ns": 2047
+            },
+            "decode_convert": {
+              "count": 901,
+              "max_ns": 1397000,
+              "p50_ns": 589823,
+              "p95_ns": 851967,
+              "p99_ns": 917503
+            },
+            "decode_submit": {
+              "count": 901,
+              "max_ns": 4236000,
+              "p50_ns": 655359,
+              "p95_ns": 1966079,
+              "p99_ns": 2359295
+            },
+            "encode": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "encode_convert": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "first_frame": {
+              "count": 1,
+              "max_ns": 1283069000,
+              "p50_ns": 1283069000,
+              "p95_ns": 1283069000,
+              "p99_ns": 1283069000
+            },
+            "frame_interval": {
+              "count": 890,
+              "max_ns": 33337000,
+              "p50_ns": 16777215,
+              "p95_ns": 16777215,
+              "p99_ns": 33337000
+            },
+            "owner_copy": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "present": {
+              "count": 891,
+              "max_ns": 12454000,
+              "p50_ns": 7340031,
+              "p95_ns": 9437183,
+              "p99_ns": 12454000
+            },
+            "reconnect_first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "scale": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "upload": {
+              "count": 901,
+              "max_ns": 1181000,
+              "p50_ns": 147455,
+              "p95_ns": 589823,
+              "p99_ns": 655359
+            },
+            "video_queue": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_receive": {
+              "count": 901,
+              "max_ns": 8986000,
+              "p50_ns": 5119,
+              "p95_ns": 4718591,
+              "p99_ns": 6815743
+            },
+            "video_send": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            }
+          },
+          "wall_ns": 16324099000
+        },
+        "wire_fps": 60.0
+      }
+    ],
+    "1440p-motion": [
+      {
+        "host": {
+          "cpu_ns": 1581830000,
+          "stages": {
+            "acquire": {
+              "count": 991,
+              "max_ns": 19160000,
+              "p50_ns": 7864319,
+              "p95_ns": 10485759,
+              "p99_ns": 16777215
+            },
+            "audio_missing_block": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_playout_estimate": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "capture_to_present": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode_convert": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode_submit": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "encode": {
+              "count": 903,
+              "max_ns": 50513000,
+              "p50_ns": 7864319,
+              "p95_ns": 8388607,
+              "p99_ns": 8388607
+            },
+            "encode_convert": {
+              "count": 903,
+              "max_ns": 2178000,
+              "p50_ns": 786431,
+              "p95_ns": 851967,
+              "p99_ns": 1179647
+            },
+            "first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "frame_interval": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "owner_copy": {
+              "count": 991,
+              "max_ns": 1067000,
+              "p50_ns": 212991,
+              "p95_ns": 245759,
+              "p99_ns": 327679
+            },
+            "present": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "reconnect_first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "scale": {
+              "count": 989,
+              "max_ns": 1000,
+              "p50_ns": 0,
+              "p95_ns": 1000,
+              "p99_ns": 1000
+            },
+            "upload": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_queue": {
+              "count": 902,
+              "max_ns": 78000,
+              "p50_ns": 7167,
+              "p95_ns": 9215,
+              "p99_ns": 12287
+            },
+            "video_receive": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_send": {
+              "count": 902,
+              "max_ns": 100000,
+              "p50_ns": 36863,
+              "p95_ns": 53247,
+              "p99_ns": 65535
+            }
+          },
+          "wall_ns": 16611632000
+        },
+        "load_after": [
+          4.83837890625,
+          4.376953125,
+          4.39599609375
+        ],
+        "load_before": [
+          4.873046875,
+          4.35205078125,
+          4.38818359375
+        ],
+        "rtt_max_ms": 3,
+        "terminal_echo_p95_ms": 4.0,
+        "viewer": {
+          "cpu_ns": 9241097000,
+          "stages": {
+            "acquire": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_missing_block": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_playout_estimate": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "capture_to_present": {
+              "count": 841,
+              "max_ns": 28124417,
+              "p50_ns": 27262975,
+              "p95_ns": 28124417,
+              "p99_ns": 28124417
+            },
+            "decode": {
+              "count": 900,
+              "max_ns": 3000,
+              "p50_ns": 0,
+              "p95_ns": 1023,
+              "p99_ns": 1023
+            },
+            "decode_convert": {
+              "count": 900,
+              "max_ns": 2826000,
+              "p50_ns": 983039,
+              "p95_ns": 1048575,
+              "p99_ns": 1179647
+            },
+            "decode_submit": {
+              "count": 900,
+              "max_ns": 5214000,
+              "p50_ns": 2359295,
+              "p95_ns": 2883583,
+              "p99_ns": 3145727
+            },
+            "encode": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "encode_convert": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "first_frame": {
+              "count": 1,
+              "max_ns": 1304303000,
+              "p50_ns": 1304303000,
+              "p95_ns": 1304303000,
+              "p99_ns": 1304303000
+            },
+            "frame_interval": {
+              "count": 896,
+              "max_ns": 33576000,
+              "p50_ns": 16777215,
+              "p95_ns": 16777215,
+              "p99_ns": 16777215
+            },
+            "owner_copy": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "present": {
+              "count": 897,
+              "max_ns": 10720000,
+              "p50_ns": 5242879,
+              "p95_ns": 10485759,
+              "p99_ns": 10720000
+            },
+            "reconnect_first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "scale": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "upload": {
+              "count": 900,
+              "max_ns": 2879000,
+              "p50_ns": 262143,
+              "p95_ns": 294911,
+              "p99_ns": 393215
+            },
+            "video_queue": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_receive": {
+              "count": 900,
+              "max_ns": 11732000,
+              "p50_ns": 24575,
+              "p95_ns": 40959,
+              "p99_ns": 81919
+            },
+            "video_send": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            }
+          },
+          "wall_ns": 16321057000
+        },
+        "wire_fps": 60.0
+      }
+    ],
+    "720p-motion": [
+      {
+        "host": {
+          "cpu_ns": 727037000,
+          "stages": {
+            "acquire": {
+              "count": 994,
+              "max_ns": 19438000,
+              "p50_ns": 14680063,
+              "p95_ns": 16777215,
+              "p99_ns": 18874367
+            },
+            "audio_missing_block": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_playout_estimate": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "capture_to_present": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode_convert": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode_submit": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "encode": {
+              "count": 901,
+              "max_ns": 35963000,
+              "p50_ns": 2883583,
+              "p95_ns": 2883583,
+              "p99_ns": 3407871
+            },
+            "encode_convert": {
+              "count": 901,
+              "max_ns": 734000,
+              "p50_ns": 180223,
+              "p95_ns": 196607,
+              "p99_ns": 327679
+            },
+            "first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "frame_interval": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "owner_copy": {
+              "count": 994,
+              "max_ns": 262000,
+              "p50_ns": 49151,
+              "p95_ns": 61439,
+              "p99_ns": 147455
+            },
+            "present": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "reconnect_first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "scale": {
+              "count": 992,
+              "max_ns": 3000,
+              "p50_ns": 0,
+              "p95_ns": 1023,
+              "p99_ns": 1023
+            },
+            "upload": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_queue": {
+              "count": 900,
+              "max_ns": 252000,
+              "p50_ns": 7167,
+              "p95_ns": 10239,
+              "p99_ns": 15359
+            },
+            "video_receive": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_send": {
+              "count": 900,
+              "max_ns": 126000,
+              "p50_ns": 40959,
+              "p95_ns": 57343,
+              "p99_ns": 90111
+            }
+          },
+          "wall_ns": 16639828000
+        },
+        "load_after": [
+          5.05810546875,
+          4.35498046875,
+          4.3896484375
+        ],
+        "load_before": [
+          3.97412109375,
+          4.1064453125,
+          4.30517578125
+        ],
+        "rtt_max_ms": 3,
+        "terminal_echo_p95_ms": 18.5,
+        "viewer": {
+          "cpu_ns": 7941047000,
+          "stages": {
+            "acquire": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_missing_block": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_playout_estimate": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "capture_to_present": {
+              "count": 777,
+              "max_ns": 30730791,
+              "p50_ns": 29360127,
+              "p95_ns": 30730791,
+              "p99_ns": 30730791
+            },
+            "decode": {
+              "count": 900,
+              "max_ns": 2000,
+              "p50_ns": 0,
+              "p95_ns": 1023,
+              "p99_ns": 1023
+            },
+            "decode_convert": {
+              "count": 900,
+              "max_ns": 637000,
+              "p50_ns": 262143,
+              "p95_ns": 360447,
+              "p99_ns": 393215
+            },
+            "decode_submit": {
+              "count": 900,
+              "max_ns": 3322000,
+              "p50_ns": 1310719,
+              "p95_ns": 2621439,
+              "p99_ns": 2883583
+            },
+            "encode": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "encode_convert": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "first_frame": {
+              "count": 1,
+              "max_ns": 1321796000,
+              "p50_ns": 1321796000,
+              "p95_ns": 1321796000,
+              "p99_ns": 1321796000
+            },
+            "frame_interval": {
+              "count": 833,
+              "max_ns": 33338000,
+              "p50_ns": 16777215,
+              "p95_ns": 33338000,
+              "p99_ns": 33338000
+            },
+            "owner_copy": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "present": {
+              "count": 834,
+              "max_ns": 12102000,
+              "p50_ns": 6815743,
+              "p95_ns": 9437183,
+              "p99_ns": 12102000
+            },
+            "reconnect_first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "scale": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "upload": {
+              "count": 900,
+              "max_ns": 473000,
+              "p50_ns": 294911,
+              "p95_ns": 294911,
+              "p99_ns": 327679
+            },
+            "video_queue": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_receive": {
+              "count": 900,
+              "max_ns": 9589000,
+              "p50_ns": 18431,
+              "p95_ns": 7340031,
+              "p99_ns": 9437183
+            },
+            "video_send": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            }
+          },
+          "wall_ns": 16357315000
+        },
+        "wire_fps": 59.9
+      }
+    ]
+  },
+  "medians": {
+    "1080p-motion": {
+      "host.acquire.count": 989,
+      "host.acquire.max_ns": 19122000,
+      "host.acquire.p50_ns": 11534335,
+      "host.acquire.p95_ns": 13631487,
+      "host.acquire.p99_ns": 18874367,
+      "host.cpu_ms_per_frame": 1.1456921373200442,
+      "host.cpu_ns": 1034560000,
+      "host.cpu_percent": 6.240471316759595,
+      "host.encode.count": 904,
+      "host.encode.max_ns": 38356000,
+      "host.encode.p50_ns": 5242879,
+      "host.encode.p95_ns": 5242879,
+      "host.encode.p99_ns": 5767167,
+      "host.encode_convert.count": 904,
+      "host.encode_convert.max_ns": 1564000,
+      "host.encode_convert.p50_ns": 393215,
+      "host.encode_convert.p95_ns": 425983,
+      "host.encode_convert.p99_ns": 786431,
+      "host.owner_copy.count": 989,
+      "host.owner_copy.max_ns": 568000,
+      "host.owner_copy.p50_ns": 114687,
+      "host.owner_copy.p95_ns": 131071,
+      "host.owner_copy.p99_ns": 327679,
+      "host.scale.count": 987,
+      "host.scale.max_ns": 1000,
+      "host.scale.p50_ns": 0,
+      "host.scale.p95_ns": 1000,
+      "host.scale.p99_ns": 1000,
+      "host.video_queue.count": 903,
+      "host.video_queue.max_ns": 20000,
+      "host.video_queue.p50_ns": 7167,
+      "host.video_queue.p95_ns": 10239,
+      "host.video_queue.p99_ns": 13311,
+      "host.video_send.count": 903,
+      "host.video_send.max_ns": 151000,
+      "host.video_send.p50_ns": 40959,
+      "host.video_send.p95_ns": 73727,
+      "host.video_send.p99_ns": 98303,
+      "host.wall_ns": 16578235000,
+      "rtt_max_ms": 5,
+      "terminal_echo_p95_ms": 2.6,
+      "viewer.audio_missing_block.count": 0,
+      "viewer.capture_to_present.count": 841,
+      "viewer.capture_to_present.max_ns": 27584084,
+      "viewer.capture_to_present.p50_ns": 27262975,
+      "viewer.capture_to_present.p95_ns": 27262975,
+      "viewer.capture_to_present.p99_ns": 27584084,
+      "viewer.cpu_ms_per_frame": 9.088590200445434,
+      "viewer.cpu_ns": 8161554000,
+      "viewer.cpu_percent": 50.08369625849067,
+      "viewer.decode.count": 901,
+      "viewer.decode.max_ns": 4000,
+      "viewer.decode.p50_ns": 0,
+      "viewer.decode.p95_ns": 1023,
+      "viewer.decode.p99_ns": 1023,
+      "viewer.decode_convert.count": 901,
+      "viewer.decode_convert.max_ns": 1410000,
+      "viewer.decode_convert.p50_ns": 589823,
+      "viewer.decode_convert.p95_ns": 655359,
+      "viewer.decode_convert.p99_ns": 851967,
+      "viewer.decode_submit.count": 901,
+      "viewer.decode_submit.max_ns": 5466000,
+      "viewer.decode_submit.p50_ns": 1703935,
+      "viewer.decode_submit.p95_ns": 2621439,
+      "viewer.decode_submit.p99_ns": 3670015,
+      "viewer.first_frame.count": 1,
+      "viewer.first_frame.max_ns": 1264014000,
+      "viewer.first_frame.p50_ns": 1264014000,
+      "viewer.first_frame.p95_ns": 1264014000,
+      "viewer.first_frame.p99_ns": 1264014000,
+      "viewer.frame_interval.count": 897,
+      "viewer.frame_interval.max_ns": 33334000,
+      "viewer.frame_interval.p50_ns": 16777215,
+      "viewer.frame_interval.p95_ns": 16777215,
+      "viewer.frame_interval.p99_ns": 20971519,
+      "viewer.frame_jitter_ns": 0,
+      "viewer.present.count": 898,
+      "viewer.present.max_ns": 12013000,
+      "viewer.present.p50_ns": 6291455,
+      "viewer.present.p95_ns": 9437183,
+      "viewer.present.p99_ns": 11534335,
+      "viewer.upload.count": 901,
+      "viewer.upload.max_ns": 712000,
+      "viewer.upload.p50_ns": 147455,
+      "viewer.upload.p95_ns": 163839,
+      "viewer.upload.p99_ns": 655359,
+      "viewer.video_receive.count": 901,
+      "viewer.video_receive.max_ns": 14745000,
+      "viewer.video_receive.p50_ns": 26623,
+      "viewer.video_receive.p95_ns": 9437183,
+      "viewer.video_receive.p99_ns": 12582911,
+      "viewer.wall_ns": 16295830000,
+      "wire_fps": 60.0
+    },
+    "1080p-static": {
+      "host.acquire.count": 990,
+      "host.acquire.max_ns": 18018000,
+      "host.acquire.p50_ns": 11534335,
+      "host.acquire.p95_ns": 13631487,
+      "host.acquire.p99_ns": 18018000,
+      "host.cpu_ms_per_frame": 1.0539391592920355,
+      "host.cpu_ns": 952761000,
+      "host.cpu_percent": 5.7384493470469895,
+      "host.encode.count": 904,
+      "host.encode.max_ns": 43669000,
+      "host.encode.p50_ns": 5242879,
+      "host.encode.p95_ns": 5767167,
+      "host.encode.p99_ns": 5767167,
+      "host.encode_convert.count": 904,
+      "host.encode_convert.max_ns": 981000,
+      "host.encode_convert.p50_ns": 393215,
+      "host.encode_convert.p95_ns": 786431,
+      "host.encode_convert.p99_ns": 851967,
+      "host.owner_copy.count": 990,
+      "host.owner_copy.max_ns": 909000,
+      "host.owner_copy.p50_ns": 122879,
+      "host.owner_copy.p95_ns": 360447,
+      "host.owner_copy.p99_ns": 393215,
+      "host.scale.count": 988,
+      "host.scale.max_ns": 3000,
+      "host.scale.p50_ns": 0,
+      "host.scale.p95_ns": 1023,
+      "host.scale.p99_ns": 1023,
+      "host.video_queue.count": 904,
+      "host.video_queue.max_ns": 44000,
+      "host.video_queue.p50_ns": 6143,
+      "host.video_queue.p95_ns": 10239,
+      "host.video_queue.p99_ns": 13311,
+      "host.video_send.count": 904,
+      "host.video_send.max_ns": 98000,
+      "host.video_send.p50_ns": 5119,
+      "host.video_send.p95_ns": 40959,
+      "host.video_send.p99_ns": 65535,
+      "host.wall_ns": 16603109000,
+      "rtt_max_ms": 2,
+      "terminal_echo_p95_ms": 2.9,
+      "viewer.audio_missing_block.count": 0,
+      "viewer.capture_to_present.count": 833,
+      "viewer.capture_to_present.max_ns": 50590458,
+      "viewer.capture_to_present.p50_ns": 37748735,
+      "viewer.capture_to_present.p95_ns": 37748735,
+      "viewer.capture_to_present.p99_ns": 37748735,
+      "viewer.cpu_ms_per_frame": 8.499557800224466,
+      "viewer.cpu_ns": 7573106000,
+      "viewer.cpu_percent": 46.39218372787374,
+      "viewer.decode.count": 901,
+      "viewer.decode.max_ns": 3000,
+      "viewer.decode.p50_ns": 0,
+      "viewer.decode.p95_ns": 1023,
+      "viewer.decode.p99_ns": 2047,
+      "viewer.decode_convert.count": 901,
+      "viewer.decode_convert.max_ns": 1397000,
+      "viewer.decode_convert.p50_ns": 589823,
+      "viewer.decode_convert.p95_ns": 851967,
+      "viewer.decode_convert.p99_ns": 917503,
+      "viewer.decode_submit.count": 901,
+      "viewer.decode_submit.max_ns": 4236000,
+      "viewer.decode_submit.p50_ns": 655359,
+      "viewer.decode_submit.p95_ns": 1966079,
+      "viewer.decode_submit.p99_ns": 2359295,
+      "viewer.first_frame.count": 1,
+      "viewer.first_frame.max_ns": 1283069000,
+      "viewer.first_frame.p50_ns": 1283069000,
+      "viewer.first_frame.p95_ns": 1283069000,
+      "viewer.first_frame.p99_ns": 1283069000,
+      "viewer.frame_interval.count": 890,
+      "viewer.frame_interval.max_ns": 33337000,
+      "viewer.frame_interval.p50_ns": 16777215,
+      "viewer.frame_interval.p95_ns": 16777215,
+      "viewer.frame_interval.p99_ns": 33337000,
+      "viewer.frame_jitter_ns": 0,
+      "viewer.present.count": 891,
+      "viewer.present.max_ns": 12454000,
+      "viewer.present.p50_ns": 7340031,
+      "viewer.present.p95_ns": 9437183,
+      "viewer.present.p99_ns": 12454000,
+      "viewer.upload.count": 901,
+      "viewer.upload.max_ns": 1181000,
+      "viewer.upload.p50_ns": 147455,
+      "viewer.upload.p95_ns": 589823,
+      "viewer.upload.p99_ns": 655359,
+      "viewer.video_receive.count": 901,
+      "viewer.video_receive.max_ns": 8986000,
+      "viewer.video_receive.p50_ns": 5119,
+      "viewer.video_receive.p95_ns": 4718591,
+      "viewer.video_receive.p99_ns": 6815743,
+      "viewer.wall_ns": 16324099000,
+      "wire_fps": 60.0
+    },
+    "1440p-motion": {
+      "host.acquire.count": 991,
+      "host.acquire.max_ns": 19160000,
+      "host.acquire.p50_ns": 7864319,
+      "host.acquire.p95_ns": 10485759,
+      "host.acquire.p99_ns": 16777215,
+      "host.cpu_ms_per_frame": 1.7536917960088692,
+      "host.cpu_ns": 1581830000,
+      "host.cpu_percent": 9.52242380519867,
+      "host.encode.count": 903,
+      "host.encode.max_ns": 50513000,
+      "host.encode.p50_ns": 7864319,
+      "host.encode.p95_ns": 8388607,
+      "host.encode.p99_ns": 8388607,
+      "host.encode_convert.count": 903,
+      "host.encode_convert.max_ns": 2178000,
+      "host.encode_convert.p50_ns": 786431,
+      "host.encode_convert.p95_ns": 851967,
+      "host.encode_convert.p99_ns": 1179647,
+      "host.owner_copy.count": 991,
+      "host.owner_copy.max_ns": 1067000,
+      "host.owner_copy.p50_ns": 212991,
+      "host.owner_copy.p95_ns": 245759,
+      "host.owner_copy.p99_ns": 327679,
+      "host.scale.count": 989,
+      "host.scale.max_ns": 1000,
+      "host.scale.p50_ns": 0,
+      "host.scale.p95_ns": 1000,
+      "host.scale.p99_ns": 1000,
+      "host.video_queue.count": 902,
+      "host.video_queue.max_ns": 78000,
+      "host.video_queue.p50_ns": 7167,
+      "host.video_queue.p95_ns": 9215,
+      "host.video_queue.p99_ns": 12287,
+      "host.video_send.count": 902,
+      "host.video_send.max_ns": 100000,
+      "host.video_send.p50_ns": 36863,
+      "host.video_send.p95_ns": 53247,
+      "host.video_send.p99_ns": 65535,
+      "host.wall_ns": 16611632000,
+      "rtt_max_ms": 3,
+      "terminal_echo_p95_ms": 4.0,
+      "viewer.audio_missing_block.count": 0,
+      "viewer.capture_to_present.count": 841,
+      "viewer.capture_to_present.max_ns": 28124417,
+      "viewer.capture_to_present.p50_ns": 27262975,
+      "viewer.capture_to_present.p95_ns": 28124417,
+      "viewer.capture_to_present.p99_ns": 28124417,
+      "viewer.cpu_ms_per_frame": 10.302226309921961,
+      "viewer.cpu_ns": 9241097000,
+      "viewer.cpu_percent": 56.62070171067965,
+      "viewer.decode.count": 900,
+      "viewer.decode.max_ns": 3000,
+      "viewer.decode.p50_ns": 0,
+      "viewer.decode.p95_ns": 1023,
+      "viewer.decode.p99_ns": 1023,
+      "viewer.decode_convert.count": 900,
+      "viewer.decode_convert.max_ns": 2826000,
+      "viewer.decode_convert.p50_ns": 983039,
+      "viewer.decode_convert.p95_ns": 1048575,
+      "viewer.decode_convert.p99_ns": 1179647,
+      "viewer.decode_submit.count": 900,
+      "viewer.decode_submit.max_ns": 5214000,
+      "viewer.decode_submit.p50_ns": 2359295,
+      "viewer.decode_submit.p95_ns": 2883583,
+      "viewer.decode_submit.p99_ns": 3145727,
+      "viewer.first_frame.count": 1,
+      "viewer.first_frame.max_ns": 1304303000,
+      "viewer.first_frame.p50_ns": 1304303000,
+      "viewer.first_frame.p95_ns": 1304303000,
+      "viewer.first_frame.p99_ns": 1304303000,
+      "viewer.frame_interval.count": 896,
+      "viewer.frame_interval.max_ns": 33576000,
+      "viewer.frame_interval.p50_ns": 16777215,
+      "viewer.frame_interval.p95_ns": 16777215,
+      "viewer.frame_interval.p99_ns": 16777215,
+      "viewer.frame_jitter_ns": 0,
+      "viewer.present.count": 897,
+      "viewer.present.max_ns": 10720000,
+      "viewer.present.p50_ns": 5242879,
+      "viewer.present.p95_ns": 10485759,
+      "viewer.present.p99_ns": 10720000,
+      "viewer.upload.count": 900,
+      "viewer.upload.max_ns": 2879000,
+      "viewer.upload.p50_ns": 262143,
+      "viewer.upload.p95_ns": 294911,
+      "viewer.upload.p99_ns": 393215,
+      "viewer.video_receive.count": 900,
+      "viewer.video_receive.max_ns": 11732000,
+      "viewer.video_receive.p50_ns": 24575,
+      "viewer.video_receive.p95_ns": 40959,
+      "viewer.video_receive.p99_ns": 81919,
+      "viewer.wall_ns": 16321057000,
+      "wire_fps": 60.0
+    },
+    "720p-motion": {
+      "host.acquire.count": 994,
+      "host.acquire.max_ns": 19438000,
+      "host.acquire.p50_ns": 14680063,
+      "host.acquire.p95_ns": 16777215,
+      "host.acquire.p99_ns": 18874367,
+      "host.cpu_ms_per_frame": 0.8078188888888889,
+      "host.cpu_ns": 727037000,
+      "host.cpu_percent": 4.369257903386982,
+      "host.encode.count": 901,
+      "host.encode.max_ns": 35963000,
+      "host.encode.p50_ns": 2883583,
+      "host.encode.p95_ns": 2883583,
+      "host.encode.p99_ns": 3407871,
+      "host.encode_convert.count": 901,
+      "host.encode_convert.max_ns": 734000,
+      "host.encode_convert.p50_ns": 180223,
+      "host.encode_convert.p95_ns": 196607,
+      "host.encode_convert.p99_ns": 327679,
+      "host.owner_copy.count": 994,
+      "host.owner_copy.max_ns": 262000,
+      "host.owner_copy.p50_ns": 49151,
+      "host.owner_copy.p95_ns": 61439,
+      "host.owner_copy.p99_ns": 147455,
+      "host.scale.count": 992,
+      "host.scale.max_ns": 3000,
+      "host.scale.p50_ns": 0,
+      "host.scale.p95_ns": 1023,
+      "host.scale.p99_ns": 1023,
+      "host.video_queue.count": 900,
+      "host.video_queue.max_ns": 252000,
+      "host.video_queue.p50_ns": 7167,
+      "host.video_queue.p95_ns": 10239,
+      "host.video_queue.p99_ns": 15359,
+      "host.video_send.count": 900,
+      "host.video_send.max_ns": 126000,
+      "host.video_send.p50_ns": 40959,
+      "host.video_send.p95_ns": 57343,
+      "host.video_send.p99_ns": 90111,
+      "host.wall_ns": 16639828000,
+      "rtt_max_ms": 3,
+      "terminal_echo_p95_ms": 18.5,
+      "viewer.audio_missing_block.count": 0,
+      "viewer.capture_to_present.count": 777,
+      "viewer.capture_to_present.max_ns": 30730791,
+      "viewer.capture_to_present.p50_ns": 29360127,
+      "viewer.capture_to_present.p95_ns": 30730791,
+      "viewer.capture_to_present.p99_ns": 30730791,
+      "viewer.cpu_ms_per_frame": 9.521639088729016,
+      "viewer.cpu_ns": 7941047000,
+      "viewer.cpu_percent": 48.54737467610057,
+      "viewer.decode.count": 900,
+      "viewer.decode.max_ns": 2000,
+      "viewer.decode.p50_ns": 0,
+      "viewer.decode.p95_ns": 1023,
+      "viewer.decode.p99_ns": 1023,
+      "viewer.decode_convert.count": 900,
+      "viewer.decode_convert.max_ns": 637000,
+      "viewer.decode_convert.p50_ns": 262143,
+      "viewer.decode_convert.p95_ns": 360447,
+      "viewer.decode_convert.p99_ns": 393215,
+      "viewer.decode_submit.count": 900,
+      "viewer.decode_submit.max_ns": 3322000,
+      "viewer.decode_submit.p50_ns": 1310719,
+      "viewer.decode_submit.p95_ns": 2621439,
+      "viewer.decode_submit.p99_ns": 2883583,
+      "viewer.first_frame.count": 1,
+      "viewer.first_frame.max_ns": 1321796000,
+      "viewer.first_frame.p50_ns": 1321796000,
+      "viewer.first_frame.p95_ns": 1321796000,
+      "viewer.first_frame.p99_ns": 1321796000,
+      "viewer.frame_interval.count": 833,
+      "viewer.frame_interval.max_ns": 33338000,
+      "viewer.frame_interval.p50_ns": 16777215,
+      "viewer.frame_interval.p95_ns": 33338000,
+      "viewer.frame_interval.p99_ns": 33338000,
+      "viewer.frame_jitter_ns": 16560785,
+      "viewer.present.count": 834,
+      "viewer.present.max_ns": 12102000,
+      "viewer.present.p50_ns": 6815743,
+      "viewer.present.p95_ns": 9437183,
+      "viewer.present.p99_ns": 12102000,
+      "viewer.upload.count": 900,
+      "viewer.upload.max_ns": 473000,
+      "viewer.upload.p50_ns": 294911,
+      "viewer.upload.p95_ns": 294911,
+      "viewer.upload.p99_ns": 327679,
+      "viewer.video_receive.count": 900,
+      "viewer.video_receive.max_ns": 9589000,
+      "viewer.video_receive.p50_ns": 18431,
+      "viewer.video_receive.p95_ns": 7340031,
+      "viewer.video_receive.p99_ns": 9437183,
+      "viewer.wall_ns": 16357315000,
+      "wire_fps": 59.9
+    }
+  },
+  "platform": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+  "processor": "arm64",
+  "uptime_after": "3:54  up 12 days, 17:44, 19 users, load averages: 4.63 4.36 4.39",
+  "uptime_before": "3:53  up 12 days, 17:42, 19 users, load averages: 3.97 4.11 4.31"
+}
