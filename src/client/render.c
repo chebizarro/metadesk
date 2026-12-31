@@ -30,6 +30,7 @@ struct MdRenderer {
     SDL_Texture  *texture;
 
     Uint32        tex_format;
+    SDL_YUV_CONVERSION_MODE tex_yuv_mode, saved_yuv_mode;
     Uint32        yuv_formats;   /* renderer-native formats only */
     uint32_t      tex_width;     /* current texture dimensions     */
     uint32_t      tex_height;
@@ -140,8 +141,10 @@ static void fit_stream_window(MdRenderer *r, uint32_t width, uint32_t height) {
 }
 
 /* (Re)create the streaming texture to match frame dimensions. */
-static int ensure_texture(MdRenderer *r, uint32_t width, uint32_t height, Uint32 format) {
-    if (r->texture && r->tex_format == format && r->tex_width == width && r->tex_height == height)
+static int ensure_texture(MdRenderer *r, uint32_t width, uint32_t height, Uint32 format,
+                          SDL_YUV_CONVERSION_MODE mode) {
+    if (r->texture && r->tex_format == format && r->tex_yuv_mode == mode &&
+        r->tex_width == width && r->tex_height == height)
         return 0;
 
     if (r->texture) {
@@ -152,10 +155,13 @@ static int ensure_texture(MdRenderer *r, uint32_t width, uint32_t height, Uint32
     /* SDL uses ABGR8888 for RGBA byte order on little-endian.
      * Our decoded frames are RGBA (R in byte 0), which maps to
      * SDL_PIXELFORMAT_ABGR8888 on LE or SDL_PIXELFORMAT_RGBA32. */
+    SDL_YUV_CONVERSION_MODE saved = SDL_GetYUVConversionMode();
+    SDL_SetYUVConversionMode(mode);
     r->texture = SDL_CreateTexture(r->sdl_renderer,
                                    format,
                                    SDL_TEXTUREACCESS_STREAMING,
                                    (int)width, (int)height);
+    SDL_SetYUVConversionMode(saved);
     if (!r->texture) {
         fprintf(stderr, "render: failed to create %ux%u texture: %s\n",
                 width, height, SDL_GetError());
@@ -164,6 +170,7 @@ static int ensure_texture(MdRenderer *r, uint32_t width, uint32_t height, Uint32
 
     bool resized = r->tex_width != width || r->tex_height != height;
     r->tex_format = format;
+    r->tex_yuv_mode = mode;
     r->tex_width  = width;
     r->tex_height = height;
 
@@ -410,7 +417,7 @@ int md_renderer_update_frame(MdRenderer *r, const uint8_t *rgba,
         return -1;
 
     /* Ensure texture matches frame dimensions */
-    if (ensure_texture(r, width, height, SDL_PIXELFORMAT_ABGR8888) < 0)
+    if (ensure_texture(r, width, height, SDL_PIXELFORMAT_ABGR8888, SDL_YUV_CONVERSION_BT601) < 0)
         return -1;
 
     /* Upload RGBA pixel data to the streaming texture.
@@ -427,11 +434,17 @@ int md_renderer_update_yuv(MdRenderer *r, const AVFrame *frame) {
     if (!r || !r->open || !r->yuv_formats) return -1;
     bool nv12 = frame->format == AV_PIX_FMT_NV12;
     Uint32 bit = nv12 ? 1u : 2u;
-    if ((!nv12 && frame->format != AV_PIX_FMT_YUV420P) || !(r->yuv_formats & bit) ||
+    bool full = frame->color_range == AVCOL_RANGE_JPEG || frame->format == AV_PIX_FMT_YUVJ420P;
+    bool bt709 = frame->colorspace == AVCOL_SPC_BT709;
+    /* SDL2 exposes no full-range BT.709 texture mode. Use RGBA there. */
+    if (full && bt709) return -1;
+    SDL_YUV_CONVERSION_MODE mode = full ? SDL_YUV_CONVERSION_JPEG :
+                                  bt709 ? SDL_YUV_CONVERSION_BT709 : SDL_YUV_CONVERSION_BT601;
+    if ((!nv12 && frame->format != AV_PIX_FMT_YUV420P && frame->format != AV_PIX_FMT_YUVJ420P) || !(r->yuv_formats & bit) ||
         frame->linesize[0] <= 0 || frame->linesize[1] <= 0 ||
         (!nv12 && frame->linesize[2] <= 0)) return -1;
     int rc = ensure_texture(r, frame->width, frame->height,
-                            nv12 ? SDL_PIXELFORMAT_NV12 : SDL_PIXELFORMAT_IYUV);
+                            nv12 ? SDL_PIXELFORMAT_NV12 : SDL_PIXELFORMAT_IYUV, mode);
     if (rc == 0) {
         if (nv12)
             rc = SDL_UpdateNVTexture(r->texture, NULL, frame->data[0], frame->linesize[0],
@@ -448,6 +461,10 @@ int md_renderer_update_yuv(MdRenderer *r, const AVFrame *frame) {
 void md_renderer_begin_frame(MdRenderer *r) {
     if (!r || !r->open)
         return;
+    /* Some SDL2 drivers choose the shader when queued draws execute,
+     * rather than when the texture is created (Metal). */
+    r->saved_yuv_mode = SDL_GetYUVConversionMode();
+    SDL_SetYUVConversionMode(r->tex_yuv_mode);
     /* Draw the whole frame — video AND the ImGui overlay — in one coordinate
      * system: logical points at the HiDPI render scale. This keeps the
      * overlay's hit-testing (ImGui works in points) aligned with where it is
@@ -483,6 +500,7 @@ void md_renderer_end_frame(MdRenderer *r) {
     if (!r || !r->open)
         return;
     SDL_RenderPresent(r->sdl_renderer);
+    SDL_SetYUVConversionMode(r->saved_yuv_mode);
 }
 
 int md_renderer_present(MdRenderer *r, const uint8_t *rgba,

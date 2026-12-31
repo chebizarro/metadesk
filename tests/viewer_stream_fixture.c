@@ -8,10 +8,10 @@
 #include <stdio.h>
 #include "stream.h"
 #include "ui.h"
-static int fixture_recv(MdStream *, MdPacketHeader *, uint8_t **, uint32_t);
+static int fixture_recv(MdStream *, MdPacketHeader *, uint8_t **, struct AVBufferRef **, uint32_t);
 static MdOverlayAction fixture_take_action(void *ctx, MdStream *stream, MdOverlay *overlay);
 #define main md_client_main_not_run
-#define md_stream_recv fixture_recv
+#define md_stream_recv_video_ref fixture_recv
 /* Only pump_client_ui calls this; ctx and stream are its parameters. */
 #define md_overlay_take_action(overlay) fixture_take_action(ctx, stream, overlay)
 /* terminal_view.h's declaration becomes fixture_terminal_receive's. */
@@ -19,7 +19,7 @@ static MdOverlayAction fixture_take_action(void *ctx, MdStream *stream, MdOverla
 #include "../src/client/main.c"
 #undef md_terminal_receive
 #undef md_overlay_take_action
-#undef md_stream_recv
+#undef md_stream_recv_video_ref
 #undef main
 
 /* Count video packets received from the wire, not frames shown at vsync. */
@@ -29,8 +29,8 @@ static unsigned video_intervals;
 static uint64_t first_video_ns;
 
 static int fixture_recv(MdStream *stream, MdPacketHeader *hdr, uint8_t **payload,
-                        uint32_t timeout_ms) {
-    int rc = md_stream_recv(stream, hdr, payload, timeout_ms);
+                        AVBufferRef **video_ref, uint32_t timeout_ms) {
+    int rc = md_stream_recv_video_ref(stream, hdr, payload, video_ref, timeout_ms);
     if (!rc && hdr->type == MD_PKT_VIDEO_FRAME && sample_video &&
         video_intervals < VIDEO_SAMPLE_INTERVALS) {
         uint64_t now = md_monotonic_ns();
@@ -161,7 +161,96 @@ done:
 }
 #endif
 
+/* Invoke with SDL_VIDEODRIVER=cocoa SDL_RENDER_DRIVER=metal on macOS.
+ * Read back the center of each 8-pixel bar, away from chroma boundaries. */
+static int check_video_colors(void) {
+    static const uint8_t bars[][3] = {
+        {16,128,128}, {235,128,128}, {123,96,175}, {91,174,94}, {150,57,133}
+    };
+    enum { W = 8 * (sizeof bars / sizeof bars[0]), H = 8 };
+    MdRenderer *r = md_renderer_create(W, H, "Metadesk colour bars");
+    MdDecoder *dec = md_decoder_create();
+    AVFrame *frame = av_frame_alloc();
+    SDL_Renderer *renderer = md_renderer_get_sdl_renderer(r);
+    SDL_Texture *target = renderer ? SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
+                                                        SDL_TEXTUREACCESS_TARGET, W, H) : NULL;
+    int rc = 1;
+    if (!dec || !frame || !target || SDL_SetRenderTarget(renderer, target) < 0) goto done;
+    for (int nv12 = 0; nv12 <= 1; nv12++) {
+        av_frame_unref(frame);
+        frame->format = nv12 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
+        frame->width = W;
+        frame->height = H;
+        if (av_frame_get_buffer(frame, 0) < 0) goto done;
+        for (unsigned i = 0; i < sizeof bars / sizeof bars[0]; i++) {
+            for (int y = 0; y < H; y++)
+                memset(frame->data[0] + y * frame->linesize[0] + 8*i, bars[i][0], 8);
+            for (int y = 0; y < H/2; y++) for (int x = 0; x < 4; x++) {
+                int cx = 4*i+x;
+                frame->data[1][y * frame->linesize[1] + (nv12 ? 2*cx : cx)] = bars[i][1];
+                frame->data[nv12 ? 1 : 2][y * frame->linesize[nv12 ? 1 : 2] +
+                                            (nv12 ? 2*cx+1 : cx)] = bars[i][2];
+            }
+        }
+        /* Change matrix/range without changing layout or dimensions. */
+        for (int full = 0; full <= 1; full++) for (int bt709 = 0; bt709 <= 1; bt709++) {
+            frame->color_range = full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+            frame->colorspace = bt709 ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M;
+            MdDecodedFrame rgba;
+            if (md_decoder_rgba(dec, frame, &rgba) < 0) goto done;
+            int native = md_renderer_update_yuv(r, frame);
+            if (full && bt709) {
+                if (native == 0 || md_renderer_update_frame(r, rgba.data, W, H) < 0) goto done;
+            } else if (native != 0) goto done;
+            md_renderer_begin_frame(r);
+            uint8_t pixels[H][W][4];
+            if (SDL_RenderReadPixels(renderer, NULL, SDL_PIXELFORMAT_RGBA32, pixels, W * 4) < 0)
+                goto done;
+            if (SDL_SetRenderTarget(renderer, NULL) < 0) goto done;
+            md_renderer_end_frame(r);
+            if (SDL_SetRenderTarget(renderer, target) < 0) goto done;
+            int max_delta = 0;
+            for (unsigned i = 0; i < sizeof bars / sizeof bars[0]; i++) {
+                unsigned x = i*8+4;
+                double y = full ? bars[i][0] : (bars[i][0] - 16) * 255.0 / 219;
+                double u = (bars[i][1] - 128) * (full ? 1 : 255.0 / 224);
+                double v = (bars[i][2] - 128) * (full ? 1 : 255.0 / 224);
+                double kr = bt709 ? .2126 : .299, kb = bt709 ? .0722 : .114;
+                double red = 2*(1-kr)*v, blue = 2*(1-kb)*u;
+                double expected[3] = {y+red, y-(kr*red+kb*blue)/(1-kr-kb), y+blue};
+                for (int ch = 0; ch < 3; ch++) {
+                    int want = expected[ch] < 0 ? 0 : expected[ch] > 255 ? 255 : (int)(expected[ch]+.5);
+                    int cpu = rgba.data[(H/2)*rgba.stride + x*4 + ch];
+                    int gpu = pixels[H/2][x][ch];
+                    int delta = abs(cpu-gpu);
+                    if (delta > max_delta) max_delta = delta;
+                    /* libyuv's fixed-point limited 709 blue coefficient is
+                     * less precise than the Metal shader's. */
+                    if (abs(cpu-want) > 9 || abs(gpu-want) > 2 || delta > 9) {
+                        fprintf(stderr, "bar %u channel %d: CPU=%d GPU=%d expected=%d\n",
+                                i, ch, cpu, gpu, want);
+                        goto done;
+                    }
+                }
+            }
+            printf("%s BT.%s %s (%s): max RGB difference %d\n", nv12 ? "NV12" : "IYUV",
+                   bt709 ? "709" : "601", full ? "full" : "limited",
+                   native == 0 ? "native" : "RGBA", max_delta);
+        }
+    }
+    rc = 0;
+done:
+    if (rc) fprintf(stderr, "colour-bar probe failed: %s\n", SDL_GetError());
+    av_frame_free(&frame);
+    md_decoder_destroy(dec);
+    SDL_DestroyTexture(target);
+    md_renderer_destroy(r);
+    md_renderer_close_display();
+    return rc;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--check-video-colors")) return check_video_colors();
 #ifdef MD_HAVE_CLIENT_AUDIO
     if (argc == 2 && !strcmp(argv[1], "--check-video-hold")) return check_video_hold();
 #endif

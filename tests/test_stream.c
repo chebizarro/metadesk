@@ -11,6 +11,8 @@
 #include "send_queue.h"
 #include "session.h"
 #include "md_time.h"
+#include <libavcodec/defs.h>
+#include <libavutil/buffer.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1283,6 +1285,59 @@ static int test_video_chunk_stream(void) {
     return 0;
 }
 
+static int test_video_receive_ref(void) {
+    printf("  test_video_receive_ref... ");
+    int sv[2];
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    MdStream *sender = md_stream_adopt(sv[0]), *receiver = md_stream_adopt(sv[1]);
+    REQUIRE(sender && receiver);
+    uint8_t data[256];
+    memset(data, 0xff, sizeof(data));
+    uint8_t *payload = NULL;
+    AVBufferRef *ref = NULL;
+    MdPacketHeader hdr;
+    /* Legacy peer: no chunk negotiation. A short receive must clear bytes
+     * overwritten by the larger previous packet in the same pool slot. */
+    REQUIRE(!md_stream_send(sender, MD_PKT_VIDEO_FRAME, 1, data, sizeof(data)));
+    REQUIRE(!md_stream_recv_video_ref(receiver, &hdr, &payload, &ref, 1000));
+    REQUIRE(ref && payload == ref->data && hdr.payload_len == sizeof(data));
+    uint8_t *slot = payload;
+    av_buffer_unref(&ref);
+    REQUIRE(!md_stream_send(sender, MD_PKT_VIDEO_FRAME, 2, data, 1));
+    REQUIRE(!md_stream_recv_video_ref(receiver, &hdr, &payload, &ref, 1000));
+    REQUIRE(ref && payload == slot && hdr.payload_len == 1 && payload[0] == 0xff);
+    for (size_t i = 0; i < AV_INPUT_BUFFER_PADDING_SIZE; i++) REQUIRE(payload[1+i] == 0);
+    av_buffer_unref(&ref);
+
+    md_stream_enable_video_chunks(receiver);
+    uint8_t chunk[MD_VIDEO_CHUNK_PREFIX + 2];
+    md_video_chunk_prefix(chunk, 4, 0);
+    memcpy(chunk + MD_VIDEO_CHUNK_PREFIX, "ab", 2);
+    REQUIRE(!md_stream_send(sender, MD_PKT_VIDEO_CHUNK, 3, chunk, sizeof(chunk)));
+    REQUIRE(md_stream_recv_video_ref(receiver, &hdr, &payload, &ref, 10) == 1 && !ref && !payload);
+    md_video_chunk_prefix(chunk, 4, 2);
+    memcpy(chunk + MD_VIDEO_CHUNK_PREFIX, "cd", 2);
+    REQUIRE(!md_stream_send(sender, MD_PKT_VIDEO_CHUNK, 4, chunk, sizeof(chunk)));
+    REQUIRE(!md_stream_recv_video_ref(receiver, &hdr, &payload, &ref, 1000));
+    REQUIRE(ref && payload == slot && hdr.type == MD_PKT_VIDEO_FRAME && hdr.payload_len == 4);
+    AVBufferRef *retained = av_buffer_ref(ref);
+    REQUIRE(retained);
+    av_buffer_unref(&ref);
+
+    /* Disconnection discards an incomplete assembly, not an outstanding
+     * reference handed to a decoder on the previous complete frame. */
+    md_video_chunk_prefix(chunk, 4, 0);
+    REQUIRE(!md_stream_send(sender, MD_PKT_VIDEO_CHUNK, 5, chunk, sizeof(chunk)));
+    md_stream_destroy(sender);
+    REQUIRE(md_stream_recv_video_ref(receiver, &hdr, &payload, &ref, 1000) < 0 && !ref);
+    md_stream_destroy(receiver);
+    REQUIRE(!memcmp(retained->data, "abcd", 4));
+    for (size_t i = 0; i < AV_INPUT_BUFFER_PADDING_SIZE; i++) REQUIRE(retained->data[4+i] == 0);
+    av_buffer_unref(&retained);
+    PASS();
+    return 0;
+}
+
 static void note_test_pressure(void *data) {
     ++*(unsigned *)data;
 }
@@ -1501,6 +1556,7 @@ int main(void) {
 #ifndef _WIN32
     failures += test_acceptor_and_adopt();
     failures += test_video_chunk_stream();
+    failures += test_video_receive_ref();
 #if defined(__APPLE__) && defined(TCP_NOTSENT_LOWAT)
     failures += test_darwin_send_backlog();
 #endif
