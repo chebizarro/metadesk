@@ -402,6 +402,30 @@ static void test_zero_rtt(void) {
     md_bitrate_ctrl_destroy(ctrl);
 }
 
+static void test_route_jitter_and_pressure(void) {
+    MdBitrateCtrl *ctrl = md_bitrate_ctrl_create(&(MdBitrateCtrlConfig){
+        .max_bitrate = 2000000, .min_bitrate = 125000});
+    static const uint32_t jitter[] = {50, 500, 220, 85, 430};
+    for (uint32_t i = 0; i < 150; ++i)
+        MD_CHECK(md_bitrate_ctrl_update_route(ctrl, jitter[i % 5], 20,
+                                             1000 + i * 200) == 2000000);
+
+    /* Same 500 ms RTT, but now the writer has a sustained queue. */
+    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 500, 45, 31000) == 2000000);
+    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 0, 45, 31200) == 1400000);
+    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 50, 90, 31400) == 1400000);
+    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 0, 90, 31600) == 1400000);
+
+    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 500, 0, 34200) == 1400000);
+    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 50, 0, 34400) == 1400000);
+    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 500, 0, 34600) == 1460000);
+
+    /* Old propagation minima expire, including after a sample gap. */
+    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 500, 45, 60000) == 1460000);
+    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 500, 45, 60200) == 1460000);
+    md_bitrate_ctrl_destroy(ctrl);
+}
+
 /* ── Main ────────────────────────────────────────────────────── */
 
 int main(void) {
@@ -443,6 +467,7 @@ int main(void) {
     /* Edge cases */
     RUN_TEST(test_null_safety);
     RUN_TEST(test_zero_rtt);
+    RUN_TEST(test_route_jitter_and_pressure);
 
     printf("\n==============================\n");
     return md_test_report();

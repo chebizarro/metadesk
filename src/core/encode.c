@@ -215,6 +215,11 @@ static int try_open_encoder(MdEncoder *enc, const char *codec_name) {
     ctx->framerate = (AVRational){(int)fps, 1};
     ctx->pix_fmt   = AV_PIX_FMT_NV12;
     ctx->bit_rate  = (int64_t)br;
+    /* FFmpeg maps max rate to VideoToolbox DataRateLimits (one second),
+     * and max rate + buffer size to VBV on the other applicable backends.
+     * Keep about 100 ms of burst room, at least two frame budgets. */
+    ctx->rc_max_rate = br;
+    ctx->rc_buffer_size = (int)(fps < 20 ? 2u * br / fps : br / 10);
     ctx->gop_size  = 0;           /* existing hardware intra-refresh policy */
     ctx->max_b_frames = 0;        /* no B-frames for low latency        */
 
@@ -659,6 +664,12 @@ int md_encoder_set_bitrate(MdEncoder *enc, uint32_t new_bitrate) {
         return 0;
     }
     if (!enc->ctx) return -1;
+    if (br == md_encoder_get_bitrate(enc)) return 0;
+    /* FFmpeg sets the VT compression properties at session creation.
+     * Changing AVCodecContext fields alone does not retarget that session. */
+    if (strcmp(enc->ctx->codec->name, "h264_videotoolbox") == 0)
+        return encoder_reconfigure(enc, enc->config.width, enc->config.height,
+                                   enc->config.fps, br, false);
 
     /* Runtime reconfiguration, codec-independent. bit_rate is the primary knob
      * every FFmpeg H.264 encoder reads; rc_max_rate + rc_buffer_size pin the
@@ -668,7 +679,8 @@ int md_encoder_set_bitrate(MdEncoder *enc, uint32_t new_bitrate) {
      * so report it (bitrate_ctrl's AIMD loop assumes its output is applied). */
     enc->ctx->bit_rate       = (int64_t)br;
     enc->ctx->rc_max_rate    = (int64_t)br;
-    enc->ctx->rc_buffer_size = (int)(br * 2);  /* ~2-second VBV buffer */
+    uint32_t fps = enc->config.fps ? enc->config.fps : MD_ENCODER_DEFAULT_FPS;
+    enc->ctx->rc_buffer_size = (int)(fps < 20 ? 2u * br / fps : br / 10);
 
     if (enc->ctx->priv_data) {
         char br_str[32];
