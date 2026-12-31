@@ -6,6 +6,7 @@
 #include <libavutil/hwcontext.h>
 #ifdef __APPLE__
 #include "encode_videotoolbox.h"
+#include <dlfcn.h>
 #endif
 
 #include <libavcodec/avcodec.h>
@@ -21,6 +22,21 @@
 #include <string.h>
 #include "log.h"
 #define MD_LOG_TAG "encode"
+
+#ifdef __APPLE__
+/* Resolve only in the libavcodec that owns the active context. */
+static int vt_live_rate(AVCodecContext *ctx, int bitrate) {
+    Dl_info info;
+    if (!dladdr((const void *)avcodec_version, &info)) return AVERROR(ENOSYS);
+    void *lib = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_LAZY | RTLD_FIRST);
+    if (!lib) return AVERROR(ENOSYS);
+    int (*set_rate)(AVCodecContext *, int) =
+        (int (*)(AVCodecContext *, int))dlsym(lib, "avpriv_metadesk_vt_set_rate");
+    int ret = set_rate ? set_rate(ctx, bitrate) : AVERROR(ENOSYS);
+    dlclose(lib);
+    return ret;
+}
+#endif
 
 /* Far deeper than any low-latency pipeline (0-3 frames): a frame the codec
  * holds longer has its tag forgotten, never misattributed. */
@@ -670,16 +686,25 @@ int md_encoder_set_bitrate(MdEncoder *enc, uint32_t new_bitrate) {
         return 0;
     }
     if (!enc->ctx) return -1;
-    /* The bundled FFmpeg wrappers set VT and MF rates at open time.
-     * Honor a 10% decrease to leave room for audio on narrow links, but
-     * don't reopen just to undo it when audio stops. A new session starts
-     * with its own sync frame. */
+    /* Keep the existing rate quantization for the VT and MF wrappers.
+     * Without live support a new session starts with its own sync frame. */
     if (strcmp(enc->ctx->codec->name, "h264_videotoolbox") == 0 ||
         strcmp(enc->ctx->codec->name, "h264_mf") == 0) {
         uint32_t delta = br > current ? br - current : current - br;
         unsigned threshold = br < current ? 10 : 15;
         if (br != MD_ENCODER_MIN_BITRATE && (uint64_t)delta * 100 < (uint64_t)current * threshold)
             return 0;
+#ifdef __APPLE__
+        if (!strcmp(enc->ctx->codec->name, "h264_videotoolbox")) {
+            int ret = vt_live_rate(enc->ctx, (int)br);
+            if (ret == 0) {
+                enc->config.bitrate = br;
+                return 0;
+            }
+            if (ret != AVERROR(ENOSYS))
+                MD_LOG_W("VideoToolbox live rate change failed (%d); reopening", ret);
+        }
+#endif
         return encoder_reconfigure(enc, enc->config.width, enc->config.height,
                                    enc->config.fps, br, false, true);
     }

@@ -25,6 +25,15 @@ class PatchWiring(unittest.TestCase):
             "    }\n"
         )
         self.encoder.write_text(self.original)
+        self.vt_encoder = self.source / "libavcodec/videotoolboxenc.c"
+        self.vt_original = (
+            "    .hw_configs       = vt_encode_hw_configs,\n"
+            "};\n\n"
+            "static const AVOption hevc_options[] = {\n"
+            '    { "profile", "Profile", OFFSET(profile), AV_OPT_TYPE_INT, { .i64 = AV_PROFILE_UNKNOWN }, AV_PROFILE_UNKNOWN, INT_MAX, VE, .unit = "profile" },\n'
+            '    { "main",     "Main Profile",     0, AV_OPT_TYPE_CONST, { .i64 = AV_PROFILE_HEVC_MAIN    }, INT_MIN, INT_MAX, VE, .unit = "profile" },\n'
+        )
+        self.vt_encoder.write_text(self.vt_original)
         (self.source / "COPYING.LGPLv2.1").write_text("fixture license\n")
         configure = self.source / "configure"
         configure.write_text('''#!/bin/sh
@@ -130,12 +139,23 @@ echo 'License: LGPL version 2.1 or later'
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("missing libswresample", result.stdout)
 
-    def test_macos_does_not_stage_windows_patch(self):
+    def test_macos_stages_only_vt_patch_on_private_copy(self):
         result = self.run_profile("macos")
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertFalse((self.root / "output/source").exists())
-        self.assertFalse((self.root / "output/patches").exists())
-        self.assertEqual(self.encoder.read_text(), self.original)
+        out = self.root / "output"
+        self.assertEqual(self.vt_encoder.read_text(), self.vt_original)
+        self.assertEqual((out / "source/libavcodec/mfenc.c").read_text(), self.original)
+        self.assertIn("avpriv_metadesk_vt_set_rate",
+                      (out / "source/libavcodec/videotoolboxenc.c").read_text())
+        self.assertEqual([p.name for p in (out / "patches").iterdir()],
+                         ["0002-vt-live-rate.patch"])
+
+    def test_macos_rejects_patch_drift_before_configure(self):
+        self.vt_encoder.write_text("unrecognized upstream source\n")
+        result = self.run_profile("macos")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("VideoToolbox live rate patch failed", result.stdout)
+        self.assertFalse((self.root / "output/configure-args.txt").exists())
 
 
 if __name__ == "__main__":

@@ -123,7 +123,7 @@ jobs:
             ${{ runner.temp }}/md-deps/build/ffmpeg/install/lib
             ${{ runner.temp }}/md-deps/sources/nostrc
             ${{ runner.temp }}/md-deps/build/nostrc
-          key: nostrc-macos-${{ runner.arch }}-${{ steps.toolchain.outputs.version }}-${{ env.NOSTRC_REVISION }}-${{ env.NOSTRC_FIPS_REVISION }}-${{ hashFiles('packaging/macos/build-deps.py', 'packaging/macos/deps.lock.json', 'packaging/git_source.py', 'packaging/ffmpeg/build-minimal-lgpl.sh', '.github/workflows/ci.yml') }}
+          key: nostrc-macos-${{ runner.arch }}-${{ steps.toolchain.outputs.version }}-${{ env.NOSTRC_REVISION }}-${{ env.NOSTRC_FIPS_REVISION }}-${{ hashFiles('packaging/macos/build-deps.py', 'packaging/macos/deps.lock.json', 'packaging/git_source.py', 'packaging/ffmpeg/build-minimal-lgpl.sh', 'packaging/ffmpeg/patches/0002-vt-live-rate.patch', '.github/workflows/ci.yml') }}
       - name: Build pinned native dependencies and nostrc
         if: steps.nostrc.outputs.cache-hit != 'true'
         run: |
