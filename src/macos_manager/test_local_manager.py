@@ -14,6 +14,7 @@ KEY = '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798'
 GEN = 'ab' * 16
 REQ = 'cd' * 16
 NEXT = 'ab' * 16
+FEATURES = ['screenshot', 'audio-live', 'audio-record', 'files-read', 'files-write', 'shell']
 
 
 def request(key=REQ):
@@ -31,6 +32,13 @@ class Host(socketserver.UnixStreamServer):
 class Handler(socketserver.StreamRequestHandler):
     def frame(self, data):
         self.wfile.write(json.dumps(data, separators=(',', ':')).encode() + b'\n')
+
+    def policy_frame(self, **overrides):
+        host = self.server
+        reply = dict(host.snapshot, policy_available=True, policy_version=host.policy,
+                     clients=host.clients, grantable_features=63)
+        del reply['feature_status']
+        self.frame(dict(reply, **overrides))
 
     def handle(self):
         host = self.server
@@ -57,8 +65,7 @@ class Handler(socketserver.StreamRequestHandler):
                 elif method == 'host.permissions':
                     self.frame(dict(host.snapshot, permissions=dict(screen_recording=True, accessibility=False)))
                 elif method == 'access.list':
-                    self.frame(dict(host.snapshot, policy_available=True, policy_version=host.policy,
-                                    clients=host.clients))
+                    self.policy_frame()
                     if host.snapshot['revision'] == 1:
                         host.snapshot['revision'] = 3  # A coalesced revision gap.
                         host.subscription.frame(host.snapshot)
@@ -68,6 +75,12 @@ class Handler(socketserver.StreamRequestHandler):
                     assert req['v'] == 1 and req['generation'] == GEN
                     assert req['revision'] == host.snapshot['revision']
                     rev = host.snapshot['revision']
+                    if method == 'access.set' and rev == 6:
+                        assert req['peer'] == KEY and req['caps'] == 5 and req['policy_version'] == 9
+                        assert req['features'] == 62 and req['features_v1'] == FEATURES
+                        if host.methods.count('access.set') == 1:
+                            self.policy_frame(ok=False, error='publish_failed')
+                            return
                     host.snapshot['revision'] += 1
                     if method == 'requests.decide' and rev == 3:
                         assert req['request_id'] == REQ and req['caps'] == 1 and req['remember'] is True
@@ -84,11 +97,10 @@ class Handler(socketserver.StreamRequestHandler):
                         host.snapshot['session'] = None
                         self.frame(host.snapshot)
                     elif method == 'access.set' and rev == 6:
-                        assert req['peer'] == KEY and req['caps'] == 0 and req['policy_version'] == 9
-                        host.clients[0]['caps'] = 'none'
+                        host.clients[0]['features'] = req['features']
                         host.policy = 10
                         host.snapshot['session'] = active('session-two')
-                        self.frame(host.snapshot)
+                        self.policy_frame()
                     elif method == 'access.remove' and rev == 7:
                         assert req['peer'] == KEY and req['policy_version'] == 10 and 'caps' not in req
                         host.clients = []
@@ -121,7 +133,10 @@ with tempfile.TemporaryDirectory(prefix='md-local-', dir='/private/tmp') as root
             host.methods, host.errors = [], []
             host.lock = threading.Lock()
             host.closed = threading.Event()
-            host.snapshot = dict(v=1, ok=True, generation=GEN, revision=1, requests=[request()], session=None, supported=7,
+            host.snapshot = dict(features_v1=FEATURES, supported_features=63,
+                                 feature_status=[dict(feature=name, armed=True, state='ready', operations=[])
+                                                 for name in FEATURES],
+                                 v=1, ok=True, generation=GEN, revision=1, requests=[request()], session=None, supported=7,
                                  host=dict(managed=True, pid=123, mode='user-session', state='waiting'))
             host.policy = 8
             host.clients = [dict(peer=KEY, caps='video,input', review_required=False)]
@@ -133,7 +148,7 @@ with tempfile.TemporaryDirectory(prefix='md-local-', dir='/private/tmp') as root
                 assert not host.errors, host.errors
                 assert host.methods.count('management.snapshot') == 1
                 assert [m for m in host.methods if m in ('requests.decide', 'session.kick', 'access.set', 'access.remove')] == [
-                    'requests.decide', 'requests.decide', 'session.kick', 'access.set', 'access.remove']
+                    'requests.decide', 'requests.decide', 'session.kick', 'access.set', 'access.set', 'access.remove']
             finally:
                 host.shutdown()
                 thread.join()

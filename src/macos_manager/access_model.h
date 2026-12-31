@@ -2,12 +2,15 @@
 #include "management_ipc.h"
 
 NSDictionary *MDParseHostFrame(NSData *data);
+/* Merge validated frames from the same host generation. */
+NSDictionary *MDMergeHostSnapshot(NSDictionary *current, NSDictionary *incoming);
 NSArray<NSDictionary *> *MDLiveRequests(NSDictionary *snapshot, NSTimeInterval now);
 NSString *MDRequestToken(NSDictionary *snapshot, NSDictionary *request);
 NSSet<NSString *> *MDRequestNotices(NSDictionary *snapshot, NSTimeInterval now);
 NSDictionary *MDRequestForToken(NSDictionary *snapshot, NSString *token, NSTimeInterval now);
 BOOL MDRecognizesFeatures(NSDictionary *snapshot);
 BOOL MDPolicyFeaturesEditable(NSDictionary *snapshot, NSDictionary *client);
+uint32_t MDPolicyGrantableFeatures(NSDictionary *snapshot, NSDictionary *policy, NSDictionary *client);
 uint32_t MDApprovalFeatures(NSDictionary *snapshot, NSDictionary *request);
 NSString *MDAccessFeatureName(MdFeature feature);
 NSDictionary *MDApprovalWithFeatures(NSDictionary *snapshot, NSDictionary *request, NSString *decision,
@@ -33,5 +36,9 @@ typedef void (^MDHostUpdate)(NSString *status, NSDictionary *snapshot, NSDiction
 - (void)connect:(NSString *)path;
 - (void)command:(NSDictionary *)command;
 - (void)command:(NSDictionary *)command policyVersion:(NSNumber *)expected;
+/* Completion runs on the main queue. A non-nil message means the edit
+ * was refused or its outcome could not be confirmed. */
+- (void)command:(NSDictionary *)command policyVersion:(NSNumber *)expected
+     completion:(void (^)(NSString *error))completion;
 - (void)close:(dispatch_block_t)drained;
 @end

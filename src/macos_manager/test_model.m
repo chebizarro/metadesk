@@ -1,10 +1,48 @@
 #import "model.h"
+#import "access_model.h"
 #include "md_test.h"
 
 #define KEY "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
 
+static NSDictionary *HostFrame(NSDictionary *frame) {
+    return MDParseHostFrame([NSJSONSerialization dataWithJSONObject:frame options:0 error:NULL]);
+}
+
+static void AccessFeatureFrames(void) {
+    NSArray *vocabulary=@[@"screenshot",@"audio-live",@"audio-record",@"files-read",@"files-write",@"shell"];
+    NSMutableArray *rows=[NSMutableArray array];
+    for (NSString *name in vocabulary)
+        [rows addObject:@{@"feature":name,@"armed":@YES,@"state":@"ready",@"operations":@[]}];
+    NSDictionary *base=@{@"v":@1,@"ok":@YES,@"revision":@21,@"generation":@"abababababababababababababababab",
+        @"session":NSNull.null,@"requests":@[],@"features_v1":vocabulary,@"supported_features":@(MD_FEATURE_ALL)};
+    NSMutableDictionary *status=[base mutableCopy]; status[@"feature_status"]=rows;
+    NSDictionary *client=@{@"peer":@KEY,@"caps":@"video,agent",@"features":@0,@"feature_locked":@NO,@"review_required":@NO};
+    NSMutableDictionary *policy=[base mutableCopy];
+    [policy addEntriesFromDictionary:@{@"clients":@[client],@"policy_available":@YES,@"policy_version":@7,
+        @"grantable_features":@(MD_FEATURE_ALL & ~MD_FEATURE_SCREENSHOT)}];
+    NSDictionary *snapshot=MDMergeHostSnapshot(HostFrame(status),HostFrame(policy));
+    MD_CHECK([snapshot[@"feature_status"] isEqual:rows] && MDRecognizesFeatures(snapshot));
+    uint32_t caps=MD_CAP_VIDEO | MD_CAP_AGENT, features=MD_FEATURE_ALL & ~MD_FEATURE_SCREENSHOT;
+    NSDictionary *command=MDPolicyWithFeatures(snapshot,HostFrame(policy),client,caps,features,NO,nil);
+    MD_CHECK([command[@"method"] isEqual:@"access.set"] && [command[@"policy_version"] isEqual:@7]);
+    MD_CHECK([command[@"caps"] unsignedIntValue]==caps && [command[@"features"] unsignedIntValue]==features);
+    MD_CHECK([command[@"features_v1"] isEqual:vocabulary]);
+    MD_CHECK(!MDPolicyWithFeatures(snapshot,policy,client,caps,MD_FEATURE_ALL,NO,nil));
+
+    policy[@"revision"]=@22; policy[@"ok"]=@NO;
+    snapshot=MDMergeHostSnapshot(snapshot,HostFrame(policy));
+    MD_CHECK([snapshot[@"feature_status"] isEqual:rows] && [snapshot[@"revision"] isEqual:@22] && [snapshot[@"ok"] boolValue]);
+    status[@"revision"]=@20; status[@"feature_status"]=@[];
+    MD_CHECK([MDMergeHostSnapshot(snapshot,HostFrame(status))[@"feature_status"] isEqual:rows]);
+    status[@"revision"]=@22;
+    MD_CHECK([MDMergeHostSnapshot(snapshot,HostFrame(status))[@"feature_status"] isEqual:@[]]);
+    status[@"generation"]=@"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    MD_CHECK(!MDMergeHostSnapshot(snapshot,HostFrame(status)));
+}
+
 int main(void) {
     @autoreleasepool {
+        AccessFeatureFrames();
         MD_CHECK([MDPermissionSettingsURL(MDScreenRecording).absoluteString isEqualToString:
             @"x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture"]);
         MD_CHECK([MDPermissionSettingsURL(MDAccessibility).absoluteString isEqualToString:

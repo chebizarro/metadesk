@@ -237,7 +237,9 @@ static void review(MdManagerAccess *self,const cJSON *item,gboolean policy,gbool
             guint32 actual=policy?(guint32)md_manager_json_uint(item,"features"):0;
             d->granted_features=actual;
             guint32 offered=(guint32)md_manager_json_uint(snapshot,"supported_features");
-            guint32 allowed=policy?(offered | actual):
+            const cJSON *ceiling=cJSON_GetObjectItemCaseSensitive(md_manager_host_policy(self->host),"grantable_features");
+            guint32 grantable=cJSON_IsNumber(ceiling)?(guint32)ceiling->valuedouble:offered;
+            guint32 allowed=policy?(grantable | actual):
                 offered & (guint32)md_manager_json_uint(item,"requested_features");
             for (guint i=0;i<MD_FEATURE_COUNT;++i) {
                 guint32 bit=1u<<i;
