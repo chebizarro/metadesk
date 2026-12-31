@@ -30,7 +30,7 @@ struct FileRoot {
     char path[MD_POLICY_PATH_MAX];
     struct stat identity;
     bool write;
-    atomic_bool enabled;
+    atomic_bool enabled, current;
 };
 
 struct FileTransfer {
@@ -179,6 +179,7 @@ static FileRoot *pin_root(const char *path, HostFileDirection dir, bool clipboar
     close(probe);
     strcpy(r->path, path);
     atomic_init(&r->enabled, true);
+    atomic_init(&r->current, true);
     return r;
 }
 
@@ -195,20 +196,29 @@ void file_root_close(FileRoot *r) {
     free(r);
 }
 
-bool file_root_ready(const FileRoot *r) {
+bool file_root_eligible(const FileRoot *r) {
     return r && atomic_load(&r->enabled);
+}
+
+bool file_root_ready(const FileRoot *r) {
+    return file_root_eligible(r) && atomic_load(&r->current);
 }
 
 static bool root_current_why(FileRoot *r, char *why) {
     struct stat st, pinned;
-    if (!file_root_ready(r)) return file_root_refuse(why, "it was disabled after pinning");
-    bool ok = true;
-    if (lstat(r->path, &st) || !S_ISDIR(st.st_mode) || !same(&st, &r->identity) ||
-        fstat(r->fd, &pinned) || !same(&pinned, &r->identity))
+    if (!file_root_eligible(r)) return file_root_refuse(why, "it was disabled after pinning");
+    /* Resolve without symlinks all the way from /. A matching device/inode
+     * must still be held by the original fd, which prevents inode reuse.
+     * Never use the check fd (or a substitute directory) for transfer I/O. */
+    int check = pin_absolute(r->path, why);
+    bool ok = check >= 0;
+    if (ok && (fstat(check, &st) || !same(&st, &r->identity) ||
+               fstat(r->fd, &pinned) || !same(&pinned, &r->identity)))
         ok = file_root_refuse(why, "its path now names a different directory than the one pinned");
-    else if (!r->clipboard)
+    if (ok && !r->clipboard)
         ok = controlled_why(r->fd, &pinned, r->write, why);
-    if (!ok) atomic_store(&r->enabled, false);
+    if (check >= 0) close(check);
+    atomic_store(&r->current, ok);
     return ok;
 }
 
@@ -430,7 +440,7 @@ MdMcpCode file_root_open(FileRoot *r, const char *path, const char *token,
     return MD_MCP_OK;
 fail:
     file_root_dispose(f);
-    return code;
+    return file_root_ready(r) ? code : MD_MCP_UNAVAILABLE;
 }
 
 #ifdef __APPLE__

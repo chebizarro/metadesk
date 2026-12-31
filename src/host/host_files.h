@@ -64,6 +64,8 @@ HostFileResult host_files_write(HostFiles *, const HostOperationOwner *, const c
                                 const void *, size_t);
 HostFileResult host_files_finish(HostFiles *, const HostOperationOwner *, HostFileDirection, const char *);
 HostFileResult host_files_cancel(HostFiles *, const HostOperationOwner *, HostFileDirection, const char *);
+/* Local owner Stop of a bound viewer transfer; preserve its terminal reason. */
+HostFileResult host_files_stop_viewer(HostFiles *, const HostOperationOwner *, HostFileDirection, const char *);
 const uint8_t *host_file_chunk_data(const HostFileChunk *, size_t *size);
 void host_file_result_clear(HostFileResult *);
 void host_files_mcp_revoke(HostFiles *, MdMcpContext *, const MdMcpCaller *,
@@ -78,12 +80,17 @@ typedef struct {
     void (*started)(void *, uint32_t feature, uint64_t id, uint64_t generation,
                     const HostFeatureOwner *, HostFeatureTransport, HostFeatureDirection);
     void (*finished)(void *, uint32_t feature, uint64_t id, uint64_t generation);
+    /* Lost roots are a bit mask of policy root indices for this feature. */
+    void (*readiness)(void *, uint32_t feature, bool ready, unsigned lost);
 } HostFileActivity;
 void host_files_set_activity(HostFiles *, HostFileActivity);
 /* Local Stop of one reported handle by its status ID: revoked as if its
  * grant were lost. False if no active handle has that feature and ID. */
 bool host_files_stop_operation(HostFiles *, uint32_t feature, uint64_t id);
 uint32_t host_files_ready(HostFiles *);
+/* Pinned roots that can still be opened or revalidated. Use for MCP
+ * admission; runtime readiness alone would prevent a recovery attempt. */
+uint32_t host_files_eligible(HostFiles *);
 uint32_t host_files_viewer_ready(HostFiles *, bool clipboard_read);
 size_t host_files_root_ids(HostFiles *, HostFileDirection, char ids[MD_POLICY_ROOT_MAX][33]);
 bool host_files_clipboard_root(HostFiles *, char id[33]);

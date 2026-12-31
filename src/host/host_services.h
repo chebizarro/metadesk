@@ -55,7 +55,8 @@ typedef struct {
     atomic_uint disarmed;
     pthread_mutex_t status_mu, stop_mu;
     HostFeatureState status[MD_FEATURE_COUNT];
-    uint32_t armed;
+    uint32_t armed, files_stream_armed;
+    unsigned files_lost[2]; /* read/write masks of policy root indices */
     bool shell_group_only;
     HostFeatureActivity operations[HOST_FEATURE_ACTIVITY_LIMIT];
     MdHostAccess *access;

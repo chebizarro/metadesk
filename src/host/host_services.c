@@ -5,6 +5,8 @@
 #if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 #include "host_files.h"
 
+static void files_readiness(void *, uint32_t, bool, unsigned);
+
 static void files_invalidate(void *p) { host_files_fence(p); }
 static void files_stop(void *p) { host_files_stop(p); }
 static void files_destroy(void *p) { host_files_destroy(p); }
@@ -61,7 +63,7 @@ void host_services_start_files(HostServices *s, const HostInstanceLock *lock) {
         .invalidate = files_invalidate, .stop = files_stop, .destroy = files_destroy,
     };
     /* MCP file handles report to the local status registry (W1.3b). */
-    host_files_set_activity(s->files.instance, (HostFileActivity){s, files_started, files_finished});
+    host_files_set_activity(s->files.instance, (HostFileActivity){s, files_started, files_finished, files_readiness});
     uint32_t ready = host_files_ready(s->files.instance);
     for (uint32_t f = MD_FEATURE_FILES_READ; f <= MD_FEATURE_FILES_WRITE; f <<= 1)
         if (s->policy->enabled & f)
@@ -149,6 +151,26 @@ static void set_status(HostServices *s, unsigned i, HostFeatureState state, bool
     md_host_access_feature_changed(s->access);
 }
 
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
+static void files_readiness(void *data, uint32_t feature, bool ready, unsigned lost) {
+    HostServices *s = data;
+    pthread_mutex_lock(&s->status_mu);
+    unsigned *old_lost = &s->files_lost[feature == MD_FEATURE_FILES_WRITE];
+    bool changed = *old_lost != lost;
+    *old_lost = lost;
+    for (unsigned i = 0; i < MD_FEATURE_COUNT; ++i) {
+        if (feature != (1u << i)) continue;
+        HostFeatureState old_state = s->status[i];
+        uint32_t old_armed = s->armed;
+        set_status(s, i, ready ? HOST_FEATURE_READY : HOST_FEATURE_FAILED,
+                   ready && (s->files_stream_armed & feature));
+        if (changed && old_state == s->status[i] && old_armed == s->armed)
+            md_host_access_feature_changed(s->access);
+    }
+    pthread_mutex_unlock(&s->status_mu);
+}
+#endif
+
 void host_services_status_set(HostServices *s, uint32_t feature, HostFeatureState state) {
     pthread_mutex_lock(&s->status_mu);
     if (feature == MD_FEATURE_SHELL && state == HOST_FEATURE_FAILED && s->access)
@@ -160,6 +182,7 @@ void host_services_status_set(HostServices *s, uint32_t feature, HostFeatureStat
 
 void host_services_status_arm(HostServices *s, uint32_t feature) {
     pthread_mutex_lock(&s->status_mu);
+    s->files_stream_armed |= feature & (MD_FEATURE_FILES_READ | MD_FEATURE_FILES_WRITE);
     for (unsigned i = 0; i < MD_FEATURE_COUNT; ++i)
         if (feature == (1u << i)) set_status(s,i,HOST_FEATURE_READY,true);
     pthread_mutex_unlock(&s->status_mu);
@@ -243,6 +266,16 @@ static void feature_snapshot(void *data, cJSON *snapshot) {
         cJSON_AddBoolToObject(row,"armed",!!(s->armed & bit));
         if (bit == MD_FEATURE_SHELL && s->shell_group_only)
             cJSON_AddStringToObject(row,"cleanup","process_group");
+        if (bit == MD_FEATURE_FILES_READ || bit == MD_FEATURE_FILES_WRITE) {
+            bool write = bit == MD_FEATURE_FILES_WRITE;
+            unsigned lost = s->files_lost[write];
+            if (lost) {
+                cJSON *roots = cJSON_AddArrayToObject(row,"unavailable_roots");
+                const MdCapabilityRoot *configured = write ? s->policy->write_roots : s->policy->read_roots;
+                for (unsigned j = 0; j < MD_POLICY_ROOT_MAX; ++j)
+                    if (lost & (1u << j)) cJSON_AddItemToArray(roots, cJSON_CreateString(configured[j].id));
+            }
+        }
         cJSON *ops = cJSON_AddArrayToObject(row,"operations");
         for (size_t k = 0; k < HOST_FEATURE_ACTIVITY_LIMIT; ++k) {
             const HostFeatureActivity *op = &s->operations[k];

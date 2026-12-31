@@ -239,7 +239,7 @@ MdMcpCode host_clipboard_begin(HostFiles *f, const HostOperationOwner *o, HostFi
     if (f->stopping) code = MD_MCP_UNAVAILABLE;
     else if (!lease.valid(lease.data) || (d == HOST_FILE_READ && !f->clipboard_read)) code = MD_MCP_DENIED;
     else if (!b || batch_find(f, o, d)) code = MD_MCP_BUSY;
-    else if (d == HOST_FILE_WRITE && (!root || !file_root_ready(root->backend))) code = MD_MCP_UNAVAILABLE;
+    else if (d == HOST_FILE_WRITE && (!root || !file_root_eligible(root->backend))) code = MD_MCP_UNAVAILABLE;
     else if (d == HOST_FILE_WRITE && (bytes > STAGED_MAX - f->staged || bytes > DAILY_MAX - f->committed))
         code = MD_MCP_BUSY;
     if (!code) {

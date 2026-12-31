@@ -22,7 +22,10 @@ __attribute__((format(printf, 2, 3)))
 #endif
 bool file_root_refuse(char *why, const char *fmt, ...); /* records why; returns false */
 void file_root_close(FileRoot *);
-bool file_root_ready(const FileRoot *); /* nonblocking */
+/* Nonblocking: eligible for another open (pinned, not permanently disabled)
+ * versus last observed operational readiness. */
+bool file_root_eligible(const FileRoot *);
+bool file_root_ready(const FileRoot *);
 bool file_root_overlap(FileRoot *, FileRoot *);
 MdMcpCode file_root_open(FileRoot *, const char *relative, const char *token,
                          FileTransfer **out, uint64_t *size);

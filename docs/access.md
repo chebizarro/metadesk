@@ -175,9 +175,21 @@ refuses:
   standard `~/Desktop`, `~/Documents` and `~/Downloads` folders have one, so
   use a subfolder you create.
 
-REASON names the check that failed and the value the host saw. The status
-surfaces (`list_roots`, management `feature_status`) list only usable roots
-and carry no reason, so this log line is where to look. The reasons are:
+REASON names the check that failed at startup and the value the host saw.
+`list_roots` lists only usable roots. The host revalidates pinned roots during
+transfer I/O, not by polling. On POSIX it opens each component of the configured
+path without following symlinks and checks the final device and inode against
+the original directory descriptor, which stays open for transfer I/O. It
+rechecks ownership, mode and (on macOS) ACLs on that descriptor. Windows
+revalidates the held handle chain, file identities and access controls. A
+replacement directory is never adopted; restore the original directory and
+permissions, then start another transfer. A root permanently disabled by
+unsafe cleanup or unsupported publication still requires a restart.
+
+After the host detects runtime loss, `access features` and the Manager name the
+affected root IDs; if none in that direction is usable, the feature reports
+failed and unarmed until a subsequent use revalidates a root. Startup refusal
+details remain in the log. The startup reasons are:
 
 | Reason | Meaning |
 | --- | --- |
@@ -633,10 +645,10 @@ connecting.
 | 0 | Sent and verified, or verified and saved |
 | 1 | Usage error, or the session could not be established |
 | 3 | The destination name exists; nothing was replaced |
-| 4 | The host did not grant the files feature, removed it, or refused the request |
+| 4 | The host did not grant the files feature, removed it, or refused the request (for example, the root is not writable) |
 | 5 | Verification failed (length or SHA-256 receipt mismatch); a download is not saved |
 | 6 | The local file is unreadable, not a regular file, over 64 MiB, or could not be saved |
-| 7 | Cancelled, timed out, disconnected or stopped before finishing |
+| 7 | Cancelled, stopped by the host owner, timed out, or disconnected before finishing |
 | 8 | The upload was published but the host could not confirm durability |
 
 Agents use the MCP file tools instead; see the
