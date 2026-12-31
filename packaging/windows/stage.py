@@ -208,9 +208,13 @@ def check_ffmpeg(ff, repo):
                 'H264_MF_ENCODER'}  # QSV belongs to the x86 Windows profile.
     actual = set(re.findall(r'^#define CONFIG_(\w+(?:ENCODER|DECODER|PARSER)) 1$', components, re.M))
     require(actual == expected, f'codec inventory mismatch: {actual}')
-    patch = '0001-mf-low-latency-vt-bool.patch'
-    require(sha(ff / 'patches' / patch) == sha(repo / 'packaging/ffmpeg/patches' / patch), 'patch receipt mismatch')
-    require(sha(ff / 'source/libavcodec/mfenc.c') == '1f96132f7e595b1a44d753df2423059da2bbd39406d6dd4396e89e27a611c9a1', 'MF patch missing')
+    for patch in ('0001-mf-low-latency-vt-bool.patch', '0002-mf-live-mean-bitrate.patch'):
+        require(sha(ff / 'patches' / patch) == sha(repo / 'packaging/ffmpeg/patches' / patch),
+                f'patch receipt mismatch: {patch}')
+    require(sha(ff / 'source/libavcodec/mfenc.c') == '80c0cb26acede0e2d14d4863e02f6ba3aa3aff34bf43b281391fe1381a35f830',
+            'MF encoder patch missing')
+    require(sha(ff / 'source/configure') == 'b5b6050ad5d147b4c551aaf37ac6525f18754629b75efe2263cbc45786ef740b',
+            'MF configure patch missing')
 
 
 def main():

@@ -81,6 +81,12 @@ compiled inventory does **not** positively qualify NVENC/AMF/QSV on physical GPU
 This is a library-profile build/runtime check, not a signed installer or a full
 Windows application release/dependency-closure qualification.
 
+## Windows live MF mean bitrate
+
+The Windows package also carries `0002-mf-live-mean-bitrate.patch`. It exposes a private entry point on the loaded `avcodec` DLL for `h264_mf`. Metadesk accepts a live update only after `ICodecAPI` reads back the requested mean bitrate. An unpatched DLL, unsupported MFT, or failed update retains the reopen fallback. This does not change the max-rate or buffer contract or enable D3D11 input.
+
+With the packaged DLLs beside `test_encode.exe`, run `MD_TEST_ENCODER=h264_mf MD_TEST_MF_LIVE=1 ./test_encode.exe` in CLANGARM64 to require a full packet count and no extra Annex B IDR across bitrate changes. Run without `MD_TEST_MF_LIVE` against stock FFmpeg to exercise its fallback.
+
 ## Upstream submission handoff — not sent
 
 `patches/upstream/0001-avcodec-mfenc-use-VT_BOOL-for-low-latency-encoder-mo.patch`

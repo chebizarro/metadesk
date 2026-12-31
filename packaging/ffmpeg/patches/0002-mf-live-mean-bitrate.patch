@@ -1,0 +1,48 @@
+--- a/libavcodec/mfenc.c
++++ b/libavcodec/mfenc.c
+@@ -1243,6 +1243,40 @@
+     return 0;
+ }
+ 
++/* Private downstream entry point. The caller serializes it with encode and
++ * keeps the existing reopen path for system DLLs or unsupported MFTs. */
++__declspec(dllexport) int avpriv_md_mf_set_bitrate(AVCodecContext *avctx, unsigned int bitrate);
++int avpriv_md_mf_set_bitrate(AVCodecContext *avctx, unsigned int bitrate)
++{
++    MFContext *c;
++    VARIANT previous = {0}, current = {0};
++    HRESULT hr;
++    int ret = AVERROR_EXTERNAL;
++
++    if (!avctx || !avctx->codec || !avctx->priv_data || !bitrate ||
++        strcmp(avctx->codec->name, "h264_mf"))
++        return AVERROR(EINVAL);
++    c = avctx->priv_data;
++    if (!c->codec_api ||
++        ICodecAPI_IsSupported(c->codec_api, &ff_CODECAPI_AVEncCommonMeanBitRate) != S_OK)
++        return AVERROR(ENOSYS);
++    hr = ICodecAPI_GetValue(c->codec_api, &ff_CODECAPI_AVEncCommonMeanBitRate, &previous);
++    if (FAILED(hr) || previous.vt != VT_UI4)
++        goto done;
++    hr = ICodecAPI_SetValue(c->codec_api, &ff_CODECAPI_AVEncCommonMeanBitRate, FF_VAL_VT_UI4(bitrate));
++    if (SUCCEEDED(hr)) {
++        hr = ICodecAPI_GetValue(c->codec_api, &ff_CODECAPI_AVEncCommonMeanBitRate, &current);
++        if (SUCCEEDED(hr) && current.vt == VT_UI4 && current.ulVal == bitrate)
++            ret = 0;
++        else
++            ICodecAPI_SetValue(c->codec_api, &ff_CODECAPI_AVEncCommonMeanBitRate, &previous);
++    }
++done:
++    VariantClear(&current);
++    VariantClear(&previous);
++    return ret;
++}
++
+ static int mf_init_encoder(AVCodecContext *avctx)
+ {
+     MFContext *c = avctx->priv_data;
+--- a/configure
++++ b/configure
+@@ -7715 +7715 @@
+-mediafoundation_extralibs="-lmfuuid -lole32 -lstrmiids"
++mediafoundation_extralibs="-lmfuuid -lole32 -loleaut32 -lstrmiids"
