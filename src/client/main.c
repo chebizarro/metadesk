@@ -448,9 +448,10 @@ static void clear_held_video(ClientCtx *ctx) {
     while (ctx->held_count) av_frame_free(&ctx->held_video[--ctx->held_count].frame);
 }
 
+/* Drops A/V-held frames only. ready_video is already due and is drawn by the
+ * next present; the lost-video, reset and shutdown paths free it themselves. */
 static void clear_video_clock(ClientCtx *ctx) {
     clear_held_video(ctx);
-    av_frame_free(&ctx->ready_video);
     ctx->incoming_stamp = 0;
     memset(ctx->video_clock, 0, sizeof(ctx->video_clock));
 }
