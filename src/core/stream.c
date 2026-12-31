@@ -1376,8 +1376,7 @@ int md_stream_limit_send_backlog(MdStream *s) {
     if (!lowat_rc) return 0;
 #else
     /* Darwin's option gates writability notifications, not send(). Keep
-     * the send-buffer cap as well. A local bridge socketpair falls back
-     * to SO_SNDBUF; neither option can see the embedded TCP queue. */
+     * the send-buffer cap for video/audio contention. */
     (void)lowat_rc;
 #endif
 #endif
@@ -1411,19 +1410,19 @@ int md_stream_limit_send_backlog(MdStream *s) {
 }
 
 void md_stream_budget_video_backlog(MdStream *s, uint32_t bitrate, uint32_t rtt_ms,
-                                   uint32_t chunk_bytes) {
+                                   uint32_t chunk_bytes, bool bulk) {
 #ifdef TCP_NOTSENT_LOWAT
     int lowat = (int)(chunk_bytes * 2);
-    if (lowat != s->video_lowat) {
+    if (chunk_bytes && lowat != s->video_lowat) {
         s->video_lowat = lowat;
         md_socket_setopt(s->fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, sizeof(lowat));
     }
 #else
     (void)chunk_bytes;
 #endif
-    /* Also cap the local buffer, since Darwin uses NOTSENT_LOWAT only for
-     * readiness and an AF_UNIX bridge doesn't support the TCP option. Use
-     * a quantized bandwidth-delay product for room for in-flight bytes. */
+    /* Darwin's low-water option only gates readiness; pure A/V needs a
+     * bounded send buffer. Bulk shares this socket and cannot be sized
+     * from video bitrate, so restore the full baseline while it runs. */
     if (!s->send_buffer_ceiling) return;
     uint64_t bytes = (uint64_t)bitrate * (rtt_ms > 20 ? rtt_ms : 20) / 8000;
     bytes += chunk_bytes * 2;
@@ -1432,7 +1431,7 @@ void md_stream_budget_video_backlog(MdStream *s, uint32_t bitrate, uint32_t rtt_
 #ifdef __linux__
     cap *= 2;
 #endif
-    if (cap > s->send_buffer_ceiling) cap = s->send_buffer_ceiling;
+    if (bulk || cap > s->send_buffer_ceiling) cap = s->send_buffer_ceiling;
     if (s->video_backlog != cap) {
         s->video_backlog = cap;
 #ifdef __linux__

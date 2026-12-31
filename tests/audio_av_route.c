@@ -53,7 +53,7 @@ typedef struct {
     unsigned idr_bytes;           /* zero uses the ordinary 30 KiB keyframe */
     uint64_t outage_every_ns, outage_ns;
     uint64_t duration_ns;
-    bool internet_jitter;
+    bool internet_jitter, large_recovery;
     enum { ROUTE_CLEAN, ROUTE_STALLS, ROUTE_CONGESTED } kind;
 } RouteShape;
 
@@ -306,7 +306,7 @@ static void route_encode_frame(Route *r, uint64_t stamp, bool request) {
  * its first sample; video is stamped at capture and enqueued at once. */
 static void *route_source(void *arg) {
     Route *r = arg;
-    static uint8_t video[96 * 1024];
+    static uint8_t video[160 * 1024];
     uint64_t next_audio = r->start + ROUTE_BLOCK_NS, next_video = r->start;
     unsigned block = 0;
     pthread_mutex_lock(&r->mu);
@@ -368,20 +368,22 @@ static void *route_source(void *arg) {
                 }
                 route_encode_frame(r, next_video, requested);
             } else {
-                bool periodic = r->frames_sent % 60 == 0;
+                bool periodic = r->frames_sent % (r->shape->large_recovery ? 120 : 60) == 0;
                 bool key = requested || periodic;
                 r->idrs += key;
                 /* The periodic scene change is large. Recovery IDRs encode the
                  * now-static scene, not another synthetic scene change. */
-                unsigned idr_bytes = r->shape->idr_bytes ? (periodic ? r->shape->idr_bytes : 12000) : 30000;
+                unsigned idr_bytes = r->shape->idr_bytes ?
+                    (periodic || r->shape->large_recovery ? r->shape->idr_bytes : 12000) : 30000;
                 pthread_mutex_lock(&r->ctx->client_mu);
                 if (r->frames_sent % 30 == 0) host_enqueue_control(r->ctx, MD_PKT_PING, 0, NULL, 0);
-                host_enqueue(r->ctx, MD_PKT_VIDEO_FRAME, MD_CAP_VIDEO, video, key ? idr_bytes : 6000,
+                unsigned delta_bytes = r->shape->large_recovery ? 10000 : 6000;
+                host_enqueue(r->ctx, MD_PKT_VIDEO_FRAME, MD_CAP_VIDEO, video, key ? idr_bytes : delta_bytes,
                              host_frame_tag(r->ctx->control_epoch, 0), next_video, key);
                 pthread_mutex_unlock(&r->ctx->client_mu);
             }
             ++r->frames_sent;
-            next_video += ROUTE_FRAME_NS;
+            next_video += r->shape->large_recovery ? UINT64_C(16666667) : ROUTE_FRAME_NS;
         }
         pthread_mutex_lock(&r->mu);
     }
@@ -428,7 +430,7 @@ static void route_show(Route *r, uint64_t stamp) {
 /* Encoded comparison mirrors the viewer's bounded hold and latest-ready
  * behavior. Keep the original one-slot workload for the existing guards. */
 static void route_ready(Route *r, uint64_t stamp) {
-    if (!r->encoder) { route_show(r, stamp); return; }
+    if (!r->encoder && !r->shape->large_recovery) { route_show(r, stamp); return; }
     if (r->ready_stamp) ++r->dropped;
     r->ready_stamp = stamp;
 }
@@ -455,10 +457,11 @@ static void route_decoded(Route *r, MdAudioPlayback *pb, uint64_t stamp, uint64_
     MdAudioVideo action = md_audio_video_schedule(md_audio_playback_clock(pb, now), stamp, 0);
     if (action == MD_AUDIO_VIDEO_DROP) { ++r->dropped; return; }
     if (action == MD_AUDIO_VIDEO_HOLD) {
-        if (r->encoder && r->held_count == sizeof(r->held) / sizeof(r->held[0])) {
+        bool bounded_hold = r->encoder || r->shape->large_recovery;
+        if (bounded_hold && r->held_count == sizeof(r->held) / sizeof(r->held[0])) {
             ++r->dropped;
             route_remove_held(r);
-        } else if (!r->encoder && r->held_count) { ++r->dropped; return; }
+        } else if (!bounded_hold && r->held_count) { ++r->dropped; return; }
         r->held[r->held_count].stamp = stamp;
         r->held[r->held_count++].since = now;
         return;
@@ -792,6 +795,15 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     /* The jitter scenario is observational: a 500 ms RTT exceeds the
      * existing 160 ms audio credit window. Do not weaken the normal guards. */
     if (shape->internet_jitter) return (unsigned)atomic_load(&md_test_failures) - failures_before;
+    if (shape->large_recovery && !getenv("MD_ROUTE_LEGACY")) {
+        /* At 60 Hz, a 160 KiB IDR spans about ten capture periods. Keep
+         * its deltas and do not request another IDR. The separate clean and
+         * starvation profiles assert the audio latency and skew limits. */
+        MD_CHECK(r->idrs <= 4);
+        MD_CHECK(r->video_received * 10 >= r->frames_sent * 9);
+        MD_CHECK(r->nshown * 4 >= r->frames_sent * 3);
+        return (unsigned)atomic_load(&md_test_failures) - failures_before;
+    }
     /* The product clock covers every played block; the markers sample the
      * audible output independently and must agree with it. Markers in blocks
      * the playout skipped to absorb device drift are lost, hence 50%. */
@@ -854,6 +866,9 @@ static int test_audio_av_route(void) {
         .jitter_ns = 10 * ROUTE_MS, .bytes_per_s = 250000, .buffer = 48000,
         .outage_every_ns = 1500 * ROUTE_MS, .outage_ns = 100 * ROUTE_MS,
         .duration_ns = 8000 * ROUTE_MS, .kind = ROUTE_CONGESTED};
+    static const RouteShape large_idr = {.name = "large recovery IDR at 60 fps",
+        .delay_ns = 1 * ROUTE_MS, .buffer = 262144, .duration_ns = 6000 * ROUTE_MS,
+        .idr_bytes = 160 * 1024, .large_recovery = true};
     /* Stalls: an unlimited link that delivers nothing either way for 100 ms
      * each second, so no kernel backlog builds and only credit can starve
      * the host. Held credits make the host's blackout the outage plus a
@@ -881,6 +896,10 @@ static int test_audio_av_route(void) {
         md_perf_finish();
         return md_test_report();
     }
+    if (getenv("MD_ROUTE_LARGE_IDR")) {
+        route_run(&large_idr, output);
+        return md_test_report();
+    }
     if (getenv("MD_ROUTE_STARVATION")) {
         md_perf_init();
         route_run(&starvation, output);
@@ -891,5 +910,6 @@ static int test_audio_av_route(void) {
     route_run(&stalls, output);
     route_run(&congested, output);
     route_run(&starvation, output);
+    route_run(&large_idr, output);
     return md_test_report();
 }

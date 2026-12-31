@@ -203,8 +203,10 @@ void md_stream_enable_video_chunks(MdStream *s);
 int md_stream_limit_send_backlog(MdStream *s);
 
 /* Writer-only: bound local TCP backlog when sending negotiated fragments. */
+/* bulk restores the baseline send buffer; chunk_bytes is zero when sending
+ * a bulk packet rather than video. Called only by the writer. */
 void md_stream_budget_video_backlog(MdStream *s, uint32_t bitrate, uint32_t rtt_ms,
-                                   uint32_t chunk_bytes);
+                                   uint32_t chunk_bytes, bool bulk);
 
 /* Receive a framed packet from the stream.
  * Blocks until a complete packet is available, timeout, or error.
