@@ -2,11 +2,13 @@
 export class AdapterError extends Error {
     readonly code: unknown;
     readonly injection: unknown;
+    readonly admissionInvalidArgs: boolean;
 
-    constructor(message: string, details: {code?: unknown; injection?: unknown; cause?: unknown} = {}) {
+    constructor(message: string, details: {code?: unknown; injection?: unknown; cause?: unknown; admissionInvalidArgs?: boolean} = {}) {
         super(message, {cause: details.cause});
         this.code = details.code;
         this.injection = details.injection;
+        this.admissionInvalidArgs = details.admissionInvalidArgs ?? false;
     }
 }
 export interface Observation { screenshot_id: string; width: number; height: number; }
@@ -33,7 +35,8 @@ function inspectResult(value: unknown, expectImage: boolean, coordinateReference
     }
     const {injection, effect} = metadata;
     if (result.isError === true)
-        throw new AdapterError("Metadesk refused or failed the call", {code: metadata.code, injection});
+        throw new AdapterError("Metadesk refused or failed the call", {code: metadata.code, injection,
+            admissionInvalidArgs: metadata.state === "failed" && metadata.code === "invalid_args" && !("injection" in metadata)});
     if (("isError" in result && result.isError !== false) || metadata.state !== "ready" ||
         "code" in metadata || "observation_code" in metadata ||
         !((injection === "none" && effect === "none") || (injection === "submitted" && effect === "unverified")))
