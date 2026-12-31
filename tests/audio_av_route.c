@@ -53,6 +53,7 @@ typedef struct {
     unsigned idr_bytes;           /* zero uses the ordinary 30 KiB keyframe */
     uint64_t outage_every_ns, outage_ns;
     uint64_t duration_ns;
+    bool internet_jitter;
     enum { ROUTE_CLEAN, ROUTE_STALLS, ROUTE_CONGESTED } kind;
 } RouteShape;
 
@@ -87,6 +88,13 @@ static uint64_t route_due(RouteRelay *r, unsigned lane, size_t n, uint64_t now) 
     uint64_t start = now > l->link_free ? now : l->link_free;
     l->link_free = start + (lane == 0 && s->bytes_per_s ? n * UINT64_C(1000000000) / s->bytes_per_s : 0);
     uint64_t due = l->link_free + s->delay_ns + (s->jitter_ns ? r->rng % (s->jitter_ns + 1) : 0);
+    /* Keep the media direction steady and vary the return path delay in
+     * repeatable 600 ms epochs. The FIFO models TCP head-of-line blocking. */
+    if (s->internet_jitter && lane == 1) {
+        static const unsigned extra_ms[] = {0, 220, 450, 90, 310, 30, 165};
+        due += extra_ms[((now - r->start) / (600 * ROUTE_MS)) %
+                         (sizeof(extra_ms) / sizeof(extra_ms[0]))] * ROUTE_MS;
+    }
     if (s->outage_every_ns) {
         uint64_t phase = (due - r->start) % s->outage_every_ns;
         if (phase < s->outage_ns) due += s->outage_ns - phase;
@@ -230,6 +238,11 @@ typedef struct {
     bool stop;
     pthread_t source, reader;
     MdStream *host_stream;
+    MdEncoder *encoder;
+    MdBitrateCtrl *rate;
+    atomic_uint fresh_rtt;
+    uint32_t target, rate_samples, rtt_min, rtt_max;
+    double target_sum, target_sq_sum;
     const char *output;
     uint64_t marker_ns[ROUTE_MAX];
     unsigned markers, frames_sent, blocks, idrs, video_received;
@@ -240,8 +253,9 @@ typedef struct {
     uint64_t estimates[ROUTE_MAX * 4];
     unsigned nsamples, nshown, nestimates, dropped, unpaired, resets, packets, starved;
     uint64_t last_position, last_stamp;
-    bool held;
-    uint64_t held_stamp, held_since;
+    unsigned held_count;
+    struct { uint64_t stamp, since; } held[6];
+    uint64_t ready_stamp;
 } Route;
 
 static void route_build_markers(Route *r) {
@@ -254,6 +268,38 @@ static void route_build_markers(Route *r) {
             float v = (float)(0.5 * env * sin(2 * M_PI * route_tones[k] * i / 48000.0));
             r->block[k][2 * i] = r->block[k][2 * i + 1] = v;
         }
+}
+
+static void route_encoded(const MdEncodedPacket *pkt, void *arg) {
+    Route *r = arg;
+    r->idrs += pkt->is_key;
+    pthread_mutex_lock(&r->ctx->client_mu);
+    host_enqueue(r->ctx, MD_PKT_VIDEO_FRAME, MD_CAP_VIDEO, pkt->data, pkt->size,
+                 pkt->tag, pkt->capture_ns, pkt->is_key);
+    pthread_mutex_unlock(&r->ctx->client_mu);
+}
+
+enum { ROUTE_WIDTH = 640, ROUTE_HEIGHT = 360 };
+
+static void route_encode_frame(Route *r, uint64_t stamp, bool request) {
+    static uint8_t bgra[ROUTE_WIDTH * ROUTE_HEIGHT * 4];
+    uint32_t scene = r->frames_sent / 60 + 1, noise = r->frames_sent + 1;
+    for (unsigned y = 0; y < ROUTE_HEIGHT; ++y)
+        for (unsigned x = 0; x < ROUTE_WIDTH; ++x) {
+            uint32_t v = (x / 32 + y / 32 + scene) * 7u;
+            if (x < 112 && y < 80) {
+                noise = noise * 1664525u + 1013904223u;
+                v = noise >> 16;
+            }
+            size_t i = (y * ROUTE_WIDTH + x) * 4u;
+            bgra[i] = v;
+            bgra[i + 1] = v >> 1;
+            bgra[i + 2] = v >> 2;
+            bgra[i + 3] = 255;
+        }
+    if (request) md_encoder_force_keyframe(r->encoder);
+    MD_CHECK(!md_encoder_submit_stamped(r->encoder, bgra, ROUTE_WIDTH * 4, MD_PIX_FMT_BGRA,
+        -1, host_frame_tag(r->ctx->control_epoch, 0), stamp, route_encoded, r));
 }
 
 /* The capture device: a 20 ms block is delivered once filled, stamped with
@@ -285,17 +331,55 @@ static void *route_source(void *arg) {
         }
         if (now >= next_video) {
             bool requested = atomic_exchange(&r->ctx->initial_frame_requested, false);
-            bool periodic = r->frames_sent % 60 == 0;
-            bool key = requested || periodic;
-            r->idrs += key;
-            /* The periodic scene change is large. Recovery IDRs encode the
-             * now-static scene, not another synthetic scene change. */
-            unsigned idr_bytes = r->shape->idr_bytes ? (periodic ? r->shape->idr_bytes : 12000) : 30000;
-            pthread_mutex_lock(&r->ctx->client_mu);
-            if (r->frames_sent % 30 == 0) host_enqueue_control(r->ctx, MD_PKT_PING, 0, NULL, 0);
-            host_enqueue(r->ctx, MD_PKT_VIDEO_FRAME, MD_CAP_VIDEO, video, key ? idr_bytes : 6000,
-                         host_frame_tag(r->ctx->control_epoch, 0), next_video, key);
-            pthread_mutex_unlock(&r->ctx->client_mu);
+            if (r->encoder) {
+                MdStreamStats st;
+                md_stream_get_stats(r->host_stream, &st);
+                if (r->frames_sent % 6 == 0) {
+                    uint32_t raw = atomic_exchange(&r->fresh_rtt, 0);
+                    if (raw) {
+                        if (!r->rtt_min || raw < r->rtt_min) r->rtt_min = raw;
+                        if (raw > r->rtt_max) r->rtt_max = raw;
+                    }
+                    uint32_t now_ms = md_stream_now_ms(), target = r->target;
+#ifdef MD_ROUTE_BASELINE
+                    (void)now_ms;
+                    if (r->frames_sent % 30 == 0 && st.avg_rtt_ms) {
+                        target = md_bitrate_ctrl_update(r->rate, st.avg_rtt_ms, now_ms);
+                        pthread_mutex_lock(&r->ctx->client_mu);
+                        r->ctx->writer.video_bitrate = target;
+                        pthread_mutex_unlock(&r->ctx->client_mu);
+                    }
+#else
+                    target = host_update_video_rate(r->ctx, r->rate, raw, now_ms);
+#endif
+                    if (target != r->target) {
+                        MD_CHECK(!md_encoder_set_bitrate(r->encoder, target));
+                        r->target = target;
+                    }
+                    r->rate_samples++;
+                    r->target_sum += target;
+                    r->target_sq_sum += (double)target * target;
+                }
+                /* Identical ping cadence for A/B. */
+                if (r->frames_sent % 30 == 0) {
+                    pthread_mutex_lock(&r->ctx->client_mu);
+                    host_enqueue_control(r->ctx, MD_PKT_PING, 0, NULL, 0);
+                    pthread_mutex_unlock(&r->ctx->client_mu);
+                }
+                route_encode_frame(r, next_video, requested);
+            } else {
+                bool periodic = r->frames_sent % 60 == 0;
+                bool key = requested || periodic;
+                r->idrs += key;
+                /* The periodic scene change is large. Recovery IDRs encode the
+                 * now-static scene, not another synthetic scene change. */
+                unsigned idr_bytes = r->shape->idr_bytes ? (periodic ? r->shape->idr_bytes : 12000) : 30000;
+                pthread_mutex_lock(&r->ctx->client_mu);
+                if (r->frames_sent % 30 == 0) host_enqueue_control(r->ctx, MD_PKT_PING, 0, NULL, 0);
+                host_enqueue(r->ctx, MD_PKT_VIDEO_FRAME, MD_CAP_VIDEO, video, key ? idr_bytes : 6000,
+                             host_frame_tag(r->ctx->control_epoch, 0), next_video, key);
+                pthread_mutex_unlock(&r->ctx->client_mu);
+            }
             ++r->frames_sent;
             next_video += ROUTE_FRAME_NS;
         }
@@ -314,7 +398,12 @@ static void *route_host_reader(void *arg) {
         uint8_t *payload = NULL;
         if (md_stream_recv(r->host_stream, &h, &payload, 0)) break;
         if (h.type == MD_PKT_FEATURE) host_handle_feature(r->ctx, &h, payload);
-        else if (h.type == MD_PKT_PONG) md_stream_handle_pong(r->host_stream, &h);
+        else if (h.type == MD_PKT_PONG) {
+            md_stream_handle_pong(r->host_stream, &h);
+            MdStreamStats st;
+            md_stream_get_stats(r->host_stream, &st);
+            atomic_store(&r->fresh_rtt, st.last_rtt_ms);
+        }
         free(payload);
     }
     return NULL;
@@ -336,15 +425,29 @@ static void route_show(Route *r, uint64_t stamp) {
         r->shown[r->nshown++] = (RouteShown){(uint64_t)st.st_size / (2 * sizeof(float)), stamp};
 }
 
-/* Mirrors present_held_video and on_decoded in src/client/main.c. */
+/* Encoded comparison mirrors the viewer's bounded hold and latest-ready
+ * behavior. Keep the original one-slot workload for the existing guards. */
+static void route_ready(Route *r, uint64_t stamp) {
+    if (!r->encoder) { route_show(r, stamp); return; }
+    if (r->ready_stamp) ++r->dropped;
+    r->ready_stamp = stamp;
+}
+
+static void route_remove_held(Route *r) {
+    --r->held_count;
+    memmove(r->held, r->held + 1, r->held_count * sizeof(r->held[0]));
+}
+
 static void route_present_held(Route *r, MdAudioPlayback *pb, uint64_t now) {
-    if (!r->held) return;
-    MdAudioVideo action = md_audio_video_schedule(md_audio_playback_clock(pb, now), r->held_stamp,
-                                                  now - r->held_since);
-    if (action == MD_AUDIO_VIDEO_HOLD) return;
-    if (action == MD_AUDIO_VIDEO_SHOW) route_show(r, r->held_stamp);
-    else ++r->dropped;
-    r->held = false;
+    uint64_t clock = md_audio_playback_clock(pb, now);
+    while (r->held_count) {
+        MdAudioVideo action = md_audio_video_schedule(clock, r->held[0].stamp,
+                                                      now - r->held[0].since);
+        if (action == MD_AUDIO_VIDEO_HOLD) return;
+        if (action == MD_AUDIO_VIDEO_SHOW) route_ready(r, r->held[0].stamp);
+        else ++r->dropped;
+        route_remove_held(r);
+    }
 }
 
 static void route_decoded(Route *r, MdAudioPlayback *pb, uint64_t stamp, uint64_t now) {
@@ -352,14 +455,17 @@ static void route_decoded(Route *r, MdAudioPlayback *pb, uint64_t stamp, uint64_
     MdAudioVideo action = md_audio_video_schedule(md_audio_playback_clock(pb, now), stamp, 0);
     if (action == MD_AUDIO_VIDEO_DROP) { ++r->dropped; return; }
     if (action == MD_AUDIO_VIDEO_HOLD) {
-        if (r->held) { ++r->dropped; return; }
-        r->held = true;
-        r->held_stamp = stamp;
-        r->held_since = now;
+        if (r->encoder && r->held_count == sizeof(r->held) / sizeof(r->held[0])) {
+            ++r->dropped;
+            route_remove_held(r);
+        } else if (!r->encoder && r->held_count) { ++r->dropped; return; }
+        r->held[r->held_count].stamp = stamp;
+        r->held[r->held_count++].since = now;
         return;
     }
-    if (r->held) { ++r->dropped; r->held = false; }
-    route_show(r, stamp);
+    r->dropped += r->held_count;
+    r->held_count = 0;
+    route_ready(r, stamp);
 }
 
 static int route_compare(const void *a, const void *b) {
@@ -501,6 +607,16 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     ctx.session = &s;
     ctx.services = &services;
     ctx.quality.bitrate = shape->bytes_per_s ? (uint32_t)shape->bytes_per_s * 8 : MD_ENCODER_DEFAULT_BITRATE;
+    atomic_init(&r->fresh_rtt, 0);
+    if (getenv("MD_ROUTE_ENCODED")) {
+        r->target = ctx.quality.bitrate;
+        r->rate = md_bitrate_ctrl_create(&(MdBitrateCtrlConfig){
+            .max_bitrate = r->target, .min_bitrate = r->target / 16, .initial_bitrate = r->target});
+        r->encoder = md_encoder_create(&(MdEncoderConfig){.width = ROUTE_WIDTH,
+            .height = ROUTE_HEIGHT, .fps = 30, .bitrate = r->target});
+        if (!r->encoder || !r->rate) abort();
+        printf("  route encoder: %s\n", md_encoder_get_name(r->encoder));
+    }
     MD_CHECK(!pthread_mutex_init(&ctx.client_mu, NULL));
     MD_CHECK(!host_start_writer(&ctx, p.host));
     r->ctx = &ctx;
@@ -584,10 +700,15 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
             /* clear_video_clock() */
             revision = md_audio_playback_revision(pb);
             ++r->resets;
-            r->held = false;
+            r->held_count = 0;
+            r->ready_stamp = 0;
             incoming_stamp = 0;
         }
         route_present_held(r, pb, now);
+        if (r->ready_stamp) {
+            route_show(r, r->ready_stamp);
+            r->ready_stamp = 0;
+        }
         struct stat st;
         if (!stat(output, &st) && r->nsamples < ROUTE_MAX * 2)
             r->samples[r->nsamples++] = (RouteSample){md_monotonic_ns(),
@@ -602,6 +723,8 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
     pthread_join(r->source, NULL);
+    md_encoder_destroy(r->encoder);
+    md_bitrate_ctrl_destroy(r->rate);
     uint64_t writer_cpu_ns = route_thread_cpu_ns(ctx.writer.thread);
     MdStreamStats writer_sample;
     md_stream_get_stats(p.host, &writer_sample);
@@ -648,6 +771,27 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     route_print("capture→playout (SDL output)", res.latency, res.measured);
     route_print("capture→playout (playback clock)", r->estimates, r->nestimates);
     route_print("|A/V skew| at presentation", res.skew, res.skews);
+    if (r->rate_samples) {
+        uint64_t intervals[ROUTE_MAX], latency[ROUTE_MAX];
+        unsigned n = 0;
+        for (unsigned k = 1; k < r->nshown; ++k) {
+            if (r->shown[k - 1].capture < r->start + ROUTE_WARMUP_NS) continue;
+            intervals[n] = (r->shown[k].output_frames - r->shown[k - 1].output_frames) *
+                UINT64_C(1000000000) / 48000;
+            uint64_t t = route_time_of(r, r->shown[k].output_frames);
+            latency[n++] = t > r->shown[k].capture ? t - r->shown[k].capture : 0;
+        }
+        double mean = r->target_sum / r->rate_samples;
+        printf("  target mean %.0f bps, stddev %.0f bps; RTT %u–%u ms; "
+               "present jitter %.1f ms, capture to present p95 %.1f ms\n",
+               mean, sqrt(fmax(0, r->target_sq_sum / r->rate_samples - mean * mean)),
+               r->rtt_min, r->rtt_max,
+               n ? (route_pct(intervals, n, 95) - route_pct(intervals, n, 50)) / 1e6 : NAN,
+               n ? route_pct(latency, n, 95) / 1e6 : NAN);
+    }
+    /* The jitter scenario is observational: a 500 ms RTT exceeds the
+     * existing 160 ms audio credit window. Do not weaken the normal guards. */
+    if (shape->internet_jitter) return (unsigned)atomic_load(&md_test_failures) - failures_before;
     /* The product clock covers every played block; the markers sample the
      * audible output independently and must agree with it. Markers in blocks
      * the playout skipped to absorb device drift are lost, hence 50%. */
@@ -723,6 +867,20 @@ static int test_audio_av_route(void) {
     static const RouteShape starvation = {.name = "md-alwg", .delay_ns = 10 * ROUTE_MS,
         .jitter_ns = 10 * ROUTE_MS, .bytes_per_s = 250000, .buffer = 48000,
         .idr_bytes = 96 * 1024, .duration_ns = 8000 * ROUTE_MS, .kind = ROUTE_CONGESTED};
+    static const RouteShape jitter = {.name = "internet jitter", .delay_ns = 25 * ROUTE_MS,
+        .internet_jitter = true, .bytes_per_s = 250000, .buffer = 48000,
+        .duration_ns = 12000 * ROUTE_MS, .kind = ROUTE_CONGESTED};
+    const char *profile = getenv("MD_ROUTE_ENCODED");
+    if (profile) {
+        const RouteShape *shape = !strcmp(profile, "clean") ? &clean :
+            !strcmp(profile, "congested") ? &congested :
+            !strcmp(profile, "jitter") ? &jitter : NULL;
+        if (!shape) { unlink(output); return 1; }
+        md_perf_init();
+        route_run(shape, output);
+        md_perf_finish();
+        return md_test_report();
+    }
     if (getenv("MD_ROUTE_STARVATION")) {
         md_perf_init();
         route_run(&starvation, output);
