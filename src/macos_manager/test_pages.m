@@ -1889,7 +1889,13 @@ static BOOL BoundClientAccess(NSString *root) {
     /* A subscription update can arrive while the sheet is up, including
      * changes to host feature activity that don't change this grant. */
     NSMutableDictionary *next=[snapshot mutableCopy]; next[@"revision"]=@25;
+    NSMutableArray *lost=[rows mutableCopy];
+    lost[[names indexOfObject:@"files-read"]]=@{@"feature":@"files-read",@"armed":@NO,
+        @"state":@"failed",@"operations":@[],@"unavailable_roots":@[@"out"]};
+    next[@"feature_status"]=lost;
     link.push(@"Connected",next,policy,nil,NO);
+    CHECK(LabelContains(j.local.accessView,@"files-read · Root out unavailable"));
+    CHECK(!LabelContains(j.local.accessView,@"files-read · ready · Armed"));
     NSButton *save=Button(sheet,@"Save Access");
     CHECK(save.enabled);
     link.editError=@"Publication was not confirmed.";

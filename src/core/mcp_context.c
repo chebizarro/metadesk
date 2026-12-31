@@ -643,6 +643,8 @@ static const struct { const char *code, *message; } errors[] = {
     [MD_MCP_IO_ERROR] = {"io_error", "Operation failed"},
     [MD_MCP_NAME_EXISTS] = {"name_exists", "Name already exists"},
     [MD_MCP_PROCESS_FAILED] = {"process_failed", "Process failed"},
+    [MD_MCP_ROOT_NOT_WRITABLE] = {"root_not_writable", "The host root is not writable"},
+    [MD_MCP_STOPPED_BY_OWNER] = {"stopped_by_owner", "File transfer stopped by the host owner"},
 };
 
 const char *md_mcp_code_name(MdMcpCode code)

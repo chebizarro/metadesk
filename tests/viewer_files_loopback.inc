@@ -545,6 +545,91 @@ static void vf_cli(ViewerFileLoop *l, MdSession *session, const char *local, con
              md_viewer_file_exit_code(MD_VIEWER_FILE_UNCONFIRMED) == 8);
 }
 
+static cJSON *vf_read_status(MdHostAccess *access) {
+    cJSON *snapshot = cJSON_CreateObject(), *row;
+    access->feature_snapshot(access->feature_data, snapshot);
+    cJSON_ArrayForEach(row, cJSON_GetObjectItemCaseSensitive(snapshot, "feature_status"))
+        if (!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(row, "feature")), "files-read"))
+            break;
+    cJSON *status = cJSON_Duplicate(row, true);
+    cJSON_Delete(snapshot);
+    return status;
+}
+
+static void vf_root_and_stop(ViewerFileLoop *l, MdHostAccess *mgmt, const char *upload,
+                             const char *dest, const char *export_path) {
+    vf_drop(l, upload, -1);
+    md_viewer_file_send(&l->file, "export", "forbidden.bin", l->grants, l->now);
+    vf_run(l, 0);
+    vf_status(l, "The host root is not writable");
+    vf_outcome(l, MD_VIEWER_FILE_REFUSED, 4);
+
+    md_viewer_file_receive(&l->file, "export", "missing.bin", l->grants);
+    vf_choose(l, MD_FILE_OK, dest);
+    vf_run(l, 0);
+    vf_status(l, "Host refused or stopped the file transfer (not_found)");
+    vf_outcome(l, MD_VIEWER_FILE_REFUSED, 4);
+    MD_CHECK(access(dest, F_OK) == -1 && vf_host_idle(l));
+
+    vf_reset_bucket(l);
+    md_viewer_file_receive(&l->file, "export", "report.bin", l->grants);
+    vf_choose(l, MD_FILE_OK, dest);
+    vf_run(l, MD_FEATURE_DATA_MAX); /* stop a receive after data, before completion */
+    MD_CHECK(md_viewer_file_busy(&l->file) && l->file.progress >= MD_FEATURE_DATA_MAX);
+    cJSON *status = vf_read_status(mgmt);
+    cJSON *operation = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(status, "operations"), 0);
+    const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(operation, "operation_id"));
+    MD_CHECK(id && !mgmt->feature_stop(mgmt->feature_data, MD_FEATURE_FILES_READ, strtoull(id, NULL, 10)));
+    cJSON_Delete(status);
+    vf_run(l, 0);
+    vf_status(l, "File transfer stopped by the host owner");
+    vf_outcome(l, MD_VIEWER_FILE_CANCELLED, 7);
+    MD_CHECK(access(dest, F_OK) == -1 && vf_host_idle(l));
+
+#ifndef _WIN32
+    char moved[MD_POLICY_PATH_MAX + 8];
+    snprintf(moved, sizeof(moved), "%s-moved", export_path);
+    MD_CHECK(rename(export_path, moved) == 0);
+    md_viewer_file_receive(&l->file, "export", "report.bin", l->grants);
+    vf_choose(l, MD_FILE_OK, dest);
+    vf_run(l, 0);
+    vf_status(l, "Host refused or stopped the file transfer (unavailable)");
+    status = vf_read_status(mgmt);
+    MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(status, "state")), "failed"));
+    MD_CHECK(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(status, "armed")));
+    cJSON *root = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(status, "unavailable_roots"), 0);
+    MD_CHECK(cJSON_IsString(root) && !strcmp(root->valuestring, "export"));
+    cJSON_Delete(status);
+    MD_CHECK(access(dest, F_OK) == -1 && vf_host_idle(l));
+    MD_CHECK(rename(moved, export_path) == 0);
+    vf_reset_bucket(l);
+    md_viewer_file_receive(&l->file, "export", "report.bin", l->grants);
+    vf_choose(l, MD_FILE_OK, dest);
+    vf_run(l, 0);
+    vf_outcome(l, MD_VIEWER_FILE_DONE, 0);
+    status = vf_read_status(mgmt);
+    MD_CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(status, "state")), "ready"));
+    MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(status, "armed")));
+    MD_CHECK(!cJSON_GetObjectItemCaseSensitive(status, "unavailable_roots"));
+    cJSON_Delete(status);
+    MD_CHECK(!unlink(dest) && vf_host_idle(l));
+#else
+    (void)export_path;
+#endif
+
+    /* A write-only viewer must not be able to enumerate export IDs. */
+    l->host->session->features = l->grants = MD_FEATURE_FILES_WRITE;
+    host_file_binding_project(l->host->file_binding, l->grants, MD_CAP_VIDEO);
+    const char *targets[] = {"export", "unknown"};
+    for (size_t i = 0; i < sizeof(targets) / sizeof(*targets); ++i) {
+        vf_drop(l, upload, -1);
+        md_viewer_file_send(&l->file, targets[i], "forbidden.bin", l->grants, l->now);
+        vf_run(l, 0);
+        vf_status(l, "The host root is not writable");
+        vf_outcome(l, MD_VIEWER_FILE_REFUSED, 4);
+    }
+}
+
 static void test_viewer_files_loopback(void) {
     char dir[MD_POLICY_PATH_MAX], path[MD_POLICY_PATH_MAX];
     char local[MD_POLICY_PATH_MAX], drop[MD_POLICY_PATH_MAX], saved[MD_POLICY_PATH_MAX];
@@ -860,6 +945,15 @@ static void test_viewer_files_loopback(void) {
     vf_typed(l, local, drop, upload, original);
     vf_cli(l, &session, local, drop, upload, original);
 
+    MdHostAccess mgmt;
+    MD_CHECK(!md_host_access_init(&mgmt));
+    host_services_bind_status(&services, &mgmt);
+    host_services_status_arm(&services, MD_FEATURE_FILES_READ);
+    services.stream_data = &host;
+    services.stream_stop = host_stop_stream_feature;
+    fx_join(saved, local, "root-stop.bin");
+    vf_root_and_stop(l, &mgmt, upload, saved, policy.read_roots[0].path);
+
     md_viewer_file_clear(&l->file, NULL, false);
     md_feature_operations_clear(&l->ops);
     host_clear_features(&host);
@@ -868,6 +962,7 @@ static void test_viewer_files_loopback(void) {
     pthread_mutex_destroy(&host.client_mu);
     destroy_pair(p);
     host_services_destroy(&services);
+    md_host_access_destroy(&mgmt);
     fx_unlock(&lock, dir);
     fx_join(path, drop, "sent.bin"); unlink(path);
     fx_join(path, local, "saved.bin"); unlink(path);

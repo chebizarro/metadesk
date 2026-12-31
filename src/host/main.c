@@ -2040,6 +2040,10 @@ static void host_file_receive(HostCtx *ctx, const MdFeatureFrame *frame, MdFeatu
         HostFileLease lease = {binding, write ? host_file_write_valid : host_file_read_valid,
             host_file_binding_retain, host_file_binding_release};
         r = host_files_begin(files, &owner, lease, &spec);
+        /* No matching write root: report it the same way for unknown and
+         * export-only IDs, without disclosing whether an export exists.
+         * A missing download file is resolved later by the worker. */
+        if (write && r.code == MD_MCP_NOT_FOUND) r.code = MD_MCP_ROOT_NOT_WRITABLE;
         if (!r.code) {
             ctx->file_ops[index].id = op->id;
             memcpy(ctx->file_ops[index].handle, r.handle, sizeof(r.handle));
@@ -2171,9 +2175,9 @@ static bool host_stop_stream_feature(void *data, uint32_t feature, uint64_t id) 
         }
         if (host_file_feature_kind(op->feature) && ctx->file_ops[i].id == op->id && !ctx->file_ops[i].clipboard) {
             md_feature_queue_cancel(&ctx->writer.feature, op->id);
-            op->service_error = MD_MCP_CANCELLED;
+            op->service_error = MD_MCP_STOPPED_BY_OWNER;
             HostOperationOwner owner = host_file_owner(ctx);
-            HostFileResult r = host_files_cancel(host_services_files(ctx->services), &owner,
+            HostFileResult r = host_files_stop_viewer(host_services_files(ctx->services), &owner,
                 op->feature == MD_WIRE_FILES_WRITE ? HOST_FILE_WRITE : HOST_FILE_READ,
                 ctx->file_ops[i].handle);
             host_file_result_clear(&r);
@@ -2707,7 +2711,7 @@ static MdMcpOutcome host_mcp_screenshot_start(void *data, const MdMcpCaller *cal
 static uint32_t host_mcp_ready(void *data) {
     HostServices *s = data;
     if (atomic_load(&s->fenced)) return 0;
-    uint32_t ready = host_files_ready(host_services_files(s));
+    uint32_t ready = host_files_eligible(host_services_files(s));
 #ifdef MD_HAVE_SCREENSHOT
     if (s->screenshot.instance) ready |= host_screenshot_providers.ready(s->screenshot.instance);
 #endif

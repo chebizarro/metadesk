@@ -639,6 +639,15 @@ static NSString *MDFeatureOwner(NSDictionary *op, NSString **npub) {
         BOOL armed = [f[@"armed"] respondsToSelector:@selector(boolValue)] && [f[@"armed"] boolValue];
         [self addFeatureRowTo:section text:[NSString stringWithFormat:@"%@ · %@%@",name,f[@"state"] ?: @"",armed ? @" · Armed" : @""]
             feature:name operation:nil stop:armed || [ops count] > 0 tooltip:nil];
+        id roots = f[@"unavailable_roots"];
+        if ([roots isKindOfClass:NSArray.class])
+            for (id root in roots) {
+                if (![root isKindOfClass:NSString.class]) continue;
+                NSString *rootID = MDHostBoundText(root, 32);
+                if (rootID.length)
+                    [self addFeatureRowTo:section text:[NSString stringWithFormat:@"%@ · Root %@ unavailable",name,rootID]
+                        feature:name operation:nil stop:NO tooltip:nil];
+            }
         for (NSDictionary *op in ops) {
             if (![op isKindOfClass:NSDictionary.class] || ![op[@"operation_id"] isKindOfClass:NSString.class]) continue;
             NSString *npub = nil, *owner = MDFeatureOwner(op,&npub);

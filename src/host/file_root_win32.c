@@ -32,7 +32,7 @@ struct FileRoot {
     TOKEN_USER *user;
     PSECURITY_DESCRIPTOR private_sd;
     bool write;
-    atomic_bool enabled;
+    atomic_bool enabled, current;
 };
 
 struct FileTransfer {
@@ -312,6 +312,7 @@ static FileRoot *pin_root(const char *path, HostFileDirection direction, bool cl
     }
     if (!clipboard && !controlled_why(r, h, false, why)) goto fail;
     atomic_init(&r->enabled, true);
+    atomic_init(&r->current, true);
     return r;
 fail:
     file_root_close(r);
@@ -335,21 +336,28 @@ void file_root_close(FileRoot *r) {
     free(r);
 }
 
-bool file_root_ready(const FileRoot *r) {
+bool file_root_eligible(const FileRoot *r) {
     return r && atomic_load(&r->enabled);
 }
 
+bool file_root_ready(const FileRoot *r) {
+    return file_root_eligible(r) && atomic_load(&r->current);
+}
+
 static bool root_current_why(FileRoot *r, char *why) {
-    if (!file_root_ready(r)) return file_root_refuse(why, "it was disabled after pinning");
+    if (!file_root_eligible(r)) return file_root_refuse(why, "it was disabled after pinning");
     BY_HANDLE_FILE_INFORMATION id;
     for (size_t i = 0; i < r->count; ++i)
         if (!info(r->dirs[i], &id, true) || !same(&id, &r->ids[i])) {
             file_root_refuse(why, "its path now names a different directory than the one pinned");
             goto lost;
         }
-    if (r->clipboard || controlled_why(r, r->dirs[r->count - 1], false, why)) return true;
+    if (r->clipboard || controlled_why(r, r->dirs[r->count - 1], false, why)) {
+        atomic_store(&r->current, true);
+        return true;
+    }
 lost:
-    atomic_store(&r->enabled, false);
+    atomic_store(&r->current, false);
     return false;
 }
 

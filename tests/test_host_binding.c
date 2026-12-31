@@ -4545,12 +4545,16 @@ static void test_file_adapters(void) {
     file_wait(&ctx,HOST_FILE_WRITE);
     uint64_t activity = ctx.feature_ops.active[0].local_activity;
     MD_CHECK(activity && host_stop_stream_feature(&ctx, MD_FEATURE_FILES_WRITE,activity));
-    file_wait(&ctx,HOST_FILE_WRITE);
+    HostOperationOwner stopped_owner = host_file_owner(&ctx);
+    HostFileResult stopped = host_files_test_wait(host_services_files(ctx.services), &stopped_owner,
+        HOST_FILE_WRITE, ctx.file_ops[0].handle);
+    MD_CHECK(stopped.code == MD_MCP_STOPPED_BY_OWNER && !stopped.published);
+    host_file_result_clear(&stopped);
     host_file_pump(&ctx);
     f = get_file_frame(p,&payload,&lanes);
     state = md_feature_parse_json(&f);
     MD_CHECK(f.operation_id == 3 && f.kind == MD_FEATURE_STATE &&
-             !strcmp(cJSON_GetObjectItem(state,"error")->valuestring,"cancelled"));
+             !strcmp(cJSON_GetObjectItem(state,"error")->valuestring,"stopped_by_owner"));
     cJSON_Delete(state);
     free(payload);
     MD_CHECK(path_absent(path));

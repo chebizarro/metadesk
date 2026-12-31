@@ -201,6 +201,47 @@ static void add_acl(const char *path) {
 }
 #endif
 
+static MdMcpCode try_open(FileRoot *root) {
+    FileTransfer *f = NULL;
+    uint64_t size = 0;
+    MdMcpCode code = file_root_open(root, "fixture", NULL, &f, &size);
+    MD_CHECK(file_root_dispose(f));
+    return code;
+}
+
+static void runtime_checks(const char *base) {
+    char parent[PATH_CAP], moved[PATH_CAP], path[PATH_CAP], file[PATH_CAP];
+    make_dir(join(base, "parent", parent), 0700);
+    make_dir(join(parent, "export", path), 0700);
+    int fd = open(join(path, "fixture", file), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    MD_CHECK(fd >= 0 && close(fd) == 0);
+    FileRoot *r = file_root_pin(path, HOST_FILE_READ, NULL);
+    MD_CHECK(r && try_open(r) == MD_MCP_OK);
+    if (!r) return;
+
+    /* An intermediate symlink can resolve to the very same inode. Reject
+     * the alias anyway; testing only the final path identity is insufficient. */
+    MD_CHECK(rename(parent, join(base, "parent-moved", moved)) == 0);
+    MD_CHECK(symlink(moved, parent) == 0);
+    MD_CHECK(try_open(r) == MD_MCP_UNAVAILABLE && !file_root_ready(r));
+    MD_CHECK(unlink(parent) == 0 && rename(moved, parent) == 0);
+    MD_CHECK(try_open(r) == MD_MCP_OK && file_root_ready(r));
+
+    MD_CHECK(chmod(path, 0770) == 0);
+    MD_CHECK(try_open(r) == MD_MCP_UNAVAILABLE && !file_root_ready(r));
+    MD_CHECK(chmod(path, 0700) == 0);
+    MD_CHECK(try_open(r) == MD_MCP_OK && file_root_ready(r));
+#ifdef __APPLE__
+    add_acl(path);
+    MD_CHECK(try_open(r) == MD_MCP_UNAVAILABLE && !file_root_ready(r));
+    acl_t none = acl_init(0);
+    MD_CHECK(none && acl_set_file(path, ACL_TYPE_EXTENDED, none) == 0);
+    acl_free(none);
+    MD_CHECK(try_open(r) == MD_MCP_OK && file_root_ready(r));
+#endif
+    file_root_close(r);
+}
+
 int main(void) {
     host_files_test_log = capture;
     char temp[] = "file-root-reasons.XXXXXX", a[PATH_CAP], b[PATH_CAP];
@@ -209,6 +250,7 @@ int main(void) {
     MD_CHECK(base);
     if (!base) return md_test_report();
     bool root = geteuid() == 0;
+    runtime_checks(base);
 
     expect_pin("relative/dir", HOST_FILE_WRITE, "path is not absolute");
     expect_pin("/", HOST_FILE_WRITE, "the filesystem root / cannot be a file root");

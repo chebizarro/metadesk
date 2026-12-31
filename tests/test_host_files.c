@@ -812,7 +812,7 @@ int main(void) {
     HostFiles *f = host_files_create(&policy, 123, &lock);
     MD_CHECK(f && host_files_ready(f) == policy.enabled);
     if (!f || host_files_ready(f) != policy.enabled) return md_test_report();
-    host_files_set_activity(f, (HostFileActivity){&status_log, status_started, status_finished});
+    host_files_set_activity(f, (HostFileActivity){.data = &status_log, .started = status_started, .finished = status_finished});
     MD_CHECK(!exists(wr, STALE) && !exists(nested, STALE));
     MD_CHECK(exists(wr, FAKE) && exists(wr, LINK) && exists(rd, STALE) && exists(shared, STALE) &&
              exists(wr, ".metadesk-stage-00112233445566778899aabbccddeefc") &&
@@ -859,10 +859,18 @@ int main(void) {
 #else
     MD_CHECK(renameat(root, "export", root, "export-old") == 0 && mkdirat(root, "export", 0700) == 0);
     resume(true);
-    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle).code == MD_MCP_DENIED);
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle).code == MD_MCP_UNAVAILABLE);
     MD_CHECK(!(host_files_ready(f) & MD_FEATURE_FILES_READ));
-    MD_CHECK(unlinkat(root, "export", AT_REMOVEDIR) == 0 && renameat(root, "export-old", root, "export") == 0);
-    MD_CHECK(start(f, HOST_FILE_READ, "abc", 0).code == MD_MCP_UNAVAILABLE);
+    MD_CHECK(host_files_eligible(f) & MD_FEATURE_FILES_READ);
+    MD_CHECK(unlinkat(root, "export", AT_REMOVEDIR) == 0);
+    MD_CHECK(symlinkat("export-old", root, "export") == 0);
+    h = start(f, HOST_FILE_READ, "abc", 0);
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle).code == MD_MCP_UNAVAILABLE);
+    MD_CHECK(unlinkat(root, "export", 0) == 0 && renameat(root, "export-old", root, "export") == 0);
+    h = opened(f, HOST_FILE_READ, "abc", 0);
+    MD_CHECK(h.state == HOST_FILE_OPEN && (host_files_ready(f) & MD_FEATURE_FILES_READ));
+    host_files_cancel(f, &owner, HOST_FILE_READ, h.handle);
+    MD_CHECK(host_files_test_wait(f, &owner, HOST_FILE_READ, h.handle).state == HOST_FILE_CLOSED);
 
 #endif
 

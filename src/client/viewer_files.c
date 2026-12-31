@@ -259,6 +259,10 @@ void md_viewer_file_frame(MdViewerFile *t, const MdFeatureFrame *frame, MdFeatur
                        "Upload published; host could not confirm durability", false);
             else if (write && !strcmp(error->valuestring, "name_exists"))
                 finish_exists(t, t->path, true, false);
+            else if (!strcmp(error->valuestring, "root_not_writable"))
+                finish(t, MD_VIEWER_FILE_REFUSED, "The host root is not writable", false);
+            else if (!strcmp(error->valuestring, "stopped_by_owner"))
+                finish(t, MD_VIEWER_FILE_CANCELLED, "File transfer stopped by the host owner", false);
             else finish_refused(t, error->valuestring);
             return;
         }

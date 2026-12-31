@@ -109,6 +109,7 @@ struct HostFiles {
     bool stopping, exited, joined;
     uint64_t generation, sequence, staged, committed, activity;
     HostFileActivity activity_sink;
+    unsigned lost_roots[2];
     time_t day;
 #ifdef HOST_FILES_TEST
     time_t test_day;
@@ -489,11 +490,31 @@ static void release_files(HostFiles *f) {
 
 #include "clipboard_files_worker.inc"
 
+/* Worker only (under f->mu), after any job and its cleanup. No filesystem
+ * calls here. The management snapshot never needs to acquire f->mu. */
+static void report_root_changes(HostFiles *f) {
+    if (!f->activity_sink.readiness || f->stopping) return;
+    for (size_t d = 0; d < 2; ++d) {
+        unsigned lost = 0;
+        bool ready = false;
+        for (size_t i = 0; i < MD_POLICY_ROOT_MAX; ++i) {
+            FileRoot *r = f->roots[d][i].backend;
+            if (file_root_ready(r)) ready = true;
+            else if (r) lost |= 1u << i;
+        }
+        if (lost != f->lost_roots[d]) {
+            f->lost_roots[d] = lost;
+            f->activity_sink.readiness(f->activity_sink.data, feature(d), ready, lost);
+        }
+    }
+}
+
 static void *worker(void *data) {
     HostFiles *f = data;
     pthread_mutex_lock(&f->mu);
     for (;;) {
         uint64_t wake = expire_locked(f, md_monotonic_ns());
+        report_root_changes(f);
         Slot *next = NULL;
         for (size_t i = 0; i < OPEN_MAX_HOST; ++i) {
             Slot *s = &f->slots[i];
@@ -640,6 +661,7 @@ void host_files_stop(HostFiles *f) {
     uint64_t deadline = md_monotonic_ns() + DRAIN;
     while (!f->exited && !md_cond_timedwait_until(&f->cv, &f->mu, deadline)) {}
     bool exited = f->exited;
+    if (!exited) f->activity_sink = (HostFileActivity){0};
     pthread_mutex_unlock(&f->mu);
     if (exited) pthread_join(f->worker, NULL);
     else {
@@ -655,7 +677,7 @@ void host_files_destroy(HostFiles *f) {
     release_files(f);
 }
 
-uint32_t host_files_ready(HostFiles *f) {
+static uint32_t file_features(HostFiles *f, bool eligible) {
     if (!f) return 0;
     pthread_mutex_lock(&f->mu);
     expire_locked(f, md_monotonic_ns());
@@ -663,9 +685,18 @@ uint32_t host_files_ready(HostFiles *f) {
     if (!f->stopping)
         for (size_t d = 0; d < 2; ++d)
             for (size_t i = 0; i < MD_POLICY_ROOT_MAX; ++i)
-                if (file_root_ready(f->roots[d][i].backend)) ready |= feature(d);
+                if (eligible ? file_root_eligible(f->roots[d][i].backend) :
+                               file_root_ready(f->roots[d][i].backend)) ready |= feature(d);
     pthread_mutex_unlock(&f->mu);
     return ready;
+}
+
+uint32_t host_files_ready(HostFiles *f) {
+    return file_features(f, false);
+}
+
+uint32_t host_files_eligible(HostFiles *f) {
+    return file_features(f, true);
 }
 
 uint32_t host_files_viewer_ready(HostFiles *f, bool clipboard_read) {
@@ -743,7 +774,7 @@ HostFileResult host_files_begin(HostFiles *f, const HostOperationOwner *owner,
     if (f->stopping) code = MD_MCP_UNAVAILABLE;
     else if (!lease.valid(lease.data)) code = MD_MCP_DENIED;
     else if (!root) code = MD_MCP_NOT_FOUND;
-    else if (!file_root_ready(root->backend)) code = MD_MCP_UNAVAILABLE;
+    else if (!file_root_eligible(root->backend)) code = MD_MCP_UNAVAILABLE;
     else if (!slot || owned >= OPEN_MAX_AUTHORITY || reserve > STAGED_MAX - f->staged ||
              (spec->direction == HOST_FILE_WRITE && reserve > DAILY_MAX - f->committed))
         code = MD_MCP_BUSY;
@@ -770,7 +801,7 @@ HostFileResult host_files_begin(HostFiles *f, const HostOperationOwner *owner,
     return r;
 }
 
-typedef enum { REQUEST_TAKE, REQUEST_READ, REQUEST_WRITE, REQUEST_FINISH, REQUEST_CANCEL } Request;
+typedef enum { REQUEST_TAKE, REQUEST_READ, REQUEST_WRITE, REQUEST_FINISH, REQUEST_CANCEL, REQUEST_OWNER_STOP } Request;
 
 static HostFileResult request(HostFiles *f, const HostOperationOwner *owner, HostFileDirection d,
                               const char *handle, Request action, uint64_t offset,
@@ -796,8 +827,9 @@ static HostFileResult request(HostFiles *f, const HostOperationOwner *owner, Hos
         if (s->revoked || !s->lease.valid(s->lease.data)) { r = failure(MD_MCP_DENIED); break; }
         r = s->result;
         r.chunk = NULL;
-        if (action == REQUEST_CANCEL) {
-            cancel_slot(s, MD_MCP_CANCELLED, md_monotonic_ns());
+        if (action == REQUEST_CANCEL || action == REQUEST_OWNER_STOP) {
+            cancel_slot(s, action == REQUEST_OWNER_STOP ? MD_MCP_STOPPED_BY_OWNER : MD_MCP_CANCELLED,
+                        md_monotonic_ns());
             pthread_cond_signal(&f->cv);
         }
         if (s->cancel || s->job) {
@@ -879,6 +911,12 @@ HostFileResult host_files_finish(HostFiles *f, const HostOperationOwner *o, Host
 HostFileResult host_files_cancel(HostFiles *f, const HostOperationOwner *o, HostFileDirection d,
                                   const char *h) {
     return request(f, o, d, h, REQUEST_CANCEL, 0, NULL, 0);
+}
+
+HostFileResult host_files_stop_viewer(HostFiles *f, const HostOperationOwner *o, HostFileDirection d,
+                                      const char *h) {
+    if (!o || o->kind != HOST_OWNER_VIEWER) return failure(MD_MCP_DENIED);
+    return request(f, o, d, h, REQUEST_OWNER_STOP, 0, NULL, 0);
 }
 
 typedef bool (*OwnerFilter)(const HostOperationOwner *, uint32_t, const void *);
