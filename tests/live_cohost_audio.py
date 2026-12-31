@@ -32,7 +32,8 @@ def main():
                if not k.startswith(("MD_", "NOSTR_", "GNOSTR_", "XDG_"))}
         env.update(HOME=home, XDG_CONFIG_HOME=str(Path(home) / "config"),
                    XDG_STATE_HOME=str(Path(home) / "state"), XDG_RUNTIME_DIR=sockdir,
-                   NOSTR_SIGNER_SOCK=str(root / "signer.sock"))
+                   NOSTR_SIGNER_SOCK=str(root / "signer.sock"),
+                   MD_TEST_INSTANCE_LOCK_DIR=str(root.resolve()))
         policy = Path(home) / "policy.json"
         features = ["screenshot", "audio-record"]
         policy.write_text(json.dumps(dict(v=1, enabled=features, stdio=features,
