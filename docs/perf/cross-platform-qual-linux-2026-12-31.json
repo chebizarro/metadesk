@@ -1,0 +1,2757 @@
+{
+  "cases": {
+    "1080p-motion": [
+      {
+        "host": {
+          "cpu_ns": 5253389000,
+          "stages": {
+            "acquire": {
+              "count": 923,
+              "max_ns": 80436591,
+              "p50_ns": 11534335,
+              "p95_ns": 16777215,
+              "p99_ns": 18874367
+            },
+            "audio_missing_block": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_playout_estimate": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "capture_to_present": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode_convert": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode_submit": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "encode": {
+              "count": 892,
+              "max_ns": 13872345,
+              "p50_ns": 4718591,
+              "p95_ns": 5242879,
+              "p99_ns": 6291455
+            },
+            "encode_convert": {
+              "count": 892,
+              "max_ns": 1961317,
+              "p50_ns": 393215,
+              "p95_ns": 491519,
+              "p99_ns": 655359
+            },
+            "first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "frame_interval": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "owner_copy": {
+              "count": 911,
+              "max_ns": 3710302,
+              "p50_ns": 180223,
+              "p95_ns": 212991,
+              "p99_ns": 294911
+            },
+            "present": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "reconnect_first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "scale": {
+              "count": 909,
+              "max_ns": 5334,
+              "p50_ns": 351,
+              "p95_ns": 511,
+              "p99_ns": 767
+            },
+            "upload": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_queue": {
+              "count": 891,
+              "max_ns": 3177600,
+              "p50_ns": 45055,
+              "p95_ns": 73727,
+              "p99_ns": 122879
+            },
+            "video_receive": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_send": {
+              "count": 891,
+              "max_ns": 14973045,
+              "p50_ns": 61439,
+              "p95_ns": 163839,
+              "p99_ns": 10485759
+            }
+          },
+          "timeline_monotonic_ns": {
+            "accept_ok": 6394671587496,
+            "accept_prepare": 6394669221224,
+            "accept_publish": 6394670816419,
+            "capture_ready": 6394553570948,
+            "capture_start": 6394546625799,
+            "encoder_ready": 6394639641806,
+            "encoder_start": 6394606895499,
+            "eose": 6394606125172,
+            "first_idr": 6394737472482,
+            "host_decrypt": 6394658614397,
+            "host_policy": 6394658760770,
+            "host_receive": 6394656991660,
+            "host_tcp_tls_ready": 6394700219921,
+            "process_start": 6394534093737,
+            "relay_connect": 6394562556748,
+            "req_registered": 6394562670830,
+            "session_bind": 6394701148288,
+            "signer_pubkey": 6394553684114
+          },
+          "wall_ns": 15385732248
+        },
+        "load_after": [
+          0.34521484375,
+          0.306640625,
+          0.18359375
+        ],
+        "load_before": [
+          0.24560546875,
+          0.28759765625,
+          0.1748046875
+        ],
+        "relay_cache": null,
+        "rtt_max_ms": 3,
+        "signer_mode": "persistent",
+        "signer_rpc": {
+          "client": [
+            {
+              "audit": null,
+              "end_ns": 6394635574216,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6394624782015
+            },
+            {
+              "audit": null,
+              "end_ns": 6394653571606,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6394653452732
+            },
+            {
+              "audit": null,
+              "end_ns": 6394654822137,
+              "kind": null,
+              "method": "nip44_encrypt",
+              "start_ns": 6394653710188
+            },
+            {
+              "audit": null,
+              "end_ns": 6394655108051,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6394654958844
+            },
+            {
+              "audit": null,
+              "end_ns": 6394655351382,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6394655222508
+            },
+            {
+              "audit": null,
+              "end_ns": 6394655840378,
+              "kind": 13,
+              "method": "sign_event",
+              "start_ns": 6394655482090
+            },
+            {
+              "audit": null,
+              "end_ns": 6394697660109,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6394697504944
+            },
+            {
+              "audit": null,
+              "end_ns": 6394697995690,
+              "kind": null,
+              "method": "nip44_decrypt",
+              "start_ns": 6394697792316
+            },
+            {
+              "audit": null,
+              "end_ns": 6394698249271,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6394698189021
+            },
+            {
+              "audit": null,
+              "end_ns": 6394698449269,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6394698354812
+            },
+            {
+              "audit": null,
+              "end_ns": 6394698671684,
+              "kind": null,
+              "method": "nip44_decrypt",
+              "start_ns": 6394698569685
+            },
+            {
+              "audit": null,
+              "end_ns": 6394698805266,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6394698770516
+            }
+          ],
+          "host": [
+            {
+              "audit": null,
+              "end_ns": 6394546161219,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6394535884972
+            },
+            {
+              "audit": null,
+              "end_ns": 6394563688821,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6394563576572
+            },
+            {
+              "audit": null,
+              "end_ns": 6394564979102,
+              "kind": null,
+              "method": "nip44_decrypt",
+              "start_ns": 6394563905320
+            },
+            {
+              "audit": null,
+              "end_ns": 6394565283725,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6394565167809
+            },
+            {
+              "audit": null,
+              "end_ns": 6394657343699,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6394657201742
+            },
+            {
+              "audit": null,
+              "end_ns": 6394657557947,
+              "kind": null,
+              "method": "nip44_decrypt",
+              "start_ns": 6394657421740
+            },
+            {
+              "audit": null,
+              "end_ns": 6394657818528,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6394657703696
+            },
+            {
+              "audit": null,
+              "end_ns": 6394658020943,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6394657939361
+            },
+            {
+              "audit": null,
+              "end_ns": 6394658231816,
+              "kind": null,
+              "method": "nip44_decrypt",
+              "start_ns": 6394658107609
+            },
+            {
+              "audit": null,
+              "end_ns": 6394658508772,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6394658390023
+            },
+            {
+              "audit": null,
+              "end_ns": 6394658803770,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6394658744520
+            },
+            {
+              "audit": "request",
+              "end_ns": 6394659160434,
+              "kind": 1078,
+              "method": "sign_event",
+              "start_ns": 6394658879769
+            },
+            {
+              "audit": null,
+              "end_ns": 6394669438555,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6394669328848
+            },
+            {
+              "audit": null,
+              "end_ns": 6394669698303,
+              "kind": null,
+              "method": "nip44_encrypt",
+              "start_ns": 6394669544888
+            },
+            {
+              "audit": null,
+              "end_ns": 6394670062717,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6394669930843
+            },
+            {
+              "audit": null,
+              "end_ns": 6394670238799,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6394670151966
+            },
+            {
+              "audit": null,
+              "end_ns": 6394670511630,
+              "kind": 13,
+              "method": "sign_event",
+              "start_ns": 6394670336548
+            },
+            {
+              "audit": null,
+              "end_ns": 6394671906409,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6394671686620
+            },
+            {
+              "audit": "accept",
+              "end_ns": 6394672345739,
+              "kind": 1078,
+              "method": "sign_event",
+              "start_ns": 6394672176699
+            },
+            {
+              "audit": null,
+              "end_ns": 6394700463794,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6394700296129
+            },
+            {
+              "audit": "connect",
+              "end_ns": 6394700813291,
+              "kind": 1078,
+              "method": "sign_event",
+              "start_ns": 6394700609334
+            },
+            {
+              "audit": null,
+              "end_ns": 6409781380261,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6409780994222
+            },
+            {
+              "audit": "disconnect",
+              "end_ns": 6409782086088,
+              "kind": 1078,
+              "method": "sign_event",
+              "start_ns": 6409781609675
+            }
+          ]
+        },
+        "terminal_echo_p95_ms": 6.5,
+        "viewer": {
+          "cpu_ns": 5827340000,
+          "stages": {
+            "acquire": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_missing_block": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_playout_estimate": {
+              "count": 6,
+              "max_ns": 99265691,
+              "p50_ns": 67108863,
+              "p95_ns": 99265691,
+              "p99_ns": 99265691
+            },
+            "capture_to_present": {
+              "count": 826,
+              "max_ns": 92250911,
+              "p50_ns": 13631487,
+              "p95_ns": 16777215,
+              "p99_ns": 27262975
+            },
+            "decode": {
+              "count": 889,
+              "max_ns": 1917,
+              "p50_ns": 895,
+              "p95_ns": 1279,
+              "p99_ns": 1535
+            },
+            "decode_convert": {
+              "count": 886,
+              "max_ns": 1941275,
+              "p50_ns": 458751,
+              "p95_ns": 491519,
+              "p99_ns": 589823
+            },
+            "decode_submit": {
+              "count": 889,
+              "max_ns": 4358964,
+              "p50_ns": 917503,
+              "p95_ns": 1179647,
+              "p99_ns": 1310719
+            },
+            "encode": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "encode_convert": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "first_frame": {
+              "count": 1,
+              "max_ns": 129522409,
+              "p50_ns": 129522409,
+              "p95_ns": 129522409,
+              "p99_ns": 129522409
+            },
+            "frame_interval": {
+              "count": 885,
+              "max_ns": 94460726,
+              "p50_ns": 16777215,
+              "p95_ns": 23068671,
+              "p99_ns": 31457279
+            },
+            "owner_copy": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "present": {
+              "count": 886,
+              "max_ns": 8542,
+              "p50_ns": 1535,
+              "p95_ns": 3839,
+              "p99_ns": 5119
+            },
+            "reconnect_first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "scale": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "upload": {
+              "count": 886,
+              "max_ns": 3277973,
+              "p50_ns": 360447,
+              "p95_ns": 425983,
+              "p99_ns": 524287
+            },
+            "video_queue": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_receive": {
+              "count": 889,
+              "max_ns": 15564077,
+              "p50_ns": 3071,
+              "p95_ns": 9437183,
+              "p99_ns": 13631487
+            },
+            "video_send": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            }
+          },
+          "timeline_monotonic_ns": {
+            "eose": 6394649624347,
+            "first_decode": 6394739408924,
+            "first_packet": 6394737640397,
+            "first_present": 6394748313224,
+            "process_start": 6394618785649,
+            "relay_connect": 6394648390733,
+            "req_registered": 6394637695656,
+            "request_ok": 6394697130322,
+            "request_prepare": 6394653152651,
+            "request_publish": 6394656297999,
+            "sdl_ready": 6394653077360,
+            "sdl_start": 6394650731838,
+            "session_bind": 6394701183163,
+            "signer_pubkey": 6394636255960,
+            "tcp_connected": 6394699246846,
+            "tcp_start": 6394699096555,
+            "tls_ready": 6394700130255,
+            "viewer_accept_receive": 6394698930765
+          },
+          "wall_ns": 15266315073
+        },
+        "wire_fps": 58.95
+      }
+    ],
+    "1080p-static": [
+      {
+        "host": {
+          "cpu_ns": 5022512000,
+          "stages": {
+            "acquire": {
+              "count": 922,
+              "max_ns": 21317222,
+              "p50_ns": 12582911,
+              "p95_ns": 15728639,
+              "p99_ns": 18874367
+            },
+            "audio_missing_block": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_playout_estimate": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "capture_to_present": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode_convert": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode_submit": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "encode": {
+              "count": 900,
+              "max_ns": 8501562,
+              "p50_ns": 4718591,
+              "p95_ns": 5242879,
+              "p99_ns": 5242879
+            },
+            "encode_convert": {
+              "count": 900,
+              "max_ns": 1117950,
+              "p50_ns": 393215,
+              "p95_ns": 458751,
+              "p99_ns": 491519
+            },
+            "first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "frame_interval": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "owner_copy": {
+              "count": 920,
+              "max_ns": 1818278,
+              "p50_ns": 229375,
+              "p95_ns": 294911,
+              "p99_ns": 360447
+            },
+            "present": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "reconnect_first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "scale": {
+              "count": 918,
+              "max_ns": 22125,
+              "p50_ns": 351,
+              "p95_ns": 511,
+              "p99_ns": 703
+            },
+            "upload": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_queue": {
+              "count": 899,
+              "max_ns": 8806809,
+              "p50_ns": 36863,
+              "p95_ns": 61439,
+              "p99_ns": 393215
+            },
+            "video_receive": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_send": {
+              "count": 899,
+              "max_ns": 24047327,
+              "p50_ns": 5119,
+              "p95_ns": 49151,
+              "p99_ns": 14680063
+            }
+          },
+          "timeline_monotonic_ns": {
+            "accept_ok": 6427202519104,
+            "accept_prepare": 6427200115539,
+            "accept_publish": 6427201785734,
+            "capture_ready": 6427074926195,
+            "capture_start": 6427071094849,
+            "encoder_ready": 6427158533354,
+            "encoder_start": 6427127574463,
+            "eose": 6427126824136,
+            "first_idr": 6427244757867,
+            "host_decrypt": 6427175258310,
+            "host_policy": 6427175384768,
+            "host_receive": 6427173369783,
+            "host_tcp_tls_ready": 6427217517949,
+            "process_start": 6427058052948,
+            "relay_connect": 6427084089459,
+            "req_registered": 6427084367999,
+            "session_bind": 6427218331442,
+            "signer_pubkey": 6427075032903
+          },
+          "wall_ns": 15372544817
+        },
+        "load_after": [
+          0.58935546875,
+          0.36865234375,
+          0.2080078125
+        ],
+        "load_before": [
+          0.376953125,
+          0.318359375,
+          0.189453125
+        ],
+        "relay_cache": null,
+        "rtt_max_ms": 4,
+        "signer_mode": "persistent",
+        "signer_rpc": {
+          "client": [
+            {
+              "audit": null,
+              "end_ns": 6427153566266,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6427144404211
+            },
+            {
+              "audit": null,
+              "end_ns": 6427169914268,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6427169785227
+            },
+            {
+              "audit": null,
+              "end_ns": 6427171211841,
+              "kind": null,
+              "method": "nip44_encrypt",
+              "start_ns": 6427170061516
+            },
+            {
+              "audit": null,
+              "end_ns": 6427171484422,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6427171352298
+            },
+            {
+              "audit": null,
+              "end_ns": 6427171773962,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6427171668838
+            },
+            {
+              "audit": null,
+              "end_ns": 6427172235583,
+              "kind": 13,
+              "method": "sign_event",
+              "start_ns": 6427171922169
+            },
+            {
+              "audit": null,
+              "end_ns": 6427214620054,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6427214524805
+            },
+            {
+              "audit": null,
+              "end_ns": 6427214921968,
+              "kind": null,
+              "method": "nip44_decrypt",
+              "start_ns": 6427214705637
+            },
+            {
+              "audit": null,
+              "end_ns": 6427215223383,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6427215100259
+            },
+            {
+              "audit": null,
+              "end_ns": 6427215475214,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6427215350715
+            },
+            {
+              "audit": null,
+              "end_ns": 6427215802878,
+              "kind": null,
+              "method": "nip44_decrypt",
+              "start_ns": 6427215586963
+            },
+            {
+              "audit": null,
+              "end_ns": 6427216087918,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6427215973502
+            }
+          ],
+          "host": [
+            {
+              "audit": null,
+              "end_ns": 6427070638019,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6427060119266
+            },
+            {
+              "audit": null,
+              "end_ns": 6427085456907,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6427085316408
+            },
+            {
+              "audit": null,
+              "end_ns": 6427086685190,
+              "kind": null,
+              "method": "nip44_decrypt",
+              "start_ns": 6427085625739
+            },
+            {
+              "audit": null,
+              "end_ns": 6427086811480,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6427086763772
+            },
+            {
+              "audit": null,
+              "end_ns": 6427173654739,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6427173518990
+            },
+            {
+              "audit": null,
+              "end_ns": 6427173981487,
+              "kind": null,
+              "method": "nip44_decrypt",
+              "start_ns": 6427173786613
+            },
+            {
+              "audit": null,
+              "end_ns": 6427174291734,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6427174167944
+            },
+            {
+              "audit": null,
+              "end_ns": 6427174525733,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6427174443608
+            },
+            {
+              "audit": null,
+              "end_ns": 6427174826980,
+              "kind": null,
+              "method": "nip44_decrypt",
+              "start_ns": 6427174666773
+            },
+            {
+              "audit": null,
+              "end_ns": 6427175147311,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6427175055479
+            },
+            {
+              "audit": null,
+              "end_ns": 6427175439642,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6427175379476
+            },
+            {
+              "audit": "request",
+              "end_ns": 6427175903722,
+              "kind": 1078,
+              "method": "sign_event",
+              "start_ns": 6427175584183
+            },
+            {
+              "audit": null,
+              "end_ns": 6427200373204,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6427200224205
+            },
+            {
+              "audit": null,
+              "end_ns": 6427200632452,
+              "kind": null,
+              "method": "nip44_encrypt",
+              "start_ns": 6427200482453
+            },
+            {
+              "audit": null,
+              "end_ns": 6427200934949,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6427200819950
+            },
+            {
+              "audit": null,
+              "end_ns": 6427201163864,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6427201055532
+            },
+            {
+              "audit": null,
+              "end_ns": 6427201460154,
+              "kind": 13,
+              "method": "sign_event",
+              "start_ns": 6427201232822
+            },
+            {
+              "audit": null,
+              "end_ns": 6427202749852,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6427202624020
+            },
+            {
+              "audit": "accept",
+              "end_ns": 6427203214015,
+              "kind": 1078,
+              "method": "sign_event",
+              "start_ns": 6427202938142
+            },
+            {
+              "audit": null,
+              "end_ns": 6427217693322,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6427217617865
+            },
+            {
+              "audit": "connect",
+              "end_ns": 6427218083028,
+              "kind": 1078,
+              "method": "sign_event",
+              "start_ns": 6427217824780
+            },
+            {
+              "audit": null,
+              "end_ns": 6442255735608,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6442255515818
+            },
+            {
+              "audit": "disconnect",
+              "end_ns": 6442256252230,
+              "kind": 1078,
+              "method": "sign_event",
+              "start_ns": 6442255955274
+            }
+          ]
+        },
+        "terminal_echo_p95_ms": 6.1,
+        "viewer": {
+          "cpu_ns": 5739404000,
+          "stages": {
+            "acquire": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_missing_block": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_playout_estimate": {
+              "count": 2,
+              "max_ns": 63156869,
+              "p50_ns": 62914559,
+              "p95_ns": 63156869,
+              "p99_ns": 63156869
+            },
+            "capture_to_present": {
+              "count": 834,
+              "max_ns": 34107078,
+              "p50_ns": 13631487,
+              "p95_ns": 14680063,
+              "p99_ns": 20971519
+            },
+            "decode": {
+              "count": 899,
+              "max_ns": 3708,
+              "p50_ns": 831,
+              "p95_ns": 1151,
+              "p99_ns": 1407
+            },
+            "decode_convert": {
+              "count": 892,
+              "max_ns": 2016068,
+              "p50_ns": 458751,
+              "p95_ns": 491519,
+              "p99_ns": 589823
+            },
+            "decode_submit": {
+              "count": 899,
+              "max_ns": 1574071,
+              "p50_ns": 720895,
+              "p95_ns": 917503,
+              "p99_ns": 1179647
+            },
+            "encode": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "encode_convert": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "first_frame": {
+              "count": 1,
+              "max_ns": 114778839,
+              "p50_ns": 114778839,
+              "p95_ns": 114778839,
+              "p99_ns": 114778839
+            },
+            "frame_interval": {
+              "count": 891,
+              "max_ns": 43108262,
+              "p50_ns": 16777215,
+              "p95_ns": 23068671,
+              "p99_ns": 33554431
+            },
+            "owner_copy": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "present": {
+              "count": 892,
+              "max_ns": 12041,
+              "p50_ns": 2047,
+              "p95_ns": 3327,
+              "p99_ns": 5119
+            },
+            "reconnect_first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "scale": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "upload": {
+              "count": 892,
+              "max_ns": 1567655,
+              "p50_ns": 393215,
+              "p95_ns": 458751,
+              "p99_ns": 491519
+            },
+            "video_queue": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_receive": {
+              "count": 899,
+              "max_ns": 15539800,
+              "p50_ns": 9215,
+              "p95_ns": 10485759,
+              "p99_ns": 14680063
+            },
+            "video_send": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            }
+          },
+          "timeline_monotonic_ns": {
+            "eose": 6427165906465,
+            "first_decode": 6427246487271,
+            "first_packet": 6427244895075,
+            "first_present": 6427253469343,
+            "process_start": 6427138683587,
+            "relay_connect": 6427164920097,
+            "req_registered": 6427154463301,
+            "request_ok": 6427214157807,
+            "request_prepare": 6427169557145,
+            "request_publish": 6427172661288,
+            "sdl_ready": 6427169483146,
+            "sdl_start": 6427167614868,
+            "session_bind": 6427218366859,
+            "signer_pubkey": 6427153752973,
+            "tcp_connected": 6427216444540,
+            "tcp_start": 6427216326583,
+            "tls_ready": 6427217423283,
+            "viewer_accept_receive": 6427216198959
+          },
+          "wall_ns": 15229833834
+        },
+        "wire_fps": 60.01
+      }
+    ],
+    "1440p-motion": [
+      {
+        "host": {
+          "cpu_ns": 9251546000,
+          "stages": {
+            "acquire": {
+              "count": 924,
+              "max_ns": 22448704,
+              "p50_ns": 7340031,
+              "p95_ns": 10485759,
+              "p99_ns": 13631487
+            },
+            "audio_missing_block": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_playout_estimate": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "capture_to_present": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode_convert": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode_submit": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "encode": {
+              "count": 904,
+              "max_ns": 14115554,
+              "p50_ns": 8388607,
+              "p95_ns": 9437183,
+              "p99_ns": 10485759
+            },
+            "encode_convert": {
+              "count": 904,
+              "max_ns": 1523696,
+              "p50_ns": 851967,
+              "p95_ns": 983039,
+              "p99_ns": 1179647
+            },
+            "first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "frame_interval": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "owner_copy": {
+              "count": 924,
+              "max_ns": 3261557,
+              "p50_ns": 294911,
+              "p95_ns": 360447,
+              "p99_ns": 393215
+            },
+            "present": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "reconnect_first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "scale": {
+              "count": 922,
+              "max_ns": 1792,
+              "p50_ns": 383,
+              "p95_ns": 575,
+              "p99_ns": 703
+            },
+            "upload": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_queue": {
+              "count": 903,
+              "max_ns": 4874379,
+              "p50_ns": 40959,
+              "p95_ns": 90111,
+              "p99_ns": 2359295
+            },
+            "video_receive": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_send": {
+              "count": 903,
+              "max_ns": 20599134,
+              "p50_ns": 57343,
+              "p95_ns": 4194303,
+              "p99_ns": 18874367
+            }
+          },
+          "timeline_monotonic_ns": {
+            "accept_ok": 6410942696259,
+            "accept_prepare": 6410939828615,
+            "accept_publish": 6410941663267,
+            "capture_ready": 6410822255429,
+            "capture_start": 6410815110902,
+            "encoder_ready": 6410910721098,
+            "encoder_start": 6410878405397,
+            "eose": 6410877592737,
+            "first_idr": 6411009968514,
+            "host_decrypt": 6410927707462,
+            "host_policy": 6410927892044,
+            "host_receive": 6410925953226,
+            "host_tcp_tls_ready": 6410968942008,
+            "process_start": 6410801669009,
+            "relay_connect": 6410831839644,
+            "req_registered": 6410831971143,
+            "session_bind": 6410969600378,
+            "signer_pubkey": 6410822393344
+          },
+          "wall_ns": 15407294012
+        },
+        "load_after": [
+          0.376953125,
+          0.318359375,
+          0.189453125
+        ],
+        "load_before": [
+          0.34521484375,
+          0.306640625,
+          0.18359375
+        ],
+        "relay_cache": null,
+        "rtt_max_ms": 3,
+        "signer_mode": "persistent",
+        "signer_rpc": {
+          "client": [
+            {
+              "audit": null,
+              "end_ns": 6410905909803,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6410896124797
+            },
+            {
+              "audit": null,
+              "end_ns": 6410922878501,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6410922770585
+            },
+            {
+              "audit": null,
+              "end_ns": 6410924139199,
+              "kind": null,
+              "method": "nip44_encrypt",
+              "start_ns": 6410923043458
+            },
+            {
+              "audit": null,
+              "end_ns": 6410924313197,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6410924258823
+            },
+            {
+              "audit": null,
+              "end_ns": 6410924516571,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6410924428113
+            },
+            {
+              "audit": null,
+              "end_ns": 6410924831902,
+              "kind": 13,
+              "method": "sign_event",
+              "start_ns": 6410924597278
+            },
+            {
+              "audit": null,
+              "end_ns": 6410966531860,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6410966422986
+            },
+            {
+              "audit": null,
+              "end_ns": 6410966854900,
+              "kind": null,
+              "method": "nip44_decrypt",
+              "start_ns": 6410966653193
+            },
+            {
+              "audit": null,
+              "end_ns": 6410967143647,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6410967045148
+            },
+            {
+              "audit": null,
+              "end_ns": 6410967314938,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6410967271688
+            },
+            {
+              "audit": null,
+              "end_ns": 6410967505353,
+              "kind": null,
+              "method": "nip44_decrypt",
+              "start_ns": 6410967387979
+            },
+            {
+              "audit": null,
+              "end_ns": 6410967672935,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6410967622185
+            }
+          ],
+          "host": [
+            {
+              "audit": null,
+              "end_ns": 6410814558823,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6410803571078
+            },
+            {
+              "audit": null,
+              "end_ns": 6410833249049,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6410833172050
+            },
+            {
+              "audit": null,
+              "end_ns": 6410834296582,
+              "kind": null,
+              "method": "nip44_decrypt",
+              "start_ns": 6410833345382
+            },
+            {
+              "audit": null,
+              "end_ns": 6410834526581,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6410834416831
+            },
+            {
+              "audit": null,
+              "end_ns": 6410926262599,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6410926170766
+            },
+            {
+              "audit": null,
+              "end_ns": 6410926566096,
+              "kind": null,
+              "method": "nip44_decrypt",
+              "start_ns": 6410926384723
+            },
+            {
+              "audit": null,
+              "end_ns": 6410926850385,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6410926723303
+            },
+            {
+              "audit": null,
+              "end_ns": 6410927132383,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6410926982176
+            },
+            {
+              "audit": null,
+              "end_ns": 6410927392798,
+              "kind": null,
+              "method": "nip44_decrypt",
+              "start_ns": 6410927259841
+            },
+            {
+              "audit": null,
+              "end_ns": 6410927589421,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6410927509797
+            },
+            {
+              "audit": null,
+              "end_ns": 6410928067292,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6410927869669
+            },
+            {
+              "audit": "request",
+              "end_ns": 6410928349165,
+              "kind": 1078,
+              "method": "sign_event",
+              "start_ns": 6410928137542
+            },
+            {
+              "audit": null,
+              "end_ns": 6410940224820,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6410939936531
+            },
+            {
+              "audit": null,
+              "end_ns": 6410940506943,
+              "kind": null,
+              "method": "nip44_encrypt",
+              "start_ns": 6410940349278
+            },
+            {
+              "audit": null,
+              "end_ns": 6410940809191,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6410940660400
+            },
+            {
+              "audit": null,
+              "end_ns": 6410941107480,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6410940936440
+            },
+            {
+              "audit": null,
+              "end_ns": 6410941353603,
+              "kind": 13,
+              "method": "sign_event",
+              "start_ns": 6410941190021
+            },
+            {
+              "audit": null,
+              "end_ns": 6410942883383,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6410942794508
+            },
+            {
+              "audit": "accept",
+              "end_ns": 6410943326254,
+              "kind": 1078,
+              "method": "sign_event",
+              "start_ns": 6410943054173
+            },
+            {
+              "audit": null,
+              "end_ns": 6410969078632,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6410969025174
+            },
+            {
+              "audit": "connect",
+              "end_ns": 6410969360338,
+              "kind": 1078,
+              "method": "sign_event",
+              "start_ns": 6410969171423
+            },
+            {
+              "audit": null,
+              "end_ns": 6426053546994,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6426053220830
+            },
+            {
+              "audit": "disconnect",
+              "end_ns": 6426054294572,
+              "kind": 1078,
+              "method": "sign_event",
+              "start_ns": 6426053824492
+            }
+          ]
+        },
+        "terminal_echo_p95_ms": 6.2,
+        "viewer": {
+          "cpu_ns": 7019993000,
+          "stages": {
+            "acquire": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_missing_block": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_playout_estimate": {
+              "count": 14,
+              "max_ns": 73809223,
+              "p50_ns": 73809223,
+              "p95_ns": 73809223,
+              "p99_ns": 73809223
+            },
+            "capture_to_present": {
+              "count": 831,
+              "max_ns": 82088616,
+              "p50_ns": 18874367,
+              "p95_ns": 25165823,
+              "p99_ns": 41943039
+            },
+            "decode": {
+              "count": 901,
+              "max_ns": 10125,
+              "p50_ns": 959,
+              "p95_ns": 1407,
+              "p99_ns": 1919
+            },
+            "decode_convert": {
+              "count": 891,
+              "max_ns": 6711572,
+              "p50_ns": 851967,
+              "p95_ns": 851967,
+              "p99_ns": 983039
+            },
+            "decode_submit": {
+              "count": 901,
+              "max_ns": 3788137,
+              "p50_ns": 1441791,
+              "p95_ns": 1835007,
+              "p99_ns": 1966079
+            },
+            "encode": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "encode_convert": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "first_frame": {
+              "count": 1,
+              "max_ns": 138691476,
+              "p50_ns": 138691476,
+              "p95_ns": 138691476,
+              "p99_ns": 138691476
+            },
+            "frame_interval": {
+              "count": 890,
+              "max_ns": 78577476,
+              "p50_ns": 16777215,
+              "p95_ns": 20971519,
+              "p99_ns": 25165823
+            },
+            "owner_copy": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "present": {
+              "count": 891,
+              "max_ns": 25917,
+              "p50_ns": 2047,
+              "p95_ns": 3327,
+              "p99_ns": 5119
+            },
+            "reconnect_first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "scale": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "upload": {
+              "count": 891,
+              "max_ns": 4964668,
+              "p50_ns": 655359,
+              "p95_ns": 786431,
+              "p99_ns": 917503
+            },
+            "video_queue": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_receive": {
+              "count": 901,
+              "max_ns": 14658050,
+              "p50_ns": 3071,
+              "p95_ns": 10485759,
+              "p99_ns": 12582911
+            },
+            "video_send": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            }
+          },
+          "timeline_monotonic_ns": {
+            "eose": 6410917835624,
+            "first_decode": 6411013936649,
+            "first_packet": 6411010128554,
+            "first_present": 6411029394484,
+            "process_start": 6410890697466,
+            "relay_connect": 6410916889840,
+            "req_registered": 6410906714963,
+            "request_ok": 6410925746144,
+            "request_prepare": 6410922572711,
+            "request_publish": 6410925265315,
+            "sdl_ready": 6410922518545,
+            "sdl_start": 6410920426103,
+            "session_bind": 6410969629502,
+            "signer_pubkey": 6410906088135,
+            "tcp_connected": 6410968093015,
+            "tcp_start": 6410967925349,
+            "tls_ready": 6410968868175,
+            "viewer_accept_receive": 6410967777476
+          },
+          "wall_ns": 15251847102
+        },
+        "wire_fps": 59.96
+      }
+    ],
+    "720p-motion": [
+      {
+        "host": {
+          "cpu_ns": 2513449000,
+          "stages": {
+            "acquire": {
+              "count": 924,
+              "max_ns": 25022031,
+              "p50_ns": 14680063,
+              "p95_ns": 20971519,
+              "p99_ns": 25022031
+            },
+            "audio_missing_block": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_playout_estimate": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "capture_to_present": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode_convert": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "decode_submit": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "encode": {
+              "count": 844,
+              "max_ns": 3592426,
+              "p50_ns": 2359295,
+              "p95_ns": 2621439,
+              "p99_ns": 2883583
+            },
+            "encode_convert": {
+              "count": 844,
+              "max_ns": 564953,
+              "p50_ns": 147455,
+              "p95_ns": 180223,
+              "p99_ns": 229375
+            },
+            "first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "frame_interval": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "owner_copy": {
+              "count": 866,
+              "max_ns": 2497936,
+              "p50_ns": 81919,
+              "p95_ns": 106495,
+              "p99_ns": 163839
+            },
+            "present": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "reconnect_first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "scale": {
+              "count": 864,
+              "max_ns": 5374,
+              "p50_ns": 319,
+              "p95_ns": 479,
+              "p99_ns": 575
+            },
+            "upload": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_queue": {
+              "count": 843,
+              "max_ns": 142416,
+              "p50_ns": 40959,
+              "p95_ns": 57343,
+              "p99_ns": 98303
+            },
+            "video_receive": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_send": {
+              "count": 843,
+              "max_ns": 4430878,
+              "p50_ns": 57343,
+              "p95_ns": 90111,
+              "p99_ns": 1179647
+            }
+          },
+          "timeline_monotonic_ns": {
+            "accept_ok": 6378422776754,
+            "accept_prepare": 6378420337734,
+            "accept_publish": 6378421875679,
+            "capture_ready": 6378302451320,
+            "capture_start": 6378297071285,
+            "encoder_ready": 6378394380881,
+            "encoder_start": 6378358988403,
+            "eose": 6378358166743,
+            "first_idr": 6378486606605,
+            "host_decrypt": 6378411423688,
+            "host_policy": 6378411513646,
+            "host_receive": 6378409556788,
+            "host_tcp_tls_ready": 6378453406150,
+            "process_start": 6378281153051,
+            "relay_connect": 6378313248766,
+            "req_registered": 6378313473306,
+            "session_bind": 6378454313975,
+            "signer_pubkey": 6378302641944
+          },
+          "wall_ns": 15405310083
+        },
+        "load_after": [
+          0.24560546875,
+          0.28759765625,
+          0.1748046875
+        ],
+        "load_before": [
+          0.212890625,
+          0.28515625,
+          0.171875
+        ],
+        "relay_cache": null,
+        "rtt_max_ms": 1,
+        "signer_mode": "persistent",
+        "signer_rpc": {
+          "client": [
+            {
+              "audit": null,
+              "end_ns": 6378388975637,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6378377863736
+            },
+            {
+              "audit": null,
+              "end_ns": 6378406788521,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6378406702063
+            },
+            {
+              "audit": null,
+              "end_ns": 6378407902553,
+              "kind": null,
+              "method": "nip44_encrypt",
+              "start_ns": 6378406916978
+            },
+            {
+              "audit": null,
+              "end_ns": 6378408102593,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6378408032343
+            },
+            {
+              "audit": null,
+              "end_ns": 6378408244425,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6378408188259
+            },
+            {
+              "audit": null,
+              "end_ns": 6378408520339,
+              "kind": 13,
+              "method": "sign_event",
+              "start_ns": 6378408307841
+            },
+            {
+              "audit": null,
+              "end_ns": 6378450591300,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6378450490175
+            },
+            {
+              "audit": null,
+              "end_ns": 6378450882547,
+              "kind": null,
+              "method": "nip44_decrypt",
+              "start_ns": 6378450687215
+            },
+            {
+              "audit": null,
+              "end_ns": 6378451105087,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6378451047129
+            },
+            {
+              "audit": null,
+              "end_ns": 6378451277502,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6378451221377
+            },
+            {
+              "audit": null,
+              "end_ns": 6378451450625,
+              "kind": null,
+              "method": "nip44_decrypt",
+              "start_ns": 6378451345959
+            },
+            {
+              "audit": null,
+              "end_ns": 6378451597832,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6378451544416
+            }
+          ],
+          "host": [
+            {
+              "audit": null,
+              "end_ns": 6378296450374,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6378283400281
+            },
+            {
+              "audit": null,
+              "end_ns": 6378314300132,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6378314178300
+            },
+            {
+              "audit": null,
+              "end_ns": 6378315580204,
+              "kind": null,
+              "method": "nip44_decrypt",
+              "start_ns": 6378314454506
+            },
+            {
+              "audit": null,
+              "end_ns": 6378315740453,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6378315665953
+            },
+            {
+              "audit": null,
+              "end_ns": 6378409871660,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6378409763370
+            },
+            {
+              "audit": null,
+              "end_ns": 6378410298782,
+              "kind": null,
+              "method": "nip44_decrypt",
+              "start_ns": 6378410128200
+            },
+            {
+              "audit": null,
+              "end_ns": 6378410576237,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6378410454697
+            },
+            {
+              "audit": null,
+              "end_ns": 6378410823277,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6378410736986
+            },
+            {
+              "audit": null,
+              "end_ns": 6378411077733,
+              "kind": null,
+              "method": "nip44_decrypt",
+              "start_ns": 6378410892776
+            },
+            {
+              "audit": null,
+              "end_ns": 6378411326272,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6378411233357
+            },
+            {
+              "audit": null,
+              "end_ns": 6378411723727,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6378411586353
+            },
+            {
+              "audit": "request",
+              "end_ns": 6378412208098,
+              "kind": 1078,
+              "method": "sign_event",
+              "start_ns": 6378411868976
+            },
+            {
+              "audit": null,
+              "end_ns": 6378420540191,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6378420447733
+            },
+            {
+              "audit": null,
+              "end_ns": 6378420808022,
+              "kind": null,
+              "method": "nip44_encrypt",
+              "start_ns": 6378420629982
+            },
+            {
+              "audit": null,
+              "end_ns": 6378421068103,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6378420933771
+            },
+            {
+              "audit": null,
+              "end_ns": 6378421244393,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6378421158269
+            },
+            {
+              "audit": null,
+              "end_ns": 6378421557432,
+              "kind": 13,
+              "method": "sign_event",
+              "start_ns": 6378421329017
+            },
+            {
+              "audit": null,
+              "end_ns": 6378422956503,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6378422844754
+            },
+            {
+              "audit": "accept",
+              "end_ns": 6378423360832,
+              "kind": 1078,
+              "method": "sign_event",
+              "start_ns": 6378423144043
+            },
+            {
+              "audit": null,
+              "end_ns": 6378453531857,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6378453469857
+            },
+            {
+              "audit": "connect",
+              "end_ns": 6378453941936,
+              "kind": 1078,
+              "method": "sign_event",
+              "start_ns": 6378453653814
+            },
+            {
+              "audit": null,
+              "end_ns": 6393500697579,
+              "kind": null,
+              "method": "get_public_key",
+              "start_ns": 6393500445956
+            },
+            {
+              "audit": "disconnect",
+              "end_ns": 6393501450531,
+              "kind": 1078,
+              "method": "sign_event",
+              "start_ns": 6393500969327
+            }
+          ]
+        },
+        "terminal_echo_p95_ms": 5.9,
+        "viewer": {
+          "cpu_ns": 4855289000,
+          "stages": {
+            "acquire": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_missing_block": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "audio_playout_estimate": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "capture_to_present": {
+              "count": 791,
+              "max_ns": 13909464,
+              "p50_ns": 9437183,
+              "p95_ns": 10485759,
+              "p99_ns": 13631487
+            },
+            "decode": {
+              "count": 843,
+              "max_ns": 15709,
+              "p50_ns": 767,
+              "p95_ns": 1151,
+              "p99_ns": 1407
+            },
+            "decode_convert": {
+              "count": 843,
+              "max_ns": 1829234,
+              "p50_ns": 196607,
+              "p95_ns": 245759,
+              "p99_ns": 294911
+            },
+            "decode_submit": {
+              "count": 843,
+              "max_ns": 1433445,
+              "p50_ns": 589823,
+              "p95_ns": 720895,
+              "p99_ns": 786431
+            },
+            "encode": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "encode_convert": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "first_frame": {
+              "count": 1,
+              "max_ns": 123259991,
+              "p50_ns": 123259991,
+              "p95_ns": 123259991,
+              "p99_ns": 123259991
+            },
+            "frame_interval": {
+              "count": 842,
+              "max_ns": 39994953,
+              "p50_ns": 16777215,
+              "p95_ns": 31457279,
+              "p99_ns": 37748735
+            },
+            "owner_copy": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "present": {
+              "count": 843,
+              "max_ns": 11458,
+              "p50_ns": 1663,
+              "p95_ns": 3583,
+              "p99_ns": 4607
+            },
+            "reconnect_first_frame": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "scale": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "upload": {
+              "count": 843,
+              "max_ns": 1621027,
+              "p50_ns": 106495,
+              "p95_ns": 163839,
+              "p99_ns": 229375
+            },
+            "video_queue": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            },
+            "video_receive": {
+              "count": 843,
+              "max_ns": 15105991,
+              "p50_ns": 3071,
+              "p95_ns": 8388607,
+              "p99_ns": 14680063
+            },
+            "video_send": {
+              "count": 0,
+              "max_ns": 0,
+              "p50_ns": 0,
+              "p95_ns": 0,
+              "p99_ns": 0
+            }
+          },
+          "timeline_monotonic_ns": {
+            "eose": 6378402265811,
+            "first_decode": 6378488233008,
+            "first_packet": 6378486772812,
+            "first_present": 6378495485985,
+            "process_start": 6378372221036,
+            "relay_connect": 6378401315486,
+            "req_registered": 6378389873379,
+            "request_ok": 6378409344040,
+            "request_prepare": 6378406422649,
+            "request_publish": 6378408881711,
+            "sdl_ready": 6378406304525,
+            "sdl_start": 6378404170794,
+            "session_bind": 6378454369183,
+            "signer_pubkey": 6378389233135,
+            "tcp_connected": 6378452027203,
+            "tcp_start": 6378451856830,
+            "tls_ready": 6378453275442,
+            "viewer_accept_receive": 6378451708998
+          },
+          "wall_ns": 15265397136
+        },
+        "wire_fps": 56.85
+      }
+    ]
+  },
+  "medians": {
+    "1080p-motion": {
+      "host.acquire.count": 923,
+      "host.acquire.max_ns": 80436591,
+      "host.acquire.p50_ns": 11534335,
+      "host.acquire.p95_ns": 16777215,
+      "host.acquire.p99_ns": 18874367,
+      "host.cpu_ms_per_frame": 5.89605948372615,
+      "host.cpu_ns": 5253389000,
+      "host.cpu_percent": 34.144549738169864,
+      "host.encode.count": 892,
+      "host.encode.max_ns": 13872345,
+      "host.encode.p50_ns": 4718591,
+      "host.encode.p95_ns": 5242879,
+      "host.encode.p99_ns": 6291455,
+      "host.encode_convert.count": 892,
+      "host.encode_convert.max_ns": 1961317,
+      "host.encode_convert.p50_ns": 393215,
+      "host.encode_convert.p95_ns": 491519,
+      "host.encode_convert.p99_ns": 655359,
+      "host.owner_copy.count": 911,
+      "host.owner_copy.max_ns": 3710302,
+      "host.owner_copy.p50_ns": 180223,
+      "host.owner_copy.p95_ns": 212991,
+      "host.owner_copy.p99_ns": 294911,
+      "host.scale.count": 909,
+      "host.scale.max_ns": 5334,
+      "host.scale.p50_ns": 351,
+      "host.scale.p95_ns": 511,
+      "host.scale.p99_ns": 767,
+      "host.video_queue.count": 891,
+      "host.video_queue.max_ns": 3177600,
+      "host.video_queue.p50_ns": 45055,
+      "host.video_queue.p95_ns": 73727,
+      "host.video_queue.p99_ns": 122879,
+      "host.video_send.count": 891,
+      "host.video_send.max_ns": 14973045,
+      "host.video_send.p50_ns": 61439,
+      "host.video_send.p95_ns": 163839,
+      "host.video_send.p99_ns": 10485759,
+      "host.wall_ns": 15385732248,
+      "rtt_max_ms": 3,
+      "terminal_echo_p95_ms": 6.5,
+      "viewer.audio_missing_block.count": 0,
+      "viewer.audio_playout_estimate.count": 6,
+      "viewer.audio_playout_estimate.max_ns": 99265691,
+      "viewer.audio_playout_estimate.p50_ns": 67108863,
+      "viewer.audio_playout_estimate.p95_ns": 99265691,
+      "viewer.audio_playout_estimate.p99_ns": 99265691,
+      "viewer.capture_to_present.count": 826,
+      "viewer.capture_to_present.max_ns": 92250911,
+      "viewer.capture_to_present.p50_ns": 13631487,
+      "viewer.capture_to_present.p95_ns": 16777215,
+      "viewer.capture_to_present.p99_ns": 27262975,
+      "viewer.cpu_ms_per_frame": 6.577133182844244,
+      "viewer.cpu_ns": 5827340000,
+      "viewer.cpu_percent": 38.17122843420304,
+      "viewer.decode.count": 889,
+      "viewer.decode.max_ns": 1917,
+      "viewer.decode.p50_ns": 895,
+      "viewer.decode.p95_ns": 1279,
+      "viewer.decode.p99_ns": 1535,
+      "viewer.decode_convert.count": 886,
+      "viewer.decode_convert.max_ns": 1941275,
+      "viewer.decode_convert.p50_ns": 458751,
+      "viewer.decode_convert.p95_ns": 491519,
+      "viewer.decode_convert.p99_ns": 589823,
+      "viewer.decode_submit.count": 889,
+      "viewer.decode_submit.max_ns": 4358964,
+      "viewer.decode_submit.p50_ns": 917503,
+      "viewer.decode_submit.p95_ns": 1179647,
+      "viewer.decode_submit.p99_ns": 1310719,
+      "viewer.first_frame.count": 1,
+      "viewer.first_frame.max_ns": 129522409,
+      "viewer.first_frame.p50_ns": 129522409,
+      "viewer.first_frame.p95_ns": 129522409,
+      "viewer.first_frame.p99_ns": 129522409,
+      "viewer.frame_interval.count": 885,
+      "viewer.frame_interval.max_ns": 94460726,
+      "viewer.frame_interval.p50_ns": 16777215,
+      "viewer.frame_interval.p95_ns": 23068671,
+      "viewer.frame_interval.p99_ns": 31457279,
+      "viewer.frame_jitter_ns": 6291456,
+      "viewer.present.count": 886,
+      "viewer.present.max_ns": 8542,
+      "viewer.present.p50_ns": 1535,
+      "viewer.present.p95_ns": 3839,
+      "viewer.present.p99_ns": 5119,
+      "viewer.upload.count": 886,
+      "viewer.upload.max_ns": 3277973,
+      "viewer.upload.p50_ns": 360447,
+      "viewer.upload.p95_ns": 425983,
+      "viewer.upload.p99_ns": 524287,
+      "viewer.video_receive.count": 889,
+      "viewer.video_receive.max_ns": 15564077,
+      "viewer.video_receive.p50_ns": 3071,
+      "viewer.video_receive.p95_ns": 9437183,
+      "viewer.video_receive.p99_ns": 13631487,
+      "viewer.wall_ns": 15266315073,
+      "wire_fps": 58.95
+    },
+    "1080p-static": {
+      "host.acquire.count": 922,
+      "host.acquire.max_ns": 21317222,
+      "host.acquire.p50_ns": 12582911,
+      "host.acquire.p95_ns": 15728639,
+      "host.acquire.p99_ns": 18874367,
+      "host.cpu_ms_per_frame": 5.586776418242492,
+      "host.cpu_ns": 5022512000,
+      "host.cpu_percent": 32.67196199321381,
+      "host.encode.count": 900,
+      "host.encode.max_ns": 8501562,
+      "host.encode.p50_ns": 4718591,
+      "host.encode.p95_ns": 5242879,
+      "host.encode.p99_ns": 5242879,
+      "host.encode_convert.count": 900,
+      "host.encode_convert.max_ns": 1117950,
+      "host.encode_convert.p50_ns": 393215,
+      "host.encode_convert.p95_ns": 458751,
+      "host.encode_convert.p99_ns": 491519,
+      "host.owner_copy.count": 920,
+      "host.owner_copy.max_ns": 1818278,
+      "host.owner_copy.p50_ns": 229375,
+      "host.owner_copy.p95_ns": 294911,
+      "host.owner_copy.p99_ns": 360447,
+      "host.scale.count": 918,
+      "host.scale.max_ns": 22125,
+      "host.scale.p50_ns": 351,
+      "host.scale.p95_ns": 511,
+      "host.scale.p99_ns": 703,
+      "host.video_queue.count": 899,
+      "host.video_queue.max_ns": 8806809,
+      "host.video_queue.p50_ns": 36863,
+      "host.video_queue.p95_ns": 61439,
+      "host.video_queue.p99_ns": 393215,
+      "host.video_send.count": 899,
+      "host.video_send.max_ns": 24047327,
+      "host.video_send.p50_ns": 5119,
+      "host.video_send.p95_ns": 49151,
+      "host.video_send.p99_ns": 14680063,
+      "host.wall_ns": 15372544817,
+      "rtt_max_ms": 4,
+      "terminal_echo_p95_ms": 6.1,
+      "viewer.audio_missing_block.count": 0,
+      "viewer.audio_playout_estimate.count": 2,
+      "viewer.audio_playout_estimate.max_ns": 63156869,
+      "viewer.audio_playout_estimate.p50_ns": 62914559,
+      "viewer.audio_playout_estimate.p95_ns": 63156869,
+      "viewer.audio_playout_estimate.p99_ns": 63156869,
+      "viewer.capture_to_present.count": 834,
+      "viewer.capture_to_present.max_ns": 34107078,
+      "viewer.capture_to_present.p50_ns": 13631487,
+      "viewer.capture_to_present.p95_ns": 14680063,
+      "viewer.capture_to_present.p99_ns": 20971519,
+      "viewer.cpu_ms_per_frame": 6.4343094170403585,
+      "viewer.cpu_ns": 5739404000,
+      "viewer.cpu_percent": 37.68526999412829,
+      "viewer.decode.count": 899,
+      "viewer.decode.max_ns": 3708,
+      "viewer.decode.p50_ns": 831,
+      "viewer.decode.p95_ns": 1151,
+      "viewer.decode.p99_ns": 1407,
+      "viewer.decode_convert.count": 892,
+      "viewer.decode_convert.max_ns": 2016068,
+      "viewer.decode_convert.p50_ns": 458751,
+      "viewer.decode_convert.p95_ns": 491519,
+      "viewer.decode_convert.p99_ns": 589823,
+      "viewer.decode_submit.count": 899,
+      "viewer.decode_submit.max_ns": 1574071,
+      "viewer.decode_submit.p50_ns": 720895,
+      "viewer.decode_submit.p95_ns": 917503,
+      "viewer.decode_submit.p99_ns": 1179647,
+      "viewer.first_frame.count": 1,
+      "viewer.first_frame.max_ns": 114778839,
+      "viewer.first_frame.p50_ns": 114778839,
+      "viewer.first_frame.p95_ns": 114778839,
+      "viewer.first_frame.p99_ns": 114778839,
+      "viewer.frame_interval.count": 891,
+      "viewer.frame_interval.max_ns": 43108262,
+      "viewer.frame_interval.p50_ns": 16777215,
+      "viewer.frame_interval.p95_ns": 23068671,
+      "viewer.frame_interval.p99_ns": 33554431,
+      "viewer.frame_jitter_ns": 6291456,
+      "viewer.present.count": 892,
+      "viewer.present.max_ns": 12041,
+      "viewer.present.p50_ns": 2047,
+      "viewer.present.p95_ns": 3327,
+      "viewer.present.p99_ns": 5119,
+      "viewer.upload.count": 892,
+      "viewer.upload.max_ns": 1567655,
+      "viewer.upload.p50_ns": 393215,
+      "viewer.upload.p95_ns": 458751,
+      "viewer.upload.p99_ns": 491519,
+      "viewer.video_receive.count": 899,
+      "viewer.video_receive.max_ns": 15539800,
+      "viewer.video_receive.p50_ns": 9215,
+      "viewer.video_receive.p95_ns": 10485759,
+      "viewer.video_receive.p99_ns": 14680063,
+      "viewer.wall_ns": 15229833834,
+      "wire_fps": 60.01
+    },
+    "1440p-motion": {
+      "host.acquire.count": 924,
+      "host.acquire.max_ns": 22448704,
+      "host.acquire.p50_ns": 7340031,
+      "host.acquire.p95_ns": 10485759,
+      "host.acquire.p99_ns": 13631487,
+      "host.cpu_ms_per_frame": 10.245344407530455,
+      "host.cpu_ns": 9251546000,
+      "host.cpu_percent": 60.04653375728675,
+      "host.encode.count": 904,
+      "host.encode.max_ns": 14115554,
+      "host.encode.p50_ns": 8388607,
+      "host.encode.p95_ns": 9437183,
+      "host.encode.p99_ns": 10485759,
+      "host.encode_convert.count": 904,
+      "host.encode_convert.max_ns": 1523696,
+      "host.encode_convert.p50_ns": 851967,
+      "host.encode_convert.p95_ns": 983039,
+      "host.encode_convert.p99_ns": 1179647,
+      "host.owner_copy.count": 924,
+      "host.owner_copy.max_ns": 3261557,
+      "host.owner_copy.p50_ns": 294911,
+      "host.owner_copy.p95_ns": 360447,
+      "host.owner_copy.p99_ns": 393215,
+      "host.scale.count": 922,
+      "host.scale.max_ns": 1792,
+      "host.scale.p50_ns": 383,
+      "host.scale.p95_ns": 575,
+      "host.scale.p99_ns": 703,
+      "host.video_queue.count": 903,
+      "host.video_queue.max_ns": 4874379,
+      "host.video_queue.p50_ns": 40959,
+      "host.video_queue.p95_ns": 90111,
+      "host.video_queue.p99_ns": 2359295,
+      "host.video_send.count": 903,
+      "host.video_send.max_ns": 20599134,
+      "host.video_send.p50_ns": 57343,
+      "host.video_send.p95_ns": 4194303,
+      "host.video_send.p99_ns": 18874367,
+      "host.wall_ns": 15407294012,
+      "rtt_max_ms": 3,
+      "terminal_echo_p95_ms": 6.2,
+      "viewer.audio_missing_block.count": 0,
+      "viewer.audio_playout_estimate.count": 14,
+      "viewer.audio_playout_estimate.max_ns": 73809223,
+      "viewer.audio_playout_estimate.p50_ns": 73809223,
+      "viewer.audio_playout_estimate.p95_ns": 73809223,
+      "viewer.audio_playout_estimate.p99_ns": 73809223,
+      "viewer.capture_to_present.count": 831,
+      "viewer.capture_to_present.max_ns": 82088616,
+      "viewer.capture_to_present.p50_ns": 18874367,
+      "viewer.capture_to_present.p95_ns": 25165823,
+      "viewer.capture_to_present.p99_ns": 41943039,
+      "viewer.cpu_ms_per_frame": 7.878780022446689,
+      "viewer.cpu_ns": 7019993000,
+      "viewer.cpu_percent": 46.02716610684785,
+      "viewer.decode.count": 901,
+      "viewer.decode.max_ns": 10125,
+      "viewer.decode.p50_ns": 959,
+      "viewer.decode.p95_ns": 1407,
+      "viewer.decode.p99_ns": 1919,
+      "viewer.decode_convert.count": 891,
+      "viewer.decode_convert.max_ns": 6711572,
+      "viewer.decode_convert.p50_ns": 851967,
+      "viewer.decode_convert.p95_ns": 851967,
+      "viewer.decode_convert.p99_ns": 983039,
+      "viewer.decode_submit.count": 901,
+      "viewer.decode_submit.max_ns": 3788137,
+      "viewer.decode_submit.p50_ns": 1441791,
+      "viewer.decode_submit.p95_ns": 1835007,
+      "viewer.decode_submit.p99_ns": 1966079,
+      "viewer.first_frame.count": 1,
+      "viewer.first_frame.max_ns": 138691476,
+      "viewer.first_frame.p50_ns": 138691476,
+      "viewer.first_frame.p95_ns": 138691476,
+      "viewer.first_frame.p99_ns": 138691476,
+      "viewer.frame_interval.count": 890,
+      "viewer.frame_interval.max_ns": 78577476,
+      "viewer.frame_interval.p50_ns": 16777215,
+      "viewer.frame_interval.p95_ns": 20971519,
+      "viewer.frame_interval.p99_ns": 25165823,
+      "viewer.frame_jitter_ns": 4194304,
+      "viewer.present.count": 891,
+      "viewer.present.max_ns": 25917,
+      "viewer.present.p50_ns": 2047,
+      "viewer.present.p95_ns": 3327,
+      "viewer.present.p99_ns": 5119,
+      "viewer.upload.count": 891,
+      "viewer.upload.max_ns": 4964668,
+      "viewer.upload.p50_ns": 655359,
+      "viewer.upload.p95_ns": 786431,
+      "viewer.upload.p99_ns": 917503,
+      "viewer.video_receive.count": 901,
+      "viewer.video_receive.max_ns": 14658050,
+      "viewer.video_receive.p50_ns": 3071,
+      "viewer.video_receive.p95_ns": 10485759,
+      "viewer.video_receive.p99_ns": 12582911,
+      "viewer.wall_ns": 15251847102,
+      "wire_fps": 59.96
+    },
+    "720p-motion": {
+      "host.acquire.count": 924,
+      "host.acquire.max_ns": 25022031,
+      "host.acquire.p50_ns": 14680063,
+      "host.acquire.p95_ns": 20971519,
+      "host.acquire.p99_ns": 25022031,
+      "host.cpu_ms_per_frame": 2.981552787663108,
+      "host.cpu_ns": 2513449000,
+      "host.cpu_percent": 16.31547165528093,
+      "host.encode.count": 844,
+      "host.encode.max_ns": 3592426,
+      "host.encode.p50_ns": 2359295,
+      "host.encode.p95_ns": 2621439,
+      "host.encode.p99_ns": 2883583,
+      "host.encode_convert.count": 844,
+      "host.encode_convert.max_ns": 564953,
+      "host.encode_convert.p50_ns": 147455,
+      "host.encode_convert.p95_ns": 180223,
+      "host.encode_convert.p99_ns": 229375,
+      "host.owner_copy.count": 866,
+      "host.owner_copy.max_ns": 2497936,
+      "host.owner_copy.p50_ns": 81919,
+      "host.owner_copy.p95_ns": 106495,
+      "host.owner_copy.p99_ns": 163839,
+      "host.scale.count": 864,
+      "host.scale.max_ns": 5374,
+      "host.scale.p50_ns": 319,
+      "host.scale.p95_ns": 479,
+      "host.scale.p99_ns": 575,
+      "host.video_queue.count": 843,
+      "host.video_queue.max_ns": 142416,
+      "host.video_queue.p50_ns": 40959,
+      "host.video_queue.p95_ns": 57343,
+      "host.video_queue.p99_ns": 98303,
+      "host.video_send.count": 843,
+      "host.video_send.max_ns": 4430878,
+      "host.video_send.p50_ns": 57343,
+      "host.video_send.p95_ns": 90111,
+      "host.video_send.p99_ns": 1179647,
+      "host.wall_ns": 15405310083,
+      "rtt_max_ms": 1,
+      "terminal_echo_p95_ms": 5.9,
+      "viewer.audio_missing_block.count": 0,
+      "viewer.capture_to_present.count": 791,
+      "viewer.capture_to_present.max_ns": 13909464,
+      "viewer.capture_to_present.p50_ns": 9437183,
+      "viewer.capture_to_present.p95_ns": 10485759,
+      "viewer.capture_to_present.p99_ns": 13631487,
+      "viewer.cpu_ms_per_frame": 5.759536180308422,
+      "viewer.cpu_ns": 4855289000,
+      "viewer.cpu_percent": 31.805847936637658,
+      "viewer.decode.count": 843,
+      "viewer.decode.max_ns": 15709,
+      "viewer.decode.p50_ns": 767,
+      "viewer.decode.p95_ns": 1151,
+      "viewer.decode.p99_ns": 1407,
+      "viewer.decode_convert.count": 843,
+      "viewer.decode_convert.max_ns": 1829234,
+      "viewer.decode_convert.p50_ns": 196607,
+      "viewer.decode_convert.p95_ns": 245759,
+      "viewer.decode_convert.p99_ns": 294911,
+      "viewer.decode_submit.count": 843,
+      "viewer.decode_submit.max_ns": 1433445,
+      "viewer.decode_submit.p50_ns": 589823,
+      "viewer.decode_submit.p95_ns": 720895,
+      "viewer.decode_submit.p99_ns": 786431,
+      "viewer.first_frame.count": 1,
+      "viewer.first_frame.max_ns": 123259991,
+      "viewer.first_frame.p50_ns": 123259991,
+      "viewer.first_frame.p95_ns": 123259991,
+      "viewer.first_frame.p99_ns": 123259991,
+      "viewer.frame_interval.count": 842,
+      "viewer.frame_interval.max_ns": 39994953,
+      "viewer.frame_interval.p50_ns": 16777215,
+      "viewer.frame_interval.p95_ns": 31457279,
+      "viewer.frame_interval.p99_ns": 37748735,
+      "viewer.frame_jitter_ns": 14680064,
+      "viewer.present.count": 843,
+      "viewer.present.max_ns": 11458,
+      "viewer.present.p50_ns": 1663,
+      "viewer.present.p95_ns": 3583,
+      "viewer.present.p99_ns": 4607,
+      "viewer.upload.count": 843,
+      "viewer.upload.max_ns": 1621027,
+      "viewer.upload.p50_ns": 106495,
+      "viewer.upload.p95_ns": 163839,
+      "viewer.upload.p99_ns": 229375,
+      "viewer.video_receive.count": 843,
+      "viewer.video_receive.max_ns": 15105991,
+      "viewer.video_receive.p50_ns": 3071,
+      "viewer.video_receive.p95_ns": 8388607,
+      "viewer.video_receive.p99_ns": 14680063,
+      "viewer.wall_ns": 15265397136,
+      "wire_fps": 56.85
+    }
+  },
+  "platform": "Linux-7.0.0-44-generic-aarch64-with-glibc2.39",
+  "processor": "aarch64",
+  "uptime_after": "02:06:40 up  1:47,  2 users,  load average: 0.59, 0.37, 0.21",
+  "uptime_before": "02:05:35 up  1:46,  2 users,  load average: 0.21, 0.29, 0.17"
+}
