@@ -115,7 +115,56 @@ static MdOverlayAction fixture_take_action(void *data, MdStream *stream, MdOverl
     return action;
 }
 
+#ifdef MD_HAVE_CLIENT_AUDIO
+/* Audio stays 80 ms behind 30 fps video. Each early frame ages out of the
+ * 60 ms hold independently; the next input must not displace it. */
+static int check_video_hold(void) {
+    const uint64_t step = UINT64_C(33333333), lag = UINT64_C(80000000);
+    const uint64_t start = UINT64_C(1000000000);
+    ClientCtx ctx = {0};
+    AVFrame *frame = av_frame_alloc();
+    if (!frame) return 1;
+    frame->format = AV_PIX_FMT_YUV420P;
+    frame->width = frame->height = 16;
+    int rc = 1;
+    if (av_frame_get_buffer(frame, 0) < 0) goto done;
+    for (unsigned i = 0; i < 10; ++i) {
+        uint64_t now = start + i * step;
+        frame->pts = i;
+        schedule_decoded_video(&ctx, frame, now, now, now - lag);
+        if (ctx.held_count != (i == 0 ? 1u : 2u)) goto done;
+        if (i < 2) {
+            if (ctx.ready_video) goto done;
+        } else {
+            if (!ctx.ready_video || ctx.ready_video->pts != (int64_t)i - 2 ||
+                ctx.ready_stamp != now - 2 * step || ctx.ready_video->data[0] != frame->data[0])
+                goto done;
+            av_frame_free(&ctx.ready_video);
+        }
+    }
+    clear_video_clock(&ctx);
+    /* Overflow keeps recent frames, and a cursor jump coalesces all due
+     * frames to the newest before conversion/upload. */
+    for (unsigned i = 0; i < 8; ++i) {
+        frame->pts = i;
+        schedule_decoded_video(&ctx, frame, start + i, start + i, start - lag);
+    }
+    if (ctx.ready_video || ctx.held_count != 6 || ctx.held_video[0].frame->pts != 2) goto done;
+    present_held_video(&ctx, start + 8, start + 8);
+    if (ctx.held_count || !ctx.ready_video || ctx.ready_video->pts != 7) goto done;
+    rc = 0;
+done:
+    clear_video_clock(&ctx);
+    av_frame_free(&frame);
+    if (rc) fprintf(stderr, "viewer did not retain early frames independently\n");
+    return rc;
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef MD_HAVE_CLIENT_AUDIO
+    if (argc == 2 && !strcmp(argv[1], "--check-video-hold")) return check_video_hold();
+#endif
     setvbuf(stdout, NULL, _IOLBF, 0);
     return md_client_main_not_run(argc, argv);
 }

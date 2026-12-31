@@ -36,6 +36,7 @@
 #include "clipboard_files.h"
 #include "file_actions.h"
 #include "decode.h"
+#include <libavutil/frame.h>
 #include "capture.h"
 #include "render.h"
 #include "video_geometry.h"
@@ -297,6 +298,10 @@ typedef struct {
     char control_error[256]; /* main/UI thread; never aliases packet storage */
     MdQuality requested_quality, effective_quality;
     bool quality_supported;
+    MdDecoder    *video_decoder; /* borrowed while rendering */
+    AVFrame      *ready_video;
+    uint64_t      ready_stamp, last_overlay_ns;
+    bool          overlay_dirty;
     uint32_t      frames_decoded;
     uint32_t      frames_displayed;
     uint32_t      perf_presented;
@@ -317,8 +322,9 @@ typedef struct {
     uint64_t audio_deadline, incoming_stamp;
     uint32_t incoming_sequence, feature_sequence;
     struct { uint32_t sequence; uint64_t stamp; } video_clock[64];
-    MdDecodedFrame held_video;
-    uint64_t held_stamp, held_since;
+    /* 60 ms of early video is four frames at 60 fps; leave burst headroom. */
+    struct { AVFrame *frame; uint64_t stamp, since; } held_video[6];
+    unsigned held_count;
 #endif
     uint64_t next_feature_id;
 #ifdef MD_HAVE_VIEWER_TERMINAL
@@ -398,8 +404,8 @@ typedef struct {
 
 /* ── Decode callback: display frame ──────────────────────────── */
 
-static void upload_decoded(ClientCtx *ctx, const MdDecodedFrame *frame, uint64_t stamp) {
-    if (frame->width != ctx->frame_w || frame->height != ctx->frame_h) {
+static void upload_decoded(ClientCtx *ctx, const AVFrame *frame, uint64_t stamp) {
+    if ((uint32_t)frame->width != ctx->frame_w || (uint32_t)frame->height != ctx->frame_h) {
         ctx->frame_w = frame->width;
         ctx->frame_h = frame->height;
         printf("client: decoded frame size %ux%u\n", frame->width, frame->height);
@@ -409,7 +415,13 @@ static void upload_decoded(ClientCtx *ctx, const MdDecodedFrame *frame, uint64_t
         /* Upload only; the composite (video + overlay + single present) is
          * driven from the main loop via render_client_overlay(). */
         uint64_t upload_start = MD_PERF_START();
-        int rc = md_renderer_update_frame(ctx->renderer, frame->data, frame->width, frame->height);
+        int rc = md_renderer_update_yuv(ctx->renderer, frame);
+        if (rc < 0) {
+            MdDecodedFrame rgba;
+            if (md_decoder_rgba(ctx->video_decoder, frame, &rgba) < 0) return;
+            upload_start = MD_PERF_START();
+            rc = md_renderer_update_frame(ctx->renderer, rgba.data, rgba.width, rgba.height);
+        }
         MD_PERF_END(upload, upload_start);
         if (rc == 0) {
             if (upload_start) ctx->perf_stamp = stamp;
@@ -423,57 +435,80 @@ static void upload_decoded(ClientCtx *ctx, const MdDecodedFrame *frame, uint64_t
     /* Overlay stats/rendering are driven from the main loop. */
 }
 
+static void ready_video(ClientCtx *ctx, AVFrame *frame, uint64_t stamp) {
+    if (!frame) return;
+    av_frame_free(&ctx->ready_video);
+    ctx->ready_video = frame;
+    ctx->ready_stamp = stamp;
+}
+
 #ifdef MD_HAVE_CLIENT_AUDIO
+static void clear_held_video(ClientCtx *ctx) {
+    while (ctx->held_count) av_frame_free(&ctx->held_video[--ctx->held_count].frame);
+}
+
 static void clear_video_clock(ClientCtx *ctx) {
-    free((void *)ctx->held_video.data);
-    ctx->held_video = (MdDecodedFrame){0};
+    clear_held_video(ctx);
+    av_frame_free(&ctx->ready_video);
     ctx->incoming_stamp = 0;
     memset(ctx->video_clock, 0, sizeof(ctx->video_clock));
 }
 
-static void present_held_video(ClientCtx *ctx, uint64_t now) {
-    if (!ctx->held_video.data) return;
-    MdAudioVideo action = md_audio_video_schedule(md_audio_playback_clock(ctx->audio, now),
-        ctx->held_stamp, now - ctx->held_since);
-    if (action == MD_AUDIO_VIDEO_HOLD) return;
-    if (action == MD_AUDIO_VIDEO_SHOW) upload_decoded(ctx, &ctx->held_video, ctx->held_stamp);
-    free((void *)ctx->held_video.data);
-    ctx->held_video = (MdDecodedFrame){0};
+static void remove_held_video(ClientCtx *ctx) {
+    av_frame_free(&ctx->held_video[0].frame);
+    --ctx->held_count;
+    memmove(ctx->held_video, ctx->held_video + 1,
+            ctx->held_count * sizeof(ctx->held_video[0]));
+}
+
+static void present_held_video(ClientCtx *ctx, uint64_t now, uint64_t clock) {
+    while (ctx->held_count) {
+        MdAudioVideo action = md_audio_video_schedule(clock, ctx->held_video[0].stamp,
+                                                      now - ctx->held_video[0].since);
+        if (action == MD_AUDIO_VIDEO_HOLD) return;
+        if (action == MD_AUDIO_VIDEO_SHOW) {
+            ready_video(ctx, ctx->held_video[0].frame, ctx->held_video[0].stamp);
+            ctx->held_video[0].frame = NULL;
+        }
+        remove_held_video(ctx);
+    }
+}
+
+static void schedule_decoded_video(ClientCtx *ctx, const AVFrame *frame,
+                                   uint64_t stamp, uint64_t now, uint64_t clock) {
+    present_held_video(ctx, now, clock);
+    MdAudioVideo action = md_audio_video_schedule(clock, stamp, 0);
+    if (action == MD_AUDIO_VIDEO_DROP) return;
+    if (action == MD_AUDIO_VIDEO_HOLD) {
+        AVFrame *ref = av_frame_clone(frame);
+        if (!ref) return;
+        if (ctx->held_count == sizeof(ctx->held_video) / sizeof(ctx->held_video[0]))
+            remove_held_video(ctx);
+        unsigned i = ctx->held_count++;
+        ctx->held_video[i].frame = ref;
+        ctx->held_video[i].stamp = stamp;
+        ctx->held_video[i].since = now;
+        return;
+    }
+    clear_held_video(ctx);
+    ready_video(ctx, av_frame_clone(frame), stamp);
 }
 #endif
 
-static void on_decoded(const MdDecodedFrame *frame, void *userdata) {
+static void on_decoded(const AVFrame *frame, void *userdata) {
     ClientCtx *ctx = userdata;
     ctx->frames_decoded++;
-    uint64_t stamp = 0;
+    if (!ctx->renderer) return;
 #ifdef MD_HAVE_CLIENT_AUDIO
     uint32_t seq = (uint32_t)frame->pts;
     size_t slot = seq % 64;
-    stamp = ctx->video_clock[slot].sequence == seq ? ctx->video_clock[slot].stamp : 0;
+    uint64_t stamp = ctx->video_clock[slot].sequence == seq ? ctx->video_clock[slot].stamp : 0;
     if (stamp) ctx->video_clock[slot].stamp = 0;
     uint64_t now = md_monotonic_ns();
-    present_held_video(ctx, now);
-    MdAudioVideo action = md_audio_video_schedule(md_audio_playback_clock(ctx->audio, now), stamp, 0);
-    if (action == MD_AUDIO_VIDEO_DROP) return;
-    if (action == MD_AUDIO_VIDEO_HOLD && ctx->renderer) {
-        if (ctx->held_video.data) return;
-        if (!frame->height || frame->stride > SIZE_MAX / frame->height) return;
-        size_t len = (size_t)frame->stride * frame->height;
-        uint8_t *pixels = malloc(len);
-        if (!pixels) return;
-        memcpy(pixels, frame->data, len);
-        ctx->held_video = *frame;
-        ctx->held_video.data = pixels;
-        ctx->held_since = now;
-        ctx->held_stamp = stamp;
-        return;
-    }
-    if (ctx->held_video.data) {
-        free((void *)ctx->held_video.data);
-        ctx->held_video = (MdDecodedFrame){0};
-    }
+    schedule_decoded_video(ctx, frame, stamp, now, md_audio_playback_clock(ctx->audio, now));
+#else
+    ready_video(ctx, av_frame_clone(frame), 0);
 #endif
-    upload_decoded(ctx, frame, stamp);
 }
 
 /* ── Nostr callbacks for --npub session negotiation ──────────── */
@@ -2084,6 +2119,7 @@ static void release_viewer_input(ClientCtx *ctx, bool mouse, bool keys) {
 static void overlay_event_forward(void *event, void *userdata) {
     ClientCtx *ctx = userdata;
     const SDL_Event *ev = event;
+    ctx->overlay_dirty = true;
     if (ev->type == SDL_DROPFILE) { client_file_drop(ctx, ev->drop.file); return; }
     bool local = md_overlay_local_key(ctx->overlay, ev);
     unsigned mods = 0;
@@ -2186,7 +2222,7 @@ static void pump_client_audio(ClientCtx *ctx) {
         if (!md_audio_playback_pump(ctx->audio, now) || now >= ctx->audio_deadline)
             client_audio_stop(ctx, "Audio output unavailable or timed out", true);
         else if (revision != md_audio_playback_revision(ctx->audio)) clear_video_clock(ctx);
-        present_held_video(ctx, now);
+        present_held_video(ctx, now, md_audio_playback_clock(ctx->audio, now));
     }
 #else
     (void)ctx;
@@ -2197,6 +2233,21 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
     pump_client_audio(ctx);
     if (!ctx || !ctx->overlay)
         return;
+
+    bool new_video = false;
+    if (ctx->ready_video) {
+        uint32_t displayed = ctx->frames_displayed;
+        upload_decoded(ctx, ctx->ready_video, ctx->ready_stamp);
+        av_frame_free(&ctx->ready_video);
+        new_video = displayed != ctx->frames_displayed;
+    }
+    /* UI actions/events and feature replies wake redraws immediately. Allow
+     * slower refreshes for stats, timeouts, and asynchronous picker results. */
+    uint64_t now_ns = md_monotonic_ns();
+    if (stream && !new_video && !ctx->overlay_dirty &&
+        now_ns - ctx->last_overlay_ns < UINT64_C(100000000)) return;
+    ctx->last_overlay_ns = now_ns;
+    ctx->overlay_dirty = false;
 
     MdStreamStats stream_stats = { 0 };
     if (stream)
@@ -2314,6 +2365,9 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
 }
 
 static void reset_client_video(ClientCtx *ctx) {
+    av_frame_free(&ctx->ready_video);
+    ctx->video_decoder = NULL;
+    ctx->overlay_dirty = true;
     ctx->viewer_input = (MdViewerInput){0};
     ctx->control_error[0]=0;
     md_clipboard_destroy(ctx->clipboard); ctx->clipboard=NULL;
@@ -3499,7 +3553,8 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
 
             ret = md_decoder_submit(decoder, payload, hdr.payload_len, hdr.sequence);
             if (ret == 0) {
-                md_decoder_poll(decoder, on_decoded, &ctx);
+                ctx.video_decoder = decoder;
+                md_decoder_poll_native(decoder, on_decoded, &ctx);
             }
 #ifdef MD_HAVE_CLIENT_AUDIO
             else ctx.video_clock[hdr.sequence % 64].stamp = 0;
@@ -3588,11 +3643,13 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             client_handle_feature(&ctx, &hdr, payload);
             break;
         case MD_PKT_FEATURE_AVAILABILITY:
+            ctx.overlay_dirty = true;
             if (!ctx.bound_features || !md_feature_availability_read(payload, hdr.payload_len,
                     ctx.granted_features, &ctx.unavailable_features))
                 md_stream_close_because(stream, "viewer rejected invalid host feature availability");
             break;
         case MD_PKT_SESSION_STATE: {
+            ctx.overlay_dirty = true;
             if (hdr.payload_len > MD_SESSION_JSON_MAX || !hdr.payload_len ||
                 memchr(payload, 0, hdr.payload_len)) {
                 md_stream_close_because(stream, "viewer rejected malformed host session state");
@@ -3655,6 +3712,12 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
                         ctx.ui_tree_len = 0;
                     }
                     if (lost & MD_CAP_VIDEO) {
+#ifdef MD_HAVE_CLIENT_AUDIO
+                        clear_video_clock(&ctx);
+#endif
+                        av_frame_free(&ctx.ready_video);
+                        ctx.video_decoder = NULL;
+                        ctx.overlay_dirty = true;
                         md_decoder_destroy(decoder); /* do not flush old frames to the UI */
                         decoder = NULL;
                         ctx.uploaded = ctx.shown = (FrameTag){0};
@@ -3742,7 +3805,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
     printf("\nclient: shutting down...\n");
 
     md_clipboard_destroy(ctx.clipboard); ctx.clipboard=NULL;
-    if (decoder) md_decoder_flush(decoder, on_decoded, &ctx);
+    av_frame_free(&ctx.ready_video);
     md_decoder_destroy(decoder);
     client_stop_writer(&ctx);
     md_stream_destroy(stream);
