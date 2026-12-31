@@ -14,6 +14,10 @@
 #include <limits.h>
 #include "md_test.h"
 
+#ifdef __APPLE__
+#include <dlfcn.h>
+#endif
+
 /* Force a real backend without changing production fallback semantics. */
 static MdEncoder *create_test_encoder(const MdEncoderConfig *config) {
     if (!config) return md_encoder_create(NULL);
@@ -667,8 +671,18 @@ static int test_encode_after_bitrate_change(void) {
 
     md_encoder_flush(enc, on_encode, NULL);
 
-    /* Live software reconfiguration must not create extra keyframes. */
+    /* A live change preserves both the reference chain and held packets. */
     const char *name = md_encoder_get_name(enc);
+#ifdef __APPLE__
+    if (!strcmp(name, "h264_videotoolbox")) {
+        bool live = dlsym(RTLD_DEFAULT, "avpriv_metadesk_vt_set_rate") != NULL;
+        if (getenv("MD_TEST_REQUIRE_LIVE_VT")) MD_CHECK(live);
+        if (live) {
+            MD_CHECK(g_key_count == 1);
+            MD_CHECK(g_encoded_count == 15);
+        }
+    }
+#endif
     if (!strcmp(name, "libx264") || !strcmp(name, "openh264"))
         MD_CHECK(g_key_count == 1);
     MD_CHECK(g_encoded_count > before);

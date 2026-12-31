@@ -3,9 +3,11 @@
 Build with `build-minimal-lgpl.sh PROFILE SOURCE OUTPUT`. SOURCE must be a clean,
 extracted, pinned FFmpeg tree. OUTPUT must be a new absolute path outside both
 SOURCE and the metadesk worktree. The script interface is unchanged; see its
-header for toolchain/header overrides. Windows patches a private source copy,
-retains `patches/`, `patches.txt`, `configure-args.txt` and build logs in OUTPUT,
-and fails closed if the carried patch no longer applies.
+header for toolchain/header overrides. Windows and macOS patch a private source
+copy, retain `patches/`, `patches.txt`, `configure-args.txt` and build logs in
+OUTPUT, and fail closed if the carried patch no longer applies. macOS carries
+`0002-vt-live-rate.patch` for synchronous H.264 VideoToolbox live rate updates;
+stock FFmpeg builds retain Metadesk's quantized reopen fallback.
 
 ## Current target-architecture policy
 

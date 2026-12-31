@@ -1,0 +1,114 @@
+--- a/libavcodec/videotoolboxenc.c
++++ b/libavcodec/videotoolboxenc.c
+@@ -2863,6 +2863,111 @@
+     .hw_configs       = vt_encode_hw_configs,
+ };
+
++/* Private packaged ABI: called on the same thread as avcodec_send_frame().
++ * Never change the session, frame queue, or keyframe state on success. */
++int avpriv_metadesk_vt_set_rate(AVCodecContext *avctx, int bitrate);
++int avpriv_metadesk_vt_set_rate(AVCodecContext *avctx, int bitrate)
++{
++    static const CFStringRef *const keys[] = {
++        &kVTCompressionPropertyKey_AverageBitRate,
++        &kVTCompressionPropertyKey_DataRateLimits,
++    };
++    CFTypeRef previous[2] = { NULL, NULL };
++    CFTypeRef old_bytes = NULL;
++    int old_rate, old_limit;
++    const char *operation = "allocate";
++    int property = 0;
++    CFTypeRef applied[2] = { NULL, NULL };
++    int bytes = bitrate / 8, seconds = 1;
++    CFTypeRef knobs[2] = { NULL, NULL };
++    CFTypeRef limits[2] = { NULL, NULL };
++    VTEncContext *vtctx;
++    int ret = AVERROR_EXTERNAL, attempted = 0;
++    OSStatus status = 0;
++
++    if (!avctx || avctx->codec != &ff_h264_videotoolbox_encoder.p ||
++        !avcodec_is_open(avctx) || bitrate < 8 ||
++        (avctx->flags & AV_CODEC_FLAG_QSCALE))
++        return AVERROR(EINVAL);
++    vtctx = avctx->priv_data;
++    if (!vtctx->session || vtctx->constant_bit_rate)
++        return AVERROR(EINVAL);
++
++    knobs[0] = CFNumberCreate(NULL, kCFNumberIntType, &bitrate);
++    limits[0] = CFNumberCreate(NULL, kCFNumberIntType, &bytes);
++    limits[1] = CFNumberCreate(NULL, kCFNumberIntType, &seconds);
++    if (!knobs[0] || !limits[0] || !limits[1]) {
++        ret = AVERROR(ENOMEM);
++        goto finish;
++    }
++    knobs[1] = CFArrayCreate(NULL, limits, 2, &kCFTypeArrayCallBacks);
++    if (!knobs[1]) {
++        ret = AVERROR(ENOMEM);
++        goto finish;
++    }
++
++    /* The open path initialized both properties from these values. Some
++     * encoders accept writes but return kVTPropertyNotSupportedErr on read. */
++    if (avctx->bit_rate <= 0 || avctx->bit_rate > INT_MAX ||
++        avctx->rc_max_rate < 8 || avctx->rc_max_rate > INT_MAX)
++        goto finish;
++    old_rate = avctx->bit_rate;
++    old_limit = avctx->rc_max_rate / 8;
++    previous[0] = CFNumberCreate(NULL, kCFNumberIntType, &old_rate);
++    old_bytes = CFNumberCreate(NULL, kCFNumberIntType, &old_limit);
++    if (old_bytes) {
++        CFTypeRef values[] = { old_bytes, limits[1] };
++        previous[1] = CFArrayCreate(NULL, values, 2, &kCFTypeArrayCallBacks);
++    }
++    if (!previous[0] || !previous[1]) {
++        ret = AVERROR(ENOMEM);
++        goto finish;
++    }
++    operation = "set";
++    for (int i = 0; i < 2; i++) {
++        property = i;
++        status = VTSessionSetProperty(vtctx->session, *keys[i], knobs[i]);
++        if (status)
++            goto finish;
++        attempted++;
++    }
++    operation = "read back";
++    for (int i = 0; i < 2; i++) {
++        property = i;
++        status = VTSessionCopyProperty(vtctx->session, *keys[i], NULL, &applied[i]);
++        if (status == kVTPropertyNotSupportedErr) {
++            av_log(avctx, AV_LOG_DEBUG, "VT rate property %d is write-only\n", i);
++            continue;
++        }
++        if (status || !applied[i] || !CFEqual(applied[i], knobs[i]))
++            goto finish;
++    }
++
++    avctx->bit_rate = bitrate;
++    avctx->rc_max_rate = bitrate;
++    ret = 0;
++
++finish:
++    if (ret < 0) {
++        av_log(avctx, AV_LOG_WARNING, "Could not %s VT rate property %d: %d (status %d)\n",
++               operation, property, ret, status);
++        while (attempted) {
++            int i = --attempted;
++            OSStatus restore = VTSessionSetProperty(vtctx->session, *keys[i], previous[i]);
++            if (restore)
++                av_log(avctx, AV_LOG_ERROR, "Could not restore VT rate property: %d\n", restore);
++        }
++    }
++    for (int i = 0; i < 2; i++) {
++        if (previous[i]) CFRelease(previous[i]);
++        if (applied[i]) CFRelease(applied[i]);
++        if (knobs[i]) CFRelease(knobs[i]);
++        if (limits[i]) CFRelease(limits[i]);
++    }
++    if (old_bytes) CFRelease(old_bytes);
++    return ret;
++}
++
+ static const AVOption hevc_options[] = {
+     { "profile", "Profile", OFFSET(profile), AV_OPT_TYPE_INT, { .i64 = AV_PROFILE_UNKNOWN }, AV_PROFILE_UNKNOWN, INT_MAX, VE, .unit = "profile" },
+     { "main",     "Main Profile",     0, AV_OPT_TYPE_CONST, { .i64 = AV_PROFILE_HEVC_MAIN    }, INT_MIN, INT_MAX, VE, .unit = "profile" },

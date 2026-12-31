@@ -30,7 +30,18 @@ mkdir "$out/build"
 # Patch a private source copy, never the caller's pristine pinned source tree.
 # Keep the applied patch alongside the build receipt for source redistribution.
 build_source=$source
-if [ "$profile" = windows ]; then
+if [ "$profile" = macos ]; then
+    cp -R "$source" "$out/source"
+    mkdir "$out/patches"
+    name=0002-vt-live-rate.patch
+    cp "$script_dir/patches/$name" "$out/patches/"
+    if ! patch --batch --forward --fuzz=0 -p1 -d "$out/source" \
+        < "$out/patches/$name" > "$out/patches.txt" 2>&1; then
+        cat "$out/patches.txt" >&2
+        fail "VideoToolbox live rate patch failed; use the vetted FFmpeg revision or review the patch"
+    fi
+    build_source=$out/source
+elif [ "$profile" = windows ]; then
     cp -R "$source" "$out/source"
     mkdir "$out/patches"
     cp "$repo/packaging/ffmpeg/patches/0001-mf-low-latency-vt-bool.patch" "$out/patches/"
