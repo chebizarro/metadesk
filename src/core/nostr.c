@@ -1007,7 +1007,13 @@ MdNostrDmResult md_nostr_receive_dm(MdNostr *n, NostrEvent *wrap) {
     /* Ordered post-EOSE fact for this delivery; zero (history) outside the
      * pool's single-event callback, e.g. for direct test ingress. */
     bool live = nostr_simple_pool_get_callback_live_since(n->pool) > 0;
-    if (n->live_only_dms && !live) {
+    pthread_mutex_lock(&n->work_mu);
+    bool viewer_before_dispatch = n->cbs.on_client_request_result && !n->client_dispatched[0];
+    pthread_mutex_unlock(&n->work_mu);
+    if (!live && (n->live_only_dms || viewer_before_dispatch)) {
+        /* A reply can be delivered before EOSE, and its outer timestamp is
+         * randomized. Only skip history before dispatch (or between attempts),
+         * using the same lock as the publish fence. Do not mark the ID live. */
         /* Keep only the validated outer ID, not a copy of the ciphertext.
          * History neither reserves a queue slot nor marks the ID live. */
         char wrap_id[65];
@@ -1609,7 +1615,8 @@ typedef struct {
     const char *urls[MD_RELAY_TARGET_MAX];
     NostrRelay *relays[MD_RELAY_TARGET_MAX];
     bool finished[MD_RELAY_TARGET_MAX];
-    size_t count, pending, bootstrap_count, observers;
+    size_t count, pending, bootstrap_count, bootstrap_pending, observers;
+    bool foreground_routes;
     bool inbox_only;
 } RelayDiscovery;
 
@@ -1637,6 +1644,7 @@ static void discovery_finish(RelayDiscovery *d, NostrRelay *relay) {
         if (!d->finished[i] && d->relays[i] == relay) {
             d->finished[i] = true;
             d->pending--;
+            if (i < d->bootstrap_count) d->bootstrap_pending--;
             pthread_cond_signal(&d->cv);
             break;
         }
@@ -1666,12 +1674,14 @@ static void discovery_state(NostrPoolSubscription *sub, NostrRelay *relay, const
     const char *url = nostr_relay_get_url_const(relay);
     if (!strcmp(state, "CLOSED")) {
         MD_LOG_W("relay-list discovery CLOSED on %s: %s", url, reason ? reason : "(no reason)");
-        /* In particular, allow nostrc to complete AUTH and reissue this REQ. */
-        if (info->recovery == NOSTR_POOL_RECOVERY_BACKOFF) return;
-        if (info->recovery == NOSTR_POOL_RECOVERY_AWAIT_AUTH) {
-            RelayDiscovery *d = data;
-            for (size_t i = 0; i < d->bootstrap_count; ++i)
-                if (d->relays[i] == relay) return;
+        RelayDiscovery *d = data;
+        /* Foreground viewer discovery can fall back after CLOSED; the pool
+         * still handles AUTH and reconnect for the operational subscriptions. */
+        if (!d->foreground_routes) {
+            if (info->recovery == NOSTR_POOL_RECOVERY_BACKOFF) return;
+            if (info->recovery == NOSTR_POOL_RECOVERY_AWAIT_AUTH)
+                for (size_t i = 0; i < d->bootstrap_count; ++i)
+                    if (d->relays[i] == relay) return;
         }
     } else if (strcmp(state, "EOSE")) return;
     discovery_finish(data, relay);
@@ -1730,7 +1740,8 @@ static NostrPoolSubscription *discover_subscribe(NostrSimplePool *pool, RelayDis
 
 static bool discover_routes(MdNostr *n, const MdRelayPlan *bootstrap, const MdIdentity *peer) {
     const uint64_t discovery_dns = md_monotonic_ns() + 10000000000ULL;
-    RelayDiscovery d = {.own = n->pk_hex, .peer = peer->pubkey};
+    RelayDiscovery d = {.own = n->pk_hex, .peer = peer->pubkey,
+                        .foreground_routes = n->cbs.on_client_request_result != NULL};
     MdRelayPlan discovery = {.deadline_ns = discovery_dns};
     md_relay_plan_build(&discovery, MD_RELAY_DISCOVERY, bootstrap, peer, NULL);
     /* The pool is new and empty. Suspend its background dial until every
@@ -1749,6 +1760,7 @@ static bool discover_routes(MdNostr *n, const MdRelayPlan *bootstrap, const MdId
         if (target->source == MD_RELAY_CONFIGURED) d.bootstrap_count++;
     }
     d.pending = d.observers = d.count;
+    d.bootstrap_pending = d.bootstrap_count;
     for (size_t i = 0; i < d.count; ++i)
         nostr_relay_set_state_callback_full(d.relays[i], discovery_connection, &d, discovery_observer_release);
     NostrPoolSubscription *base = discover_subscribe(n->pool, &d, 0, d.bootstrap_count, true);
@@ -1757,7 +1769,15 @@ static bool discover_routes(MdNostr *n, const MdRelayPlan *bootstrap, const MdId
     nostr_simple_pool_start(n->pool);
     const uint64_t history_deadline = md_monotonic_ns() + 10000000000ULL;
     pthread_mutex_lock(&d.mu);
-    while (d.pending && !md_cond_timedwait_until(&d.cv, &d.mu, history_deadline)) {}
+    while ((d.foreground_routes ? d.bootstrap_pending : d.pending) &&
+           !md_cond_timedwait_until(&d.cv, &d.mu, history_deadline)) {}
+    if (d.foreground_routes && !d.bootstrap_pending && d.pending) {
+        /* Optional hints get a bounded grace after the bootstrap boundaries;
+         * their absence must not hold up the session request. */
+        uint64_t grace = md_monotonic_ns() + 150000000ULL;
+        if (grace > history_deadline) grace = history_deadline;
+        while (d.pending && !md_cond_timedwait_until(&d.cv, &d.mu, grace)) {}
+    }
     if (d.pending) MD_LOG_W("relay-list discovery incomplete: %zu relays did not finish", d.pending);
     pthread_mutex_unlock(&d.mu);
     /* Close only these scoped discovery REQs, not application subscriptions. */
@@ -1847,6 +1867,7 @@ static bool lookup_inbox_plan(MdNostr *n, NostrSimplePool *pool, const char *pee
     md_cond_init_monotonic(&d.cv);
     d.pending = d.count;
     d.bootstrap_count = pool == n->pool ? d.count : 0;
+    d.bootstrap_pending = d.bootstrap_count;
     NostrPoolSubscription *sub = discover_subscribe(pool, &d, 0, d.count, false);
     pthread_mutex_lock(&d.mu);
     while (d.pending && !is_stopped(n) && !go_context_is_canceled(cancel) &&

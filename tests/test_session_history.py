@@ -13,7 +13,18 @@ import sys
 import tempfile
 import threading
 sys.dont_write_bytecode = True
-from account_startup_fixture import Relay, matches
+from account_startup_fixture import Peer, Relay, matches
+
+
+class PreEosePeer(Peer):
+    def send(self, value, opcode=1):
+        viewer = 'f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9'
+        if opcode == 1 and value[0] == 'EOSE' and any(
+                1059 in f.get('kinds', []) and viewer in f.get('#p', [])
+                for f in self.subs[value[1]]):
+            self.server.held_viewer_eose = True
+            return  # Viewer must find the accept without waiting for EOSE.
+        super().send(value, opcode)
 
 
 def replicate(src, dst):
@@ -93,6 +104,21 @@ def main():
         relay.server_close()
         thread.join()
     two_relay(binding, env)
+    relay = Relay()
+    relay.RequestHandlerClass = PreEosePeer
+    relay.held_viewer_eose = False
+    with relay:
+        thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f'ws://127.0.0.1:{relay.server_address[1]}'
+            subprocess.run([binding, '--early-accept-fixture', url], env=env,
+                           check=True, timeout=45)
+            assert relay.held_viewer_eose
+            print('PASS: correlated accept delivered before viewer inbox EOSE')
+        finally:
+            relay.shutdown()
+            thread.join()
     relay = Relay()
     thread = threading.Thread(target=relay.serve_forever, daemon=True)
     thread.start()
