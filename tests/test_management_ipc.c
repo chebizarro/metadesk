@@ -609,6 +609,44 @@ static void file_handle_status_test(const char *dir) {
     MD_CHECK(!rmdir(policy.read_roots[0].path) && !rmdir(policy.write_roots[0].path) && !rmdir(root));
 }
 
+static void subscription_framing_test(const char *dir) {
+    char path[108];
+    snprintf(path,sizeof(path),"%s/framing.sock",dir);
+    int listener = socket(AF_UNIX,SOCK_STREAM,0);
+    MD_CHECK(listener >= 0);
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    strcpy(addr.sun_path,path);
+    MD_CHECK(!bind(listener,(struct sockaddr *)&addr,sizeof(addr)) && !chmod(path,0600));
+    MD_CHECK(!listen(listener,1));
+    MdManagementSubscription *sub = md_management_subscribe(path);
+    MD_CHECK(sub);
+    int peer = accept(listener,NULL,NULL);
+    MD_CHECK(peer >= 0);
+
+    /* A frame larger than the read buffer, followed by two short frames
+     * in the same write. Leave the socket open while consuming all three. */
+    char prefix[4096];
+    memcpy(prefix,"{\"value\":1,\"pad\":\"",18);
+    memset(prefix+18,'x',sizeof(prefix)-18);
+    const char tail[] = "\"}\n{\"value\":2}\n{\"value\":3}\n";
+    MD_CHECK(send(peer,prefix,sizeof(prefix),0) == (ssize_t)sizeof(prefix));
+    MD_CHECK(send(peer,tail,sizeof(tail)-1,0) == (ssize_t)sizeof(tail)-1);
+    for (int i=1; i<=3; ++i) {
+        cJSON *frame = md_management_subscription_next(sub);
+        MD_CHECK(frame && cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(frame,"value")) == i);
+        cJSON_Delete(frame);
+    }
+    /* A NUL before the delimiter is not a valid frame. */
+    const char invalid[] = "{}\0\n{}\n";
+    MD_CHECK(send(peer,invalid,sizeof(invalid)-1,0) == (ssize_t)sizeof(invalid)-1);
+    MD_CHECK(!md_management_subscription_next(sub));
+    MD_CHECK(!md_management_subscription_next(sub));
+    md_management_subscription_close(sub);
+    close(peer);
+    close(listener);
+    MD_CHECK(!unlink(path));
+}
+
 int main(void) {
     int pair[2];MD_CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
     MD_CHECK(md_management_peer_is_user(pair[0],(uint64_t)geteuid()));
@@ -619,6 +657,7 @@ int main(void) {
     strcpy(dir,"/tmp/md-w13-ipc-XXXXXX");
 #endif
     MD_CHECK(mkdtemp(dir));char path[108];snprintf(path,sizeof(path),"%s/host.sock",dir);
+    subscription_framing_test(dir);
     MdHostAccess a;MD_CHECK(!md_host_access_init(&a));
     md_host_access_set_features(&a, MD_FEATURE_SCREENSHOT);
     HostServices services;

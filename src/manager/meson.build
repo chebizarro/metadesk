@@ -1,3 +1,7 @@
+hosts_idle_test = executable('test_manager_hosts_idle', 'test-hosts-idle.c',
+  dependencies : dependency('gobject-2.0'))
+test('GTK Hosts presence idle coalescing', hosts_idle_test, suite : 'manager')
+
 dep_manager_gtk = dependency('gtk4', version : '>=4.14')
 dep_manager_adw = dependency('libadwaita-1', version : '>=1.5')
 dep_manager_control = dependency('grotto-control-client-0', method : 'pkg-config',
