@@ -85,3 +85,30 @@ It excludes peer identities, terminal input/output, commands and environment
 values. A bounded audit
 queue keeps a blocked stderr sink off the process cleanup path and reports any
 dropped metadata records once the sink recovers. There are no transcripts.
+
+### Service availability on a bound stream
+
+`MD_PKT_FEATURE_AVAILABILITY` (0x25) is a host-to-viewer snapshot after
+the binding ACK. It is independent of `session_grants`: a local Stop
+does not revoke the viewer's grant, and a recovery cannot add a grant.
+Version 1 is seven bytes: version byte 1, then one status byte per
+`MdWireFeature` in ID order. Ungranted entries are zero. A viewer that
+doesn't recognize this packet ignores it as an unknown framed packet.
+
+- **0 / available:** default, including before the first snapshot.
+- **1 / degraded:** some functionality remains; don't hide the feature.
+- **2 / unavailable:** hide the feature's start controls while unavailable.
+- **3 / disarmed:** the owner stopped the feature; hide the start controls.
+
+A service can publish partial loss with
+`host_services_status_set(services, feature, HOST_FEATURE_DEGRADED)`,
+total loss with `HOST_FEATURE_FAILED`, and recovery with
+`host_services_status_arm(services, feature)`. For example, losing one
+file root while others remain is degraded; report the individual root
+error in the operation's response, not in this snapshot. Owner Stop is
+sticky for the current host run and cannot be cleared by a readiness update.
+Snapshots contain no root names, terminal data, or operation IDs.
+
+A bound shell START that races owner Stop gets an operation STATE with
+`state: "failed", code: "disarmed"`. A stopped, previously admitted
+terminal gets `code: "cancelled"`. Neither closes the session.

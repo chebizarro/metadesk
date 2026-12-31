@@ -78,7 +78,7 @@ typedef struct {
     bool drain, revoked, readable, writable, resize_pending;
     bool stream_geometry, stream_closing, stream_done;
     int exit_code, exit_signal;
-    bool io_discarded;
+    bool io_discarded, locally_stopped;
 } Slot;
 
 typedef struct {
@@ -339,6 +339,18 @@ static void begin_close(HostPty *pty, Slot *s, uint64_t now, const char *reason,
     if (!s->drain && s->term) atomic_store(&s->term->fence->valid, false);
     if (code && !s->error) s->error = code;
     wake(pty);
+}
+
+/* An owner can supersede normal exit/drain while the operation is still
+ * visible, including when an unsent EOF is already queued. Audit that Stop
+ * once even though begin_close no longer makes a state transition. */
+static void local_stop(HostPty *pty, Slot *s, bool revoke)
+{
+    uint64_t now = now_ns(pty);
+    if (!s->locally_stopped && s->state >= CLOSING)
+        audit(pty, &s->owner, s->gen, "stop", "local_stop", s, now);
+    s->locally_stopped = true;
+    begin_close(pty, s, now, "local_stop", MD_MCP_CANCELLED, false, revoke);
 }
 
 static void finish(HostPty *pty, Slot *s, uint64_t now)
@@ -744,12 +756,12 @@ static void stop_locked(HostPty *pty)
     bool shutdown = pty->stopping || atomic_load(&pty->services->fenced);
     for (size_t i = 0; i < ACTIVE; ++i) if (pty->active[i].gen) {
         if (shutdown) pty->active[i].stream_done = true;
-        begin_close(pty, &pty->active[i], now_ns(pty), "local_stop", MD_MCP_CANCELLED, false, true);
+        local_stop(pty, &pty->active[i], true);
     }
     for (size_t i = 0; i < TOMBS; ++i) {
         Slot *s = &pty->tomb[i];
         if (stream_pending(s) && !shutdown) {
-            begin_close(pty, s, now_ns(pty), "local_stop", MD_MCP_CANCELLED, false, true);
+            local_stop(pty, s, true);
             s->error = MD_MCP_CANCELLED;
         } else discard_tomb(pty, s);
     }
@@ -773,7 +785,7 @@ static bool slot_stop_operation(void *data, uint64_t id, uint64_t *wire_id)
     for (size_t i = 0; i < ACTIVE + TOMBS; ++i) {
         Slot *s = i < ACTIVE ? &pty->active[i] : &pty->tomb[i - ACTIVE];
         if (s->gen && id && s->activity_id == id) {
-            begin_close(pty, s, now_ns(pty), "local_stop", MD_MCP_CANCELLED, false, false);
+            local_stop(pty, s, false);
             if (s->state >= CLOSED) { s->state = FAILED; s->error = MD_MCP_CANCELLED; }
             if (wire_id && stream_pending(s)) *wire_id = s->owner.connection;
             wake(pty);

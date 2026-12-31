@@ -89,7 +89,15 @@ bool md_terminal_receive(MdTerminalView *t, const MdFeatureFrame *f, const cJSON
         bool failed = !strcmp(state, "failed");
         if (!failed && !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(json, "eof"))) return false;
         if (failed || t->closing) {
-            md_terminal_clear(t, failed ? "Host terminal failed" : "Terminal stopped");
+            const char *code = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "code"));
+            const char *status = failed ? "Host terminal failed" : "Terminal stopped";
+            if (failed && code) {
+                if (!strcmp(code, "cancelled")) status = "Terminal stopped";
+                else if (!strcmp(code, "disarmed")) status = "Shell access was stopped on the host";
+                else if (!strcmp(code, "unavailable")) status = "Terminal unavailable on the host";
+                else if (!strcmp(code, "busy")) status = "Host terminal is busy";
+            }
+            md_terminal_clear(t, status);
         } else {
             md_feature_retire(t->op);
             t->op = NULL;

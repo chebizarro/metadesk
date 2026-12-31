@@ -368,6 +368,7 @@ static void *host_write_packets(void *arg) {
     pthread_mutex_lock(&ctx->client_mu);
     MdStream *client = w->stream;
     uint64_t sent_revision = 0;
+    uint8_t sent_availability[MD_FEATURE_AVAILABILITY_V1_SIZE] = {1};
     while (w->started && !w->close_pending && host_running() && md_stream_is_connected(client)) {
         MdHostGrantUpdate update = host_grant_update(ctx);
 #ifdef HAVE_HOST_PTY
@@ -389,6 +390,20 @@ static void *host_write_packets(void *arg) {
                 return NULL;
             }
             sent_revision = update.grants.revision;
+            pthread_mutex_lock(&ctx->client_mu);
+            continue;
+        }
+        uint8_t availability[MD_FEATURE_AVAILABILITY_V1_SIZE];
+        host_services_availability(ctx->services, update.grants.features, availability);
+        if (memcmp(availability, sent_availability, sizeof(availability))) {
+            uint32_t seq = ctx->pkt_seq++;
+            pthread_mutex_unlock(&ctx->client_mu);
+            if (md_stream_send_until(client, MD_PKT_FEATURE_AVAILABILITY, seq, availability,
+                sizeof(availability), (uint64_t)md_now_ms() + MD_STREAM_WRITE_STALL_MS)) {
+                md_stream_close(client);
+                return NULL;
+            }
+            memcpy(sent_availability, availability, sizeof(availability));
             pthread_mutex_lock(&ctx->client_mu);
             continue;
         }
@@ -1524,9 +1539,9 @@ static void host_file_revoke_binding(HostCtx *, uint32_t);
 static void *host_watch_connection_policy(void *data) {
     HostCtx *ctx = data;
     MdHostGrantUpdate update;
-    uint64_t revision = 0;
+    uint64_t revision = 0, availability_revision = 0;
     while (md_host_access_wait_grants(ctx->access, ctx->pending_req.request_id, revision,
-                                      &ctx->policy_wait_done, &update)) {
+                                      &availability_revision, &ctx->policy_wait_done, &update)) {
         /* The serve loop drains an explicit shutdown after capture. An
          * independent role/grant revocation must still close immediately. */
         if (atomic_load(&ctx->capture_stopping)) break;
@@ -2133,6 +2148,7 @@ static bool host_stop_stream_feature(void *data, uint32_t feature, uint64_t id) 
     if (feature == MD_FEATURE_SHELL && !id && (ctx->services->policy->enabled & feature)) {
         atomic_fetch_or(&ctx->services->disarmed, feature);
         if (ctx->services->access) md_host_access_remove_features(ctx->services->access, feature);
+        if (ctx->writer.started) pthread_cond_signal(&ctx->writer.ready);
     }
     if (feature == MD_FEATURE_SHELL && id) {
         HostServiceSlot *slot = &ctx->services->pty;
@@ -2184,13 +2200,17 @@ static void host_handle_feature(HostCtx *ctx, const MdPacketHeader *hdr, const u
     uint32_t current = host_grant_update(ctx).grants.features;
     uint32_t epoch = ctx->control_epoch;
     MdFeatureOperation previous = {0};
-    if (md_feature_decode(&frame,payload,hdr->payload_len) && frame.kind == MD_FEATURE_CANCEL)
+    bool decoded = md_feature_decode(&frame,payload,hdr->payload_len);
+    if (decoded && frame.kind == MD_FEATURE_CANCEL)
         for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i)
             if (ctx->feature_ops.active[i].id == frame.operation_id) {
                 previous = ctx->feature_ops.active[i];
                 break;
             }
-    if (ctx->services) current &= ~atomic_load(&ctx->services->disarmed);
+    uint32_t disarmed = ctx->services ? atomic_load(&ctx->services->disarmed) : 0;
+    /* A valid START still consumes its ID when the service is stopped. It
+     * must get a correlated refusal without reaching the service adapter. */
+    if (!decoded || frame.kind != MD_FEATURE_START) current &= ~disarmed;
     MdFeatureAdmission result = md_feature_receive(&ctx->feature_ops, payload, hdr->payload_len,
         MD_FEATURE_VIEWER, ctx->session->features, current, &frame, &op, &json);
     if (result == MD_FEATURE_DISPATCH && frame.kind == MD_FEATURE_START &&
@@ -2214,7 +2234,15 @@ static void host_handle_feature(HostCtx *ctx, const MdPacketHeader *hdr, const u
     if (result == MD_FEATURE_CANCELLED && previous.local_activity)
         host_services_op_finished(ctx->services,md_feature_grant(previous.feature),previous.local_activity,
                                   atomic_load(&ctx->services->generation));
-    if (result != MD_FEATURE_CLOSE && result != MD_FEATURE_DROP) {
+    if ((result == MD_FEATURE_DISPATCH || result == MD_FEATURE_BUSY) &&
+        frame.kind == MD_FEATURE_START && (disarmed & md_feature_grant(frame.feature))) {
+        const char *body = frame.feature == MD_WIRE_SHELL ?
+            "{\"state\":\"failed\",\"code\":\"disarmed\"}" : "{\"error\":\"unavailable\"}";
+        MdFeatureFrame state = {.feature = frame.feature, .kind = MD_FEATURE_STATE,
+            .operation_id = frame.operation_id, .body = (const uint8_t *)body, .body_len = strlen(body)};
+        if (op) host_finish_feature(ctx, &state, op);
+        else host_enqueue_feature(ctx, &state, epoch, MD_SEND_REFUSAL);
+    } else if (result != MD_FEATURE_CLOSE && result != MD_FEATURE_DROP) {
         HostFeatureHandler handle = host_feature_handlers[frame.feature];
         if (handle && (frame.feature == MD_WIRE_SHELL || host_file_feature_kind(frame.feature) ||
                        result == MD_FEATURE_DISPATCH || result == MD_FEATURE_CANCELLED)) {
@@ -2263,7 +2291,7 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
     if (hdr->type == MD_PKT_INPUT) needed = MD_CAP_INPUT;
     if (hdr->type == MD_PKT_ACTION) needed = MD_CAP_AGENT | MD_CAP_INPUT;
     if (!host_policy_permit(ctx, 0)) return; /* watcher/writer owns policy close */
-    if (hdr->type == MD_PKT_SESSION_INFO ||
+    if (hdr->type == MD_PKT_SESSION_INFO || hdr->type == MD_PKT_FEATURE_AVAILABILITY ||
         !md_stream_has_capability(ctx->client, needed)) {
         fprintf(stderr, "host: rejecting stream packet type=0x%02x: capability/proof violation\n",
                 hdr->type);

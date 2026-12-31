@@ -146,7 +146,30 @@ static void set_status(HostServices *s, unsigned i, HostFeatureState state, bool
     s->status[i] = state;
     if (armed) s->armed |= bit;
     else s->armed &= ~bit;
-    md_host_access_feature_changed(s->access);
+    md_host_access_availability_changed(s->access);
+}
+
+void host_services_availability(HostServices *s, uint32_t grants,
+                                uint8_t wire[MD_FEATURE_AVAILABILITY_V1_SIZE]) {
+    memset(wire, 0, MD_FEATURE_AVAILABILITY_V1_SIZE);
+    wire[0] = 1;
+    if (!s) return;
+    pthread_mutex_lock(&s->status_mu);
+    uint32_t disarmed = atomic_load(&s->disarmed);
+    for (unsigned f = 1; f < MD_FEATURE_AVAILABILITY_V1_SIZE; ++f) {
+        uint32_t bit = md_feature_grant((MdWireFeature)f);
+        if (!(grants & bit)) continue;
+        if (disarmed & bit) { wire[f] = MD_FEATURE_DISARMED; continue; }
+        for (unsigned i = 0; i < MD_FEATURE_COUNT; ++i) if (bit == (1u << i)) {
+            switch (s->status[i]) {
+            case HOST_FEATURE_DEGRADED: wire[f] = MD_FEATURE_DEGRADED; break;
+            case HOST_FEATURE_FAILED: case HOST_FEATURE_NEEDS_INTERACTION:
+                wire[f] = MD_FEATURE_UNAVAILABLE; break;
+            default: break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&s->status_mu);
 }
 
 void host_services_status_set(HostServices *s, uint32_t feature, HostFeatureState state) {
@@ -154,7 +177,8 @@ void host_services_status_set(HostServices *s, uint32_t feature, HostFeatureStat
     if (feature == MD_FEATURE_SHELL && state == HOST_FEATURE_FAILED && s->access)
         md_host_access_remove_features(s->access, feature);
     for (unsigned i = 0; i < MD_FEATURE_COUNT; ++i)
-        if (feature == (1u << i)) set_status(s,i,state,false);
+        if (feature == (1u << i))
+            set_status(s, i, state, state == HOST_FEATURE_DEGRADED && (s->armed & feature));
     pthread_mutex_unlock(&s->status_mu);
 }
 
@@ -227,7 +251,7 @@ void host_services_shell_group_only(HostServices *s) {
 }
 
 static void feature_snapshot(void *data, cJSON *snapshot) {
-    static const char *states[] = {"disabled","needs_interaction","ready","failed"};
+    static const char *states[] = {"disabled","needs_interaction","ready","failed","degraded"};
     static const char *transports[] = {"stream","http","stdio"};
     static const char *directions[] = {"outbound","inbound","bidirectional"};
     HostServices *s = data;
@@ -291,7 +315,8 @@ static const char *feature_stop(void *data, uint32_t feature, uint64_t id) {
         (shell ? !id : (feature & CAPTURE_FEATURES) && (!id || feature != MD_FEATURE_AUDIO_RECORD));
     bool stream_shell_stop = shell && !id && s->stream_stop;
     if (disarm && !stream_shell_stop) {
-        atomic_fetch_or(&s->disarmed,feature);
+        if (!(atomic_fetch_or(&s->disarmed,feature) & feature))
+            md_host_access_availability_changed(s->access);
         for (unsigned i = 0; i < MD_FEATURE_COUNT; ++i)
             if (feature == (1u << i)) set_status(s,i,HOST_FEATURE_DISABLED,false);
     }

@@ -208,6 +208,19 @@ cJSON *md_feature_parse_json(const MdFeatureFrame *f) {
     return root;
 }
 
+bool md_feature_availability_read(const uint8_t *wire, size_t len, uint32_t grants,
+                                  uint32_t *unavailable) {
+    if (!wire || len != MD_FEATURE_AVAILABILITY_V1_SIZE || wire[0] != 1) return false;
+    uint32_t mask = 0;
+    for (unsigned i = 1; i < MD_FEATURE_AVAILABILITY_V1_SIZE; ++i) {
+        uint32_t bit = md_feature_grant((MdWireFeature)i);
+        if (wire[i] > MD_FEATURE_DISARMED || (wire[i] && !(grants & bit))) return false;
+        if (wire[i] >= MD_FEATURE_UNAVAILABLE) mask |= bit;
+    }
+    *unavailable = mask;
+    return true;
+}
+
 bool md_feature_json_fields(const cJSON *object, const char *const *keys, size_t count) {
     if (!cJSON_IsObject(object)) return false;
     const cJSON *item;

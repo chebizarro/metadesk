@@ -150,7 +150,23 @@ static void clipboard_stays_within_feature_envelope(void) {
     md_feature_operations_clear(&ops);
 }
 
+static void availability_snapshot(void) {
+    uint8_t wire[MD_FEATURE_AVAILABILITY_V1_SIZE] = {1,
+        [MD_WIRE_FILES_READ] = MD_FEATURE_DEGRADED, [MD_WIRE_SHELL] = MD_FEATURE_DISARMED};
+    uint32_t mask = 0, grants = MD_FEATURE_FILES_READ | MD_FEATURE_SHELL;
+    MD_CHECK(md_feature_availability_read(wire, sizeof(wire), grants, &mask) && mask == MD_FEATURE_SHELL);
+    MD_CHECK(!md_feature_availability_read(wire, sizeof(wire) - 1, grants, &mask));
+    MD_CHECK(!md_feature_availability_read(wire, sizeof(wire), MD_FEATURE_SHELL, &mask));
+    wire[MD_WIRE_SHELL] = 255;
+    MD_CHECK(!md_feature_availability_read(wire, sizeof(wire), grants, &mask) && mask == MD_FEATURE_SHELL);
+    wire[MD_WIRE_SHELL] = MD_FEATURE_AVAILABLE;
+    MD_CHECK(md_feature_availability_read(wire, sizeof(wire), grants, &mask) && !mask);
+    wire[0] = 2;
+    MD_CHECK(!md_feature_availability_read(wire, sizeof(wire), grants, &mask));
+}
+
 int main(void) {
+    availability_snapshot();
     envelope_table();
     clipboard_stays_within_feature_envelope();
     command_table();

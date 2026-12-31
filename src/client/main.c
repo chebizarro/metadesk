@@ -331,6 +331,7 @@ typedef struct {
     bool file_cli_started, file_cli_done;
     int file_cli_exit;
     MdFeatureOperations feature_ops;   /* receive/UI owner */
+    uint32_t      unavailable_features; /* host service state, not grant authority */
     uint32_t      bound_features;      /* immutable for this writer lifetime */
     uint8_t       held_at_connect[SDL_NUM_SCANCODES];
 
@@ -1406,6 +1407,7 @@ static bool client_start_writer(ClientCtx *ctx, MdStream *stream) {
         .capacity = sizeof(w->control_slots) / sizeof(*w->control_slots)};
     w->feature = (MdSendQueue){.slots = w->feature_slots, .capacity = MD_FEATURE_QUEUE_SLOTS};
     w->caps = ctx->granted_caps;
+    ctx->unavailable_features = 0;
     ctx->bound_features = w->features = ctx->granted_features;
     w->stopping = false;
     md_feature_file_bucket_init(&w->files, md_monotonic_ns());
@@ -2202,6 +2204,7 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
         ? (double)ctx->total_decode_us / ctx->frames_decoded / 1000.0
         : 0.0;
 
+    uint32_t available_features = ctx->granted_features & ~ctx->unavailable_features;
     MdOverlayStats overlay_stats = {
         .latency_ms   = (float)(avg_decode_ms + stream_stats.avg_rtt_ms),
         .encode_ms    = 0.0f,
@@ -2216,24 +2219,24 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
         .error = ctx->error,
         .granted_caps = ctx->granted_caps,
 #ifdef MD_HAVE_CLIENT_AUDIO
-        .audio_available = stream && (ctx->granted_features & MD_FEATURE_AUDIO_LIVE),
+        .audio_available = stream && (available_features & MD_FEATURE_AUDIO_LIVE),
         .audio_playing = ctx->audio != NULL,
         .audio_status = stream ? ctx->audio_status : NULL,
         .audio_volume = &ctx->audio_volume,
 #endif
 #ifdef MD_HAVE_VIEWER_TERMINAL
         .terminal = stream ? &ctx->terminal : NULL,
-        .terminal_available = stream && (ctx->granted_features & MD_FEATURE_SHELL),
+        .terminal_available = stream && (available_features & MD_FEATURE_SHELL),
 #endif
-        .file_read = stream && (ctx->granted_features & MD_FEATURE_FILES_READ),
-        .file_write = stream && (ctx->granted_features & MD_FEATURE_FILES_WRITE),
+        .file_read = stream && (available_features & MD_FEATURE_FILES_READ),
+        .file_write = stream && (available_features & MD_FEATURE_FILES_WRITE),
         .file_busy = md_viewer_file_busy(&ctx->file) || client_clipboard_files_busy(ctx->clipboard_files),
         .file_source = ctx->file.source.read ? ctx->file.source_name : NULL,
         .file_chooser_unavailable = ctx->file.chooser_unavailable,
         .file_typed_hint = md_viewer_file_typed_hint(ctx->file.chooser_unavailable, client_in_flatpak()),
         .file_status = md_viewer_file_active(&ctx->file) ? ctx->file.status :
             client_clipboard_files_notice(ctx->clipboard_files) ? client_clipboard_files_notice(ctx->clipboard_files) : ctx->file.status, .file_done = ctx->file.progress, .file_size = ctx->file.size,
-        .screenshot_available = stream && (ctx->granted_features & MD_FEATURE_SCREENSHOT) && !ctx->screenshot_op,
+        .screenshot_available = stream && (available_features & MD_FEATURE_SCREENSHOT) && !ctx->screenshot_op,
         .screenshot_status = stream ? ctx->screenshot_status : NULL,
         .screenshot_png = stream && ctx->screenshot.complete ? ctx->screenshot.png : NULL,
         .screenshot_length = stream && ctx->screenshot.complete ? ctx->screenshot.length : 0,
@@ -2341,7 +2344,8 @@ static void pump_client_ui(ClientCtx *ctx, MdStream *stream) {
     md_audio_playback_volume(ctx->audio, ctx->audio_volume);
 #endif
 #ifdef MD_HAVE_VIEWER_TERMINAL
-    if (action == MD_OVERLAY_TERMINAL_OPEN && stream && ctx->next_feature_id != UINT64_MAX)
+    if (action == MD_OVERLAY_TERMINAL_OPEN && stream &&
+        !(ctx->unavailable_features & MD_FEATURE_SHELL) && ctx->next_feature_id != UINT64_MAX)
         md_terminal_start(&ctx->terminal, &ctx->feature_ops, ++ctx->next_feature_id,
             ctx->bound_features, ctx->granted_features, client_terminal_send, ctx);
     if (ctx->terminal.op && (!ctx->terminal.visible || action == MD_OVERLAY_TERMINAL_STOP)) {
@@ -3552,6 +3556,11 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             break;
         case MD_PKT_FEATURE:
             client_handle_feature(&ctx, &hdr, payload);
+            break;
+        case MD_PKT_FEATURE_AVAILABILITY:
+            if (!ctx.bound_features || !md_feature_availability_read(payload, hdr.payload_len,
+                    ctx.granted_features, &ctx.unavailable_features))
+                md_stream_close_because(stream, "viewer rejected invalid host feature availability");
             break;
         case MD_PKT_SESSION_STATE: {
             if (hdr.payload_len > MD_SESSION_JSON_MAX || !hdr.payload_len ||
