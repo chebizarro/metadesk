@@ -1,4 +1,5 @@
 #include "hosts-page.h"
+#include "hosts-idle.h"
 #include "prefs.h"
 #ifdef MD_HAVE_MANAGER_QR
 #include "host-qr.h"
@@ -65,7 +66,7 @@ typedef struct {
     char *previous_client, *previous_hosts;
     GtkApplication *application;
     GWeakRef weak_page;
-    gint closed, read_queued;
+    gint closed, read_queued, presence_queued;
     gboolean busy, refresh_pending, configure_pending, start_pending, close_queued;
     guint generation;
     char *directory, *key, **relays;
@@ -91,6 +92,7 @@ typedef struct {
 
 static void start(Hosts *, Job *);
 static void render(Hosts *);
+static void refresh_presence(Hosts *);
 static void present_review(Hosts *, const Job *);
 static void present_import(Hosts *, const char *);
 static void present_announcements(Hosts *, const MdPublicHosts *);
@@ -157,7 +159,7 @@ static gboolean lan_changed(gint fd, GIOCondition condition, gpointer data) {
         p->lan_watch = 0;
         stop_lan(p);
     }
-    render(p);
+    refresh_presence(p);
     return p->lan_watch != 0;
 }
 
@@ -214,13 +216,14 @@ static void changed(void *data) {
 }
 static gboolean presence_on_main(gpointer page) {
     Hosts *p = g_object_get_data(G_OBJECT(page), HOSTS_DATA);
-    if (!g_atomic_int_get(&p->closed) && p->view) render(p);
+    g_atomic_int_set(&p->presence_queued, 0);
+    if (!g_atomic_int_get(&p->closed) && p->view) refresh_presence(p);
     return G_SOURCE_REMOVE;
 }
 static void presence_changed(void *data) {
     Hosts *p = data;
-    GObject *page = g_weak_ref_get(&p->weak_page);
-    if (page) g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, presence_on_main, page, g_object_unref);
+    if (!g_atomic_int_get(&p->closed))
+        md_hosts_queue_idle(&p->weak_page, &p->presence_queued, presence_on_main);
 }
 static json_t *parse(char *plain) {
     json_t *result = plain ? json_loads(plain, 0, NULL) : NULL;
@@ -1201,13 +1204,10 @@ static GtkWidget *saved_host_actions(Hosts *p, const char *key) {
     gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(button), G_MENU_MODEL(menu));
     return button;
 }
-static void add_host_row(Hosts *p, GtkListBox *list, const char *key, const char *qualified) {
-    char fp[MD_KEY_FINGERPRINT_SIZE];
-    const char *title = title_for(p, key, fp);
-    const char *alias = string_field(host_meta(p, key), "nip05");
-    const char *notes = string_field(host_meta(p, key), "notes");
-    g_autofree char *recent = last_connected(p, key);
-    GString *desc = g_string_new(qualified ? qualified : (alias ? alias : ""));
+static void update_availability(Hosts *p, AdwActionRow *row, const char *key) {
+    const char *alias = g_object_get_data(G_OBJECT(row), "availability-prefix");
+    const char *details = g_object_get_data(G_OBJECT(row), "availability-suffix");
+    g_autoptr(GString) desc = g_string_new(alias);
     int64_t checked = 0, now = time(NULL);
     gboolean seen = FALSE;
     for (size_t i = 0; i < p->view->presence_count; ++i) {
@@ -1218,33 +1218,60 @@ static void add_host_row(Hosts *p, GtkListBox *list, const char *key, const char
             break;
         }
     }
-    if (list == p->saved) {
-        if (desc->len) g_string_append_c(desc, '\n');
-        if (checked && now >= checked && now - checked < MD_PRESENCE_REPLY_TTL) {
-            int min = (int)((now - checked) / 60);
-            if (min) g_string_append_printf(desc, "Available, checked %d min ago", min);
-            else g_string_append(desc, "Available, checked just now");
-        } else g_string_append(desc, "Availability unknown");
-        if (seen) g_string_append(desc, " · " MD_PRESENCE_SEEN_ON_LAN);
+    if (desc->len) g_string_append_c(desc, '\n');
+    if (checked && now >= checked && now - checked < MD_PRESENCE_REPLY_TTL) {
+        int min = (int)((now - checked) / 60);
+        if (min) g_string_append_printf(desc, "Available, checked %d min ago", min);
+        else g_string_append(desc, "Available, checked just now");
+    } else g_string_append(desc, "Availability unknown");
+    if (seen) g_string_append(desc, " · " MD_PRESENCE_SEEN_ON_LAN);
+    g_string_append(desc, details);
+    if (g_strcmp0(adw_action_row_get_subtitle(row), desc->str))
+        adw_action_row_set_subtitle(row, desc->str);
+}
+
+static void refresh_saved_availability(Hosts *p) {
+    for (GtkWidget *child = gtk_widget_get_first_child(GTK_WIDGET(p->saved)); child;
+         child = gtk_widget_get_next_sibling(child)) {
+        const char *key = g_object_get_data(G_OBJECT(child), "availability-key");
+        if (key) update_availability(p, ADW_ACTION_ROW(child), key);
     }
-    if (list == p->saved && p->view->tags) {
+}
+
+static void add_host_row(Hosts *p, GtkListBox *list, const char *key, const char *qualified) {
+    char fp[MD_KEY_FINGERPRINT_SIZE];
+    const char *title = title_for(p, key, fp);
+    const char *alias = string_field(host_meta(p, key), "nip05");
+    const char *notes = string_field(host_meta(p, key), "notes");
+    g_autofree char *recent = last_connected(p, key);
+    gboolean saved = list == p->saved;
+    const char *prefix = qualified ? qualified : alias;
+    GString *desc = g_string_new(saved ? NULL : prefix);
+    if (saved && p->view->tags) {
         const char *uuid; json_t *tag;
         json_object_foreach(tag_labels(p), uuid, tag) {
             Doc *d = g_hash_table_lookup(p->view->tags, uuid);
             const char *name = string_field(tag, "label");
             if (name && d && member_index(d->winner, key) >= 0)
-                g_string_append_printf(desc, "%s%s", desc->len ? " · " : "", name);
+                g_string_append_printf(desc, " · %s", name);
         }
     }
-    if (notes && *notes && list == p->saved) g_string_append_printf(desc, "%s%s", desc->len ? "\n" : "", notes);
-    if (recent) g_string_append_printf(desc, "%s%s", desc->len ? "\n" : "", recent);
+    if (notes && *notes && saved) g_string_append_printf(desc, "\n%s", notes);
+    if (recent) g_string_append_printf(desc, "%s%s", saved || desc->len ? "\n" : "", recent);
     AdwActionRow *row = ADW_ACTION_ROW(adw_action_row_new());
     adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), title);
     adw_action_row_set_title_lines(row, 2);
     adw_action_row_set_subtitle_lines(row, 3);
-    adw_action_row_set_subtitle(row, desc->str);
-    g_string_free(desc, TRUE);
+    if (saved) {
+        g_object_set_data_full(G_OBJECT(row), "availability-key", g_strdup(key), g_free);
+        g_object_set_data_full(G_OBJECT(row), "availability-prefix", g_strdup(prefix), g_free);
+        g_object_set_data_full(G_OBJECT(row), "availability-suffix", g_string_free(desc, FALSE), g_free);
+        update_availability(p, row, key);
+    } else {
+        adw_action_row_set_subtitle(row, desc->str);
+        g_string_free(desc, TRUE);
+    }
     GtkWidget *connect = button("_Connect…", G_CALLBACK(review_saved), p);
     g_object_set_data_full(G_OBJECT(connect), "host-key", g_strdup(key), g_free);
     gtk_widget_set_sensitive(connect, can_review_key(p) && reviewable_key(p, key) &&
@@ -1309,13 +1336,22 @@ static void document_action(Hosts *p, const char *coord, const Doc *d) {
     } else if (d->status == MD_STORE_READ_ONLY)
         gtk_list_box_append(p->saved, label("An address book document is read-only and cannot be overwritten"));
 }
-static void render(Hosts *p) {
+static void snapshot_presence(Hosts *p) {
     if (p->view) {
         g_mutex_lock(&p->presence_lock);
         p->view->presence_count = md_store_controller_presence_snapshot(p->presence_store, p->view->presence);
         g_mutex_unlock(&p->presence_lock);
     }
     sync_lan(p);
+}
+
+static void refresh_presence(Hosts *p) {
+    snapshot_presence(p);
+    if (p->view) refresh_saved_availability(p);
+}
+
+static void render(Hosts *p) {
+    snapshot_presence(p);
     gtk_widget_set_visible(p->presence_controls, p->view && p->view->presence_eligible);
     gtk_widget_set_sensitive(GTK_WIDGET(p->review), !p->busy && can_review_key(p));
     gboolean can_export = !p->busy && p->view && p->view->store && readable(&p->view->doc[HOSTS]) && readable(&p->view->doc[META]);
