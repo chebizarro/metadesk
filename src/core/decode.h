@@ -53,6 +53,13 @@ int md_decoder_submit(MdDecoder *dec, const uint8_t *data,
  * Returns the number of frames delivered, or -1 on error. */
 int md_decoder_poll(MdDecoder *dec, MdDecodeCallback cb, void *userdata);
 
+/* Native frames are borrowed for the callback; use av_frame_clone to retain one. */
+struct AVFrame;
+typedef void (*MdNativeDecodeCallback)(const struct AVFrame *frame, void *userdata);
+int md_decoder_poll_native(MdDecoder *dec, MdNativeDecodeCallback cb, void *userdata);
+/* Convert on demand; the returned pixels are owned by the decoder. */
+int md_decoder_rgba(MdDecoder *dec, const struct AVFrame *frame, MdDecodedFrame *out);
+
 /* Flush decoder — retrieve remaining buffered frames. */
 int md_decoder_flush(MdDecoder *dec, MdDecodeCallback cb, void *userdata);
 

@@ -1953,6 +1953,8 @@ if enable_nip5f and enable_client and (host_os == 'linux' or host_os == 'darwin'
       c_args : client_audio_args + terminal_args + ['-DMD_RENDER_HEADLESS_TEST'], cpp_args : terminal_args,
       include_directories : [core_inc, include_directories('src/client')],
       dependencies : [dep_metadesk, dep_sdl2, dep_imgui] + file_action_deps + client_audio_deps + terminal_deps)
+    test('viewer retains video while audio lags', viewer_stream_fixture,
+      args : ['--check-video-hold'])
     test('viewer keeps live audio and a terminal on a busy stream', accounts_python,
       args : [files('tests/viewer_stream_session.py'), test_host_binding, viewer_stream_fixture,
               access_signer_fixture],

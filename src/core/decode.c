@@ -103,7 +103,19 @@ static int ensure_rgba_buf(MdDecoder *dec, uint32_t width, uint32_t height) {
 
 /* ── Receive decoded frames from the codec ───────────────────── */
 
-static int receive_frames(MdDecoder *dec, MdDecodeCallback cb, void *userdata) {
+int md_decoder_rgba(MdDecoder *dec, const AVFrame *frame, MdDecodedFrame *out) {
+    if (ensure_rgba_buf(dec, frame->width, frame->height) < 0) return -1;
+    uint64_t start = MD_PERF_START();
+    int ret = frame_to_rgba(frame, dec->rgba_buf, dec->rgba_stride);
+    MD_PERF_END(decode_convert, start);
+    if (ret < 0) return -1;
+    *out = (MdDecodedFrame){dec->rgba_buf, frame->width, frame->height,
+                            dec->rgba_stride, frame->pts};
+    return 0;
+}
+
+static int receive_frames(MdDecoder *dec, MdDecodeCallback cb,
+                          MdNativeDecodeCallback native, void *userdata) {
     int count = 0;
 
     while (1) {
@@ -120,33 +132,14 @@ static int receive_frames(MdDecoder *dec, MdDecodeCallback cb, void *userdata) {
             return -1;
         }
 
-        uint32_t w = (uint32_t)dec->frame->width;
-        uint32_t h = (uint32_t)dec->frame->height;
-
-        /* Ensure output buffer */
-        if (ensure_rgba_buf(dec, w, h) < 0) {
-            av_frame_unref(dec->frame);
-            return -1;
-        }
-
-        /* Convert YUV → RGBA */
-        uint64_t convert_start = MD_PERF_START();
-        ret = frame_to_rgba(dec->frame, dec->rgba_buf, dec->rgba_stride);
-        MD_PERF_END(decode_convert, convert_start);
-        if (ret < 0) {
-            av_frame_unref(dec->frame);
-            return -1;
-        }
-
-        /* Deliver to callback */
-        if (cb) {
-            MdDecodedFrame out = {
-                .data   = dec->rgba_buf,
-                .width  = w,
-                .height = h,
-                .stride = dec->rgba_stride,
-                .pts    = dec->frame->pts,
-            };
+        if (native) {
+            native(dec->frame, userdata);
+        } else if (cb) {
+            MdDecodedFrame out;
+            if (md_decoder_rgba(dec, dec->frame, &out) < 0) {
+                av_frame_unref(dec->frame);
+                return -1;
+            }
             cb(&out, userdata);
         }
 
@@ -179,7 +172,9 @@ MdDecoder *md_decoder_create(void) {
     /* Low-latency settings */
     dec->ctx->flags  |= AV_CODEC_FLAG_LOW_DELAY;
     dec->ctx->flags2 |= AV_CODEC_FLAG2_FAST;
-    dec->ctx->thread_count = 1;
+    /* Slice workers never introduce the extra frames of frame threading. */
+    dec->ctx->thread_type = FF_THREAD_SLICE;
+    dec->ctx->thread_count = 2;
 
     int ret = avcodec_open2(dec->ctx, dec->codec, NULL);
     if (ret < 0) {
@@ -243,7 +238,11 @@ int md_decoder_poll(MdDecoder *dec, MdDecodeCallback cb, void *userdata) {
     if (!dec || !dec->ctx)
         return -1;
 
-    return receive_frames(dec, cb, userdata);
+    return receive_frames(dec, cb, NULL, userdata);
+}
+
+int md_decoder_poll_native(MdDecoder *dec, MdNativeDecodeCallback cb, void *userdata) {
+    return dec && cb ? receive_frames(dec, NULL, cb, userdata) : -1;
 }
 
 int md_decoder_flush(MdDecoder *dec, MdDecodeCallback cb, void *userdata) {
@@ -255,7 +254,7 @@ int md_decoder_flush(MdDecoder *dec, MdDecodeCallback cb, void *userdata) {
     if (ret < 0 && ret != AVERROR_EOF)
         return -1;
 
-    return receive_frames(dec, cb, userdata);
+    return receive_frames(dec, cb, NULL, userdata);
 }
 
 void md_decoder_destroy(MdDecoder *dec) {

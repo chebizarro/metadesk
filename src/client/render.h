@@ -75,6 +75,9 @@ int md_renderer_present(MdRenderer *r, const uint8_t *rgba,
 /* Upload a decoded RGBA frame to the streaming texture without drawing or
  * presenting. The texture is (re)created and the window resized on a
  * resolution change. Returns 0 on success, -1 on error. */
+struct AVFrame;
+/* Upload renderer-native YUV, or return -1 so the caller can use RGBA. */
+int md_renderer_update_yuv(MdRenderer *r, const struct AVFrame *frame);
 int md_renderer_update_frame(MdRenderer *r, const uint8_t *rgba,
                              uint32_t width, uint32_t height);
 
