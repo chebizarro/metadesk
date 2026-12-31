@@ -319,6 +319,48 @@ grants. HTTP requires live NIP-98 authorization for all three; a bearer token
 or a static signer alone is insufficient. The tool does not require an
 accessibility tree. The same rules apply in `--with-stream` mode.
 
+### Attended local profile
+
+```sh
+metadesk-host --mcp --local --mcp-computer --local-allow-app com.apple.TextEdit
+```
+
+`--local` uses only the launching program's stdio connection as the local
+principal. There is no pairing, HTTP listener, or NIP-98. After desktop
+consent it arms the primary display, or the display named by `--capture-output`.
+The local profile grants capture and guarded computer input only; it does not
+expose legacy accessibility mutation tools, filesystem grants, shell tools,
+management, or co-hosting. Local `target_id` input is unavailable.
+
+On macOS, grant Accessibility, Screen Recording, and Input Monitoring to the
+host or responsible launcher in System Settings and restart. The indicator
+starts **paused**. With the indicator visible, press **Control–Option–Command–K**
+and release the chord to enable or resume input. Physical pointer or keyboard
+activity pauses injection and releases buttons/keys held by the agent. Use
+**Control–Option–Command–J** to stop input for the remainder of the process;
+resume cannot undo Stop. Stdio EOF releases holds and ends the profile. Stop
+and pause do not stop screenshots; close the harness connection to end capture.
+
+Repeat `--local-allow-app` for each exact macOS bundle ID. No entries means
+no input. The host checks the app under the pointer or the focused app, and
+checks the same process again before native submission. Clicking, dragging,
+scrolling, typing, key chords/holds, and movement with modifiers require a
+fresh local confirmation. The indicator names the action and app; press
+**Control–Option–Command–L** and release the chord within five seconds to
+approve that request. Plain pointer movement and releasing an agent-held
+button do not require confirmation. Missing app inspection, permission loss,
+Secure Keyboard Entry, or missing confirmation fails closed. This is not an
+OS sandbox or a guarantee that an app will perform only the intended effect;
+use a dedicated desktop and keep harness approvals enabled.
+
+Linux (including Wayland) and Windows reject the local profile. Wayland
+ScreenCast and RemoteDesktop portal consent do not supply a global Stop or
+reliable takeover/app inspection. On Windows, UIPI also prevents a standard
+host from injecting into elevated applications; do not elevate the host to
+work around it. See [local desktop setup and native checks](computer-use.md#local-desktop).
+
+### Calls and results
+
 Call `{"action":"screenshot"}` to get a PNG in one call, with no collection
 handle. The first MCP content block is JSON encoded as text; the second, when
 present, is an inline image:

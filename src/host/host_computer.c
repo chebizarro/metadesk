@@ -1,4 +1,5 @@
 #include "host_computer.h"
+#include "local_computer.h"
 #include "md_time.h"
 
 #include <openssl/evp.h>
@@ -32,6 +33,7 @@ struct HostComputer {
     HostScreenshotService *screenshots;
     HostCaptureOwner *capture;
     MdInput *input;
+    LocalComputer *local;
     pthread_mutex_t mu, standalone_mu, *native_mu;
     pthread_cond_t cv;
     pthread_t cleanup;
@@ -177,6 +179,24 @@ fail:
     return NULL;
 }
 
+static void local_input_lost(void *data)
+{
+    HostComputer *c = data;
+    pthread_mutex_lock(&c->mu);
+    /* Also interrupt a concurrent read so cleanup can release a prior hold. */
+    if (c->active) atomic_store(&c->active->interrupted, true);
+    c->release_pending = true;
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+}
+
+void host_computer_set_local(HostComputer *c, LocalComputer *local)
+{
+    if (!c || !local) return;
+    c->local = local;
+    local_computer_attach(local, c->input, local_input_lost, c);
+}
+
 void host_computer_destroy(HostComputer *c)
 {
     if (!c) return;
@@ -185,6 +205,7 @@ void host_computer_destroy(HostComputer *c)
     pthread_cond_broadcast(&c->cv);
     pthread_mutex_unlock(&c->mu);
     pthread_join(c->cleanup, NULL);
+    local_computer_detach(c->local);
     pthread_cond_destroy(&c->cv);
     pthread_mutex_destroy(&c->standalone_mu);
     pthread_mutex_destroy(&c->mu);
@@ -333,6 +354,18 @@ static bool can_inject(ComputerJob *job, const MdMcpLease *lease, uint64_t geome
         md_input_is_ready(job->computer->input);
 }
 
+typedef struct {
+    ComputerJob *job;
+    const MdMcpLease *lease;
+    uint64_t geometry;
+} LocalInjection;
+
+static bool local_injection_valid(void *data)
+{
+    LocalInjection *l = data;
+    return can_inject(l->job, l->lease, l->geometry);
+}
+
 static MdMcpCode inject(ComputerJob *job, const MdMcpLease *lease, const HostScreenshot *image,
                        uint64_t geometry, Injection *injection)
 {
@@ -381,6 +414,19 @@ static MdMcpCode inject(ComputerJob *job, const MdMcpLease *lease, const HostScr
         &(MdInputBounds){image->source_width, image->source_height, image->rect.x,
                          image->rect.y, image->rect.width, image->rect.height}))) {
         code = MD_MCP_UNAVAILABLE;
+        goto unlock;
+    }
+    LocalInjection local = {job, lease, geometry};
+    code = local_computer_begin(c->local, &job->caller, a, x, y, count, local_injection_valid, &local);
+    if (!code && c->local && count) {
+        pthread_mutex_lock(&c->mu);
+        bool current = current_image_locked(job, NULL);
+        pthread_mutex_unlock(&c->mu);
+        if (!current) code = MD_MCP_STALE_GEOMETRY;
+    }
+    if (code) {
+        local_computer_end(c->local);
+        if (count) input->config = old;
         goto unlock;
     }
     swap_edges(input, &c->edges);
@@ -434,6 +480,7 @@ static MdMcpCode inject(ComputerJob *job, const MdMcpLease *lease, const HostScr
     if (*injection != NO_INPUT) *injection = SUBMITTED;
 finish:
 #undef EDGE
+    local_computer_end(c->local);
     swap_edges(input, &c->edges);
     if (count) input->config = old;
     if (code && *injection != NO_INPUT) (void)release_edges(c);
@@ -469,6 +516,7 @@ static void interrupt(void *data)
     if (same_owner(&job->caller, &c->button_owner)) c->release_pending = true;
     pthread_cond_broadcast(&c->cv);
     pthread_mutex_unlock(&c->mu);
+    local_computer_cancel_confirmation(c->local);
 }
 
 static void destroy_job(void *data)
@@ -639,6 +687,8 @@ MdMcpOutcome host_computer_call(HostComputer *c, const MdMcpCaller *caller, cons
         return (MdMcpOutcome){.code = release_failed ? MD_MCP_UNAVAILABLE : MD_MCP_BUSY};
     }
     unsigned fresh_budget = args->screenshot_after ? FRESH_MS : 0;
+    if (c->local && args->action >= MD_COMPUTER_MOUSE_MOVE && args->action < MD_COMPUTER_WAIT)
+        fresh_budget += LOCAL_COMPUTER_CONFIRM_MS;
     return md_mcp_operation_one_shot(caller, CAPTURE_MS + fresh_budget + args->duration_ms,
         work, job, destroy_job, interrupt);
 }

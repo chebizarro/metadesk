@@ -4,11 +4,9 @@ These integrations connect the harness directly to the `metadesk_computer`
 MCP tool. They do not enable the harness vendor's native computer-use tool;
 for raw vendor SDKs see the [adapter libraries](../tools/computer-adapters/README.md).
 
-> **Pre-release:** `--mcp-computer` is the Item 2 opt-in placeholder throughout
-> these examples and the [bundle manifest](../packaging/mcpb/manifest.json).
-> Replace it with the shipped flag if it changes. Local setup also depends on
-> the Item 3 `--local` profile. The configuration below has not been qualified
-> against a live desktop for this release.
+> **Pre-release:** The local profile is implemented for macOS. Linux and
+> Windows reject `--local`; they do not fall back to unguarded input.
+> Interactive qualification is separate from the offline safety suite.
 
 Use a host build with capture and input, preferably on a dedicated test
 desktop. Make sure OS screen capture and input permissions are granted and
@@ -19,15 +17,41 @@ enabled. Screenshots sent to the harness may also be sent to its model provider.
 
 The harness launches `metadesk-host --mcp --local --mcp-computer` over stdio
 on the desktop it will control. This profile is not for HTTP and does not use
-NIP-98. Arm only the intended display. For the CLI snippets below, use a POSIX
-shell with `metadesk-host` on PATH:
+NIP-98. The host asks for local consent, then arms the primary display (or
+`--capture-output SEL`). Add exact bundle IDs with `--local-allow-app`; without
+one, input is denied. For the CLI snippets, use a POSIX shell with
+`metadesk-host` on PATH:
 
 ```sh
 MD_HOST="$(command -v metadesk-host)"  # or set an absolute path
-MD_COMPUTER_FLAG=--mcp-computer       # ITEM 2 PLACEHOLDER
-set -- "$MD_HOST" --mcp --local "$MD_COMPUTER_FLAG"
+set -- "$MD_HOST" --mcp --local --mcp-computer --local-allow-app com.apple.TextEdit
 MD_SERVER_NAME=metadesk-local
 ```
+
+### Opt-in native safety checks (macOS)
+
+Use a separate interactive desktop with a disposable TextEdit document. These
+checks send real input; don't run them against a working desktop.
+
+1. Start with Accessibility, Screen Recording or Input Monitoring withheld.
+   Verify the host diagnoses the missing permission and does not serve MCP.
+   Grant each permission to the host or its responsible launcher and restart.
+2. Deny the host consent prompt and verify no MCP connection. Restart and
+   allow consent. Verify the screenshot shows the selected display and the
+   status panel remains visible over normal and fullscreen apps. Before
+   resuming, try a harmless input action and check that the host denies it.
+3. After focusing the fixture, press **Control–Option–Command–K** and release
+   the chord. Send `type` with a harmless string. Check that nothing is typed
+   until **Control–Option–Command–L** is pressed and released. Repeat without
+   approving, then against an app not in the allowlist; neither should type.
+4. Confirm `hold_key` on a harmless modifier. Move the physical mouse during
+   the hold and verify key-up and the paused indicator. A new action must fail
+   until explicitly resumed. Repeat with **Control–Option–Command–J**, then
+   try to resume; input must stay revoked. Restart, repeat the hold and close
+   stdin; verify the modifier is released and the indicator disappears.
+
+See [attended local profile](AGENT_API.md#attended-local-profile) for the
+host's authority and OS limits.
 
 ## Remote host
 
@@ -41,12 +65,11 @@ reaches this MCP endpoint without a redirect. NIP-98 signs requests, not the
 screen data itself; do not expose screenshots over plaintext public HTTP.
 
 ```sh
-MD_COMPUTER_FLAG=--mcp-computer       # ITEM 2 PLACEHOLDER
 MCP_URL=https://desktop.example.org/mcp
 RELAY=wss://relay.example.org
 metadesk-host --mcp-http 7710 --mcp-http-bind 127.0.0.1 \
   --mcp-public-url "$MCP_URL" --mcp-allow-host-list --relay "$RELAY" \
-  "$MD_COMPUTER_FLAG"
+  --mcp-computer
 ```
 
 On the **harness** machine, use the same exact URL. This example uses the saved
@@ -105,7 +128,7 @@ backslashes.
   "mcpServers": {
     "metadesk-local": {
       "command": "/absolute/path/to/metadesk-host",
-      "args": ["--mcp", "--local", "--mcp-computer"]
+      "args": ["--mcp", "--local", "--mcp-computer", "--local-allow-app", "com.apple.TextEdit"]
     },
     "metadesk-remote": {
       "command": "/absolute/path/to/metadesk-host",
@@ -128,7 +151,7 @@ Use **MCP: Open User Configuration** or merge **one** entry into
     "metadesk-local": {
       "type": "stdio",
       "command": "/absolute/path/to/metadesk-host",
-      "args": ["--mcp", "--local", "--mcp-computer"]
+      "args": ["--mcp", "--local", "--mcp-computer", "--local-allow-app", "com.apple.TextEdit"]
     },
     "metadesk-remote": {
       "type": "stdio",

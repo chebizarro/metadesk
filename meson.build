@@ -1032,15 +1032,24 @@ screenshot_host_sources = []
 screenshot_host_args = []
 screenshot_host_deps = []
 screenshot_test_args = []
+local_computer_platform_sources = []
+local_computer_platform_deps = []
 if dep_png.found()
-  screenshot_host_sources = files('src/host/host_screenshot.c', 'src/host/screenshot_service.c', 'src/host/host_computer.c')
+  screenshot_host_sources = files('src/host/host_screenshot.c', 'src/host/screenshot_service.c',
+    'src/host/host_computer.c', 'src/host/local_computer.c')
+  if host_os == 'darwin'
+    local_computer_platform_sources = files('src/host/local_computer_macos.m')
+    local_computer_platform_deps = [dependency('appleframeworks', modules : ['AppKit', 'ApplicationServices', 'Carbon'])]
+  else
+    local_computer_platform_sources = files('src/host/local_computer_unsupported.c')
+  endif
   screenshot_host_args = ['-DMD_HAVE_SCREENSHOT']
   screenshot_host_deps = [dep_png]
   screenshot_test_args = ['--screenshot']
 endif
-host_sources += screenshot_host_sources
+host_sources += screenshot_host_sources + local_computer_platform_sources
 host_c_args += screenshot_host_args
-host_deps += screenshot_host_deps + capture_surface_deps
+host_deps += screenshot_host_deps + capture_surface_deps + local_computer_platform_deps
 
 screenshot_fixture_sources = files('tests/screenshot_capture_fixture.c', 'src/core/capture.c',
   'src/host/capture_owner.c', 'src/host/host_services.c') + screenshot_host_sources
@@ -1658,6 +1667,12 @@ if dep_png.found()
     c_args : ['-UMD_HAVE_PORTAL_INPUT'],
     dependencies : [dep_metadesk, dep_png] + capture_surface_deps)
   test('MCP computer input', test_mcp_computer, timeout : 15)
+  test_local_computer = executable('test_local_computer',
+    files('tests/test_local_computer.c') + screenshot_fixture_sources,
+    include_directories : [core_inc, include_directories('src/host')],
+    c_args : ['-UMD_HAVE_PORTAL_INPUT'],
+    dependencies : [dep_metadesk, dep_png] + capture_surface_deps)
+  test('Local computer safety', test_local_computer, timeout : 15)
 endif
 
 test_stream = executable('test_stream',
@@ -1882,12 +1897,12 @@ endif
 host_binding_sources = files('tests/test_host_binding.c', 'src/core/encode_openh264_fetch.c',
   'src/host/mcp_nostr_acl.c', 'src/host/mcp_proxy.c', 'src/host/capture_sync.c',
   'src/host/lifecycle.c', 'src/host/capture_cli.c', 'src/host/mcp_capture.c',
-  'src/host/host_services.c', 'src/host/instance_lock.c') + screenshot_host_sources
+  'src/host/host_services.c', 'src/host/instance_lock.c') + screenshot_host_sources + local_computer_platform_sources
 host_binding_sources += host_files_sources + files('src/host/file_mcp.c')
 if dep_png.found()
   host_binding_sources += files('src/client/viewer_screenshot.c')
 endif
-host_binding_deps = [dep_metadesk] + dep_oh_fetch + screenshot_host_deps + capture_surface_deps
+host_binding_deps = [dep_metadesk] + dep_oh_fetch + screenshot_host_deps + capture_surface_deps + local_computer_platform_deps
 if host_os == 'windows'
   # The viewer's clipboard spool and file staging (CoCreateGuid, private DACLs).
   host_binding_deps += [cc.find_library('ole32'), cc.find_library('advapi32')]

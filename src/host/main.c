@@ -57,6 +57,7 @@
 #ifdef MD_HAVE_SCREENSHOT
 #include "screenshot_service.h"
 #include "host_computer.h"
+#include "local_computer.h"
 #endif
 #include "mcp_http.h"
 #include "bitrate_ctrl.h"
@@ -3010,7 +3011,8 @@ static void handle_client_packet(HostCtx *ctx, const MdPacketHeader *hdr,
         int rc = 0;
         if (ctx->sync.input_mu) pthread_mutex_lock(ctx->sync.input_mu);
 #ifdef MD_HAVE_SCREENSHOT
-        if (host_policy_permit(ctx, MD_CAP_INPUT)) host_computer_yield_input(ctx->services->computer.instance);
+        if (ctx->services && host_policy_permit(ctx, MD_CAP_INPUT))
+            host_computer_yield_input(ctx->services->computer.instance);
 #endif
         if (kind == MD_INPUT_EV_MOVE || kind == MD_INPUT_EV_BUTTON ||
             kind == MD_INPUT_EV_BUTTON_DOWN || kind == MD_INPUT_EV_BUTTON_UP) {
@@ -3149,6 +3151,8 @@ static void usage(const char *argv0) {
     fprintf(stderr, "\nMCP agent interface:\n");
     fprintf(stderr, "  --mcp            Start MCP server on stdio (JSON-RPC 2.0)\n");
     fprintf(stderr, "  --mcp-computer         Opt in to pixel input and one-call MCP screenshots\n");
+    fprintf(stderr, "  --local                Attended computer-use profile (--mcp --mcp-computer, stdio only)\n"
+                    "  --local-allow-app ID   Allow input to this macOS bundle ID (repeatable; default deny)\n");
     fprintf(stderr, "  --mcp-token-file PATH  MCP HTTP bearer token file (mode 0600)\n");
     fprintf(stderr, "  --mcp-public-url URL   Accepted exact NIP-98 /mcp URL (repeatable)\n");
     fprintf(stderr, "  --mcp-allow-npub NPUB  MCP HTTP authorized signer (repeatable)\n");
@@ -3267,12 +3271,16 @@ static void host_mcp_computer_arm(HostServices *s, MdInput *input, pthread_mutex
     if (!opt_in) return;
     s->computer.instance = host_computer_create(s->screenshot.instance, s->capture, input, native_mu);
     s->computer.destroy = destroy_computer;
+    host_computer_set_local(s->computer.instance, local_computer_platform_policy(s->local_computer));
     if (!s->computer.instance) fprintf(stderr, "host[mcp]: pixel tool unavailable; requires armed screenshot and ready input\n");
 }
 
 static MdMcpOutcome host_mcp_computer_call(void *data, const MdMcpCaller *caller, const MdComputerArgs *args)
 {
     HostServices *s = data;
+    /* Semantic target execution is not a second local injection path. */
+    if (s->local_computer && (caller->provenance != MD_MCP_STDIO || !caller->connection || args->target_id))
+        return (MdMcpOutcome){.code = MD_MCP_DENIED};
     return host_computer_call(s->computer.instance, caller, args);
 }
 
@@ -3426,6 +3434,9 @@ static void host_mcp_stop_services(MdMcpServer *server, void *userdata) {
     HostServices *s = mcp->services;
     pthread_mutex_lock(&mcp->mu);
     if (!atomic_load(&s->fenced)) {
+#ifdef MD_HAVE_SCREENSHOT
+        local_computer_stop(local_computer_platform_policy(s->local_computer));
+#endif
         md_mcp_server_fence(server);
         host_services_fence(s);
         host_services_invalidate(s);
@@ -3448,6 +3459,10 @@ static void host_mcp_capture_failed(void *data) {
 }
 #endif
 
+#ifdef MD_HAVE_SCREENSHOT
+static int host_run_local_stdio(void *bridge) { return md_mcp_bridge_run_supervised(bridge); }
+#endif
+
 static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
                         bool auto_accessibility, uint32_t accessibility_grace_ms,
                         const char *bind_addr, bool no_input,
@@ -3459,6 +3474,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
                         const MdCaptureConfig *capture_config, const char *management_socket) {
     int rc = 1;
     bool computer = services->computer_opt_in;
+    bool local = services->local_computer != NULL;
     HostMcpStandalone mcp = { .services = services };
 #if defined(__APPLE__) && defined(MD_HAVE_HOST_AUDIO)
     MdSckAudioSource sck_audio;
@@ -3499,7 +3515,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         goto cleanup;
     }
 
-    MdInputConfig input_cfg = *input_options;
+    MdInputConfig input_cfg = input_options ? *input_options : (MdInputConfig){0};
     /* Optional live NIP-98 source; outlives the bridge's HTTP handlers. It
      * starts before management, which edits the same loaded allowlist
      * (md-l3n0): feature grants then work as they do on a co-host. */
@@ -3509,7 +3525,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
     }
     /* Local startup only, before any transport can admit a caller. Capture
      * is optional: failure never changes accessibility or input status. */
-    if (services->policy->enabled || management_socket) {
+    if (!local && (services->policy->enabled || management_socket)) {
         if (md_host_access_init(&access)) goto cleanup;
         access_ready = true;
 #ifdef MD_HAVE_MCP_CAPTURE
@@ -3601,7 +3617,8 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
         .input_mu = &mcp.input_mu,
         .before_supervised_stop = host_mcp_stop_services,
         .supervised_stop_userdata = &mcp,
-        .input = input,
+        /* Legacy a11y action tools must never receive the local input HAL. */
+        .input = local ? NULL : input,
         .tree_format = tree_format,
         .desktop_access = desktop.status,
         .http_desktop = http_mode ? &desktop : NULL,
@@ -3620,6 +3637,7 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
 #ifdef MD_HAVE_SCREENSHOT
     services->screenshot = host_screenshot_service_slot(services);
     host_mcp_computer_arm(services, input, &mcp.input_mu, computer);
+    if (local && !services->computer.instance) goto cleanup;
 #endif
 #ifdef MD_HAVE_AUDIO_PIPEWIRE
     if (stdio_mode || management) host_audio_pipewire_start(services);
@@ -3650,8 +3668,12 @@ static int host_run_mcp(bool stdio_mode, bool http_mode, uint16_t port,
 #ifdef MD_HAVE_SCREENSHOT
     host_mcp_capture_watch_loss(&mcp.capture, screenshot_source_lost, context);
 #endif
-    fprintf(stderr, "host[mcp]: serving on %s\n", stdio_mode ? "stdio" : "HTTP");
-    rc = md_mcp_bridge_run_supervised(bridge) < 0 ? 1 : 0;
+    fprintf(stderr, "host[mcp]: serving on %s\n", local ? "local stdio" : stdio_mode ? "stdio" : "HTTP");
+#ifdef MD_HAVE_SCREENSHOT
+    if (local) rc = local_computer_platform_run(services->local_computer, host_run_local_stdio, bridge) < 0;
+    else
+#endif
+        rc = md_mcp_bridge_run_supervised(bridge) < 0;
 
 cleanup:
 #ifdef _WIN32
@@ -4039,7 +4061,10 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
     const char *capture_output = NULL;
     uint32_t capture_max_w = 0, capture_max_h = 0;
     bool mcp_stdio = false;
-    bool mcp_computer = false;
+    bool mcp_computer = false, mcp_local = false;
+#ifdef MD_HAVE_SCREENSHOT
+    LocalComputerApps local_apps = {0};
+#endif
     bool mcp_http = false;
     const char *mcp_token_file = NULL, *mcp_allow_file = NULL;
     const char *mcp_public_urls[32], *mcp_allow_npubs[32];
@@ -4237,6 +4262,22 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
             mcp_stdio = true;
         else if (strcmp(argv[i], "--mcp-computer") == 0)
             mcp_computer = true;
+        else if (strcmp(argv[i], "--local") == 0)
+            mcp_local = true;
+        else if (strcmp(argv[i], "--local-allow-app") == 0) {
+#ifdef MD_HAVE_SCREENSHOT
+            if (i + 1 == argc || local_apps.count == LOCAL_COMPUTER_APPS_MAX ||
+                argv[i + 1][0] == '-' || !local_computer_app_id_valid(argv[i + 1])) {
+                fprintf(stderr, "ERROR: --local-allow-app requires an exact bundle ID (max %d apps)\n",
+                        LOCAL_COMPUTER_APPS_MAX);
+                return 1;
+            }
+            local_apps.apps[local_apps.count++] = argv[++i];
+#else
+            fprintf(stderr, "ERROR: --local-allow-app requires a screenshot-enabled build\n");
+            return 1;
+#endif
+        }
         else if (strncmp(argv[i], "--mcp-tree-format=", 18) == 0 ||
                  strcmp(argv[i], "--mcp-tree-format") == 0) {
             const char *format = argv[i][17] == '=' ? argv[i] + 18
@@ -4305,6 +4346,26 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
     }
 
     bool mcp = mcp_stdio || mcp_http;
+#ifdef MD_HAVE_SCREENSHOT
+    if (local_apps.count && !mcp_local) {
+        fprintf(stderr, "ERROR: --local-allow-app requires --local\n");
+        return 1;
+    }
+    if (mcp_local && !local_computer_profile_valid(mcp_stdio, mcp_http, with_stream, mcp_computer,
+            do_capture, no_input, managed || attended || capture_unattended || management_socket ||
+            capability_policy_path || mcp_token_file || mcp_allow_file || mcp_allow_host_list ||
+            mcp_public_url_count || mcp_allow_npub_count ||
+            (input_options.backend && strcmp(input_options.backend, "auto")))) {
+        fprintf(stderr, "ERROR: --local requires --mcp --mcp-computer with attended capture and default input; "
+                        "no HTTP, streaming, management or additional grants\n");
+        return 1;
+    }
+#else
+    if (mcp_local) {
+        fprintf(stderr, "ERROR: --local requires a screenshot-enabled build\n");
+        return 1;
+    }
+#endif
     if (mcp_computer && (!mcp || no_input)) {
         fprintf(stderr, "ERROR: --mcp-computer requires MCP and cannot be combined with --no-input\n");
         return 1;
@@ -4340,6 +4401,7 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
         fprintf(stderr, "ERROR: cannot reserve stdout for JSON-RPC\n");
         return 1;
     }
+    if (mcp_local) capability_policy.enabled = capability_policy.stdio = MD_FEATURE_SCREENSHOT;
     if (!host_instance_lock(instance, capability_policy.enabled != 0)) return 1;
     HostServices services;
 #if defined(__APPLE__) && defined(MD_HAVE_HOST_AUDIO)
@@ -4371,12 +4433,24 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
             .max_height = capture_max_h,
         };
         services.computer_opt_in = mcp_computer;
-        return host_run_mcp(mcp_stdio, mcp_http, mcp_http_port, auto_accessibility,
+#ifdef MD_HAVE_SCREENSHOT
+        LocalComputerPlatform *local_platform = NULL;
+        if (mcp_local) {
+            local_platform = local_computer_platform_open(&local_apps, capture_output);
+            if (!local_platform) { host_services_destroy(&services); return 1; }
+            services.local_computer = local_platform;
+        }
+#endif
+        int result = host_run_mcp(mcp_stdio, mcp_http, mcp_http_port, auto_accessibility && !mcp_local,
                             accessibility_grace_ms,
                             mcp_http_bind, no_input, &input_options, mcp_tree_format,
                             &http_auth, mcp_allow_host_list ? relay_urls : NULL,
                             relay_count, do_capture, &services,
                             &capture_config, management_socket);
+#ifdef MD_HAVE_SCREENSHOT
+        local_computer_platform_close(local_platform);
+#endif
+        return result;
     }
 
     /* Video mode only: progress and readiness lines must reach a pipe
