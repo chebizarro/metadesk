@@ -58,7 +58,7 @@ bool md_feature_queue_take(MdSendQueue *queue, bool video_pending,
 
 /* File DATA is eligible only after foreground lanes and only if it fits. */
 bool md_feature_queue_take_scavenger(MdSendQueue *queue, bool video_pending,
-    size_t (*file_room)(void *), void *file_context, uint64_t now_ns,
-    MdSendPacket *packet, uint64_t *ready_ns);
+    size_t (*file_room)(void *), void *file_context, uint64_t file_not_before_ns,
+    uint64_t now_ns, MdSendPacket *packet, uint64_t *ready_ns);
 
 #endif

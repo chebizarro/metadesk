@@ -305,7 +305,8 @@ static void host_clipboard_entry_pump(HostCtx *ctx, HostFiles *files, const Host
         } else if (*want || (!r.eof && (flow->next < flow->cap || !r.size))) {
             if (!*want) {
                 uint64_t window = flow->cap - flow->next;
-                *want = !r.size ? 1 : window < MD_FEATURE_DATA_MAX ? (size_t)window : MD_FEATURE_DATA_MAX;
+                size_t chunk_limit = host_download_chunk_limit(ctx);
+                *want = !r.size ? 1 : window < chunk_limit ? (size_t)window : chunk_limit;
             }
             HostFileResult chunk = host_clipboard_read(files, owner, index, flow->next, *want);
             if (chunk.code) host_clipboard_entry_error(ctx, op, chunk.code);
