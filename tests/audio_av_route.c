@@ -707,6 +707,8 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     MdAudioPlayback *pb = md_audio_playback_create(true);
     MD_CHECK(pb);
     uint32_t seq = 0;
+    bool trace_audio = getenv("MD_ROUTE_TRACE_AUDIO") != NULL;
+    uint64_t last_audio_arrival = 0;
     MD_CHECK(route_send(p.peer, &seq, &(MdFeatureFrame){.feature = MD_WIRE_AUDIO_LIVE,
         .kind = MD_FEATURE_START, .operation_id = 1, .body = (const uint8_t *)"{}", .body_len = 2}));
     pthread_mutex_init(&r->mu, NULL);
@@ -778,6 +780,19 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
                     if (r->packets && f.position == r->last_position + 1 &&
                         !(stamp_ns & MD_FEATURE_AUDIO_RESET) && capture > r->last_stamp + 25 * ROUTE_MS)
                         ++r->starved;
+                    if (trace_audio && r->packets) {
+                        uint64_t arrival_gap = now - last_audio_arrival;
+                        uint64_t capture_gap = capture - r->last_stamp;
+                        if (arrival_gap > 40 * ROUTE_MS || capture_gap > 25 * ROUTE_MS ||
+                            (stamp_ns & MD_FEATURE_AUDIO_RESET) || f.position != r->last_position + 1)
+                            printf("  audio at %.1f ms: position %llu (+%llu), capture gap %.1f ms, "
+                                   "arrival gap %.1f ms, source reset %d, video received %u\n",
+                                   (now - r->start) / 1e6, (unsigned long long)f.position,
+                                   (unsigned long long)(f.position - r->last_position),
+                                   capture_gap / 1e6, arrival_gap / 1e6,
+                                   !!(stamp_ns & MD_FEATURE_AUDIO_RESET), r->video_received);
+                    }
+                    last_audio_arrival = now;
                     r->last_position = f.position;
                     r->last_stamp = capture;
                     ++r->packets;
@@ -794,6 +809,10 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
         MD_CHECK(md_audio_playback_pump(pb, now));
         if (revision != md_audio_playback_revision(pb)) {
             /* clear_video_clock() */
+            if (trace_audio)
+                printf("  reanchor at %.1f ms: last audio position %llu, last arrival %.1f ms ago\n",
+                       (now - r->start) / 1e6, (unsigned long long)r->last_position,
+                       last_audio_arrival ? (now - last_audio_arrival) / 1e6 : 0);
             revision = md_audio_playback_revision(pb);
             ++r->resets;
             r->held_count = 0;
