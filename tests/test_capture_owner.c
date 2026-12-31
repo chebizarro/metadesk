@@ -5,6 +5,9 @@
 
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <CoreVideo/CoreVideo.h>
+#endif
 
 static int next_result;
 static bool pump_test, prior_consent, finish_frame, stopped;
@@ -45,6 +48,25 @@ static int fixture_get_frame(MdCaptureCtx *ctx, MdFrame *out, uint32_t timeout_m
     }
     if (next_result) return next_result;
     ctx->output_rect = (MdCaptureRect){ .x = origin, .width = 80, .height = 80 };
+#ifdef __APPLE__
+    if (ctx->config.sck_native_nv12) {
+        CVPixelBufferRef pb = NULL;
+        if (CVPixelBufferCreate(NULL, width, 80, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                NULL, &pb)) return MD_CAPTURE_ERROR;
+        if (CVPixelBufferLockBaseAddress(pb, 0)) {
+            CVPixelBufferRelease(pb);
+            return MD_CAPTURE_ERROR;
+        }
+        for (unsigned plane = 0; plane < 2; plane++)
+            memset(CVPixelBufferGetBaseAddressOfPlane(pb, plane), plane ? 128 : 235,
+                CVPixelBufferGetBytesPerRowOfPlane(pb, plane) *
+                CVPixelBufferGetHeightOfPlane(pb, plane));
+        CVPixelBufferUnlockBaseAddress(pb, 0);
+        *out = (MdFrame){.width = width, .height = 80, .format = MD_PIX_CAPTURE_NV12,
+                         .buf_type = MD_BUF_GPU, .gpu_handle = pb, .timestamp_ns = 42};
+        return 0;
+    }
+#endif
     memset(native_pixels, pixel, sizeof(native_pixels));
     *out = (MdFrame){ .width = width, .height = 80, .stride = 96 * 4,
                       .format = MD_PIX_CAPTURE_BGRA, .buf_type = MD_BUF_CPU,
@@ -54,6 +76,9 @@ static int fixture_get_frame(MdCaptureCtx *ctx, MdFrame *out, uint32_t timeout_m
 
 static void fixture_release_frame(MdCaptureCtx *ctx, MdFrame *frame) {
     (void)ctx;
+#ifdef __APPLE__
+    if (frame->gpu_handle) { CVPixelBufferRelease(frame->gpu_handle); return; }
+#endif
     memset(frame->data, 0xff, frame->data_size);
 }
 
@@ -120,6 +145,36 @@ static void test_mcp_capture(void) {
     host_capture_owner_destroy(owned);
 }
 
+static bool reject_same_geometry(void *arg) {
+    unsigned *calls = arg;
+    (*calls)++;
+    return true;
+}
+
+#ifdef __APPLE__
+static void test_surface_snapshot(void) {
+    HostCaptureOwner *owner = host_capture_owner_create(
+        &(MdCaptureConfig){.output = "id:1", .sck_native_nv12 = true});
+    HostCaptureFrame frame = {0}, shot = {0};
+    MD_CHECK(host_capture_owner_arm(owner, 0, &frame) == 0);
+    MD_CHECK(frame.frame.gpu_handle && !frame.frame.data && frame.frame.timestamp_ns == 42);
+    next_result = MD_CAPTURE_IDLE;
+    MD_CHECK(host_capture_owner_acquire(owner, 0, &frame) == MD_CAPTURE_IDLE);
+    uint8_t *rgb = NULL;
+    MD_CHECK(host_capture_owner_screenshot(owner, frame.generation, NULL, &shot, &rgb)
+        == HOST_CAPTURE_SNAPSHOT_OK);
+    MD_CHECK(!rgb && !shot.frame.gpu_handle && shot.frame.format == MD_PIX_CAPTURE_BGRA);
+    MD_CHECK(shot.frame.width == width && shot.rect.x == origin);
+    MD_CHECK(shot.frame.data && shot.frame.data[0] >= 253 && shot.frame.data[3] == 255);
+    free(shot.frame.data);
+    host_capture_owner_fence(owner);
+    MD_CHECK(host_capture_owner_screenshot(owner, frame.generation, NULL, &shot, &rgb)
+        == HOST_CAPTURE_SNAPSHOT_LOST);
+    host_capture_owner_destroy(owner);
+    next_result = 0;
+}
+#endif
+
 int main(void) {
     char selector[] = "id:1";
     HostCaptureOwner *owner = host_capture_owner_create(&(MdCaptureConfig){ .output = selector });
@@ -145,6 +200,11 @@ int main(void) {
     MD_CHECK(snapshot.frame.data[sizeof(native_pixels) - 1] == pixel);
     next_result = 0;
     pixel++;
+    unsigned skips = 0;
+    MD_CHECK(host_capture_owner_acquire_paced(owner, 0, reject_same_geometry, &skips, &frame)
+        == HOST_CAPTURE_SKIPPED);
+    MD_CHECK(skips == 1 && host_capture_owner_cached(owner, &frame) &&
+             frame.frame.data[0] == pixel - 1 && native_pixels[0] == 0xff);
     MD_CHECK(host_capture_owner_acquire(owner, 0, &frame) == 0 && frame.generation == first);
     MD_CHECK(frame.frame.data[0] == pixel && snapshot.frame.data[0] == pixel - 1);
     free(snapshot.frame.data);
@@ -193,5 +253,8 @@ int main(void) {
     MD_CHECK(!host_capture_owner_snapshot(owner, 0, &snapshot));
     host_capture_owner_destroy(owner);
     test_mcp_capture();
+#ifdef __APPLE__
+    test_surface_snapshot();
+#endif
     return md_test_report();
 }

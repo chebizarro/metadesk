@@ -957,6 +957,9 @@ dep_oh_fetch = [dep_curl, dependency('openssl'), cc.find_library('bz2')]
 if host_os == 'windows'
   dep_oh_fetch += cc.find_library('advapi32')
 endif
+capture_surface_deps = host_os == 'darwin' ? [
+  dep_yuv, dependency('appleframeworks', modules : ['CoreVideo']),
+] : []
 host_sources = files('src/core/encode_openh264_fetch.c', 'src/host/main.c', 'src/host/capture_cli.c', 'src/host/account_cli.c',
   'src/host/mcp_nostr_acl.c', 'src/host/mcp_proxy.c',
   'src/host/capture_sync.c', 'src/host/capture_owner.c', 'src/host/mcp_capture.c', 'src/host/lifecycle.c',
@@ -1035,7 +1038,7 @@ if dep_png.found()
 endif
 host_sources += screenshot_host_sources
 host_c_args += screenshot_host_args
-host_deps += screenshot_host_deps
+host_deps += screenshot_host_deps + capture_surface_deps
 
 screenshot_fixture_sources = files('tests/screenshot_capture_fixture.c', 'src/core/capture.c',
   'src/host/capture_owner.c', 'src/host/host_services.c') + screenshot_host_sources
@@ -1167,7 +1170,7 @@ if host_os == 'linux' or host_os == 'darwin'
     # File tools (W3.3) always; the screenshot stand-in when libpng is present.
     proxy_fixture_sources = files('tests/mcp_proxy_host_fixture.c', 'src/host/mcp_nostr_acl.c',
       'src/host/file_mcp.c') + screenshot_fixture_sources
-    proxy_fixture_deps = [dep_metadesk] + screenshot_host_deps
+    proxy_fixture_deps = [dep_metadesk] + screenshot_host_deps + capture_surface_deps
     proxy_fixture_args = screenshot_host_args + ['-UMD_HAVE_PORTAL_INPUT', '-DHOST_FILES_TEST']
     mcp_proxy_host_fixture = executable('mcp_proxy_host_fixture', proxy_fixture_sources,
       include_directories : [core_inc, include_directories('src/host')],
@@ -1557,7 +1560,7 @@ test('nostr ACL silent relay deadline', find_program('python3'),
 
 test_encode = executable('test_encode',
   files('tests/test_encode.c'),
-  dependencies : [dep_metadesk],
+  dependencies : [dep_metadesk] + capture_surface_deps,
 )
 test('encode/decode round-trip', test_encode)
 
@@ -1600,7 +1603,7 @@ test_capture_owner = executable('test_capture_owner',
         'src/core/capture.c', 'src/core/md_time.c', 'src/core/perf.c'),
   include_directories : [core_inc, include_directories('src/host')],
   c_args : ['-UMD_HAVE_PORTAL_INPUT'],
-  dependencies : [dep_threads, dep_cjson],
+  dependencies : [dep_threads, dep_cjson] + capture_surface_deps,
 )
 test('capture owner generations and idle cache', test_capture_owner)
 
@@ -1619,7 +1622,7 @@ if audio_found
           'src/core/capture.c', 'src/core/md_time.c'),
     include_directories : audio_inc,
     c_args : audio_args + audio_native_test_args + ['-UMD_HAVE_PORTAL_INPUT', '-DMD_AUDIO_TEST'],
-    dependencies : audio_deps + audio_native_test_deps + [dep_metadesk, dep_threads, dependency('openssl'), dep_cjson])
+    dependencies : audio_deps + audio_native_test_deps + [dep_metadesk, dep_threads, dependency('openssl'), dep_cjson] + capture_surface_deps)
   test('host audio PCM, Opus and clip service', test_host_audio)
   if host_os == 'linux' and dep_audio_pipewire.found()
     # Private daemon, session manager and bus; skips (77) without the binaries.
@@ -1634,14 +1637,14 @@ if dep_png.found()
           'src/host/capture_owner.c', 'src/core/capture.c', 'src/core/md_time.c', 'src/core/perf.c'),
     include_directories : [core_inc, include_directories('src/host')],
     c_args : ['-UMD_HAVE_PORTAL_INPUT'],
-    dependencies : [dep_threads, dep_png],
+    dependencies : [dep_threads, dep_png] + capture_surface_deps,
   )
   test('checked crop and bounded screenshot PNG', test_screenshot)
   test_mcp_screenshot = executable('test_mcp_screenshot',
     files('tests/test_mcp_screenshot.c', 'src/host/mcp_capture.c') + screenshot_fixture_sources,
     include_directories : [core_inc, include_directories('src/host')],
     c_args : ['-UMD_HAVE_PORTAL_INPUT'],
-    dependencies : [dep_metadesk, dep_png])
+    dependencies : [dep_metadesk, dep_png] + capture_surface_deps)
   test('MCP screenshot adapter', test_mcp_screenshot, timeout : 15)
 endif
 
@@ -1738,7 +1741,7 @@ if vterm_dep.found() and host_machine.system() != 'windows'
           'src/host/capture_owner.c', 'src/host/instance_lock.c') + host_files_sources + pty_posix_sources,
     sources : pty_viewer_sources,
     include_directories : include_directories('src/host', 'src/client'),
-    dependencies : [dep_metadesk, vterm_dep] + pty_viewer_deps + pty_posix_deps,
+    dependencies : [dep_metadesk, vterm_dep] + pty_viewer_deps + pty_posix_deps + capture_surface_deps,
     c_args : pty_viewer_args + pty_posix_args,
   )
   test('host PTY service', test_host_pty, timeout : 15)
@@ -1864,7 +1867,7 @@ host_binding_sources += host_files_sources + files('src/host/file_mcp.c')
 if dep_png.found()
   host_binding_sources += files('src/client/viewer_screenshot.c')
 endif
-host_binding_deps = [dep_metadesk] + dep_oh_fetch + screenshot_host_deps
+host_binding_deps = [dep_metadesk] + dep_oh_fetch + screenshot_host_deps + capture_surface_deps
 if host_os == 'windows'
   # The viewer's clipboard spool and file staging (CoCreateGuid, private DACLs).
   host_binding_deps += [cc.find_library('ole32'), cc.find_library('advapi32')]
@@ -2273,7 +2276,7 @@ if host_os == 'linux' or host_os == 'darwin'
   test_management_ipc = executable('test_management_ipc',
     files('tests/test_management_ipc.c', 'src/host/host_services.c', 'src/host/capture_owner.c',
           'src/host/file_mcp.c') + host_files_sources,
-    dependencies : [dep_metadesk, dep_crypto, dep_threads])
+    dependencies : [dep_metadesk, dep_crypto, dep_threads] + capture_surface_deps)
   test('management IPC peer credentials', test_management_ipc, timeout : 30)
 elif host_os == 'windows'
   test_management_win32 = executable('test_management_win32', files('tests/test_management_win32.c'),

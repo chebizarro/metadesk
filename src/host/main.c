@@ -238,6 +238,10 @@ typedef struct {
     bool quality_state_pending;       /* client_mu */
     uint8_t *quality_pixels;           /* capture thread only */
     size_t quality_capacity;
+    bool capture_screenshot_enabled;
+#ifdef __APPLE__
+    bool capture_native_nv12;
+#endif
     uint64_t quality_frame_slot_ns;
 
 
@@ -286,8 +290,8 @@ static bool host_send_permitted(HostCtx *ctx, uint32_t required_caps, uint32_t e
 
 /* client_mu held. Only this short enqueue/permit path borrows the stream
  * from a producer. The writer and serve loop own the actual I/O. */
-static void host_enqueue(HostCtx *ctx, uint8_t type, uint32_t required_caps,
-                         const void *data, size_t len, uint64_t tag, uint64_t capture_ns, bool key) {
+static void host_enqueue_packet(HostCtx *ctx, uint8_t type, uint32_t required_caps,
+                         const void *data, size_t len, uint64_t tag, uint64_t capture_ns, bool key, uint8_t **video_data) {
     HostWriter *w = &ctx->writer;
     bool video = type == MD_PKT_VIDEO_FRAME;
     uint32_t epoch = video ? (uint32_t)(tag >> 32) : ctx->control_epoch;
@@ -303,9 +307,10 @@ static void host_enqueue(HostCtx *ctx, uint8_t type, uint32_t required_caps,
         w->awaiting_idr = true;
     }
     if (video && w->awaiting_idr && !key) return;
-    uint8_t *owned = len ? malloc(len) : NULL;
+    uint8_t *owned = video_data ? *video_data : (len ? malloc(len) : NULL);
     if (len && !owned) goto fail;
-    if (len) memcpy(owned, data, len);
+    if (video_data) *video_data = NULL;
+    else if (len) memcpy(owned, data, len);
     q->slots[(q->head + q->count) % q->capacity] = (HostSendPacket){
         .data = owned, .len = len, .type = type, .required_caps = required_caps,
         .epoch = epoch, .geometry = (uint32_t)tag, .capture_ns = capture_ns,
@@ -322,6 +327,11 @@ fail:
     w->close_type = type;
     w->close_queue_full = len <= MD_STREAM_MAX_PAYLOAD && !(len && !data);
     pthread_cond_signal(&w->ready);
+}
+
+static void host_enqueue(HostCtx *ctx, uint8_t type, uint32_t required_caps,
+                         const void *data, size_t len, uint64_t tag, uint64_t capture_ns, bool key) {
+    host_enqueue_packet(ctx, type, required_caps, data, len, tag, capture_ns, key, NULL);
 }
 
 static void host_enqueue_control(HostCtx *ctx, uint8_t type, uint32_t caps,
@@ -691,6 +701,8 @@ static uint64_t host_frame_tag(uint32_t epoch,uint64_t geometry) {
 static void on_encoded(const MdEncodedPacket *pkt, void *userdata) {
     HostCtx *ctx = userdata;
 
+    uint8_t *owned = pkt->size && pkt->size <= MD_STREAM_MAX_PAYLOAD ? malloc(pkt->size) : NULL;
+    if (owned) memcpy(owned, pkt->data, pkt->size);
     pthread_mutex_lock(&ctx->client_mu);
     MdStream *client = ctx->client;
     if (
@@ -701,11 +713,13 @@ static void on_encoded(const MdEncodedPacket *pkt, void *userdata) {
         (uint32_t)(pkt->tag>>32)!=ctx->control_epoch ||
         (ctx->access && !md_host_access_valid(ctx->access, ctx->pending_req.request_id))) {
         pthread_mutex_unlock(&ctx->client_mu);
+        free(owned);
         return;
     }
 
-    host_enqueue(ctx, MD_PKT_VIDEO_FRAME, MD_CAP_VIDEO, pkt->data, pkt->size, pkt->tag, pkt->capture_ns, pkt->is_key);
+    host_enqueue_packet(ctx, MD_PKT_VIDEO_FRAME, MD_CAP_VIDEO, pkt->data, pkt->size, pkt->tag, pkt->capture_ns, pkt->is_key, &owned);
     pthread_mutex_unlock(&ctx->client_mu);
+    free(owned);
 }
 
 /* ── Nostr callbacks for session negotiation ──────────────── */
@@ -1041,9 +1055,24 @@ static void host_encode_frame(CaptureThread *ct, const HostCaptureFrame *capture
     uint64_t revision=ctx->quality_revision;
     MdQuality q = md_quality_clamp(&ctx->quality, &ctx->quality_policy);
     pthread_mutex_unlock(&ctx->client_mu);
+    uint64_t pace_ns = md_monotonic_ns();
+    uint64_t slot = epoch == ctx->applied_quality_epoch ? ctx->quality_frame_slot_ns : 0;
+    if (has_client && !md_quality_pace_frame(q.fps, pace_ns, &slot)) {
+        /* A live control cannot bypass the host/session FPS ceiling. Keep
+         * an initial/changed-frame request pending until the media cadence. */
+        if (force) atomic_store(&ctx->initial_frame_requested,true);
+        return;
+    }
     MdFrame scaled;
     uint64_t scale_start = MD_PERF_START();
-    int scale_rc = md_quality_scale(&q,frame,&scaled,&ctx->quality_pixels,&ctx->quality_capacity);
+    int scale_rc;
+#ifdef __APPLE__
+    if (frame->gpu_handle)
+        scale_rc = md_quality_scale_surface(&q, frame, &scaled,
+            &ctx->quality_pixels, &ctx->quality_capacity, true);
+    else
+#endif
+        scale_rc = md_quality_scale(&q, frame, &scaled, &ctx->quality_pixels, &ctx->quality_capacity);
     MD_PERF_END(scale, scale_start);
     if (scale_rc) {
         host_quality_failed(ctx,&q,revision,epoch); return;
@@ -1053,8 +1082,6 @@ static void host_encode_frame(CaptureThread *ct, const HostCaptureFrame *capture
             host_quality_failed(ctx,&q,revision,epoch); return;
         }
         atomic_store(&ctx->sync.bitrate_req, 0);
-        if (epoch != ctx->applied_quality_epoch)
-            ctx->quality_frame_slot_ns = 0;
         ctx->applied_quality = q;
         ctx->applied_quality_revision=revision;
         ctx->applied_quality_epoch=epoch;
@@ -1065,16 +1092,11 @@ static void host_encode_frame(CaptureThread *ct, const HostCaptureFrame *capture
         pthread_mutex_unlock(&ctx->client_mu);
     }
     uint64_t start_ns = md_monotonic_ns();
-    if (has_client && !md_quality_pace_frame(q.fps, start_ns, &ctx->quality_frame_slot_ns)) {
-        /* A live control cannot bypass the host/session FPS ceiling. Keep
-         * an initial/changed-frame request pending until the media cadence. */
-        if (force) atomic_store(&ctx->initial_frame_requested,true);
-        return;
-    }
     if (!host_capture_sync_frame(&ctx->sync, &captured->rect, &scaled)) {
         fprintf(stderr,"host: captured geometry cannot be encoded/mapped safely\n");
         atomic_store(&ctx->capture_failed,true); return;
     }
+    ctx->quality_frame_slot_ns = slot;
     frame = &scaled;
     if (!has_client) return;
     pthread_mutex_lock(&ctx->client_mu);
@@ -1093,12 +1115,27 @@ static void host_encode_frame(CaptureThread *ct, const HostCaptureFrame *capture
         fprintf(stderr, "host: quality applied cap=%ux%u bitrate=%u fps=%u frame=%ux%u\n",
             q.max_width, q.max_height, q.bitrate, q.fps, frame->width, frame->height);
     }
-    int ret = md_encoder_submit_stamped(ct->encoder, frame->data,
-        /* Native sequence gaps are not codec time: FPS follows paced submits.
-         * The opaque tag still identifies this captured frame's geometry. */
-        frame->stride, capture_fmt_to_enc(frame->format), -1,
-        host_frame_tag(epoch,host_capture_sync_frame_tag(&ctx->sync)),
-        captured->frame.timestamp_ns, on_encoded, ctx);
+    int ret;
+#ifdef __APPLE__
+    if (frame->gpu_handle &&
+        md_encoder_accepts_cvpixelbuffer(ct->encoder, frame->width, frame->height)) {
+        ret = md_encoder_submit_cvpixelbuffer(ct->encoder, frame->gpu_handle,
+            host_frame_tag(epoch, host_capture_sync_frame_tag(&ctx->sync)),
+            frame->timestamp_ns, on_encoded, ctx);
+    } else
+#endif
+    {
+#ifdef __APPLE__
+        if (frame->gpu_handle && md_quality_scale_surface(&q, frame, &scaled,
+            &ctx->quality_pixels, &ctx->quality_capacity, false)) return;
+#endif
+        ret = md_encoder_submit_stamped(ct->encoder, frame->data,
+            /* Native sequence gaps are not codec time: FPS follows paced submits.
+             * The opaque tag still identifies this captured frame's geometry. */
+            frame->stride, capture_fmt_to_enc(frame->format), -1,
+            host_frame_tag(epoch,host_capture_sync_frame_tag(&ctx->sync)),
+            captured->frame.timestamp_ns, on_encoded, ctx);
+    }
     if (ret == 0) {
         pthread_mutex_lock(&ctx->client_mu);
         ctx->total_encode_us += (int64_t)((md_monotonic_ns() - start_ns) / 1000u);
@@ -1129,11 +1166,9 @@ static void host_switch_output(CaptureThread *ct) {
     HostCaptureOwner *next = host_capture_owner_create_for_output(ct->owner, id);
     HostCaptureFrame first;
     bool ok = !host_capture_owner_arm(next, HOST_CAPTURE_FIRST_FRAME_WAIT_MS, &first);
-    uint8_t *staging_pixels = NULL;
-    size_t staging_capacity = 0;
-    MdFrame scaled;
-    if (ok && md_quality_scale(&quality, &first.frame, &scaled,
-                                &staging_pixels, &staging_capacity)) ok=false;
+    MdFrame scaled = {0};
+    if (ok) ok = !md_capture_fit_size(first.frame.width, first.frame.height,
+        quality.max_width, quality.max_height, &scaled.width, &scaled.height);
     if (ok) {
         uint32_t bitrate = md_encoder_get_bitrate(ct->encoder);
         ok = !md_encoder_set_quality(ct->encoder, scaled.width&~1u, scaled.height&~1u,
@@ -1168,9 +1203,20 @@ static void host_switch_output(CaptureThread *ct) {
         pthread_cond_broadcast(&ctx->capture_control_cv);
     }
     pthread_mutex_unlock(&ctx->client_mu);
-    free(staging_pixels);
     host_capture_owner_destroy(next);
 }
+static bool host_skip_copy(void *arg) {
+    HostCtx *ctx = arg;
+    pthread_mutex_lock(&ctx->client_mu);
+    MdQuality q = md_quality_clamp(&ctx->quality, &ctx->quality_policy);
+    uint64_t slot = ctx->quality_frame_slot_ns;
+    bool skip = ctx->client && !ctx->quality_pending &&
+        ctx->control_epoch == ctx->applied_quality_epoch &&
+        !md_quality_pace_frame(q.fps, md_monotonic_ns(), &slot);
+    pthread_mutex_unlock(&ctx->client_mu);
+    return skip;
+}
+
 static void *capture_thread_func(void *arg) {
     CaptureThread *ct  = arg;
     HostCtx       *ctx = ct->host;
@@ -1188,8 +1234,14 @@ static void *capture_thread_func(void *arg) {
         bool negotiating_quality=ctx->quality_pending;
         pthread_mutex_unlock(&ctx->client_mu);
         HostCaptureFrame frame;
-        int capture_result = host_capture_owner_acquire(owner, HOST_CAPTURE_FRAME_WAIT_MS, &frame);
+        int capture_result = host_capture_owner_acquire_paced(owner, HOST_CAPTURE_FRAME_WAIT_MS,
+            ctx->capture_screenshot_enabled ? NULL : host_skip_copy, ctx, &frame);
         if (atomic_load(&ctx->capture_stopping) || !host_running()) break;
+        if (capture_result == HOST_CAPTURE_SKIPPED) {
+            md_capture_watchdog_step(&watchdog, 0, true, md_stream_now_ms(),
+                HOST_CAPTURE_STALL_MS, HOST_CAPTURE_MAX_RESTARTS);
+            continue;
+        }
         if (capture_result == HOST_CAPTURE_REVOKED || capture_result == HOST_CAPTURE_UNUSABLE_FRAME) {
             fprintf(stderr, "%s\n", capture_result == HOST_CAPTURE_REVOKED
                 ? "host: paired portal session revoked; ending capture and input"
@@ -4084,6 +4136,16 @@ arm_capture:
 #if defined(__APPLE__) && defined(MD_HAVE_HOST_AUDIO)
     if (host_audio_prepare_sck(&services, &sck_audio)) cap_cfg.sck_audio = &sck_audio;
 #endif
+#ifdef __APPLE__
+    /* Capture provides the geometry used to open the encoder, so automatic
+     * selection requests VT's input up front. If VT cannot open, the CPU
+     * fallback reads the same NV12 surfaces without rearming consent. */
+    /* Keep the native path opt-in until the FFmpeg/VT 1080p delay is resolved. */
+    const char *native_nv12 = getenv("MD_SCK_NATIVE_NV12");
+    cap_cfg.sck_native_nv12 = native_nv12 && !strcmp(native_nv12, "1") &&
+        (!encoder_name || !strcmp(encoder_name, "h264_videotoolbox"));
+#endif
+    ctx.capture_screenshot_enabled = (services.policy->enabled & MD_FEATURE_SCREENSHOT) != 0;
     services.capture = host_capture_owner_create(&cap_cfg);
     HostCaptureFrame first;
     int capture_status = host_capture_owner_arm(services.capture, HOST_CAPTURE_FIRST_FRAME_WAIT_MS, &first);
@@ -4139,6 +4201,9 @@ arm_capture:
         uint64_t generation;
         audio_source_armed = host_audio_arm(&services, "system", &generation) != NULL;
     }
+#endif
+#ifdef __APPLE__
+    ctx.capture_native_nv12 = first.frame.gpu_handle != NULL;
 #endif
     display_width = first.frame.width;
     display_height = first.frame.height;
@@ -4341,6 +4406,9 @@ start_listener:
         .prefer_nvenc = use_nvenc,
         .openh264_path = openh264_path,
         .encoder_name = encoder_name,
+#ifdef __APPLE__
+        .vt_native_input = ctx.capture_native_nv12,
+#endif
     };
 
     encoder = md_encoder_create(&enc_cfg);

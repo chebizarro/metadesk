@@ -4,6 +4,9 @@
 #include "encoder_chain.h"
 #include "encode_openh264.h"
 #include <libavutil/hwcontext.h>
+#ifdef __APPLE__
+#include <CoreVideo/CoreVideo.h>
+#endif
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/opt.h>
@@ -134,7 +137,7 @@ static void inflight_push(MdEncoder *enc, int64_t pts, uint64_t tag, uint64_t ca
 /* The tag of the frame with codec timestamp pts. Codec timestamps strictly
  * increase, so frames held before it were dropped by the codec and are
  * forgotten with it. */
-static uint64_t inflight_take(MdEncoder *enc, int64_t pts, uint64_t *capture_ns) {
+static uint64_t inflight_take(MdEncoder *enc, int64_t pts, uint64_t *capture_ns, bool key) {
     for (uint32_t n = 0; n < enc->inflight_count; n++) {
         const uint32_t i = (enc->inflight_head + n) % MD_ENCODER_INFLIGHT;
         if (enc->inflight[i].pts > pts)
@@ -143,7 +146,14 @@ static uint64_t inflight_take(MdEncoder *enc, int64_t pts, uint64_t *capture_ns)
             enc->inflight_head = (i + 1u) % MD_ENCODER_INFLIGHT;
             enc->inflight_count -= n + 1u;
             if (capture_ns) *capture_ns = enc->inflight[i].capture_ns;
-            MD_PERF_END(encode, enc->inflight[i].submit_ns);
+            uint64_t submit = enc->inflight[i].submit_ns;
+            if (submit) {
+                uint64_t elapsed = md_monotonic_ns() - submit;
+                md_perf_record(MD_PERF_encode, elapsed);
+                if (elapsed >= UINT64_C(30000000))
+                    MD_LOG_I("slow encode pts=%lld key=%d elapsed_us=%llu",
+                        (long long)pts, key, (unsigned long long)(elapsed / 1000));
+            }
             return enc->inflight[i].tag;
         }
     }
@@ -171,10 +181,10 @@ static int receive_packets(MdEncoder *enc) {
                 .dts    = enc->pkt->dts,
                 .is_key = (enc->pkt->flags & AV_PKT_FLAG_KEY) != 0,
             };
-            out.tag = inflight_take(enc, enc->pkt->pts, &out.capture_ns);
+            out.tag = inflight_take(enc, enc->pkt->pts, &out.capture_ns, out.is_key);
             enc->cb(&out, enc->cb_userdata);
         } else {
-            (void)inflight_take(enc, enc->pkt->pts, NULL);
+            (void)inflight_take(enc, enc->pkt->pts, NULL, (enc->pkt->flags & AV_PKT_FLAG_KEY) != 0);
         }
         count++;
         av_packet_unref(enc->pkt);
@@ -230,6 +240,33 @@ static int try_open_encoder(MdEncoder *enc, const char *codec_name) {
         av_dict_set_int(&opts, "header_spacing", -1, 0); /* SPS/PPS per IDR */
         ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
     } else if (strcmp(codec_name, "h264_videotoolbox") == 0) {
+#ifdef __APPLE__
+        if (enc->config.vt_native_input) {
+            AVBufferRef *device = NULL;
+            if (av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, NULL, NULL, 0) < 0) {
+                avcodec_free_context(&ctx);
+                return -1;
+            }
+            ctx->hw_frames_ctx = av_hwframe_ctx_alloc(device);
+            av_buffer_unref(&device);
+            if (!ctx->hw_frames_ctx) {
+                avcodec_free_context(&ctx);
+                return -1;
+            }
+            AVHWFramesContext *frames = (AVHWFramesContext *)ctx->hw_frames_ctx->data;
+            frames->format = AV_PIX_FMT_VIDEOTOOLBOX;
+            frames->sw_format = AV_PIX_FMT_NV12;
+            frames->width = (int)w;
+            frames->height = (int)h;
+            /* FFmpeg's default NV12 VideoToolbox pool is video-range (420v). */
+            ctx->pix_fmt = AV_PIX_FMT_VIDEOTOOLBOX;
+            ctx->color_range = AVCOL_RANGE_MPEG;
+            if (av_hwframe_ctx_init(ctx->hw_frames_ctx) < 0) {
+                avcodec_free_context(&ctx);
+                return -1;
+            }
+        }
+#endif
         av_dict_set(&opts, "realtime", "true", 0);
         av_dict_set(&opts, "allow_sw", "0",    0);
         av_dict_set(&opts, "profile",  "high", 0);
@@ -394,28 +431,9 @@ int md_encoder_submit_tagged(MdEncoder *enc, const uint8_t *data,
     return md_encoder_submit_stamped(enc, data, stride, input_fmt, pts, tag, 0, cb, userdata);
 }
 
-int md_encoder_submit_stamped(MdEncoder *enc, const uint8_t *data,
-                              uint32_t stride, MdPixFmt input_fmt, int64_t pts,
-                              uint64_t tag, uint64_t capture_ns,
-                              MdEncodeCallback cb, void *userdata) {
-    if (!enc || !data || (!enc->ctx && !enc->openh264))
-        return -1;
-
-    if (av_frame_make_writable(enc->frame) < 0) return -1;
-    /* Convert input pixels to NV12 via libyuv */
-    uint64_t convert_start = MD_PERF_START();
-    int ret = convert_to_nv12(data, stride, input_fmt,
-                              enc->config.width,
-                              enc->config.height,
-                              enc->frame->data[0], enc->frame->linesize[0],
-                              enc->frame->data[1], enc->frame->linesize[1]);
-    MD_PERF_END(encode_convert, convert_start);
-    if (ret < 0) {
-        enc->cb = NULL;
-        enc->cb_userdata = NULL;
-        return -1;
-    }
-
+static int submit_frame(MdEncoder *enc, AVFrame *input, int64_t pts, uint64_t tag,
+                        uint64_t capture_ns, MdEncodeCallback cb, void *userdata) {
+    int ret;
     /* Set PTS. FFmpeg expects PTS in the codec's time_base; use the
      * caller's timestamp when provided, else fall back to frame count.
      * Strictly increasing, so each held frame's packet finds its tag (a
@@ -427,7 +445,7 @@ int md_encoder_submit_stamped(MdEncoder *enc, const uint8_t *data,
         (enc->openh264 && codec_pts > INT64_MAX / 1000)) return -1;
     enc->cb = cb;
     enc->cb_userdata = userdata;
-    enc->frame->pts = codec_pts;
+    input->pts = codec_pts;
     enc->frame_idx = codec_pts + 1;
 
     uint64_t submit_ns = MD_PERF_START();
@@ -441,17 +459,16 @@ int md_encoder_submit_stamped(MdEncoder *enc, const uint8_t *data,
             inflight_push(enc, codec_pts, tag, capture_ns, submit_ns);
             if (out.size) {
                 out.capture_ns = 0;
-                out.tag = inflight_take(enc, out.pts, &out.capture_ns);
+                out.tag = inflight_take(enc, out.pts, &out.capture_ns, out.is_key);
                 if (cb) cb(&out, userdata);
             }
         }
         enc->cb = NULL; enc->cb_userdata = NULL;
         return ret;
     }
-    enc->frame->pict_type = enc->force_keyframe ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+    input->pict_type = enc->force_keyframe ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     enc->force_keyframe = false;
-    AVFrame *input = enc->frame;
-    if (enc->ctx->pix_fmt == AV_PIX_FMT_VAAPI) {
+    if (input == enc->frame && enc->ctx->hw_frames_ctx) {
         av_frame_unref(enc->hw_frame);
         if (av_hwframe_get_buffer(enc->ctx->hw_frames_ctx, enc->hw_frame, 0) < 0 ||
             av_hwframe_transfer_data(enc->hw_frame, enc->frame, 0) < 0 ||
@@ -486,6 +503,69 @@ int md_encoder_submit_stamped(MdEncoder *enc, const uint8_t *data,
 
     return 0;
 }
+
+int md_encoder_submit_stamped(MdEncoder *enc, const uint8_t *data,
+                              uint32_t stride, MdPixFmt input_fmt, int64_t pts,
+                              uint64_t tag, uint64_t capture_ns,
+                              MdEncodeCallback cb, void *userdata) {
+    if (!enc || !data || (!enc->ctx && !enc->openh264))
+        return -1;
+
+    if (av_frame_make_writable(enc->frame) < 0) return -1;
+    /* Convert input pixels to NV12 via libyuv */
+    uint64_t convert_start = MD_PERF_START();
+    int ret = convert_to_nv12(data, stride, input_fmt,
+                              enc->config.width,
+                              enc->config.height,
+                              enc->frame->data[0], enc->frame->linesize[0],
+                              enc->frame->data[1], enc->frame->linesize[1]);
+    MD_PERF_END(encode_convert, convert_start);
+    if (ret < 0) {
+        enc->cb = NULL;
+        enc->cb_userdata = NULL;
+        return -1;
+    }
+
+    return submit_frame(enc, enc->frame, pts, tag, capture_ns, cb, userdata);
+}
+
+#ifdef __APPLE__
+bool md_encoder_accepts_cvpixelbuffer(const MdEncoder *enc, uint32_t width, uint32_t height) {
+    return enc && enc->ctx && enc->ctx->pix_fmt == AV_PIX_FMT_VIDEOTOOLBOX &&
+        width == enc->config.width && height == enc->config.height;
+}
+
+static void release_pixel_buffer(void *opaque, uint8_t *data) {
+    (void)data;
+    CVPixelBufferRelease(opaque);
+}
+
+int md_encoder_submit_cvpixelbuffer(MdEncoder *enc, void *pixel, uint64_t tag,
+                                   uint64_t capture_ns, MdEncodeCallback cb, void *userdata) {
+    CVPixelBufferRef pb = pixel;
+    if (!pb || CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+        !md_encoder_accepts_cvpixelbuffer(enc, CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb)))
+        return -1;
+    AVFrame *input = enc->hw_frame;
+    av_frame_unref(input);
+    input->buf[0] = av_buffer_create(pixel, 1, release_pixel_buffer, pb, AV_BUFFER_FLAG_READONLY);
+    if (!input->buf[0]) return -1;
+    CVPixelBufferRetain(pb);
+    input->hw_frames_ctx = av_buffer_ref(enc->ctx->hw_frames_ctx);
+    if (!input->hw_frames_ctx) {
+        av_frame_unref(input);
+        return -1;
+    }
+    input->format = AV_PIX_FMT_VIDEOTOOLBOX;
+    input->width = enc->ctx->width;
+    input->height = enc->ctx->height;
+    input->color_range = AVCOL_RANGE_MPEG;
+    input->data[3] = pixel;
+    int rc = submit_frame(enc, input, -1, tag, capture_ns, cb, userdata);
+    av_frame_unref(input);
+    return rc;
+}
+#endif
 
 int md_encoder_flush(MdEncoder *enc, MdEncodeCallback cb, void *userdata) {
     if (!enc) return -1;

@@ -876,6 +876,67 @@ static int test_encoder_reuse_after_client_leaves(void) {
     return 0;
 }
 
+#ifdef __APPLE__
+#include <CoreVideo/CoreVideo.h>
+
+static void native_packet(const MdEncodedPacket *pkt, void *arg) {
+    unsigned *packets = arg;
+    MD_CHECK(pkt->tag == UINT64_C(42) + *packets);
+    MD_CHECK(pkt->capture_ns == UINT64_C(100) + *packets);
+    MD_CHECK(pkt->size > 0);
+    (*packets)++;
+}
+
+static void test_native_vt(void) {
+    const char *only = getenv("MD_TEST_ENCODER");
+    if (only && strcmp(only, "h264_videotoolbox")) return;
+    MdEncoderConfig cfg = {.width = TEST_W, .height = TEST_H, .fps = 60,
+        .bitrate = 2000000, .encoder_name = "h264_videotoolbox", .vt_native_input = true};
+    MdEncoder *enc = (md_encoder_create)(&cfg);
+    if (!enc && !only) {
+        puts("native VideoToolbox test skipped: hardware encoder unavailable");
+        return;
+    }
+    MD_CHECK(enc != NULL);
+    if (!enc) return;
+    MD_CHECK(md_encoder_accepts_cvpixelbuffer(enc, TEST_W, TEST_H));
+    MD_CHECK(!md_encoder_accepts_cvpixelbuffer(enc, TEST_W / 2, TEST_H));
+    unsigned packets = 0, submitted = 0;
+    CFDictionaryRef surface = CFDictionaryCreate(NULL, NULL, NULL, 0,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    const void *keys[] = {kCVPixelBufferIOSurfacePropertiesKey};
+    const void *values[] = {surface};
+    CFDictionaryRef attrs = CFDictionaryCreate(NULL, keys, values, 1,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    for (unsigned i = 0; i < 4; i++) {
+        CVPixelBufferRef pb = NULL;
+        CVReturn rc = CVPixelBufferCreate(NULL, TEST_W, TEST_H,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs, &pb);
+        MD_CHECK(rc == kCVReturnSuccess);
+        if (rc) break;
+        rc = CVPixelBufferLockBaseAddress(pb, 0);
+        MD_CHECK(rc == kCVReturnSuccess);
+        if (rc) { CVPixelBufferRelease(pb); break; }
+        for (unsigned plane = 0; plane < 2; plane++)
+            memset(CVPixelBufferGetBaseAddressOfPlane(pb, plane), plane ? 128 : 60 + i,
+                CVPixelBufferGetBytesPerRowOfPlane(pb, plane) *
+                CVPixelBufferGetHeightOfPlane(pb, plane));
+        CVPixelBufferUnlockBaseAddress(pb, 0);
+        int result = md_encoder_submit_cvpixelbuffer(enc, pb, 42 + i, 100 + i,
+                                                    native_packet, &packets);
+        CVPixelBufferRelease(pb);
+        MD_CHECK(result == 0);
+        if (result) break;
+        submitted++;
+    }
+    MD_CHECK(md_encoder_flush(enc, native_packet, &packets) >= 0);
+    MD_CHECK(submitted == 4 && packets == submitted);
+    CFRelease(attrs);
+    CFRelease(surface);
+    md_encoder_destroy(enc);
+}
+#endif
+
 /* ── Main ────────────────────────────────────────────────────── */
 
 int main(void) {
@@ -903,6 +964,9 @@ int main(void) {
     failures += test_tags_follow_frames();
     failures += test_encoder_reuse_after_client_leaves();
 
+#ifdef __APPLE__
+    test_native_vt();
+#endif
     md_test_failures += failures;
     printf("\n%s\n", atomic_load(&md_test_failures) == 0
            ? "ALL TESTS PASSED" : "SOME TESTS FAILED");

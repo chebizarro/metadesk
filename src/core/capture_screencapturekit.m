@@ -258,38 +258,28 @@ static void sck_check_geometry(SCKState *sck, MdSCKDelegate *delegate,
     if (w != sck->want_w || h != sck->want_h)
         return;
 
-    /* Lock the pixel buffer base address for CPU access */
-    CVReturn lockResult = CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
-    if (lockResult != kCVReturnSuccess)
-        return;
-
-    size_t stride = CVPixelBufferGetBytesPerRow(imageBuffer);
-    uint8_t *base = CVPixelBufferGetBaseAddress(imageBuffer);
-    size_t dataSize = CVPixelBufferGetDataSize(imageBuffer);
-
-    /* Map CVPixelBuffer format → MdCapturePixFmt */
     OSType pixFmt = CVPixelBufferGetPixelFormatType(imageBuffer);
+    bool native = pixFmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
+        sck->ctx->config.sck_native_nv12;
     MdCapturePixFmt capFmt;
     switch (pixFmt) {
-    case kCVPixelFormatType_32BGRA:
-        capFmt = MD_PIX_CAPTURE_BGRA;
-        break;
+    case kCVPixelFormatType_32BGRA: capFmt = MD_PIX_CAPTURE_BGRA; break;
+    case kCVPixelFormatType_32RGBA: capFmt = MD_PIX_CAPTURE_RGBA; break;
     case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
-    case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
-        capFmt = MD_PIX_CAPTURE_NV12;
-        break;
-    case kCVPixelFormatType_32RGBA:
-        capFmt = MD_PIX_CAPTURE_RGBA;
-        break;
+        if (native) { capFmt = MD_PIX_CAPTURE_NV12; break; }
+        /* fall through */
     default:
-        /* sck_start requests 32BGRA; never relabel unknown bytes. */
         if (!sck->format_warned) {
             sck->format_warned = true;
             MD_LOG_W("dropping frames with unsupported pixel format 0x%08x", (unsigned)pixFmt);
         }
-        CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
         return;
     }
+    if (!native && CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly)
+        != kCVReturnSuccess) return;
+    size_t stride = native ? 0 : CVPixelBufferGetBytesPerRow(imageBuffer);
+    uint8_t *base = native ? NULL : CVPixelBufferGetBaseAddress(imageBuffer);
+    size_t dataSize = native ? 0 : CVPixelBufferGetDataSize(imageBuffer);
 
     uint64_t ts_ns = sck_frame_clock_ns(CMSampleBufferGetPresentationTimeStamp(sampleBuffer));
     if (ts_ns < sck->last_ts) ts_ns = sck->last_ts;
@@ -300,10 +290,10 @@ static void sck_check_geometry(SCKState *sck, MdSCKDelegate *delegate,
         .height       = h,
         .stride       = (uint32_t)stride,
         .format       = capFmt,
-        .buf_type     = MD_BUF_CPU,
+        .buf_type     = native ? MD_BUF_GPU : MD_BUF_CPU,
         .dmabuf_fd    = -1,
         .data         = base,
-        .gpu_handle   = NULL,
+        .gpu_handle   = native ? (void *)imageBuffer : NULL,
         .data_size    = dataSize,
         .timestamp_ns = ts_ns,
         .seq          = atomic_fetch_add_explicit(&sck->seq, 1, memory_order_relaxed),
@@ -315,13 +305,14 @@ static void sck_check_geometry(SCKState *sck, MdSCKDelegate *delegate,
         /* Consumer still holds the previous frame — drop this one
          * instead of corrupting the buffer it is reading. */
         pthread_mutex_unlock(&sck->frame_lock);
-        CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
+        if (!native) CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
         return;
     }
 
     /* If a previous frame is pending (consumer too slow), release it */
     if (sck->frame_ready && sck->held_pixel_buf) {
-        CVPixelBufferUnlockBaseAddress((CVPixelBufferRef)sck->held_pixel_buf,
+        if (sck->pending_frame.buf_type == MD_BUF_CPU)
+            CVPixelBufferUnlockBaseAddress((CVPixelBufferRef)sck->held_pixel_buf,
                                        kCVPixelBufferLock_ReadOnly);
         CFRelease(sck->held_sample_buf);
         sck->held_sample_buf = NULL;
@@ -429,7 +420,11 @@ static SCStreamConfiguration *sck_stream_config(const MdCaptureCtx *ctx,
     config.height = h;
     config.showsCursor = ctx->config.show_cursor;
     /* BGRA: most compatible with our encoder */
-    config.pixelFormat = kCVPixelFormatType_32BGRA;
+    bool native = ctx->config.sck_native_nv12 && !(w & 1u) && !(h & 1u);
+    config.pixelFormat = native ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange :
+        kCVPixelFormatType_32BGRA;
+    if (native)
+        config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_601_4;
     const uint32_t fps = ctx->config.target_fps ? ctx->config.target_fps : 60;
     config.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
     if (@available(macOS 13.0, *)) {
@@ -902,7 +897,8 @@ static void sck_release_frame(MdCaptureCtx *ctx, MdFrame *frame) {
 
     pthread_mutex_lock(&sck->frame_lock);
     if (sck->held_pixel_buf) {
-        CVPixelBufferUnlockBaseAddress((CVPixelBufferRef)sck->held_pixel_buf,
+        if (sck->pending_frame.buf_type == MD_BUF_CPU)
+            CVPixelBufferUnlockBaseAddress((CVPixelBufferRef)sck->held_pixel_buf,
                                        kCVPixelBufferLock_ReadOnly);
         sck->held_pixel_buf = NULL;
     }
@@ -956,7 +952,8 @@ static void sck_destroy(MdCaptureCtx *ctx) {
 
     /* Release any held frame */
     if (sck->held_pixel_buf) {
-        CVPixelBufferUnlockBaseAddress((CVPixelBufferRef)sck->held_pixel_buf,
+        if (sck->pending_frame.buf_type == MD_BUF_CPU)
+            CVPixelBufferUnlockBaseAddress((CVPixelBufferRef)sck->held_pixel_buf,
                                        kCVPixelBufferLock_ReadOnly);
     }
     if (sck->held_sample_buf) {

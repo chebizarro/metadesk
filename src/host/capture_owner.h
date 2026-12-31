@@ -16,7 +16,7 @@ typedef struct {
     uint64_t generation;
 } HostCaptureFrame;
 
-enum { HOST_CAPTURE_UNUSABLE_FRAME = -6, HOST_CAPTURE_REVOKED = -7 };
+enum { HOST_CAPTURE_SKIPPED = 2, HOST_CAPTURE_UNUSABLE_FRAME = -6, HOST_CAPTURE_REVOKED = -7 };
 
 /* Create and arm on the platform's startup thread. After an explicit handoff
  * (e.g. pthread_create), only the worker may use the lifecycle/view functions
@@ -42,10 +42,14 @@ void host_capture_owner_stop(HostCaptureOwner *owner);
 void host_capture_owner_destroy(HostCaptureOwner *owner);
 
 /* Acquire, copy and release the native frame before returning. On success,
- * out is a read-only view of the owner's copy until the next lifecycle call.
+ * out borrows the owner's CPU cache or retained surface until the next lifecycle call.
  * IDLE does not invalidate a healthy cached frame. */
 int host_capture_owner_acquire(HostCaptureOwner *owner, uint32_t timeout_ms,
                                HostCaptureFrame *out);
+/* The worker may defer copying a same-geometry frame when no screenshot
+ * consumer needs the latest pixels. Native frames are already copy-free. */
+int host_capture_owner_acquire_paced(HostCaptureOwner *, uint32_t timeout_ms,
+                                     bool (*skip)(void *), void *, HostCaptureFrame *);
 bool host_capture_owner_cached(HostCaptureOwner *owner, HostCaptureFrame *out);
 
 /* Thread-safe copy-out. Pass 0 for latest or a nonzero expected generation.

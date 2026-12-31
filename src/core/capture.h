@@ -123,6 +123,7 @@ typedef struct {
     uint32_t max_width, max_height;
 #ifdef __APPLE__
     const struct MdSckAudioSource *sck_audio;
+    bool sck_native_nv12; /* 420v CVPixelBuffer in gpu_handle, not CPU pixels */
 #endif
 } MdCaptureConfig;
 
