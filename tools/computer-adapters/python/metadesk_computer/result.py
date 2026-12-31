@@ -11,10 +11,11 @@ from typing import Any
 class AdapterError(ValueError):
     """Stop the current turn; earlier input may already have taken effect."""
 
-    def __init__(self, message: str, *, code=None, injection=None):
+    def __init__(self, message: str, *, code=None, injection=None, admission_invalid_args=False):
         super().__init__(message)
         self.code = code
         self.injection = injection
+        self.admission_invalid_args = admission_invalid_args
 
 
 @dataclass(frozen=True)
@@ -90,7 +91,9 @@ def parse_result(value: Any, *, expect_image: bool, coordinate_reference: bool =
     injection = metadata.get("injection")
     if value.get("isError", False) is True:
         raise AdapterError("Metadesk refused or failed the call",
-                           code=metadata.get("code"), injection=injection)
+                           code=metadata.get("code"), injection=injection,
+                           admission_invalid_args=(metadata.get("state") == "failed"
+                               and metadata.get("code") == "invalid_args" and "injection" not in metadata))
     effect = {"none": "none", "submitted": "unverified"}
     if (value.get("isError", False) is not False or metadata.get("state") != "ready"
             or "code" in metadata or "observation_code" in metadata
