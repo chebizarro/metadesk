@@ -237,6 +237,14 @@ static int Live(MDHostsWorker *worker, MdSigner *signer, NSString *directory, NS
     CHECK(Signal(@"cached-before-eose"));
     book = Await(worker, changed, ^BOOL(MDHostsBook *b) { return b.canEdit; });
     CHECK(book && Resolved(book, C, nil) && !Resolved(book, C, nil).cachedDetailsMayBeOutdated);
+    /* The fixture is still withholding tag EOSE. canEdit covers Hosts and
+     * metadata only; removal also needs favorites and tag membership, just
+     * as replacing the saved key does. */
+    MDHostReview *replacement = Resolved(book, A, Name);
+    CHECK([replacement.oldKey isEqual:B] && ![book canReplaceReview:replacement]);
+    CHECK(Signal(@"cached-before-membership-eose"));
+    book = Await(worker, changed, ^BOOL(MDHostsBook *b) { return [b canReplaceReview:replacement]; });
+    CHECK(book && [Row(book, B)[@"tags"] isEqual:@[@"Work"]]);
     CHECK(Signal(@"reject-hosts"));
     NSSet *tags = [NSSet setWithArray:Row(book, B)[@"tagIDs"]];
     CHECK([[worker editKey:B book:book label:@"" notes:@"" favorite:NO tagIDs:tags newTag:@"" remove:YES] containsString:@"pending"]);

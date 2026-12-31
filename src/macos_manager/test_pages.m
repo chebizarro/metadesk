@@ -1845,14 +1845,19 @@ static BOOL CloseJourney(Journey *j) {
 /* A bound NIP-5F client account is not the authority for the custom local
  * management socket. Edit the remembered grant shown by that host. */
 static BOOL BoundClientAccess(NSString *root) {
-    Journey *j=OpenJourney(root,@"access-client",MD_SIGNER_NIP5F,NO);
-    CHECK(!MDIdentityAdd(j.directory,MD_SIGNER_NIP5F,@KEY,@"Fixture client").length);
+    /* Seed the account before the controllers start reading it. Account
+     * snapshots take the same nonblocking lock as add/bind. */
+    NSString *directory=[root stringByAppendingPathComponent:@"access-client"];
+    CHECK([NSFileManager.defaultManager createDirectoryAtPath:directory withIntermediateDirectories:YES
+        attributes:@{NSFilePosixPermissions:@0700} error:NULL]);
+    CHECK(!MDIdentityAdd(directory,MD_SIGNER_NIP5F,@KEY,@"Fixture client").length);
     MdCredentialStore *store=JourneyStore();
-    NSDictionary *account=MDIdentityAccounts(j.directory,NULL).firstObject;
-    NSString *error=MDIdentityBind(j.directory,store,MD_ACCOUNT_CLIENT,account,@"",NO,JourneyConnect,NULL,NULL,NULL);
+    NSDictionary *account=MDIdentityAccounts(directory,NULL).firstObject;
+    NSString *error=MDIdentityBind(directory,store,MD_ACCOUNT_CLIENT,account,@"",NO,JourneyConnect,NULL,NULL,NULL);
     md_credential_store_destroy(store);
-    CHECK(!error.length && [MDIdentityAccounts(j.directory,NULL).firstObject[@"client"] boolValue]);
-    CHECK(![MDIdentityAccounts(j.directory,NULL).firstObject[@"host"] boolValue]);
+    CHECK(!error.length && [MDIdentityAccounts(directory,NULL).firstObject[@"client"] boolValue]);
+    CHECK(![MDIdentityAccounts(directory,NULL).firstObject[@"host"] boolValue]);
+    Journey *j=OpenJourney(root,@"access-client",MD_SIGNER_NIP5F,NO);
 
     [j.app showSection:@"This Computer"];
     NSTextField *custom=Field(j.local.computerView,@"Management socket");
