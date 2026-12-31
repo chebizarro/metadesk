@@ -309,6 +309,73 @@ the next changed frame and returns `unavailable` if none arrives within 1 s;
 use `--capture-max-size` for such sources. Co-host mode has no such limit.
 Treat all returned pixels as untrusted.
 
+## `metadesk_computer`
+
+Start `metadesk-host --mcp --mcp-computer` for stdio, or opt in with
+`--mcp-computer` on the HTTP host. This does not arm capture or grant any
+permissions by itself. The tool requires a screenshot-enabled build, an armed
+capture source, ready input, and the caller's `agent`, `input`, and `screenshot`
+grants. HTTP requires live NIP-98 authorization for all three; a bearer token
+or a static signer alone is insufficient. The tool does not require an
+accessibility tree. The same rules apply in `--with-stream` mode.
+
+Call `{"action":"screenshot"}` to get a PNG in one call, with no collection
+handle. The first MCP content block is JSON encoded as text; the second, when
+present, is an inline image:
+
+```json
+{
+  "content": [
+    {"type":"text","text":"{\"state\":\"ready\",\"effect\":\"none\",\"injection\":\"none\",\"screenshot_id\":\"s-example\",\"width\":1280,\"height\":720,\"scale\":{\"x\":0.5,\"y\":0.5},\"fresh\":false,\"coordinate_reference\":true}"},
+    {"type":"image","mimeType":"image/png","data":"<base64 PNG>"}
+  ]
+}
+```
+
+`max_long_edge` is 320–1568, default 1280. Each scale is the ratio of the
+returned axis to the source region; no upscaling occurs. If the source is too
+large to capture, configure `--capture-max-size`. If the PNG exceeds 5 MiB,
+request a smaller edge. Use only the latest `coordinate_reference:true`
+image's `screenshot_id` for pointer actions. The reference is private to the
+authenticated caller, expires after 30 seconds, and becomes stale on delivery
+of a replacement, source geometry change, or revocation. Coordinates are
+integer `[x,y]` pixels in the delivered image, with `[0,0]` at top left;
+`coordinate_space:"normalized_1000"` instead uses `[0,999]` per axis. `zoom`
+accepts a half-open `region:[x1,y1,x2,y2]` in full-image pixels and keeps the
+original coordinate reference (`coordinate_reference:false` on the zoom).
+
+- `mouse_move`, `left_click`, `right_click`, `middle_click`, `left_mouse_down`,
+  and `scroll` take `coordinate` plus `screenshot_id`. Clicks optionally take
+  up to four distinct `key_modifiers`. `left_click_drag` takes either
+  `start_coordinate` plus `coordinate`, or a `path` of 2–64 points. Scroll
+  accepts signed `dx` and `dy` detents (−120…120, not both zero), or
+  `scroll_direction:"up"|"down"|"left"|"right"` plus `scroll_amount:1…120`.
+- `left_mouse_up` has no coordinate. `left_mouse_down` and `hold_key` require
+  stdio, where connection teardown can release held edges. A retained button
+  also expires after 30 seconds. Do not use screenshot expiry as a release;
+  issue `left_mouse_up` when finished.
+- `type` takes nonempty UTF-8 `text` up to 1,023 bytes, subject to native input
+  support. `key` takes 1–8 HAL key names in `keys`, with optional `repeat`
+  (1–10). `hold_key` takes one `key` for `duration_ms` 1–5,000. `wait` takes
+  `duration_ms` 1–10,000.
+- `screenshot_after` defaults to `true` for input and `wait`. The host waits
+  up to 400 ms for a post-action frame and may return the last healthy frame
+  marked `fresh:false`; `fresh:true` means the image was captured after the
+  action, not that the desktop completed it. `screenshot_after:false`
+  returns only the text block.
+- `observe`, `target_id` destinations, `cursor_position`, `double_click`,
+  `triple_click`, and `image_delivery:"resource_link"` return `unavailable`
+  rather than falling back silently. `image_delivery` defaults to `inline`.
+
+An input result with `injection:"submitted"` has `effect:"unverified"`.
+`injection:"possibly_partial"` means some input may have reached the desktop
+before failure. If injection succeeded but observation failed, the error
+retains `injection:"submitted"` and includes `observation_code`. Errors use
+`isError:true` and include `code` and `message` in the first block. Admission
+errors may omit injection metadata. A transport disconnect or a timeout
+without injection metadata does not prove that no input occurred. Never
+replay input automatically; obtain a new screenshot and reassess.
+
 ## Host files
 
 When the host's capability policy configures file roots, `agent` principals

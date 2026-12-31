@@ -266,8 +266,9 @@ static int handle_tools_call(MdMcpServer *s, const MdJsonRpcId *id,
             static const char *const keys[] = {"name", "arguments", "_meta"};
             const cJSON *arguments = cJSON_GetObjectItemCaseSensitive(params, "arguments");
             if (ambiguous_strings || !md_mcp_args_exact(params, keys, 2, 3) ||
-                !md_mcp_args_exact(arguments, tool->argument_keys,
-                                   tool->required_arguments, tool->argument_count))
+                (tool->parses_arguments ? !cJSON_IsObject(arguments) :
+                 !md_mcp_args_exact(arguments, tool->argument_keys,
+                                    tool->required_arguments, tool->argument_count)))
                 outcome.code = MD_MCP_INVALID_ARGS;
             else if (id->type != MD_JSONRPC_ID_NONE) {
                 uint32_t feature = tool->select_feature ? tool->select_feature(arguments, tool->userdata)

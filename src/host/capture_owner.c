@@ -112,6 +112,19 @@ uint64_t host_capture_owner_generation(const HostCaptureOwner *owner) {
     return owner ? atomic_load(&owner->published_generation) : 0;
 }
 
+bool host_capture_owner_wait_after(HostCaptureOwner *owner, uint64_t geometry,
+    uint64_t after_ns, uint64_t deadline_ns, const atomic_bool *interrupted) {
+    bool fresh = false;
+    pthread_mutex_lock(&owner->mu);
+    while (atomic_load(&owner->published_generation) == geometry && !owner->fenced &&
+           !(interrupted && atomic_load(interrupted))) {
+        if (owner->source.frame.timestamp_ns > after_ns) { fresh = true; break; }
+        if (md_cond_timedwait_until(&owner->crop_ready, &owner->mu, deadline_ns)) break;
+    }
+    pthread_mutex_unlock(&owner->mu);
+    return fresh;
+}
+
 void host_capture_owner_fence(HostCaptureOwner *owner) {
     if (!owner) return;
     pthread_mutex_lock(&owner->mu);
@@ -338,7 +351,10 @@ static int acquire_frame(HostCaptureOwner *owner, uint32_t timeout_ms,
     bool cached = !(first && !owner->bounded && (native.width < MD_INPUT_MIN_SCREEN_DIMENSION ||
                    native.height < MD_INPUT_MIN_SCREEN_DIMENSION)) &&
         cache_frame(owner, &native, &rect, out);
-    if (cached) crop_prepared = prepare_crop(owner, &native);
+    if (cached) {
+        crop_prepared = prepare_crop(owner, &native);
+        pthread_cond_broadcast(&owner->crop_ready);
+    }
     pthread_mutex_unlock(&owner->mu);
     if (!cached) {
         invalidate(owner);
@@ -350,7 +366,7 @@ static int acquire_frame(HostCaptureOwner *owner, uint32_t timeout_ms,
         /* A timed-out waiter may have been replaced during release. */
         if (owner->crop && owner->crop->prepared) {
             owner->crop->done = true;
-            pthread_cond_signal(&owner->crop_ready);
+            pthread_cond_broadcast(&owner->crop_ready);
         }
         pthread_mutex_unlock(&owner->mu);
     }

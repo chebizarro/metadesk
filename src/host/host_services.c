@@ -91,7 +91,7 @@ bool host_services_pin_source(const HostServices *s, bool capture_allowed) {
 }
 
 #define SERVICE_PHASE(s, phase) do { \
-    HostServiceSlot *slots[] = { &(s)->screenshot, &(s)->audio, &(s)->files, &(s)->pty }; \
+    HostServiceSlot *slots[] = { &(s)->computer, &(s)->screenshot, &(s)->audio, &(s)->files, &(s)->pty }; \
     for (size_t i = 0; i < sizeof(slots) / sizeof(*slots); ++i) \
         if (slots[i]->instance && slots[i]->phase) slots[i]->phase(slots[i]->instance); \
 } while (0)

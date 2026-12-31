@@ -1,0 +1,362 @@
+#include "host_computer.h"
+#include "mcp_context_fixture.h"
+#include "mcp_tools.h"
+#include "mcp_stdio.h"
+#include "md_mcp_fixture.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
+#define COMPUTER "metadesk_computer"
+
+typedef struct { char type; int a, b; } Edge;
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    size_t n;
+    Edge edges[80];
+    bool fail_down;
+    atomic_bool fail_up;
+} Recorder;
+typedef struct {
+    Recorder recorder;
+    HostCaptureOwner *capture;
+    HostScreenshotService *screenshots;
+    HostComputer *computer;
+    MdMcpServer *server;
+    MdMcpToolCtx tools;
+    MdInput input;
+    atomic_uint live;
+} Fixture;
+
+static int record(MdInput *input, char type, int a, int b)
+{
+    Recorder *r = input->backend_data;
+    pthread_mutex_lock(&r->mu);
+    if (r->n == sizeof(r->edges) / sizeof(r->edges[0])) abort();
+    r->edges[r->n++] = (Edge){type, a, b};
+    pthread_cond_broadcast(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+    return type == 'b' && (b ? r->fail_down : atomic_load(&r->fail_up)) ? -1 : 0;
+}
+
+static int move(MdInput *i, int x, int y) { return record(i, 'm', x, y); }
+static int button(MdInput *i, int b, int down) { return record(i, 'b', b, down); }
+static int key(MdInput *i, uint32_t k, int down) { return record(i, 'k', (int)k, down); }
+static int wheel(MdInput *i, int x, int y) { return record(i, 's', x, y); }
+static uint64_t geometry(void *p) { return host_screenshot_service_generation(((Fixture *)p)->screenshots); }
+static uint32_t ready(void *p) { return geometry(p) ? MD_FEATURE_SCREENSHOT : 0; }
+static uint32_t grants(const char *key_id, uint32_t caps, void *p)
+{
+    (void)key_id;
+    return (caps & MD_CAP_INPUT) ? atomic_load(&((Fixture *)p)->live) : 0;
+}
+static void revoke_computer(void *p, MdMcpContext *context, const MdMcpCaller *owner,
+    uint32_t features, MdMcpLiveFeatures lookup, void *data)
+{
+    (void)context;
+    if (features & MD_FEATURE_SCREENSHOT) host_computer_revoke(((Fixture *)p)->computer, owner, lookup, data);
+}
+static MdMcpOutcome computer(void *p, const MdMcpCaller *caller, const MdComputerArgs *a)
+{
+    return host_computer_call(((Fixture *)p)->computer, caller, a);
+}
+
+static const MdMcpHostProviders providers = {
+    .ready = ready, .screenshot_geometry = geometry, .revoke = revoke_computer, .computer = computer,
+};
+static const MdMcpCaller stdio = {.provenance = MD_MCP_STDIO, .connection = 11,
+    .caps = MD_CAP_AGENT | MD_CAP_INPUT};
+static const MdMcpCaller live = {.provenance = MD_MCP_LIVE_NIP98,
+    .caps = MD_CAP_AGENT | MD_CAP_INPUT,
+    .pubkey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"};
+
+static void init(Fixture *f)
+{
+    memset(f, 0, sizeof(*f));
+    atomic_init(&f->live, MD_FEATURE_SCREENSHOT);
+    atomic_init(&f->recorder.fail_up, false);
+    if (pthread_mutex_init(&f->recorder.mu, NULL) || md_cond_init_monotonic(&f->recorder.cv)) abort();
+    static const MdInputBackend backend = {.mouse_move = move, .mouse_button = button, .key_event = key, .mouse_scroll = wheel};
+    f->input = (MdInput){.vtable = &backend, .ready = true, .backend_data = &f->recorder};
+    f->capture = host_capture_owner_create_bounded(&(MdCaptureConfig){.output = "near-cap-static"});
+    HostCaptureFrame first;
+    if (!f->capture || host_capture_owner_arm(f->capture, 0, &first)) abort();
+    f->screenshots = host_screenshot_service_create(f->capture);
+    f->computer = host_computer_create(f->screenshots, f->capture, &f->input, NULL);
+    MdMcpContextConfig c = {.enabled = MD_FEATURE_SCREENSHOT, .stdio = MD_FEATURE_SCREENSHOT,
+        .providers = &providers, .provider_context = f, .live_features = grants, .live_data = f};
+    f->server = md_mcp_server_create(&(MdMcpServerConfig){.contextual = &c,
+        .write_fn = context_fixture_discard});
+    if (!f->computer || !f->server) abort();
+    MD_CHECK(md_mcp_register_computer(f->server, &f->tools) == 0);
+    MD_CHECK(md_mcp_server_tool_count(f->server) == 0); /* not opted in */
+    f->tools = (MdMcpToolCtx){.host_providers = &providers, .host_provider_context = f};
+    if (md_mcp_register_computer(f->server, &f->tools)) abort();
+    md_test_mcp_handshake(f->server);
+}
+
+static void fini(Fixture *f)
+{
+    md_mcp_server_destroy(f->server);
+    host_computer_destroy(f->computer);
+    host_screenshot_service_destroy(f->screenshots);
+    host_capture_owner_destroy(f->capture);
+    pthread_cond_destroy(&f->recorder.cv);
+    pthread_mutex_destroy(&f->recorder.mu);
+}
+
+static MdMcpReply queue(Fixture *f, MdMcpCaller caller, const char *args)
+{
+    char wire[512];
+    snprintf(wire, sizeof(wire), "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"" COMPUTER "\",\"arguments\":%s}}", args);
+    MdMcpReply reply = {0};
+    if (md_mcp_server_handle_caller(f->server, wire, strlen(wire), NULL, NULL, caller, &reply) || !reply.prefix)
+        abort();
+    return reply;
+}
+
+static cJSON *finish(MdMcpReply *reply, bool delivered)
+{
+    bool guarded = false;
+    char *wire = md_mcp_reply_render(reply, &guarded);
+    cJSON *json = cJSON_Parse(wire);
+    free(wire);
+    if (guarded && delivered) md_mcp_reply_delivered(reply);
+    md_mcp_reply_clear(reply);
+    if (!json) abort();
+    return json;
+}
+
+static cJSON *call(Fixture *f, MdMcpCaller caller, const char *args)
+{
+    MdMcpReply reply = queue(f, caller, args);
+    return finish(&reply, true);
+}
+
+static void expect_code(cJSON *json, const char *code)
+{
+    cJSON *meta = context_fixture_meta(json);
+    MD_CHECK(context_meta_is(meta, "code", code));
+    MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItem(cJSON_GetObjectItem(json, "result"), "isError")));
+    cJSON_Delete(meta);
+    cJSON_Delete(json);
+}
+
+static void picture(cJSON *json, char id[64])
+{
+    cJSON *r = cJSON_GetObjectItem(json, "result");
+    cJSON *meta = context_fixture_meta(json);
+    const char *text = cJSON_GetStringValue(cJSON_GetObjectItem(meta, "screenshot_id"));
+    if (!text || strlen(text) >= 64) abort();
+    strcpy(id, text);
+    MD_CHECK(context_meta_is(meta, "state", "ready"));
+    MD_CHECK(!cJSON_GetObjectItem(meta, "handle"));
+    MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(meta, "width")) == 317);
+    MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(meta, "height")) == 320);
+    MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItem(meta, "coordinate_reference")));
+    const cJSON *scale = cJSON_GetObjectItem(meta, "scale");
+    MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(scale, "x")) == 317.0 / 1310.0);
+    const cJSON *image = cJSON_GetArrayItem(cJSON_GetObjectItem(r, "content"), 1);
+    MD_CHECK(context_meta_is(image, "type", "image") && context_meta_is(image, "mimeType", "image/png"));
+    MD_CHECK(cJSON_IsString(cJSON_GetObjectItem(image, "data")));
+    cJSON_Delete(meta);
+    cJSON_Delete(json);
+}
+
+static void expect_edge(Recorder *r, size_t index, char type, int a, int b)
+{
+    pthread_mutex_lock(&r->mu);
+    MD_CHECK(index < r->n && r->edges[index].type == type && r->edges[index].a == a && r->edges[index].b == b);
+    pthread_mutex_unlock(&r->mu);
+}
+
+static void await_edges(Recorder *r, size_t n)
+{
+    pthread_mutex_lock(&r->mu);
+    uint64_t deadline = md_monotonic_ns() + UINT64_C(3000000000);
+    while (r->n < n) if (md_cond_timedwait_until(&r->cv, &r->mu, deadline)) abort();
+    pthread_mutex_unlock(&r->mu);
+}
+
+static void test_computer(void)
+{
+    Fixture f;
+    init(&f);
+    const char *screenshot = "{\"action\":\"screenshot\",\"max_long_edge\":320}";
+    MdMcpCaller other = stdio;
+    other.connection++;
+    MdMcpCaller untrusted = stdio;
+    untrusted.provenance = MD_MCP_BEARER;
+    expect_code(call(&f, untrusted, screenshot), "denied");
+    untrusted = live;
+    untrusted.caps = MD_CAP_AGENT;
+    expect_code(call(&f, untrusted, screenshot), "denied");
+    atomic_store(&f.live, 0);
+    expect_code(call(&f, live, screenshot), "denied");
+    expect_code(call(&f, stdio, "{\"action\":\"observe\"}"), "unavailable");
+    expect_code(call(&f, stdio, "{\"action\":\"screenshot\",\"image_delivery\":\"resource_link\"}"), "unavailable");
+
+    char id[64], args[400], replaced[64];
+    MdMcpReply not_sent = queue(&f, stdio, screenshot);
+    picture(finish(&not_sent, false), id);
+    snprintf(args, sizeof(args), "{\"action\":\"left_click\",\"screenshot_id\":\"%s\",\"coordinate\":[0,0]}", id);
+    expect_code(call(&f, stdio, args), "stale_geometry");
+    picture(call(&f, stdio, screenshot), id);
+    snprintf(args, sizeof(args), "{\"action\":\"left_click\",\"screenshot_id\":\"%s\",\"coordinate\":[0,0]}", id);
+    expect_code(call(&f, other, args), "stale_geometry");
+    picture(call(&f, stdio, screenshot), replaced);
+    MD_CHECK(strcmp(id, replaced));
+    expect_code(call(&f, stdio, args), "stale_geometry");
+    MD_CHECK(f.recorder.n == 0);
+
+    snprintf(args, sizeof(args), "{\"action\":\"left_click_drag\",\"screenshot_id\":\"%s\","
+        "\"path\":[[0,0],[317,319]],\"screenshot_after\":false}", replaced);
+    expect_code(call(&f, stdio, args), "invalid_args");
+    MD_CHECK(f.recorder.n == 0);
+    snprintf(args, sizeof(args), "{\"action\":\"left_click_drag\",\"screenshot_id\":\"%s\","
+        "\"path\":[[0,0],[999,999]],\"coordinate_space\":\"normalized_1000\",\"screenshot_after\":false}", replaced);
+    cJSON *res = call(&f, stdio, args), *meta = context_fixture_meta(res);
+    MD_CHECK(context_meta_is(meta, "injection", "submitted") && context_meta_is(meta, "effect", "unverified"));
+    MD_CHECK(!cJSON_GetObjectItem(meta, "screenshot_id"));
+    cJSON_Delete(meta);
+    cJSON_Delete(res);
+    expect_edge(&f.recorder, 0, 'm', 2, 2);
+    expect_edge(&f.recorder, 1, 'b', MD_MOUSE_LEFT, 1);
+    expect_edge(&f.recorder, 2, 'm', 1307, 1317);
+    expect_edge(&f.recorder, 3, 'b', MD_MOUSE_LEFT, 0);
+    MD_CHECK(host_screenshot_service_reserve(f.screenshots) == MD_MCP_OK);
+    snprintf(args, sizeof(args), "{\"action\":\"scroll\",\"screenshot_id\":\"%s\","
+        "\"coordinate\":[0,0],\"scroll_direction\":\"down\",\"scroll_amount\":3,\"max_long_edge\":320}", replaced);
+    expect_code(call(&f, stdio, args), "busy");
+    MD_CHECK(f.recorder.n == 4);
+    host_screenshot_service_release(f.screenshots);
+    res = call(&f, stdio, args);
+    meta = context_fixture_meta(res);
+    MD_CHECK(cJSON_IsFalse(cJSON_GetObjectItem(meta, "fresh"))); /* damage-idle fallback */
+    MD_CHECK(context_meta_is(meta, "injection", "submitted"));
+    cJSON_Delete(meta);
+    picture(res, id);
+    expect_edge(&f.recorder, 4, 'm', 2, 2);
+    expect_edge(&f.recorder, 5, 's', 0, -3);
+
+    snprintf(args, sizeof(args), "{\"action\":\"left_click\",\"screenshot_id\":\"%s\",\"coordinate\":[0,0],\"screenshot_after\":false}", id);
+    f.recorder.fail_down = true;
+    res = call(&f, stdio, args);
+    meta = context_fixture_meta(res);
+    MD_CHECK(context_meta_is(meta, "injection", "possibly_partial"));
+    cJSON_Delete(meta);
+    expect_code(res, "io_error");
+    expect_edge(&f.recorder, 8, 'b', MD_MOUSE_LEFT, 0);
+    f.recorder.fail_down = false;
+
+    snprintf(args, sizeof(args), "{\"action\":\"left_mouse_down\",\"screenshot_id\":\"%s\",\"coordinate\":[0,0],\"screenshot_after\":false}", id);
+    cJSON_Delete(call(&f, stdio, args));
+    expect_edge(&f.recorder, 10, 'b', MD_MOUSE_LEFT, 1);
+    MdMcpCaller disconnect = stdio;
+    disconnect.context = md_mcp_server_context(f.server);
+    md_mcp_caller_disconnect(&disconnect);
+    await_edges(&f.recorder, 12);
+    expect_edge(&f.recorder, 11, 'b', MD_MOUSE_LEFT, 0);
+    MD_CHECK(!f.input.held_buttons[MD_MOUSE_LEFT]);
+    fini(&f);
+}
+
+static void test_key_interrupt(void)
+{
+    Fixture f;
+    init(&f);
+    MdMcpReply reply = queue(&f, stdio,
+        "{\"action\":\"hold_key\",\"key\":\"ctrl\",\"duration_ms\":5000,\"screenshot_after\":false}");
+    MD_CHECK(reply.outcome.deferred && !reply.outcome.handle[0]);
+    await_edges(&f.recorder, 1);
+    md_mcp_caller_disconnect(&reply.caller);
+    await_edges(&f.recorder, 2);
+    uint32_t ctrl = md_input_keysym_from_name("ctrl");
+    expect_edge(&f.recorder, 0, 'k', (int)ctrl, 1);
+    expect_edge(&f.recorder, 1, 'k', (int)ctrl, 0);
+    expect_code(finish(&reply, true), "cancelled");
+    MD_CHECK(!f.input.held_key_count);
+    fini(&f);
+}
+
+static void test_delivery_and_failed_release(void)
+{
+    Fixture f;
+    init(&f);
+    MdMcpReply picture_reply = queue(&f, stdio, "{\"action\":\"screenshot\",\"max_long_edge\":320}");
+    bool guarded = false;
+    char *wire = md_mcp_reply_render(&picture_reply, &guarded);
+    MD_CHECK(guarded);
+    char id[64], args[256];
+    picture(cJSON_Parse(wire), id);
+    free(wire);
+    snprintf(args, sizeof(args), "{\"action\":\"right_click\",\"screenshot_id\":\"%s\","
+        "\"coordinate\":[0,0],\"screenshot_after\":false}", id);
+    atomic_store(&f.recorder.fail_up, true);
+    /* The request naming the reference can reach dispatch before the
+     * successful transport write is acknowledged back into the host. */
+    MdMcpReply click = queue(&f, stdio, args);
+    MD_CHECK(click.outcome.deferred);
+    md_mcp_reply_delivered(&picture_reply);
+    md_mcp_reply_clear(&picture_reply);
+    expect_code(finish(&click, true), "io_error");
+    await_edges(&f.recorder, 5); /* motion, press, then three failed releases */
+    expect_edge(&f.recorder, 1, 'b', MD_MOUSE_RIGHT, 1);
+    expect_edge(&f.recorder, 4, 'b', MD_MOUSE_RIGHT, 0);
+    cJSON *res = call(&f, stdio, args);
+    cJSON *meta = context_fixture_meta(res);
+    MD_CHECK(context_meta_is(meta, "code", "unavailable") || context_meta_is(meta, "code", "busy"));
+    cJSON_Delete(meta);
+    cJSON_Delete(res);
+    MD_CHECK(!f.input.held_buttons[MD_MOUSE_RIGHT]);
+    atomic_store(&f.recorder.fail_up, false);
+    fini(&f);
+}
+
+#ifndef _WIN32
+static void *run_stdio(void *p)
+{
+    MD_CHECK(md_mcp_stdio_run(p) == 0);
+    return NULL;
+}
+
+static void test_stdio_eof_releases_key(void)
+{
+    Fixture f;
+    init(&f);
+    int in[2], out[2];
+    if (pipe(in) || pipe(out)) abort();
+    MdMcpStdio *transport = md_mcp_stdio_create(f.server, in[0], out[1]);
+    pthread_t thread;
+    if (!transport || pthread_create(&thread, NULL, run_stdio, transport)) abort();
+    const char wire[] = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"metadesk_computer\",\"arguments\":{\"action\":\"hold_key\","
+        "\"key\":\"ctrl\",\"duration_ms\":5000,\"screenshot_after\":false}}}\n";
+    if (write(in[1], wire, sizeof(wire) - 1) != sizeof(wire) - 1) abort();
+    await_edges(&f.recorder, 1);
+    close(in[1]);
+    await_edges(&f.recorder, 2);
+    expect_edge(&f.recorder, 1, 'k', (int)md_input_keysym_from_name("ctrl"), 0);
+    pthread_join(thread, NULL);
+    md_mcp_stdio_destroy(transport);
+    close(in[0]); close(out[0]); close(out[1]);
+    fini(&f);
+}
+#endif
+
+int main(void)
+{
+#ifndef _WIN32
+    test_stdio_eof_releases_key();
+#endif
+    test_delivery_and_failed_release();
+    test_computer();
+    test_key_interrupt();
+    return md_test_report();
+}

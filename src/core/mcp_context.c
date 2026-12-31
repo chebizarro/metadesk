@@ -28,6 +28,9 @@ struct MdMcpBlob {
     uint64_t screenshot_geometry;
     bool open, complete;
     MdMcpBlob *tombstone;
+    void *delivery_data;
+    void (*delivered)(void *, const MdMcpCaller *);
+    void (*destroy_delivery)(void *);
 };
 
 struct MdMcpLease {
@@ -35,7 +38,7 @@ struct MdMcpLease {
     uint64_t serial;
     char handle[33];
     int64_t deadline, expires, hard_limit, payload_expires;
-    bool running, large, retired, open, closed, reported;
+    bool running, large, retired, open, closed, reported, one_shot;
     MdMcpCode error;
     MdMcpBlob *result;
     MdMcpWork work;
@@ -65,6 +68,7 @@ static void blob_release(MdMcpBlob *blob)
 {
     if (blob && atomic_fetch_sub(&blob->refs, 1) == 1) {
         blob_release(blob->tombstone);
+        if (blob->destroy_delivery) blob->destroy_delivery(blob->delivery_data);
         cJSON_free(blob->json);
         free(blob);
     }
@@ -399,7 +403,7 @@ static void retain_result(MdMcpContext *ctx, MdMcpLease *op)
     MdMcpLease *oldest = NULL;
     for (size_t i = 0; i < TABLE_LIMIT; ++i) {
         MdMcpLease *other = &ctx->ops[i];
-        if (other == op || !other->serial || !other->expires || other->retired || other->open) continue;
+        if (other == op || !other->serial || !other->expires || other->retired || other->open || other->one_shot) continue;
         uint32_t other_feature = other->owner.required_feature;
         if (other_feature != feature && !(is_file(feature) && is_file(other_feature))) continue;
         ++retained;
@@ -457,7 +461,7 @@ static void *run_operation(void *data)
             op->expires = now + idle_budget(f);
             if (op->expires > op->hard_limit) op->expires = op->hard_limit;
         } else {
-            retain_result(ctx, op);
+            if (!op->one_shot) retain_result(ctx, op);
             if (!op->expires) op->expires = now + (is_media(f) ? MEDIA_RETAIN_MS : TERMINAL_RETAIN_MS);
         }
     }
@@ -485,17 +489,19 @@ MdMcpOutcome md_mcp_operation_begin(const MdMcpCaller *caller, unsigned duration
     return md_mcp_operation_begin_notify(caller, duration_ms, large, work, data, destroy, NULL);
 }
 
-MdMcpOutcome md_mcp_operation_begin_notify(const MdMcpCaller *caller, unsigned duration_ms,
-                                           bool large, MdMcpWork work, void *data,
+static MdMcpOutcome operation_begin(const MdMcpCaller *caller, unsigned duration_ms,
+                                           unsigned one_shot_ms, bool large, MdMcpWork work, void *data,
                                            void (*destroy)(void *), void (*interrupt)(void *))
 {
     if (!authorized(caller)) return status(NULL, NULL, MD_MCP_DENIED);
     uint32_t f = caller->required_feature;
-    if (!work || (!is_media(f) && !is_file(f) && f != MD_FEATURE_SHELL) ||
+    if (!work || (one_shot_ms && (f != MD_FEATURE_SCREENSHOT || one_shot_ms > 13000)) || (!is_media(f) && !is_file(f) && f != MD_FEATURE_SHELL) ||
         (f == MD_FEATURE_AUDIO_RECORD && (duration_ms < 100 || duration_ms > 10000)) ||
         (f != MD_FEATURE_AUDIO_RECORD && duration_ms))
         return status(NULL, NULL, MD_MCP_INVALID_ARGS);
-    large = large || is_media(f);
+    /* One-call replies already hold a large dispatch slot through transport
+     * delivery. Do not double-charge its worker or release the budget early. */
+    large = !one_shot_ms && (large || is_media(f));
     unsigned char bytes[16];
     if (RAND_bytes(bytes, sizeof(bytes)) != 1) return status(NULL, NULL, MD_MCP_UNAVAILABLE);
     char handle[33] = {0};
@@ -530,10 +536,10 @@ MdMcpOutcome md_mcp_operation_begin_notify(const MdMcpCaller *caller, unsigned d
     else if (slot && active < OP_LIMIT && principal < PRINCIPAL_LIMIT &&
              (!large || ctx->builds < BUILD_LIMIT) &&
              ctx->next < INT64_MAX) {
-        int64_t budget = is_media(f) ? 2000 + duration_ms : idle_budget(f);
+        int64_t budget = one_shot_ms ? one_shot_ms : (is_media(f) ? 2000 + duration_ms : idle_budget(f));
         *slot = (MdMcpLease){ .owner = *caller, .serial = ++ctx->next,
             .deadline = now + budget, .hard_limit = now + SERVICE_LIFETIME_MS, .running = true, .large = large,
-            .work = work, .data = data, .destroy = destroy, .interrupt = interrupt };
+            .work = work, .data = data, .destroy = destroy, .interrupt = interrupt, .one_shot = one_shot_ms != 0 };
         slot->owner.connected = NULL;
         slot->owner.transport = NULL;
         memcpy(slot->handle, handle, sizeof(handle));
@@ -554,6 +560,60 @@ MdMcpOutcome md_mcp_operation_begin_notify(const MdMcpCaller *caller, unsigned d
     return out;
 }
 
+MdMcpOutcome md_mcp_operation_begin_notify(const MdMcpCaller *caller, unsigned duration_ms,
+    bool large, MdMcpWork work, void *data, void (*destroy)(void *), void (*interrupt)(void *))
+{
+    return operation_begin(caller, duration_ms, 0, large, work, data, destroy, interrupt);
+}
+
+MdMcpOutcome md_mcp_operation_one_shot(const MdMcpCaller *caller, unsigned budget_ms,
+    MdMcpWork work, void *data, void (*destroy)(void *), void (*interrupt)(void *))
+{
+    MdMcpOutcome out = budget_ms ? operation_begin(caller, 0, budget_ms, false, work, data, destroy, interrupt)
+                                : status(NULL, NULL, MD_MCP_INVALID_ARGS);
+    if (out.code) {
+        if (destroy) destroy(data);
+        return out;
+    }
+    out.deferred = true;
+    out.handle[0] = '\0';
+    return out;
+}
+
+void md_mcp_reply_complete(MdMcpReply *reply)
+{
+    if (!reply->outcome.deferred) return;
+    const MdMcpCaller *caller = &reply->caller;
+    MdMcpContext *ctx = caller->context;
+    uint64_t serial = reply->outcome.operation;
+    MdMcpOutcome out = status(NULL, NULL, MD_MCP_CANCELLED);
+    pthread_mutex_lock(&ctx->mu);
+    for (size_t i = 0; i < TABLE_LIMIT; i++) {
+        MdMcpLease *op = &ctx->ops[i];
+        if (op->serial != serial) continue;
+        while (op->serial == serial && !op->retired && op->running && connected(caller)) {
+            int64_t remaining = op->deadline - now_ms(ctx);
+            if (remaining <= 0) break;
+            md_cond_timedwait_until(&ctx->cv, &ctx->mu, md_monotonic_ns() + (uint64_t)remaining * 1000000u);
+        }
+        if (op->serial != serial || op->retired) break;
+        if (!connected(caller) || op->running) {
+            out.code = connected(caller) ? MD_MCP_TIMEOUT : MD_MCP_CANCELLED;
+            retire(op);
+        } else {
+            out = status(op, NULL, op->error);
+            out.handle[0] = '\0';
+            if (op->result) {
+                out.blob = op->result;
+                atomic_fetch_add(&out.blob->refs, 1);
+            }
+        }
+        break;
+    }
+    pthread_mutex_unlock(&ctx->mu);
+    reply->outcome = out;
+}
+
 typedef enum { TAKE, CANCEL, PROGRESS } LookupAction;
 
 static MdMcpOutcome lookup(const MdMcpCaller *caller, const char *handle, LookupAction action)
@@ -568,7 +628,7 @@ static MdMcpOutcome lookup(const MdMcpCaller *caller, const char *handle, Lookup
     if (ctx->stopping || !connected(caller) || caller->projection != ctx->projection) out.code = MD_MCP_DENIED;
     else for (size_t i = 0; i < TABLE_LIMIT; ++i) {
         MdMcpLease *op = &ctx->ops[i];
-        if (!op->serial || op->retired || op->owner.required_feature != caller->required_feature ||
+        if (!op->serial || op->retired || op->one_shot || op->owner.required_feature != caller->required_feature ||
             !same_owner(caller, &op->owner) || strcmp(handle, op->handle)) continue;
         if (action == PROGRESS) {
             if (!op->open) break;
@@ -781,7 +841,7 @@ MdMcpBlob *md_mcp_lease_result(const MdMcpLease *lease, const char *state,
     }
     /* Only screenshot size failures carry trusted frame geometry. Other
      * errors must not publish worker metadata (paths, bytes, etc.). */
-    if (code) {
+    if (code && !lease->one_shot) {
         cJSON *geometry = NULL;
         if (code == MD_MCP_TOO_LARGE && f == MD_FEATURE_SCREENSHOT) {
             const cJSON *w = cJSON_GetObjectItemCaseSensitive(metadata, "width");
@@ -802,6 +862,7 @@ MdMcpBlob *md_mcp_lease_result(const MdMcpLease *lease, const char *state,
         metadata = geometry;
     }
     MdMcpOutcome out = status(lease, state, code);
+    if (lease->one_shot) out.handle[0] = '\0';
     MdMcpBlob *tombstone = NULL;
     if (!code && f == MD_FEATURE_SHELL && !strcmp(state, "closed")) {
         /* A closed shell may hand off its final output for 30 s. Only its
@@ -920,10 +981,11 @@ bool md_mcp_reply_can_deliver(const MdMcpReply *reply)
     return delivery_code(reply) == MD_MCP_OK;
 }
 
-char *md_mcp_reply_render(const MdMcpReply *reply, bool *guarded)
+char *md_mcp_reply_render(MdMcpReply *reply, bool *guarded)
 {
     if (guarded) *guarded = false;
     if (!reply->prefix) return NULL;
+    md_mcp_reply_complete(reply);
     MdMcpCode code = delivery_code(reply);
     char *body = NULL;
     if (!code && reply->outcome.blob)
@@ -951,11 +1013,44 @@ char *md_mcp_reply_render(const MdMcpReply *reply, bool *guarded)
     return body;
 }
 
+void md_mcp_blob_on_delivery(MdMcpBlob *blob, void *payload,
+    void (*delivered)(void *, const MdMcpCaller *), void (*destroy)(void *))
+{
+    if (!blob) { if (destroy) destroy(payload); return; }
+    blob->delivery_data = payload;
+    blob->delivered = delivered;
+    blob->destroy_delivery = destroy;
+}
+
+void md_mcp_reply_delivered(const MdMcpReply *reply)
+{
+    if (!reply || !reply->outcome.blob || !reply->outcome.blob->delivered) return;
+    MdMcpCaller caller = reply->caller;
+    caller.features = caller_authority(&caller);
+    MdMcpContext *ctx = caller.context;
+    pthread_mutex_lock(&ctx->mu);
+    if (authorized(&caller) && !ctx->stopping && !blob_fence(ctx, reply->outcome.blob)) {
+        for (size_t i = 0; i < TABLE_LIMIT; i++) {
+            MdMcpLease *op = &ctx->ops[i];
+            if (op->serial == reply->outcome.operation && !op->retired &&
+                op->result == reply->outcome.blob && !op->error) {
+                op->result->delivered(op->result->delivery_data, &caller);
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&ctx->mu);
+}
+
 void md_mcp_reply_clear(MdMcpReply *reply)
 {
     if (reply->dispatch_slot) {
         MdMcpContext *ctx = reply->caller.context;
         pthread_mutex_lock(&ctx->mu);
+        if (reply->outcome.operation) for (size_t i = 0; i < TABLE_LIMIT; i++) {
+            MdMcpLease *op = &ctx->ops[i];
+            if (op->serial == reply->outcome.operation && op->one_shot) { retire(op); break; }
+        }
         ctx->dispatch[reply->dispatch_slot - 1] = (MdMcpCaller){0};
         if (reply->large_build) --ctx->builds;
         pthread_mutex_unlock(&ctx->mu);

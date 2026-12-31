@@ -82,10 +82,11 @@ static void stop_io(MdMcpStdio *ctx)
 
 /* ── Write callback (called by MCP server to send responses) ── */
 
-static int write_frame(MdMcpStdio *ctx, const char *json, size_t len, const MdMcpReply *reply,
+static int write_frame(MdMcpStdio *ctx, const char *json, size_t len, MdMcpReply *reply,
                        bool detached)
 {
     if (!ctx || atomic_load(&ctx->shutdown) || atomic_load(&ctx->fenced)) return -1;
+    if (reply) md_mcp_reply_complete(reply);
 
     pthread_mutex_lock(&ctx->write_mu);
 
@@ -94,7 +95,8 @@ static int write_frame(MdMcpStdio *ctx, const char *json, size_t len, const MdMc
         return -1;
     }
 
-    char *body = reply ? md_mcp_reply_render(reply, NULL) : NULL;
+    bool guarded = false;
+    char *body = reply ? md_mcp_reply_render(reply, &guarded) : NULL;
     if (reply && !body) { pthread_mutex_unlock(&ctx->write_mu); return -1; }
     if (body) { json = body; len = strlen(body); }
 
@@ -106,6 +108,7 @@ static int write_frame(MdMcpStdio *ctx, const char *json, size_t len, const MdMc
     if (rc == 0)
         rc = md_fd_write_deadline(ctx->out_fd, "\n", 1, deadline,
                                   ctx->out_is_socket, &total);
+    if (!rc && guarded) md_mcp_reply_delivered(reply);
     if (rc < 0) {
         /* Do not append another JSON message to a truncated frame. */
         if (total > 0
