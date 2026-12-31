@@ -27,6 +27,7 @@
 #include <limits.h>
 #include <math.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -195,8 +196,11 @@ static bool route_pair(RouteRelay *r, Pair *p) {
         connect(r->fd[1], (struct sockaddr *)&host, sizeof(host))) return false;
     if (!tls) p->host = md_stream_server_accept(srv, 1000);
     /* The relay's buffer is the bottleneck queue, not the kernel's. */
-    int small = 16384;
+    int small = 16384, nodelay = 1;
     for (unsigned i = 0; i < 2; ++i) {
+        /* The relay already schedules writes. Do not add Nagle/ACK delay
+         * beyond the configured route shape. */
+        MD_CHECK(!setsockopt(r->fd[i], IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)));
         setsockopt(r->fd[i], SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
         fcntl(r->fd[i], F_SETFL, fcntl(r->fd[i], F_GETFL) | O_NONBLOCK);
     }
