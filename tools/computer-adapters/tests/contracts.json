@@ -1,0 +1,297 @@
+{"replies": {
+  "ok": {"content": [{"type": "text", "text": "{\"effect\":\"unverified\"}"}]},
+  "image": {"content": [{"type": "text", "text": "{\"screenshot_id\":\"next\",\"width\":800,\"height\":600,\"scale\":0.5,\"effect\":\"unverified\"}"}, {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}]},
+  "zoom": {"content": [{"type": "text", "text": "{\"screenshot_id\":\"crop\",\"width\":100,\"height\":100,\"scale\":0.5,\"effect\":\"unverified\"}"}, {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}]},
+  "refused": {"isError": true, "content": [{"type": "text", "text": "{\"error\":\"stale_screenshot\"}"}]},
+  "partial": {"structuredContent": {"effect": "partial"}, "content": []},
+  "cursor": {"content": [{"type": "text", "text": "{\"coordinate\":[30,40]}"}]},
+  "malformed": {"content": [{"type": "text", "text": "{}"}, {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}]}
+}, "cases": [
+  {
+    "name": "Claude beta emits split waits and one PNG",
+    "vendor": "anthropic",
+    "input": [
+      {"type": "tool_use", "id": "beta", "name": "computer", "input": {"action": "wait", "duration": 21.25}}
+    ],
+    "requests": [
+      {"action": "wait", "screenshot_after": false, "duration_ms": 10000},
+      {"action": "wait", "screenshot_after": false, "duration_ms": 10000},
+      {"action": "wait", "screenshot_after": true, "max_long_edge": 1280, "image_delivery": "inline", "duration_ms": 1250}
+    ],
+    "replies": ["ok", "ok", "image"],
+    "output": [{"type": "tool_result", "tool_use_id": "beta", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}}]}],
+    "observation": "next"
+  },
+  {
+    "name": "Claude toolset modifiers, repeat, zoom and cursor preserve full-image grounding",
+    "vendor": "anthropic",
+    "input": [
+      {"type": "tool_use", "id": "a", "name": "left_click", "toolset_name": "computer", "input": {"coordinate": [799, 599], "text": "ctrl+shift"}},
+      {"type": "tool_use", "id": "b", "name": "key", "toolset_name": "computer", "input": {"text": "Return", "repeat": 4}},
+      {"type": "tool_use", "id": "z", "name": "zoom", "toolset_name": "computer", "input": {"region": [700, 500, 800, 600]}},
+      {"type": "tool_use", "id": "c", "name": "cursor_position", "toolset_name": "computer", "input": {}}
+    ],
+    "requests": [
+      {"action": "left_click", "screenshot_after": false, "coordinate": [799, 599], "screenshot_id": "seen", "key_modifiers": ["lctrl", "lshift"]},
+      {"action": "key", "screenshot_after": false, "keys": ["enter"], "repeat": 4},
+      {"action": "zoom", "max_long_edge": 1280, "image_delivery": "inline", "screenshot_id": "seen", "region": [700, 500, 800, 600]},
+      {"action": "cursor_position"}
+    ],
+    "replies": ["ok", "ok", "zoom", "cursor"],
+    "output": [{"type": "tool_result", "tool_use_id": "a", "content": "OK"}, {"type": "tool_result", "tool_use_id": "b", "content": "OK"}, {"type": "tool_result", "tool_use_id": "z", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}}]}, {"type": "tool_result", "tool_use_id": "c", "content": "[30,40]"}],
+    "observation": "seen"
+  },
+  {
+    "name": "Claude refusal halts later blocks",
+    "vendor": "anthropic",
+    "input": [
+      {"type": "tool_use", "id": "a", "name": "right_click", "toolset_name": "computer", "input": {"coordinate": [0, 0]}},
+      {"type": "tool_use", "id": "b", "name": "type", "toolset_name": "computer", "input": {"text": "not sent"}}
+    ],
+    "requests": [
+      {"action": "right_click", "screenshot_after": false, "coordinate": [0, 0], "screenshot_id": "seen"}
+    ],
+    "replies": ["refused"],
+    "output": [{"type": "tool_result", "tool_use_id": "a", "content": "Metadesk refused or failed the call", "is_error": true}, {"type": "tool_result", "tool_use_id": "b", "content": "Not executed: an earlier computer action in this turn failed.", "is_error": true}],
+    "observation": null
+  },
+  {
+    "name": "Claude local gate is explicit",
+    "vendor": "anthropic",
+    "input": [
+      {"type": "tool_use", "id": "a", "name": "left_click", "toolset_name": "computer", "input": {"coordinate": [0, 0]}}
+    ],
+    "requests": [],
+    "replies": [],
+    "approve": false,
+    "prompts": 1,
+    "output": [{"type": "tool_result", "tool_use_id": "a", "content": "Human confirmation is required", "is_error": true}],
+    "observation": null
+  },
+  {
+    "name": "Claude cannot drop modified drag semantics",
+    "vendor": "anthropic",
+    "input": [
+      {"type": "tool_use", "id": "a", "name": "left_click_drag", "toolset_name": "computer", "input": {"coordinate": [10, 10], "start_coordinate": [0, 0], "text": "ctrl"}}
+    ],
+    "requests": [],
+    "replies": [],
+    "output": [{"type": "tool_result", "tool_use_id": "a", "content": "Unsupported action fields", "is_error": true}],
+    "observation": null
+  },
+  {
+    "name": "Claude screenshot never re-grounds preplanned points",
+    "vendor": "anthropic",
+    "input": [
+      {"type": "tool_use", "id": "a", "name": "screenshot", "toolset_name": "computer", "input": {}},
+      {"type": "tool_use", "id": "b", "name": "left_click", "toolset_name": "computer", "input": {"coordinate": [0, 0]}}
+    ],
+    "requests": [
+      {"action": "screenshot", "max_long_edge": 1280, "image_delivery": "inline"}
+    ],
+    "replies": ["image"],
+    "output": [{"type": "tool_result", "tool_use_id": "a", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}}]}, {"type": "tool_result", "tool_use_id": "b", "content": "Screenshot precedes a grounded action in the same batch", "is_error": true}],
+    "observation": null
+  },
+  {
+    "name": "OpenAI mixed GA batch, unchanged grounding and scroll signs",
+    "vendor": "openai",
+    "input": {"type": "computer_call", "call_id": "call_1", "status": "completed", "actions": [{"type": "move", "x": 1, "y": 2}, {"type": "scroll", "x": 3, "y": 4, "scroll_x": 200, "scroll_y": 100}, {"type": "drag", "path": [{"x": 1, "y": 2}, {"x": 3, "y": 4}, {"x": 799, "y": 599}]}, {"type": "click", "x": 5, "y": 6, "button": "wheel", "keys": ["SHIFT"]}, {"type": "wait", "duration_ms": 12001}]},
+    "requests": [
+      {"action": "mouse_move", "screenshot_after": false, "coordinate": [1, 2], "screenshot_id": "seen"},
+      {"action": "scroll", "screenshot_after": false, "coordinate": [3, 4], "screenshot_id": "seen", "dx": 2, "dy": -1},
+      {"action": "left_click_drag", "screenshot_after": false, "path": [[1, 2], [3, 4], [799, 599]], "screenshot_id": "seen"},
+      {"action": "middle_click", "screenshot_after": false, "coordinate": [5, 6], "screenshot_id": "seen", "key_modifiers": ["lshift"]},
+      {"action": "wait", "screenshot_after": false, "duration_ms": 10000},
+      {"action": "wait", "screenshot_after": true, "max_long_edge": 1280, "image_delivery": "inline", "duration_ms": 2001}
+    ],
+    "replies": ["ok", "ok", "ok", "ok", "ok", "image"],
+    "output": {"type": "computer_call_output", "call_id": "call_1", "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}},
+    "observation": "next"
+  },
+  {
+    "name": "OpenAI confirmation not granted None",
+    "vendor": "openai",
+    "input": {"type": "computer_call", "call_id": "call_1", "status": "completed", "actions": [{"type": "click", "x": 2, "y": 3, "button": "left"}], "pending_safety_checks": [{"id": "check_1", "code": "sensitive", "message": "Confirm this action"}]},
+    "requests": [],
+    "replies": [],
+    "error": "Human confirmation is required"
+  },
+  {
+    "name": "OpenAI confirmation not granted False",
+    "vendor": "openai",
+    "input": {"type": "computer_call", "call_id": "call_1", "status": "completed", "actions": [{"type": "click", "x": 2, "y": 3, "button": "left"}], "pending_safety_checks": [{"id": "check_1", "code": "sensitive", "message": "Confirm this action"}]},
+    "requests": [],
+    "replies": [],
+    "error": "Human confirmation is required",
+    "approve": false,
+    "prompts": 1
+  },
+  {
+    "name": "OpenAI confirmation not granted 1",
+    "vendor": "openai",
+    "input": {"type": "computer_call", "call_id": "call_1", "status": "completed", "actions": [{"type": "click", "x": 2, "y": 3, "button": "left"}], "pending_safety_checks": [{"id": "check_1", "code": "sensitive", "message": "Confirm this action"}]},
+    "requests": [],
+    "replies": [],
+    "error": "Human confirmation is required",
+    "approve": 1,
+    "prompts": 1
+  },
+  {
+    "name": "OpenAI carries approved safety checks only after success",
+    "vendor": "openai",
+    "input": {"type": "computer_call", "call_id": "call_1", "status": "completed", "actions": [{"type": "click", "x": 2, "y": 3, "button": "left"}], "pending_safety_checks": [{"id": "check_1", "code": "sensitive", "message": "Confirm this action"}]},
+    "requests": [
+      {"action": "left_click", "screenshot_after": true, "max_long_edge": 1280, "image_delivery": "inline", "coordinate": [2, 3], "screenshot_id": "seen"}
+    ],
+    "replies": ["image"],
+    "approve": true,
+    "prompts": 1,
+    "output": {"type": "computer_call_output", "call_id": "call_1", "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}, "acknowledged_safety_checks": [{"id": "check_1", "code": "sensitive", "message": "Confirm this action"}]},
+    "observation": "next"
+  },
+  {
+    "name": "OpenAI refuses unsupported button before sending earlier actions",
+    "vendor": "openai",
+    "input": {"type": "computer_call", "call_id": "call_1", "status": "completed", "actions": [{"type": "move", "x": 1, "y": 2}, {"type": "click", "x": 0, "y": 0, "button": "back"}]},
+    "requests": [],
+    "replies": [],
+    "error": "Unsupported mouse button"
+  },
+  {
+    "name": "OpenAI aborts partial batch and never sends later input",
+    "vendor": "openai",
+    "input": {"type": "computer_call", "call_id": "call_1", "status": "completed", "actions": [{"type": "click", "x": 1, "y": 2}, {"type": "type", "text": "hello"}, {"type": "keypress", "keys": ["ENTER"]}]},
+    "requests": [
+      {"action": "left_click", "screenshot_after": false, "coordinate": [1, 2], "screenshot_id": "seen"},
+      {"action": "type", "screenshot_after": false, "text": "hello"}
+    ],
+    "replies": ["ok", "partial"],
+    "error": "Metadesk did not confirm completion"
+  },
+  {
+    "name": "OpenAI stops on an intermediate wait refusal",
+    "vendor": "openai",
+    "input": {"type": "computer_call", "call_id": "call_1", "status": "completed", "actions": [{"type": "wait", "duration_ms": 12000}, {"type": "screenshot"}]},
+    "requests": [
+      {"action": "wait", "screenshot_after": false, "duration_ms": 10000}
+    ],
+    "replies": ["refused"],
+    "error": "Metadesk refused or failed the call"
+  },
+  {
+    "name": "OpenAI missing image grounding metadata fails closed",
+    "vendor": "openai",
+    "input": {"type": "computer_call", "call_id": "call_1", "status": "completed", "actions": [{"type": "screenshot"}]},
+    "requests": [
+      {"action": "screenshot", "max_long_edge": 1280, "image_delivery": "inline"}
+    ],
+    "replies": ["malformed"],
+    "error": "Expected an inline PNG and its screenshot metadata"
+  },
+  {
+    "name": "OpenAI does not translate an unfinished stream item",
+    "vendor": "openai",
+    "input": {"type": "computer_call", "call_id": "call_1", "status": "in_progress", "actions": [{"type": "screenshot"}]},
+    "requests": [],
+    "replies": [],
+    "error": "Expected a completed OpenAI computer_call"
+  },
+  {
+    "name": "OpenAI never re-grounds after an explicit snapshot",
+    "vendor": "openai",
+    "input": {"type": "computer_call", "call_id": "call_1", "status": "completed", "actions": [{"type": "screenshot"}, {"type": "click", "x": 12, "y": 10}]},
+    "requests": [],
+    "replies": [],
+    "error": "Screenshot precedes a grounded action in the same batch"
+  },
+  {
+    "name": "Gemini refuses by default before any input",
+    "vendor": "gemini",
+    "input": {"name": "click_at", "id": "g1", "args": {"x": 999, "y": 0, "safety_decision": {"decision": "require_confirmation", "explanation": "Confirm the action"}}},
+    "requests": [],
+    "replies": [],
+    "error": "Human confirmation is required"
+  },
+  {
+    "name": "Gemini acknowledges human consent with URL and PNG",
+    "vendor": "gemini",
+    "input": {"name": "click_at", "id": "g1", "args": {"x": 999, "y": 0, "safety_decision": {"decision": "require_confirmation", "explanation": "Confirm the action"}}},
+    "requests": [
+      {"action": "left_click", "screenshot_after": true, "max_long_edge": 1280, "image_delivery": "inline", "coordinate": [999, 0], "screenshot_id": "seen", "coordinate_space": "normalized_1000"}
+    ],
+    "replies": ["image"],
+    "approve": true,
+    "prompts": 1,
+    "output": {"functionResponse": {"name": "click_at", "id": "g1", "response": {"url": "https://example.org/form", "safety_acknowledgement": "true"}, "parts": [{"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}}]}},
+    "observation": "next"
+  },
+  {
+    "name": "Gemini blocked remains blocked even with an approver",
+    "vendor": "gemini",
+    "input": {"name": "click_at", "id": "g1", "args": {"x": 1, "y": 1, "safety_decision": {"decision": "block"}}},
+    "requests": [],
+    "replies": [],
+    "error": "Gemini blocked this action or returned an unknown safety decision",
+    "approve": true
+  },
+  {
+    "name": "Gemini rejects normalized endpoint overflow",
+    "vendor": "gemini",
+    "input": {"name": "hover_at", "id": "g1", "args": {"x": 1000, "y": 3}},
+    "requests": [],
+    "replies": [],
+    "error": "Integer outside supported range"
+  },
+  {
+    "name": "Gemini normalized drag maps both endpoints",
+    "vendor": "gemini",
+    "input": {"name": "drag_and_drop", "id": "g1", "args": {"x": 0, "y": 1, "destination_x": 999, "destination_y": 998}},
+    "requests": [
+      {"action": "left_click_drag", "screenshot_after": true, "max_long_edge": 1280, "image_delivery": "inline", "coordinate": [999, 998], "screenshot_id": "seen", "start_coordinate": [0, 1], "coordinate_space": "normalized_1000"}
+    ],
+    "replies": ["image"],
+    "output": {"functionResponse": {"name": "drag_and_drop", "id": "g1", "response": {"url": "https://example.org/form"}, "parts": [{"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}}]}},
+    "observation": "next"
+  },
+  {
+    "name": "Gemini scroll magnitude uses viewport axis",
+    "vendor": "gemini",
+    "input": {"name": "scroll_at", "id": "g1", "args": {"x": 0, "y": 999, "direction": "down", "magnitude": 500}},
+    "requests": [
+      {"action": "scroll", "screenshot_after": true, "max_long_edge": 1280, "image_delivery": "inline", "coordinate": [0, 999], "screenshot_id": "seen", "coordinate_space": "normalized_1000", "scroll_direction": "down", "scroll_amount": 3}
+    ],
+    "replies": ["image"],
+    "output": {"functionResponse": {"name": "scroll_at", "id": "g1", "response": {"url": "https://example.org/form"}, "parts": [{"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}}]}},
+    "observation": "next"
+  },
+  {
+    "name": "Gemini targeted typing with Enter captures only after final key",
+    "vendor": "gemini",
+    "input": {"name": "type_text_at", "id": "g1", "args": {"x": 0, "y": 999, "text": "hello", "clear_before_typing": false, "press_enter": true}},
+    "requests": [
+      {"action": "left_click", "screenshot_after": false, "coordinate": [0, 999], "screenshot_id": "seen", "coordinate_space": "normalized_1000"},
+      {"action": "type", "screenshot_after": false, "text": "hello"},
+      {"action": "key", "screenshot_after": true, "max_long_edge": 1280, "image_delivery": "inline", "keys": ["enter"]}
+    ],
+    "replies": ["ok", "ok", "image"],
+    "output": {"functionResponse": {"name": "type_text_at", "id": "g1", "response": {"url": "https://example.org/form"}, "parts": [{"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}}]}},
+    "observation": "next"
+  },
+  {
+    "name": "Gemini omitted clear flag never becomes append",
+    "vendor": "gemini",
+    "input": {"name": "type_text_at", "id": "g1", "args": {"x": 0, "y": 999, "text": "hello"}},
+    "requests": [],
+    "replies": [],
+    "error": "Clearing a browser field is unsupported"
+  },
+  {
+    "name": "Gemini navigation is not replaced with a shortcut",
+    "vendor": "gemini",
+    "input": {"name": "navigate", "id": "g1", "args": {"url": "https://example.org/"}},
+    "requests": [],
+    "replies": [],
+    "error": "Unsupported Gemini action"
+  }
+]}

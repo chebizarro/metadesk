@@ -1,0 +1,26 @@
+{
+  "manifest_version": "0.3",
+  "name": "metadesk-computer",
+  "version": "0.1.0",
+  "description": "Use an explicitly armed Metadesk desktop over local MCP stdio.",
+  "author": {"name": "Metadesk contributors"},
+  "license": "MIT",
+  "server": {
+    "type": "binary",
+    "entry_point": "server/metadesk-host",
+    "mcp_config": {
+      "command": "${__dirname}/server/metadesk-host",
+      "args": ["--mcp", "--local", "--mcp-computer"],
+      "platform_overrides": {
+        "win32": {"command": "${__dirname}/server/metadesk-host.exe"}
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "metadesk_computer",
+      "description": "Capture and control the selected desktop subject to host consent and input policy."
+    }
+  ],
+  "compatibility": {"platforms": ["darwin", "win32", "linux"]}
+}
