@@ -317,6 +317,7 @@ typedef struct {
     unsigned held_count;
     struct { uint64_t stamp, since; } held[6];
     uint64_t ready_stamp;
+    bool trace_video;
 } Route;
 
 static void route_build_markers(Route *r) {
@@ -572,7 +573,14 @@ static void route_present_held(Route *r, MdAudioPlayback *pb, uint64_t now) {
 
 static void route_decoded(Route *r, MdAudioPlayback *pb, uint64_t stamp, uint64_t now) {
     route_present_held(r, pb, now);
-    MdAudioVideo action = md_audio_video_schedule(md_audio_playback_clock(pb, now), stamp, 0);
+    uint64_t clock = md_audio_playback_clock(pb, now);
+    MdAudioVideo action = md_audio_video_schedule(clock, stamp, 0);
+    if (r->trace_video && stamp)
+        printf("  video at %.1f ms: capture %.1f ms ago, audio minus video %.1f ms, action %s, held %u\n",
+               (now - r->start) / 1e6, ((double)now - stamp) / 1e6,
+               clock ? ((double)clock - stamp) / 1e6 : 0,
+               action == MD_AUDIO_VIDEO_DROP ? "drop" : action == MD_AUDIO_VIDEO_HOLD ? "hold" : "show",
+               r->held_count);
     if (action == MD_AUDIO_VIDEO_DROP) { ++r->dropped; return; }
     if (action == MD_AUDIO_VIDEO_HOLD) {
         bool bounded_hold = r->encoder || r->shape->large_recovery;
@@ -737,6 +745,7 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     Route *r = &route;
     memset(r, 0, sizeof(*r));
     r->shape = shape;
+    r->trace_video = getenv("MD_ROUTE_TRACE_VIDEO") != NULL;
     r->output = output;
     route_build_markers(r);
 
@@ -1218,7 +1227,12 @@ static int test_audio_av_route(void) {
         route_run(&step, output);
         return route_report();
     }
-    if (getenv("MD_ROUTE_LARGE_IDR")) {
+    const char *large_idr_profile = getenv("MD_ROUTE_LARGE_IDR");
+    if (large_idr_profile && !strcmp(large_idr_profile, "500k")) {
+        route_run(&large_idr_500k, output);
+        return route_report();
+    }
+    if (large_idr_profile) {
         route_run(&large_idr, output);
         route_run(&large_idr_2m, output);
         route_run(&large_idr_500k, output);

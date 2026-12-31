@@ -837,9 +837,20 @@ static void *host_write_packets(void *arg) {
                     (op->feature != MD_WIRE_FILES_READ || !host_download_narrow(ctx));
             }
         }
-        /* Charge forced narrow file turns to the same media budget. The
-         * file deadline still guarantees turns; video absorbs the cost. */
-        uint32_t pacing_rate = file_data && narrow_download ? host_video_rate(ctx) : video_rate;
+        /* At the smallest live A/V ceiling, account for actual shared wire
+         * traffic instead of making video pay the encoder's fixed audio and
+         * clock reserve even while a single large IDR is draining. Keep the
+         * conservative encoder ceiling and any lower congestion-controller
+         * target. Only video waits on this clock; audio/control still win. */
+        bool wire_paced = false;
+#ifdef MD_HAVE_HOST_AUDIO
+        if (paced && ctx->audio_live.op && ctx->quality.bitrate && ctx->quality.bitrate <= 500000 &&
+            host_video_rate(ctx) == host_video_ceiling(ctx)) wire_paced = true;
+#endif
+        /* The forced file deadline still guarantees turns; video absorbs
+         * their cost on the shared path. */
+        uint32_t pacing_rate = wire_paced ? ctx->quality.bitrate :
+            file_data && narrow_download ? host_video_rate(ctx) : video_rate;
         pthread_mutex_unlock(&ctx->client_mu);
         uint32_t backlog_chunk = video_budget < chunk_max ? video_budget : chunk_max;
         if ((video_budget || bulk) && (bulk != socket_bulk ||
@@ -884,6 +895,13 @@ static void *host_write_packets(void *arg) {
             /* Do not count the write's own blocking time twice. Bound idle
              * credit while pacing so video cannot pile up ahead of audio. */
             uint64_t bytes = fragment_bytes ? fragment_bytes + fragments * MD_VIDEO_CHUNK_PREFIX : pkt.len;
+            if (wire_paced) {
+                unsigned packets = fragments ? fragments : 1;
+                bytes += (packets + (stamp_len != 0)) * MD_PACKET_HEADER_SIZE + stamp_len;
+                /* TLS 1.3 record header, inner type and AEAD tag. A clock
+                 * packet and its small unfragmented frame share a record. */
+                if (md_stream_is_tls(client)) bytes += 22u * (packets + (stamp_len && fragments));
+            }
             /* A keyframe on a measured low-RTT path can use one extra
              * 20 ms of accrued idle credit. Never raise the sustained rate
              * or the per-turn fragment budget. */
