@@ -140,17 +140,39 @@ static bool send_json(int fd, const cJSON *json) {
     }
     free(text); return pos == len;
 }
-/* One bounded JSON line per connection; subscriptions are server-output only.
- * Byte reads prevent consuming part of the next frame. Max 8 private peers. */
-static cJSON *read_json(int fd, size_t limit) {
-    char buf[MD_MANAGEMENT_REPLY_MAX + 1]; size_t len = 0;
+typedef struct {
+    char bytes[4096];
+    size_t pos, end;
+} JsonReadBuffer;
+
+/* The limit includes the newline. Preserve any bytes from the next frame. */
+static cJSON *read_json(int fd, JsonReadBuffer *input, size_t limit) {
+    char line[MD_MANAGEMENT_REPLY_MAX];
+    size_t len = 0;
     int64_t deadline = md_now_ms() + 5000;
-    while (len < limit && ready(fd, POLLIN, deadline)) {
-        char c; ssize_t n = recv(fd, &c, 1, 0);
-        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-        if (n != 1 || !c) return NULL;
-        if (c == '\n') { buf[len] = 0; return cJSON_ParseWithOpts(buf, NULL, true); }
-        buf[len++] = c;
+    while (len < limit) {
+        if (input->pos == input->end) {
+            if (!ready(fd, POLLIN, deadline)) return NULL;
+            ssize_t n = recv(fd, input->bytes, sizeof(input->bytes), 0);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (n <= 0) return NULL;
+            input->pos = 0;
+            input->end = (size_t)n;
+        }
+        const char *start = input->bytes + input->pos;
+        size_t count = input->end - input->pos;
+        if (count > limit - len) count = limit - len;
+        const char *newline = memchr(start, '\n', count);
+        if (newline) count = (size_t)(newline - start);
+        if (memchr(start, '\0', count)) return NULL;
+        memcpy(line + len, start, count);
+        len += count;
+        input->pos += count;
+        if (newline) {
+            ++input->pos;
+            line[len] = '\0';
+            return cJSON_ParseWithOpts(line, NULL, true);
+        }
     }
     return NULL;
 }
@@ -594,7 +616,8 @@ static uint64_t discovery_revision(const cJSON *reply) {
 #ifndef _WIN32
 static void *serve_peer(void *data) {
     Peer *p = data; MdManagementIpc *s = p->server;
-    cJSON *j = read_json(p->fd, REQUEST_MAX_BYTES);
+    JsonReadBuffer input = {0};
+    cJSON *j = read_json(p->fd, &input, REQUEST_MAX_BYTES);
     const char *error = j ? dispatch(s,j) : "invalid";
     bool subscribe = wants_subscription(j,error);
     int wake[2] = {-1,-1}; bool watched = false;
@@ -626,6 +649,7 @@ static void *serve_peer(void *data) {
         sent_revision = revision;
         if (!sent) { end_reason = "snapshot send failed or timed out"; break; }
         if (!subscribe) break;
+        if (input.pos != input.end) { end_reason = "unexpected subscriber input"; break; }
         MdHostAccessSnapshot v;
         md_host_access_snapshot(s->access,(int64_t)time(NULL),&v);
         if (v.revision != sent_revision) { reply=management_snapshot(s,NULL); continue; }
@@ -828,7 +852,8 @@ int md_management_connect(const char *path) {
 cJSON *md_management_call(const char *path, const cJSON *j) {
     int fd = md_management_connect(path);
     if (fd < 0) return NULL;
-    cJSON *reply = send_json(fd,j) ? read_json(fd, MD_MANAGEMENT_REPLY_MAX) : NULL;
+    JsonReadBuffer input = {0};
+    cJSON *reply = send_json(fd,j) ? read_json(fd, &input, MD_MANAGEMENT_REPLY_MAX) : NULL;
     close(fd); return reply;
 }
 #else
@@ -1063,6 +1088,7 @@ struct MdManagementSubscription {
     HANDLE pipe, io;
 #else
     int fd;
+    JsonReadBuffer input;
 #endif
     bool terminal;
 };
@@ -1105,10 +1131,15 @@ cJSON *md_management_subscription_next(MdManagementSubscription *sub) {
     if (pipe_read_line(sub->pipe,sub->io,NULL,line,sizeof(line),true))
         reply = cJSON_ParseWithOpts(line,NULL,true);
 #else
-    struct pollfd p = {.fd=sub->fd,.events=POLLIN};
-    int rc;
-    do { rc = poll(&p,1,-1); } while (rc < 0 && errno == EINTR);
-    if (rc > 0 && (p.revents & POLLIN)) reply = read_json(sub->fd,MD_MANAGEMENT_REPLY_MAX);
+    if (sub->input.pos != sub->input.end) {
+        reply = read_json(sub->fd, &sub->input, MD_MANAGEMENT_REPLY_MAX);
+    } else {
+        struct pollfd p = {.fd=sub->fd,.events=POLLIN};
+        int rc;
+        do { rc = poll(&p,1,-1); } while (rc < 0 && errno == EINTR);
+        if (rc > 0 && (p.revents & POLLIN))
+            reply = read_json(sub->fd, &sub->input, MD_MANAGEMENT_REPLY_MAX);
+    }
 #endif
     sub->terminal = !reply;
     return reply;
