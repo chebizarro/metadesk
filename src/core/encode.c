@@ -5,7 +5,7 @@
 #include "encode_openh264.h"
 #include <libavutil/hwcontext.h>
 #ifdef __APPLE__
-#include <CoreVideo/CoreVideo.h>
+#include "encode_videotoolbox.h"
 #endif
 
 #include <libavcodec/avcodec.h>
@@ -30,6 +30,9 @@ struct MdEncoder {
     MdEncoderConfig      config;
     char                *openh264_path, *encoder_name; /* owned config strings */
     MdOpenH264          *openh264;
+#ifdef __APPLE__
+    MdVideoToolbox      *vt;
+#endif
     AVFrame             *hw_frame;
     const AVCodec       *codec;
     AVCodecContext       *ctx;
@@ -245,33 +248,6 @@ static int try_open_encoder(MdEncoder *enc, const char *codec_name) {
         av_dict_set_int(&opts, "header_spacing", -1, 0); /* SPS/PPS per IDR */
         ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
     } else if (strcmp(codec_name, "h264_videotoolbox") == 0) {
-#ifdef __APPLE__
-        if (enc->config.vt_native_input) {
-            AVBufferRef *device = NULL;
-            if (av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, NULL, NULL, 0) < 0) {
-                avcodec_free_context(&ctx);
-                return -1;
-            }
-            ctx->hw_frames_ctx = av_hwframe_ctx_alloc(device);
-            av_buffer_unref(&device);
-            if (!ctx->hw_frames_ctx) {
-                avcodec_free_context(&ctx);
-                return -1;
-            }
-            AVHWFramesContext *frames = (AVHWFramesContext *)ctx->hw_frames_ctx->data;
-            frames->format = AV_PIX_FMT_VIDEOTOOLBOX;
-            frames->sw_format = AV_PIX_FMT_NV12;
-            frames->width = (int)w;
-            frames->height = (int)h;
-            /* FFmpeg's default NV12 VideoToolbox pool is video-range (420v). */
-            ctx->pix_fmt = AV_PIX_FMT_VIDEOTOOLBOX;
-            ctx->color_range = AVCOL_RANGE_MPEG;
-            if (av_hwframe_ctx_init(ctx->hw_frames_ctx) < 0) {
-                avcodec_free_context(&ctx);
-                return -1;
-            }
-        }
-#endif
         av_dict_set(&opts, "realtime", "true", 0);
         av_dict_set(&opts, "allow_sw", "0",    0);
         av_dict_set(&opts, "profile",  "high", 0);
@@ -353,6 +329,18 @@ static bool attempt_encoder(void *userdata, const char *name) {
         enc->openh264 = md_openh264_create(&enc->config);
         return enc->openh264 != NULL;
     }
+#ifdef __APPLE__
+    if (enc->config.vt_native_input && strcmp(name, "h264_videotoolbox") == 0) {
+        int fps = enc->config.fps ? (int)enc->config.fps : MD_ENCODER_DEFAULT_FPS;
+        enc->vt = md_vt_create((int)enc->config.width, (int)enc->config.height,
+                               fps, (int)md_encoder_get_bitrate(enc));
+        if (enc->vt) {
+            enc->is_hw = true;
+            return true;
+        }
+        MD_LOG_W("native VideoToolbox unavailable; using CPU input");
+    }
+#endif
     if (try_open_encoder(enc, name) < 0) return false;
     /* MF may be the OS software MFT; don't label it as GPU hardware. */
     enc->is_hw = strcmp(name, "libx264") != 0 && strcmp(name, "h264_mf") != 0;
@@ -509,11 +497,34 @@ static int submit_frame(MdEncoder *enc, AVFrame *input, int64_t pts, uint64_t ta
     return 0;
 }
 
+#ifdef __APPLE__
+static int submit_vt(MdEncoder *enc, CVPixelBufferRef pb, int64_t pts, uint64_t tag,
+                     uint64_t capture_ns, MdEncodeCallback cb, void *userdata) {
+    if (pts < enc->frame_idx) pts = enc->frame_idx;
+    if (pts == INT64_MAX) return -1;
+    uint64_t submit_ns = MD_PERF_START();
+    enc->frame_idx = pts + 1;
+    int rc = md_vt_encode(enc->vt, pb, enc->frame, pts, enc->force_keyframe, enc->pkt);
+    if (rc == 0 && enc->pkt->size) {
+        enc->force_keyframe = false;
+        MdEncodedPacket out = {
+            .data = enc->pkt->data, .size = (size_t)enc->pkt->size,
+            .pts = pts, .dts = pts, .is_key = (enc->pkt->flags & AV_PKT_FLAG_KEY) != 0,
+        };
+        inflight_push(enc, pts, tag, capture_ns, submit_ns);
+        out.tag = inflight_take(enc, pts, &out.capture_ns, out.is_key);
+        if (cb) cb(&out, userdata);
+        av_packet_unref(enc->pkt);
+    }
+    return rc;
+}
+#endif
+
 int md_encoder_submit_stamped(MdEncoder *enc, const uint8_t *data,
                               uint32_t stride, MdPixFmt input_fmt, int64_t pts,
                               uint64_t tag, uint64_t capture_ns,
                               MdEncodeCallback cb, void *userdata) {
-    if (!enc || !data || (!enc->ctx && !enc->openh264))
+    if (!enc || !data || !enc->frame)
         return -1;
 
     if (av_frame_make_writable(enc->frame) < 0) return -1;
@@ -531,18 +542,16 @@ int md_encoder_submit_stamped(MdEncoder *enc, const uint8_t *data,
         return -1;
     }
 
+#ifdef __APPLE__
+    if (enc->vt) return submit_vt(enc, NULL, pts, tag, capture_ns, cb, userdata);
+#endif
     return submit_frame(enc, enc->frame, pts, tag, capture_ns, cb, userdata);
 }
 
 #ifdef __APPLE__
 bool md_encoder_accepts_cvpixelbuffer(const MdEncoder *enc, uint32_t width, uint32_t height) {
-    return enc && enc->ctx && enc->ctx->pix_fmt == AV_PIX_FMT_VIDEOTOOLBOX &&
+    return enc && enc->vt &&
         width == enc->config.width && height == enc->config.height;
-}
-
-static void release_pixel_buffer(void *opaque, uint8_t *data) {
-    (void)data;
-    CVPixelBufferRelease(opaque);
 }
 
 int md_encoder_submit_cvpixelbuffer(MdEncoder *enc, void *pixel, uint64_t tag,
@@ -551,29 +560,15 @@ int md_encoder_submit_cvpixelbuffer(MdEncoder *enc, void *pixel, uint64_t tag,
     if (!pb || CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
         !md_encoder_accepts_cvpixelbuffer(enc, CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb)))
         return -1;
-    AVFrame *input = enc->hw_frame;
-    av_frame_unref(input);
-    input->buf[0] = av_buffer_create(pixel, 1, release_pixel_buffer, pb, AV_BUFFER_FLAG_READONLY);
-    if (!input->buf[0]) return -1;
-    CVPixelBufferRetain(pb);
-    input->hw_frames_ctx = av_buffer_ref(enc->ctx->hw_frames_ctx);
-    if (!input->hw_frames_ctx) {
-        av_frame_unref(input);
-        return -1;
-    }
-    input->format = AV_PIX_FMT_VIDEOTOOLBOX;
-    input->width = enc->ctx->width;
-    input->height = enc->ctx->height;
-    input->color_range = AVCOL_RANGE_MPEG;
-    input->data[3] = pixel;
-    int rc = submit_frame(enc, input, -1, tag, capture_ns, cb, userdata);
-    av_frame_unref(input);
-    return rc;
+    return submit_vt(enc, pb, -1, tag, capture_ns, cb, userdata);
 }
 #endif
 
 int md_encoder_flush(MdEncoder *enc, MdEncodeCallback cb, void *userdata) {
     if (!enc) return -1;
+#ifdef __APPLE__
+    if (enc->vt) return 0; /* Each submission completes its own frame. */
+#endif
     if (enc->openh264) return 0; /* EncodeFrame has no delayed output. */
     if (!enc->ctx) return -1;
 
@@ -658,6 +653,13 @@ static uint32_t clamp_bitrate(uint32_t br) {
 int md_encoder_set_bitrate(MdEncoder *enc, uint32_t new_bitrate) {
     if (!enc) return -1;
     uint32_t br = clamp_bitrate(new_bitrate);
+#ifdef __APPLE__
+    if (enc->vt) {
+        if (md_vt_bitrate(enc->vt, (int)br) < 0) return -1;
+        enc->config.bitrate = br;
+        return 0;
+    }
+#endif
     if (enc->openh264) {
         if (md_openh264_bitrate(enc->openh264, br) < 0) return -1;
         enc->config.bitrate = br;
@@ -704,6 +706,9 @@ uint32_t md_encoder_get_bitrate(const MdEncoder *enc) {
 }
 
 const char *md_encoder_get_name(const MdEncoder *enc) {
+#ifdef __APPLE__
+    if (enc && enc->vt) return "h264_videotoolbox";
+#endif
     return enc && enc->openh264 ? "openh264" : enc && enc->codec ? enc->codec->name : NULL;
 }
 
@@ -729,6 +734,9 @@ void md_encoder_destroy(MdEncoder *enc) {
     if (enc->ctx)
         avcodec_free_context(&enc->ctx);
 
+#ifdef __APPLE__
+    md_vt_destroy(enc->vt);
+#endif
     md_openh264_destroy(enc->openh264);
     av_frame_free(&enc->hw_frame);
     free(enc->openh264_path);

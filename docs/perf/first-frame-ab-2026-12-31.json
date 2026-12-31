@@ -1,0 +1,380 @@
+{
+  "before": "128a429 plus setup instrumentation",
+  "after": "7946b23, before adding the already-connected relay snapshot marker",
+  "case": "720p-motion",
+  "platform": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+  "runs": [
+    {
+      "arm": "before",
+      "run": 1,
+      "uptime_before": "0:33  up 12 days, 14:23, 19 users, load averages: 9.22 10.20 11.22",
+      "uptime_after": "0:33  up 12 days, 14:23, 19 users, load averages: 9.27 10.15 11.18",
+      "load_before": [
+        9.2177734375,
+        10.19970703125,
+        11.2177734375
+      ],
+      "load_after": [
+        9.26611328125,
+        10.15234375,
+        11.1767578125
+      ],
+      "first_frame_ns": 1305293000,
+      "wire_fps": 52.2,
+      "rtt_max_ms": 3,
+      "terminal_echo_p95_ms": 9.7,
+      "timeline_ns_relative_to_viewer_entry": {
+        "host": {
+          "accept_ok": 968059000,
+          "accept_prepare": 814630000,
+          "accept_publish": 967549000,
+          "capture_ready": -229375000,
+          "capture_start": -229882000,
+          "encoder_ready": 814476000,
+          "encoder_start": 643054000,
+          "eose": -92250000,
+          "first_idr": 1278198000,
+          "host_decrypt": 429400000,
+          "host_policy": 642105000,
+          "host_receive": 236535000,
+          "host_tcp_tls_ready": 1149255000,
+          "pending_ok": 642095000,
+          "pending_start": 429462000,
+          "process_start": -282871000,
+          "req_registered": -183961000,
+          "session_bind": 1210148000,
+          "signer_pubkey": -187752000
+        },
+        "viewer": {
+          "eose": 37727000,
+          "first_decode": 1300394000,
+          "first_packet": 1298051000,
+          "first_present": 1305296000,
+          "process_start": 0,
+          "relay_connect": 37039000,
+          "req_registered": 34241000,
+          "request_ok": 236413000,
+          "request_prepare": 85189000,
+          "request_publish": 235980000,
+          "sdl_ready": 85162000,
+          "sdl_start": 38296000,
+          "session_bind": 1210237000,
+          "signer_pubkey": 34172000,
+          "tcp_connected": 1148089000,
+          "tcp_start": 1147937000,
+          "tls_ready": 1149140000,
+          "viewer_accept_receive": 1147894000
+        }
+      }
+    },
+    {
+      "arm": "after",
+      "run": 1,
+      "uptime_before": "0:33  up 12 days, 14:23, 19 users, load averages: 8.92 10.07 11.14",
+      "uptime_after": "0:34  up 12 days, 14:23, 19 users, load averages: 8.98 10.00 11.09",
+      "load_before": [
+        8.92431640625,
+        10.06640625,
+        11.14013671875
+      ],
+      "load_after": [
+        8.97607421875,
+        9.998046875,
+        11.08935546875
+      ],
+      "first_frame_ns": 993605000,
+      "wire_fps": 51.72,
+      "rtt_max_ms": 2,
+      "terminal_echo_p95_ms": 7.5,
+      "timeline_ns_relative_to_viewer_entry": {
+        "host": {
+          "accept_ok": 647672000,
+          "accept_prepare": 437043000,
+          "accept_publish": 647073000,
+          "capture_ready": -169297000,
+          "capture_start": -169861000,
+          "encoder_ready": 171837000,
+          "encoder_start": -34809000,
+          "eose": -36012000,
+          "first_idr": 968294000,
+          "host_decrypt": 431588000,
+          "host_policy": 431659000,
+          "host_receive": 243781000,
+          "host_tcp_tls_ready": 835740000,
+          "process_start": -223725000,
+          "req_registered": -127659000,
+          "session_bind": 897941000,
+          "signer_pubkey": -131792000
+        },
+        "viewer": {
+          "eose": 37970000,
+          "first_decode": 989073000,
+          "first_packet": 986191000,
+          "first_present": 993608000,
+          "process_start": 0,
+          "relay_connect": 37439000,
+          "req_registered": 34362000,
+          "request_ok": 243628000,
+          "request_prepare": 83658000,
+          "request_publish": 243172000,
+          "sdl_ready": 83629000,
+          "sdl_start": 38496000,
+          "session_bind": 898005000,
+          "signer_pubkey": 34282000,
+          "tcp_connected": 834560000,
+          "tcp_start": 834374000,
+          "tls_ready": 835653000,
+          "viewer_accept_receive": 834334000
+        }
+      }
+    },
+    {
+      "arm": "before",
+      "run": 2,
+      "uptime_before": "0:34  up 12 days, 14:23, 19 users, load averages: 8.98 10.00 11.09",
+      "uptime_after": "0:34  up 12 days, 14:24, 19 users, load averages: 10.35 10.26 11.16",
+      "load_before": [
+        8.97607421875,
+        9.998046875,
+        11.08935546875
+      ],
+      "load_after": [
+        10.345703125,
+        10.25732421875,
+        11.16259765625
+      ],
+      "first_frame_ns": 1423232000,
+      "wire_fps": 51.83,
+      "rtt_max_ms": 8,
+      "terminal_echo_p95_ms": 11.4,
+      "timeline_ns_relative_to_viewer_entry": {
+        "host": {
+          "accept_ok": 1066461000,
+          "accept_prepare": 885857000,
+          "accept_publish": 1065568000,
+          "capture_ready": -175809000,
+          "capture_start": -176430000,
+          "encoder_ready": 885697000,
+          "encoder_start": 668404000,
+          "eose": -36999000,
+          "first_idr": 1396240000,
+          "host_decrypt": 443078000,
+          "host_policy": 667486000,
+          "host_receive": 243578000,
+          "host_tcp_tls_ready": 1264016000,
+          "pending_ok": 667480000,
+          "pending_start": 443147000,
+          "process_start": -233322000,
+          "req_registered": -128683000,
+          "session_bind": 1328320000,
+          "signer_pubkey": -132017000
+        },
+        "viewer": {
+          "eose": 40652000,
+          "first_decode": 1418543000,
+          "first_packet": 1416069000,
+          "first_present": 1423238000,
+          "process_start": 0,
+          "relay_connect": 40170000,
+          "req_registered": 36944000,
+          "request_ok": 243409000,
+          "request_prepare": 87137000,
+          "request_publish": 242943000,
+          "sdl_ready": 87089000,
+          "sdl_start": 41301000,
+          "session_bind": 1328373000,
+          "signer_pubkey": 36877000,
+          "tcp_connected": 1262567000,
+          "tcp_start": 1262452000,
+          "tls_ready": 1263932000,
+          "viewer_accept_receive": 1262410000
+        }
+      }
+    },
+    {
+      "arm": "after",
+      "run": 2,
+      "uptime_before": "0:34  up 12 days, 14:24, 19 users, load averages: 10.35 10.26 11.16",
+      "uptime_after": "0:34  up 12 days, 14:24, 19 users, load averages: 9.42 10.06 11.07",
+      "load_before": [
+        10.345703125,
+        10.25732421875,
+        11.16259765625
+      ],
+      "load_after": [
+        9.416015625,
+        10.05908203125,
+        11.07080078125
+      ],
+      "first_frame_ns": 999780000,
+      "wire_fps": 52.17,
+      "rtt_max_ms": 1,
+      "terminal_echo_p95_ms": 8.2,
+      "timeline_ns_relative_to_viewer_entry": {
+        "host": {
+          "accept_ok": 645480000,
+          "accept_prepare": 441868000,
+          "accept_publish": 644971000,
+          "capture_ready": -178905000,
+          "capture_start": -179409000,
+          "encoder_ready": 145583000,
+          "encoder_start": -34479000,
+          "eose": -35939000,
+          "first_idr": 973352000,
+          "host_decrypt": 427679000,
+          "host_policy": 427728000,
+          "host_receive": 246773000,
+          "host_tcp_tls_ready": 839494000,
+          "process_start": -232451000,
+          "req_registered": -130034000,
+          "session_bind": 901018000,
+          "signer_pubkey": -133050000
+        },
+        "viewer": {
+          "eose": 42939000,
+          "first_decode": 995543000,
+          "first_packet": 992222000,
+          "first_present": 999783000,
+          "process_start": 0,
+          "relay_connect": 42294000,
+          "req_registered": 38211000,
+          "request_ok": 246641000,
+          "request_prepare": 89859000,
+          "request_publish": 246227000,
+          "sdl_ready": 89832000,
+          "sdl_start": 43449000,
+          "session_bind": 901099000,
+          "signer_pubkey": 38137000,
+          "tcp_connected": 838263000,
+          "tcp_start": 838126000,
+          "tls_ready": 839405000,
+          "viewer_accept_receive": 838077000
+        }
+      }
+    },
+    {
+      "arm": "before",
+      "run": 3,
+      "uptime_before": "0:34  up 12 days, 14:24, 19 users, load averages: 9.42 10.06 11.07",
+      "uptime_after": "0:35  up 12 days, 14:24, 19 users, load averages: 9.30 10.01 11.03",
+      "load_before": [
+        9.416015625,
+        10.05908203125,
+        11.07080078125
+      ],
+      "load_after": [
+        9.302734375,
+        10.00537109375,
+        11.0341796875
+      ],
+      "first_frame_ns": 1315931000,
+      "wire_fps": 52.01,
+      "rtt_max_ms": 4,
+      "terminal_echo_p95_ms": 16.7,
+      "timeline_ns_relative_to_viewer_entry": {
+        "host": {
+          "accept_ok": 969903000,
+          "accept_prepare": 813638000,
+          "accept_publish": 969364000,
+          "capture_ready": -169016000,
+          "capture_start": -169526000,
+          "encoder_ready": 813517000,
+          "encoder_start": 638802000,
+          "eose": -35576000,
+          "first_idr": 1290515000,
+          "host_decrypt": 422929000,
+          "host_policy": 637905000,
+          "host_receive": 238974000,
+          "host_tcp_tls_ready": 1154213000,
+          "pending_ok": 637898000,
+          "pending_start": 423000000,
+          "process_start": -234790000,
+          "req_registered": -129525000,
+          "session_bind": 1215765000,
+          "signer_pubkey": -132443000
+        },
+        "viewer": {
+          "eose": 37766000,
+          "first_decode": 1311928000,
+          "first_packet": 1309091000,
+          "first_present": 1315935000,
+          "process_start": 0,
+          "relay_connect": 37096000,
+          "req_registered": 34166000,
+          "request_ok": 238834000,
+          "request_prepare": 81676000,
+          "request_publish": 238363000,
+          "sdl_ready": 81650000,
+          "sdl_start": 38266000,
+          "session_bind": 1215851000,
+          "signer_pubkey": 34088000,
+          "tcp_connected": 1153034000,
+          "tcp_start": 1152820000,
+          "tls_ready": 1154106000,
+          "viewer_accept_receive": 1152773000
+        }
+      }
+    },
+    {
+      "arm": "after",
+      "run": 3,
+      "uptime_before": "0:35  up 12 days, 14:24, 19 users, load averages: 9.30 10.01 11.03",
+      "uptime_after": "0:35  up 12 days, 14:24, 19 users, load averages: 8.52 9.78 10.93",
+      "load_before": [
+        9.302734375,
+        10.00537109375,
+        11.0341796875
+      ],
+      "load_after": [
+        8.52490234375,
+        9.7783203125,
+        10.927734375
+      ],
+      "first_frame_ns": 960155000,
+      "wire_fps": 51.69,
+      "rtt_max_ms": 6,
+      "terminal_echo_p95_ms": 8.2,
+      "timeline_ns_relative_to_viewer_entry": {
+        "host": {
+          "accept_ok": 626363000,
+          "accept_prepare": 424439000,
+          "accept_publish": 625848000,
+          "capture_ready": -162015000,
+          "capture_start": -162553000,
+          "encoder_ready": 129862000,
+          "encoder_start": -35120000,
+          "eose": -36204000,
+          "first_idr": 934927000,
+          "host_decrypt": 414227000,
+          "host_policy": 414283000,
+          "host_receive": 235968000,
+          "host_tcp_tls_ready": 806734000,
+          "process_start": -215282000,
+          "req_registered": -125284000,
+          "session_bind": 865996000,
+          "signer_pubkey": -128247000
+        },
+        "viewer": {
+          "eose": 37511000,
+          "first_decode": 956130000,
+          "first_packet": 953733000,
+          "first_present": 960159000,
+          "process_start": 0,
+          "relay_connect": 36827000,
+          "req_registered": 34038000,
+          "request_ok": 235787000,
+          "request_prepare": 85513000,
+          "request_publish": 235429000,
+          "sdl_ready": 85488000,
+          "sdl_start": 38125000,
+          "session_bind": 866086000,
+          "signer_pubkey": 33961000,
+          "tcp_connected": 805583000,
+          "tcp_start": 805425000,
+          "tls_ready": 806632000,
+          "viewer_accept_receive": 805388000
+        }
+      }
+    }
+  ]
+}

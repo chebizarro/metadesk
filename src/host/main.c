@@ -884,6 +884,7 @@ static void on_encoded(const MdEncodedPacket *pkt, void *userdata) {
         return;
     }
 
+    if (pkt->is_key) MD_PERF_MARK(first_idr);
     host_enqueue_packet(ctx, MD_PKT_VIDEO_FRAME, MD_CAP_VIDEO, pkt->data, pkt->size, pkt->tag, pkt->capture_ns, pkt->is_key, &owned);
     pthread_mutex_unlock(&ctx->client_mu);
     free(owned);
@@ -1558,7 +1559,9 @@ static bool host_begin_startup_wait(HostCtx *ctx) {
         return false;
     }
     ctx->startup_until = until;
+    MD_PERF_MARK(pending_start);
     int rc = md_nostr_send_session_reply(ctx->nostr, ctx->pending_client_pk, json, req->expires_at);
+    if (!rc) MD_PERF_MARK(pending_ok);
     free(json);
     if (rc) {
         fprintf(stderr, "host: startup notice not acknowledged: %s\n", host_reply_failure(rc));
@@ -1677,8 +1680,10 @@ static int host_publish_session_accept(HostCtx *ctx, MdAccountBinding *owner) {
     char *json = md_session_accept_to_json(&acc);
     OPENSSL_cleanse(acc.stream_token, sizeof(acc.stream_token));
     if (!json) return host_accept_failed(ctx, "request_refused", "could not serialize acceptance");
+    MD_PERF_MARK(accept_prepare);
     int ret = md_nostr_send_session_reply(ctx->nostr, ctx->pending_client_pk, json,
                                           host_answer_until(ctx));
+    if (!ret) MD_PERF_MARK(accept_ok);
     OPENSSL_cleanse(json, strlen(json));
     free(json);
     if (ret) return host_accept_failed(ctx, ret == MD_SESSION_REPLY_EXPIRED ? "startup_expired" : "request_refused",
@@ -1826,6 +1831,7 @@ static int host_bind_candidate(HostCtx *ctx, MdStream *candidate) {
         }
     }
     int rc = md_stream_accept_binding_commit(candidate, ctx->session, host_commit_proof, ctx);
+    if (!rc) MD_PERF_MARK(session_bind);
     MdHostGrantUpdate update = host_grant_update(ctx);
     if (rc || !host_running() || (!update.grants.granted && !update.send_end)) {
         host_stop_policy_watch(ctx);
@@ -3395,6 +3401,7 @@ static int host_accept_fresh_request(HostCtx *ctx, MdNostr *nostr, bool no_input
         fprintf(stderr, "ERROR: stale request or current client policy grants no requested capabilities\n");
         return -1;
     }
+    MD_PERF_MARK(host_policy);
     return 0;
 }
 
@@ -4313,6 +4320,7 @@ static int host_run(int argc, char **argv, HostInstanceLock *instance, int *prot
     uint32_t display_width = 0, display_height = 0, client_num = 0;
     MdCaptureRect output_rect = {0};
     bool early_capture = with_stream || ctx.source_pinned;
+    bool prepare_direct_listener = false;
     bool pair_portal = false;
     MdInputConfig input_cfg = input_options;
 #ifdef MD_HAVE_PORTAL_INPUT
@@ -4369,9 +4377,11 @@ arm_capture:
         (!encoder_name || !strcmp(encoder_name, "h264_videotoolbox"));
 #endif
     ctx.capture_screenshot_enabled = (services.policy->enabled & MD_FEATURE_SCREENSHOT) != 0;
+    MD_PERF_MARK(capture_start);
     services.capture = host_capture_owner_create(&cap_cfg);
     HostCaptureFrame first;
     int capture_status = host_capture_owner_arm(services.capture, HOST_CAPTURE_FIRST_FRAME_WAIT_MS, &first);
+    if (!capture_status) MD_PERF_MARK(capture_ready);
     if (capture_status && (services.policy->enabled & MD_FEATURE_SCREENSHOT))
         host_services_status_set(&services,MD_FEATURE_SCREENSHOT,
             capture_status == MD_CAPTURE_INTERACTION_REQUIRED ? HOST_FEATURE_NEEDS_INTERACTION : HOST_FEATURE_FAILED);
@@ -4546,7 +4556,14 @@ start_signaling:
             if (history_ready && !ctx.route.embedded_unavailable)
                 printf("host: nostr bridge ready, waiting for session requests...\n");
 
-            if (!with_stream && !host_wait_prepared_request(&ctx, nostr, no_input, account.binding))
+            /* A locally armed, pinned source needs neither viewer-selected
+             * capture nor a pre-accept FIPS peer check. Finish local setup
+             * while the viewer negotiates; the accept loop still requires
+             * a fresh authorized request before issuing a binding token. */
+            prepare_direct_listener = !with_stream && ctx.source_pinned &&
+                services.capture && !ctx.route.peer && !fips_node;
+            if (!with_stream && !prepare_direct_listener &&
+                !host_wait_prepared_request(&ctx, nostr, no_input, account.binding))
                 goto shutdown;
         } else {
             if (fips_npub || account.binding) {
@@ -4557,7 +4574,8 @@ start_signaling:
         }
     }
 
-    if (!host_running() || !nostr || (!with_stream && session.state != MD_SESSION_NEGOTIATING)) {
+    if (!host_running() || !nostr ||
+        (!with_stream && !prepare_direct_listener && session.state != MD_SESSION_NEGOTIATING)) {
         fprintf(stderr, "ERROR: negotiated stream authorization required; direct TCP disabled\n");
         goto shutdown;
     }
@@ -4612,7 +4630,9 @@ start_listener:
 #endif
     };
 
+    MD_PERF_MARK(encoder_start);
     encoder = md_encoder_create(&enc_cfg);
+    if (encoder) MD_PERF_MARK(encoder_ready);
     if (!encoder) {
         fprintf(stderr, "ERROR: failed to create encoder\n");
         if (ctx.session_requested) host_reject_request(&ctx, "capture_unavailable");
@@ -4813,6 +4833,7 @@ start_listener:
         while (host_running() && !atomic_load(&ctx.capture_failed) && !client &&
                host_binding_pending(&ctx, (uint64_t)md_now_ms())) {
             client = md_stream_server_accept(srv, 1000);
+            if (client) MD_PERF_MARK(host_tcp_tls_ready);
         }
         if (!host_running() || atomic_load(&ctx.capture_failed)) {
             md_stream_destroy(client);

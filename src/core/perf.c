@@ -25,6 +25,17 @@ static const char *const names[] = { MD_PERF_STAGES(MD_PERF_NAME) };
 bool md_perf_enabled;
 static const char *report;
 static uint64_t started, cpu_started;
+static _Atomic uint64_t timeline[MD_PERF_MARK_COUNT];
+#define MD_PERF_MARK_NAME(name) #name,
+static const char *const mark_names[] = { MD_PERF_MILESTONES(MD_PERF_MARK_NAME) };
+#undef MD_PERF_MARK_NAME
+
+void md_perf_mark(MdPerfMark mark) {
+    uint64_t unset = 0;
+    if (!atomic_load_explicit(&timeline[mark], memory_order_relaxed))
+        atomic_compare_exchange_strong_explicit(&timeline[mark], &unset, md_monotonic_ns(),
+                                                memory_order_relaxed, memory_order_relaxed);
+}
 
 unsigned md_perf_bucket(uint64_t ns) {
     if (!ns) return 0;
@@ -73,6 +84,7 @@ void md_perf_init(void) {
     report = getenv("MD_PERF_REPORT");
     if (!report || !*report) return;
     started = md_monotonic_ns();
+    atomic_store_explicit(&timeline[MD_PERF_MARK_process_start], started, memory_order_relaxed);
     cpu_started = cpu_ns();
     md_perf_enabled = true;
 }
@@ -106,6 +118,14 @@ void md_perf_finish(void) {
             ",\"p95_ns\":%" PRIu64 ",\"p99_ns\":%" PRIu64 ",\"max_ns\":%" PRIu64 "}",
             s ? "," : "", names[s], count, quantile(h, count, 50, max),
             quantile(h, count, 95, max), quantile(h, count, 99, max), max);
+    }
+    fputs("\n},\"timeline_monotonic_ns\":{", out);
+    const char *separator = "";
+    for (unsigned i = 0; i < MD_PERF_MARK_COUNT; i++) {
+        uint64_t stamp = atomic_load_explicit(&timeline[i], memory_order_relaxed);
+        if (!stamp) continue;
+        fprintf(out, "%s\n  \"%s\":%" PRIu64, separator, mark_names[i], stamp);
+        separator = ",";
     }
     fputs("\n}}\n", out);
     if (fclose(out)) perror("MD_PERF_REPORT");
