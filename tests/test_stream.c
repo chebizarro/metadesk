@@ -6,6 +6,7 @@
  * and ping/pong latency measurement.
  */
 #include "stream.h"
+#include "stream_rtt_window.h"
 #include "md_socket.h"
 #include "packet.h"
 #include "send_queue.h"
@@ -214,6 +215,27 @@ static int test_connect_and_send(void) {
 }
 
 /* ── Test: ping/pong RTT measurement ─────────────────────────── */
+
+static void test_rtt_window(void) {
+    MdRttWindow w = {0};
+    /* Most probes see 70 ms under sustained congestion. The initial 20 ms
+     * baseline ages out, but the intervening 30 ms probe must survive. */
+    MD_CHECK(md_rtt_window_add(&w, 0, 20) == 20);
+    for (uint32_t t = 1000; t < 10000; t += 1000)
+        MD_CHECK(md_rtt_window_add(&w, t, t == 6000 ? 30 : 70) == 20);
+    MD_CHECK(md_rtt_window_add(&w, 10000, 240) == 20);
+    for (uint32_t t = 11000; t < 15000; t += 1000)
+        MD_CHECK(md_rtt_window_add(&w, t, 70) == 20);
+    uint32_t min = md_rtt_window_add(&w, 15000, 240);
+    MD_CHECK(min == 30 && 70 - (int)min >= 10);
+    MD_CHECK(md_rtt_window_add(&w, 20000, 70) == 70);
+
+    w = (MdRttWindow){0};
+    MD_CHECK(md_rtt_window_add(&w, 0, 20) == 20);
+    for (uint32_t t = 1000; t < 15000; t += 1000)
+        MD_CHECK(md_rtt_window_add(&w, t, t < 2500 ? 20 : 70) == 20);
+    MD_CHECK(md_rtt_window_add(&w, 15000, 70) == 70);
+}
 
 static int test_ping_pong(void) {
     printf("  test_ping_pong... ");
@@ -1567,6 +1589,7 @@ int main(void) {
     failures += test_server_lifecycle();
     failures += test_bind_addresses();
     failures += test_connect_and_send();
+    test_rtt_window();
     failures += test_ping_pong();
     failures += test_empty_payload();
     failures += test_recv_timeout();

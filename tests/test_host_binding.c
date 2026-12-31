@@ -4975,6 +4975,15 @@ static MdSocket slow_accept(void *arg, uint32_t timeout_ms, char *peer, size_t p
     return accepted;
 }
 
+static void slow_queue_frame(HostCtx *ctx, int tag) {
+    uint8_t *frame = malloc(SLOW_FRAME_BYTES);
+    if (!frame) abort();
+    memset(frame, tag, SLOW_FRAME_BYTES);
+    MdEncodedPacket pkt = {.data = frame, .size = SLOW_FRAME_BYTES, .is_key = true};
+    on_encoded(&pkt, ctx);
+    free(frame);
+}
+
 static void test_slow_host(MdSocket fd) {
     MdSession s;
     MdSessionAccept a = reserve(&s, MD_CAP_VIDEO);
@@ -4992,14 +5001,12 @@ static void test_slow_host(MdSocket fd) {
     if (!stream || pthread_mutex_init(&ctx.client_mu, NULL) ||
         host_bind_candidate(&ctx, stream) || md_stream_start_liveness(stream) ||
         host_start_writer(&ctx, stream)) abort();
-    uint8_t *frame = malloc(SLOW_FRAME_BYTES);
-    if (!frame) abort();
-    for (int i = 1; i <= 2; i++) {
-        memset(frame, i, SLOW_FRAME_BYTES);
-        MdEncodedPacket pkt = {.data = frame, .size = SLOW_FRAME_BYTES, .is_key = true};
-        on_encoded(&pkt, &ctx);
+    bool outage = getenv("MD_ROUTE_WRITE_OUTAGE") != NULL;
+    bool queued = !outage;
+    if (queued) {
+        slow_queue_frame(&ctx, 1);
+        slow_queue_frame(&ctx, 2);
     }
-    free(frame);
     uint64_t last_ping = md_now_ms(), end = last_ping + 22000;
     unsigned pongs = 0, requests = 0;
     bool eof = false;
@@ -5014,7 +5021,16 @@ static void test_slow_host(MdSocket fd) {
             if (hdr.type == MD_PKT_PING) requests++;
             else MD_CHECK(hdr.type == MD_PKT_PONG && !hdr.payload_len);
             if (hdr.type == MD_PKT_PONG) pongs++;
+            if (outage && hdr.type == MD_PKT_PING && requests == 1) {
+                slow_queue_frame(&ctx, 2);
+                continue;
+            }
             handle_client_packet(&ctx, &hdr, NULL);
+            if (!queued && md_stream_avg_rtt_ms(stream) >= 125) {
+                printf("RTT before outage: %u ms\n", md_stream_avg_rtt_ms(stream));
+                queued = true;
+                slow_queue_frame(&ctx, 1);
+            }
         }
         if (now - last_ping >= 1000) {
             pthread_mutex_lock(&ctx.client_mu);
@@ -5027,7 +5043,7 @@ static void test_slow_host(MdSocket fd) {
     if (silent) fprintf(stderr, "slow-link host: receive-silence deadline expired\n");
     MD_CHECK(!silent);
     host_finish_client(&ctx, stream);
-    MD_CHECK(eof && requests == 1 && pongs > 0 && ctx.frames_sent == 2);
+    MD_CHECK(eof && requests == (outage ? 2u : 1u) && pongs > 0 && ctx.frames_sent == 2);
     MD_CHECK(longest_video_write_ms > MD_STREAM_WRITE_STALL_MS);
     printf("longest successful video write: %lld ms\n", (long long)longest_video_write_ms);
     pthread_mutex_destroy(&ctx.client_mu);
@@ -5065,13 +5081,14 @@ static void test_slow_peer(uint16_t port, const char *pin, const char *token) {
         if (rc) break;
         MD_CHECK(hdr.sequence == next_seq++);
         if (hdr.type == MD_PKT_VIDEO_FRAME) {
-            if (frames == 1) MD_CHECK(pings > 0); /* control queued during frame 1 wins over frame 2 */
+            if (frames == 1) MD_CHECK(pings > 0); /* control was delivered before the second frame */
             frames++;
             MD_CHECK(frames <= 2 && hdr.payload_len == SLOW_FRAME_BYTES);
             size_t i = 0;
             while (i < hdr.payload_len && body[i] == frames) i++;
             MD_CHECK(i == SLOW_FRAME_BYTES);
-            if (frames == 2) MD_CHECK(!md_stream_send_progress(p.peer, MD_PKT_PING, tx_seq++, NULL, 0));
+            if (frames == 2 || getenv("MD_ROUTE_WRITE_OUTAGE"))
+                MD_CHECK(!md_stream_send_progress(p.peer, MD_PKT_PING, tx_seq++, NULL, 0));
         } else if (hdr.type == MD_PKT_PING) {
             pings++;
             MD_CHECK(!hdr.payload_len && !md_stream_send_progress(p.peer, MD_PKT_PONG, tx_seq++, NULL, 0));

@@ -1909,6 +1909,8 @@ test('host_binding', test_host_binding, timeout : 30)
 if host_binding_av_route
   test('live audio and A/V playout over a shaped real route', test_host_binding,
     args : ['--audio-av-route'], timeout : 90)
+  test('stream RTT baseline recovers after a permanent route delay step', test_host_binding,
+    args : ['--audio-av-route'], env : ['MD_ROUTE_DELAY_STEP=1'], timeout : 45)
   test('live audio credit over a high RTT route', test_host_binding,
     args : ['--audio-av-route'], env : ['MD_ROUTE_AUDIO_HIGH_RTT=1'], timeout : 45)
   test('file downloads alongside A/V over shaped routes', test_host_binding,
@@ -1944,6 +1946,8 @@ test('host saturated TLS send', test_host_binding,
 if host_os != 'windows'
   test('host TLS slow link at 1 Mbit/s', find_program('python3'),
     args : [files('tests/slow_link_session.py'), test_host_binding], timeout : 40)
+  test('host TLS recovers after a temporary RTT-bound write outage', find_program('python3'),
+    args : [files('tests/slow_link_session.py'), test_host_binding, '--outage'], timeout : 40)
 endif
 if enable_nip5f and (host_os == 'linux' or host_os == 'darwin')
   test('NIP-5F host session quoted seal', accounts_python,

@@ -28,6 +28,7 @@
  * Plain streams never take ssl_mu.
  */
 #include "stream.h"
+#include "stream_rtt_window.h"
 #include <libavcodec/defs.h>
 #include <libavutil/buffer.h>
 #include "perf.h"
@@ -123,6 +124,7 @@ struct MdStream {
     _Atomic uint32_t ping_send_ms; /* written by sender, read by receiver */
     _Atomic uint32_t last_rtt_ms;
     _Atomic uint32_t min_rtt_ms;
+    MdRttWindow rtt_window; /* receiver-owned */
     _Atomic uint32_t avg_rtt_ms;     /* exponential moving average (alpha=1/8) */
 
     /* Counters: each written by one direction, read by md_stream_get_stats */
@@ -1869,9 +1871,11 @@ void md_stream_handle_pong(MdStream *s, const MdPacketHeader *hdr) {
 
     uint32_t sent = atomic_exchange_explicit(&s->ping_send_ms, 0, memory_order_relaxed);
     if (!sent) return; /* An unsolicited keepalive does not measure RTT. */
-    uint32_t rtt = md_stream_now_ms() - sent;
+    uint32_t now_ms = md_stream_now_ms();
+    uint32_t rtt = now_ms - sent;
     RLX_STORE(s->last_rtt_ms, rtt);
-    if (rtt < RLX_LOAD(s->min_rtt_ms)) RLX_STORE(s->min_rtt_ms, rtt);
+    uint32_t min = md_rtt_window_add(&s->rtt_window, now_ms, rtt);
+    if (min != RLX_LOAD(s->min_rtt_ms)) RLX_STORE(s->min_rtt_ms, min);
 
     /* Exponential moving average: avg = avg * 7/8 + rtt * 1/8 */
     uint32_t avg = RLX_LOAD(s->avg_rtt_ms);
