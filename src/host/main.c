@@ -702,7 +702,9 @@ static int host_start_writer(HostCtx *ctx, MdStream *client) {
     if (rc) ctx->client = NULL;
     else {
         w->started = true;
-        if (ctx->client) host_request_video_recovery(ctx);
+        /* Session admission is not loss recovery. The first real loss
+         * must be allowed to request a fresh keyframe immediately. */
+        if (ctx->client) host_request_initial_frame(ctx);
     }
     pthread_mutex_unlock(&ctx->client_mu);
     if (rc) {

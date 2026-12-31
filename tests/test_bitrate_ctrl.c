@@ -410,7 +410,14 @@ static void test_route_jitter_and_pressure(void) {
         MD_CHECK(md_bitrate_ctrl_update_route(ctrl, jitter[i % 5], 20,
                                              1000 + i * 200) == 2000000);
 
-    /* Same 500 ms RTT, but now the writer has a sustained queue. */
+    /* Low-RTT bursts do not establish link congestion on their own. */
+    md_bitrate_ctrl_reset(ctrl);
+    for (uint32_t i = 0; i < 10; ++i)
+        MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 5, 100,
+                                             28000 + i * 200) == 2000000);
+    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 50, 0, 30500) == 2000000);
+
+    /* High RTT accompanied by a sustained writer queue triggers backoff. */
     MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 500, 45, 31000) == 2000000);
     MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 0, 45, 31200) == 1400000);
     MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 50, 90, 31400) == 1400000);

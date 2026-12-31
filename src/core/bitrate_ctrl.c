@@ -35,7 +35,7 @@ struct MdBitrateCtrl {
     uint32_t            last_change_ms;     /* timestamp of last bitrate change */
     uint32_t            consecutive_low;    /* consecutive samples below rtt_low */
     MdBitrateAction     last_action;
-    uint32_t            rtt_bin_start, rtt_min[4], queue_delay_ms;
+    uint32_t            rtt_bin_start, rtt_min[4], queue_delay_ms, last_rtt_ms;
     unsigned            rtt_bin, pressure_samples;
 };
 
@@ -186,6 +186,7 @@ uint32_t md_bitrate_ctrl_update_route(MdBitrateCtrl *ctrl, uint32_t rtt_ms,
                                      uint32_t backlog_ms, uint32_t now_ms) {
     if (!ctrl) return 0;
     if (rtt_ms) {
+        ctrl->last_rtt_ms = rtt_ms;
         uint32_t bins = (now_ms - ctrl->rtt_bin_start) / 5000;
         if (bins >= 4) memset(ctrl->rtt_min, 0, sizeof(ctrl->rtt_min));
         else for (unsigned i = 1; i <= bins; ++i)
@@ -199,7 +200,10 @@ uint32_t md_bitrate_ctrl_update_route(MdBitrateCtrl *ctrl, uint32_t rtt_ms,
             if (ctrl->rtt_min[i] && ctrl->rtt_min[i] < floor) floor = ctrl->rtt_min[i];
         ctrl->queue_delay_ms = rtt_ms - floor;
     }
-    bool pressured = backlog_ms >= 65 ||
+    /* On a low-RTT path, pacing and encoder bursts can fill the local
+     * queue without any link congestion. Wait for a path signal before
+     * using that backlog as a standalone reason to reduce the rate. */
+    bool pressured = (backlog_ms >= 65 && ctrl->last_rtt_ms >= 20) ||
         (backlog_ms >= 35 && ctrl->queue_delay_ms >= ctrl->cfg.rtt_low_ms);
     if (!pressured) ctrl->pressure_samples = 0;
     else if (ctrl->pressure_samples < 2) ctrl->pressure_samples++;
@@ -229,7 +233,7 @@ void md_bitrate_ctrl_reset(MdBitrateCtrl *ctrl) {
                 ctrl->cfg.min_bitrate, ctrl->cfg.max_bitrate)
         : ctrl->cfg.max_bitrate;
     ctrl->last_change_ms = ctrl->rtt_bin_start = ctrl->queue_delay_ms = 0;
-    ctrl->rtt_bin = ctrl->pressure_samples = 0;
+    ctrl->rtt_bin = ctrl->pressure_samples = ctrl->last_rtt_ms = 0;
     memset(ctrl->rtt_min, 0, sizeof(ctrl->rtt_min));
     ctrl->consecutive_low = 0;
     ctrl->last_action = MD_BITRATE_HOLD;
