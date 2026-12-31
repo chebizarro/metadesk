@@ -1435,13 +1435,14 @@ static void test_relay_grant(const char *url, uint32_t expected, const char *man
 #define HIST_HOST_SK "0000000000000000000000000000000000000000000000000000000000000002"
 #define HIST_CLIENT_SK "0000000000000000000000000000000000000000000000000000000000000003"
 static const char *hist_nip5f_socket;
+static bool hist_early_accept;
 
 typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     HostCtx *host;               /* host probe: forward to the real gate */
     MdSessionRequest req;        /* client probe: its current request */
-    bool armed;
+    bool armed, matched_live;
     MdSessionAccept accepted;
     unsigned matched, rejections, ignored_history, ignored_live, host_history, host_live;
     char rejection_reason[sizeof(((MdSessionReject *)0)->reason)];
@@ -1489,6 +1490,7 @@ static void hist_client_dm(const char *pk, const char *content,
     pthread_mutex_lock(&p->mu);
     if (p->armed && md_session_accept_matches_request(&acc, &p->req, info->rumor_created_at)) {
         p->accepted = acc;
+        p->matched_live = info->live;
         p->armed = false;
         p->matched++;
     } else if (info->live) {
@@ -1512,6 +1514,10 @@ static bool hist_wait(HistProbe *p, const unsigned *counter, unsigned target) {
     pthread_mutex_unlock(&p->mu);
     return ok;
 }
+static void hist_request_result(const char *id, bool ok, void *data) {
+    (void)id; (void)ok; (void)data;
+}
+
 static MdNostr *hist_bridge_n(const char **urls, int count, const char *sk,
                               MdNostrDmCallback cb, HistProbe *p) {
     MdSigner *signer = NULL;
@@ -1522,13 +1528,16 @@ static MdNostr *hist_bridge_n(const char **urls, int count, const char *sk,
     MdNostrConfig cfg = { .sk_hex = signer ? NULL : sk, .signer = signer,
                           .relay_urls = urls, .relay_count = count };
     MdNostrCallbacks cbs = { .on_dm = cb, .dm_userdata = p,
+        .on_client_request_result = hist_early_accept && cb == hist_client_dm ? hist_request_result : NULL,
         .on_acl_winner = p && p->host && p->host->access ? md_host_access_project : NULL,
         .acl_userdata = p && p->host ? p->host->access : NULL };
     MdNostr *n = md_nostr_create(&cfg, &cbs);
     md_signer_destroy(signer);
     MD_CHECK(n);
-    /* The catch-up -> live boundary, as the host waits before announcing. */
-    MD_CHECK(n && md_nostr_wait_history(n, 10000) == 0);
+    /* The host waits for the catch-up boundary before announcing; the early
+     * accept viewer deliberately starts without its inbox EOSE. */
+    if (!hist_early_accept || cb != hist_client_dm)
+        MD_CHECK(n && md_nostr_wait_history(n, 10000) == 0);
     if (p && p->host) {
         /* The production gate now requires a loaded policy. Grant only the
          * disposable client instead of exercising a synthetic open ACL. */
@@ -2069,7 +2078,11 @@ static void hist_session(const char *url, const char *session_id,
     host_handle_dm(client_pk, json, &history, &ctx);
     host_handle_dm(client_pk, json, &wrong_time, &ctx);
     MD_CHECK(!host_has_request(&ctx));
-    MD_CHECK(json && md_nostr_send_session_request(client, host_pk, json) == 0);
+    MD_CHECK(json);
+    if (hist_early_accept)
+        MD_CHECK(md_nostr_start_client_request(client, host_pk, json, req.request_id,
+                                               md_monotonic_ns() + 20000000000ULL) == 0);
+    else MD_CHECK(md_nostr_send_session_request(client, host_pk, json) == 0);
     free(json);
     void *dummy = NULL;
     GoSelectCase cases[] = {
@@ -2083,6 +2096,7 @@ static void hist_session(const char *url, const char *session_id,
     MD_CHECK(host_publish_session_accept(&ctx, NULL) == 0);
     MD_CHECK(hist_wait(&cp, &cp.matched, 1));
     MD_CHECK(cp.matched == 1 && strcmp(cp.accepted.session_id, session_id) == 0);
+    if (hist_early_accept) MD_CHECK(!cp.matched_live);
     MD_CHECK(strcmp(cp.accepted.request_id, req.request_id) == 0);
     MD_CHECK(CRYPTO_memcmp(cp.accepted.stream_token, s.stream_token, 64) == 0);
 
@@ -5035,6 +5049,11 @@ int main(int argc, char **argv) {
     }
     if (argc == 3 && !strcmp(argv[1], "--rebind-fixture")) {
         test_relay_rebind(argv[2]);
+        return md_test_report();
+    }
+    if (argc == 3 && !strcmp(argv[1], "--early-accept-fixture")) {
+        hist_early_accept = true;
+        hist_session(argv[2], "pre-eose", 0, 0, false);
         return md_test_report();
     }
     if (argc == 4 && !strcmp(argv[1], "--nip5f-fixture")) {

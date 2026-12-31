@@ -183,11 +183,43 @@ static void add_bootstrap(MdRelayPlan *out, const MdRelayPlan *bootstrap) {
         md_relay_plan_add(out, bootstrap->target[i].url, bootstrap->target[i].source);
 }
 
+typedef struct {
+    const char *url;
+    uint64_t deadline;
+    char *canonical;
+} HintResolution;
+
+static void *resolve_hint(void *data) {
+    HintResolution *hint = data;
+    hint->canonical = relay_url(hint->url, false, hint->deadline);
+    return NULL;
+}
+
 static void add_hints(MdRelayPlan *out, const MdIdentity *address) {
-    if (!address || address->hint_source == MD_HINT_NONE) return;
-    for (size_t i = 0; i < address->hint_count && out->count < MD_RELAY_TARGET_MAX; ++i)
-        md_relay_plan_add(out, address->hints[i], address->hint_source == MD_HINT_NIP05 ?
-                          MD_RELAY_NIP05 : MD_RELAY_NPROFILE);
+    if (!address || address->hint_source == MD_HINT_NONE ||
+        out->count == MD_RELAY_TARGET_MAX) return;
+    if (!out->deadline_ns) out->deadline_ns = md_monotonic_ns() + 10000000000ULL;
+    HintResolution hints[MD_RELAY_TARGET_MAX] = {0};
+    pthread_t threads[MD_RELAY_TARGET_MAX];
+    bool started[MD_RELAY_TARGET_MAX];
+    size_t count = address->hint_count;
+    if (count > MD_RELAY_TARGET_MAX) count = MD_RELAY_TARGET_MAX;
+    MdRelaySource source = address->hint_source == MD_HINT_NIP05 ? MD_RELAY_NIP05 : MD_RELAY_NPROFILE;
+    for (size_t i = 0; i < count; ++i) {
+        hints[i] = (HintResolution){.url = address->hints[i], .deadline = out->deadline_ns};
+        started[i] = pthread_create(&threads[i], NULL, resolve_hint, &hints[i]) == 0;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (started[i]) pthread_join(threads[i], NULL);
+        else resolve_hint(&hints[i]);
+        char *url = hints[i].canonical;
+        if (!url) continue;
+        size_t j = 0;
+        while (j < out->count && strcmp(out->target[j].url, url)) ++j;
+        if (j == out->count && out->count < MD_RELAY_TARGET_MAX)
+            out->target[out->count++] = (MdRelayTarget){url, source};
+        else free(url);
+    }
 }
 
 static void add_nip65(MdRelayPlan *out, const MdRelayMetadata *metadata, bool read, bool write,
