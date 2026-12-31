@@ -56,6 +56,7 @@ typedef struct {
     uint64_t duration_ns;
     double download_min_mib_s;
     bool download_progress_only;
+    bool video_overload;
     bool internet_jitter;         /* 50–500 ms base RTT, varying reverse delay */
     bool large_recovery;
     enum { ROUTE_CLEAN, ROUTE_STALLS, ROUTE_CONGESTED } kind;
@@ -380,7 +381,10 @@ static void *route_source(void *arg) {
                 route_encode_frame(r, next_video, requested);
             } else {
                 bool narrow_recovery = r->shape->large_recovery && r->shape->bytes_per_s;
-                bool periodic = r->frames_sent % (narrow_recovery ? 240 :
+                bool half_mbit = narrow_recovery && r->shape->bytes_per_s <= 62500;
+                /* Leave 5 s between scene cuts on the half-Mbit link:
+                 * a 32 KiB IDR takes ~0.8 s at the audio-safe video rate. */
+                bool periodic = r->frames_sent % (half_mbit ? 300 : narrow_recovery ? 240 :
                     r->shape->large_recovery ? 120 : 60) == 0;
                 bool key = requested || periodic;
                 r->idrs += key;
@@ -393,9 +397,15 @@ static void *route_source(void *arg) {
                 /* Leave room for TLS framing and audio, which consume a
                  * larger share at 500 kbit/s. The IDR still takes long
                  * enough to overrun the old 250 ms chain budget. */
-                unsigned delta_bytes = narrow_recovery ? r->shape->bytes_per_s /
-                    (r->shape->bytes_per_s <= 62500 ? 125 : 100) :
+                unsigned delta_bytes = narrow_recovery ?
+                    (half_mbit ? 400 : r->shape->bytes_per_s / 100) :
                     r->shape->large_recovery ? 10000 : 6000;
+                if (!r->shape->large_recovery && r->shape->idr_bytes && !r->shape->video_overload) {
+                    /* Keep the 96 KiB/2 s burst but account for it and
+                     * framing in the GOP-average rate. The synthetic
+                     * producer cannot adapt to the forced file share. */
+                    delta_bytes = r->shape->download_progress_only ? 4200 : 5500;
+                }
                 host_enqueue(r->ctx, MD_PKT_VIDEO_FRAME, MD_CAP_VIDEO, video, key ? idr_bytes : delta_bytes,
                              host_frame_tag(r->ctx->control_epoch, 0), next_video, key);
                 pthread_mutex_unlock(&r->ctx->client_mu);
@@ -887,8 +897,10 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
         MD_CHECK(r->video_received * 10 >= r->frames_sent * 9);
         /* On the shaped links, playout can skip frames that missed their
          * audio clock during serialization, even with intact references. */
-        if (shape->bytes_per_s) MD_CHECK(r->nshown * 3 >= r->frames_sent * 2);
-        else MD_CHECK(r->nshown * 4 >= r->frames_sent * 3);
+        if (shape->bytes_per_s) {
+            MD_CHECK(r->nshown * 3 >= r->frames_sent * 2);
+            MD_CHECK(!r->starved && r->resets == 1);
+        } else MD_CHECK(r->nshown * 4 >= r->frames_sent * 3);
         return (unsigned)atomic_load(&md_test_failures) - failures_before;
     }
     /* The product clock covers every played block; the markers sample the
@@ -932,7 +944,11 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
 #ifdef MD_VIDEO_CHUNKS_TOKEN
     if (shape->idr_bytes && !getenv("MD_ROUTE_LEGACY")) {
         MD_CHECK(route_pct(res.latency, res.measured, 95) <= 250 * ROUTE_MS);
-        MD_CHECK(res.skews >= 30 && route_pct(res.skew, res.skews, 95) <= 100 * ROUTE_MS);
+        /* A source that cannot lower its rate may offer too many video
+         * bytes for timely presentation. In that case require bounded
+         * audio and file progress; the in-budget run still checks skew. */
+        if (!shape->video_overload)
+            MD_CHECK(res.skews >= 30 && route_pct(res.skew, res.skews, 95) <= 100 * ROUTE_MS);
         MD_CHECK(!r->starved && !r->unpaired);
     }
 #endif
@@ -969,7 +985,7 @@ static int test_audio_av_route(void) {
         .duration_ns = 8000 * ROUTE_MS, .idr_bytes = 96 * 1024, .large_recovery = true};
     static const RouteShape large_idr_500k = {.name = "large recovery IDR at 500 kbit/s",
         .delay_ns = 10 * ROUTE_MS, .bytes_per_s = 62500, .buffer = 16000,
-        .duration_ns = 8000 * ROUTE_MS, .idr_bytes = 32 * 1024, .large_recovery = true};
+        .duration_ns = 10000 * ROUTE_MS, .idr_bytes = 32 * 1024, .large_recovery = true};
     /* Stalls: an unlimited link that delivers nothing either way for 100 ms
      * each second, so no kernel backlog builds and only credit can starve
      * the host. Held credits make the host's blackout the outage plus a
@@ -1002,6 +1018,12 @@ static int test_audio_av_route(void) {
         files.name = "md-alwg with download";
         files.download_min_mib_s = 0.015; /* Over twice the old 6.7 KiB/s cap. */
         files.download_progress_only = true;
+        route_run(&files, output);
+        /* 6000-byte deltas at 30 Hz plus 96 KiB IDRs every 2 s use
+         * ~229 kB/s before audio, files and framing on a 250 kB/s link.
+         * Keep the original saturation workload as the audio guard. */
+        files.name = "md-alwg with download and video overload";
+        files.video_overload = true;
         route_run(&files, output);
         return md_test_report();
     }

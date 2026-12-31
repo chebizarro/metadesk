@@ -316,8 +316,14 @@ static void host_request_video_recovery(HostCtx *ctx) {
 static uint32_t host_video_ceiling(const HostCtx *ctx) {
     uint32_t rate = ctx->quality.bitrate ? ctx->quality.bitrate : MD_ENCODER_DEFAULT_BITRATE;
 #ifdef MD_HAVE_HOST_AUDIO
-    if (ctx->session->video_chunks && rate <= 2000000 && ctx->audio_live.op)
-        rate -= rate / 10u;
+    if (ctx->session->video_chunks && rate <= 2000000 && ctx->audio_live.op) {
+        /* Audio, TLS records and per-frame clock packets have a fixed
+         * cost independent of the video rate. At 500 kb/s, small video
+         * fragments also carry proportionally more framing. */
+        uint32_t reserve = rate <= 500000 ? 180000 : 160000;
+        if (rate / 10u > reserve) reserve = rate / 10u;
+        rate = rate > reserve ? rate - reserve : 0;
+    }
 #endif
     return rate < MD_ENCODER_MIN_BITRATE ? MD_ENCODER_MIN_BITRATE : rate;
 }
@@ -522,6 +528,15 @@ static bool host_video_needs_pacing(HostCtx *ctx, MdStream *client, uint64_t now
 #ifdef MD_HAVE_HOST_AUDIO
     if (ctx->audio_live.op) {
         const MdFeatureFlow *flow = &ctx->audio_live.op->flow[MD_FEATURE_HOST];
+        if (host_video_rate(ctx) <= 2000000) {
+            /* An IDR train that costs more than the legacy audio window
+             * can exhaust credit before its first ACK reports pressure. */
+            const HostSendQueue *q = &ctx->writer.video;
+            const HostSendPacket *head = q->count ? &q->slots[q->head] : NULL;
+            size_t window_bytes = host_video_rate(ctx) / 50u;
+            if (ctx->writer.video_idr_allowance > window_bytes ||
+                (head && head->video_key && head->len > window_bytes)) pressure = true;
+        }
         if (flow->cap > flow->consumed && ctx->audio_live.sent > flow->consumed) {
             uint64_t half = (flow->cap - flow->consumed + 1) / 2;
             /* A negotiated large credit window prevents drops during
@@ -554,6 +569,18 @@ static uint32_t host_download_floor(const HostCtx *ctx) {
     uint32_t bytes_per_s = host_video_rate(ctx) / (host_download_narrow(ctx) ? 80u : 32u);
     if (bytes_per_s < 4u * 1024u) return 4u * 1024u;
     return bytes_per_s < HOST_DOWNLOAD_FLOOR_MAX ? bytes_per_s : HOST_DOWNLOAD_FLOOR_MAX;
+}
+
+/* The forced file floor is a second sender on the same narrow budget.
+ * Engage pacing before the first file turn, not after it queues audio. */
+static bool host_narrow_download_active(const HostCtx *ctx, uint32_t grants) {
+    if (!(grants & MD_FEATURE_FILES_READ) || !host_download_narrow(ctx)) return false;
+    const HostSendQueue *q = &ctx->writer.feature;
+    for (unsigned i = 0; i < q->count; ++i) {
+        const HostSendPacket *pkt = &q->slots[(q->head + i) % q->capacity];
+        if (pkt->type == MD_PKT_FEATURE && md_feature_is_file_data(&pkt->feature)) return true;
+    }
+    return false;
 }
 
 static void *host_write_packets(void *arg) {
@@ -628,7 +655,8 @@ static void *host_write_packets(void *arg) {
         }
         uint64_t now_ns = md_monotonic_ns();
         bool video_queued = video_offset || w->video.count;
-        bool paced = chunks && host_video_needs_pacing(ctx, client, now_ns);
+        bool narrow_download = chunks && host_narrow_download_active(ctx, update.grants.features);
+        bool paced = chunks && (host_video_needs_pacing(ctx, client, now_ns) || narrow_download);
         if (!paced) next_video_ns = 0;
         bool video_ready = video_queued && now_ns >= next_video_ns;
         HostSendPacket pkt;
@@ -799,6 +827,9 @@ static void *host_write_packets(void *arg) {
                     (op->feature != MD_WIRE_FILES_READ || !host_download_narrow(ctx));
             }
         }
+        /* Charge forced narrow file turns to the same media budget. The
+         * file deadline still guarantees turns; video absorbs the cost. */
+        uint32_t pacing_rate = file_data && narrow_download ? host_video_rate(ctx) : video_rate;
         pthread_mutex_unlock(&ctx->client_mu);
         uint32_t backlog_chunk = video_budget < chunk_max ? video_budget : chunk_max;
         if ((video_budget || bulk) && (bulk != socket_bulk ||
@@ -835,7 +866,7 @@ static void *host_write_packets(void *arg) {
             goto done_unlocked;
         }
         uint64_t sent_ns = chunks ? md_monotonic_ns() : 0;
-        if (video_rate && paced) {
+        if (pacing_rate && paced) {
             /* Do not count the write's own blocking time twice. Bound idle
              * credit while pacing so video cannot pile up ahead of audio. */
             uint64_t bytes = fragment_bytes ? fragment_bytes + fragments * MD_VIDEO_CHUNK_PREFIX : pkt.len;
@@ -847,11 +878,11 @@ static void *host_write_packets(void *arg) {
                 credit += HOST_VIDEO_PACE_BURST_NS;
             uint64_t floor_ns = sent_ns > credit ? sent_ns - credit : 0;
             next_video_ns = (next_video_ns > floor_ns ? next_video_ns : floor_ns) +
-                bytes * UINT64_C(8000000000) / video_rate;
+                bytes * UINT64_C(8000000000) / pacing_rate;
         }
         if (fragment_bytes && !more_video) MD_PERF_END(video_send, video_send_started);
         pthread_mutex_lock(&ctx->client_mu);
-        if (chunks && sent_ns - write_start >= UINT64_C(8000000))
+        if (chunks && ((file_data && narrow_download) || sent_ns - write_start >= UINT64_C(8000000)))
             w->video_pressure_until_ns = sent_ns + HOST_VIDEO_PRESSURE_HOLD_NS;
         if (pkt.type == MD_PKT_VIDEO_FRAME && !more_video) {
             host_video_payload_put(w, pkt.data, pkt.len);
@@ -2212,8 +2243,12 @@ static void host_audio_live_feature(HostCtx *ctx, const MdFeatureFrame *frame,
         snprintf(owner.id.viewer.session, sizeof(owner.id.viewer.session), "%s", ctx->session->session_id);
         snprintf(owner.id.viewer.peer, sizeof(owner.id.viewer.peer), "%.64s", ctx->session->peer_npub);
         uint64_t id = 0;
+        /* On a half-Mbit A/V path, spend less of the link on live Opus so
+         * its 20 ms packets can still interleave with a long IDR train. */
+        uint32_t audio_bitrate = ctx->session->video_chunks && ctx->quality.bitrate &&
+            ctx->quality.bitrate <= 500000 ? 64000 : 0;
         HostAudioResult result = host_audio_live_begin(source, &owner,
-            host_grant_update(ctx).grants.features, 0, host_audio_live_sink, ctx, &id);
+            host_grant_update(ctx).grants.features, audio_bitrate, host_audio_live_sink, ctx, &id);
         if (result != HOST_AUDIO_OK) error = "{\"error\":\"unavailable\"}";
         else {
             ctx->audio_live.op = op;
