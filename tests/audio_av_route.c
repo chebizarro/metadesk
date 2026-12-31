@@ -85,6 +85,10 @@ typedef struct {
     const RouteShape *shape;
     uint64_t start, rng;
     uint64_t wake_late_ns; /* relay-owned; read after join */
+    bool trace_tls;
+    uint8_t tls_header[5];
+    unsigned tls_header_used, tls_remaining, tls_records, tls_small, tls_max;
+    uint64_t tls_bytes;
     int wake[2];
     pthread_t thread;
 } RouteRelay;
@@ -110,6 +114,30 @@ static uint64_t route_due(RouteRelay *r, unsigned lane, size_t n, uint64_t now) 
     }
     if (due < l->last_due) due = l->last_due;
     return l->last_due = due;
+}
+
+/* The proxy sees ciphertext only. Reassemble the five-byte record headers
+ * across TCP reads to observe record sizes without decrypting anything. */
+static void route_tls_count(RouteRelay *r, const uint8_t *buf, size_t n) {
+    while (n) {
+        if (r->tls_remaining) {
+            size_t take = n < r->tls_remaining ? n : r->tls_remaining;
+            r->tls_remaining -= (unsigned)take;
+            n -= take;
+            buf += take;
+            continue;
+        }
+        r->tls_header[r->tls_header_used++] = *buf++;
+        --n;
+        if (r->tls_header_used != sizeof(r->tls_header)) continue;
+        unsigned len = (unsigned)r->tls_header[3] * 256u + r->tls_header[4];
+        r->tls_remaining = len;
+        r->tls_header_used = 0;
+        ++r->tls_records;
+        r->tls_bytes += len;
+        if (len <= 256) ++r->tls_small;
+        if (len > r->tls_max) r->tls_max = len;
+    }
 }
 
 static void *route_relay_main(void *arg) {
@@ -145,6 +173,7 @@ static void *route_relay_main(void *arg) {
                 ssize_t n = read(src->fd, buf, room < sizeof(buf) ? room : sizeof(buf));
                 if (n <= 0 && !(n < 0 && (errno == EAGAIN || errno == EINTR))) goto done;
                 if (n > 0) {
+                    if (r->trace_tls && lane == 0) route_tls_count(r, buf, (size_t)n);
                     RouteChunk *c = malloc(sizeof(*c) + (size_t)n);
                     if (!c) goto done;
                     *c = (RouteChunk){.due = route_due(r, lane, (size_t)n, now), .len = (size_t)n};
@@ -714,7 +743,8 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     r->audio = host_audio_arm(&services, policy.audio_source, &r->gen);
     if (!r->audio) abort();
 
-    RouteRelay relay = {.shape = shape};
+    RouteRelay relay = {.shape = shape,
+        .trace_tls = shape->idr_bytes && !shape->direct_tcp && getenv("MD_ROUTE_TRACE_TLS")};
     Pair p = {0};
     MD_CHECK(route_pair(&relay, &p));
     MdSession s;
@@ -901,6 +931,9 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
            (unsigned long long)writer_sample.bytes_sent);
     if (shape->direct_tcp) md_stream_close(p.peer);
     else route_relay_stop(&relay); /* both ends see EOF */
+    if (relay.trace_tls)
+        printf("  host TLS records (incl. handshake): %u, <=256 B: %u, payload bytes: %llu, max: %u B\n",
+               relay.tls_records, relay.tls_small, (unsigned long long)relay.tls_bytes, relay.tls_max);
     pthread_join(r->reader, NULL);
     host_stop_writer(&ctx, p.host);
     uint32_t queue_ms = 0;

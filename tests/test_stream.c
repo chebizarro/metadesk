@@ -442,6 +442,28 @@ static int test_tls_roundtrip(void) {
     REQUIRE(st.client != NULL);
     MD_CHECK(md_stream_is_tls(st.client));
 
+    /* Coalescing into one TLS record must preserve two packets for a peer
+     * that knows nothing about batching. */
+    const uint8_t clock[] = {1, 2, 3}, frame[] = {4, 5, 6, 7};
+    MdStreamStats before, after;
+    md_stream_get_stats(st.client, &before);
+    REQUIRE(md_stream_send_stamped_video(st.client, 10, clock, sizeof(clock),
+                                         11, frame, sizeof(frame)) == 0);
+    MdPacketHeader paired;
+    uint8_t *part = NULL;
+    REQUIRE(md_stream_recv(client, &paired, &part, 1000) == 0);
+    MD_CHECK(paired.type == MD_PKT_FEATURE && paired.sequence == 10);
+    MD_CHECK(part && paired.payload_len == sizeof(clock) && !memcmp(part, clock, sizeof(clock)));
+    free(part);
+    part = NULL;
+    REQUIRE(md_stream_recv(client, &paired, &part, 1000) == 0);
+    MD_CHECK(paired.type == MD_PKT_VIDEO_FRAME && paired.sequence == 11);
+    MD_CHECK(part && paired.payload_len == sizeof(frame) && !memcmp(part, frame, sizeof(frame)));
+    free(part);
+    md_stream_get_stats(st.client, &after);
+    MD_CHECK(after.packets_sent - before.packets_sent == 2);
+    MD_CHECK(after.bytes_sent - before.bytes_sent == 2 * MD_PACKET_HEADER_SIZE + sizeof(clock) + sizeof(frame));
+
     /* Send a packet through TLS and verify */
     const char *msg = "hello-tls";
     int ret = md_stream_send(client, MD_PKT_SESSION_INFO, 1,

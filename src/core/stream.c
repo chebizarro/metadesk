@@ -1279,7 +1279,8 @@ MdStream *md_stream_connect_fips(const char *npub, uint16_t port,
 static int send_packet(MdStream *s, uint8_t type, uint32_t seq,
                        const uint8_t *payload, uint32_t payload_len,
                        uint64_t deadline_ms, bool progress_deadline,
-                       const uint8_t *prefix, uint32_t prefix_len) {
+                       const uint8_t *prefix, uint32_t prefix_len,
+                       const uint8_t *stamp, uint32_t stamp_len, uint32_t stamp_seq) {
     if (payload_len > MD_STREAM_MAX_PAYLOAD - prefix_len) return -1;
     uint32_t wire_len = payload_len + prefix_len;
     if (!s || !RLX_LOAD(s->connected) || (payload_len && !payload) ||
@@ -1303,11 +1304,21 @@ static int send_packet(MdStream *s, uint8_t type, uint32_t seq,
         .timestamp_ms = md_stream_now_ms(),
     };
 
-    if (md_packet_header_write(&hdr, first_record, sizeof(first_record)) < 0)
+    size_t lead = 0;
+    if (stamp_len) {
+        MdPacketHeader clock = hdr;
+        clock.type = MD_PKT_FEATURE;
+        clock.payload_len = stamp_len;
+        clock.sequence = stamp_seq;
+        if (md_packet_header_write(&clock, first_record, sizeof(first_record)) < 0) return -1;
+        memcpy(first_record + MD_PACKET_HEADER_SIZE, stamp, stamp_len);
+        lead = MD_PACKET_HEADER_SIZE + stamp_len;
+    }
+    if (md_packet_header_write(&hdr, first_record + lead, sizeof(first_record) - lead) < 0)
         return -1;
 
-    if (prefix_len) memcpy(first_record + MD_PACKET_HEADER_SIZE, prefix, prefix_len);
-    size_t head_len = MD_PACKET_HEADER_SIZE + prefix_len;
+    size_t head_len = lead + MD_PACKET_HEADER_SIZE + prefix_len;
+    if (prefix_len) memcpy(first_record + lead + MD_PACKET_HEADER_SIZE, prefix, prefix_len);
     if (type == MD_PKT_PING) RLX_STORE(s->ping_send_ms, hdr.timestamp_ms);
     int rc;
     bool shed = false;
@@ -1339,21 +1350,21 @@ static int send_packet(MdStream *s, uint8_t type, uint32_t seq,
         return -1;
     }
 
-    RLX_ADD(s->bytes_sent, (uint64_t)MD_PACKET_HEADER_SIZE + wire_len);
-    RLX_ADD(s->packets_sent, 1);
+    RLX_ADD(s->bytes_sent, (uint64_t)MD_PACKET_HEADER_SIZE + wire_len + lead);
+    RLX_ADD(s->packets_sent, stamp_len ? 2 : 1);
     return 0;
 }
 
 int md_stream_send(MdStream *s, uint8_t type, uint32_t seq,
                    const uint8_t *payload, uint32_t payload_len) {
-    return send_packet(s, type, seq, payload, payload_len, 0, false, NULL, 0);
+    return send_packet(s, type, seq, payload, payload_len, 0, false, NULL, 0, NULL, 0, 0);
 }
 
 int md_stream_send_until(MdStream *s, uint8_t type, uint32_t seq,
                          const uint8_t *payload, uint32_t payload_len,
                          uint64_t deadline_ms) {
     if (!deadline_ms) return -1;
-    return send_packet(s, type, seq, payload, payload_len, deadline_ms, false, NULL, 0);
+    return send_packet(s, type, seq, payload, payload_len, deadline_ms, false, NULL, 0, NULL, 0, 0);
 }
 
 int md_stream_send_progress(MdStream *s, uint8_t type, uint32_t seq,
@@ -1361,7 +1372,23 @@ int md_stream_send_progress(MdStream *s, uint8_t type, uint32_t seq,
     if (!s) return -1;
     uint64_t started = type == MD_PKT_VIDEO_FRAME ? MD_PERF_START() : 0;
     int rc = send_packet(s, type, seq, payload, payload_len,
-                         (uint64_t)md_now_ms() + write_stall_ms(s), true, NULL, 0);
+                         (uint64_t)md_now_ms() + write_stall_ms(s), true, NULL, 0, NULL, 0, 0);
+    if (!rc) MD_PERF_END(video_send, started);
+    return rc;
+}
+
+int md_stream_send_stamped_video(MdStream *s, uint32_t stamp_seq,
+    const uint8_t *stamp, uint32_t stamp_len, uint32_t seq,
+    const uint8_t *data, uint32_t size) {
+    if (!s || !stamp || !stamp_len || stamp_len > MD_FEATURE_PAYLOAD_MAX ||
+        size > MD_STREAM_MAX_PAYLOAD || (size && !data)) return -1;
+    if (!s->ssl || (uint64_t)stamp_len + size + 2 * MD_PACKET_HEADER_SIZE > SSL3_RT_MAX_PLAIN_LENGTH) {
+        if (md_stream_send_progress(s, MD_PKT_FEATURE, stamp_seq, stamp, stamp_len)) return -1;
+        return md_stream_send_progress(s, MD_PKT_VIDEO_FRAME, seq, data, size);
+    }
+    uint64_t started = MD_PERF_START();
+    int rc = send_packet(s, MD_PKT_VIDEO_FRAME, seq, data, size,
+        (uint64_t)md_now_ms() + write_stall_ms(s), true, NULL, 0, stamp, stamp_len, stamp_seq);
     if (!rc) MD_PERF_END(video_send, started);
     return rc;
 }
@@ -1373,7 +1400,7 @@ int md_stream_send_video_chunk(MdStream *s, uint32_t seq, const uint8_t *data,
     uint8_t prefix[MD_VIDEO_CHUNK_PREFIX];
     md_video_chunk_prefix(prefix, size, offset);
     return send_packet(s, MD_PKT_VIDEO_CHUNK, seq, data ? data + offset : NULL, count,
-        (uint64_t)md_now_ms() + write_stall_ms(s), true, prefix, sizeof(prefix));
+        (uint64_t)md_now_ms() + write_stall_ms(s), true, prefix, sizeof(prefix), NULL, 0, 0);
 }
 
 void md_stream_set_write_pressure(MdStream *s, MdStreamWritePressure cb, void *data) {

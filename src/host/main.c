@@ -854,10 +854,14 @@ static void *host_write_packets(void *arg) {
             socket_bulk = bulk;
         }
         uint64_t write_start = chunks ? md_monotonic_ns() : 0;
-        int rc = stamp_len ? md_stream_send_progress(client, MD_PKT_FEATURE, stamp_seq,
-                                                     stamp, (uint32_t)stamp_len) : 0;
-        if (!rc && !fragments)
-            rc = md_stream_send_progress(client, pkt.type, seq, pkt.data, (uint32_t)pkt.len);
+        int rc = 0;
+        if (!fragments) {
+            rc = stamp_len ? md_stream_send_stamped_video(client, stamp_seq, stamp,
+                     (uint32_t)stamp_len, seq, pkt.data, (uint32_t)pkt.len) :
+                 md_stream_send_progress(client, pkt.type, seq, pkt.data, (uint32_t)pkt.len);
+        } else if (stamp_len) {
+            rc = md_stream_send_progress(client, MD_PKT_FEATURE, stamp_seq, stamp, (uint32_t)stamp_len);
+        }
         for (uint32_t sent = 0; !rc && sent < fragment_bytes;) {
             uint32_t n = fragment_bytes - sent;
             if (n > chunk_max) n = chunk_max;
