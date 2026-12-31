@@ -12,6 +12,7 @@ static int fixture_recv(MdStream *, MdPacketHeader *, uint8_t **, struct AVBuffe
 static MdOverlayAction fixture_take_action(void *ctx, MdStream *stream, MdOverlay *overlay);
 #define main md_client_main_not_run
 #define md_stream_recv_video_ref fixture_recv
+#define md_audio_video_schedule fixture_video_schedule
 /* Only pump_client_ui calls this; ctx and stream are its parameters. */
 #define md_overlay_take_action(overlay) fixture_take_action(ctx, stream, overlay)
 /* terminal_view.h's declaration becomes fixture_terminal_receive's. */
@@ -20,17 +21,41 @@ static MdOverlayAction fixture_take_action(void *ctx, MdStream *stream, MdOverla
 #undef md_terminal_receive
 #undef md_overlay_take_action
 #undef md_stream_recv_video_ref
+#undef md_audio_video_schedule
 #undef main
+
+#ifdef MD_HAVE_CLIENT_AUDIO
+static bool trace_av;
+static unsigned initial[3], held[3], held_over_30ms;
+static uint64_t max_hold_ns;
+MdAudioVideo md_audio_video_schedule(uint64_t audio_ns, uint64_t video_ns, uint64_t held_ns);
+
+MdAudioVideo fixture_video_schedule(uint64_t audio_ns, uint64_t video_ns, uint64_t held_ns) {
+    MdAudioVideo action = md_audio_video_schedule(audio_ns, video_ns, held_ns);
+    if (trace_av) {
+        (held_ns ? held : initial)[action]++;
+        if (held_ns && action != MD_AUDIO_VIDEO_HOLD) {
+            held_over_30ms += held_ns >= UINT64_C(30000000);
+            if (held_ns > max_hold_ns) max_hold_ns = held_ns;
+        }
+    }
+    return action;
+}
+#endif
 
 /* Count video packets received from the wire, not frames shown at vsync. */
 #define VIDEO_SAMPLE_INTERVALS 600u
 static bool sample_video;
+/* Benchmark the original allocation/copy path with the same viewer and colour handling. */
+static bool unpooled_video;
 static unsigned video_intervals;
 static uint64_t first_video_ns;
 
 static int fixture_recv(MdStream *stream, MdPacketHeader *hdr, uint8_t **payload,
                         AVBufferRef **video_ref, uint32_t timeout_ms) {
-    int rc = md_stream_recv_video_ref(stream, hdr, payload, video_ref, timeout_ms);
+    *video_ref = NULL;
+    int rc = unpooled_video ? md_stream_recv(stream, hdr, payload, timeout_ms)
+                            : md_stream_recv_video_ref(stream, hdr, payload, video_ref, timeout_ms);
     if (!rc && hdr->type == MD_PKT_VIDEO_FRAME && sample_video &&
         video_intervals < VIDEO_SAMPLE_INTERVALS) {
         uint64_t now = md_monotonic_ns();
@@ -251,9 +276,21 @@ done:
 
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--check-video-colors")) return check_video_colors();
+    unpooled_video = getenv("MD_PERF_UNPOOLED_VIDEO") != NULL;
 #ifdef MD_HAVE_CLIENT_AUDIO
     if (argc == 2 && !strcmp(argv[1], "--check-video-hold")) return check_video_hold();
 #endif
     setvbuf(stdout, NULL, _IOLBF, 0);
-    return md_client_main_not_run(argc, argv);
+#ifdef MD_HAVE_CLIENT_AUDIO
+    trace_av = getenv("MD_PERF_TRACE_AV_HOLD") != NULL;
+#endif
+    int rc = md_client_main_not_run(argc, argv);
+#ifdef MD_HAVE_CLIENT_AUDIO
+    if (trace_av)
+        printf("fixture: A/V decisions show/hold/drop initial=%u/%u/%u held=%u/%u/%u "
+               "held resolutions >=30ms=%u max=%.2fms\n",
+               initial[0], initial[1], initial[2], held[0], held[1], held[2],
+               held_over_30ms, max_hold_ns / 1e6);
+#endif
+    return rc;
 }

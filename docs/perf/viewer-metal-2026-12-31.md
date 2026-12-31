@@ -24,7 +24,57 @@ All times are ms. Interval jitter is the present-interval p95 minus p50. Load is
 - **Reader:** median CPU/frame 5.59→5.43; median jitter 18.87→18.87; capture→present medians p50 18.87→20.97 and p95 29.36→29.36. Small CPU savings did not translate to latency or jitter gains. Do not ship the reader. Inline decode submit was ≤2.62 ms at p95 in this comparison, vs a 16.67 ms frame budget. The fixture did not establish decode as the pacing bottleneck, so no decode worker was tested.
 - **Pooling + colour:** median CPU/frame 5.00→4.84; median jitter 18.87→18.87 with the same 14.68–18.87 spread. Capture→present medians p50 16.78→20.97 and p95 25.17→75.50. The p95 ranges overlap (18.87–80.37 and 27.26–75.50), and paired results vary in direction. All six runs held audio/PTY, without reconnects, at 59.78–59.95 wire fps; this does not establish unchanged capture-to-present timing. Follow-up: `md-1ujr.37`.
 
-## W2 follow-up (md-1ujr.37)
+## Quiet-machine pool-only A/B (md-1ujr.37)
+
+Integrated revision `ac36cc2` plus the fixture switches, M4 Max/macOS 27.0.1.
+Same synthetic 1080p60 motion host, client binary, accelerated Cocoa/Metal
+renderer, vsync-off setting, colour metadata and SDL dummy audio on both arms.
+Only compressed receive/submit changed: unpooled used `md_stream_recv` then
+copied into the decoder packet; pooled used `md_stream_recv_video_ref` and
+submitted the referenced buffer. Both arms retained fragment scratch reuse.
+No colour-path source was reverted; keeping it identical isolates pooling.
+The fixture asserted it got Metal rather than a software renderer.
+
+Repeat serially, taking `uptime` immediately before each run. `UNPOOLED` below
+is 1 for unpooled, 0 for pooled; choose a different label per run:
+
+```sh
+uptime
+MD_PERF_METAL=1 MD_PERF_TRACE_AV_HOLD=1 MD_PERF_UNPOOLED_VIDEO=$UNPOOLED \
+  MD_PERF_CASE=1080p-motion MD_PERF_LABEL=$LABEL \
+  meson test -C build --benchmark --no-rebuild -j1 'stream performance'
+```
+
+| Order | Arm | 1/5/15-min load | Presents | Capture→present p95/p99 ms | Frame interval p95 ms | Decode submit p95 ms |
+|---:|---|---|---:|---:|---:|---:|
+| 1 | Unpooled 1 | 5.77/5.79/7.39 | 899 | 32.45/32.45 | 16.78 | 2.10 |
+| 2 | Pooled 1 | 5.67/5.77/7.35 | 897 | 31.07/31.07 | 18.87 | 2.36 |
+| 3 | Pooled 2 | 6.17/5.89/7.36 | 869 | 23.07/23.07 | 18.87 | 3.67 |
+| 4 | Unpooled 2 | 5.71/5.80/7.30 | 894 | 35.69/35.69 | 18.87 | 3.93 |
+| 5 | Unpooled 3 | 5.22/5.69/7.23 | — | — | — | — |
+| 6 | Pooled 3 | 5.78/5.80/7.25 | 891 | 31.46/31.46 | 18.87 | 4.19 |
+| 7 | Unpooled 4 | 4.85/5.53/6.99 | 847 | 29.36/37.75 | 33.55 | 5.24 |
+| 8 | Pooled 4 | 4.60/5.44/6.93 | 891 | 31.46/31.46 | 20.97 | 5.77 |
+
+Unpooled 3 stopped on `fixture: echo lost`, without a valid latency report.
+It remains a failed run; pair 4 supplied an additional matched observation.
+The valid pairs (1/2/4) give p95 medians **32.45 → 31.07 ms** with overlapping
+ranges (29.36–35.69 vs 23.07–31.46 ms); paired p95 changed in both directions.
+Wire delivery was 59.79–60.00 fps and audio/PTY stayed active in all completed
+samples. The fixture counted 0–8 initial hold decisions per completed run,
+with no scheduled held-frame show/drop and no recorded held resolution of
+30 ms or more. Hold rechecks are not distinct frames; a held frame can also be
+superseded without a hold-scheduler show/drop decision. Presentation and decode
+metrics varied in both arms; there was no recurring 75 ms pooled tail to fix.
+This does not attribute the historical combined-change result to colour or any
+other single cause. No production viewer change was made.
+
+Viewer-hold and busy-stream guards passed. The separate 720p headless loopback
+benchmark passed the 67.11 ms p95 guard (18.87 ms p95, 20.97 ms p99; launch
+load 5.75/5.76/7.13). Raw local logs and full `uptime` lines are under
+`build-vt/quiet/`.
+
+## Earlier W2 preflight
 
 A quiet interleave isolating pooling from colour metadata was not available on
 this shared Mac. No new capture-to-present sample is comparable to the P/Q

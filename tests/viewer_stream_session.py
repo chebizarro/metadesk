@@ -85,6 +85,7 @@ def run(binding, viewer, crypto, *, case=None):
     hold = HOLD_S if case is None else 13
     cache_mode = os.environ.get("MD_PERF_RELAY_CACHE") if case else None
     assert cache_mode in (None, "cold", "warm")
+    metal = bool(case and sys.platform == "darwin" and os.environ.get("MD_PERF_METAL") == "1")
     with tempfile.TemporaryDirectory(prefix="md-ky28-") as tmp:
         root = Path(tmp).resolve()
         config = "Library/Application Support" if sys.platform == "darwin" else ".config"
@@ -158,6 +159,12 @@ def run(binding, viewer, crypto, *, case=None):
                               SDL_AUDIODRIVER="dummy")
             if case:
                 viewer_env["MD_PERF_REPORT"] = str(root / "viewer.json")
+                if metal:
+                    viewer_env.update(SDL_VIDEODRIVER="cocoa", SDL_RENDER_DRIVER="metal",
+                                      SDL_RENDER_VSYNC="0")
+                for option in ("MD_PERF_UNPOOLED_VIDEO", "MD_PERF_TRACE_AV_HOLD"):
+                    if os.environ.get(option) == "1":
+                        viewer_env[option] = "1"
             viewer_args = [viewer, "--host", "127.0.0.1", "--port", port, "--npub", HOST_NPUB,
                               "--relay", url, "--timeout", "10000",
                               "--socket-signer", str(root / "client.sock"),
@@ -185,6 +192,8 @@ def run(binding, viewer, crypto, *, case=None):
             host.wait("nostr bridge ready, waiting for session requests")
             client = Process(viewer_args, viewer_env)
             children.append(client)
+            if metal:
+                client.wait("render: SDL renderer 'metal' (accelerated)")
             client.wait("client: receiving stream")
             host.wait("host: streaming to client #1")
             client.wait("fixture: audio playing")
