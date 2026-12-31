@@ -471,6 +471,7 @@ char *md_session_request_to_json(const MdSessionRequest *req) {
     if (req->input_edges && !cJSON_AddBoolToObject(root, "input_edges", true)) goto fail;
     if (req->video_chunks && !cJSON_AddBoolToObject(root, MD_VIDEO_CHUNKS_TOKEN, true)) goto fail;
     if (req->live_grants && !cJSON_AddBoolToObject(root, "live_grants", true)) goto fail;
+    if (req->audio_credit_window && !cJSON_AddBoolToObject(root, "audio_credit_window", true)) goto fail;
     if (req->file_credit_window && !cJSON_AddBoolToObject(root, "file_credit_window", true)) goto fail;
     if ((req->features && (!req->live_grants || !req->capabilities)) ||
         md_features_write(root, req->features)) goto fail;
@@ -549,6 +550,7 @@ int md_session_request_from_json(const char *json, MdSessionRequest *out) {
 
     if (read_optional_flag(root, "startup_wait", &out->startup_wait) ||
         read_optional_flag(root, "live_grants", &out->live_grants) ||
+        read_optional_flag(root, "audio_credit_window", &out->audio_credit_window) ||
         read_optional_flag(root, "file_credit_window", &out->file_credit_window) ||
         read_optional_flag(root, MD_VIDEO_CHUNKS_TOKEN, &out->video_chunks) ||
         read_optional_flag(root, "input_edges", &out->input_edges) || clipboard_read(root,&out->clipboard_directions)) { cJSON_Delete(root); return -1; }

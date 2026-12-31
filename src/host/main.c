@@ -203,6 +203,7 @@ typedef struct {
     HostMcpAcl   *mcp_acl; /* fixed before creating the stream Nostr bridge */
     MdSession    *session;
     bool input_edges;            /* negotiated per session, host thread only */
+    bool audio_credit_window;    /* viewer advertised extended audio credit */
     bool file_credit_window;     /* viewer advertised full-window upload support */
     atomic_bool input_release_failed;
     MdHostAccess *access;
@@ -1045,6 +1046,7 @@ static void host_rearm_request(HostCtx *ctx) {
                           strerror(released));
     if (ctx->access) md_host_access_release(ctx->access, ctx->pending_req.request_id);
     ctx->input_edges = false;
+    ctx->audio_credit_window = false;
     ctx->file_credit_window = false;
     ctx->approved_caps = ctx->approved_features = 0;
     ctx->grant_source = MD_HOST_GRANT_NONE;
@@ -1713,6 +1715,7 @@ static int host_publish_session_accept(HostCtx *ctx, MdAccountBinding *owner) {
     acc.startup_until = ctx->startup_until;
     acc.input_edges = ctx->input_edges = ctx->pending_req.input_edges &&
         (acc.granted & MD_CAP_INPUT);
+    ctx->audio_credit_window = ctx->pending_req.audio_credit_window;
     ctx->file_credit_window = ctx->pending_req.file_credit_window;
     acc.video_chunks = ctx->session->video_chunks = ctx->pending_req.video_chunks &&
         (acc.granted & MD_CAP_VIDEO);
@@ -2063,9 +2066,12 @@ static void host_audio_live_feature(HostCtx *ctx, const MdFeatureFrame *frame,
             ctx->audio_live.id = id;
             ctx->audio_live.epoch = ctx->control_epoch;
             ctx->audio_live.deadline = md_monotonic_ns() + UINT64_C(2000000000);
-            static const uint8_t ready[] = "{\"status\":\"ready\"}";
+            op->audio_credit_window = ctx->audio_credit_window;
+            const char *ready = op->audio_credit_window
+                ? "{\"status\":\"ready\",\"audio_credit_window\":true}"
+                : "{\"status\":\"ready\"}";
             MdFeatureFrame state = {.feature = MD_WIRE_AUDIO_LIVE, .kind = MD_FEATURE_STATE,
-                .operation_id = op->id, .body = ready, .body_len = sizeof(ready)-1};
+                .operation_id = op->id, .body = (const uint8_t *)ready, .body_len = strlen(ready)};
             if (host_enqueue_feature(ctx, &state, ctx->control_epoch, MD_SEND_ORDERED))
                 op->opened = true;
             else error = "{\"error\":\"unavailable\"}";

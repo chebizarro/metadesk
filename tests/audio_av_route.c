@@ -53,7 +53,8 @@ typedef struct {
     unsigned idr_bytes;           /* zero uses the ordinary 30 KiB keyframe */
     uint64_t outage_every_ns, outage_ns;
     uint64_t duration_ns;
-    bool internet_jitter, large_recovery;
+    bool internet_jitter;         /* 50–500 ms base RTT, varying reverse delay */
+    bool large_recovery;
     enum { ROUTE_CLEAN, ROUTE_STALLS, ROUTE_CONGESTED } kind;
 } RouteShape;
 
@@ -609,6 +610,7 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     memset(&ctx, 0, sizeof(ctx));
     ctx.session = &s;
     ctx.services = &services;
+    ctx.audio_credit_window = shape->internet_jitter;
     ctx.quality.bitrate = shape->bytes_per_s ? (uint32_t)shape->bytes_per_s * 8 : MD_ENCODER_DEFAULT_BITRATE;
     atomic_init(&r->fresh_rtt, 0);
     if (getenv("MD_ROUTE_ENCODED")) {
@@ -638,6 +640,7 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     MD_CHECK(!pthread_create(&r->source, NULL, route_source, r));
 
     bool opened = false;
+    uint32_t audio_credit = MD_AUDIO_CREDIT;
     uint64_t incoming_stamp = 0;
     uint32_t incoming_seq = 0;
     unsigned revision = pb ? md_audio_playback_revision(pb) : 0;
@@ -673,8 +676,11 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
                         }
                     } else if (!opened && cJSON_IsString(status) && !strcmp(status->valuestring, "ready")) {
                         opened = true;
+                        bool extended = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(json, "audio_credit_window"));
+                        MD_CHECK(extended == ctx.audio_credit_window);
+                        if (extended) audio_credit = MD_FEATURE_AUDIO_CREDIT_MAX;
                         MD_CHECK(route_send(p.peer, &seq, &(MdFeatureFrame){.feature = MD_WIRE_AUDIO_LIVE,
-                            .kind = MD_FEATURE_CREDIT, .operation_id = 1, .value = MD_AUDIO_CREDIT}));
+                            .kind = MD_FEATURE_CREDIT, .operation_id = 1, .value = audio_credit}));
                     }
                     cJSON_Delete(json);
                 } else if (f.kind == MD_FEATURE_DATA) {
@@ -693,7 +699,7 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
                         f.body_len - MD_FEATURE_AUDIO_HEADER, now));
                     MD_CHECK(route_send(p.peer, &seq, &(MdFeatureFrame){.feature = MD_WIRE_AUDIO_LIVE,
                         .kind = MD_FEATURE_CREDIT, .operation_id = 1, .position = f.position + 1,
-                        .value = MD_AUDIO_CREDIT}));
+                        .value = audio_credit}));
                 }
             }
         }
@@ -792,9 +798,9 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
                n ? (route_pct(intervals, n, 95) - route_pct(intervals, n, 50)) / 1e6 : NAN,
                n ? route_pct(latency, n, 95) / 1e6 : NAN);
     }
-    /* The jitter scenario is observational: a 500 ms RTT exceeds the
-     * existing 160 ms audio credit window. Do not weaken the normal guards. */
-    if (shape->internet_jitter) return (unsigned)atomic_load(&md_test_failures) - failures_before;
+    /* The encoded jitter run stays observational (residual resets with real
+     * video, md-1ujr.39); the synthetic high-RTT credit run asserts below. */
+    if (shape->internet_jitter && r->encoder) return (unsigned)atomic_load(&md_test_failures) - failures_before;
     if (shape->large_recovery && !getenv("MD_ROUTE_LEGACY")) {
         /* At 60 Hz, a 160 KiB IDR spans about ten capture periods. Keep
          * its deltas and do not request another IDR. The separate clean and
@@ -810,6 +816,11 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     MD_CHECK(res.measured >= 20 && res.measured * 2 >= expected);
     uint64_t m50 = route_pct(res.latency, res.measured, 50), e50 = route_pct(r->estimates, r->nestimates, 50);
     MD_CHECK((m50 > e50 ? m50 - e50 : e50 - m50) <= 40 * ROUTE_MS);
+    if (shape->internet_jitter) {
+        MD_CHECK(!r->starved && r->resets == 1); /* opening anchor only */
+        MD_CHECK(route_pct(res.latency, res.measured, 95) <= 250 * ROUTE_MS);
+        MD_CHECK(res.skews >= 30 && route_pct(res.skew, res.skews, 95) <= 100 * ROUTE_MS);
+    }
     if (shape->kind == ROUTE_CLEAN) {
         /* Plan §5 phase 4 on a clean local route. */
         MD_CHECK(!res.mismatched);
@@ -904,6 +915,13 @@ static int test_audio_av_route(void) {
         md_perf_init();
         route_run(&starvation, output);
         md_perf_finish();
+        return md_test_report();
+    }
+    static const RouteShape jitter_credit = {.name = "internet jitter credit", .delay_ns = 25 * ROUTE_MS,
+        .internet_jitter = true, .bytes_per_s = 250000, .buffer = 48000,
+        .duration_ns = 8000 * ROUTE_MS, .kind = ROUTE_CONGESTED};
+    if (getenv("MD_ROUTE_AUDIO_HIGH_RTT")) {
+        route_run(&jitter_credit, output);
         return md_test_report();
     }
     route_run(&clean, output);

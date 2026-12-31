@@ -875,6 +875,9 @@ static int negotiate_session(MdNostr *nostr, ClientCtx *ctx,
         .tree_format = MD_TREE_FORMAT_COMPACT,
         .clipboard_directions=ctx->clipboard_requested,
         .live_grants = true,
+#ifdef MD_HAVE_CLIENT_AUDIO
+        .audio_credit_window = true,
+#endif
         .file_credit_window = true,
         .features = ctx->requested_features,
         .input_edges = true,
@@ -1829,9 +1832,13 @@ static void client_audio_start(ClientCtx *ctx) {
 }
 
 static bool client_audio_credit(ClientCtx *ctx, MdFeatureOperation *op, uint64_t pos) {
+    /* Grant a fixed ceiling to cover RTT spikes from the first packet.
+     * Credit permits sending current audio; it does not set playout depth. */
     MdFeatureFrame credit = {.feature = MD_WIRE_AUDIO_LIVE, .kind = MD_FEATURE_CREDIT,
-        .operation_id = op->id, .position = pos, .value = MD_AUDIO_CREDIT};
-    return md_feature_credit(&op->flow[MD_FEATURE_HOST], true, pos, credit.value) == MD_FEATURE_OK &&
+        .operation_id = op->id, .position = pos,
+        .value = op->audio_credit_window ? MD_FEATURE_AUDIO_CREDIT_MAX : MD_AUDIO_CREDIT};
+    return md_feature_audio_credit(&op->flow[MD_FEATURE_HOST], op->audio_credit_window,
+                                   pos, credit.value) == MD_FEATURE_OK &&
            client_queue_feature(ctx, &credit, MD_SEND_PROGRESS);
 }
 
@@ -1859,6 +1866,8 @@ static void client_audio_feature(ClientCtx *ctx, const MdFeatureFrame *frame,
             ctx->incoming_sequence = expected;
         } else if (!op->opened && cJSON_IsString(status) && !strcmp(status->valuestring, "ready")) {
             op->opened = true;
+            op->audio_credit_window =
+                cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(json, "audio_credit_window"));
             if (!client_audio_credit(ctx, op, 0)) client_audio_stop(ctx, "Audio flow failed", true);
         } else client_audio_stop(ctx, "Host stopped audio or audio is unavailable", false);
     } else if (frame->kind == MD_FEATURE_DATA) {

@@ -174,6 +174,7 @@ typedef struct {
     bool         video_chunks;    /* understands v1 video fragments */
     bool         startup_wait;     /* understands session_pending */
     bool         live_grants;      /* optional v1 stream grant updates */
+    bool         audio_credit_window; /* viewer accepts extended credit on audio ready */
     bool         file_credit_window; /* viewer accepts full-window upload grants */
     bool         stream_tls;       /* supports pinned TLS 1.3 */
     char         fips_addr[128];   /* client's npub / FIPS addr  */

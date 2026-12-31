@@ -734,10 +734,11 @@ static void test_live_grants(void) {
     MdSessionRequest req;
     MdSessionAccept acc;
     MD_CHECK(!md_session_request_from_json("{\"type\":\"session_request\"}", &req) &&
-        !req.live_grants && !req.file_credit_window);
+        !req.live_grants && !req.file_credit_window && !req.audio_credit_window);
     req.file_credit_window = true;
+    req.audio_credit_window = true;
     char *request = md_session_request_to_json(&req);
-    MD_CHECK(request && !md_session_request_from_json(request, &req) && req.file_credit_window);
+    MD_CHECK(request && !md_session_request_from_json(request, &req) && req.file_credit_window && req.audio_credit_window);
     free(request);
     MD_CHECK(md_session_request_from_json("{\"type\":\"session_request\",\"file_credit_window\":1}", &req) < 0);
     MD_CHECK(!md_session_accept_from_json("{\"type\":\"session_accept\"}", &acc) && !acc.live_grants);
