@@ -10,7 +10,7 @@ Give metadesk four new capabilities — still screenshots, audio (live to the vi
 ### From the Phase 1.5 interview (2026-12-24)
 | Topic | Decision |
 |---|---|
-| Shell | **Full interactive PTY shell for agents**, as a new separately granted capability. Arbitrary control of the host is the purpose of the app. The md-uf86 design's "Rejected" verdict on arbitrary command lines was a design-agent recommendation the owner never adopted (its recorded owner decisions, d2f3594, do not address it). |
+| Shell | **Full interactive PTY shell for agents**, as a new separately granted capability. Arbitrary control of the host is the purpose of the app. |
 | Consumers | **Both MCP agents and the human viewer, sharing one host-side service.** |
 | Audio | **Both**: agents record bounded clips *and* live audio streams to the human viewer, from a shared capture backend. |
 | Files | **Bidirectional agent transfer (download and upload) plus drag-and-drop / copy for the human viewer.** |
@@ -215,7 +215,7 @@ Shell additionally requires the supervised shell profile (§2.8); listing it in 
 - Old viewers never receive the field or extension packets.
 - This does **not** solve old private-policy readers: an old build reading a `v1:` record containing a new token denies that principal entirely. Upgrade every reader before writing new tokens; before rolling back, remove the new tokens with an updated writer and verify policy propagation.
 
-**Shell and launch.** `shell` does not follow from `launch`, `input` or `agent`, and `shell` does not grant the catalogue API. The owner decision supersedes md-uf86's rejection of a **separately granted PTY**, not the catalogue's ban on arbitrary program, argument and environment overrides. Leave the accepted md-uf86 design intact and cross-reference it.
+**Shell and launch.** `shell` does not follow from `launch`, `input` or `agent`, and `shell` does not grant the catalogue API. `launch` stays a catalogue of tracked app launches; arbitrary commands go through `shell`. Cross-reference the md-uf86 design.
 
 ### 2.3 Binary session extension
 

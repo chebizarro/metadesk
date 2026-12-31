@@ -70,8 +70,9 @@ Two consequences shape everything below.
 - Allow only launches from a **host-local catalogue with typed parameter slots**:
   owner-written, owner-only, never read from relays. With no catalogue there is
   no launch support, and the bit is removed from the host's supported mask, the
-  way Linux removes `clipboard` today. Agents never send a command line, an
-  environment, an executable path or a shell string.
+  way Linux removes `clipboard` today. Running arbitrary commands is what the
+  separate `shell` grant is for ([host PTY](../host-pty.md)); `launch` adds
+  tracked, revocable launches of named apps with pids and exit codes.
 - Launched processes are **tracked and owned by the principal** that started
   them. Revoking `launch`, removing or locally denying the principal, a kick,
   host stop and explicit terminate all end them, by the same rule as releasing
@@ -205,13 +206,12 @@ Agents then use ordinary `metadesk_subtree` and `metadesk_find`.
   (to 64 entries), `capability()` in `managed_store.c`, and the management IPC
   exact-mask validation.
 - Required for launch: AGENT and LAUNCH. INPUT is not required: a smoke test that
-  launches an app and reads its tree is legitimate. **Be honest about the
-  combination**, though. On an unlocked desktop an agent with `input` can
-  already start most programs by keyboard (Win+R, Spotlight, the GNOME
-  overview). So `agent,input,launch` adds reliability, pids and lifecycle, not
-  fundamentally new reach. The catalogue is a real boundary only for principals
-  **without** `input`, and against confused-deputy arguments (§5). The Access
-  page and the docs must say so.
+  launches an app and reads its tree is legitimate. An agent with `input` can
+  already start any program by keyboard (Win+R, Spotlight, the GNOME overview)
+  or by typing into a terminal, and `shell` runs commands directly, so `launch`
+  adds reliability, pids and lifecycle rather than new reach. The catalogue is
+  an interface for structured, parameterised launches, not a security
+  boundary.
 - **Compatibility.** Old hosts and old MCP readers treat a grant containing
   `launch` as invalid, so that principal gets zero everywhere on old builds,
   including video. That is fail-closed and acceptable. Release notes must say
@@ -256,9 +256,9 @@ Agents then use ordinary `metadesk_subtree` and `metadesk_find`.
 
 ### 4.3 Host-side policy: comparing the options
 
-| Option | Expressiveness for testing | Abuse ceiling for a launch-only principal | Verdict |
+| Option | Expressiveness for testing | Reach | Verdict |
 |---|---|---|---|
-| A. Arbitrary command lines (`argv`, cwd, env from the agent) | Complete | Remote shell as the desktop user. Persistence, data theft, anything. | **Rejected.** It turns `launch` into code execution and makes every other control decoration. |
+| A. Arbitrary command lines (`argv`, cwd, env from the agent) | Complete | Anything the desktop user can do | **Not needed in `launch`.** Arbitrary commands are what the `shell` grant is for; `launch` exists for tracked launches with structured results. |
 | B. Named catalogue, fixed arguments only | Too low: tests need an input file, a URL, a mode flag | Exactly the listed programs | Too rigid; owners would work around it with wrapper scripts, which is worse. |
 | C. Named catalogue plus **typed parameter slots** | Enough for parameterised tests | Listed programs, with values validated per slot | **Recommended** |
 
@@ -310,9 +310,8 @@ Rules:
   - Windows refuses `.bat`, `.cmd`, `.ps1`, `.vbs`, `.js`, `.lnk`, `.url` and
     `.msc` targets: `cmd.exe` re-parses batch arguments (the "BatBadBut" class),
     and the others go through file associations.
-  - Interpreters (`python`, `node`, `powershell`, `bash`, …) are allowed only with
-    **fixed** arguments. The validator warns, and requires `"interpreter": true`
-    to acknowledge it.
+  - Interpreters (`python`, `node`, `powershell`, `bash`, …) are ordinary
+    programs: their arguments are literals or slots like any other entry's.
 - **Args.** Each element is a literal string or a whole-argument slot with an
   optional literal `prefix`. There is no concatenation inside literals and no
   shell. On Windows the host builds the command line from argv with the
@@ -416,7 +415,7 @@ journald on Linux, `os_log` on macOS, `%LOCALAPPDATA%\Metadesk\Logs` on Windows
 | T2 | Relay tampering or replay | Launch requests never cross relays. They arrive on the pinned TLS 1.3 bound stream (one-use token) or as NIP-98 HTTP requests with replay cache, URL, method and payload hash checks (`docs/mcp-auth.md`). Relays carry only the signed, NIP-44-encrypted allowlist. A relay can **delay** a revocation by withholding the newer list; that existing risk is accepted in `docs/access.md`. The local deny and terminate paths need no relay. A relay cannot forge a grant (host-author signature and decryption). |
 | T3 | Confused deputy through arguments | No shell. Whole-argument typed slots. Metadesk does the quoting. Leading `-` is refused by default to stop option injection. File slots are canonicalised under roots with link-escape checks. Batch and script targets are refused on Windows. Fixed cwd. No agent-controlled environment, so no `LD_PRELOAD`, `NODE_OPTIONS` or `DYLD_INSERT_LIBRARIES`. |
 | T4 | Confused deputy through file associations | The host never opens an agent-supplied path or URL through ShellExecute, `xdg-open`, `gio open` or `open`. The catalogue names the program; the slot is just an argument. |
-| T5 | Escape from the catalogue through a launched app (shell, terminal, browser, file manager, IDE, Office macros) | **Consciously accepted and made visible.** Any such entry is equivalent to arbitrary execution for a principal that also has `input`. The validator labels entries whose program basename matches a known-shell, browser or terminal list as `"broad": true`, and the Access page shows "this grant can run arbitrary programs". It is not a boundary, only honesty. |
+| T5 | A launched app runs other programs (shell, terminal, browser, file manager, IDE, Office macros) | Expected. A launched terminal or IDE can do anything the desktop user can, which is the same reach as `shell`, or `input` plus a terminal. Such entries are ordinary catalogue entries. |
 | T6 | Persistence (the launched app installs autostart, a service or a scheduled task) | Not prevented: the app runs with the user's rights. Tracked termination does not undo it. **Mitigation is operational:** use dedicated test users and revert VM snapshots (§8). It is documented. |
 | T7 | Privilege boundaries | The child runs as the host user in the same session. No elevation (§4.5). On macOS LaunchServices keeps the host's Screen Recording and Accessibility grants from passing to the child (§6.3). Inherited handles are closed: on Windows `bInheritHandles=FALSE` (or an empty `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`); on POSIX close-on-exec plus `closefrom(3)` in the child. The bound TLS socket, management socket, signer pipes and credential handles must not leak. Credential-less loopback MCP never gets `launch` (§4.2). |
 | T8 | Catalogue tampering | The catalogue is a same-user file. The host-management doc already puts same-user native processes inside the trust boundary. Owner-only file checks stop other local accounts. Optional `sha256` or (Windows) Authenticode publisher pins per entry catch accidental drift; they are optional because apps under test are rebuilt every run. |
@@ -671,15 +670,11 @@ is not for long-lived processes (phase 0).
    *Recommendation:* exclude in phase 1, so all remote launch authority is
    revocable through the allowlist. A CI that wants bearer convenience can use
    stdio on the VM.
-5. **Artifact retrieval.** Is getting test outputs (files) off the host in
-   scope for Metadesk?
-   *Recommendation:* not now. Use VM tooling (shared folders, SSH). Treat it as a
-   future separate `files` capability with its own design, never as a side
-   effect of `launch`.
-   *Update (2026-12-25):* that separate capability now exists. The agent
-   capabilities plan added `files-read` export roots, and md-186e's write-up,
-   [host file roots: retrieving test artifacts](../host-file-roots.md#retrieving-test-artifacts-from-launched-apps), describes how a catalogue entry names the output location and how
-   the agent collects it.
+5. **Artifact retrieval.** Test outputs come off the host through Metadesk's
+   file transfer: the `files-read` feature over export roots.
+   [Host file roots: retrieving test artifacts](../host-file-roots.md#retrieving-test-artifacts-from-launched-apps)
+   describes how a catalogue entry names the output location and how the agent
+   collects it.
 6. **First platform.**
    *Recommendation:* Windows first, because it is the owner's VM case and has no
    OS consent barrier. macOS needs md-wdi3 first, and GNOME needs question 2.
@@ -692,7 +687,7 @@ These override the recommendations above where they differ.
 2. Off-by-default unattended portal restore on GNOME test VMs. Accepted; first verify GNOME honours saved tokens.
 3. Launched apps are kept 120 s after a network drop. Accepted.
 4. Bearer-token MCP clients do not get `launch` in the first phase. Accepted.
-5. Getting test output files off the host is out of scope here and is filed as a future research spike (`md-186e`). Resolved outside launch by the `files-read` feature; see [host file roots: retrieving test artifacts](../host-file-roots.md#retrieving-test-artifacts-from-launched-apps).
+5. Test output files come off the host through the `files-read` feature (`md-186e`); see [host file roots: retrieving test artifacts](../host-file-roots.md#retrieving-test-artifacts-from-launched-apps).
 6. **Changed:** the first implementation covers all supported platforms (Windows, Linux GNOME, macOS), not Windows first. The Windows-only phasing above is superseded; macOS work depends on `md-wdi3`.
 
 Work is tracked as `md-uf86.1`–`md-uf86.10`. Not part of `v0.1.0-alpha.6`.
