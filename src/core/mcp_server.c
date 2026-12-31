@@ -33,21 +33,16 @@ struct MdMcpServer {
     /* State */
     _Atomic int      init_state;
     pthread_mutex_t  sub_mu;   /* protects subscriptions only */
-    pthread_mutex_t  dispatch_mu; /* serializes request dispatch */
-    pthread_mutex_t  sink_mu;     /* short-lived sink/owner metadata lock */
+    /* Keep the handshake, reply writes and non-opted-in handlers serialized:
+     * legacy/provider callbacks without a concurrency contract rely on it.
+     * Contextual handle and lease state belongs to MdMcpContext.mu instead. */
+    pthread_mutex_t  dispatch_mu;
+    pthread_mutex_t  input_mu;    /* ordered input; never acquired under dispatch_mu */
+    pthread_mutex_t  sink_mu;     /* default sink and publication fences */
     bool            fenced;      /* protected by sink_mu */
     bool            quiesced;    /* protected by sink_mu */
     atomic_bool     tools_list_changed; /* advertise tools.listChanged */
-    bool            dispatch_active;
-    pthread_t       dispatch_owner;
-
-    /* Per-request sink and owner are published under sink_mu. Only the
-     * dispatch owner may use this sink; other threads use write_fn. */
-    MdMcpWriteFn     active_sink;
-    void            *active_sink_ud;
     MdMcpContext    *context;
-    uint32_t         active_features;
-    uint32_t         active_caps; /* caller grant of the active dispatch */
 
     /* Registered tools */
     MdMcpTool        tools[MD_MCP_MAX_TOOLS];
@@ -62,16 +57,26 @@ struct MdMcpServer {
     int              subscription_count;
 };
 
+/* Borrowed only on the dispatching thread, never published to workers. */
+typedef struct {
+    MdMcpServer *server;
+    MdMcpWriteFn sink;
+    void *userdata;
+    uint32_t caps, features;
+} RequestBinding;
+
+static _Thread_local const RequestBinding *request_binding;
+
 /* ── Helpers ─────────────────────────────────────────────────── */
 
 static int send_json(MdMcpServer *s, char *json)
 {
     if (!json) return -1;
     pthread_mutex_lock(&s->sink_mu);
-    bool use_request_sink = s->active_sink && s->dispatch_active &&
-        pthread_equal(s->dispatch_owner, pthread_self());
-    MdMcpWriteFn fn = s->fenced ? NULL : (use_request_sink ? s->active_sink : s->write_fn);
-    void *ud = use_request_sink ? s->active_sink_ud : s->write_userdata;
+    const RequestBinding *b = request_binding;
+    bool own_sink = b && b->server == s && b->sink;
+    MdMcpWriteFn fn = s->fenced ? NULL : (own_sink ? b->sink : s->write_fn);
+    void *ud = own_sink ? b->userdata : s->write_userdata;
     pthread_mutex_unlock(&s->sink_mu);
     if (!fn) { free(json); return -1; }  /* no transport wired yet: drop */
     int rc = fn(json, strlen(json), ud);
@@ -276,7 +281,11 @@ static int handle_tools_call(MdMcpServer *s, const MdJsonRpcId *id,
                     else {
                         reply->large_build = tool->large_reply;
                         if (!md_mcp_reply_reserve(reply, &bound)) outcome.code = MD_MCP_BUSY;
-                        else outcome = tool->contextual(&bound, arguments, tool->userdata);
+                        else {
+                            if (tool->concurrent) pthread_mutex_unlock(&s->dispatch_mu);
+                            outcome = tool->contextual(&bound, arguments, tool->userdata);
+                            if (tool->concurrent) pthread_mutex_lock(&s->dispatch_mu);
+                        }
                     }
                 }
             }
@@ -295,15 +304,31 @@ static int handle_tools_call(MdMcpServer *s, const MdJsonRpcId *id,
     /* Extract arguments */
     cJSON *arguments = cJSON_GetObjectItemCaseSensitive(params, "arguments");
 
-    /* Call handler. Tool handlers own their synchronization
-     * (md_agent_handle_action_mcp takes agent->mu). */
+    /* Input may itself wait for the accessibility backend, so neither
+     * waiting for input_mu nor running input may hold dispatch_mu. Tool
+     * registration and userdata are immutable while transports serve. */
+    bool separate = tool->concurrent || tool->ordered_input;
+    if (separate) pthread_mutex_unlock(&s->dispatch_mu);
+    if (tool->ordered_input) {
+        pthread_mutex_lock(&s->input_mu);
+        pthread_mutex_lock(&s->sink_mu);
+        bool fenced = s->fenced;
+        pthread_mutex_unlock(&s->sink_mu);
+        if (fenced) {
+            pthread_mutex_unlock(&s->input_mu);
+            pthread_mutex_lock(&s->dispatch_mu);
+            return -1;
+        }
+    }
     bool is_error = false;
     char *error_msg = NULL;
-    cJSON *content = tool->handler(arguments, &is_error, &error_msg,
-                                   tool->userdata);
+    cJSON *result = cJSON_CreateObject();
+    cJSON *content = tool->read_handler
+        ? tool->read_handler(arguments, &is_error, &error_msg, tool->userdata, result)
+        : tool->handler(arguments, &is_error, &error_msg, tool->userdata);
+    if (separate) pthread_mutex_lock(&s->dispatch_mu);
 
     /* Build result */
-    cJSON *result = cJSON_CreateObject();
     if (is_error && error_msg &&
         (!content || !cJSON_IsArray(content) ||
          cJSON_GetArraySize(content) == 0)) {
@@ -329,7 +354,9 @@ static int handle_tools_call(MdMcpServer *s, const MdJsonRpcId *id,
 
     if (tool->result_metadata) tool->result_metadata(result, tool->userdata);
     free(error_msg);
-    return send_json(s, md_jsonrpc_make_response(id, result));
+    int rc = send_json(s, md_jsonrpc_make_response(id, result));
+    if (tool->ordered_input) pthread_mutex_unlock(&s->input_mu);
+    return rc;
 }
 
 static int handle_resources_list(MdMcpServer *s, const MdJsonRpcId *id)
@@ -380,7 +407,9 @@ static int handle_resources_read(MdMcpServer *s, const MdJsonRpcId *id,
                           "Unknown resource URI");
     }
 
+    if (res->concurrent) pthread_mutex_unlock(&s->dispatch_mu);
     cJSON *contents = res->read_handler(res->userdata);
+    if (res->concurrent) pthread_mutex_lock(&s->dispatch_mu);
 
     cJSON *result = cJSON_CreateObject();
     if (contents)
@@ -476,23 +505,12 @@ int md_mcp_server_handle_caller(MdMcpServer *server, const char *json, size_t le
         pthread_mutex_unlock(&server->dispatch_mu);
         return -1;
     }
-    server->dispatch_active = true;
-    server->dispatch_owner = pthread_self();
-    server->active_sink = sink;
-    server->active_sink_ud = sink_ud;
-    server->active_caps = caller.caps;
-    server->active_features = caller.features;
     pthread_mutex_unlock(&server->sink_mu);
-
+    RequestBinding binding = { server, sink, sink_ud, caller.caps, caller.features };
+    const RequestBinding *previous = request_binding;
+    request_binding = &binding;
     int rc = dispatch_message(server, json, len, &caller, reply);
-
-    pthread_mutex_lock(&server->sink_mu);
-    server->dispatch_active = false;
-    server->active_sink = NULL;
-    server->active_sink_ud = NULL;
-    server->active_caps = 0;
-    server->active_features = 0;
-    pthread_mutex_unlock(&server->sink_mu);
+    request_binding = previous;
     pthread_mutex_unlock(&server->dispatch_mu);
     return rc;
 }
@@ -523,23 +541,15 @@ int md_mcp_server_handle_message_with_sink(MdMcpServer *server,
 uint32_t md_mcp_server_caller_caps(MdMcpServer *server)
 {
     if (!server) return 0;
-    pthread_mutex_lock(&server->sink_mu);
-    uint32_t caps = server->dispatch_active &&
-                    pthread_equal(server->dispatch_owner, pthread_self())
-                        ? server->active_caps : 0;
-    pthread_mutex_unlock(&server->sink_mu);
-    return caps;
+    const RequestBinding *b = request_binding;
+    return b && b->server == server ? b->caps : 0;
 }
 
 uint32_t md_mcp_server_caller_features(MdMcpServer *server)
 {
     if (!server) return 0;
-    pthread_mutex_lock(&server->sink_mu);
-    uint32_t features = server->dispatch_active &&
-                        pthread_equal(server->dispatch_owner, pthread_self())
-                        ? server->active_features : 0;
-    pthread_mutex_unlock(&server->sink_mu);
-    return features;
+    const RequestBinding *b = request_binding;
+    return b && b->server == server ? b->features : 0;
 }
 
 MdMcpContext *md_mcp_server_context(MdMcpServer *server)
@@ -681,11 +691,10 @@ int md_mcp_server_notify_resource_updated(MdMcpServer *server,
         pthread_mutex_unlock(&server->sink_mu);
         return -1;
     }
-    bool own_sink = server->dispatch_active &&
-                    pthread_equal(server->dispatch_owner, pthread_self()) &&
-                    server->active_sink;
-    MdMcpWriteFn fn = own_sink ? server->active_sink : server->write_fn;
-    void *ud = own_sink ? server->active_sink_ud : server->write_userdata;
+    const RequestBinding *b = request_binding;
+    bool own_sink = b && b->server == server && b->sink;
+    MdMcpWriteFn fn = own_sink ? b->sink : server->write_fn;
+    void *ud = own_sink ? b->userdata : server->write_userdata;
     pthread_mutex_unlock(&server->sink_mu);
 
     /* Check if subscribed (protected by sub_mu) */
@@ -703,7 +712,7 @@ int md_mcp_server_notify_resource_updated(MdMcpServer *server,
 
     /* A copied sink may run after quiesce. Transport writes must be bounded,
      * and callers must drain notifications before freeing the transport.
-     * Only the dispatch owner uses active_sink, so its lifetime is local to
+     * Only the dispatch thread uses the request sink, so its lifetime is local to
      * that request. No event thread waits for dispatch_mu. */
     cJSON *params = cJSON_CreateObject();
     cJSON_AddStringToObject(params, "uri", uri);
@@ -755,7 +764,7 @@ MdMcpServer *md_mcp_server_create(const MdMcpServerConfig *config)
 {
     /* write_fn is optional at create time: it is the notification sink and
      * is wired by the transport (which needs the server to exist first).
-     * Per-request responses use the active sink, not write_fn. */
+     * Per-request responses use the bound sink when supplied. */
     if (!config)
         return NULL;
 
@@ -771,6 +780,7 @@ MdMcpServer *md_mcp_server_create(const MdMcpServerConfig *config)
     pthread_mutex_init(&s->sub_mu, NULL);
     /* Nested request dispatch remains unsupported (non-recursive). */
     pthread_mutex_init(&s->dispatch_mu, NULL);
+    pthread_mutex_init(&s->input_mu, NULL);
     pthread_mutex_init(&s->sink_mu, NULL);
     if (config->contextual && !(s->context = md_mcp_context_create(config->contextual))) {
         md_mcp_server_destroy(s);
@@ -798,6 +808,7 @@ void md_mcp_server_destroy(MdMcpServer *server)
 
     pthread_mutex_destroy(&server->sub_mu);
     pthread_mutex_destroy(&server->dispatch_mu);
+    pthread_mutex_destroy(&server->input_mu);
     pthread_mutex_destroy(&server->sink_mu);
     free(server->server_name);
     free(server->server_version);
@@ -808,7 +819,8 @@ void md_mcp_server_destroy(MdMcpServer *server)
 
 int md_mcp_server_register_tool(MdMcpServer *server, const MdMcpTool *tool)
 {
-    if (!server || !tool || !tool->name || (!!tool->handler == !!tool->contextual))
+    if (!server || !tool || !tool->name ||
+        (!!tool->handler + !!tool->read_handler + !!tool->contextual != 1))
         return -1;
     if (tool->contextual && (!server->context || !tool->required_feature ||
         (tool->required_feature & ~MD_FEATURE_ALL) ||
@@ -863,6 +875,7 @@ int md_mcp_server_register_resource(MdMcpServer *server,
     slot->mime_type = res->mime_type;
     slot->read_handler = res->read_handler;
     slot->userdata = res->userdata;
+    slot->concurrent = res->concurrent;
     server->resource_count++;
 
     return 0;

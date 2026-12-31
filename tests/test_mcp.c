@@ -2088,6 +2088,210 @@ static bool latch_wait_ms(TestLatch *l, int timeout_ms)
 
 typedef struct {
     MdMcpServer *server;
+    TestLatch entered, release;
+} SlowWalk;
+
+static int blocked_walk(MdA11yCtx *ctx, MdA11yNode **root)
+{
+    SlowWalk *walk = ctx->backend_data;
+    latch_post(&walk->entered);
+    MD_CHECK(latch_wait_ms(&walk->release, 5000));
+    *root = query_node("desktop", "desktop", "Desktop", 0);
+    (*root)->truncated = true;
+    return 0;
+}
+
+typedef struct {
+    MdMcpServer *server;
+    const char *json;
+    uint32_t caps;
+    TestLatch started, done;
+    char *response;
+    int rc;
+    uint64_t elapsed_ns;
+} ParallelCall;
+
+static uint64_t monotonic_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+static int parallel_sink(const char *json, size_t len, void *data)
+{
+    ParallelCall *call = data;
+    MD_CHECK(!call->response);
+    call->response = strndup(json, len);
+    return 0;
+}
+
+static void *parallel_call(void *data)
+{
+    ParallelCall *call = data;
+    uint64_t start = monotonic_ns();
+    latch_post(&call->started);
+    call->rc = md_mcp_server_handle_message_as(call->server, call->json,
+        strlen(call->json), parallel_sink, call, call->caps);
+    call->elapsed_ns = monotonic_ns() - start;
+    latch_post(&call->done);
+    return NULL;
+}
+
+static pthread_t parallel_start(ParallelCall *call)
+{
+    pthread_t thread;
+    latch_init(&call->started);
+    latch_init(&call->done);
+    MD_CHECK(pthread_create(&thread, NULL, parallel_call, call) == 0);
+    MD_CHECK(latch_wait_ms(&call->started, 1000));
+    return thread;
+}
+
+static cJSON *parallel_finish(ParallelCall *call, pthread_t thread, int id)
+{
+    MD_CHECK(pthread_join(thread, NULL) == 0 && call->rc == 0);
+    cJSON *response = cJSON_Parse(call->response);
+    MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(response, "id")) == id);
+    cJSON *result = cJSON_DetachItemFromObject(response, "result");
+    cJSON_Delete(response);
+    free(call->response);
+    latch_fini(&call->started);
+    latch_fini(&call->done);
+    return result;
+}
+
+static cJSON *independent_tool(const cJSON *args, bool *error, char **message, void *data)
+{
+    (void)args; (void)error; (void)message;
+    MD_CHECK(md_mcp_server_caller_caps(data) == MD_CAP_INPUT);
+    return cJSON_CreateArray();
+}
+
+static int latency_compare(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static void test_parallel_walk(bool benchmark)
+{
+    enum { SAMPLES = 30 };
+    uint64_t read_ns[SAMPLES], independent_ns[SAMPLES];
+    SlowWalk walk = { .server = make_server() };
+    latch_init(&walk.entered);
+    latch_init(&walk.release);
+    static const MdA11yBackend backend = { .get_tree = blocked_walk };
+    MdA11yCtx a11y = { .vtable = &backend, .backend_data = &walk };
+    MdMcpToolCtx tools = { .snapshot = md_a11y_snapshot_create(&a11y) };
+    MD_CHECK(md_mcp_register_tools(walk.server, &tools) == 0);
+    MdMcpTool other = { .name = "independent", .handler = independent_tool,
+        .userdata = walk.server, .required_caps = MD_CAP_INPUT };
+    MD_CHECK(md_mcp_server_register_tool(walk.server, &other) == 0);
+    do_init(walk.server);
+    for (int i = 0; i < (benchmark ? SAMPLES : 1); i++) {
+        md_a11y_snapshot_invalidate(tools.snapshot);
+        ParallelCall read = { .server = walk.server, .caps = MD_CAP_AGENT,
+            .json = "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/call\","
+                    "\"params\":{\"name\":\"metadesk_find\",\"arguments\":{\"scope\":\"all\"}}}" };
+        ParallelCall fast = { .server = walk.server, .caps = MD_CAP_INPUT,
+            .json = "{\"jsonrpc\":\"2.0\",\"id\":52,\"method\":\"tools/call\","
+                    "\"params\":{\"name\":\"independent\"}}" };
+        pthread_t r = parallel_start(&read);
+        MD_CHECK(latch_wait_ms(&walk.entered, 1000));
+        pthread_t f = parallel_start(&fast);
+        if (benchmark) {
+            /* Controlled workload, not synchronization: hold the fake walk
+             * for the same interval on old and new dispatch policies. */
+            struct timespec hold = { .tv_nsec = 30000000 };
+            nanosleep(&hold, NULL);
+        } else {
+            MD_CHECK(latch_wait_ms(&fast.done, 1000));
+            MD_CHECK(latch_count(&read.done) == 0);
+        }
+        latch_post(&walk.release);
+        cJSON *result = parallel_finish(&read, r, 51);
+        cJSON *meta = cJSON_GetObjectItem(result, "_meta");
+        MD_CHECK(cJSON_IsTrue(cJSON_GetObjectItem(meta, "truncated")));
+        MD_CHECK(!cJSON_IsTrue(cJSON_GetObjectItem(result, "isError")));
+        cJSON_Delete(result);
+        cJSON_Delete(parallel_finish(&fast, f, 52));
+        read_ns[i] = read.elapsed_ns;
+        independent_ns[i] = fast.elapsed_ns;
+    }
+    if (benchmark) {
+        qsort(read_ns, SAMPLES, sizeof(*read_ns), latency_compare);
+        qsort(independent_ns, SAMPLES, sizeof(*independent_ns), latency_compare);
+        printf("  Synthetic p95 (%d samples): a11y %.3f ms; unrelated %.3f ms\n", SAMPLES,
+               read_ns[28] / 1e6, independent_ns[28] / 1e6);
+    }
+    md_mcp_server_destroy(walk.server);
+    md_mcp_tools_cleanup(&tools);
+    md_a11y_snapshot_destroy(tools.snapshot);
+    latch_fini(&walk.release);
+    latch_fini(&walk.entered);
+    PASS("slow accessibility walk and independent caller with distinct sinks; truncation metadata");
+}
+
+typedef struct {
+    MdMcpServer *server;
+    TestLatch entered, release, key_entered;
+    atomic_bool click_finished;
+} InputOrder;
+
+static cJSON *ordered_click(const cJSON *args, bool *error, char **message, void *data)
+{
+    (void)args; (void)error; (void)message;
+    InputOrder *input = data;
+    latch_post(&input->entered);
+    MD_CHECK(latch_wait_ms(&input->release, 5000));
+    atomic_store(&input->click_finished, true);
+    return cJSON_CreateArray();
+}
+
+static cJSON *ordered_key(const cJSON *args, bool *error, char **message, void *data)
+{
+    (void)args; (void)error; (void)message;
+    InputOrder *input = data;
+    latch_post(&input->key_entered);
+    MD_CHECK(atomic_load(&input->click_finished));
+    return cJSON_CreateArray();
+}
+
+static void test_ordered_input(void)
+{
+    InputOrder input = { .server = make_server() };
+    latch_init(&input.entered);
+    latch_init(&input.release);
+    latch_init(&input.key_entered);
+    MdMcpTool click = { .name = "click", .handler = ordered_click,
+        .userdata = &input, .ordered_input = true };
+    MdMcpTool key = { .name = "key", .handler = ordered_key,
+        .userdata = &input, .ordered_input = true };
+    MD_CHECK(md_mcp_server_register_tool(input.server, &click) == 0);
+    MD_CHECK(md_mcp_server_register_tool(input.server, &key) == 0);
+    do_init(input.server);
+    ParallelCall a = { .server = input.server, .json =
+        "{\"jsonrpc\":\"2.0\",\"id\":61,\"method\":\"tools/call\",\"params\":{\"name\":\"click\"}}" };
+    ParallelCall b = { .server = input.server, .json =
+        "{\"jsonrpc\":\"2.0\",\"id\":62,\"method\":\"tools/call\",\"params\":{\"name\":\"key\"}}" };
+    pthread_t first = parallel_start(&a);
+    MD_CHECK(latch_wait_ms(&input.entered, 1000));
+    pthread_t second = parallel_start(&b);
+    MD_CHECK(!latch_wait_ms(&input.key_entered, 100));
+    latch_post(&input.release);
+    cJSON_Delete(parallel_finish(&a, first, 61));
+    cJSON_Delete(parallel_finish(&b, second, 62));
+    MD_CHECK(latch_count(&input.key_entered) == 1);
+    md_mcp_server_destroy(input.server);
+    latch_fini(&input.key_entered);
+    latch_fini(&input.release);
+    latch_fini(&input.entered);
+    PASS("input handlers remain ordered across callers");
+}
+
+typedef struct {
+    MdMcpServer *server;
     TestLatch entered, release, notified;
     int request_writes, default_writes;
     int notify_rc, set_rc, quiesced_rc, dispatch_rc;
@@ -3113,7 +3317,13 @@ int main(int argc, char **argv)
         return md_test_report();
     }
 #endif
+    if (argc == 2 && strcmp(argv[1], "--dispatch-benchmark") == 0) {
+        test_parallel_walk(true);
+        return md_test_report();
+    }
     if (argc == 2 && strcmp(argv[1], "--a11y-queries") == 0) {
+        test_parallel_walk(false);
+        test_ordered_input();
         test_a11y_read_tools();
         test_a11y_desktop_scope();
         test_a11y_modal_and_label_queries();

@@ -54,6 +54,11 @@ typedef struct {
      * tools/call returns isError naming the missing grant. */
     uint32_t            required_caps;
     void (*result_metadata)(cJSON *result, void *userdata);
+    /* Optional alternative to handler, with request-local result metadata. */
+    cJSON *(*read_handler)(const cJSON *, bool *, char **, void *, cJSON *);
+    /* Opt in only if the handler synchronizes its own shared state. */
+    bool concurrent;
+    bool ordered_input; /* serialize input without holding dispatch_mu */
     /* Opt-in, exactly one known feature, and exactly one handler variant.
      * Argument keys are borrowed and ordered required-first. */
     uint32_t required_feature;
@@ -87,6 +92,7 @@ typedef struct {
     const char          *description;  /* human-readable description      */
     const char          *mime_type;    /* e.g. "application/json"         */
     MdMcpResourceReadFn  read_handler;
+    bool concurrent; /* resource handler synchronizes its own state */
     void                *userdata;
 } MdMcpResource;
 
@@ -142,8 +148,8 @@ int md_mcp_server_handle_message(MdMcpServer *server,
  * Responses produced by this dispatch go to `sink` instead of the
  * server's write_fn; server-initiated notifications continue to use
  * write_fn. This is the correct channel for request/response transports
- * (HTTP) — no thread-local routing, no mutable global.
- * Dispatch is serialized across concurrent callers. Nested dispatch on the
+ * (HTTP). Binding is local to the calling thread and request.
+ * Dispatch is serialized except for explicitly concurrent handlers. Nested dispatch on the
  * same server is unsupported (the dispatch mutex is non-recursive).
  * Returns 0 on success, -1 on error. */
 int md_mcp_server_handle_message_with_sink(MdMcpServer *server,
