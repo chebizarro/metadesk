@@ -784,6 +784,7 @@ core_sources = files(
   'src/core/mcp_context.c',
   'src/core/mcp_tools.c',
   'src/core/mcp_computer_schema.c',
+  'src/core/mcp_computer_observe.c',
   'src/core/mcp_stdio.c',
   'src/core/mcp_resources.c',
   'src/core/mcp_bridge.c',
@@ -1673,6 +1674,7 @@ if dep_png.found()
     c_args : ['-UMD_HAVE_PORTAL_INPUT'],
     dependencies : [dep_metadesk, dep_png] + capture_surface_deps)
   test('Local computer safety', test_local_computer, timeout : 15)
+  test('MCP computer observe', test_mcp_computer, args : ['--observe'], timeout : 15)
 endif
 
 test_stream = executable('test_stream',
@@ -1755,6 +1757,14 @@ if computer_adapter_node.found()
   computer_adapter_args += ['--node', computer_adapter_node.full_path()]
 endif
 test('Computer adapter contracts', find_program('python3'), args : computer_adapter_args)
+computer_desktop_eval = files('tools/e2e/computer-use/eval.py')
+test('Computer use desktop eval self-test', find_program('python3'),
+  args : computer_desktop_eval + ['--self-test'])
+if get_option('computer_use_eval')
+  test('Computer use desktop eval', find_program('python3'),
+    args : computer_desktop_eval + ['--host', metadesk_host],
+    timeout : 600, is_parallel : false)
+endif
 test('MCP accessibility queries', test_mcp, args : ['--a11y-queries'])
 test_mcp_context = executable('test_mcp_context',
   files('tests/test_mcp_context.c'),

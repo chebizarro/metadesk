@@ -258,6 +258,16 @@ static int si_mouse_move(MdInputCtx *ctx, int x, int y) {
     return (SendInput(1, &input, sizeof(INPUT)) == 1) ? 0 : -1;
 }
 
+static bool si_cursor_position(MdInputCtx *ctx, double *x, double *y) {
+    (void)ctx;
+    MdPhysicalPixels physical;
+    POINT point;
+    if (!GetCursorPos(&point)) return false;
+    *x = point.x;
+    *y = point.y;
+    return true;
+}
+
 static int si_mouse_button(MdInputCtx *ctx, int button, int pressed) {
     (void)ctx;
 
@@ -382,6 +392,8 @@ static const MdInputBackend sendinput_backend = {
     si_destroy,
     nullptr, /* is_ready: stateless, ctx->ready is set by init */
     si_key_repeat,
+    si_cursor_position,
+    nullptr, /* begin_click_series: Windows clients count native button edges */
 };
 
 extern "C"

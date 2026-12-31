@@ -27,6 +27,11 @@ MdA11ySnapshot *md_a11y_snapshot_create(MdA11yCtx *a11y)
     return snapshot;
 }
 
+MdA11yCtx *md_a11y_snapshot_backend(const MdA11ySnapshot *snapshot)
+{
+    return snapshot ? snapshot->a11y : NULL;
+}
+
 const MdA11yNode *md_a11y_snapshot_acquire(MdA11ySnapshot *snapshot)
 {
     if (!snapshot) return NULL;

@@ -22,14 +22,14 @@ typedef struct {
 typedef struct {
     int64_t pid;
     char app[256];
-} LocalComputerTarget;
+} LocalComputerApp;
 
 typedef struct {
     bool (*consent)(void *);
     bool (*ready)(void *); /* indicator, input monitor, and permissions are live */
     /* Pointer coordinates are global output points; NaN/NaN asks for
      * the current cursor (native scroll has no position parameter). */
-    bool (*inspect)(void *, bool pointer, double x, double y, LocalComputerTarget *);
+    bool (*inspect)(void *, bool pointer, double x, double y, LocalComputerApp *);
     /* Queue a local-only status update; never block or call back. */
     void (*display)(void *, LocalComputerState, MdComputerAction, const char *target, uint64_t ticket);
 } LocalComputerCallbacks;
@@ -56,6 +56,9 @@ void local_computer_detach(LocalComputer *);
  * Pixel and hybrid input must enter here, never through a parallel HAL. */
 MdMcpCode local_computer_begin(LocalComputer *, const MdMcpCaller *, const MdComputerArgs *,
                               const int *, const int *, size_t, bool (*valid)(void *), void *);
+/* Final fence for both HAL and semantic dispatch. Semantic dispatch bypasses
+ * the HAL vtable, so this also rechecks the confirmed app at its frame point. */
+bool local_computer_can_submit(LocalComputer *, bool semantic, int frame_x, int frame_y);
 void local_computer_end(LocalComputer *);
 
 /* Platform setup and UI are main-thread only. run services the platform UI

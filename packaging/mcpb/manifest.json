@@ -10,7 +10,7 @@
     "entry_point": "server/metadesk-host",
     "mcp_config": {
       "command": "${__dirname}/server/metadesk-host",
-      "args": ["--mcp", "--local", "--mcp-computer"],
+      "args": ["--mcp", "--mcp-computer"],
       "platform_overrides": {
         "win32": {"command": "${__dirname}/server/metadesk-host.exe"}
       }

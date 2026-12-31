@@ -174,3 +174,18 @@ client drops or resizes images. Inline image delivery is the only adapter
 mode in this phase. An image-dropping client is not qualified for pixel
 control; use accessibility tools where available rather than sending images
 as base64 text or writing them to an unprotected file.
+
+The first result block is text containing JSON metadata. Only an inline PNG
+with `coordinate_reference:true` can ground the next pointer action. A zoom
+image is for inspection, and `effect:"unverified"` is not proof that the task
+succeeded. Stop on `isError:true`; do not automatically replay input.
+
+`hold_key` and `left_mouse_down` require host stdio (not the HTTP proxy).
+The host supports double-click, triple-click, cursor position, and hybrid
+`observe`. Use a mark as `target_id` with its `observe` screenshot ID. In
+`--local` mode, both coordinate and target actions are subject to the same
+allowlist and local confirmation rules. Do not substitute another action
+when an action returns `unavailable`.
+
+See the [desktop replay eval](testing/computer-use.md) for the isolated
+qualification procedure.

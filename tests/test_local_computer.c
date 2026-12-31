@@ -36,7 +36,7 @@ typedef struct {
 static bool consent(void *data) { return ((Fixture *)data)->consent; }
 static bool ready(void *data) { return ((Fixture *)data)->ready; }
 static bool valid(void *data) { (void)data; return true; }
-static bool inspect(void *data, bool pointer, double x, double y, LocalComputerTarget *target)
+static bool inspect(void *data, bool pointer, double x, double y, LocalComputerApp *target)
 {
     (void)pointer; (void)x; (void)y;
     Fixture *f = data;
@@ -255,9 +255,10 @@ static uint64_t geometry(void *data)
     return host_screenshot_service_generation(((HostFixture *)data)->screenshots);
 }
 static uint32_t features(void *data) { return geometry(data) ? MD_FEATURE_SCREENSHOT : 0; }
-static MdMcpOutcome computer(void *data, const MdMcpCaller *caller, const MdComputerArgs *args)
+static MdMcpOutcome computer(void *data, const MdMcpCaller *caller, const MdComputerArgs *args,
+                             MdA11ySnapshot *snapshot)
 {
-    return host_computer_call(((HostFixture *)data)->computer, caller, args);
+    return host_computer_call(((HostFixture *)data)->computer, caller, args, snapshot);
 }
 
 static void *transport_loop(void *data)

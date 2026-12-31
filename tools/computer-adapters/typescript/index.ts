@@ -10,6 +10,7 @@ type Settings = {
     approve?: (request: JsonObject) => boolean | Promise<boolean>;
     maxLongEdge?: number;
     pixelsPerDetent?: number;
+    transport?: "stdio" | "http";
 };
 type Shot = Observation | undefined;
 
@@ -226,7 +227,7 @@ async function capture(call: Call, commands: Command[], shot: Shot, finalImage: 
         const image = ["screenshot", "zoom"].includes(cmd.action) || (finalImage && i === commands.length - 1);
         if (!["screenshot", "zoom", "cursor_position"].includes(cmd.action)) cmd.screenshot_after = image;
         if (image) Object.assign(cmd, {max_long_edge: maxLongEdge, image_delivery: "inline"});
-        result = parseResult(await call("metadesk_computer", cmd), image);
+        result = parseResult(await call("metadesk_computer", cmd), image, cmd.action !== "zoom");
         if (result.observation && cmd.action !== "zoom") shot = result.observation;
     }
     return {...result, observation: shot};
@@ -239,6 +240,8 @@ async function approve(callback: Settings["approve"], request: JsonObject) {
 
 export async function anthropic(call: Call, blocks: unknown[], observation?: Observation, settings: Settings = {}) {
     const edge = integer(settings.maxLongEdge ?? 1280, 320, 1568);
+    if (settings.transport !== undefined && settings.transport !== "stdio" && settings.transport !== "http")
+        throw new AdapterError("Unknown MCP transport");
     const grounded = observation;
     const results: JsonObject[] = [];
     let failed = false;
@@ -254,6 +257,8 @@ export async function anthropic(call: Call, blocks: unknown[], observation?: Obs
                 throw new AdapterError("Not an Anthropic computer tool");
             if (ga && "action" in object(block.input)) throw new AdapterError("Unsupported action fields");
             const action = string(ga ? block.name : legacyAction);
+            if (settings.transport === "http" && ["hold_key", "left_mouse_down"].includes(action))
+                throw new AdapterError("Action requires host stdio");
             const commands = anthropicCommands(action, args, grounded, ga);
             if (commands.some(cmd => "screenshot_id" in cmd) && observation !== grounded)
                 throw new AdapterError("Screenshot precedes a grounded action in the same batch");

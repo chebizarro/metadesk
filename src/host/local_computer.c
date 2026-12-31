@@ -24,12 +24,12 @@ struct LocalComputer {
     const MdInputBackend *native;
     uint64_t permit;
     bool confirmed;
-    LocalComputerTarget target;
+    LocalComputerApp target;
     bool (*valid)(void *);
     void *valid_data;
     double pointer_x, pointer_y;
     bool buttons[3];
-    LocalComputerTarget button_target[3];
+    LocalComputerApp button_target[3];
     uint32_t keys[128];
     size_t key_count;
 };
@@ -42,7 +42,7 @@ bool local_computer_profile_valid(bool stdio, bool http, bool stream, bool compu
 
 bool local_computer_app_id_valid(const char *id)
 {
-    if (!id || !*id || strlen(id) >= sizeof(((LocalComputerTarget *)0)->app)) return false;
+    if (!id || !*id || strlen(id) >= sizeof(((LocalComputerApp *)0)->app)) return false;
     for (const unsigned char *p = (const unsigned char *)id; *p; p++) {
         if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
               (*p >= '0' && *p <= '9') || *p == '.' || *p == '-')) return false;
@@ -135,9 +135,9 @@ static bool admitted(LocalComputer *l, uint64_t epoch)
     return ok;
 }
 
-static bool inspect(LocalComputer *l, bool pointer, double x, double y, LocalComputerTarget *target)
+static bool inspect(LocalComputer *l, bool pointer, double x, double y, LocalComputerApp *target)
 {
-    LocalComputerTarget found = {0};
+    LocalComputerApp found = {0};
     if (!l->ops.inspect(l->platform, pointer, x, y, &found) || found.pid <= 0 ||
         !memchr(found.app, '\0', sizeof(found.app))) return false;
     for (size_t i = 0; i < l->apps.count; i++) {
@@ -153,14 +153,15 @@ MdMcpCode local_computer_begin(LocalComputer *l, const MdMcpCaller *caller, cons
                               const int *x, const int *y, size_t count, bool (*valid)(void *), void *data)
 {
     if (!l) return MD_MCP_OK;
-    if (caller->provenance != MD_MCP_STDIO || !caller->connection || a->target_id) return MD_MCP_DENIED;
+    if (caller->provenance != MD_MCP_STDIO || !caller->connection || (a->target_id && !count))
+        return MD_MCP_DENIED;
     if (!l->ops.ready(l->platform)) { local_computer_stop(l); return MD_MCP_UNAVAILABLE; }
     pthread_mutex_lock(&l->mu);
     uint64_t epoch = l->state == LOCAL_DRIVING ? l->epoch : 0;
     pthread_mutex_unlock(&l->mu);
     if (!epoch) return MD_MCP_DENIED;
 
-    LocalComputerTarget target = {0};
+    LocalComputerApp target = {0};
     bool release = a->action == MD_COMPUTER_LEFT_MOUSE_UP;
     if (!release) {
         /* A later move may continue an approved hold, but not turn it
@@ -222,12 +223,35 @@ static bool permits(LocalComputer *l, bool pointer, double x, double y)
 {
     if (!l->permit || !l->valid(l->valid_data) || !admitted(l, l->permit)) return false;
     if (!l->ops.ready(l->platform)) { local_computer_stop(l); return false; }
-    LocalComputerTarget expected = l->target;
+    LocalComputerApp expected = l->target;
     if (!expected.pid || !inspect(l, pointer, x, y, &expected)) {
         local_computer_activity(l);
         return false;
     }
     return l->valid(l->valid_data) && admitted(l, l->permit);
+}
+
+bool local_computer_can_submit(LocalComputer *l, bool semantic, int x, int y)
+{
+    if (!l) return true;
+    if (!l->permit || !admitted(l, l->permit)) return false;
+    if (!semantic) return true; /* the wrapped native primitives also inspect their destinations */
+    double gx, gy;
+    md_input_map_to_output(&l->input->config, x, y, &gx, &gy);
+    return l->confirmed && permits(l, true, gx, gy);
+}
+
+static bool guarded_cursor(MdInput *input, double *x, double *y)
+{
+    return policy_for(input)->native->cursor_position(input, x, y);
+}
+
+static void guarded_click_series(MdInput *input, int button)
+{
+    LocalComputer *l = policy_for(input);
+    /* The backend only resets its click count; each actual edge is guarded. */
+    if (l->confirmed && local_computer_can_submit(l, false, 0, 0))
+        l->native->begin_click_series(input, button);
 }
 
 static int guarded_move(MdInput *input, int x, int y)
@@ -312,6 +336,8 @@ void local_computer_attach(LocalComputer *l, MdInput *input, void (*on_loss)(voi
         .mouse_scroll = l->native->mouse_scroll ? guarded_scroll : NULL,
         .key_event = l->native->key_event ? guarded_key : NULL,
         .type_text = l->native->type_text ? guarded_type : NULL,
+        .cursor_position = l->native->cursor_position ? guarded_cursor : NULL,
+        .begin_click_series = l->native->begin_click_series ? guarded_click_series : NULL,
     };
     input->vtable = &l->guarded;
     pthread_mutex_lock(&l->mu);

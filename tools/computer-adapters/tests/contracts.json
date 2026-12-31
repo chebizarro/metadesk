@@ -1,11 +1,14 @@
 {"replies": {
-  "ok": {"content": [{"type": "text", "text": "{\"effect\":\"unverified\"}"}]},
-  "image": {"content": [{"type": "text", "text": "{\"screenshot_id\":\"next\",\"width\":800,\"height\":600,\"scale\":0.5,\"effect\":\"unverified\"}"}, {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}]},
-  "zoom": {"content": [{"type": "text", "text": "{\"screenshot_id\":\"crop\",\"width\":100,\"height\":100,\"scale\":0.5,\"effect\":\"unverified\"}"}, {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}]},
-  "refused": {"isError": true, "content": [{"type": "text", "text": "{\"error\":\"stale_screenshot\"}"}]},
-  "partial": {"structuredContent": {"effect": "partial"}, "content": []},
-  "cursor": {"content": [{"type": "text", "text": "{\"coordinate\":[30,40]}"}]},
-  "malformed": {"content": [{"type": "text", "text": "{}"}, {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}]}
+  "missing_after_action": {"content": [{"type":"text","text":"{\"state\":\"ready\",\"effect\":\"unverified\",\"injection\":\"submitted\"}"}]},
+  "ok": {"content": [{"type": "text", "text": "{\"state\":\"ready\",\"effect\":\"unverified\",\"injection\":\"submitted\"}"}]},
+  "image": {"content": [{"type": "text", "text": "{\"screenshot_id\":\"next\",\"width\":800,\"height\":600,\"scale\":{\"x\":0.5,\"y\":0.5},\"effect\":\"none\",\"state\":\"ready\",\"injection\":\"none\",\"fresh\":false,\"coordinate_reference\":true}"}, {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}]},
+  "zoom": {"content": [{"type": "text", "text": "{\"screenshot_id\":\"crop\",\"width\":100,\"height\":100,\"scale\":{\"x\":0.5,\"y\":0.5},\"effect\":\"none\",\"state\":\"ready\",\"injection\":\"none\",\"fresh\":false,\"coordinate_reference\":false}"}, {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}]},
+  "refused": {"isError": true, "content": [{"type": "text", "text": "{\"code\":\"stale_geometry\",\"message\":\"The coordinate reference expired.\"}"}]},
+  "partial": {"isError": true, "content": [{"type": "text", "text": "{\"code\":\"unavailable\",\"message\":\"Input failed\",\"state\":\"ready\",\"effect\":\"unverified\",\"injection\":\"possibly_partial\"}"}]},
+  "cursor": {"content": [{"type": "text", "text": "{\"state\":\"ready\",\"effect\":\"none\",\"injection\":\"none\",\"coordinate\":[30,40]}"}]},
+  "malformed": {"content": [{"type": "text", "text": "{\"state\":\"ready\",\"effect\":\"none\",\"injection\":\"none\",\"scale\":{\"x\":0.5,\"y\":0.5},\"fresh\":false,\"coordinate_reference\":true}"}, {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}]},
+  "nonreference": {"content": [{"type": "text", "text": "{\"screenshot_id\":\"next\",\"width\":800,\"height\":600,\"scale\":{\"x\":0.5,\"y\":0.5},\"effect\":\"none\",\"state\":\"ready\",\"injection\":\"none\",\"fresh\":false,\"coordinate_reference\":false}"}, {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}]},
+  "capture_failed": {"isError": true, "content": [{"type": "text", "text": "{\"code\":\"timeout\",\"message\":\"Capture failed\",\"state\":\"ready\",\"effect\":\"unverified\",\"injection\":\"submitted\",\"observation_code\":\"timeout\"}"}]}
 }, "cases": [
   {
     "name": "Claude beta emits split waits and one PNG",
@@ -167,10 +170,13 @@
       {"action": "type", "screenshot_after": false, "text": "hello"}
     ],
     "replies": ["ok", "partial"],
-    "error": "Metadesk did not confirm completion"
+    "error": "Metadesk refused or failed the call",
+    "code": "unavailable",
+    "injection": "possibly_partial"
   },
   {
     "name": "OpenAI stops on an intermediate wait refusal",
+    "code": "stale_geometry",
     "vendor": "openai",
     "input": {"type": "computer_call", "call_id": "call_1", "status": "completed", "actions": [{"type": "wait", "duration_ms": 12000}, {"type": "screenshot"}]},
     "requests": [
@@ -181,6 +187,7 @@
   },
   {
     "name": "OpenAI missing image grounding metadata fails closed",
+    "injection": "none",
     "vendor": "openai",
     "input": {"type": "computer_call", "call_id": "call_1", "status": "completed", "actions": [{"type": "screenshot"}]},
     "requests": [
@@ -293,5 +300,49 @@
     "requests": [],
     "replies": [],
     "error": "Unsupported Gemini action"
+  },
+  {
+    "name": "OpenAI cannot ground on a non-reference image",
+    "injection": "none",
+    "vendor": "openai",
+    "input": {"type": "computer_call", "call_id": "call_1", "actions": [{"type": "screenshot"}]},
+    "requests": [
+      {"action": "screenshot", "max_long_edge": 1280, "image_delivery": "inline"}
+    ],
+    "replies": ["nonreference"],
+    "error": "Expected an inline PNG and its screenshot metadata"
+  },
+  {
+    "name": "OpenAI error retains submitted injection when capture fails",
+    "vendor": "openai",
+    "input": {"type": "computer_call", "call_id": "call_1", "actions": [{"type": "type", "text": "a"}]},
+    "requests": [
+      {"action": "type", "text": "a", "screenshot_after": true, "max_long_edge": 1280, "image_delivery": "inline"}
+    ],
+    "replies": ["capture_failed"],
+    "error": "Metadesk refused or failed the call",
+    "code": "timeout",
+    "injection": "submitted"
+  },
+  {
+    "name": "Anthropic held input is refused through HTTP",
+    "vendor": "anthropic",
+    "transport": "http",
+    "input": [
+      {"type": "tool_use", "id": "held", "name": "hold_key", "toolset_name": "computer", "input": {"text": "a", "duration": 1}}
+    ],
+    "requests": [],
+    "replies": [],
+    "observation": null,
+    "output": [{"type": "tool_result", "tool_use_id": "held", "is_error": true, "content": "Action requires host stdio"}]
+  },
+  {
+    "name": "OpenAI preserves submitted injection when client rejects the image",
+    "vendor": "openai",
+    "input": {"type":"computer_call","call_id":"call_1","actions":[{"type":"type","text":"x"}]},
+    "requests": [{"action":"type","text":"x","screenshot_after":true,"max_long_edge":1280,"image_delivery":"inline"}],
+    "replies": ["missing_after_action"],
+    "error": "Expected an inline PNG and its screenshot metadata",
+    "injection": "submitted"
   }
 ]}

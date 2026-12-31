@@ -147,7 +147,7 @@ static pid_t window_owner(CGPoint point)
     return 0;
 }
 
-static bool inspect(void *data, bool pointer, double x, double y, LocalComputerTarget *target)
+static bool inspect(void *data, bool pointer, double x, double y, LocalComputerApp *target)
 {
     (void)data;
     @autoreleasepool {

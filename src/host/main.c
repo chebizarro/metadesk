@@ -3275,13 +3275,11 @@ static void host_mcp_computer_arm(HostServices *s, MdInput *input, pthread_mutex
     if (!s->computer.instance) fprintf(stderr, "host[mcp]: pixel tool unavailable; requires armed screenshot and ready input\n");
 }
 
-static MdMcpOutcome host_mcp_computer_call(void *data, const MdMcpCaller *caller, const MdComputerArgs *args)
+static MdMcpOutcome host_mcp_computer_call(void *data, const MdMcpCaller *caller,
+    const MdComputerArgs *args, MdA11ySnapshot *snapshot)
 {
     HostServices *s = data;
-    /* Semantic target execution is not a second local injection path. */
-    if (s->local_computer && (caller->provenance != MD_MCP_STDIO || !caller->connection || args->target_id))
-        return (MdMcpOutcome){.code = MD_MCP_DENIED};
-    return host_computer_call(s->computer.instance, caller, args);
+    return host_computer_call(s->computer.instance, caller, args, snapshot);
 }
 
 static void screenshot_source_lost(void *data)
