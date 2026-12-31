@@ -14,6 +14,7 @@
  *   5. Clean shutdown on SIGINT/SIGTERM or window close
  */
 #include "fips_addr.h"
+#include "perf.h"
 #include "fips_control.h"
 #include "fips_embed.h"
 #include "session.h"
@@ -35,6 +36,7 @@
 #include "clipboard_files.h"
 #include "file_actions.h"
 #include "decode.h"
+#include "capture.h"
 #include "render.h"
 #include "video_geometry.h"
 #include "log.h"
@@ -297,6 +299,8 @@ typedef struct {
     bool quality_supported;
     uint32_t      frames_decoded;
     uint32_t      frames_displayed;
+    uint32_t      perf_presented;
+    uint64_t      perf_stamp, perf_previous, perf_first, perf_reconnect;
     int64_t       total_decode_us;
     uint32_t      frame_w;              /* last decoded frame width  (remote px) */
     uint32_t      frame_h;              /* last decoded frame height (remote px) */
@@ -394,7 +398,7 @@ typedef struct {
 
 /* ── Decode callback: display frame ──────────────────────────── */
 
-static void upload_decoded(ClientCtx *ctx, const MdDecodedFrame *frame) {
+static void upload_decoded(ClientCtx *ctx, const MdDecodedFrame *frame, uint64_t stamp) {
     if (frame->width != ctx->frame_w || frame->height != ctx->frame_h) {
         ctx->frame_w = frame->width;
         ctx->frame_h = frame->height;
@@ -404,8 +408,11 @@ static void upload_decoded(ClientCtx *ctx, const MdDecodedFrame *frame) {
     if (ctx->renderer) {
         /* Upload only; the composite (video + overlay + single present) is
          * driven from the main loop via render_client_overlay(). */
-        if (md_renderer_update_frame(ctx->renderer, frame->data,
-                                     frame->width, frame->height) == 0) {
+        uint64_t upload_start = MD_PERF_START();
+        int rc = md_renderer_update_frame(ctx->renderer, frame->data, frame->width, frame->height);
+        MD_PERF_END(upload, upload_start);
+        if (rc == 0) {
+            if (upload_start) ctx->perf_stamp = stamp;
             ctx->frames_displayed++;
             /* pts was submitted as the packet sequence. */
             ctx->uploaded = (FrameTag){ frame->width, frame->height,
@@ -429,7 +436,7 @@ static void present_held_video(ClientCtx *ctx, uint64_t now) {
     MdAudioVideo action = md_audio_video_schedule(md_audio_playback_clock(ctx->audio, now),
         ctx->held_stamp, now - ctx->held_since);
     if (action == MD_AUDIO_VIDEO_HOLD) return;
-    if (action == MD_AUDIO_VIDEO_SHOW) upload_decoded(ctx, &ctx->held_video);
+    if (action == MD_AUDIO_VIDEO_SHOW) upload_decoded(ctx, &ctx->held_video, ctx->held_stamp);
     free((void *)ctx->held_video.data);
     ctx->held_video = (MdDecodedFrame){0};
 }
@@ -438,10 +445,11 @@ static void present_held_video(ClientCtx *ctx, uint64_t now) {
 static void on_decoded(const MdDecodedFrame *frame, void *userdata) {
     ClientCtx *ctx = userdata;
     ctx->frames_decoded++;
+    uint64_t stamp = 0;
 #ifdef MD_HAVE_CLIENT_AUDIO
     uint32_t seq = (uint32_t)frame->pts;
     size_t slot = seq % 64;
-    uint64_t stamp = ctx->video_clock[slot].sequence == seq ? ctx->video_clock[slot].stamp : 0;
+    stamp = ctx->video_clock[slot].sequence == seq ? ctx->video_clock[slot].stamp : 0;
     if (stamp) ctx->video_clock[slot].stamp = 0;
     uint64_t now = md_monotonic_ns();
     present_held_video(ctx, now);
@@ -465,7 +473,7 @@ static void on_decoded(const MdDecodedFrame *frame, void *userdata) {
         ctx->held_video = (MdDecodedFrame){0};
     }
 #endif
-    upload_decoded(ctx, frame);
+    upload_decoded(ctx, frame, stamp);
 }
 
 /* ── Nostr callbacks for --npub session negotiation ──────────── */
@@ -2286,7 +2294,22 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
             free(json);
         }
     }
+    uint64_t present_start = MD_PERF_START();
     md_renderer_end_frame(ctx->renderer);
+    if (present_start && ctx->uploaded.w && ctx->perf_presented != ctx->frames_displayed) {
+        uint64_t now = md_monotonic_ns();
+        MD_PERF_SINCE(present, present_start, now);
+        MD_PERF_SINCE(frame_interval, ctx->perf_previous, now);
+        MD_PERF_SINCE(first_frame, ctx->perf_first, now);
+        MD_PERF_SINCE(reconnect_first_frame, ctx->perf_reconnect, now);
+        if (ctx->perf_stamp) {
+            uint64_t capture_now = md_capture_clock_ns();
+            MD_PERF_SINCE(capture_to_present, ctx->perf_stamp, capture_now);
+        }
+        ctx->perf_first = ctx->perf_reconnect = 0;
+        ctx->perf_previous = now;
+        ctx->perf_presented = ctx->frames_displayed;
+    }
     ctx->shown = ctx->uploaded;
 }
 
@@ -2683,6 +2706,7 @@ static bool address_prefix(const char *s, const char *prefix) {
 
 static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *bootstrap,
                       char **canonical_npub, const MdManagedLaunch *launch) {
+    uint64_t perf_start = MD_PERF_START();
     /* Do this before argument errors can echo a positional value, including
      * a route supplied alongside a separate --npub identity. */
     for (int i = 1; i < argc; ++i) {
@@ -3034,7 +3058,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
     md_session_init(&session);
 
     /* Client context (needed before connect for nostr callbacks) */
-    ClientCtx ctx = { .owner = account.binding, .requested_quality = requested_quality,
+    ClientCtx ctx = { .perf_first = perf_start, .owner = account.binding, .requested_quality = requested_quality,
                       .quick_configured = configured_relays,
                       .managed_caps = launch ? launch->capabilities : 0 };
     ctx.clipboard_requested=clipboard_requested;
@@ -3301,6 +3325,10 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
                 break;
             }
             if (stream) {
+                if (md_perf_enabled) {
+                    ctx.perf_reconnect = md_monotonic_ns();
+                    ctx.perf_previous = 0;
+                }
                 if (md_stream_silence_expired(stream))
                     fprintf(stderr, "client: host silent for %u ms; treating connection as lost\n", MD_SESSION_SILENCE_MS);
                 const char *why = md_stream_close_reason(stream);
@@ -3423,7 +3451,9 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
         if (ctx.audio) receive_ms = 5;
 #endif
         if (draining) receive_ms = 1; /* only what is already arriving */
+        uint64_t recv_start = MD_PERF_START();
         int ret = md_stream_recv(stream, &hdr, &payload, receive_ms);
+        if (!ret && hdr.type == MD_PKT_VIDEO_FRAME) MD_PERF_END(video_receive, recv_start);
 
         if (ret == 1) {
             drain_until = 0; /* nothing ready: the next pass renders */
@@ -3767,6 +3797,7 @@ int main(int argc, char **argv) {
         argc = 1;
     }
 #endif
+    md_perf_init();
     int status = client_run(argc, argv, &identity, &bootstrap, &npub, launch);
     md_fips_embed_stop(g_fips_node);
     g_fips_node = NULL;
@@ -3790,5 +3821,6 @@ int main(int argc, char **argv) {
     /* Drain the process-wide network runtime before ExitProcess kills its
      * threads. DLL atexit handlers run too late to join them on Windows. */
     md_nostr_shutdown();
+    md_perf_finish();
     return status;
 }

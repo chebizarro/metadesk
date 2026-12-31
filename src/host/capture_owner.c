@@ -1,4 +1,5 @@
 #include "capture_owner.h"
+#include "perf.h"
 #include "input.h"
 #include "md_time.h"
 
@@ -261,8 +262,10 @@ static bool cache_frame(HostCaptureOwner *owner, const MdFrame *frame,
     source->frame = *frame;
     source->frame.data = data;
     source->frame.data_size = size;
+    uint64_t copy_start = MD_PERF_START();
     if (data && owner->bounded) copy_packed(&source->frame, frame, data);
     else if (data) memcpy(data, frame->data, size);
+    MD_PERF_END(owner_copy, copy_start);
     source->frame.dmabuf_fd = -1;
     source->frame.gpu_handle = NULL;
     source->rect = *rect;
@@ -278,7 +281,9 @@ static int acquire_frame(HostCaptureOwner *owner, uint32_t timeout_ms,
                          bool first, HostCaptureFrame *out) {
     MdCaptureCtx *cap = owner->source.capture;
     MdFrame native;
+    uint64_t acquire_start = MD_PERF_START();
     int rc = md_capture_get_frame(cap, &native, timeout_ms);
+    if (!rc) MD_PERF_END(acquire, acquire_start);
     if (source_revoked(&owner->source)) {
         invalidate(owner);
         if (rc == 0) md_capture_release_frame(cap, &native);

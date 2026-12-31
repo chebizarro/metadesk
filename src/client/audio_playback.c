@@ -1,4 +1,6 @@
 #include "audio_playback.h"
+#include "perf.h"
+#include "capture.h"
 #include "feature_wire.h"
 
 #include <SDL.h>
@@ -132,6 +134,7 @@ uint64_t md_audio_playback_pull(MdAudioPlayback *a, uint64_t now, float *pcm, bo
     Block *b = &a->ring[a->position % RING];
     bool found = b->size && b->position == a->position;
     *plc = !found;
+    if (md_perf_enabled && !found) md_perf_record(MD_PERF_audio_missing_block, 0);
     if (found) a->misses = 0;
     else if (++a->misses > 3) {
         reset_playback(a);
@@ -181,7 +184,12 @@ bool md_audio_playback_pump(MdAudioPlayback *a, uint64_t now) {
     if (SDL_GetAudioDeviceStatus(a->device) != SDL_AUDIO_PLAYING) return false;
     float pcm[MD_AUDIO_SAMPLES * 2];
     bool plc;
-    if (!md_audio_playback_pull(a, now, pcm, &plc)) return true;
+    uint64_t stamp = md_audio_playback_pull(a, now, pcm, &plc);
+    if (!stamp) return true;
+    if (md_perf_enabled && !plc) {
+        uint64_t estimated_play = md_capture_clock_ns() + queued + period_ns(a);
+        MD_PERF_SINCE(audio_playout_estimate, stamp, estimated_play);
+    }
     if (!a->convert) return SDL_QueueAudio(a->device, pcm, sizeof(pcm)) == 0;
     if (SDL_AudioStreamPut(a->convert, pcm, sizeof(pcm))) return false;
     uint8_t converted[8192];
