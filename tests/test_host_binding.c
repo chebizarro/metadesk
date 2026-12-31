@@ -4545,17 +4545,40 @@ static void test_file_adapters(void) {
     host_services_start_files(&services,&lock);
     MD_CHECK(host_files_ready(host_services_files(&services)) == policy.enabled);
     test_files_stdio(&services);
+    static const uint8_t download[12 * 1024] = {0x5a, 0x31};
+    fx_join(path, policy.read_roots[0].path, "fixture");
+    if (unlink(path)) abort();
+    fx_write(path, download, sizeof(download));
 
     Pair p = pair();
     MdSession s;
     const uint32_t caps = MD_CAP_VIDEO | MD_CAP_CLIPBOARD;
     MdSessionAccept a = reserve_features(&s,caps,policy.enabled);
+    s.video_chunks = true;
+    md_stream_enable_video_chunks(p.peer);
     send_proof(p,&a); MD_CHECK(!md_stream_accept_binding(p.host,&s));
     ack_features(p,caps,policy.enabled);
     HostCtx ctx = {.session = &s,.services = &services,.pending_client_pk = "authenticated-client"};
     MD_CHECK(!pthread_mutex_init(&ctx.client_mu,NULL));
     host_capture_sync_init(&ctx.sync, NULL, NULL, &ctx.client_mu, &ctx.video_seq_end, 64, 64, NULL);
+    ctx.quality.bitrate = 2000000;
     MD_CHECK(!host_start_writer(&ctx,p.host));
+#ifdef __APPLE__
+    int sendbuf_before = 0;
+    socklen_t sendbuf_len = sizeof(sendbuf_before);
+    MD_CHECK(!md_socket_getopt(md_stream_get_fd(p.host), SOL_SOCKET, SO_SNDBUF,
+                              &sendbuf_before, &sendbuf_len));
+    /* Prime the video-only cap, then start the download without waiting
+     * for another video frame to restore the shared socket. */
+    pthread_mutex_lock(&ctx.client_mu);
+    host_enqueue(&ctx, MD_PKT_VIDEO_FRAME, MD_CAP_VIDEO, original, sizeof(original),
+        host_frame_tag(ctx.control_epoch, host_capture_sync_frame_tag(&ctx.sync)), 0, true);
+    pthread_mutex_unlock(&ctx.client_mu);
+    MdPacketHeader primed;
+    uint8_t *primed_bytes = NULL;
+    MD_CHECK(!md_stream_recv(p.peer, &primed, &primed_bytes, 1500) && primed.type == MD_PKT_VIDEO_FRAME);
+    free(primed_bytes);
+#endif
 
     const char *read_args = "{\"root\":\"export\",\"path\":\"fixture\"}";
     MdFeatureFrame start = {.feature = MD_WIRE_FILES_READ,.kind = MD_FEATURE_START,.operation_id = 1,
@@ -4568,22 +4591,51 @@ static void test_file_adapters(void) {
     MdFeatureFrame f = get_file_frame(p,&payload,&lanes);
     MD_CHECK(f.kind == MD_FEATURE_STATE && f.operation_id == 1);
     free(payload);
+#ifdef __APPLE__
+    int sendbuf_idle = 0;
+    sendbuf_len = sizeof(sendbuf_idle);
+    MD_CHECK(!md_socket_getopt(md_stream_get_fd(p.host), SOL_SOCKET, SO_SNDBUF,
+                              &sendbuf_idle, &sendbuf_len));
+    MD_CHECK(sendbuf_idle == sendbuf_before);
+#endif
     MdFeatureFrame credit = {.feature = start.feature,.kind = MD_FEATURE_CREDIT,
-        .operation_id = 1,.value = sizeof(original)};
+        .operation_id = 1,.value = sizeof(download)};
     send_file_frame(p,&ctx,credit);
     host_file_pump(&ctx);
     file_wait(&ctx,HOST_FILE_READ);
     pthread_mutex_lock(&ctx.client_mu);
     host_enqueue_control(&ctx,MD_PKT_CLIPBOARD,MD_CAP_CLIPBOARD,"clipboard",9);
-    host_enqueue(&ctx,MD_PKT_VIDEO_FRAME,MD_CAP_VIDEO,original,sizeof(original),
+    static const uint8_t video[48 * 1024] = {0x69};
+    host_enqueue(&ctx,MD_PKT_VIDEO_FRAME,MD_CAP_VIDEO,video,sizeof(video),
         host_frame_tag(ctx.control_epoch,host_capture_sync_frame_tag(&ctx.sync)),0,true);
     pthread_mutex_unlock(&ctx.client_mu);
     host_file_pump(&ctx);
     f = get_file_frame(p,&payload,&lanes);
-    MD_CHECK(f.kind == MD_FEATURE_DATA && f.body_len == sizeof(original) &&
-             !memcmp(f.body,original,sizeof(original)));
+    MD_CHECK(f.kind == MD_FEATURE_DATA && f.body_len == sizeof(download) &&
+             !memcmp(f.body,download,sizeof(download)));
     free(payload);
-    credit.position = sizeof(original); credit.value = 0;
+    credit.position = sizeof(download); credit.value = 0;
+    /* Consume the video train before checking the shared socket. Its
+     * byte budget must not lower the send buffer used by this download. */
+    while (!(lanes & 1)) {
+        MdPacketHeader hdr;
+        uint8_t *bytes = NULL;
+        int rc = md_stream_recv(p.peer, &hdr, &bytes, 1500);
+        MD_CHECK(!rc);
+        if (!rc && hdr.type == MD_PKT_VIDEO_FRAME) {
+            MD_CHECK(hdr.payload_len == sizeof(video) && !memcmp(bytes, video, sizeof(video)));
+            lanes |= 1;
+        }
+        free(bytes);
+        if (rc) break;
+    }
+#ifdef __APPLE__
+    int sendbuf_after = 0;
+    sendbuf_len = sizeof(sendbuf_after);
+    MD_CHECK(!md_socket_getopt(md_stream_get_fd(p.host), SOL_SOCKET, SO_SNDBUF,
+                              &sendbuf_after, &sendbuf_len));
+    MD_CHECK(sendbuf_after == sendbuf_before);
+#endif
     send_file_frame(p,&ctx,credit);
     host_file_pump(&ctx);
     f = get_file_frame(p,&payload,&lanes);

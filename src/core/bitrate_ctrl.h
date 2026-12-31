@@ -102,6 +102,11 @@ uint32_t md_bitrate_ctrl_update(MdBitrateCtrl *ctrl,
                                 uint32_t avg_rtt_ms,
                                 uint32_t now_ms);
 
+/* Feed a fresh pong (0 if none) and recent writer backlog in milliseconds
+ * of target-rate video. Call at a fixed cadence, independently of pings. */
+uint32_t md_bitrate_ctrl_update_route(MdBitrateCtrl *ctrl, uint32_t rtt_ms,
+                                     uint32_t backlog_ms, uint32_t now_ms);
+
 /* Query the current recommended bitrate without feeding a new sample. */
 uint32_t md_bitrate_ctrl_get_bitrate(const MdBitrateCtrl *ctrl);
 

@@ -1,0 +1,1399 @@
+{
+  "base_revision": "24b3035",
+  "runtime_revision": "e25c14c",
+  "fixture_revision": "547c69d",
+  "fixture": "MD_ROUTE_ENCODED=<clean|congested|jitter> MD_PERF_REPORT=<path> test_host_binding --audio-av-route",
+  "baseline_fixture_override": "Copy the candidate tests/audio_av_route.c over the archived base fixture, prepending #define MD_ROUTE_BASELINE 1. Run identical profile and MD_PERF_REPORT settings against each test_host_binding binary.",
+  "host": "macOS Apple M4 Max",
+  "encoder": "h264_videotoolbox, 640x360 at 30 fps",
+  "profiles": {
+    "clean": {
+      "duration_s": 6,
+      "target_ceiling_bps": 8000000,
+      "one_way_base_ms": 1,
+      "additional_jitter_ms": 4
+    },
+    "congested": {
+      "duration_s": 8,
+      "target_ceiling_bps": 2000000,
+      "bottleneck_bps": 2000000,
+      "one_way_base_ms": 10,
+      "additional_jitter_ms": 10,
+      "outage_ms": 100,
+      "outage_period_ms": 1500
+    },
+    "jitter": {
+      "duration_s": 12,
+      "target_ceiling_bps": 2000000,
+      "bottleneck_bps": 2000000,
+      "one_way_base_ms": 25,
+      "return_delay_extra_ms": [
+        0,
+        220,
+        450,
+        90,
+        310,
+        30,
+        165
+      ],
+      "epoch_ms": 600
+    }
+  },
+  "notes": [
+    "FFmpeg VideoToolbox maps rc_max_rate to one-second DataRateLimits at session creation (https://ffmpeg.org/doxygen/8.1/videotoolboxenc_8c_source.html). Rate updates reopen the session; this is not a per-frame hard cap.",
+    "Three serial A/B pairs per profile, on the same machine under shared load. A is git archive of base plus identical fixture and baseline controller wiring. Never compare these values to the previous fixed-payload transport report.",
+    "Real encoded packets and production TLS writer, SDL disk audio and a six-slot simulated A/V hold; no decoding, SDL video present or physical scanout. Present interval jitter is p95 minus p50 of the simulated presentation times after warmup.",
+    "IDRs count key packets emitted by the encoder. Playout drops exclude encoding/transport loss, audio reset discards, and teardown inventory. Offered minus completed writes includes teardown inventory.",
+    "Audio p95 is the playback clock estimate; independent SDL marker p95 is also retained. Underruns are software missing blocks (including PLC), not hardware underruns. Jitter is observational because its RTT can exceed the 160 ms audio credit window.",
+    "Writer CPU uses writer thread user+system CPU divided by framed bytes at the same sample (decimal MB); excludes TLS overhead in the denominator.",
+    "The prior rate-control comparison used a different pacer baseline; do not pool its samples with this series.",
+    "The initial merge without standing-delay feedback failed all three encoded congested runs. The final controller passed two of three. The remaining failure was SDL marker/playback-clock disagreement (marker p50 aliased after starved blocks); the run is retained, and audio comparisons use the clock p95 as defined above.",
+    "The full macOS suite was launched on the merge revision and ran concurrently with this series; per-run load is recorded. Writer CPU per MB on the congested route still regressed."
+  ],
+  "runs": [
+    {
+      "profile": "clean",
+      "pair": 1,
+      "lane": "A",
+      "uptime": "1:01  up 12 days, 14:50, 19 users, load averages: 6.83 6.81 7.43",
+      "exit": 0,
+      "guard_failures": [],
+      "video_offered": 180,
+      "idrs": 1,
+      "video_writes_completed": 180,
+      "video_not_completed": 0,
+      "video_received": 180,
+      "video_shown": 177,
+      "video_playout_drops": 0,
+      "video_unpaired": 1,
+      "target_mean_bps": 8000000,
+      "target_stddev_bps": 0,
+      "rtt_min_ms": 5,
+      "rtt_max_ms": 12,
+      "present_interval_jitter_ms": 10.7,
+      "capture_to_present_p95_ms": 86.0,
+      "audio_delivered": 299,
+      "audio_generated": 299,
+      "audio_starved": 0,
+      "audio_resets": 1,
+      "audio_playout_p95_ms": 118.8,
+      "audio_marker_p95_ms": 112.5,
+      "audio_missing_blocks": 0,
+      "writer_cpu_ns": 15687000,
+      "writer_framed_bytes": 2089199,
+      "writer_cpu_ms_per_mb": 7.51
+    },
+    {
+      "profile": "clean",
+      "pair": 1,
+      "lane": "B",
+      "uptime": "1:01  up 12 days, 14:51, 19 users, load averages: 7.32 6.91 7.46",
+      "exit": 0,
+      "guard_failures": [],
+      "video_offered": 180,
+      "idrs": 2,
+      "video_writes_completed": 180,
+      "video_not_completed": 0,
+      "video_received": 180,
+      "video_shown": 178,
+      "video_playout_drops": 0,
+      "video_unpaired": 1,
+      "target_mean_bps": 8000000,
+      "target_stddev_bps": 0,
+      "rtt_min_ms": 4,
+      "rtt_max_ms": 9,
+      "present_interval_jitter_ms": 10.7,
+      "capture_to_present_p95_ms": 85.3,
+      "audio_delivered": 299,
+      "audio_generated": 299,
+      "audio_starved": 0,
+      "audio_resets": 1,
+      "audio_playout_p95_ms": 120.0,
+      "audio_marker_p95_ms": 116.0,
+      "audio_missing_blocks": 0,
+      "writer_cpu_ns": 15644000,
+      "writer_framed_bytes": 2088120,
+      "writer_cpu_ms_per_mb": 7.49
+    },
+    {
+      "profile": "clean",
+      "pair": 2,
+      "lane": "A",
+      "uptime": "1:02  up 12 days, 14:51, 19 users, load averages: 6.40 6.76 7.37",
+      "exit": 0,
+      "guard_failures": [],
+      "video_offered": 181,
+      "idrs": 1,
+      "video_writes_completed": 181,
+      "video_not_completed": 0,
+      "video_received": 180,
+      "video_shown": 178,
+      "video_playout_drops": 0,
+      "video_unpaired": 1,
+      "target_mean_bps": 8000000,
+      "target_stddev_bps": 0,
+      "rtt_min_ms": 5,
+      "rtt_max_ms": 10,
+      "present_interval_jitter_ms": 10.7,
+      "capture_to_present_p95_ms": 86.0,
+      "audio_delivered": 299,
+      "audio_generated": 300,
+      "audio_starved": 0,
+      "audio_resets": 1,
+      "audio_playout_p95_ms": 119.7,
+      "audio_marker_p95_ms": 115.4,
+      "audio_missing_blocks": 0,
+      "writer_cpu_ns": 28227000,
+      "writer_framed_bytes": 2100807,
+      "writer_cpu_ms_per_mb": 13.44
+    },
+    {
+      "profile": "clean",
+      "pair": 2,
+      "lane": "B",
+      "uptime": "1:02  up 12 days, 14:52, 19 users, load averages: 6.13 6.70 7.35",
+      "exit": 0,
+      "guard_failures": [],
+      "video_offered": 181,
+      "idrs": 2,
+      "video_writes_completed": 181,
+      "video_not_completed": 0,
+      "video_received": 180,
+      "video_shown": 178,
+      "video_playout_drops": 0,
+      "video_unpaired": 1,
+      "target_mean_bps": 8000000,
+      "target_stddev_bps": 0,
+      "rtt_min_ms": 5,
+      "rtt_max_ms": 10,
+      "present_interval_jitter_ms": 10.7,
+      "capture_to_present_p95_ms": 85.1,
+      "audio_delivered": 299,
+      "audio_generated": 300,
+      "audio_starved": 0,
+      "audio_resets": 1,
+      "audio_playout_p95_ms": 118.5,
+      "audio_marker_p95_ms": 112.0,
+      "audio_missing_blocks": 0,
+      "writer_cpu_ns": 15642000,
+      "writer_framed_bytes": 2099694,
+      "writer_cpu_ms_per_mb": 7.45
+    },
+    {
+      "profile": "clean",
+      "pair": 3,
+      "lane": "A",
+      "uptime": "1:03  up 12 days, 14:52, 19 users, load averages: 6.70 6.77 7.34",
+      "exit": 0,
+      "guard_failures": [],
+      "video_offered": 181,
+      "idrs": 1,
+      "video_writes_completed": 181,
+      "video_not_completed": 0,
+      "video_received": 180,
+      "video_shown": 178,
+      "video_playout_drops": 0,
+      "video_unpaired": 1,
+      "target_mean_bps": 8000000,
+      "target_stddev_bps": 0,
+      "rtt_min_ms": 4,
+      "rtt_max_ms": 10,
+      "present_interval_jitter_ms": 10.7,
+      "capture_to_present_p95_ms": 85.5,
+      "audio_delivered": 299,
+      "audio_generated": 300,
+      "audio_starved": 0,
+      "audio_resets": 1,
+      "audio_playout_p95_ms": 118.5,
+      "audio_marker_p95_ms": 114.6,
+      "audio_missing_blocks": 0,
+      "writer_cpu_ns": 14117000,
+      "writer_framed_bytes": 2100807,
+      "writer_cpu_ms_per_mb": 6.72
+    },
+    {
+      "profile": "clean",
+      "pair": 3,
+      "lane": "B",
+      "uptime": "1:03  up 12 days, 14:52, 19 users, load averages: 6.89 6.81 7.35",
+      "exit": 0,
+      "guard_failures": [],
+      "video_offered": 180,
+      "idrs": 2,
+      "video_writes_completed": 180,
+      "video_not_completed": 0,
+      "video_received": 180,
+      "video_shown": 177,
+      "video_playout_drops": 0,
+      "video_unpaired": 1,
+      "target_mean_bps": 8000000,
+      "target_stddev_bps": 0,
+      "rtt_min_ms": 4,
+      "rtt_max_ms": 11,
+      "present_interval_jitter_ms": 10.7,
+      "capture_to_present_p95_ms": 85.3,
+      "audio_delivered": 299,
+      "audio_generated": 299,
+      "audio_starved": 0,
+      "audio_resets": 1,
+      "audio_playout_p95_ms": 119.6,
+      "audio_marker_p95_ms": 113.9,
+      "audio_missing_blocks": 0,
+      "writer_cpu_ns": 15896000,
+      "writer_framed_bytes": 2088120,
+      "writer_cpu_ms_per_mb": 7.61
+    },
+    {
+      "profile": "congested",
+      "pair": 1,
+      "lane": "A",
+      "uptime": "1:01  up 12 days, 14:51, 19 users, load averages: 7.59 6.98 7.48",
+      "exit": 1,
+      "guard_failures": [
+        "FAIL ../build/integrated-base-src/tests/audio_av_route.c:799: MD_CHECK(res.measured >= 20 && res.measured * 2 >= expected)",
+        "FAIL ../build/integrated-base-src/tests/audio_av_route.c:801: MD_CHECK((m50 > e50 ? m50 - e50 : e50 - m50) <= 40 * ROUTE_MS)",
+        "FAIL ../build/integrated-base-src/tests/audio_av_route.c:822: MD_CHECK(tail <= middle + 50 * ROUTE_MS)"
+      ],
+      "video_offered": 241,
+      "idrs": 1,
+      "video_writes_completed": 240,
+      "video_not_completed": 1,
+      "video_received": 230,
+      "video_shown": 180,
+      "video_playout_drops": 0,
+      "video_unpaired": 1,
+      "target_mean_bps": 1985366,
+      "target_stddev_bps": 92554,
+      "rtt_min_ms": 31,
+      "rtt_max_ms": 311,
+      "present_interval_jitter_ms": 74.7,
+      "capture_to_present_p95_ms": 368.8,
+      "audio_delivered": 233,
+      "audio_generated": 400,
+      "audio_starved": 59,
+      "audio_resets": 70,
+      "audio_playout_p95_ms": 402.0,
+      "audio_marker_p95_ms": 1181.5,
+      "audio_missing_blocks": 95,
+      "writer_cpu_ns": 24200000,
+      "writer_framed_bytes": 2061217,
+      "writer_cpu_ms_per_mb": 11.74
+    },
+    {
+      "profile": "congested",
+      "pair": 1,
+      "lane": "B",
+      "uptime": "1:01  up 12 days, 14:51, 19 users, load averages: 7.71 7.02 7.49",
+      "exit": 0,
+      "guard_failures": [],
+      "video_offered": 241,
+      "idrs": 4,
+      "video_writes_completed": 239,
+      "video_not_completed": 2,
+      "video_received": 239,
+      "video_shown": 217,
+      "video_playout_drops": 0,
+      "video_unpaired": 2,
+      "target_mean_bps": 1659024,
+      "target_stddev_bps": 287731,
+      "rtt_min_ms": 30,
+      "rtt_max_ms": 220,
+      "present_interval_jitter_ms": 32.0,
+      "capture_to_present_p95_ms": 283.5,
+      "audio_delivered": 353,
+      "audio_generated": 400,
+      "audio_starved": 24,
+      "audio_resets": 28,
+      "audio_playout_p95_ms": 315.8,
+      "audio_marker_p95_ms": 307.7,
+      "audio_missing_blocks": 24,
+      "writer_cpu_ns": 24959000,
+      "writer_framed_bytes": 1778240,
+      "writer_cpu_ms_per_mb": 14.04
+    },
+    {
+      "profile": "congested",
+      "pair": 2,
+      "lane": "A",
+      "uptime": "1:02  up 12 days, 14:52, 19 users, load averages: 6.44 6.75 7.36",
+      "exit": 1,
+      "guard_failures": [
+        "FAIL ../build/integrated-base-src/tests/audio_av_route.c:799: MD_CHECK(res.measured >= 20 && res.measured * 2 >= expected)",
+        "FAIL ../build/integrated-base-src/tests/audio_av_route.c:822: MD_CHECK(tail <= middle + 50 * ROUTE_MS)"
+      ],
+      "video_offered": 240,
+      "idrs": 3,
+      "video_writes_completed": 231,
+      "video_not_completed": 9,
+      "video_received": 230,
+      "video_shown": 174,
+      "video_playout_drops": 1,
+      "video_unpaired": 2,
+      "target_mean_bps": 1925000,
+      "target_stddev_bps": 198431,
+      "rtt_min_ms": 30,
+      "rtt_max_ms": 321,
+      "present_interval_jitter_ms": 85.3,
+      "capture_to_present_p95_ms": 377.2,
+      "audio_delivered": 249,
+      "audio_generated": 399,
+      "audio_starved": 65,
+      "audio_resets": 78,
+      "audio_playout_p95_ms": 395.8,
+      "audio_marker_p95_ms": 1797.9,
+      "audio_missing_blocks": 87,
+      "writer_cpu_ns": 24156000,
+      "writer_framed_bytes": 1995429,
+      "writer_cpu_ms_per_mb": 12.11
+    },
+    {
+      "profile": "congested",
+      "pair": 2,
+      "lane": "B",
+      "uptime": "1:02  up 12 days, 14:52, 19 users, load averages: 6.68 6.79 7.37",
+      "exit": 0,
+      "guard_failures": [],
+      "video_offered": 241,
+      "idrs": 4,
+      "video_writes_completed": 239,
+      "video_not_completed": 2,
+      "video_received": 238,
+      "video_shown": 217,
+      "video_playout_drops": 0,
+      "video_unpaired": 1,
+      "target_mean_bps": 1657561,
+      "target_stddev_bps": 288890,
+      "rtt_min_ms": 31,
+      "rtt_max_ms": 221,
+      "present_interval_jitter_ms": 53.3,
+      "capture_to_present_p95_ms": 300.1,
+      "audio_delivered": 353,
+      "audio_generated": 400,
+      "audio_starved": 24,
+      "audio_resets": 29,
+      "audio_playout_p95_ms": 321.4,
+      "audio_marker_p95_ms": 279.1,
+      "audio_missing_blocks": 33,
+      "writer_cpu_ns": 30776000,
+      "writer_framed_bytes": 1775862,
+      "writer_cpu_ms_per_mb": 17.33
+    },
+    {
+      "profile": "congested",
+      "pair": 3,
+      "lane": "A",
+      "uptime": "1:03  up 12 days, 14:53, 19 users, load averages: 6.89 6.81 7.34",
+      "exit": 1,
+      "guard_failures": [
+        "FAIL ../build/integrated-base-src/tests/audio_av_route.c:799: MD_CHECK(res.measured >= 20 && res.measured * 2 >= expected)",
+        "FAIL ../build/integrated-base-src/tests/audio_av_route.c:801: MD_CHECK((m50 > e50 ? m50 - e50 : e50 - m50) <= 40 * ROUTE_MS)",
+        "FAIL ../build/integrated-base-src/tests/audio_av_route.c:822: MD_CHECK(tail <= middle + 50 * ROUTE_MS)"
+      ],
+      "video_offered": 240,
+      "idrs": 3,
+      "video_writes_completed": 231,
+      "video_not_completed": 9,
+      "video_received": 230,
+      "video_shown": 174,
+      "video_playout_drops": 0,
+      "video_unpaired": 3,
+      "target_mean_bps": 1925000,
+      "target_stddev_bps": 198431,
+      "rtt_min_ms": 32,
+      "rtt_max_ms": 340,
+      "present_interval_jitter_ms": 85.3,
+      "capture_to_present_p95_ms": 374.1,
+      "audio_delivered": 248,
+      "audio_generated": 399,
+      "audio_starved": 64,
+      "audio_resets": 74,
+      "audio_playout_p95_ms": 382.5,
+      "audio_marker_p95_ms": 2633.1,
+      "audio_missing_blocks": 86,
+      "writer_cpu_ns": 27604000,
+      "writer_framed_bytes": 1995120,
+      "writer_cpu_ms_per_mb": 13.84
+    },
+    {
+      "profile": "congested",
+      "pair": 3,
+      "lane": "B",
+      "uptime": "1:03  up 12 days, 14:53, 19 users, load averages: 7.45 6.93 7.38",
+      "exit": 1,
+      "guard_failures": [
+        "FAIL ../../tests/audio_av_route.c:800: MD_CHECK((m50 > e50 ? m50 - e50 : e50 - m50) <= 40 * ROUTE_MS)"
+      ],
+      "video_offered": 241,
+      "idrs": 4,
+      "video_writes_completed": 240,
+      "video_not_completed": 1,
+      "video_received": 239,
+      "video_shown": 227,
+      "video_playout_drops": 0,
+      "video_unpaired": 1,
+      "target_mean_bps": 1591707,
+      "target_stddev_bps": 263780,
+      "rtt_min_ms": 28,
+      "rtt_max_ms": 235,
+      "present_interval_jitter_ms": 21.3,
+      "capture_to_present_p95_ms": 251.4,
+      "audio_delivered": 372,
+      "audio_generated": 400,
+      "audio_starved": 14,
+      "audio_resets": 18,
+      "audio_playout_p95_ms": 257.4,
+      "audio_marker_p95_ms": 930.5,
+      "audio_missing_blocks": 18,
+      "writer_cpu_ns": 27616000,
+      "writer_framed_bytes": 1731806,
+      "writer_cpu_ms_per_mb": 15.95
+    },
+    {
+      "profile": "jitter",
+      "pair": 1,
+      "lane": "A",
+      "uptime": "1:01  up 12 days, 14:51, 19 users, load averages: 7.29 6.95 7.46",
+      "exit": 0,
+      "guard_failures": [],
+      "video_offered": 361,
+      "idrs": 26,
+      "video_writes_completed": 212,
+      "video_not_completed": 149,
+      "video_received": 212,
+      "video_shown": 172,
+      "video_playout_drops": 8,
+      "video_unpaired": 4,
+      "target_mean_bps": 1172733,
+      "target_stddev_bps": 759718,
+      "rtt_min_ms": 53,
+      "rtt_max_ms": 672,
+      "present_interval_jitter_ms": 106.7,
+      "capture_to_present_p95_ms": 294.3,
+      "audio_delivered": 312,
+      "audio_generated": 600,
+      "audio_starved": 55,
+      "audio_resets": 80,
+      "audio_playout_p95_ms": 293.6,
+      "audio_marker_p95_ms": 2526.6,
+      "audio_missing_blocks": 129,
+      "writer_cpu_ns": 30435000,
+      "writer_framed_bytes": 1885920,
+      "writer_cpu_ms_per_mb": 16.14
+    },
+    {
+      "profile": "jitter",
+      "pair": 1,
+      "lane": "B",
+      "uptime": "1:02  up 12 days, 14:51, 19 users, load averages: 6.71 6.83 7.41",
+      "exit": 0,
+      "guard_failures": [],
+      "video_offered": 360,
+      "idrs": 6,
+      "video_writes_completed": 356,
+      "video_not_completed": 4,
+      "video_received": 355,
+      "video_shown": 297,
+      "video_playout_drops": 0,
+      "video_unpaired": 1,
+      "target_mean_bps": 1419800,
+      "target_stddev_bps": 493640,
+      "rtt_min_ms": 52,
+      "rtt_max_ms": 568,
+      "present_interval_jitter_ms": 53.3,
+      "capture_to_present_p95_ms": 235.3,
+      "audio_delivered": 317,
+      "audio_generated": 599,
+      "audio_starved": 65,
+      "audio_resets": 88,
+      "audio_playout_p95_ms": 266.4,
+      "audio_marker_p95_ms": 938.6,
+      "audio_missing_blocks": 103,
+      "writer_cpu_ns": 47548000,
+      "writer_framed_bytes": 2229706,
+      "writer_cpu_ms_per_mb": 21.32
+    },
+    {
+      "profile": "jitter",
+      "pair": 2,
+      "lane": "A",
+      "uptime": "1:02  up 12 days, 14:52, 19 users, load averages: 6.57 6.77 7.35",
+      "exit": 0,
+      "guard_failures": [],
+      "video_offered": 361,
+      "idrs": 26,
+      "video_writes_completed": 212,
+      "video_not_completed": 149,
+      "video_received": 212,
+      "video_shown": 175,
+      "video_playout_drops": 7,
+      "video_unpaired": 1,
+      "target_mean_bps": 1172733,
+      "target_stddev_bps": 759718,
+      "rtt_min_ms": 52,
+      "rtt_max_ms": 664,
+      "present_interval_jitter_ms": 96.0,
+      "capture_to_present_p95_ms": 288.8,
+      "audio_delivered": 310,
+      "audio_generated": 600,
+      "audio_starved": 59,
+      "audio_resets": 80,
+      "audio_playout_p95_ms": 293.2,
+      "audio_marker_p95_ms": 1731.2,
+      "audio_missing_blocks": 119,
+      "writer_cpu_ns": 31434000,
+      "writer_framed_bytes": 1884917,
+      "writer_cpu_ms_per_mb": 16.68
+    },
+    {
+      "profile": "jitter",
+      "pair": 2,
+      "lane": "B",
+      "uptime": "1:03  up 12 days, 14:52, 19 users, load averages: 6.18 6.67 7.31",
+      "exit": 0,
+      "guard_failures": [],
+      "video_offered": 360,
+      "idrs": 5,
+      "video_writes_completed": 359,
+      "video_not_completed": 1,
+      "video_received": 358,
+      "video_shown": 304,
+      "video_playout_drops": 0,
+      "video_unpaired": 3,
+      "target_mean_bps": 1285800,
+      "target_stddev_bps": 520862,
+      "rtt_min_ms": 52,
+      "rtt_max_ms": 593,
+      "present_interval_jitter_ms": 42.7,
+      "capture_to_present_p95_ms": 221.1,
+      "audio_delivered": 333,
+      "audio_generated": 599,
+      "audio_starved": 62,
+      "audio_resets": 76,
+      "audio_playout_p95_ms": 240.3,
+      "audio_marker_p95_ms": 2526.9,
+      "audio_missing_blocks": 98,
+      "writer_cpu_ns": 34646000,
+      "writer_framed_bytes": 2054577,
+      "writer_cpu_ms_per_mb": 16.86
+    },
+    {
+      "profile": "jitter",
+      "pair": 3,
+      "lane": "A",
+      "uptime": "1:03  up 12 days, 14:53, 19 users, load averages: 7.15 6.88 7.36",
+      "exit": 0,
+      "guard_failures": [],
+      "video_offered": 360,
+      "idrs": 26,
+      "video_writes_completed": 212,
+      "video_not_completed": 148,
+      "video_received": 212,
+      "video_shown": 173,
+      "video_playout_drops": 7,
+      "video_unpaired": 4,
+      "target_mean_bps": 1190196,
+      "target_stddev_bps": 753784,
+      "rtt_min_ms": 53,
+      "rtt_max_ms": 672,
+      "present_interval_jitter_ms": 149.3,
+      "capture_to_present_p95_ms": 293.1,
+      "audio_delivered": 307,
+      "audio_generated": 599,
+      "audio_starved": 62,
+      "audio_resets": 79,
+      "audio_playout_p95_ms": 298.5,
+      "audio_marker_p95_ms": 2530.7,
+      "audio_missing_blocks": 109,
+      "writer_cpu_ns": 34361000,
+      "writer_framed_bytes": 1883780,
+      "writer_cpu_ms_per_mb": 18.24
+    },
+    {
+      "profile": "jitter",
+      "pair": 3,
+      "lane": "B",
+      "uptime": "1:03  up 12 days, 14:53, 19 users, load averages: 8.57 7.19 7.46",
+      "exit": 0,
+      "guard_failures": [],
+      "video_offered": 361,
+      "idrs": 4,
+      "video_writes_completed": 359,
+      "video_not_completed": 2,
+      "video_received": 357,
+      "video_shown": 303,
+      "video_playout_drops": 0,
+      "video_unpaired": 4,
+      "target_mean_bps": 1475738,
+      "target_stddev_bps": 416104,
+      "rtt_min_ms": 52,
+      "rtt_max_ms": 590,
+      "present_interval_jitter_ms": 53.3,
+      "capture_to_present_p95_ms": 260.9,
+      "audio_delivered": 314,
+      "audio_generated": 600,
+      "audio_starved": 50,
+      "audio_resets": 73,
+      "audio_playout_p95_ms": 260.8,
+      "audio_marker_p95_ms": 2531.4,
+      "audio_missing_blocks": 106,
+      "writer_cpu_ns": 29797000,
+      "writer_framed_bytes": 2339991,
+      "writer_cpu_ms_per_mb": 12.73
+    }
+  ],
+  "summaries": {
+    "clean": {
+      "A": {
+        "video_offered": {
+          "median": 181,
+          "min": 180,
+          "max": 181
+        },
+        "idrs": {
+          "median": 1,
+          "min": 1,
+          "max": 1
+        },
+        "video_writes_completed": {
+          "median": 181,
+          "min": 180,
+          "max": 181
+        },
+        "video_not_completed": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "video_received": {
+          "median": 180,
+          "min": 180,
+          "max": 180
+        },
+        "video_shown": {
+          "median": 178,
+          "min": 177,
+          "max": 178
+        },
+        "video_playout_drops": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "video_unpaired": {
+          "median": 1,
+          "min": 1,
+          "max": 1
+        },
+        "target_mean_bps": {
+          "median": 8000000,
+          "min": 8000000,
+          "max": 8000000
+        },
+        "target_stddev_bps": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "rtt_min_ms": {
+          "median": 5,
+          "min": 4,
+          "max": 5
+        },
+        "rtt_max_ms": {
+          "median": 10,
+          "min": 10,
+          "max": 12
+        },
+        "present_interval_jitter_ms": {
+          "median": 10.7,
+          "min": 10.7,
+          "max": 10.7
+        },
+        "capture_to_present_p95_ms": {
+          "median": 86.0,
+          "min": 85.5,
+          "max": 86.0
+        },
+        "audio_delivered": {
+          "median": 299,
+          "min": 299,
+          "max": 299
+        },
+        "audio_generated": {
+          "median": 300,
+          "min": 299,
+          "max": 300
+        },
+        "audio_starved": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "audio_resets": {
+          "median": 1,
+          "min": 1,
+          "max": 1
+        },
+        "audio_playout_p95_ms": {
+          "median": 118.8,
+          "min": 118.5,
+          "max": 119.7
+        },
+        "audio_marker_p95_ms": {
+          "median": 114.6,
+          "min": 112.5,
+          "max": 115.4
+        },
+        "audio_missing_blocks": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "writer_cpu_ns": {
+          "median": 15687000,
+          "min": 14117000,
+          "max": 28227000
+        },
+        "writer_framed_bytes": {
+          "median": 2100807,
+          "min": 2089199,
+          "max": 2100807
+        },
+        "writer_cpu_ms_per_mb": {
+          "median": 7.51,
+          "min": 6.72,
+          "max": 13.44
+        }
+      },
+      "B": {
+        "video_offered": {
+          "median": 180,
+          "min": 180,
+          "max": 181
+        },
+        "idrs": {
+          "median": 2,
+          "min": 2,
+          "max": 2
+        },
+        "video_writes_completed": {
+          "median": 180,
+          "min": 180,
+          "max": 181
+        },
+        "video_not_completed": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "video_received": {
+          "median": 180,
+          "min": 180,
+          "max": 180
+        },
+        "video_shown": {
+          "median": 178,
+          "min": 177,
+          "max": 178
+        },
+        "video_playout_drops": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "video_unpaired": {
+          "median": 1,
+          "min": 1,
+          "max": 1
+        },
+        "target_mean_bps": {
+          "median": 8000000,
+          "min": 8000000,
+          "max": 8000000
+        },
+        "target_stddev_bps": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "rtt_min_ms": {
+          "median": 4,
+          "min": 4,
+          "max": 5
+        },
+        "rtt_max_ms": {
+          "median": 10,
+          "min": 9,
+          "max": 11
+        },
+        "present_interval_jitter_ms": {
+          "median": 10.7,
+          "min": 10.7,
+          "max": 10.7
+        },
+        "capture_to_present_p95_ms": {
+          "median": 85.3,
+          "min": 85.1,
+          "max": 85.3
+        },
+        "audio_delivered": {
+          "median": 299,
+          "min": 299,
+          "max": 299
+        },
+        "audio_generated": {
+          "median": 299,
+          "min": 299,
+          "max": 300
+        },
+        "audio_starved": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "audio_resets": {
+          "median": 1,
+          "min": 1,
+          "max": 1
+        },
+        "audio_playout_p95_ms": {
+          "median": 119.6,
+          "min": 118.5,
+          "max": 120.0
+        },
+        "audio_marker_p95_ms": {
+          "median": 113.9,
+          "min": 112.0,
+          "max": 116.0
+        },
+        "audio_missing_blocks": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "writer_cpu_ns": {
+          "median": 15644000,
+          "min": 15642000,
+          "max": 15896000
+        },
+        "writer_framed_bytes": {
+          "median": 2088120,
+          "min": 2088120,
+          "max": 2099694
+        },
+        "writer_cpu_ms_per_mb": {
+          "median": 7.49,
+          "min": 7.45,
+          "max": 7.61
+        }
+      }
+    },
+    "congested": {
+      "A": {
+        "video_offered": {
+          "median": 240,
+          "min": 240,
+          "max": 241
+        },
+        "idrs": {
+          "median": 3,
+          "min": 1,
+          "max": 3
+        },
+        "video_writes_completed": {
+          "median": 231,
+          "min": 231,
+          "max": 240
+        },
+        "video_not_completed": {
+          "median": 9,
+          "min": 1,
+          "max": 9
+        },
+        "video_received": {
+          "median": 230,
+          "min": 230,
+          "max": 230
+        },
+        "video_shown": {
+          "median": 174,
+          "min": 174,
+          "max": 180
+        },
+        "video_playout_drops": {
+          "median": 0,
+          "min": 0,
+          "max": 1
+        },
+        "video_unpaired": {
+          "median": 2,
+          "min": 1,
+          "max": 3
+        },
+        "target_mean_bps": {
+          "median": 1925000,
+          "min": 1925000,
+          "max": 1985366
+        },
+        "target_stddev_bps": {
+          "median": 198431,
+          "min": 92554,
+          "max": 198431
+        },
+        "rtt_min_ms": {
+          "median": 31,
+          "min": 30,
+          "max": 32
+        },
+        "rtt_max_ms": {
+          "median": 321,
+          "min": 311,
+          "max": 340
+        },
+        "present_interval_jitter_ms": {
+          "median": 85.3,
+          "min": 74.7,
+          "max": 85.3
+        },
+        "capture_to_present_p95_ms": {
+          "median": 374.1,
+          "min": 368.8,
+          "max": 377.2
+        },
+        "audio_delivered": {
+          "median": 248,
+          "min": 233,
+          "max": 249
+        },
+        "audio_generated": {
+          "median": 399,
+          "min": 399,
+          "max": 400
+        },
+        "audio_starved": {
+          "median": 64,
+          "min": 59,
+          "max": 65
+        },
+        "audio_resets": {
+          "median": 74,
+          "min": 70,
+          "max": 78
+        },
+        "audio_playout_p95_ms": {
+          "median": 395.8,
+          "min": 382.5,
+          "max": 402.0
+        },
+        "audio_marker_p95_ms": {
+          "median": 1797.9,
+          "min": 1181.5,
+          "max": 2633.1
+        },
+        "audio_missing_blocks": {
+          "median": 87,
+          "min": 86,
+          "max": 95
+        },
+        "writer_cpu_ns": {
+          "median": 24200000,
+          "min": 24156000,
+          "max": 27604000
+        },
+        "writer_framed_bytes": {
+          "median": 1995429,
+          "min": 1995120,
+          "max": 2061217
+        },
+        "writer_cpu_ms_per_mb": {
+          "median": 12.11,
+          "min": 11.74,
+          "max": 13.84
+        }
+      },
+      "B": {
+        "video_offered": {
+          "median": 241,
+          "min": 241,
+          "max": 241
+        },
+        "idrs": {
+          "median": 4,
+          "min": 4,
+          "max": 4
+        },
+        "video_writes_completed": {
+          "median": 239,
+          "min": 239,
+          "max": 240
+        },
+        "video_not_completed": {
+          "median": 2,
+          "min": 1,
+          "max": 2
+        },
+        "video_received": {
+          "median": 239,
+          "min": 238,
+          "max": 239
+        },
+        "video_shown": {
+          "median": 217,
+          "min": 217,
+          "max": 227
+        },
+        "video_playout_drops": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "video_unpaired": {
+          "median": 1,
+          "min": 1,
+          "max": 2
+        },
+        "target_mean_bps": {
+          "median": 1657561,
+          "min": 1591707,
+          "max": 1659024
+        },
+        "target_stddev_bps": {
+          "median": 287731,
+          "min": 263780,
+          "max": 288890
+        },
+        "rtt_min_ms": {
+          "median": 30,
+          "min": 28,
+          "max": 31
+        },
+        "rtt_max_ms": {
+          "median": 221,
+          "min": 220,
+          "max": 235
+        },
+        "present_interval_jitter_ms": {
+          "median": 32.0,
+          "min": 21.3,
+          "max": 53.3
+        },
+        "capture_to_present_p95_ms": {
+          "median": 283.5,
+          "min": 251.4,
+          "max": 300.1
+        },
+        "audio_delivered": {
+          "median": 353,
+          "min": 353,
+          "max": 372
+        },
+        "audio_generated": {
+          "median": 400,
+          "min": 400,
+          "max": 400
+        },
+        "audio_starved": {
+          "median": 24,
+          "min": 14,
+          "max": 24
+        },
+        "audio_resets": {
+          "median": 28,
+          "min": 18,
+          "max": 29
+        },
+        "audio_playout_p95_ms": {
+          "median": 315.8,
+          "min": 257.4,
+          "max": 321.4
+        },
+        "audio_marker_p95_ms": {
+          "median": 307.7,
+          "min": 279.1,
+          "max": 930.5
+        },
+        "audio_missing_blocks": {
+          "median": 24,
+          "min": 18,
+          "max": 33
+        },
+        "writer_cpu_ns": {
+          "median": 27616000,
+          "min": 24959000,
+          "max": 30776000
+        },
+        "writer_framed_bytes": {
+          "median": 1775862,
+          "min": 1731806,
+          "max": 1778240
+        },
+        "writer_cpu_ms_per_mb": {
+          "median": 15.95,
+          "min": 14.04,
+          "max": 17.33
+        }
+      }
+    },
+    "jitter": {
+      "A": {
+        "video_offered": {
+          "median": 361,
+          "min": 360,
+          "max": 361
+        },
+        "idrs": {
+          "median": 26,
+          "min": 26,
+          "max": 26
+        },
+        "video_writes_completed": {
+          "median": 212,
+          "min": 212,
+          "max": 212
+        },
+        "video_not_completed": {
+          "median": 149,
+          "min": 148,
+          "max": 149
+        },
+        "video_received": {
+          "median": 212,
+          "min": 212,
+          "max": 212
+        },
+        "video_shown": {
+          "median": 173,
+          "min": 172,
+          "max": 175
+        },
+        "video_playout_drops": {
+          "median": 7,
+          "min": 7,
+          "max": 8
+        },
+        "video_unpaired": {
+          "median": 4,
+          "min": 1,
+          "max": 4
+        },
+        "target_mean_bps": {
+          "median": 1172733,
+          "min": 1172733,
+          "max": 1190196
+        },
+        "target_stddev_bps": {
+          "median": 759718,
+          "min": 753784,
+          "max": 759718
+        },
+        "rtt_min_ms": {
+          "median": 53,
+          "min": 52,
+          "max": 53
+        },
+        "rtt_max_ms": {
+          "median": 672,
+          "min": 664,
+          "max": 672
+        },
+        "present_interval_jitter_ms": {
+          "median": 106.7,
+          "min": 96.0,
+          "max": 149.3
+        },
+        "capture_to_present_p95_ms": {
+          "median": 293.1,
+          "min": 288.8,
+          "max": 294.3
+        },
+        "audio_delivered": {
+          "median": 310,
+          "min": 307,
+          "max": 312
+        },
+        "audio_generated": {
+          "median": 600,
+          "min": 599,
+          "max": 600
+        },
+        "audio_starved": {
+          "median": 59,
+          "min": 55,
+          "max": 62
+        },
+        "audio_resets": {
+          "median": 80,
+          "min": 79,
+          "max": 80
+        },
+        "audio_playout_p95_ms": {
+          "median": 293.6,
+          "min": 293.2,
+          "max": 298.5
+        },
+        "audio_marker_p95_ms": {
+          "median": 2526.6,
+          "min": 1731.2,
+          "max": 2530.7
+        },
+        "audio_missing_blocks": {
+          "median": 119,
+          "min": 109,
+          "max": 129
+        },
+        "writer_cpu_ns": {
+          "median": 31434000,
+          "min": 30435000,
+          "max": 34361000
+        },
+        "writer_framed_bytes": {
+          "median": 1884917,
+          "min": 1883780,
+          "max": 1885920
+        },
+        "writer_cpu_ms_per_mb": {
+          "median": 16.68,
+          "min": 16.14,
+          "max": 18.24
+        }
+      },
+      "B": {
+        "video_offered": {
+          "median": 360,
+          "min": 360,
+          "max": 361
+        },
+        "idrs": {
+          "median": 5,
+          "min": 4,
+          "max": 6
+        },
+        "video_writes_completed": {
+          "median": 359,
+          "min": 356,
+          "max": 359
+        },
+        "video_not_completed": {
+          "median": 2,
+          "min": 1,
+          "max": 4
+        },
+        "video_received": {
+          "median": 357,
+          "min": 355,
+          "max": 358
+        },
+        "video_shown": {
+          "median": 303,
+          "min": 297,
+          "max": 304
+        },
+        "video_playout_drops": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "video_unpaired": {
+          "median": 3,
+          "min": 1,
+          "max": 4
+        },
+        "target_mean_bps": {
+          "median": 1419800,
+          "min": 1285800,
+          "max": 1475738
+        },
+        "target_stddev_bps": {
+          "median": 493640,
+          "min": 416104,
+          "max": 520862
+        },
+        "rtt_min_ms": {
+          "median": 52,
+          "min": 52,
+          "max": 52
+        },
+        "rtt_max_ms": {
+          "median": 590,
+          "min": 568,
+          "max": 593
+        },
+        "present_interval_jitter_ms": {
+          "median": 53.3,
+          "min": 42.7,
+          "max": 53.3
+        },
+        "capture_to_present_p95_ms": {
+          "median": 235.3,
+          "min": 221.1,
+          "max": 260.9
+        },
+        "audio_delivered": {
+          "median": 317,
+          "min": 314,
+          "max": 333
+        },
+        "audio_generated": {
+          "median": 599,
+          "min": 599,
+          "max": 600
+        },
+        "audio_starved": {
+          "median": 62,
+          "min": 50,
+          "max": 65
+        },
+        "audio_resets": {
+          "median": 76,
+          "min": 73,
+          "max": 88
+        },
+        "audio_playout_p95_ms": {
+          "median": 260.8,
+          "min": 240.3,
+          "max": 266.4
+        },
+        "audio_marker_p95_ms": {
+          "median": 2526.9,
+          "min": 938.6,
+          "max": 2531.4
+        },
+        "audio_missing_blocks": {
+          "median": 103,
+          "min": 98,
+          "max": 106
+        },
+        "writer_cpu_ns": {
+          "median": 34646000,
+          "min": 29797000,
+          "max": 47548000
+        },
+        "writer_framed_bytes": {
+          "median": 2229706,
+          "min": 2054577,
+          "max": 2339991
+        },
+        "writer_cpu_ms_per_mb": {
+          "median": 16.86,
+          "min": 12.73,
+          "max": 21.32
+        }
+      }
+    }
+  },
+  "final_targeted_guards": {
+    "busy_stream": {
+      "fps": 59.97,
+      "terminal_echo_p95_ms": 6.3,
+      "exit": 0
+    },
+    "shaped_audio_av_route": {
+      "checks": 17681,
+      "exit": 0
+    },
+    "bitrate_controller": {
+      "checks": 233,
+      "exit": 0
+    }
+  }
+}

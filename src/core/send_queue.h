@@ -15,7 +15,7 @@ typedef struct {
     uint32_t required_caps, epoch, geometry;
     uint64_t enqueued_ns;
     MdFeatureFrame feature; /* metadata only; body pointer is not retained */
-    bool terminal, ordered, refusal;
+    bool terminal, ordered, refusal, video_key;
 } MdSendPacket;
 
 typedef struct {

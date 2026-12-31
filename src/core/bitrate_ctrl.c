@@ -35,6 +35,8 @@ struct MdBitrateCtrl {
     uint32_t            last_change_ms;     /* timestamp of last bitrate change */
     uint32_t            consecutive_low;    /* consecutive samples below rtt_low */
     MdBitrateAction     last_action;
+    uint32_t            rtt_bin_start, rtt_min[4], queue_delay_ms, last_rtt_ms;
+    unsigned            rtt_bin, pressure_samples, standing_delay_samples;
 };
 
 /* ── Helpers ─────────────────────────────────────────────────── */
@@ -177,6 +179,58 @@ uint32_t md_bitrate_ctrl_update(MdBitrateCtrl *ctrl,
     return br;
 }
 
+/* Four rotating five-second minima keep a propagation floor without
+ * pinning it forever after a route change. An isolated delay sample only
+ * contributes alongside local backlog; persistent delay can also signal a
+ * queue downstream of the writer. */
+uint32_t md_bitrate_ctrl_update_route(MdBitrateCtrl *ctrl, uint32_t rtt_ms,
+                                     uint32_t backlog_ms, uint32_t now_ms) {
+    if (!ctrl) return 0;
+    if (rtt_ms) {
+        ctrl->last_rtt_ms = rtt_ms;
+        uint32_t bins = (now_ms - ctrl->rtt_bin_start) / 5000;
+        if (bins >= 4) memset(ctrl->rtt_min, 0, sizeof(ctrl->rtt_min));
+        else for (unsigned i = 1; i <= bins; ++i)
+            ctrl->rtt_min[(ctrl->rtt_bin + i) % 4] = 0;
+        ctrl->rtt_bin = (ctrl->rtt_bin + bins) % 4;
+        ctrl->rtt_bin_start += bins * 5000;
+        uint32_t *bin = &ctrl->rtt_min[ctrl->rtt_bin];
+        if (!*bin || rtt_ms < *bin) *bin = rtt_ms;
+        uint32_t floor = rtt_ms;
+        for (unsigned i = 0; i < 4; ++i)
+            if (ctrl->rtt_min[i] && ctrl->rtt_min[i] < floor) floor = ctrl->rtt_min[i];
+        uint32_t delay = rtt_ms - floor;
+        uint32_t previous = ctrl->queue_delay_ms;
+        uint32_t delta = delay > previous ? delay - previous : previous - delay;
+        /* The local FIFO can drain into downstream buffers. Two similarly
+         * elevated pongs distinguish standing delay from isolated spikes. */
+        if (delay >= ctrl->cfg.rtt_high_ms / 2) {
+            if (!ctrl->standing_delay_samples || delta > ctrl->cfg.rtt_low_ms)
+                ctrl->standing_delay_samples = 1;
+            else if (ctrl->standing_delay_samples < 2)
+                ctrl->standing_delay_samples++;
+        } else ctrl->standing_delay_samples = 0;
+        ctrl->queue_delay_ms = delay;
+    }
+    /* On a low-RTT path, pacing and encoder bursts can fill the local
+     * queue without any link congestion. Wait for a path signal before
+     * using that backlog as a standalone reason to reduce the rate. */
+    bool pressured = (backlog_ms >= 65 && ctrl->last_rtt_ms >= 20) ||
+        (backlog_ms >= 35 && ctrl->queue_delay_ms >= ctrl->cfg.rtt_low_ms);
+    if (!pressured) ctrl->pressure_samples = 0;
+    else if (ctrl->pressure_samples < 2) ctrl->pressure_samples++;
+    if ((ctrl->pressure_samples >= 2 || (rtt_ms && ctrl->standing_delay_samples >= 2)) &&
+        now_ms - ctrl->last_change_ms >= ctrl->cfg.cooldown_ms) {
+        ctrl->pressure_samples = ctrl->standing_delay_samples = 0;
+        return md_bitrate_ctrl_update(ctrl, ctrl->cfg.rtt_high_ms + 1, now_ms);
+    }
+    /* Probe gently and only after the backlog repeatedly drains. Limit
+     * probe frequency independently of the faster decrease path. */
+    if (backlog_ms < 25 && !ctrl->standing_delay_samples && now_ms - ctrl->last_change_ms >= 3000)
+        return md_bitrate_ctrl_update(ctrl, 0, now_ms);
+    return md_bitrate_ctrl_update(ctrl, ctrl->cfg.rtt_high_ms, now_ms);
+}
+
 uint32_t md_bitrate_ctrl_get_bitrate(const MdBitrateCtrl *ctrl) {
     return ctrl ? ctrl->current_bitrate : 0;
 }
@@ -191,7 +245,9 @@ void md_bitrate_ctrl_reset(MdBitrateCtrl *ctrl) {
         ? clamp(ctrl->cfg.initial_bitrate,
                 ctrl->cfg.min_bitrate, ctrl->cfg.max_bitrate)
         : ctrl->cfg.max_bitrate;
-    ctrl->last_change_ms = 0;
+    ctrl->last_change_ms = ctrl->rtt_bin_start = ctrl->queue_delay_ms = 0;
+    ctrl->rtt_bin = ctrl->pressure_samples = ctrl->last_rtt_ms = ctrl->standing_delay_samples = 0;
+    memset(ctrl->rtt_min, 0, sizeof(ctrl->rtt_min));
     ctrl->consecutive_low = 0;
     ctrl->last_action = MD_BITRATE_HOLD;
 }

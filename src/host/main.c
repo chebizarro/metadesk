@@ -109,13 +109,13 @@ typedef struct {
     MdSessionRequest request;
 } HostBusyReply;
 
-enum { HOST_CONTROL_PACKETS = 32, HOST_VIDEO_PACKETS = 3 };
+enum { HOST_CONTROL_PACKETS = 32, HOST_VIDEO_PACKETS = 3, HOST_VIDEO_FRAGMENT_PACKETS = 64 };
 
 typedef MdSendPacket HostSendPacket;
 typedef MdSendQueue HostSendQueue;
 
 typedef struct {
-    HostSendPacket control_slots[HOST_CONTROL_PACKETS], video_slots[HOST_VIDEO_PACKETS];
+    HostSendPacket control_slots[HOST_CONTROL_PACKETS], video_slots[HOST_VIDEO_FRAGMENT_PACKETS];
     uint8_t close_type;      /* packet whose enqueue set close_pending */
     bool close_queue_full;
     HostSendPacket feature_slots[MD_FEATURE_QUEUE_SLOTS];
@@ -125,8 +125,9 @@ typedef struct {
     pthread_cond_t ready;
     pthread_t thread;
     bool started, awaiting_idr, close_pending;
-    bool video_fragment_active;
-    uint32_t video_bitrate;
+    bool video_fragment_active, video_fragment_key, video_extended;
+    uint32_t video_bitrate, video_pending_bytes;
+    uint64_t recovery_after_ns;
 } HostWriter;
 
 typedef struct {
@@ -292,6 +293,49 @@ static bool host_send_permitted(HostCtx *ctx, uint32_t required_caps, uint32_t e
         host_policy_permit(ctx, required_caps);
 }
 
+/* A dropped reference cannot be repaired by ordinary intra refresh: the
+ * receiver still needs an independently decodable recovery point. Retry
+ * only when the previous fragment train has drained, at most once/second. */
+static void host_request_video_recovery(HostCtx *ctx) {
+    HostWriter *w = &ctx->writer;
+    if (!w->started || !ctx->client || w->video_fragment_active || w->video.count) return;
+    uint64_t now = md_monotonic_ns();
+    if (now < w->recovery_after_ns) return;
+    w->recovery_after_ns = now + UINT64_C(1000000000);
+    host_request_initial_frame(ctx);
+}
+
+/* client_mu held. Leave room for audio and framing when the negotiated
+ * ceiling is already a narrow link budget. Encoder and pacer use the same
+ * video ceiling, so this is not a faster burst or a second rate limiter. */
+static uint32_t host_video_ceiling(const HostCtx *ctx) {
+    uint32_t rate = ctx->quality.bitrate ? ctx->quality.bitrate : MD_ENCODER_DEFAULT_BITRATE;
+#ifdef MD_HAVE_HOST_AUDIO
+    if (ctx->session->video_chunks && rate <= 2000000 && ctx->audio_live.op)
+        rate -= rate / 10u;
+#endif
+    return rate < MD_ENCODER_MIN_BITRATE ? MD_ENCODER_MIN_BITRATE : rate;
+}
+
+static uint32_t host_video_rate(const HostCtx *ctx) {
+    uint32_t rate = host_video_ceiling(ctx);
+    uint32_t target = ctx->writer.video_bitrate;
+    return target && target < rate ? target : rate;
+}
+
+static uint32_t host_update_video_rate(HostCtx *ctx, MdBitrateCtrl *ctrl,
+                                       uint32_t rtt_ms, uint32_t now_ms) {
+    pthread_mutex_lock(&ctx->client_mu);
+    uint32_t rate = md_bitrate_ctrl_set_max(ctrl, host_video_ceiling(ctx));
+    uint64_t bytes = ctx->writer.video.bytes + ctx->writer.video_pending_bytes;
+    uint32_t target = md_bitrate_ctrl_update_route(ctrl, rtt_ms,
+        rate ? (uint32_t)(bytes * 8000 / rate) : 0, now_ms);
+    ctx->writer.video_bitrate = target;
+    if (ctx->writer.awaiting_idr) host_request_video_recovery(ctx);
+    pthread_mutex_unlock(&ctx->client_mu);
+    return target;
+}
+
 /* client_mu held. Only this short enqueue/permit path borrows the stream
  * from a producer. The writer and serve loop own the actual I/O. */
 static void host_enqueue_packet(HostCtx *ctx, uint8_t type, uint32_t required_caps,
@@ -304,26 +348,51 @@ static void host_enqueue_packet(HostCtx *ctx, uint8_t type, uint32_t required_ca
         (int32_t)((uint32_t)tag - ctx->output_geometry_floor) < 0) return;
     if (len > MD_STREAM_MAX_PAYLOAD || (len && !data)) goto fail;
     HostSendQueue *q = video ? &w->video : &w->control;
-    if (q->count == q->capacity || len > MD_STREAM_MAX_PAYLOAD - q->bytes) {
-        if (!video) goto fail;
-        md_send_queue_clear(q);
-        if (!key && !w->awaiting_idr && !w->video_fragment_active) host_request_initial_frame(ctx);
-        w->awaiting_idr = true;
+    if (video && w->awaiting_idr && !key) {
+        host_request_video_recovery(ctx);
+        return;
     }
-    if (video && w->awaiting_idr && !key) return;
+    unsigned slots = q->capacity;
+    size_t budget = MD_STREAM_MAX_PAYLOAD;
+    if (video) {
+        if (!w->video_fragment_active && q->count < HOST_VIDEO_PACKETS)
+            w->video_extended = false;
+        if (w->video_extended) {
+            /* Keep at most 250–400 ms of target-rate bytes behind the
+             * fragment train, with a hard slot limit for tiny frames. */
+            uint32_t rate = host_video_rate(ctx);
+            size_t burst = rate / (rate <= 2000000 ? 32u : 20u);
+            if (burst < budget) budget = burst;
+        } else if (slots > HOST_VIDEO_PACKETS) slots = HOST_VIDEO_PACKETS;
+    }
+    if (q->count >= slots || ((!key || q->count) && (q->bytes > budget || len > budget - q->bytes))) {
+        if (!video) goto fail;
+        w->awaiting_idr = true;
+        if (!key && w->video_fragment_key) {
+            /* The queued prefix still depends on this IDR and is usable.
+             * Reject the suffix, not the already-admitted reference chain. */
+            return;
+        }
+        md_send_queue_clear(q);
+        if (!key) {
+            host_request_video_recovery(ctx);
+            return;
+        }
+    }
+    bool wake = !video || (!q->count && !w->video_fragment_active);
     uint8_t *owned = video_data ? *video_data : (len ? malloc(len) : NULL);
     if (len && !owned) goto fail;
     if (video_data) *video_data = NULL;
     else if (len) memcpy(owned, data, len);
     q->slots[(q->head + q->count) % q->capacity] = (HostSendPacket){
         .data = owned, .len = len, .type = type, .required_caps = required_caps,
-        .epoch = epoch, .geometry = (uint32_t)tag, .capture_ns = capture_ns,
+        .epoch = epoch, .geometry = (uint32_t)tag, .capture_ns = capture_ns, .video_key = video && key,
         .perf_enqueued_ns = type == MD_PKT_VIDEO_FRAME ? MD_PERF_START() : 0,
     };
     q->count++;
     q->bytes += len;
     if (video) w->awaiting_idr = false;
-    pthread_cond_signal(&w->ready);
+    if (wake) pthread_cond_signal(&w->ready);
     return;
 fail:
     /* The writer owns the stream until joined. Wake it to close outside client_mu. */
@@ -377,6 +446,10 @@ static void host_pty_revoke_binding(HostCtx *ctx) {
     }
 }
 #endif
+
+static bool host_bulk_feature(MdWireFeature feature) {
+    return feature == MD_WIRE_FILES_READ || feature == MD_WIRE_SCREENSHOT || feature == MD_WIRE_SHELL;
+}
 
 /* Idle credit for fragment-stream video pacing: about one frame at 60 fps. */
 #define HOST_VIDEO_PACE_BURST_NS UINT64_C(20000000)
@@ -437,8 +510,9 @@ static void *host_write_packets(void *arg) {
             free(pending_video.data);
             pending_video = (HostSendPacket){0};
             video_offset = 0;
-            w->video_fragment_active = false;
-            if (w->awaiting_idr) host_request_initial_frame(ctx);
+            w->video_fragment_active = w->video_fragment_key = false;
+            w->video_pending_bytes = 0;
+            if (w->awaiting_idr) host_request_video_recovery(ctx);
             pthread_mutex_unlock(&ctx->client_mu);
             if (md_stream_send_video_chunk(client, seq, NULL, 0, 0, 0))
                 goto done_unlocked;
@@ -496,33 +570,42 @@ static void *host_write_packets(void *arg) {
                                               &ctx->feature_ops, pkt.feature.operation_id);
 #endif
         uint32_t fragment_offset = video_offset, fragment_bytes = 0;
-        uint32_t video_rate = 0, video_rtt = 0, video_budget = 0;
+        const uint32_t chunk_max = MD_VIDEO_CHUNK_MAX - MD_VIDEO_CHUNK_PREFIX;
+        uint32_t video_rate = 0, video_rtt = 0, video_budget = 0, fragments = 0;
         bool more_video = false;
         if (pkt.type == MD_PKT_VIDEO_FRAME && chunks) {
-            video_rate = ctx->quality.bitrate;
-            if (w->video_bitrate && (!video_rate || w->video_bitrate < video_rate)) video_rate = w->video_bitrate;
-            if (!video_rate) video_rate = MD_ENCODER_DEFAULT_BITRATE;
+            video_rate = host_video_rate(ctx);
             MdStreamStats stats;
             md_stream_get_stats(client, &stats);
             /* At most 24–30 ms of target bitrate per scheduling turn and
-             * never more than one 8 KiB fragment. Pace committed video
-             * without banking credit while idle or blocked in TCP. */
+             * never more than two 8 KiB fragments. */
             video_rtt = stats.avg_rtt_ms;
             uint32_t ms = video_rtt / 2;
             if (ms < 24) ms = 24;
             if (ms > 30) ms = 30;
+#ifdef MD_HAVE_HOST_AUDIO
+            /* At narrow rates, use smaller video turns while audio is
+             * active, without changing the aggregate video pacing rate. */
+            if (video_rate <= 2000000 && ctx->audio_live.op) ms = 8;
+#endif
             uint32_t budget = (uint32_t)((uint64_t)video_rate * ms / 8000);
             if (budget < 256) budget = 256;
-            if (budget > MD_VIDEO_CHUNK_MAX - MD_VIDEO_CHUNK_PREFIX)
-                budget = MD_VIDEO_CHUNK_MAX - MD_VIDEO_CHUNK_PREFIX;
+            if (budget > 2 * chunk_max) budget = 2 * chunk_max;
             video_budget = budget;
             uint32_t remaining = (uint32_t)pkt.len - video_offset;
-            if (video_offset || remaining > budget) {
+            if (video_offset || remaining > budget || remaining > chunk_max) {
                 fragment_bytes = remaining < budget ? remaining : budget;
+                /* The clock stamp must immediately precede the final wire
+                 * sequence for existing chunk-capable peers. */
+                if (fragment_bytes == remaining && remaining > chunk_max)
+                    fragment_bytes = chunk_max;
+                fragments = (fragment_bytes + chunk_max - 1) / chunk_max;
                 more_video = fragment_bytes < remaining;
+                w->video_pending_bytes = remaining - fragment_bytes;
                 if (!video_offset) {
                     video_send_started = MD_PERF_START();
-                    w->video_fragment_active = true;
+                    w->video_fragment_active = w->video_extended = true;
+                    w->video_fragment_key = pkt.video_key;
                 }
                 if (more_video) {
                     pending_video = pkt;
@@ -538,7 +621,7 @@ static void *host_write_packets(void *arg) {
         uint32_t stamp_seq = 0;
 #ifdef MD_HAVE_HOST_AUDIO
         MdFeatureOperation *audio = ctx->audio_live.op;
-        bool live = audio && ctx->audio_live.epoch == ctx->control_epoch &&
+        bool live = !more_video && audio && ctx->audio_live.epoch == ctx->control_epoch &&
             (host_grant_update(ctx).grants.features & MD_FEATURE_AUDIO_LIVE) &&
             host_audio_live_current(ctx->services->audio.instance,
                                     ctx->audio_live.generation, ctx->audio_live.id);
@@ -563,23 +646,43 @@ static void *host_write_packets(void *arg) {
         }
 #endif
         uint32_t seq = ctx->pkt_seq++;
+        uint32_t final_seq = seq;
+        if (fragments > 1) {
+            final_seq += fragments - 1;
+            ctx->pkt_seq += fragments - 1;
+        }
         if (pkt.type == MD_PKT_VIDEO_FRAME) {
             w->feature.audio_sent = w->feature.reliable_sent = false;
             /* Commit geometry with the wire sequence, before a fast peer can
              * answer this frame. A later write failure ends the transport;
              * queued/dropped frames never reach this commit point. */
             if (!more_video) {
-                host_capture_sync_packet_sent(&ctx->sync, pkt.geometry, seq);
-                ctx->video_seq_end = seq + 1;
+                host_capture_sync_packet_sent(&ctx->sync, pkt.geometry, final_seq);
+                ctx->video_seq_end = final_seq + 1;
+            }
+        }
+        bool bulk = chunks && pkt.type == MD_PKT_FEATURE && host_bulk_feature(pkt.feature.feature);
+        if (video_budget && (update.grants.features &
+                             (MD_FEATURE_FILES_READ | MD_FEATURE_SCREENSHOT | MD_FEATURE_SHELL))) {
+            for (unsigned i = 0; i < MD_FEATURE_ACTIVE_MAX && !bulk; ++i) {
+                const MdFeatureOperation *op = &ctx->feature_ops.active[i];
+                bulk = op->id && host_bulk_feature(op->feature);
             }
         }
         pthread_mutex_unlock(&ctx->client_mu);
-        if (video_budget) md_stream_budget_video_backlog(client, video_rate, video_rtt, video_budget);
+        if (video_budget || bulk) md_stream_budget_video_backlog(client, video_rate, video_rtt,
+            video_budget < chunk_max ? video_budget : chunk_max, bulk);
         int rc = stamp_len ? md_stream_send_progress(client, MD_PKT_FEATURE, stamp_seq,
                                                      stamp, (uint32_t)stamp_len) : 0;
-        if (!rc) rc = fragment_bytes ? md_stream_send_video_chunk(client, seq, pkt.data,
-            (uint32_t)pkt.len, fragment_offset, fragment_bytes) :
-            md_stream_send_progress(client, pkt.type, seq, pkt.data, (uint32_t)pkt.len);
+        if (!rc && !fragments)
+            rc = md_stream_send_progress(client, pkt.type, seq, pkt.data, (uint32_t)pkt.len);
+        for (uint32_t sent = 0; !rc && sent < fragment_bytes;) {
+            uint32_t n = fragment_bytes - sent;
+            if (n > chunk_max) n = chunk_max;
+            rc = md_stream_send_video_chunk(client, seq++, pkt.data, (uint32_t)pkt.len,
+                                            fragment_offset + sent, n);
+            sent += n;
+        }
         if (!more_video) free(pkt.data);
         if (rc) {
             md_stream_close(client);
@@ -592,9 +695,15 @@ static void *host_write_packets(void *arg) {
              * Pacing stays at 1x the target, which keeps video from bloating a
              * bottleneck queue ahead of audio (md-alwg); idle time banks at
              * most HOST_VIDEO_PACE_BURST_NS so larger frames still pass. */
-            uint64_t bytes = fragment_bytes ? fragment_bytes + MD_VIDEO_CHUNK_PREFIX : pkt.len;
+            uint64_t bytes = fragment_bytes ? fragment_bytes + fragments * MD_VIDEO_CHUNK_PREFIX : pkt.len;
             uint64_t sent_ns = md_monotonic_ns();
-            uint64_t floor_ns = sent_ns > HOST_VIDEO_PACE_BURST_NS ? sent_ns - HOST_VIDEO_PACE_BURST_NS : 0;
+            /* A keyframe on a measured low-RTT path can use one extra
+             * 20 ms of accrued idle credit. Never raise the sustained rate
+             * or the per-turn fragment budget. */
+            uint64_t credit = HOST_VIDEO_PACE_BURST_NS;
+            if (pkt.video_key && !fragment_offset && more_video && video_rtt && video_rtt <= 10)
+                credit += HOST_VIDEO_PACE_BURST_NS;
+            uint64_t floor_ns = sent_ns > credit ? sent_ns - credit : 0;
             next_video_ns = (next_video_ns > floor_ns ? next_video_ns : floor_ns) +
                 bytes * UINT64_C(8000000000) / video_rate;
         }
@@ -602,8 +711,16 @@ static void *host_write_packets(void *arg) {
         pthread_mutex_lock(&ctx->client_mu);
         if (pkt.type == MD_PKT_VIDEO_FRAME && !more_video) {
             ctx->frames_sent++;
-            if (w->video_fragment_active && w->awaiting_idr) host_request_initial_frame(ctx);
-            w->video_fragment_active = false;
+            w->video_fragment_active = w->video_fragment_key = false;
+            if (w->awaiting_idr) {
+                if (pkt.video_key && fragment_bytes) {
+                    /* A large IDR must not immediately trigger another one.
+                     * If references really were lost, keep the recovery gate
+                     * and retry after the valid prefix drains and cooldown. */
+                    uint64_t retry = md_monotonic_ns() + UINT64_C(150000000);
+                    if (retry > w->recovery_after_ns) w->recovery_after_ns = retry;
+                } else host_request_video_recovery(ctx);
+            }
         }
     }
     bool close_pending = w->close_pending;
@@ -626,7 +743,7 @@ static void host_shed_write_backlog(void *data) {
     if (w->started && w->video.count) {
         md_send_queue_clear(&w->video);
         w->awaiting_idr = true;
-        host_request_initial_frame(ctx);
+        host_request_video_recovery(ctx);
     }
     pthread_mutex_unlock(&ctx->client_mu);
 }
@@ -635,7 +752,8 @@ static int host_start_writer(HostCtx *ctx, MdStream *client) {
     if (md_stream_limit_send_backlog(client)) return -1;
     HostWriter *w = &ctx->writer;
     w->control = (HostSendQueue){.slots = w->control_slots, .capacity = HOST_CONTROL_PACKETS};
-    w->video = (HostSendQueue){.slots = w->video_slots, .capacity = HOST_VIDEO_PACKETS};
+    w->video = (HostSendQueue){.slots = w->video_slots,
+        .capacity = ctx->session->video_chunks ? HOST_VIDEO_FRAGMENT_PACKETS : HOST_VIDEO_PACKETS};
     w->feature = (HostSendQueue){.slots = w->feature_slots, .capacity = MD_FEATURE_QUEUE_SLOTS};
     md_feature_file_bucket_init(&w->files, md_monotonic_ns());
     if (md_cond_init_monotonic(&w->ready)) return -1;
@@ -648,8 +766,9 @@ static int host_start_writer(HostCtx *ctx, MdStream *client) {
     }
     w->stream = client;
     w->close_pending = false;
-    w->video_bitrate = 0;
-    w->video_fragment_active = false;
+    w->video_bitrate = w->video_pending_bytes = 0;
+    w->recovery_after_ns = 0;
+    w->video_fragment_active = w->video_fragment_key = w->video_extended = false;
     ctx->client = update.grants.granted ? client : NULL;
     ctx->pkt_seq = ctx->video_seq_end = 0;
     host_capture_sync_reset_sequence(&ctx->sync);
@@ -661,6 +780,8 @@ static int host_start_writer(HostCtx *ctx, MdStream *client) {
     if (rc) ctx->client = NULL;
     else {
         w->started = true;
+        /* Session admission is not loss recovery. The first real loss
+         * must be allowed to request a fresh keyframe immediately. */
         if (ctx->client) host_request_initial_frame(ctx);
     }
     pthread_mutex_unlock(&ctx->client_mu);
@@ -4880,7 +5001,7 @@ start_listener:
             .initial_bitrate = bitrate,
         };
         MdBitrateCtrl *br_ctrl = md_bitrate_ctrl_create(&br_cfg);
-        uint32_t last_br = bitrate;
+        uint32_t last_br = bitrate, last_rate_ms = last_stats_ms, fresh_rtt = 0;
 
         while (host_running() && !atomic_load(&ctx.capture_failed) && md_stream_is_connected(client)) {
 #ifdef MD_HAVE_SCREENSHOT
@@ -4937,6 +5058,11 @@ start_listener:
                     initial_tree = NULL;
                 }
                 handle_client_packet(&ctx, &hdr, payload);
+                if (hdr.type == MD_PKT_PONG) {
+                    MdStreamStats stats;
+                    md_stream_get_stats(client, &stats);
+                    fresh_rtt = stats.last_rtt_ms;
+                }
                 free(payload);
             } else if (ret < 0) {
                 /* Connection lost */
@@ -4953,33 +5079,16 @@ start_listener:
                 pthread_mutex_unlock(&ctx.client_mu);
                 last_ping_ms = now;
 
-                /* Feed RTT to bitrate controller */
-                if (br_ctrl) {
-                    MdStreamStats st;
-                    md_stream_get_stats(client, &st);
-                    if (st.avg_rtt_ms > 0) {
-                        pthread_mutex_lock(&ctx.client_mu);
-                        md_bitrate_ctrl_set_max(br_ctrl, ctx.quality.bitrate);
-                        pthread_mutex_unlock(&ctx.client_mu);
-                        uint32_t new_br = md_bitrate_ctrl_update(
-                            br_ctrl, st.avg_rtt_ms, now);
-                        if (new_br != last_br) {
-                            pthread_mutex_lock(&ctx.client_mu);
-                            ctx.writer.video_bitrate = new_br;
-                            pthread_mutex_unlock(&ctx.client_mu);
-                            host_capture_sync_request_bitrate(&ctx.sync,
-                                                              new_br);
-                            last_br = new_br;
-                            printf("host: bitrate adjusted to %u bps "
-                                   "(rtt_avg=%ums, action=%s)\n",
-                                   new_br, st.avg_rtt_ms,
-                                   md_bitrate_ctrl_get_action(br_ctrl)
-                                       == MD_BITRATE_DECREASE ? "decrease"
-                                   : md_bitrate_ctrl_get_action(br_ctrl)
-                                       == MD_BITRATE_INCREASE ? "increase"
-                                   : "hold");
-                        }
-                    }
+            }
+
+            if (br_ctrl && now - last_rate_ms >= 200) {
+                uint32_t target = host_update_video_rate(&ctx, br_ctrl, fresh_rtt, now);
+                fresh_rtt = 0;
+                last_rate_ms = now;
+                if (target != last_br) {
+                    host_capture_sync_request_bitrate(&ctx.sync, target);
+                    last_br = target;
+                    printf("host: bitrate adjusted to %u bps\n", target);
                 }
             }
 
