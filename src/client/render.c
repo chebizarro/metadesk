@@ -20,6 +20,7 @@
 
 #include <SDL2/SDL.h>
 
+#include <libavutil/frame.h>
 #include <stdlib.h>
 #include <stdio.h>
 
@@ -28,6 +29,8 @@ struct MdRenderer {
     SDL_Renderer *sdl_renderer;
     SDL_Texture  *texture;
 
+    Uint32        tex_format;
+    Uint32        yuv_formats;   /* renderer-native formats only */
     uint32_t      tex_width;     /* current texture dimensions     */
     uint32_t      tex_height;
     uint32_t      win_width;     /* current window dimensions (points) */
@@ -137,8 +140,8 @@ static void fit_stream_window(MdRenderer *r, uint32_t width, uint32_t height) {
 }
 
 /* (Re)create the streaming texture to match frame dimensions. */
-static int ensure_texture(MdRenderer *r, uint32_t width, uint32_t height) {
-    if (r->texture && r->tex_width == width && r->tex_height == height)
+static int ensure_texture(MdRenderer *r, uint32_t width, uint32_t height, Uint32 format) {
+    if (r->texture && r->tex_format == format && r->tex_width == width && r->tex_height == height)
         return 0;
 
     if (r->texture) {
@@ -150,7 +153,7 @@ static int ensure_texture(MdRenderer *r, uint32_t width, uint32_t height) {
      * Our decoded frames are RGBA (R in byte 0), which maps to
      * SDL_PIXELFORMAT_ABGR8888 on LE or SDL_PIXELFORMAT_RGBA32. */
     r->texture = SDL_CreateTexture(r->sdl_renderer,
-                                   SDL_PIXELFORMAT_ABGR8888,
+                                   format,
                                    SDL_TEXTUREACCESS_STREAMING,
                                    (int)width, (int)height);
     if (!r->texture) {
@@ -159,10 +162,12 @@ static int ensure_texture(MdRenderer *r, uint32_t width, uint32_t height) {
         return -1;
     }
 
+    bool resized = r->tex_width != width || r->tex_height != height;
+    r->tex_format = format;
     r->tex_width  = width;
     r->tex_height = height;
 
-    fit_stream_window(r, width, height);
+    if (resized) fit_stream_window(r, width, height);
 
     return 0;
 }
@@ -289,6 +294,9 @@ static SDL_Renderer *create_sdl_renderer(SDL_Window *window) {
     if (skipped)
         SDL_SetHint(SDL_HINT_FRAMEBUFFER_ACCELERATION,
                     md_render_framebuffer_accel(drivers, order, planned));
+    /* The stream is already paced; a compositor wait delays socket, input
+     * and audio servicing. Keep the operator/fixture hint as an override. */
+    SDL_SetHintWithPriority(SDL_HINT_RENDER_VSYNC, "0", SDL_HINT_DEFAULT);
     for (size_t k = 0; k < planned; k++) {
         const MdRenderDriver *d = &drivers[order[k]];
         SDL_Renderer *ren = SDL_CreateRenderer(window, order[k],
@@ -361,6 +369,14 @@ MdRenderer *md_renderer_create(uint32_t width, uint32_t height, const char *titl
     /* vsync disabled for low latency: SDL_RENDERER_PRESENTVSYNC is
      * intentionally NOT set (spec §9.1). */
     r->sdl_renderer = create_sdl_renderer(r->window);
+    SDL_RendererInfo formats;
+    if (r->sdl_renderer && SDL_GetRendererInfo(r->sdl_renderer, &formats) == 0 &&
+        (formats.flags & SDL_RENDERER_ACCELERATED)) {
+        for (Uint32 i = 0; i < formats.num_texture_formats; i++) {
+            if (formats.texture_formats[i] == SDL_PIXELFORMAT_NV12) r->yuv_formats |= 1u;
+            if (formats.texture_formats[i] == SDL_PIXELFORMAT_IYUV) r->yuv_formats |= 2u;
+        }
+    }
     if (!r->sdl_renderer) {
         fprintf(stderr, "render: SDL_CreateRenderer failed: no SDL renderer could be created\n");
         SDL_DestroyWindow(r->window);
@@ -394,7 +410,7 @@ int md_renderer_update_frame(MdRenderer *r, const uint8_t *rgba,
         return -1;
 
     /* Ensure texture matches frame dimensions */
-    if (ensure_texture(r, width, height) < 0)
+    if (ensure_texture(r, width, height, SDL_PIXELFORMAT_ABGR8888) < 0)
         return -1;
 
     /* Upload RGBA pixel data to the streaming texture.
@@ -405,6 +421,28 @@ int md_renderer_update_frame(MdRenderer *r, const uint8_t *rgba,
         return -1;
     }
     return 0;
+}
+
+int md_renderer_update_yuv(MdRenderer *r, const AVFrame *frame) {
+    if (!r || !r->open || !r->yuv_formats) return -1;
+    bool nv12 = frame->format == AV_PIX_FMT_NV12;
+    Uint32 bit = nv12 ? 1u : 2u;
+    if ((!nv12 && frame->format != AV_PIX_FMT_YUV420P) || !(r->yuv_formats & bit) ||
+        frame->linesize[0] <= 0 || frame->linesize[1] <= 0 ||
+        (!nv12 && frame->linesize[2] <= 0)) return -1;
+    int rc = ensure_texture(r, frame->width, frame->height,
+                            nv12 ? SDL_PIXELFORMAT_NV12 : SDL_PIXELFORMAT_IYUV);
+    if (rc == 0) {
+        if (nv12)
+            rc = SDL_UpdateNVTexture(r->texture, NULL, frame->data[0], frame->linesize[0],
+                                    frame->data[1], frame->linesize[1]);
+        else
+            rc = SDL_UpdateYUVTexture(r->texture, NULL, frame->data[0], frame->linesize[0],
+                                     frame->data[1], frame->linesize[1],
+                                     frame->data[2], frame->linesize[2]);
+    }
+    if (rc < 0) r->yuv_formats &= ~bit;
+    return rc;
 }
 
 void md_renderer_begin_frame(MdRenderer *r) {
