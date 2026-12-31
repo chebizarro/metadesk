@@ -671,12 +671,14 @@ int md_encoder_set_bitrate(MdEncoder *enc, uint32_t new_bitrate) {
     }
     if (!enc->ctx) return -1;
     /* The bundled FFmpeg wrappers set VT and MF rates at open time.
-     * Ignore small changes relative to the applied rate (including the
-     * audio ceiling toggle). A new session starts with its own sync frame. */
+     * Honor a 10% decrease to leave room for audio on narrow links, but
+     * don't reopen just to undo it when audio stops. A new session starts
+     * with its own sync frame. */
     if (strcmp(enc->ctx->codec->name, "h264_videotoolbox") == 0 ||
         strcmp(enc->ctx->codec->name, "h264_mf") == 0) {
         uint32_t delta = br > current ? br - current : current - br;
-        if (br != MD_ENCODER_MIN_BITRATE && (uint64_t)delta * 100 < (uint64_t)current * 15)
+        unsigned threshold = br < current ? 10 : 15;
+        if (br != MD_ENCODER_MIN_BITRATE && (uint64_t)delta * 100 < (uint64_t)current * threshold)
             return 0;
         return encoder_reconfigure(enc, enc->config.width, enc->config.height,
                                    enc->config.fps, br, false, true);

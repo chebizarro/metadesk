@@ -553,11 +553,13 @@ static int test_encoder_set_bitrate(void) {
     MD_CHECK(enc != NULL);
     if (!enc) return 1;
 
-    /* Session-bound wrappers keep the applied rate across a 10% toggle. */
+    /* Reserve audio headroom, but don't reopen to undo the small cut. */
     const char *name = md_encoder_get_name(enc);
     if (!strcmp(name, "h264_videotoolbox") || !strcmp(name, "h264_mf")) {
         MD_CHECK(md_encoder_set_bitrate(enc, 7200000) == 0);
-        MD_CHECK(md_encoder_get_bitrate(enc) == 8000000);
+        MD_CHECK(md_encoder_get_bitrate(enc) == 7200000);
+        MD_CHECK(md_encoder_set_bitrate(enc, 8000000) == 0);
+        MD_CHECK(md_encoder_get_bitrate(enc) == 7200000);
     }
 
     /* Set a new bitrate */
