@@ -6,8 +6,6 @@
 #include "mcp_computer_schema.h"
 
 #define LOCAL_COMPUTER_APPS_MAX 32
-/* Keep worst-case confirmation + 5 s hold + 2.4 s capture below the
- * existing contextual one-shot limit (13 s). */
 #define LOCAL_COMPUTER_CONFIRM_MS 5000
 
 typedef struct LocalComputer LocalComputer;
@@ -28,10 +26,11 @@ typedef struct {
     bool (*consent)(void *);
     bool (*ready)(void *); /* indicator, input monitor, and permissions are live */
     /* Pointer coordinates are global output points; NaN/NaN asks for
-     * the current cursor (native scroll has no position parameter). */
+     * the current cursor. */
     bool (*inspect)(void *, bool pointer, double x, double y, LocalComputerApp *);
-    /* Queue a local-only status update; never block or call back. */
-    void (*display)(void *, LocalComputerState, MdComputerAction, const char *target, uint64_t ticket);
+    /* Queue a local-only status update; never block or call back.
+     * Copy target and summary before returning; neither is stored or logged. */
+    void (*display)(void *, LocalComputerState, const char *target, const char *summary, uint64_t ticket);
 } LocalComputerCallbacks;
 
 bool local_computer_app_id_valid(const char *);

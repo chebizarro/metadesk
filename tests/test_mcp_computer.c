@@ -96,7 +96,7 @@ static const MdMcpCaller live = {.provenance = MD_MCP_LIVE_NIP98,
     .caps = MD_CAP_AGENT | MD_CAP_INPUT,
     .pubkey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"};
 
-static void init_with_snapshot(Fixture *f, MdA11ySnapshot *snapshot)
+static void init_with_source(Fixture *f, MdA11ySnapshot *snapshot, const char *output)
 {
     memset(f, 0, sizeof(*f));
     atomic_init(&f->live, MD_FEATURE_SCREENSHOT);
@@ -106,7 +106,7 @@ static void init_with_snapshot(Fixture *f, MdA11ySnapshot *snapshot)
         .key_event = key, .mouse_scroll = wheel, .cursor_position = cursor_position,
         .begin_click_series = begin_click_series};
     f->input = (MdInput){.vtable = &backend, .ready = true, .backend_data = &f->recorder};
-    f->capture = host_capture_owner_create_bounded(&(MdCaptureConfig){.output = "near-cap-static"});
+    f->capture = host_capture_owner_create_bounded(&(MdCaptureConfig){.output = output});
     HostCaptureFrame first;
     if (!f->capture || host_capture_owner_arm(f->capture, 0, &first)) abort();
     f->screenshots = host_screenshot_service_create(f->capture);
@@ -122,6 +122,11 @@ static void init_with_snapshot(Fixture *f, MdA11ySnapshot *snapshot)
         .snapshot = snapshot};
     if (md_mcp_register_computer(f->server, &f->tools)) abort();
     md_test_mcp_handshake(f->server);
+}
+
+static void init_with_snapshot(Fixture *f, MdA11ySnapshot *snapshot)
+{
+    init_with_source(f, snapshot, "near-cap-static");
 }
 
 static void init(Fixture *f) { init_with_snapshot(f, NULL); }
@@ -402,6 +407,12 @@ static void test_delivery_and_failed_release(void)
     snprintf(args, sizeof(args), "{\"action\":\"right_click\",\"screenshot_id\":\"%s\","
         "\"coordinate\":[0,0],\"screenshot_after\":false}", id);
     atomic_store(&f.recorder.fail_up, true);
+    /* Naming a pending reference cannot inject. Its wait expires separately
+     * from the budget available once the transport acknowledges delivery. */
+    uint64_t began = md_monotonic_ns();
+    expect_code(call(&f, stdio, args), "stale_geometry");
+    MD_CHECK(md_monotonic_ns() - began < UINT64_C(1500000000)); /* not the old 2 s capture window */
+    MD_CHECK(f.recorder.n == 0);
     /* The request naming the reference can reach dispatch before the
      * successful transport write is acknowledged back into the host. */
     MdMcpReply click = queue(&f, stdio, args);
@@ -409,16 +420,67 @@ static void test_delivery_and_failed_release(void)
     md_mcp_reply_delivered(&picture_reply);
     md_mcp_reply_clear(&picture_reply);
     expect_code(finish(&click, true), "io_error");
-    await_edges(&f.recorder, 5); /* motion, press, then three failed releases */
+    MD_CHECK(f.recorder.n == 4); /* motion, press, two attempts at up */
     expect_edge(&f.recorder, 1, 'b', MD_MOUSE_RIGHT, 1);
+    expect_code(call(&f, stdio, args), "input_release_failed");
     expect_edge(&f.recorder, 4, 'b', MD_MOUSE_RIGHT, 0);
-    cJSON *res = call(&f, stdio, args);
-    cJSON *meta = context_fixture_meta(res);
-    MD_CHECK(context_meta_is(meta, "code", "unavailable") || context_meta_is(meta, "code", "busy"));
+    MD_CHECK(f.recorder.n == 5); /* exactly one recovery attempt, no replay */
+    atomic_store(&f.recorder.fail_up, false);
+    expect_code(call(&f, stdio, args), "input_recovered");
+    expect_edge(&f.recorder, 5, 'b', MD_MOUSE_RIGHT, 0);
+    MD_CHECK(f.recorder.n == 6 && !f.input.held_buttons[MD_MOUSE_RIGHT]);
+    cJSON *res = call(&f, stdio, args), *meta = context_fixture_meta(res);
+    MD_CHECK(context_meta_is(meta, "injection", "submitted"));
+    expect_edge(&f.recorder, 7, 'b', MD_MOUSE_RIGHT, 1);
+    expect_edge(&f.recorder, 8, 'b', MD_MOUSE_RIGHT, 0);
     cJSON_Delete(meta);
     cJSON_Delete(res);
-    MD_CHECK(!f.input.held_buttons[MD_MOUSE_RIGHT]);
-    atomic_store(&f.recorder.fail_up, false);
+    fini(&f);
+}
+
+static void test_coordinate_free_hold_and_viewer_takeover(void)
+{
+    Fixture f;
+    init(&f);
+    const char *down = "{\"action\":\"left_mouse_down\",\"screenshot_after\":false}";
+    expect_code(call(&f, stdio, "{\"action\":\"left_mouse_down\",\"coordinate\":[0,0]}"), "invalid_args");
+    cJSON *res = call(&f, stdio, down), *meta = context_fixture_meta(res);
+    MD_CHECK(context_meta_is(meta, "injection", "submitted"));
+    cJSON_Delete(meta);
+    cJSON_Delete(res);
+    expect_edge(&f.recorder, 0, 'b', MD_MOUSE_LEFT, 1);
+    MD_CHECK(f.recorder.n == 1); /* no warp or required observation */
+
+    host_computer_yield_input(f.computer); /* tests have no viewer thread */
+    expect_edge(&f.recorder, 1, 'b', MD_MOUSE_LEFT, 0);
+    expect_code(call(&f, stdio, down), "human_active");
+    MdMcpCaller other = stdio;
+    other.connection++;
+    char id[64];
+    picture(call(&f, other, "{\"action\":\"screenshot\",\"max_long_edge\":320}"), id);
+    MD_CHECK(f.recorder.n == 2);
+    fini(&f);
+
+    init(&f);
+    host_computer_yield_input(f.computer); /* activity with no agent edges must also pause */
+    expect_code(call(&f, stdio, down), "human_active");
+    MD_CHECK(f.recorder.n == 0);
+    fini(&f);
+}
+
+static void test_hold_observation_failure_releases(void)
+{
+    Fixture f;
+    init_with_source(&f, NULL, "over-cap-static");
+    cJSON *res = call(&f, stdio, "{\"action\":\"left_mouse_down\",\"max_long_edge\":1568}");
+    cJSON *meta = context_fixture_meta(res);
+    MD_CHECK(context_meta_is(meta, "injection", "submitted"));
+    MD_CHECK(context_meta_is(meta, "observation_code", "too_large"));
+    cJSON_Delete(meta);
+    expect_code(res, "too_large");
+    await_edges(&f.recorder, 2);
+    expect_edge(&f.recorder, 0, 'b', MD_MOUSE_LEFT, 1);
+    expect_edge(&f.recorder, 1, 'b', MD_MOUSE_LEFT, 0);
     fini(&f);
 }
 
@@ -506,12 +568,12 @@ static bool local_inspect(void *data, bool pointer, double x, double y, LocalCom
     return true;
 }
 
-static void local_display(void *data, LocalComputerState state, MdComputerAction action,
-                          const char *app, uint64_t ticket)
+static void local_display(void *data, LocalComputerState state, const char *app,
+                          const char *summary, uint64_t ticket)
 {
     LocalDesktop *local = data;
     if (state != LOCAL_CONFIRMING) return;
-    MD_CHECK(action == MD_COMPUTER_LEFT_CLICK && !strcmp(app, "org.test.Allowed"));
+    MD_CHECK(!strcmp(summary, "Left click") && !strcmp(app, "org.test.Allowed"));
     pthread_mutex_lock(&local->recorder->mu);
     local->ticket = ticket;
     pthread_cond_signal(&local->recorder->cv);
@@ -705,6 +767,8 @@ int main(int argc, char **argv)
 #endif
     test_click_series_and_cursor();
     test_delivery_and_failed_release();
+    test_coordinate_free_hold_and_viewer_takeover();
+    test_hold_observation_failure_releases();
     test_computer();
     test_key_interrupt();
     return md_test_report();

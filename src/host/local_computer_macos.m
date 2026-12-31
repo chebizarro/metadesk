@@ -189,31 +189,35 @@ static bool inspect(void *data, bool pointer, double x, double y, LocalComputerA
     }
 }
 
-static const char *action_name(MdComputerAction action)
-{
-    switch (action) {
-    case MD_COMPUTER_TYPE: return "Type text";
-    case MD_COMPUTER_KEY: case MD_COMPUTER_HOLD_KEY: return "Send keys";
-    case MD_COMPUTER_SCROLL: return "Scroll";
-    case MD_COMPUTER_LEFT_CLICK_DRAG: return "Drag";
-    case MD_COMPUTER_MOUSE_MOVE: return "Move with modifiers";
-    default: return "Press mouse button";
-    }
-}
-
-static void display(void *data, LocalComputerState state, MdComputerAction action, const char *target, uint64_t ticket)
+static void display(void *data, LocalComputerState state, const char *target, const char *summary, uint64_t ticket)
 {
     LocalComputerPlatform *p = data;
     @autoreleasepool {
         MdLocalIndicator *indicator = (__bridge MdLocalIndicator *)p->indicator;
         NSString *title = @"Metadesk: Agent is driving";
         if (state == LOCAL_CONFIRMING)
-            title = [NSString stringWithFormat:@"Metadesk: %s in %s?  ⌃⌥⌘L to allow once", action_name(action), target];
+            title = [NSString stringWithFormat:@"Metadesk: ⌃⌥⌘L to allow once\nApp: %s\n%s", target, summary];
         if (state == LOCAL_PAUSED) title = @"Metadesk: Agent paused — ⌃⌥⌘K to resume";
         if (state == LOCAL_STOPPED) title = @"Metadesk: Agent input stopped — restart to re-enable";
         dispatch_async(dispatch_get_main_queue(), ^{
-            indicator.ticket = ticket;
-            indicator.label.stringValue = [title stringByAppendingString:@"\n⌃⌥⌘J stops agent input"];
+            indicator.ticket = 0;
+            NSTextField *label = indicator.label;
+            label.stringValue = [title stringByAppendingString:@"\n⌃⌥⌘J stops agent input"];
+            NSRect frame = indicator.frame;
+            CGFloat width = NSWidth(frame) - 24;
+            CGFloat height = ceil([label.cell cellSizeForBounds:NSMakeRect(0, 0, width, CGFLOAT_MAX)].height);
+            NSRect visible = indicator.screen.visibleFrame;
+            CGFloat top = MIN(NSMaxY(frame), NSMaxY(visible));
+            bool fits = height + 16 <= top - NSMinY(visible);
+            if (!fits) {
+                label.stringValue = @"Metadesk: Approval hidden — input not approved\n⌃⌥⌘J stops agent input";
+                height = 74;
+            }
+            frame.origin.y = top - height - 16;
+            frame.size.height = height + 16;
+            [indicator setFrame:frame display:YES];
+            label.frame = NSMakeRect(12, 8, width, height);
+            if (fits) indicator.ticket = ticket;
         });
     }
 }
@@ -275,6 +279,8 @@ LocalComputerPlatform *local_computer_platform_open(const LocalComputerApps *app
         indicator.hasShadow = YES;
         indicator.label = [NSTextField wrappingLabelWithString:@"Metadesk: waiting for local consent"];
         indicator.label.font = [NSFont boldSystemFontOfSize:15];
+        indicator.label.maximumNumberOfLines = 0;
+        indicator.label.lineBreakMode = NSLineBreakByCharWrapping;
         indicator.label.frame = NSMakeRect(12, 8, width - 24, 74);
         [indicator.contentView addSubview:indicator.label];
         [indicator orderFrontRegardless];
@@ -287,8 +293,14 @@ LocalComputerPlatform *local_computer_platform_open(const LocalComputerApps *app
             CGEventMaskBit(kCGEventLeftMouseDown) | CGEventMaskBit(kCGEventRightMouseDown) |
             CGEventMaskBit(kCGEventOtherMouseDown) | CGEventMaskBit(kCGEventLeftMouseUp) |
             CGEventMaskBit(kCGEventRightMouseUp) | CGEventMaskBit(kCGEventOtherMouseUp);
+        /* AppKit gesture event numbers share the tap mask namespace. Some
+         * systems strip them; only the core input mask is required to arm. */
+        CGEventMask gestures = NSEventMaskGesture | NSEventMaskMagnify | NSEventMaskRotate |
+            NSEventMaskSwipe | NSEventMaskBeginGesture | NSEventMaskEndGesture | NSEventMaskSmartMagnify;
         p->tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
-                                  mask, monitor, p);
+                                  mask | gestures, monitor, p);
+        if (!p->tap) p->tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap,
+                                             kCGEventTapOptionDefault, mask, monitor, p);
         if (!p->tap) goto fail;
         p->source = CFMachPortCreateRunLoopSource(NULL, p->tap, 0);
         if (!p->source) goto fail;

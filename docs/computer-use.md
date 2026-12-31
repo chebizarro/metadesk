@@ -44,11 +44,16 @@ checks send real input; don't run them against a working desktop.
    the chord. Send `type` with a harmless string. Check that nothing is typed
    until **Control–Option–Command–L** is pressed and released. Repeat without
    approving, then against an app not in the allowlist; neither should type.
-4. Confirm `hold_key` on a harmless modifier. Move the physical mouse during
-   the hold and verify key-up and the paused indicator. A new action must fail
-   until explicitly resumed. Repeat with **Control–Option–Command–J**, then
-   try to resume; input must stay revoked. Restart, repeat the hold and close
-   stdin; verify the modifier is released and the indicator disappears.
+   Check the preview and byte count before approving. A single `key` with
+   `repeat` must show both values; a system shortcut must be denied without
+   prompting, even in the allowlisted app.
+4. Confirm `hold_key` on a letter in the disposable document. Move the
+   physical mouse during the hold and verify key-up and the paused indicator.
+   Repeat with a trackpad gesture if the macOS event tap exposes it. A new
+   action must fail until explicitly resumed. Repeat with
+   **Control–Option–Command–J**, then try to resume; input must stay revoked.
+   Restart, repeat the hold and close stdin; verify the key is released and
+   the indicator disappears.
 
 See [attended local profile](AGENT_API.md#attended-local-profile) for the
 host's authority and OS limits.
@@ -181,7 +186,12 @@ image is for inspection, and `effect:"unverified"` is not proof that the task
 succeeded. Stop on `isError:true`; do not automatically replay input.
 
 `hold_key` and `left_mouse_down` require host stdio (not the HTTP proxy).
-The host supports double-click, triple-click, cursor position, and hybrid
+Omit both the coordinate and screenshot ID to press at the current or
+last-injected pointer without moving it. If the mouse-down returns an
+observation error after submission, the hold is cancelled; do not continue
+the drag. With a streaming viewer, `human_active` means viewer input has
+paused the agent; wait for the human to finish and observe again before
+resuming. The host supports double-click, triple-click, cursor position, and hybrid
 `observe`. Use `observe` to return a screenshot together with up to 50
 accessibility marks. Pass a mark's `target_id` and the exact `screenshot_id`
 from that observation to a pointer action. If a mark moves or the reference

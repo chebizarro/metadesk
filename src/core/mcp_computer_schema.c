@@ -80,6 +80,7 @@ static const struct {
     {MD_COMPUTER_LEFT_CLICK_DRAG, "left_click_drag", F(ID) | F(START) | F(TARGET), POST | F(SPACE)},
     {MD_COMPUTER_LEFT_CLICK_DRAG, "left_click_drag", F(ID) | F(PATH), POST | F(SPACE)},
     DEST(MD_COMPUTER_LEFT_MOUSE_DOWN, "left_mouse_down", 0, 0),
+    {MD_COMPUTER_LEFT_MOUSE_DOWN, "left_mouse_down", 0, POST},
     {MD_COMPUTER_LEFT_MOUSE_UP, "left_mouse_up", 0, POST},
     DEST(MD_COMPUTER_SCROLL, "scroll", F(DX) | F(DY), 0),
     DEST(MD_COMPUTER_SCROLL, "scroll", F(DIR) | F(AMOUNT), 0),

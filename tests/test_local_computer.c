@@ -11,6 +11,7 @@
 #include <unistd.h>
 #endif
 
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,13 +20,14 @@
 static const LocalComputerApps apps = {1, {"com.example.Fixture"}};
 static const MdMcpCaller stdio_caller = {.provenance = MD_MCP_STDIO, .connection = 1};
 static const MdComputerArgs mouse = {.action = MD_COMPUTER_MOUSE_MOVE};
-static const MdComputerArgs type = {.action = MD_COMPUTER_TYPE};
+static const MdComputerArgs type = {.action = MD_COMPUTER_TYPE, .text = "aé"};
 
 typedef struct {
     bool consent, ready, inspect, pause_on_type;
     const char *app;
     int64_t pid;
-    unsigned moves, downs, ups, typed, revoked;
+    unsigned moves, downs, ups, typed, revoked, inspections, current_checks, sampled_checks;
+    char summary[256];
     pthread_mutex_t mu;
     pthread_cond_t cv;
     uint64_t ticket;
@@ -38,20 +40,22 @@ static bool ready(void *data) { return ((Fixture *)data)->ready; }
 static bool valid(void *data) { (void)data; return true; }
 static bool inspect(void *data, bool pointer, double x, double y, LocalComputerApp *target)
 {
-    (void)pointer; (void)x; (void)y;
     Fixture *f = data;
+    f->inspections++;
+    if (pointer && isnan(x) && isnan(y)) f->current_checks++;
+    if (pointer && x == 14 && y == 26) f->sampled_checks++;
     if (!f->inspect) return false;
     target->pid = f->pid;
     snprintf(target->app, sizeof(target->app), "%s", f->app);
     return true;
 }
-static void display(void *data, LocalComputerState state, MdComputerAction a, const char *app, uint64_t ticket)
+static void display(void *data, LocalComputerState state, const char *app, const char *summary, uint64_t ticket)
 {
-    (void)a;
     Fixture *f = data;
     pthread_mutex_lock(&f->mu);
     if (state == LOCAL_CONFIRMING) {
         MD_CHECK(app && !strcmp(app, apps.apps[0]));
+        snprintf(f->summary, sizeof(f->summary), "%s", summary);
         f->ticket = ticket;
         pthread_cond_signal(&f->cv);
     }
@@ -74,7 +78,7 @@ static int button(MdInput *i, int b, int down)
 static int key(MdInput *i, uint32_t sym, int down)
 {
     Fixture *f = i->backend_data;
-    MD_CHECK(sym == md_input_keysym_from_name("ctrl"));
+    MD_CHECK(sym == md_input_keysym_from_name("a"));
     pthread_mutex_lock(&f->mu);
     if (down) f->downs++; else f->ups++;
     pthread_cond_signal(&f->cv);
@@ -89,8 +93,21 @@ static int text(MdInput *i, const char *scalar)
     if (f->pause_on_type) local_computer_activity(f->policy);
     return 0;
 }
+static bool cursor(MdInput *i, double *x, double *y)
+{
+    (void)i;
+    *x = 14;
+    *y = 26;
+    return true;
+}
+static int button_down_at(MdInput *i, int b, double x, double y)
+{
+    MD_CHECK(x == 14 && y == 26);
+    return button(i, b, true);
+}
 static const LocalComputerCallbacks ops = {consent, ready, inspect, display};
-static const MdInputBackend backend = {.mouse_move = move, .mouse_button = button, .type_text = text, .key_event = key};
+static const MdInputBackend backend = {.mouse_move = move, .mouse_button = button, .type_text = text,
+    .key_event = key, .cursor_position = cursor, .button_down_at = button_down_at};
 
 static void init(Fixture *f)
 {
@@ -173,13 +190,20 @@ static void admission(void)
     fini(&f);
 }
 
-typedef struct { Fixture *f; MdMcpCode result; bool send; } Sensitive;
+typedef struct { Fixture *f; MdMcpCode result; bool send; const MdComputerArgs *args; } Sensitive;
 static void *sensitive(void *data)
 {
     Sensitive *s = data;
-    s->result = begin(s->f, &stdio_caller, &type);
-    if (!s->result && s->send) {
-        MD_CHECK(s->f->input.vtable->type_text(&s->f->input, "aé") < 0);
+    const MdComputerArgs *a = s->args ? s->args : &type;
+    s->result = begin(s->f, &stdio_caller, a);
+    if (!s->result) {
+        if (s->send && a->action == MD_COMPUTER_LEFT_MOUSE_DOWN) {
+            MD_CHECK(!md_input_button_down_current(&s->f->input, MD_MOUSE_LEFT));
+            MD_CHECK(!md_input_button_up(&s->f->input, MD_MOUSE_LEFT, false, 0, 0));
+        } else if (s->send) {
+            int rc = s->f->input.vtable->type_text(&s->f->input, a->text);
+            MD_CHECK(s->f->pause_on_type ? rc < 0 : rc == 0);
+        }
         local_computer_end(s->f->policy);
     }
     return NULL;
@@ -219,6 +243,7 @@ static void takeover_and_confirmation(void)
     f.pause_on_type = true;
     MD_CHECK(!pthread_create(&worker, NULL, sensitive, &action));
     uint64_t request = ticket(&f);
+    MD_CHECK(strcmp(f.summary, "Type 3 bytes: \"a\\xC3\\xA9\"") == 0);
     local_computer_approve(f.policy, request - 1);
     MD_CHECK(local_computer_state(f.policy) == LOCAL_CONFIRMING);
     local_computer_approve(f.policy, request);
@@ -245,6 +270,61 @@ static void takeover_and_confirmation(void)
     MD_CHECK(action.result == MD_MCP_DENIED && local_computer_state(f.policy) == LOCAL_STOPPED);
     MD_CHECK(begin(&f, &stdio_caller, &mouse) == MD_MCP_DENIED);
     MD_CHECK(!i->vtable->mouse_button(i, MD_MOUSE_LEFT, false) && !f.ups); /* no synthetic up for an unowned button */
+    fini(&f);
+}
+
+static void approval_details_and_chunked_typing(void)
+{
+    Fixture f;
+    init(&f);
+    arm(&f, &apps);
+    local_computer_resume(f.policy);
+    const char *chords[][3] = {{"ctrl", "super", "q"}, {"super", "alt", "esc"},
+        {"super", "tab"}, {"super", "space"}, {"super", "shift", "5"},
+        {"super", "q"}, {"ctrl", "left"}, {"f11"}};
+    for (size_t i = 0; i < sizeof(chords) / sizeof(chords[0]); i++) {
+        MdComputerArgs a = {.action = MD_COMPUTER_KEY, .repeat = 2};
+        for (size_t j = 0; j < 3 && chords[i][j]; j++) a.keys[a.key_count++] = chords[i][j];
+        MD_CHECK(begin(&f, &stdio_caller, &a) == MD_MCP_DENIED);
+    }
+    const MdComputerArgs modified = {.action = MD_COMPUTER_LEFT_CLICK, .modifier_count = 1, .modifiers = {"lsuper"}};
+    MD_CHECK(begin(&f, &stdio_caller, &modified) == MD_MCP_DENIED && f.ticket == 0);
+
+    pthread_t worker;
+    const MdComputerArgs safe = {.action = MD_COMPUTER_KEY, .keys = {"a"}, .key_count = 1, .repeat = 4};
+    Sensitive s = {.f = &f, .args = &safe};
+    MD_CHECK(!pthread_create(&worker, NULL, sensitive, &s));
+    uint64_t request = ticket(&f);
+    MD_CHECK(strcmp(f.summary, "Key: a (repeat 4)") == 0);
+    local_computer_approve(f.policy, request);
+    MD_CHECK(!pthread_join(worker, NULL) && s.result == MD_MCP_OK);
+
+    const MdComputerArgs down = {.action = MD_COMPUTER_LEFT_MOUSE_DOWN};
+    s = (Sensitive){.f = &f, .args = &down, .send = true};
+    MD_CHECK(!pthread_create(&worker, NULL, sensitive, &s));
+    request = ticket(&f);
+    MD_CHECK(strstr(f.summary, "allows dragging within this app"));
+    local_computer_approve(f.policy, request);
+    MD_CHECK(!pthread_join(worker, NULL) && s.result == MD_MCP_OK);
+    MD_CHECK(f.current_checks == 1 && f.sampled_checks == 1);
+    MD_CHECK(f.downs == 1 && f.ups == 1 && f.moves == 0);
+
+    char long_text[1024];
+    memset(long_text, 'a', sizeof(long_text) - 1);
+    long_text[0] = '\n';
+    long_text[1] = '"';
+    long_text[2] = '\\';
+    long_text[sizeof(long_text) - 1] = 0;
+    const MdComputerArgs typing = {.action = MD_COMPUTER_TYPE, .text = long_text};
+    s = (Sensitive){.f = &f, .args = &typing, .send = true};
+    f.inspections = 0;
+    MD_CHECK(!pthread_create(&worker, NULL, sensitive, &s));
+    request = ticket(&f);
+    MD_CHECK(strstr(f.summary, "Type 1023 bytes: \"\\x0A\\x22\\x5C") == f.summary);
+    MD_CHECK(strlen(f.summary) < 80 && strstr(f.summary, "\"..."));
+    local_computer_approve(f.policy, request);
+    MD_CHECK(!pthread_join(worker, NULL) && s.result == MD_MCP_OK);
+    MD_CHECK(f.typed == 1023 && f.inspections == 33); /* approval + one per 32 scalars */
     fini(&f);
 }
 
@@ -278,7 +358,7 @@ static void await_keys(Fixture *f, unsigned downs, unsigned ups)
     pthread_mutex_unlock(&f->mu);
 }
 
-typedef enum { TEST_TAKEOVER, TEST_STOP, TEST_EOF } HoldEnd;
+typedef enum { TEST_TAKEOVER, TEST_STOP, TEST_EOF, TEST_COMPLETE } HoldEnd;
 
 static void host_hold_releases(HoldEnd end)
 {
@@ -309,7 +389,7 @@ static void host_hold_releases(HoldEnd end)
     if (!transport || pthread_create(&worker, NULL, transport_loop, transport)) abort();
     const char wire[] = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
         "\"params\":{\"name\":\"metadesk_computer\",\"arguments\":{\"action\":\"hold_key\","
-        "\"key\":\"ctrl\",\"duration_ms\":5000,\"screenshot_after\":false}}}\n";
+        "\"key\":\"a\",\"duration_ms\":5000,\"screenshot_after\":false}}}\n";
     if (write(in[1], wire, sizeof(wire) - 1) != sizeof(wire) - 1) abort();
     uint64_t request = ticket(&f);
     await_keys(&f, 0, 0);
@@ -317,9 +397,20 @@ static void host_hold_releases(HoldEnd end)
     await_keys(&f, 1, 0);
     if (end == TEST_EOF) close(in[1]);
     else if (end == TEST_STOP) local_computer_stop(f.policy);
-    else local_computer_activity(f.policy);
+    else if (end == TEST_TAKEOVER) local_computer_activity(f.policy);
+    if (end == TEST_COMPLETE) {
+        char response[2048];
+        FILE *reader = fdopen(dup(out[0]), "r");
+        if (!reader || !fgets(response, sizeof(response), reader)) abort();
+        fclose(reader);
+        cJSON *json = cJSON_Parse(response), *meta = context_fixture_meta(json);
+        MD_CHECK(context_meta_is(meta, "injection", "submitted"));
+        cJSON_Delete(meta);
+        cJSON_Delete(json);
+        close(in[1]);
+    }
     await_keys(&f, 1, 1);
-    if (end != TEST_EOF) {
+    if (end == TEST_STOP || end == TEST_TAKEOVER) {
         MD_CHECK(local_computer_state(f.policy) == (end == TEST_STOP ? LOCAL_STOPPED : LOCAL_PAUSED));
         close(in[1]);
     }
@@ -338,10 +429,12 @@ int main(void)
 {
     RUN_TEST(admission);
     RUN_TEST(takeover_and_confirmation);
+    RUN_TEST(approval_details_and_chunked_typing);
 #ifndef _WIN32
     host_hold_releases(TEST_TAKEOVER);
     host_hold_releases(TEST_STOP);
     host_hold_releases(TEST_EOF);
+    host_hold_releases(TEST_COMPLETE);
 #endif
     return md_test_report();
 }
