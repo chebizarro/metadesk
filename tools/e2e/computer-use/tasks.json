@@ -2,7 +2,10 @@
   "open-app": {
     "goal": "Open the Notes fixture app from the desktop launcher.",
     "outcome": "notes-opened",
-    "trace": [{"action":"left_click","coordinate":[500,499],"event":"notes-opened"}]
+    "trace": [{"action":"left_click","coordinate":[500,499],"event":"notes-opened"}],
+    "hybrid_trace": [
+      {"action":"left_click","event":"notes-opened","target_name":"Open Notes"}
+    ]
   },
   "fill-form": {
     "goal": "Submit the name Ada and the reference MD42 in the intake form.",
@@ -13,6 +16,13 @@
       {"action":"left_click","coordinate":[500,479],"focus_after":"reference"},
       {"action":"type","text":"MD42","focus_before":"reference"},
       {"action":"left_click","coordinate":[500,669],"event":"form-submitted"}
+    ],
+    "hybrid_trace": [
+      {"action":"left_click","focus_after":"name","target_name":"Name"},
+      {"action":"type","text":"Ada","focus_before":"name"},
+      {"action":"left_click","focus_after":"reference","target_name":"Reference"},
+      {"action":"type","text":"MD42","focus_before":"reference"},
+      {"action":"left_click","event":"form-submitted","target_name":"Submit"}
     ]
   },
   "drag-file": {
@@ -20,6 +30,9 @@
     "outcome": "file-archived",
     "trace": [
       {"action":"left_click_drag","path":[[240,499],[330,499],[500,499],[670,499],[759,499]],"event":"file-archived"}
+    ],
+    "hybrid_trace": [
+      {"action":"left_click_drag","event":"file-archived","start_coordinate":[240,499],"target_name":"Archive folder"}
     ]
   },
   "navigate-menu": {
@@ -29,6 +42,11 @@
       {"action":"left_click","coordinate":[250,280],"event":"actions-opened"},
       {"action":"left_click","coordinate":[430,415],"event":"view-opened"},
       {"action":"left_click","coordinate":[620,550],"event":"compact-selected"}
+    ],
+    "hybrid_trace": [
+      {"action":"left_click","event":"actions-opened","target_name":"Actions"},
+      {"action":"left_click","event":"view-opened","target_name":"View"},
+      {"action":"left_click","event":"compact-selected","target_name":"Compact"}
     ]
   },
   "scroll-and-click": {
@@ -37,6 +55,10 @@
     "trace": [
       {"action":"scroll","coordinate":[500,499],"dx":0,"dy":-8,"event":"item-visible"},
       {"action":"left_click","coordinate":[500,499],"event":"item-activated"}
+    ],
+    "hybrid_trace": [
+      {"action":"scroll","dx":0,"dy":-8,"event":"item-visible","target_name":"Catalog page one"},
+      {"action":"left_click","event":"item-activated","target_name":"Activate hidden item"}
     ]
   }
 }

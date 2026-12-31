@@ -1,4 +1,5 @@
 """Decode the Metadesk computer CallToolResult, independent of vendor wire shapes."""
+import base64
 import json
 import re
 from dataclasses import dataclass
@@ -62,3 +63,56 @@ def parse_result(value: Any, *, expect_image: bool, coordinate_reference: bool =
             or metadata.get("coordinate_reference") is not coordinate_reference):
         raise AdapterError("Expected an inline PNG and its screenshot metadata", injection=injection)
     return metadata, Observation(sid, w, h) if coordinate_reference else None, image["data"]
+
+
+@dataclass(frozen=True)
+class Mark:
+    id: str
+    role: str
+    name: str
+    bbox: tuple[int, int, int, int]
+
+
+@dataclass(frozen=True)
+class HybridObservation:
+    observation: Observation
+    a11y_status: str
+    marks_truncated: bool
+    marks: tuple[Mark, ...]
+    image_data: str
+
+
+def parse_observe_result(value: Any) -> HybridObservation:
+    """Read marks only from an explicit, full-image observe result."""
+    meta, observation, image = parse_result(value, expect_image=True)
+    hdr = base64.b64decode(image[:32], validate=True)
+    if (len(hdr) != 24 or hdr[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"
+            or int.from_bytes(hdr[16:20], "big") != observation.width
+            or int.from_bytes(hdr[20:24], "big") != observation.height):
+        raise AdapterError("Observation PNG dimensions do not match Metadesk metadata")
+    status, truncated, marks = parse_marks(meta, observation)
+    return HybridObservation(observation, status, truncated, marks, image)
+
+
+def parse_marks(meta, observation):
+    """Validate marks against an already decoded coordinate reference."""
+    status, truncated, marks = (meta.get(k) for k in ("a11y_status", "marks_truncated", "marks"))
+    invalid = "Invalid Metadesk observation marks"
+    if (status not in ("ok", "unavailable") or type(truncated) is not bool
+            or not isinstance(marks, list) or len(marks) > 50
+            or (status == "unavailable" and (marks or truncated))):
+        raise AdapterError(invalid)
+    parsed, seen = [], set()
+    for mark in marks:
+        if not isinstance(mark, dict):
+            raise AdapterError(invalid)
+        ident, role, name, bbox = (mark.get(k) for k in ("id", "role", "name", "bbox"))
+        if (not isinstance(ident, str) or not ident or "\0" in ident or ident in seen
+                or not isinstance(role, str) or not role or not isinstance(name, str)
+                or not isinstance(bbox, list) or len(bbox) != 4 or any(type(n) is not int for n in bbox)
+                or not (0 <= bbox[0] < bbox[2] <= observation.width
+                        and 0 <= bbox[1] < bbox[3] <= observation.height)):
+            raise AdapterError(invalid)
+        seen.add(ident)
+        parsed.append(Mark(ident, role, name, tuple(bbox)))
+    return status, truncated, tuple(parsed)

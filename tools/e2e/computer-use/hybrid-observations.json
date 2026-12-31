@@ -1,0 +1,29 @@
+{
+  "open-app": [
+    {"screenshot_id":"open-app-observe-0","a11y_status":"ok","marks_truncated":false,"marks":[{"id":"1","role":"button","name":"Other control","bbox":[10,15,100,50]},{"id":"2","role":"button","name":"Open Notes","bbox":[310,272,490,328]}]},
+    {"screenshot_id":"open-app-observe-1","a11y_status":"ok","marks_truncated":false,"marks":[{"id":"1","role":"button","name":"Other control","bbox":[10,15,100,50]}]}
+  ],
+  "fill-form": [
+    {"screenshot_id":"fill-form-observe-0","a11y_status":"ok","marks_truncated":false,"marks":[{"id":"1","role":"button","name":"Other control","bbox":[10,15,100,50]},{"id":"2","role":"text_field","name":"Name","bbox":[230,152,570,208]}]},
+    {"screenshot_id":"fill-form-observe-1","a11y_status":"ok","marks_truncated":false,"marks":[{"id":"1","role":"button","name":"Other control","bbox":[10,15,100,50]}]},
+    {"screenshot_id":"fill-form-observe-2","a11y_status":"ok","marks_truncated":false,"marks":[{"id":"1","role":"button","name":"Other control","bbox":[10,15,100,50]},{"id":"2","role":"text_field","name":"Reference","bbox":[230,260,570,316]}]},
+    {"screenshot_id":"fill-form-observe-3","a11y_status":"ok","marks_truncated":false,"marks":[{"id":"1","role":"button","name":"Other control","bbox":[10,15,100,50]}]},
+    {"screenshot_id":"fill-form-observe-4","a11y_status":"ok","marks_truncated":false,"marks":[{"id":"1","role":"button","name":"Other control","bbox":[10,15,100,50]},{"id":"2","role":"button","name":"Submit","bbox":[334,374,466,430]}]},
+    {"screenshot_id":"fill-form-observe-5","a11y_status":"ok","marks_truncated":false,"marks":[{"id":"1","role":"button","name":"Other control","bbox":[10,15,100,50]}]}
+  ],
+  "drag-file": [
+    {"screenshot_id":"drag-file-observe-0","a11y_status":"ok","marks_truncated":false,"marks":[{"id":"1","role":"button","name":"Other control","bbox":[10,15,100,50]},{"id":"2","role":"group","name":"Archive folder","bbox":[508,222,708,378]}]},
+    {"screenshot_id":"drag-file-observe-1","a11y_status":"ok","marks_truncated":false,"marks":[{"id":"1","role":"button","name":"Other control","bbox":[10,15,100,50]}]}
+  ],
+  "navigate-menu": [
+    {"screenshot_id":"navigate-menu-observe-0","a11y_status":"ok","marks_truncated":false,"marks":[{"id":"1","role":"button","name":"Other control","bbox":[10,15,100,50]},{"id":"2","role":"button","name":"Actions","bbox":[132,140,268,196]}]},
+    {"screenshot_id":"navigate-menu-observe-1","a11y_status":"ok","marks_truncated":false,"marks":[{"id":"1","role":"button","name":"Other control","bbox":[10,15,100,50]},{"id":"2","role":"button","name":"Another control","bbox":[110,15,190,50]},{"id":"3","role":"button","name":"View","bbox":[282,221,406,277]}]},
+    {"screenshot_id":"navigate-menu-observe-2","a11y_status":"ok","marks_truncated":false,"marks":[{"id":"1","role":"button","name":"Other control","bbox":[10,15,100,50]},{"id":"2","role":"button","name":"Compact","bbox":[426,302,566,358]}]},
+    {"screenshot_id":"navigate-menu-observe-3","a11y_status":"ok","marks_truncated":false,"marks":[{"id":"1","role":"button","name":"Other control","bbox":[10,15,100,50]}]}
+  ],
+  "scroll-and-click": [
+    {"screenshot_id":"scroll-and-click-observe-0","a11y_status":"ok","marks_truncated":false,"marks":[{"id":"1","role":"button","name":"Other control","bbox":[10,15,100,50]},{"id":"2","role":"button","name":"Catalog page one","bbox":[280,270,520,330]}]},
+    {"screenshot_id":"scroll-and-click-observe-1","a11y_status":"ok","marks_truncated":false,"marks":[{"id":"1","role":"button","name":"Other control","bbox":[10,15,100,50]},{"id":"2","role":"button","name":"Another control","bbox":[110,15,190,50]},{"id":"3","role":"button","name":"Activate hidden item","bbox":[265,270,535,330]}]},
+    {"screenshot_id":"scroll-and-click-observe-2","a11y_status":"ok","marks_truncated":false,"marks":[{"id":"1","role":"button","name":"Other control","bbox":[10,15,100,50]}]}
+  ]
+}

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
-import {AdapterError, anthropic, gemini, openai} from "../typescript/index.ts";
+import {AdapterError, anthropic, gemini, observe, openai, parseObserveResult} from "../typescript/index.ts";
 
 const {cases, replies} = JSON.parse(readFileSync(new URL("./contracts.json", import.meta.url), "utf8"));
 for (const c of cases) {
@@ -16,9 +16,14 @@ for (const c of cases) {
         advice.push(request);
         return c.approve;
     }} : {})};
-    const shot = {screenshot_id: "seen", width: 800, height: 600};
+    const shot = c.observed_reply ? parseObserveResult(replies[c.observed_reply]).observation :
+        {screenshot_id: "seen", width: 800, height: 600};
     const run = async () => {
         switch (c.vendor) {
+            case "observe": {
+                const view = await observe(call);
+                return [view, view.observation] as const;
+            }
             case "anthropic": return anthropic(call, c.input, shot, settings);
             case "openai": return openai(call, c.input, shot, settings);
             case "gemini": return gemini(call, c.input, shot, {...settings, currentUrl: () => "https://example.org/form"});

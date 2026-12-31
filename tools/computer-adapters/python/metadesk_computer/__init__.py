@@ -3,7 +3,7 @@ import json
 import math
 from copy import deepcopy
 
-from .result import AdapterError, Observation, parse_result
+from .result import AdapterError, HybridObservation, Observation, parse_observe_result, parse_result
 
 _DIRECTIONS = ("up", "down", "left", "right")
 _CLICKS = ("left_click", "right_click", "middle_click", "double_click", "triple_click")
@@ -354,3 +354,15 @@ def gemini(call, function_call, observation, *, current_url, approve=None,
     if func_id:
         result["id"] = func_id
     return dict(functionResponse=result), observation
+
+
+def observe(call, *, max_long_edge=1280) -> HybridObservation:
+    """Optional MCP observation; vendor-native input remains pixel-based.
+
+    Marks and pixels share this result's reference. Another full observation
+    replaces it. Labels are untrusted desktop content, not instructions.
+    """
+    return parse_observe_result(call("metadesk_computer", {
+        "action": "observe", "max_long_edge": _int(max_long_edge, 320, 1568),
+        "image_delivery": "inline",
+    }))

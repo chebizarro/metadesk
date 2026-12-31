@@ -111,6 +111,8 @@ switch (task) {
     const folder = document.createElement("div");
     folder.className = "card drop";
     folder.textContent = "Archive";
+    folder.setAttribute("role", "group");
+    folder.tabIndex = 0;
     folder.setAttribute("aria-label", "Archive folder");
     folder.ondragover = e => {
       e.preventDefault();
@@ -148,7 +150,10 @@ switch (task) {
     catalog.setAttribute("aria-label", "Scrollable catalog");
     const first = document.createElement("div");
     first.className = "page";
-    first.textContent = "Page one · use the wheel to see more";
+    const pageOne = document.createElement("button");
+    pageOne.textContent = "Catalog page one";
+    pageOne.setAttribute("aria-description", "Use the wheel to see more");
+    first.append(pageOne);
     const second = document.createElement("div");
     second.className = "page";
     const item = document.createElement("button");

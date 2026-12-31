@@ -1,8 +1,8 @@
 /** Translate completed vendor calls on a single authenticated MCP session. */
-import {AdapterError, object, parseResult} from "./result.ts";
-import type {JsonObject, Observation} from "./result.ts";
-export {AdapterError, parseResult};
-export type {Observation};
+import {AdapterError, object, parseObserveResult, parseResult} from "./result.ts";
+import type {HybridObservation, JsonObject, Observation} from "./result.ts";
+export {AdapterError, parseObserveResult, parseResult};
+export type {HybridObservation, Observation};
 
 type Command = JsonObject & {action: string};
 type Call = (name: "metadesk_computer", args: Command) => unknown | Promise<unknown>;
@@ -330,4 +330,12 @@ export async function gemini(call: Call, value: unknown, observation: Shot,
             ...(decision === "require_confirmation" ? {safety_acknowledgement: "true"} : {})},
         parts: [{inlineData: {mimeType: "image/png", data: r.data}}],
     }}, r.observation] as const;
+}
+
+
+/** Optional MCP observation. Labels are untrusted; vendor input stays pixel-based. */
+export async function observe(call: Call, {maxLongEdge = 1280} = {}): Promise<HybridObservation> {
+    return parseObserveResult(await call("metadesk_computer", {
+        action: "observe", max_long_edge: integer(maxLongEdge, 320, 1568), image_delivery: "inline",
+    }));
 }
