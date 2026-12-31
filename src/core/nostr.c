@@ -38,6 +38,13 @@
 #include <cjson/cJSON.h>
 #include <jansson.h>
 #include "platform.h"
+#ifndef _WIN32
+#include "private_posix.h"
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#include <openssl/evp.h>
+#endif
 #include <go.h>
 #include <nostr-kinds.h>
 #include "log.h"
@@ -116,7 +123,10 @@ enum { ROUTE_IN = 1, ROUTE_OUT = 2, ROUTE_FETCH = 4, ROUTE_STORE = 8,
 
 #define PRESENCE_QUEUE_CAPACITY 16
 
+typedef struct RelayDiscovery RelayDiscovery;
+
 struct MdNostr {
+    RelayDiscovery *viewer_discovery;
     bool routed;
     unsigned routes[ROUTE_RELAY_LIMIT]; /* immutable after create */
     char route_peer[65];
@@ -1615,7 +1625,7 @@ static bool register_auth(MdNostr *n, NostrRelay *relay) {
         n->pk_hex, md_nostr_auth_sign, n, md_nostr_auth_signer_release);
 }
 
-typedef struct {
+struct RelayDiscovery {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     const char *own, *peer;
@@ -1626,7 +1636,135 @@ typedef struct {
     size_t count, pending, bootstrap_count, bootstrap_pending, observers;
     bool foreground_routes;
     bool inbox_only;
-} RelayDiscovery;
+    NostrSimplePool *pool;
+    NostrPoolSubscription *base, *hints;
+#ifndef _WIN32
+    int cache_fd;
+    char cache_name[65];
+#endif
+};
+
+#ifndef _WIN32
+#define RELAY_CACHE_MAX (256u * 1024u)
+
+static bool cache_private_file(int fd) {
+    struct stat st;
+    return fd >= 0 && !fstat(fd, &st) && md_private_regular_file(&st, geteuid());
+}
+
+static int cache_directory(void) {
+    char *base = md_managed_store_default_directory();
+    if (!base) return -1;
+    char *path = NULL;
+    if (asprintf(&path, "%s/relay-discovery", base) < 0) path = NULL;
+    free(base);
+    if (!path) return -1;
+    int fd = -1;
+    for (char *p = path + 1;; ++p) {
+        if (*p && *p != '/') continue;
+        char saved = *p;
+        *p = 0;
+        int rc = mkdir(path, 0700);
+        *p = saved;
+        if (rc && errno != EEXIST) goto done;
+        if (!saved) break;
+    }
+    fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    if (fd >= 0 && (fstat(fd, &st) || st.st_uid != geteuid() || (st.st_mode & 07777) != 0700)) {
+        close(fd);
+        fd = -1;
+    }
+done:
+    free(path);
+    return fd;
+}
+
+static bool cache_context(RelayDiscovery *d, const MdRelayPlan *bootstrap, const MdIdentity *peer) {
+    json_t *scope = json_pack("[sss]", "relay-discovery-v1", d->own, d->peer);
+    if (!scope) return false;
+    for (size_t i = 0; i < bootstrap->count; ++i)
+        if (json_array_append_new(scope, json_string(bootstrap->target[i].url))) goto fail;
+    /* Delimit configured trust from hints, which can only supply peer lists. */
+    if (json_array_append_new(scope, json_integer(peer->hint_source))) goto fail;
+    for (size_t i = 0; i < peer->hint_count; ++i)
+        if (json_array_append_new(scope, json_string(peer->hints[i]))) goto fail;
+    unsigned char digest[32];
+    unsigned int size = 0;
+    char *text = json_dumps(scope, JSON_COMPACT);
+    bool ok = text && EVP_Digest(text, strlen(text), digest, &size, EVP_sha256(), NULL) &&
+        size == sizeof(digest);
+    free(text);
+    json_decref(scope);
+    if (ok) for (size_t i = 0; i < sizeof(digest); ++i)
+        snprintf(d->cache_name + 2 * i, 3, "%02x", (unsigned)digest[i]);
+    return ok;
+fail:
+    json_decref(scope);
+    return false;
+}
+
+static void cache_read(RelayDiscovery *d, MdRelayMetadata *local, MdRelayMetadata *remote) {
+    int fd = openat(d->cache_fd, d->cache_name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    struct stat st;
+    if (!cache_private_file(fd) || fstat(fd, &st) || st.st_size > RELAY_CACHE_MAX) {
+        if (fd >= 0) close(fd);
+        return;
+    }
+    json_t *cache = json_loadfd(fd, JSON_REJECT_DUPLICATES, NULL);
+    close(fd);
+    for (size_t i = 0; i < 4; ++i) {
+        NostrEvent *event = event_from_json(json_string_value(json_array_get(cache, i)));
+        if (event && nostr_event_get_created_at(event) <= (int64_t)time(NULL) + 30)
+            md_relay_metadata_offer(i < 2 ? local : remote, i < 2 ? d->own : d->peer, event);
+        nostr_event_free(event);
+    }
+    json_decref(cache);
+}
+
+static void cache_save(RelayDiscovery *d) {
+    /* Re-read under the writer lock so two viewers cannot downgrade the file.
+     * Readers see a complete old or new snapshot and need no lock. */
+    int lock = openat(d->cache_fd, "write.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+    bool ok = cache_private_file(lock) && flock(lock, LOCK_EX) == 0;
+    MdRelayMetadata local = {0}, remote = {0};
+    if (ok) {
+        cache_read(d, &local, &remote);
+        md_relay_metadata_offer(&local, d->own, d->local.nip65);
+        md_relay_metadata_offer(&local, d->own, d->local.dm);
+        md_relay_metadata_offer(&remote, d->peer, d->remote.nip65);
+        md_relay_metadata_offer(&remote, d->peer, d->remote.dm);
+        const NostrEvent *events[] = {local.nip65, local.dm, remote.nip65, remote.dm};
+        json_t *cache = json_array();
+        ok = cache != NULL;
+        for (size_t i = 0; ok && i < 4; ++i) {
+            char *text = events[i] ? nostr_event_serialize_compact(events[i]) : NULL;
+            ok = (!events[i] || text) &&
+                !json_array_append_new(cache, text ? json_string(text) : json_null());
+            free(text);
+        }
+        char *text = ok ? json_dumps(cache, JSON_COMPACT) : NULL;
+        json_decref(cache);
+        unlinkat(d->cache_fd, "pending", 0);
+
+        int fd = text && strlen(text) <= RELAY_CACHE_MAX ? openat(d->cache_fd, "pending",
+            O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
+        ok = false;
+        if (fd >= 0) {
+            size_t len = strlen(text);
+            ok = write(fd, text, len) == (ssize_t)len && !fsync(fd) &&
+                !renameat(d->cache_fd, "pending", d->cache_fd, d->cache_name);
+            close(fd);
+            if (!ok) unlinkat(d->cache_fd, "pending", 0);
+        }
+        free(text);
+    }
+    if (!ok) MD_LOG_W("could not persist relay discovery metadata");
+    if (lock >= 0) close(lock);
+    md_relay_metadata_clear(&local);
+    md_relay_metadata_clear(&remote);
+}
+#endif
 
 static void discovery_event(NostrPoolSubscription *sub, NostrIncomingEvent *in, void *data) {
     (void)sub;
@@ -1635,12 +1773,22 @@ static void discovery_event(NostrPoolSubscription *sub, NostrIncomingEvent *in, 
     if (author && (!d->inbox_only || nostr_event_get_kind(in->event) == NOSTR_KIND_DM_RELAY_LIST) &&
         nostr_event_get_created_at(in->event) <= (int64_t)time(NULL) + 30) {
         pthread_mutex_lock(&d->mu);
+        bool changed = false;
         for (size_t i = 0; !strcmp(author, d->own) && i < d->bootstrap_count; ++i)
             if (in->relay == d->relays[i]) {
-                md_relay_metadata_offer(&d->local, d->own, in->event);
+                changed = md_relay_metadata_offer(&d->local, d->own, in->event);
                 break;
             }
-        if (!strcmp(author, d->peer)) md_relay_metadata_offer(&d->remote, d->peer, in->event);
+        for (size_t i = 0; !strcmp(author, d->peer) && i < d->count; ++i)
+            if (in->relay == d->relays[i]) {
+                changed |= md_relay_metadata_offer(&d->remote, d->peer, in->event);
+                break;
+            }
+#ifndef _WIN32
+        if (changed && d->pool) cache_save(d);
+#else
+        (void)changed;
+#endif
         pthread_mutex_unlock(&d->mu);
     }
     nostr_event_free(in->event);
@@ -1686,7 +1834,7 @@ static void discovery_state(NostrPoolSubscription *sub, NostrRelay *relay, const
         RelayDiscovery *d = data;
         /* Foreground viewer discovery can fall back after CLOSED; the pool
          * still handles AUTH and reconnect for the operational subscriptions. */
-        if (!d->foreground_routes) {
+        if (!d->foreground_routes || d->pool) {
             if (info->recovery == NOSTR_POOL_RECOVERY_BACKOFF) return;
             if (info->recovery == NOSTR_POOL_RECOVERY_AWAIT_AUTH)
                 for (size_t i = 0; i < d->bootstrap_count; ++i)
@@ -1749,58 +1897,102 @@ static NostrPoolSubscription *discover_subscribe(NostrSimplePool *pool, RelayDis
     return sub;
 }
 
+static void discovery_cleanup(RelayDiscovery *d) {
+    nostr_pool_subscription_free(d->hints);
+    nostr_pool_subscription_free(d->base);
+    for (size_t i = 0; i < d->count; ++i)
+        nostr_relay_set_state_callback_full(d->relays[i], NULL, NULL, NULL);
+    if (d->pool) nostr_simple_pool_free(d->pool);
+    pthread_mutex_lock(&d->mu);
+    while (d->observers) pthread_cond_wait(&d->cv, &d->mu);
+    pthread_mutex_unlock(&d->mu);
+    pthread_cond_destroy(&d->cv);
+    pthread_mutex_destroy(&d->mu);
+    md_relay_metadata_clear(&d->local);
+    md_relay_metadata_clear(&d->remote);
+#ifndef _WIN32
+    if (d->pool) close(d->cache_fd);
+#endif
+}
+
 static bool discover_routes(MdNostr *n, const MdRelayPlan *bootstrap, const MdIdentity *peer) {
     const uint64_t discovery_dns = md_monotonic_ns() + 10000000000ULL;
-    RelayDiscovery d = {.own = n->pk_hex, .peer = peer->pubkey,
+    RelayDiscovery stack = {.own = n->pk_hex, .peer = n->route_peer,
                         .foreground_routes = n->cbs.on_client_request_result != NULL};
     MdRelayPlan discovery = {.deadline_ns = discovery_dns};
     md_relay_plan_build(&discovery, MD_RELAY_DISCOVERY, bootstrap, peer, NULL);
+    RelayDiscovery *d = &stack;
+    bool warm = false;
+#ifndef _WIN32
+    if (stack.foreground_routes) {
+        RelayDiscovery *live = calloc(1, sizeof(*live));
+        if (live) {
+            *live = stack;
+            live->cache_fd = cache_context(live, bootstrap, peer) ? cache_directory() : -1;
+            if (live->cache_fd >= 0) live->pool = nostr_simple_pool_new();
+            if (live->pool) {
+                d = n->viewer_discovery = live;
+                nostr_simple_pool_set_auto_unsub_on_eose(d->pool, false);
+                cache_read(d, &d->local, &d->remote);
+                warm = d->local.dm || d->local.nip65 || d->remote.dm || d->remote.nip65;
+            } else {
+                if (live->cache_fd >= 0) close(live->cache_fd);
+                free(live);
+            }
+        }
+    }
+#endif
+    NostrSimplePool *pool = d->pool ? d->pool : n->pool;
     /* The pool is new and empty. Suspend its background dial until every
      * scoped filter, AUTH decision and failure observer is installed. */
-    nostr_simple_pool_disconnect_all(n->pool);
-    pthread_mutex_init(&d.mu, NULL);
-    md_cond_init_monotonic(&d.cv);
+    nostr_simple_pool_disconnect_all(pool);
+    pthread_mutex_init(&d->mu, NULL);
+    md_cond_init_monotonic(&d->cv);
     for (size_t i = 0; i < discovery.count; ++i) {
         MdRelayTarget *target = &discovery.target[i];
         /* Self-connect must not put our own key on untrusted hint relays. */
-        if (target->source != MD_RELAY_CONFIGURED && !strcmp(d.own, d.peer)) continue;
-        NostrRelay *relay = route_relay(n, target, 0);
+        if (target->source != MD_RELAY_CONFIGURED && !strcmp(d->own, d->peer)) continue;
+        NostrRelay *relay = d->pool ? md_relay_session_register(pool, target) : route_relay(n, target, 0);
+        if (relay && d->pool && target->source == MD_RELAY_CONFIGURED && !register_auth(n, relay))
+            continue;
         if (!relay) continue;
-        d.relays[d.count] = relay;
-        d.urls[d.count++] = target->url;
-        if (target->source == MD_RELAY_CONFIGURED) d.bootstrap_count++;
+        d->relays[d->count] = relay;
+        d->urls[d->count++] = d->pool ? nostr_relay_get_url_const(relay) : target->url;
+        if (target->source == MD_RELAY_CONFIGURED) d->bootstrap_count++;
     }
-    d.pending = d.observers = d.count;
-    d.bootstrap_pending = d.bootstrap_count;
-    for (size_t i = 0; i < d.count; ++i)
-        nostr_relay_set_state_callback_full(d.relays[i], discovery_connection, &d, discovery_observer_release);
-    NostrPoolSubscription *base = discover_subscribe(n->pool, &d, 0, d.bootstrap_count, true);
-    NostrPoolSubscription *hints = discover_subscribe(n->pool, &d, d.bootstrap_count,
-        d.count - d.bootstrap_count, false);
-    nostr_simple_pool_start(n->pool);
+    d->pending = d->observers = d->count;
+    d->bootstrap_pending = d->bootstrap_count;
+    for (size_t i = 0; i < d->count; ++i)
+        nostr_relay_set_state_callback_full(d->relays[i], discovery_connection, d, discovery_observer_release);
+    d->base = discover_subscribe(pool, d, 0, d->bootstrap_count, true);
+    d->hints = discover_subscribe(pool, d, d->bootstrap_count,
+        d->count - d->bootstrap_count, false);
+    if (!warm) nostr_simple_pool_start(pool);
     const uint64_t history_deadline = md_monotonic_ns() + 10000000000ULL;
-    pthread_mutex_lock(&d.mu);
-    while ((d.foreground_routes ? d.bootstrap_pending : d.pending) &&
-           !md_cond_timedwait_until(&d.cv, &d.mu, history_deadline)) {}
-    if (d.foreground_routes && !d.bootstrap_pending && d.pending) {
+    pthread_mutex_lock(&d->mu);
+    while (!warm && (d->foreground_routes ? d->bootstrap_pending : d->pending) &&
+           !md_cond_timedwait_until(&d->cv, &d->mu, history_deadline)) {}
+    if (!warm && d->foreground_routes && !d->bootstrap_pending && d->pending) {
         /* Optional hints get a bounded grace after the bootstrap boundaries;
          * their absence must not hold up the session request. */
         uint64_t grace = md_monotonic_ns() + 150000000ULL;
         if (grace > history_deadline) grace = history_deadline;
-        while (d.pending && !md_cond_timedwait_until(&d.cv, &d.mu, grace)) {}
+        while (d->pending && !md_cond_timedwait_until(&d->cv, &d->mu, grace)) {}
     }
-    if (d.pending) MD_LOG_W("relay-list discovery incomplete: %zu relays did not finish", d.pending);
-    pthread_mutex_unlock(&d.mu);
-    /* Close only these scoped discovery REQs, not application subscriptions. */
-    nostr_pool_subscription_free(hints);
-    nostr_pool_subscription_free(base);
-    for (size_t i = 0; i < d.count; ++i)
-        nostr_relay_set_state_callback_full(d.relays[i], NULL, NULL, NULL);
-    pthread_mutex_lock(&d.mu);
-    while (d.observers) pthread_cond_wait(&d.cv, &d.mu);
-    pthread_mutex_unlock(&d.mu);
-    pthread_cond_destroy(&d.cv);
-    pthread_mutex_destroy(&d.mu);
+    if (!warm && d->pending) MD_LOG_W("relay-list discovery incomplete: %zu relays did not finish", d->pending);
+    /* Operational routes are immutable on this bridge. Refreshes update the
+     * cache for future bridges, not an inbox or publish already in use. */
+    MdRelayMetadata local = {
+        d->local.nip65 ? nostr_event_copy(d->local.nip65) : NULL,
+        d->local.dm ? nostr_event_copy(d->local.dm) : NULL,
+    };
+    MdRelayMetadata remote = {
+        d->remote.nip65 ? nostr_event_copy(d->remote.nip65) : NULL,
+        d->remote.dm ? nostr_event_copy(d->remote.dm) : NULL,
+    };
+    pthread_mutex_unlock(&d->mu);
+    if (warm) nostr_simple_pool_start(pool);
+    if (!d->pool) discovery_cleanup(d);
 
     const MdRelayRole purposes[] = {MD_RELAY_DM_IN, MD_RELAY_DM_OUT, MD_RELAY_FETCH, MD_RELAY_STORE};
     const unsigned roles[] = {ROUTE_IN, ROUTE_OUT, ROUTE_FETCH, ROUTE_STORE};
@@ -1814,19 +2006,19 @@ static bool discover_routes(MdNostr *n, const MdRelayPlan *bootstrap, const MdId
         plans[p].deadline_ns = planning_deadline;
         bool outgoing = roles[p] == ROUTE_OUT;
         md_relay_plan_build(&plans[p], purposes[p], bootstrap, outgoing ? peer : NULL,
-                            outgoing ? &d.remote : &d.local);
+                            outgoing ? &remote : &local);
     }
     if ((!n->managed_documents || n->cbs.presence_reply) && !plans[0].count) {
         MD_LOG_W("%s; receiving on configured bootstrap relays",
-            d.local.dm ? "local DM relay list has no usable targets" : "no local DM relay list");
+            local.dm ? "local DM relay list has no usable targets" : "no local DM relay list");
         md_relay_plan_build(&plans[0], MD_RELAY_BOOTSTRAP, bootstrap, NULL, NULL);
     }
     MdRelayUse targets[ROUTE_RELAY_LIMIT];
     size_t selected = md_relay_plan_union(plans, roles, 4, targets);
-    for (size_t i = 0; i < d.count; ++i) {
+    for (size_t i = 0; !d->pool && i < d->count; ++i) {
         size_t j = 0;
-        while (j < selected && strcmp(targets[j].target->url, d.urls[i])) j++;
-        if (j == selected) nostr_simple_pool_remove_relay(n->pool, d.urls[i]);
+        while (j < selected && strcmp(targets[j].target->url, d->urls[i])) j++;
+        if (j == selected) nostr_simple_pool_remove_relay(n->pool, d->urls[i]);
     }
     unsigned admitted = 0;
     for (size_t j = 0; j < selected; ++j)
@@ -1855,8 +2047,8 @@ static bool discover_routes(MdNostr *n, const MdRelayPlan *bootstrap, const MdId
         if (n->routes[i] & ROUTE_OUT) n->routes[i] |= ROUTE_IN;
     for (size_t p = 0; p < 4; ++p) md_relay_plan_clear(&plans[p]);
     md_relay_plan_clear(&discovery);
-    md_relay_metadata_clear(&d.local);
-    md_relay_metadata_clear(&d.remote);
+    md_relay_metadata_clear(&local);
+    md_relay_metadata_clear(&remote);
     return n->managed_documents ? (admitted & ROUTE_FETCH) != 0 :
         (admitted & (ROUTE_IN | ROUTE_OUT)) == (ROUTE_IN | ROUTE_OUT);
 }
@@ -2960,6 +3152,14 @@ void md_nostr_destroy(MdNostr *n) {
 
     /* Stop relay producers before draining consumers. Keep the pool,
      * allowlist and callbacks alive while accepted work still uses them. */
+    if (n->viewer_discovery) {
+        RelayDiscovery *d = n->viewer_discovery;
+        for (size_t i = 0; i < d->count; ++i)
+            nostr_relay_set_auth_signer_full(d->relays[i], NOSTR_RELAY_AUTH_ON_CHALLENGE,
+                                            0, NULL, NULL, NULL, NULL);
+        discovery_cleanup(d);
+        free(d);
+    }
     nostr_pool_subscription_free(n->presence_sub);
     nostr_pool_subscription_free(n->inbox_sub);
     nostr_pool_subscription_free(n->documents_sub);

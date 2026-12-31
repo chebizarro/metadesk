@@ -78,6 +78,10 @@ static void refused(const char *url, const char *reason, void *data) {
     pthread_mutex_unlock(&exchange->mu);
 }
 
+static void request_result(const char *id, bool ok, void *data) {
+    (void)id; (void)ok; (void)data;
+}
+
 int main(int argc, char **argv) {
     if (argc == 5 && !strcmp(argv[1], "events")) {
         char *events[] = {event_json(NOSTR_KIND_DM_RELAY_LIST, SK, argv[2]),
@@ -87,7 +91,8 @@ int main(int argc, char **argv) {
         return 0;
     }
     bool fallback = argc == 7 && !strcmp(argv[6], "fallback");
-    CHECK(argc == 6 || fallback);
+    bool cache = argc == 7 && !strcmp(argv[6], "cache");
+    CHECK(argc == 6 || fallback || cache);
     const char **urls = (const char **)&argv[1];
     const int count = 5;
     MdRelayPlan bootstrap = {0};
@@ -104,6 +109,7 @@ int main(int argc, char **argv) {
     exchange.host = md_nostr_create(&host_cfg, &host_cbs);
     CHECK(exchange.host);
     MdNostrCallbacks cbs = {.on_dm = dm, .dm_userdata = &exchange, .on_dm_relay_unavailable = refused};
+    if (cache) cbs.on_client_request_result = request_result;
     MdNostrConfig cfg = {.sk_hex = SK, .relay_urls = urls, .relay_count = count,
         .bootstrap_plan = &bootstrap, .session_peer = &peer};
     MdNostr *bridge = md_nostr_create(&cfg, &cbs);
