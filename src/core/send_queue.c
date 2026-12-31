@@ -191,7 +191,7 @@ static bool rr_before(uint64_t a, uint64_t b, uint64_t last) {
 }
 
 static bool feature_queue_take(MdSendQueue *q, bool video, MdFeatureFileBucket *files,
-    size_t (*file_room)(void *), void *file_context, uint64_t file_not_before_ns,
+    size_t (*file_room)(void *), void *file_context, uint64_t file_due_ns, bool file_due_only,
     uint64_t now_ns, MdSendPacket *packet, uint64_t *ready_ns) {
     /* A capture block is 20 ms. Do not send an entire stale burst after
      * TCP was stuck; packet indices preserve the resulting discontinuity. */
@@ -213,8 +213,8 @@ static bool feature_queue_take(MdSendQueue *q, bool video, MdFeatureFileBucket *
         while (j < i && slot(q, j)->feature.operation_id != f->operation_id) j++;
         if (j != i) continue;
         if (file_room && md_feature_is_file_data(f)) {
-            if (!video && (scavenger == q->count || rr_before(f->operation_id,
-                slot(q, scavenger)->feature.operation_id, q->last_operation))) scavenger = i;
+            if (scavenger == q->count || rr_before(f->operation_id,
+                slot(q, scavenger)->feature.operation_id, q->last_operation)) scavenger = i;
         } else if (audio(f)) {
             if (sound == q->count && (!video || !q->audio_sent)) sound = i;
         } else if (slot(q, i)->refusal) {
@@ -252,14 +252,19 @@ static bool feature_queue_take(MdSendQueue *q, bool video, MdFeatureFileBucket *
         return true;
     }
     if (scavenger < q->count) {
-        if (now_ns < file_not_before_ns) {
-            *ready_ns = file_not_before_ns;
+        /* Only the non-banked progress floor may preempt video or bypass
+         * the socket backlog heuristic. Audio and control still go first. */
+        bool due = file_due_ns && now_ns >= file_due_ns;
+        if (!due && video) return false;
+        if (!due && file_due_only) {
+            *ready_ns = file_due_ns;
             return false;
         }
-        if (slot(q, scavenger)->len > file_room(file_context)) {
+        if (!due && slot(q, scavenger)->len > file_room(file_context)) {
             /* Socket drain does not signal the producer condition. Wake on
              * new foreground work immediately, or recheck the blocked file. */
             *ready_ns = now_ns + UINT64_C(2000000);
+            if (file_due_ns && file_due_ns < *ready_ns) *ready_ns = file_due_ns;
             return false;
         }
         *packet = remove_at(q, scavenger);
@@ -271,12 +276,12 @@ static bool feature_queue_take(MdSendQueue *q, bool video, MdFeatureFileBucket *
 
 bool md_feature_queue_take(MdSendQueue *q, bool video, MdFeatureFileBucket *files,
     uint64_t now_ns, MdSendPacket *packet, uint64_t *ready_ns) {
-    return feature_queue_take(q, video, files, NULL, NULL, 0, now_ns, packet, ready_ns);
+    return feature_queue_take(q, video, files, NULL, NULL, 0, false, now_ns, packet, ready_ns);
 }
 
 bool md_feature_queue_take_scavenger(MdSendQueue *q, bool video,
-    size_t (*file_room)(void *), void *file_context, uint64_t file_not_before_ns,
+    size_t (*file_room)(void *), void *file_context, uint64_t file_due_ns, bool file_due_only,
     uint64_t now_ns, MdSendPacket *packet, uint64_t *ready_ns) {
-    return feature_queue_take(q, video, NULL, file_room, file_context, file_not_before_ns,
+    return feature_queue_take(q, video, NULL, file_room, file_context, file_due_ns, file_due_only,
                               now_ns, packet, ready_ns);
 }

@@ -1910,6 +1910,10 @@ if host_binding_av_route
     args : ['--audio-av-route'], timeout : 90)
   test('live audio credit over a high RTT route', test_host_binding,
     args : ['--audio-av-route'], env : ['MD_ROUTE_AUDIO_HIGH_RTT=1'], timeout : 45)
+  test('file downloads alongside A/V over shaped routes', test_host_binding,
+    args : ['--audio-av-route'], env : ['MD_ROUTE_DOWNLOAD=1'], timeout : 45)
+  test('file download progress alongside A/V on a narrow route', test_host_binding,
+    args : ['--audio-av-route'], env : ['MD_ROUTE_DOWNLOAD_NARROW=1'], timeout : 45)
 endif
 test('clipboard files real stream loopback', test_host_binding, args : ['--clipboard-files'],
   timeout : 30)

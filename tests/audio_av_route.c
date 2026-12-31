@@ -54,6 +54,8 @@ typedef struct {
     unsigned idr_bytes;           /* zero uses the ordinary 30 KiB keyframe */
     uint64_t outage_every_ns, outage_ns;
     uint64_t duration_ns;
+    double download_min_mib_s;
+    bool download_progress_only;
     bool internet_jitter;         /* 50–500 ms base RTT, varying reverse delay */
     bool large_recovery;
     enum { ROUTE_CLEAN, ROUTE_STALLS, ROUTE_CONGESTED } kind;
@@ -248,6 +250,7 @@ typedef struct {
     atomic_uint fresh_rtt;
     uint32_t target, rate_samples, rtt_min, rtt_max;
     double target_sum, target_sq_sum;
+    MdFeatureFlow download_send; /* protected by the host's client_mu */
     const char *output;
     uint64_t marker_ns[ROUTE_MAX];
     unsigned markers, frames_sent, blocks, idrs, video_received;
@@ -307,6 +310,8 @@ static void route_encode_frame(Route *r, uint64_t stamp, bool request) {
         -1, host_frame_tag(r->ctx->control_epoch, 0), stamp, route_encoded, r));
 }
 
+static void route_download_pump(Route *r);
+
 /* The capture device: a 20 ms block is delivered once filled, stamped with
  * its first sample; video is stamped at capture and enqueued at once. */
 static void *route_source(void *arg) {
@@ -322,6 +327,7 @@ static void *route_source(void *arg) {
             continue;
         }
         pthread_mutex_unlock(&r->mu);
+        if (r->shape->download_min_mib_s) route_download_pump(r);
         if (now >= next_audio) {
             bool marker = block % ROUTE_MARKER_EVERY == 0 && r->markers < ROUTE_MAX;
             HostAudioPcm pcm = {.format = {.rate = HOST_AUDIO_RATE, .channels = 2,
@@ -396,6 +402,26 @@ static void *route_source(void *arg) {
     return NULL;
 }
 
+/* Synthetic source: keep the real writer supplied up to the credit that
+ * actually made the return trip. Disk I/O is covered by the file loopbacks. */
+#define ROUTE_DOWNLOAD_SIZE (1024u * 1024u)
+static void route_download_pump(Route *r) {
+    static const uint8_t body[MD_FEATURE_DATA_MAX] = {0x5a};
+    MdFeatureFlow *flow = &r->download_send;
+    HostCtx *ctx = r->ctx;
+    pthread_mutex_lock(&ctx->client_mu);
+    if (flow->next < flow->cap) {
+        size_t len = flow->cap - flow->next;
+        size_t chunk_limit = host_download_chunk_limit(ctx);
+        if (len > chunk_limit) len = chunk_limit;
+        const MdFeatureFrame data = {.feature = MD_WIRE_FILES_READ, .kind = MD_FEATURE_DATA,
+            .operation_id = 2, .position = flow->next, .body = body, .body_len = len};
+        if (host_enqueue_feature(ctx, &data, ctx->control_epoch, MD_SEND_PROGRESS))
+            flow->next += len;
+    }
+    pthread_mutex_unlock(&ctx->client_mu);
+}
+
 /* The host's own reader path for viewer feature packets (credits, START);
  * it ends when the route closes, before the writer stops, as in the host. */
 static void *route_host_reader(void *arg) {
@@ -404,7 +430,16 @@ static void *route_host_reader(void *arg) {
         MdPacketHeader h;
         uint8_t *payload = NULL;
         if (md_stream_recv(r->host_stream, &h, &payload, 0)) break;
-        if (h.type == MD_PKT_FEATURE) host_handle_feature(r->ctx, &h, payload);
+        if (h.type == MD_PKT_FEATURE) {
+            MdFeatureFrame f;
+            if (r->shape->download_min_mib_s && md_feature_decode(&f, payload, h.payload_len) &&
+                f.feature == MD_WIRE_FILES_READ && f.kind == MD_FEATURE_CREDIT) {
+                pthread_mutex_lock(&r->ctx->client_mu);
+                MD_CHECK(md_feature_credit(&r->download_send, false, f.position, f.value) == MD_FEATURE_OK);
+                pthread_mutex_unlock(&r->ctx->client_mu);
+                route_download_pump(r);
+            } else host_handle_feature(r->ctx, &h, payload);
+        }
         else if (h.type == MD_PKT_PONG) {
             md_stream_handle_pong(r->host_stream, &h);
             MdStreamStats st;
@@ -576,15 +611,12 @@ static uint64_t route_thread_cpu_ns(pthread_t thread) {
 #endif
 }
 
-/* Model a legacy download with one chunk admitted at a time. Replenish
- * after delivery to keep disk/worker timing out of the route experiment. */
-static void route_queue_download(HostCtx *ctx, uint64_t offset) {
-    static const uint8_t body[MD_FEATURE_DATA_MAX] = {0x5a};
-    pthread_mutex_lock(&ctx->client_mu);
-    const MdFeatureFrame frame = {.feature = MD_WIRE_FILES_READ, .kind = MD_FEATURE_DATA,
-        .operation_id = 2, .position = offset, .body = body, .body_len = host_download_chunk_limit(ctx)};
-    MD_CHECK(host_enqueue_feature(ctx, &frame, ctx->control_epoch, MD_SEND_PROGRESS));
-    pthread_mutex_unlock(&ctx->client_mu);
+static void route_send_download_credit(MdStream *peer, uint32_t *seq, MdFeatureFlow *flow) {
+    uint32_t window;
+    if (!md_feature_file_credit(flow, flow->next, ROUTE_DOWNLOAD_SIZE, MD_FEATURE_BYTE_WINDOW, &window)) return;
+    MD_CHECK(route_send(peer, seq, &(MdFeatureFrame){.feature = MD_WIRE_FILES_READ,
+        .kind = MD_FEATURE_CREDIT, .operation_id = 2, .position = flow->next, .value = window}));
+    MD_CHECK(md_feature_credit(flow, false, flow->next, window) == MD_FEATURE_OK);
 }
 
 static unsigned route_run(const RouteShape *shape, const char *output) {
@@ -596,8 +628,9 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     r->output = output;
     route_build_markers(r);
 
-    bool download = getenv("MD_ROUTE_DOWNLOAD") != NULL;
-    uint64_t download_bytes = 0;
+    bool download = shape->download_min_mib_s > 0;
+    MdFeatureFlow download_flow = {0};
+    uint64_t download_start = 0, download_end = 0;
     uint32_t features = MD_FEATURE_AUDIO_LIVE | (download ? MD_FEATURE_FILES_READ : 0);
     const MdCapabilityPolicy policy = {.enabled = features, .audio_source = "fixture:audio"};
     HostServices services;
@@ -628,7 +661,7 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     memset(&ctx, 0, sizeof(ctx));
     ctx.session = &s;
     ctx.services = &services;
-    ctx.audio_credit_window = shape->internet_jitter;
+    ctx.audio_credit_window = shape->internet_jitter || (download && !shape->download_progress_only);
     ctx.quality.bitrate = shape->bytes_per_s ? (uint32_t)shape->bytes_per_s * 8 : MD_ENCODER_DEFAULT_BITRATE;
     atomic_init(&r->fresh_rtt, 0);
     if (getenv("MD_ROUTE_ENCODED")) {
@@ -663,6 +696,10 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     uint32_t incoming_seq = 0;
     unsigned revision = pb ? md_audio_playback_revision(pb) : 0;
     for (uint64_t now = md_monotonic_ns(); pb && now < r->end; now = md_monotonic_ns()) {
+        if (download && opened && !download_start && (!shape->delay_ns || atomic_load(&r->fresh_rtt))) {
+            download_start = now;
+            route_send_download_credit(p.peer, &seq, &download_flow);
+        }
         MdPacketHeader h;
         uint8_t *payload = NULL;
         int rc = md_stream_recv(p.peer, &h, &payload, 5); /* the client's audio cadence */
@@ -681,10 +718,11 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
                 MD_CHECK(!md_stream_send(p.peer, MD_PKT_PONG, seq++, NULL, 0));
             } else if (h.type == MD_PKT_FEATURE && md_feature_decode(&f, payload, h.payload_len) &&
                        f.feature == MD_WIRE_FILES_READ && download) {
-                MD_CHECK(f.kind == MD_FEATURE_DATA && f.position == download_bytes &&
-                         f.body_len && f.body_len <= MD_FEATURE_DATA_MAX && f.body[0] == 0x5a);
-                download_bytes += f.body_len;
-                route_queue_download(&ctx, download_bytes);
+                MD_CHECK(f.kind == MD_FEATURE_DATA && f.body_len &&
+                         f.body_len <= MD_FEATURE_DATA_MAX && f.body[0] == 0x5a);
+                MD_CHECK(md_feature_data(&download_flow, false, f.position, f.body_len));
+                if (download_flow.next == ROUTE_DOWNLOAD_SIZE) download_end = now;
+                route_send_download_credit(p.peer, &seq, &download_flow);
             } else if (h.type == MD_PKT_FEATURE && md_feature_decode(&f, payload, h.payload_len) &&
                        f.feature == MD_WIRE_AUDIO_LIVE) {
                 if (f.kind == MD_FEATURE_STATE) {
@@ -703,7 +741,6 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
                         bool extended = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(json, "audio_credit_window"));
                         MD_CHECK(extended == ctx.audio_credit_window);
                         if (extended) audio_credit = MD_FEATURE_AUDIO_CREDIT_MAX;
-                        if (download) route_queue_download(&ctx, 0);
                         MD_CHECK(route_send(p.peer, &seq, &(MdFeatureFrame){.feature = MD_WIRE_AUDIO_LIVE,
                             .kind = MD_FEATURE_CREDIT, .operation_id = 1, .value = audio_credit}));
                     }
@@ -760,8 +797,13 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     md_encoder_destroy(r->encoder);
     md_bitrate_ctrl_destroy(r->rate);
     if (download) {
-        printf("  download bytes: %llu\n", (unsigned long long)download_bytes);
-        MD_CHECK(download_bytes >= 16 * 1024);
+        uint64_t stop = download_end ? download_end : r->end;
+        double rate = download_start && stop > download_start ?
+            download_flow.next * 1e9 / ((stop - download_start) * 1048576.0) : 0;
+        printf("  download '%s': %.3f MiB/s, %llu bytes (%s)\n", shape->name, rate,
+               (unsigned long long)download_flow.next, download_end ? "complete" : "incomplete");
+        MD_CHECK((download_end || shape->download_progress_only) && rate >= shape->download_min_mib_s);
+        if (shape->download_progress_only) MD_CHECK(!r->starved && r->resets == 1);
     }
     uint64_t writer_cpu_ns = route_thread_cpu_ns(ctx.writer.thread);
     MdStreamStats writer_sample;
@@ -860,7 +902,10 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
         MD_CHECK(!r->starved);
         /* Blocks captured before the host took START or still in flight at
          * the end are not delivered; none are lost in between. */
-        MD_CHECK(r->packets + 5 >= r->blocks);
+        /* Shaped runs also lose the START/ready/credit round trips at
+         * startup and the final one-way flight at the fixed stop time. */
+        unsigned in_flight = download ? (unsigned)(4 * shape->delay_ns / ROUTE_BLOCK_NS) : 0;
+        MD_CHECK(r->packets + 5 + in_flight >= r->blocks);
         return (unsigned)atomic_load(&md_test_failures) - failures_before;
     }
     /* Under stalls and congestion the plan records the distributions and
@@ -934,6 +979,26 @@ static int test_audio_av_route(void) {
         md_perf_init();
         route_run(shape, output);
         md_perf_finish();
+        return md_test_report();
+    }
+    if (getenv("MD_ROUTE_DOWNLOAD_NARROW")) {
+        RouteShape files = starvation;
+        files.name = "md-alwg with download";
+        files.download_min_mib_s = 0.015; /* Over twice the old 6.7 KiB/s cap. */
+        files.download_progress_only = true;
+        route_run(&files, output);
+        return md_test_report();
+    }
+    if (getenv("MD_ROUTE_DOWNLOAD")) {
+        const unsigned delays[] = {0, 25, 75};
+        const double floors[] = {0.75, 0.55, 0.25};
+        const char *names[] = {"loopback", "50 ms RTT", "150 ms RTT"};
+        for (unsigned i = 0; i < 3; ++i) {
+            RouteShape files = {.name = names[i], .delay_ns = delays[i] * ROUTE_MS,
+                .bytes_per_s = 4000000, .buffer = 512 * 1024, .duration_ns = 6000 * ROUTE_MS,
+                .download_min_mib_s = floors[i]};
+            route_run(&files, output);
+        }
         return md_test_report();
     }
     if (getenv("MD_ROUTE_LARGE_IDR")) {
