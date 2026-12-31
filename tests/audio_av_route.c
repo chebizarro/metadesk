@@ -697,6 +697,18 @@ static void route_send_download_credit(MdStream *peer, uint32_t *seq, MdFeatureF
     MD_CHECK(md_feature_credit(flow, false, flow->next, window) == MD_FEATURE_OK);
 }
 
+static const char *route_audio_reset_name(MdAudioResetReason reason) {
+    switch (reason) {
+    case MD_AUDIO_RESET_ANCHOR: return "anchor";
+    case MD_AUDIO_RESET_SOURCE: return "source-reset";
+    case MD_AUDIO_RESET_TIMELINE: return "timeline-jump";
+    case MD_AUDIO_RESET_DEADLINE: return "deadline";
+    case MD_AUDIO_RESET_MISSING: return "missing-block-limit";
+    case MD_AUDIO_RESET_DECODE: return "decoder-error";
+    }
+    return "unknown";
+}
+
 static bool route_invalid;
 
 static int route_report(void) {
@@ -868,6 +880,13 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
                                    capture_gap / 1e6, arrival_gap / 1e6,
                                    !!(stamp_ns & MD_FEATURE_AUDIO_RESET), r->video_received);
                     }
+                    if (trace_audio) {
+                        MdAudioResetReason pending = MD_AUDIO_RESET_ANCHOR;
+                        unsigned observed = md_audio_playback_revision_reason(pb, &pending);
+                        if (observed != revision)
+                            printf("  before audio push at %.1f ms: %s (revision +%u)\n",
+                                   (now - r->start) / 1e6, route_audio_reset_name(pending), observed - revision);
+                    }
                     last_audio_arrival = now;
                     r->last_position = f.position;
                     r->last_stamp = capture;
@@ -883,13 +902,16 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
         }
         free(payload);
         MD_CHECK(md_audio_playback_pump(pb, now));
-        if (revision != md_audio_playback_revision(pb)) {
+        MdAudioResetReason reason = MD_AUDIO_RESET_ANCHOR;
+        unsigned current = md_audio_playback_revision_reason(pb, &reason);
+        if (revision != current) {
             /* clear_video_clock() */
             if (trace_audio)
-                printf("  reanchor at %.1f ms: last audio position %llu, last arrival %.1f ms ago\n",
-                       (now - r->start) / 1e6, (unsigned long long)r->last_position,
+                printf("  reanchor at %.1f ms: %s (revision +%u), last audio position %llu, last arrival %.1f ms ago\n",
+                       (now - r->start) / 1e6, route_audio_reset_name(reason), current - revision,
+                       (unsigned long long)r->last_position,
                        last_audio_arrival ? (now - last_audio_arrival) / 1e6 : 0);
-            revision = md_audio_playback_revision(pb);
+            revision = current;
             ++r->resets;
             r->held_count = 0;
             r->ready_stamp = 0;

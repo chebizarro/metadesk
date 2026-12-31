@@ -19,7 +19,16 @@ typedef enum { MD_AUDIO_VIDEO_SHOW, MD_AUDIO_VIDEO_HOLD, MD_AUDIO_VIDEO_DROP } M
 MdAudioPlayback *md_audio_playback_create(bool device);
 void md_audio_playback_destroy(MdAudioPlayback *);
 void md_audio_playback_volume(MdAudioPlayback *, float volume);
+typedef enum {
+    MD_AUDIO_RESET_ANCHOR,
+    MD_AUDIO_RESET_SOURCE,
+    MD_AUDIO_RESET_TIMELINE,
+    MD_AUDIO_RESET_DEADLINE,
+    MD_AUDIO_RESET_MISSING,
+    MD_AUDIO_RESET_DECODE,
+} MdAudioResetReason;
 unsigned md_audio_playback_revision(const MdAudioPlayback *);
+unsigned md_audio_playback_revision_reason(const MdAudioPlayback *, MdAudioResetReason *);
 bool md_audio_playback_push(MdAudioPlayback *, uint64_t position, uint64_t capture_ns,
     bool reset, const uint8_t *, size_t, uint64_t now_ns);
 /* Decode one due block (or PLC). Returns its host capture time, or zero. */

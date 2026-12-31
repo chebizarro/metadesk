@@ -100,13 +100,18 @@ int main(void) {
     /* New timeline purges the old cursor; a long loss gets at most three PLC blocks. */
     unsigned rev = md_audio_playback_revision(a);
     MD_CHECK(md_audio_playback_push(a, 900, 9000 * MS, true, opus, (size_t)bytes, 9500 * MS));
-    MD_CHECK(md_audio_playback_revision(a) != rev);
+    MdAudioResetReason reason = MD_AUDIO_RESET_ANCHOR;
+    MD_CHECK(md_audio_playback_revision_reason(a, &reason) != rev);
+    MD_CHECK(reason == MD_AUDIO_RESET_SOURCE);
     MD_CHECK(!md_audio_playback_clock(a, 9500 * MS));
     bool plc;
     MD_CHECK(md_audio_playback_pull(a, 9560 * MS, pcm, &plc) == 9000 * MS && !plc);
     for (unsigned i = 1; i <= 3; ++i)
         MD_CHECK(md_audio_playback_pull(a, (9560u + 20u*i) * MS, pcm, &plc) && plc);
+    rev = md_audio_playback_revision(a);
     MD_CHECK(!md_audio_playback_pull(a, 9640 * MS, pcm, &plc));
+    MD_CHECK(md_audio_playback_revision_reason(a, &reason) != rev);
+    MD_CHECK(reason == MD_AUDIO_RESET_MISSING);
     MD_CHECK(!md_audio_playback_clock(a, 9640 * MS));
     MD_CHECK(md_audio_video_schedule(1000 * MS, 800 * MS, 0) == MD_AUDIO_VIDEO_DROP);
     MD_CHECK(md_audio_video_schedule(1000 * MS, 925 * MS, 0) == MD_AUDIO_VIDEO_SHOW);
