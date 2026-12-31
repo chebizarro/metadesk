@@ -46,7 +46,25 @@ static OSStatus set_int(VTCompressionSessionRef session, CFStringRef key, int va
 }
 
 int md_vt_bitrate(MdVideoToolbox *vt, int bitrate) {
-    return set_int(vt->session, kVTCompressionPropertyKey_AverageBitRate, bitrate) ? -1 : 0;
+    if (set_int(vt->session, kVTCompressionPropertyKey_AverageBitRate, bitrate))
+        return -1;
+
+    /* DataRateLimits is optional on some sessions. It takes a byte budget
+     * and a window in seconds, not bits per second. */
+    int bytes = bitrate / 8, seconds = 1;
+    CFNumberRef budget = CFNumberCreate(NULL, kCFNumberIntType, &bytes);
+    CFNumberRef window = CFNumberCreate(NULL, kCFNumberIntType, &seconds);
+    if (budget && window) {
+        const void *values[] = {budget, window};
+        CFArrayRef limits = CFArrayCreate(NULL, values, 2, &kCFTypeArrayCallBacks);
+        if (limits) {
+            VTSessionSetProperty(vt->session, kVTCompressionPropertyKey_DataRateLimits, limits);
+            CFRelease(limits);
+        }
+    }
+    if (budget) CFRelease(budget);
+    if (window) CFRelease(window);
+    return 0;
 }
 
 MdVideoToolbox *md_vt_create(int width, int height, int fps, int bitrate) {

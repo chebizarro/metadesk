@@ -594,7 +594,7 @@ int md_encoder_flush(MdEncoder *enc, MdEncodeCallback cb, void *userdata) {
 /* Open a complete encoder at the new size through the normal cascade, then
  * swap it into enc so the handle the caller holds stays valid. Building the
  * replacement first leaves enc untouched when the new size cannot open. */
-static int encoder_reconfigure(MdEncoder *enc, uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate, bool force) {
+static int encoder_reconfigure(MdEncoder *enc, uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate, bool force, bool rate_only) {
     if (!enc)
         return -1;
     if (!force && enc->config.width == width && enc->config.height == height && enc->config.fps == fps && enc->config.bitrate == bitrate)
@@ -610,7 +610,9 @@ static int encoder_reconfigure(MdEncoder *enc, uint32_t width, uint32_t height, 
         return -1;
 
     fresh->frame_idx = enc->frame_idx;
-    fresh->force_keyframe = true;
+    fresh->force_keyframe = !rate_only || enc->force_keyframe;
+    if (rate_only)
+        MD_LOG_I("rate-only encoder rebuild: %u -> %u", md_encoder_get_bitrate(enc), bitrate);
     MdEncoder old = *enc;
     *enc = *fresh;
     *fresh = old;
@@ -619,14 +621,14 @@ static int encoder_reconfigure(MdEncoder *enc, uint32_t width, uint32_t height, 
 }
 
 int md_encoder_resize(MdEncoder *enc, uint32_t width, uint32_t height) {
-    return enc ? encoder_reconfigure(enc, width, height, enc->config.fps, enc->config.bitrate, false) : -1;
+    return enc ? encoder_reconfigure(enc, width, height, enc->config.fps, enc->config.bitrate, false, false) : -1;
 }
 
 
 int md_encoder_set_quality(MdEncoder *enc,uint32_t w,uint32_t h,uint32_t fps,uint32_t bitrate) {
     if (!enc || !w || !h || (w&1u) || (h&1u) || !fps || fps>240 ||
         bitrate<MD_ENCODER_MIN_BITRATE || bitrate>MD_ENCODER_MAX_BITRATE) return -1;
-    return encoder_reconfigure(enc,w,h,fps,bitrate,true);
+    return encoder_reconfigure(enc,w,h,fps,bitrate,true,false);
 }
 
 
@@ -653,6 +655,8 @@ static uint32_t clamp_bitrate(uint32_t br) {
 int md_encoder_set_bitrate(MdEncoder *enc, uint32_t new_bitrate) {
     if (!enc) return -1;
     uint32_t br = clamp_bitrate(new_bitrate);
+    uint32_t current = md_encoder_get_bitrate(enc);
+    if (br == current) return 0;
 #ifdef __APPLE__
     if (enc->vt) {
         if (md_vt_bitrate(enc->vt, (int)br) < 0) return -1;
@@ -666,12 +670,17 @@ int md_encoder_set_bitrate(MdEncoder *enc, uint32_t new_bitrate) {
         return 0;
     }
     if (!enc->ctx) return -1;
-    if (br == md_encoder_get_bitrate(enc)) return 0;
-    /* FFmpeg sets the VT compression properties at session creation.
-     * Changing AVCodecContext fields alone does not retarget that session. */
-    if (strcmp(enc->ctx->codec->name, "h264_videotoolbox") == 0)
+    /* The bundled FFmpeg wrappers set VT and MF rates at open time.
+     * Ignore small changes relative to the applied rate (including the
+     * audio ceiling toggle). A new session starts with its own sync frame. */
+    if (strcmp(enc->ctx->codec->name, "h264_videotoolbox") == 0 ||
+        strcmp(enc->ctx->codec->name, "h264_mf") == 0) {
+        uint32_t delta = br > current ? br - current : current - br;
+        if (br != MD_ENCODER_MIN_BITRATE && (uint64_t)delta * 100 < (uint64_t)current * 15)
+            return 0;
         return encoder_reconfigure(enc, enc->config.width, enc->config.height,
-                                   enc->config.fps, br, false);
+                                   enc->config.fps, br, false, true);
+    }
 
     /* Runtime reconfiguration, codec-independent. bit_rate is the primary knob
      * every FFmpeg H.264 encoder reads; rc_max_rate + rc_buffer_size pin the

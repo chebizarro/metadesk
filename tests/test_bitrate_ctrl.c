@@ -113,6 +113,17 @@ static void test_decrease_floor(void) {
     md_bitrate_ctrl_destroy(ctrl);
 }
 
+static void test_encoder_floor(void) {
+    MdBitrateCtrl *ctrl = md_bitrate_ctrl_create(&(MdBitrateCtrlConfig){
+        .max_bitrate = 1000000, .min_bitrate = 1, .initial_bitrate = 1});
+    MD_CHECK(md_bitrate_ctrl_get_bitrate(ctrl) == MD_ENCODER_MIN_BITRATE);
+    MD_CHECK(md_bitrate_ctrl_update(ctrl, 500, 1000) == MD_ENCODER_MIN_BITRATE);
+    MD_CHECK(md_bitrate_ctrl_set_max(ctrl, 1) == MD_ENCODER_MIN_BITRATE);
+    md_bitrate_ctrl_reset(ctrl);
+    MD_CHECK(md_bitrate_ctrl_get_bitrate(ctrl) == MD_ENCODER_MIN_BITRATE);
+    md_bitrate_ctrl_destroy(ctrl);
+}
+
 static void test_decrease_ignores_cooldown(void) {
     MdBitrateCtrl *ctrl = make_ctrl();
     /* Two decreases in quick succession (< cooldown) — both should fire */
@@ -149,8 +160,8 @@ static void test_increase_after_threshold(void) {
 
     /* Third sample + past cooldown → increase */
     br = md_bitrate_ctrl_update(ctrl, 20, 3500);
-    /* headroom = 8M - 4M = 4M, step = 4M * 0.1 = 400K */
-    MD_CHECK(br == 4400000);
+    /* The 400K headroom step is raised to the 20% probe quantum. */
+    MD_CHECK(br == 4800000);
     MD_CHECK(md_bitrate_ctrl_get_action(ctrl) == MD_BITRATE_INCREASE);
 
     md_bitrate_ctrl_destroy(ctrl);
@@ -194,18 +205,8 @@ static void test_increase_to_ceiling(void) {
     };
     MdBitrateCtrl *ctrl = md_bitrate_ctrl_create(&cfg);
 
-    /* headroom = 100K, step = 50K → 7.95M */
+    /* Snap to the ceiling rather than walking the last 100K. */
     uint32_t br = md_bitrate_ctrl_update(ctrl, 10, 1000);
-    MD_CHECK(br == 7950000);
-
-    /* Next step → headroom = 50K, step = 25K → 7.975M */
-    br = md_bitrate_ctrl_update(ctrl, 10, 2000);
-    MD_CHECK(br == 7975000);
-
-    /* Keep going until we hit max */
-    for (int i = 0; i < 20; i++) {
-        br = md_bitrate_ctrl_update(ctrl, 10, (uint32_t)(3000 + i * 200));
-    }
     MD_CHECK(br == 8000000);
 
     /* At max, should hold */
@@ -425,11 +426,11 @@ static void test_route_jitter_and_pressure(void) {
 
     MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 50, 0, 34200) == 1400000);
     MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 0, 0, 34400) == 1400000);
-    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 50, 0, 34600) == 1460000);
+    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 50, 0, 34600) == 1680000);
 
     /* Old propagation minima expire, including after a sample gap. */
-    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 500, 45, 60000) == 1460000);
-    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 500, 45, 60200) == 1460000);
+    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 500, 45, 60000) == 1680000);
+    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 500, 45, 60200) == 1680000);
     md_bitrate_ctrl_reset(ctrl);
     /* The local writer drained, but a downstream queue persists. */
     MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 30, 0, 1000) == 2000000);
@@ -456,6 +457,7 @@ int main(void) {
     RUN_TEST(test_decrease_on_high_rtt);
     RUN_TEST(test_decrease_cascading);
     RUN_TEST(test_decrease_floor);
+    RUN_TEST(test_encoder_floor);
     RUN_TEST(test_decrease_ignores_cooldown);
 
     /* Increase */

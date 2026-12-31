@@ -11,7 +11,8 @@
  *   2. If RTT < rtt_low for N consecutive samples → additive increase
  *      headroom = max - current
  *      step = headroom * increase_pct / 100
- *      new_br = current + max(step, 1)
+ *      Probe in steps of at least 20% of current; fold the final
+ *      sub-step into the preceding probe.
  *
  *   3. Otherwise → hold (hysteresis band between low and high)
  *      No change to bitrate.
@@ -98,17 +99,12 @@ MdBitrateCtrl *md_bitrate_ctrl_create(const MdBitrateCtrlConfig *cfg) {
     ctrl->cfg = *cfg;
     apply_defaults(&ctrl->cfg);
 
-    /* Ensure min < max */
-    if (ctrl->cfg.min_bitrate == 0)
-        ctrl->cfg.min_bitrate = MD_BITRATE_CTRL_DEFAULT_MIN_BITRATE;
-    if (ctrl->cfg.max_bitrate == 0)
+    if (!ctrl->cfg.max_bitrate)
         ctrl->cfg.max_bitrate = MD_BITRATE_CTRL_DEFAULT_MAX_BITRATE;
-    if (ctrl->cfg.min_bitrate >= ctrl->cfg.max_bitrate) {
-        MD_LOG_W("min_bitrate (%u) >= max_bitrate (%u); clamping min to %u",
-                 ctrl->cfg.min_bitrate, ctrl->cfg.max_bitrate,
-                 ctrl->cfg.max_bitrate / 2);
-        ctrl->cfg.min_bitrate = ctrl->cfg.max_bitrate / 2;
-    }
+    ctrl->cfg.max_bitrate = clamp(ctrl->cfg.max_bitrate,
+        MD_ENCODER_MIN_BITRATE, MD_ENCODER_MAX_BITRATE);
+    ctrl->cfg.min_bitrate = clamp(ctrl->cfg.min_bitrate,
+        MD_ENCODER_MIN_BITRATE, ctrl->cfg.max_bitrate);
 
     /* Initial bitrate */
     ctrl->current_bitrate = ctrl->cfg.initial_bitrate
@@ -155,11 +151,13 @@ uint32_t md_bitrate_ctrl_update(MdBitrateCtrl *ctrl,
             && br < ctrl->cfg.max_bitrate) {
 
             uint32_t headroom = ctrl->cfg.max_bitrate - br;
-            uint32_t step = headroom * ctrl->cfg.increase_pct / 100;
-            if (step == 0) step = 1;  /* always make progress */
-
-            uint32_t new_br = br + step;
-            new_br = clamp(new_br, ctrl->cfg.min_bitrate, ctrl->cfg.max_bitrate);
+            uint32_t min_step = (br + 4) / 5;
+            uint64_t step = (uint64_t)headroom * ctrl->cfg.increase_pct / 100;
+            if (step < min_step) step = min_step;
+            uint32_t new_br = step < headroom ? br + (uint32_t)step : ctrl->cfg.max_bitrate;
+            /* Don't leave a sub-15% final probe after a full-sized one. */
+            if ((uint64_t)(ctrl->cfg.max_bitrate - new_br) * 100 < (uint64_t)new_br * 15)
+                new_br = ctrl->cfg.max_bitrate;
 
             ctrl->current_bitrate = new_br;
             ctrl->last_change_ms = now_ms;

@@ -24,6 +24,7 @@ static MdEncoder *create_test_encoder(const MdEncoderConfig *config) {
 #define md_encoder_create create_test_encoder
 
 static int g_encoded_count;
+static unsigned g_key_count;
 static int g_decoded_count;
 static uint8_t *g_last_encoded_data;
 static size_t   g_last_encoded_size;
@@ -49,6 +50,7 @@ static void fill_solid(uint8_t *buf, uint32_t w, uint32_t h, uint32_t stride,
 static void on_encode(const MdEncodedPacket *pkt, void *userdata) {
     (void)userdata;
     g_encoded_count++;
+    g_key_count += pkt->is_key;
 
     /* Save last packet for decode test */
     free(g_last_encoded_data);
@@ -551,6 +553,13 @@ static int test_encoder_set_bitrate(void) {
     MD_CHECK(enc != NULL);
     if (!enc) return 1;
 
+    /* Session-bound wrappers keep the applied rate across a 10% toggle. */
+    const char *name = md_encoder_get_name(enc);
+    if (!strcmp(name, "h264_videotoolbox") || !strcmp(name, "h264_mf")) {
+        MD_CHECK(md_encoder_set_bitrate(enc, 7200000) == 0);
+        MD_CHECK(md_encoder_get_bitrate(enc) == 8000000);
+    }
+
     /* Set a new bitrate */
     MD_CHECK(md_encoder_set_bitrate(enc, 4000000) == 0);
     MD_CHECK(md_encoder_get_bitrate(enc) == 4000000);
@@ -623,10 +632,12 @@ static int test_encode_after_bitrate_change(void) {
     MD_CHECK(buf != NULL);
 
     g_encoded_count = 0;
+    g_key_count = 0;
 
+    /* Keep the scene fixed to isolate rate changes from scene-cut IDRs. */
+    fill_solid(buf, TEST_W, TEST_H, stride, 200, 100, 50);
     /* Encode 5 frames at 8 Mbps */
     for (int i = 0; i < 5; i++) {
-        fill_solid(buf, TEST_W, TEST_H, stride, 200, 100, 50);
         MD_CHECK(md_encoder_submit(enc, buf, stride, MD_PIX_FMT_BGRX,
                                  (int64_t)i, on_encode, NULL) == 0);
     }
@@ -638,7 +649,6 @@ static int test_encode_after_bitrate_change(void) {
 
     /* Encode 5 more frames at 2 Mbps */
     for (int i = 5; i < 10; i++) {
-        fill_solid(buf, TEST_W, TEST_H, stride, 50, 200, 100);
         MD_CHECK(md_encoder_submit(enc, buf, stride, MD_PIX_FMT_BGRX,
                                  (int64_t)i, on_encode, NULL) == 0);
     }
@@ -649,14 +659,16 @@ static int test_encode_after_bitrate_change(void) {
 
     /* Encode 5 more frames at 16 Mbps */
     for (int i = 10; i < 15; i++) {
-        fill_solid(buf, TEST_W, TEST_H, stride, 100, 50, 200);
         MD_CHECK(md_encoder_submit(enc, buf, stride, MD_PIX_FMT_BGRX,
                                  (int64_t)i, on_encode, NULL) == 0);
     }
 
     md_encoder_flush(enc, on_encode, NULL);
 
-    /* Should have encoded packets across all three bitrate settings */
+    /* Live software reconfiguration must not create extra keyframes. */
+    const char *name = md_encoder_get_name(enc);
+    if (!strcmp(name, "libx264") || !strcmp(name, "openh264"))
+        MD_CHECK(g_key_count == 1);
     MD_CHECK(g_encoded_count > before);
 
     printf("OK (%d packets from 15 frames, 3 bitrate levels)\n", g_encoded_count);
@@ -896,7 +908,7 @@ static void native_packet(const MdEncodedPacket *pkt, void *arg) {
     MD_CHECK(pkt->tag == UINT64_C(42) + state->packets);
     MD_CHECK(pkt->capture_ns == UINT64_C(100) + state->packets);
     MD_CHECK(pkt->pts == state->packets && pkt->dts == pkt->pts);
-    if (state->packets == 0 || state->packets == 2) MD_CHECK(pkt->is_key);
+    MD_CHECK(pkt->is_key == (state->packets == 0 || state->packets == 2));
     MD_CHECK(pkt->size > 4 && memcmp(pkt->data, "\0\0\0\1", 4) == 0);
     MD_CHECK(md_decoder_submit(state->decoder, pkt->data, pkt->size, pkt->pts) == 0);
     MD_CHECK(md_decoder_poll(state->decoder, native_decoded, state) >= 0);
@@ -933,11 +945,11 @@ static void test_native_vt(void) {
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     for (unsigned i = 0; i < 4; i++) {
         CVPixelBufferRef pb = NULL;
-        if (i == 2) {
+        if (i == 1) {
             MD_CHECK(md_encoder_set_bitrate(enc, 3000000) == 0);
             MD_CHECK(md_encoder_get_bitrate(enc) == 3000000);
-            md_encoder_force_keyframe(enc);
         }
+        if (i == 2) md_encoder_force_keyframe(enc);
         if (i == 3) {
             /* A CPU frame (e.g. the scaler) must use the same session. */
             uint8_t *bgra = malloc((size_t)cfg.width * cfg.height * 4);

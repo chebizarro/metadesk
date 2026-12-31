@@ -147,12 +147,10 @@ int md_encoder_get_size(const MdEncoder *enc, uint32_t *width, uint32_t *height)
 #define MD_ENCODER_MAX_BITRATE    100000000   /* 100 Mbps ceiling */
 
 /*
- * Dynamically adjust the encoder's target bitrate without recreating
- * the codec context. Takes effect on the next submitted frame.
- *
- * For NVENC:        sets bit_rate + rc params via av_opt_set
- * For VideoToolbox: sets bit_rate on the codec context
- * For x264:         triggers encoder reconfiguration via FFmpeg
+ * Dynamically adjust the encoder's target bitrate. Direct VideoToolbox,
+ * OpenH264 and x264 update the live session. The bundled FFmpeg
+ * VideoToolbox and Media Foundation wrappers reopen only on meaningful
+ * changes; smaller requests can leave the applied rate unchanged.
  *
  * new_bitrate: target bitrate in bits/sec. Clamped to
  *              [MD_ENCODER_MIN_BITRATE, MD_ENCODER_MAX_BITRATE].
