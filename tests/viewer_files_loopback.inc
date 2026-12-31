@@ -195,10 +195,16 @@ static void vf_step(ViewerFileLoop *l) {
     host_file_pump(l->host);
     vf_drain(l);
 }
-/* Run until the viewer has settled (or progress reaches stop, if nonzero). */
+/* A whole-file upload grant need not acknowledge an intermediate offset.
+ * For mid-transfer test stops, observe the DATA offset instead. */
+static uint64_t vf_transfer_offset(const ViewerFileLoop *l) {
+    if (l->file.op && l->file.direction == MD_WIRE_FILES_WRITE)
+        return l->file.op->flow[MD_FEATURE_VIEWER].next;
+    return l->file.progress;
+}
 static void vf_run(ViewerFileLoop *l, uint64_t stop) {
     for (int i = 0; i < 64 && md_viewer_file_busy(&l->file) && (!l->pick_open || l->pick_done) &&
-         (!stop || l->file.progress < stop); ++i) vf_step(l);
+         (!stop || vf_transfer_offset(l) < stop); ++i) vf_step(l);
 }
 /* Wait out a cancelled host slot so staging removal has finished. */
 static void vf_settle(ViewerFileLoop *l, HostFileDirection d, const char *handle) {
@@ -717,6 +723,9 @@ static void test_viewer_files_loopback(void) {
     for (int i = 0; i < 2; ++i) vf_step(l);
     MD_CHECK(vf_host_idle(l));
 
+    /* The preceding upload used legacy credit. Exercise multi-frame grants
+     * for the rest of the uploads, including cancellation and revocation. */
+    l->host->file_credit_window = true;
     /* Send file…: the open picker prepares the upload exactly like a drop. */
     vf_reset_bucket(l);
     unsigned before = l->sent, closes = l->closes;
@@ -860,7 +869,7 @@ static void test_viewer_files_loopback(void) {
     vf_drop(l, upload, -1);
     md_viewer_file_send(&l->file, "drop", "cancel.bin", l->grants, l->now);
     vf_run(l, 1);
-    MD_CHECK(l->file.progress > 0 && l->file.progress < VF_BYTES && vf_entries(drop) == 2);
+    MD_CHECK(vf_transfer_offset(l) > 0 && vf_transfer_offset(l) < VF_BYTES && vf_entries(drop) == 2);
     vf_handle(l, handle);
     md_viewer_file_clear(&l->file, "File transfer cancelled", true);
     vf_settle(l, HOST_FILE_WRITE, handle);
@@ -874,7 +883,7 @@ static void test_viewer_files_loopback(void) {
     vf_choose(l, MD_FILE_OK, saved);
     vf_step(l);
     vf_run(l, 1);
-    MD_CHECK(l->file.progress > 0 && l->file.progress < VF_BYTES);
+    MD_CHECK(vf_transfer_offset(l) > 0 && vf_transfer_offset(l) < VF_BYTES);
     vf_handle(l, handle);
     md_viewer_file_clear(&l->file, "File transfer cancelled", true);
     vf_settle(l, HOST_FILE_READ, handle);
@@ -885,7 +894,7 @@ static void test_viewer_files_loopback(void) {
     vf_drop(l, upload, -1);
     md_viewer_file_send(&l->file, "drop", "revoked.bin", l->grants, l->now);
     vf_run(l, 1);
-    MD_CHECK(l->file.progress > 0 && l->file.progress < VF_BYTES);
+    MD_CHECK(vf_transfer_offset(l) > 0 && vf_transfer_offset(l) < VF_BYTES);
     vf_handle(l, handle);
     session.features &= ~MD_FEATURE_FILES_WRITE;
     l->grants = session.features;
@@ -904,7 +913,7 @@ static void test_viewer_files_loopback(void) {
     vf_choose(l, MD_FILE_OK, saved);
     vf_step(l);
     vf_run(l, 1);
-    MD_CHECK(l->file.progress > 0 && l->file.progress < VF_BYTES);
+    MD_CHECK(vf_transfer_offset(l) > 0 && vf_transfer_offset(l) < VF_BYTES);
     vf_handle(l, handle);
     md_viewer_file_clear(&l->file, NULL, false);  /* client_stop_writer */
     pthread_mutex_lock(&host.client_mu);

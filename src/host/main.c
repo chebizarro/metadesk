@@ -177,7 +177,8 @@ typedef struct {
     struct {
         uint64_t id;
         char handle[33];
-        size_t read_request, index;
+        size_t read_request, index, write_pending_len;
+        uint8_t *write_pending;
         bool clipboard;
     } file_ops[MD_FEATURE_ACTIVE_MAX];
 #ifdef MD_HAVE_HOST_AUDIO
@@ -199,6 +200,7 @@ typedef struct {
     HostMcpAcl   *mcp_acl; /* fixed before creating the stream Nostr bridge */
     MdSession    *session;
     bool input_edges;            /* negotiated per session, host thread only */
+    bool file_credit_window;     /* viewer advertised full-window upload support */
     atomic_bool input_release_failed;
     MdHostAccess *access;
     bool attended;
@@ -604,6 +606,7 @@ static void host_file_detach(HostCtx *ctx, uint64_t id, MdWireFeature feature) {
     host_clipboard_detach(ctx, id);
     for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i) {
         if (!id || ctx->file_ops[i].id != id) continue;
+        free(ctx->file_ops[i].write_pending);
         if (ctx->file_ops[i].clipboard) {
             memset(&ctx->file_ops[i], 0, sizeof(ctx->file_ops[i]));
             break;
@@ -794,6 +797,7 @@ static void host_rearm_request(HostCtx *ctx) {
                           strerror(released));
     if (ctx->access) md_host_access_release(ctx->access, ctx->pending_req.request_id);
     ctx->input_edges = false;
+    ctx->file_credit_window = false;
     ctx->approved_caps = ctx->approved_features = 0;
     ctx->grant_source = MD_HOST_GRANT_NONE;
     memset(&ctx->pending_req, 0, sizeof(ctx->pending_req));
@@ -1418,6 +1422,7 @@ static int host_publish_session_accept(HostCtx *ctx, MdAccountBinding *owner) {
     acc.startup_until = ctx->startup_until;
     acc.input_edges = ctx->input_edges = ctx->pending_req.input_edges &&
         (acc.granted & MD_CAP_INPUT);
+    ctx->file_credit_window = ctx->pending_req.file_credit_window;
     acc.clipboard_directions=ctx->session->clipboard_directions;
     acc.quality = ctx->session->quality;
     acc.quality_present = ctx->session->quality_present;
@@ -1999,6 +2004,36 @@ static void host_file_terminal(HostCtx *ctx, MdFeatureOperation *op, MdMcpCode c
     host_finish_feature(ctx, &state, op);
 }
 
+/* The worker accepts one write at a time. Stage credited DATA that arrives
+ * while it is busy; only advance the credit position after worker commit. */
+static bool host_file_stage_data(HostCtx *ctx, size_t slot, const MdFeatureFrame *frame) {
+    size_t len = ctx->file_ops[slot].write_pending_len;
+    if (frame->body_len > MD_FEATURE_BYTE_WINDOW - len) return false;
+    if (!ctx->file_ops[slot].write_pending) {
+        ctx->file_ops[slot].write_pending = malloc(MD_FEATURE_BYTE_WINDOW);
+        if (!ctx->file_ops[slot].write_pending) return false;
+    }
+    memcpy(ctx->file_ops[slot].write_pending + len, frame->body, frame->body_len);
+    ctx->file_ops[slot].write_pending_len += frame->body_len;
+    return true;
+}
+
+static void host_file_upload_credit(HostCtx *ctx, MdFeatureOperation *op, const HostFileResult *r) {
+    MdFeatureFlow *flow = &op->flow[MD_FEATURE_VIEWER];
+    uint32_t limit = ctx->file_credit_window ? MD_FEATURE_BYTE_WINDOW : MD_FEATURE_DATA_MAX;
+    MdFeatureFrame credit = {.feature = op->feature, .kind = MD_FEATURE_CREDIT,
+        .operation_id = op->id, .position = r->next_offset};
+    if (!md_feature_file_credit(flow, r->next_offset, r->size, limit, &credit.value)) return;
+    /* Charge only newly granted bytes; the old outstanding credit was paid for. */
+    size_t added = (size_t)(credit.position + credit.value - flow->cap);
+    MdFeatureFileBucket budget = ctx->writer.files;
+    if (md_feature_file_take(&budget, added, md_monotonic_ns(), NULL) &&
+        host_enqueue_feature(ctx, &credit, ctx->control_epoch, MD_SEND_PROGRESS)) {
+        ctx->writer.files = budget;
+        md_feature_credit(flow, false, credit.position, credit.value);
+    }
+}
+
 #include "clipboard_files_stream.inc"
 
 static void host_file_receive(HostCtx *ctx, const MdFeatureFrame *frame, MdFeatureOperation *op,
@@ -2055,6 +2090,9 @@ static void host_file_receive(HostCtx *ctx, const MdFeatureFrame *frame, MdFeatu
             ctx->file_ops[index].id = op->id;
             memcpy(ctx->file_ops[index].handle, r.handle, sizeof(r.handle));
         }
+    } else if (write && frame->kind == MD_FEATURE_DATA && ctx->file_credit_window) {
+        if (!host_file_stage_data(ctx, index, frame)) host_file_terminal(ctx, op, MD_MCP_IO_ERROR, NULL);
+        return;
     } else if (write && frame->kind == MD_FEATURE_DATA &&
                op->flow[MD_FEATURE_VIEWER].next == op->flow[MD_FEATURE_VIEWER].cap) {
         r = host_files_write(files, &owner, ctx->file_ops[index].handle, frame->position,
@@ -2101,23 +2139,18 @@ static void host_file_pump(HostCtx *ctx) {
                 .operation_id = op->id, .body = (const uint8_t *)body, .body_len = strlen(body)};
             op->opened = host_enqueue_feature(ctx, &state, ctx->control_epoch, MD_SEND_ORDERED);
         } else if (r.state == HOST_FILE_OPEN && write) {
-            MdFeatureFlow *flow = &op->flow[MD_FEATURE_VIEWER];
             if (r.next_offset == r.size) {
                 HostFileResult end = host_files_finish(files, &owner, HOST_FILE_WRITE, handle);
                 if (end.code) host_file_terminal(ctx, op, end.code, &end);
                 host_file_result_clear(&end);
-            } else if (flow->cap == r.next_offset) {
-                uint64_t left = r.size - r.next_offset;
-                uint32_t len = left < MD_FEATURE_DATA_MAX ? (uint32_t)left : MD_FEATURE_DATA_MAX;
-                MdFeatureFrame credit = {.feature = op->feature, .kind = MD_FEATURE_CREDIT,
-                    .operation_id = op->id, .position = r.next_offset, .value = len};
-                /* Reserve the shared bandwidth before granting upload credit.
-                 * A credited peer cannot be spuriously rejected by concurrent downloads. */
-                MdFeatureFileBucket budget = ctx->writer.files;
-                if (md_feature_file_take(&budget, len, md_monotonic_ns(), NULL) &&
-                    host_enqueue_feature(ctx, &credit, ctx->control_epoch, MD_SEND_PROGRESS)) {
-                    ctx->writer.files = budget;
-                    md_feature_credit(flow, false, r.next_offset, len);
+            } else {
+                host_file_upload_credit(ctx, op, &r);
+                if (ctx->file_ops[i].write_pending_len) {
+                    HostFileResult part = host_files_write(files, &owner, handle, r.next_offset,
+                        ctx->file_ops[i].write_pending, ctx->file_ops[i].write_pending_len);
+                    ctx->file_ops[i].write_pending_len = 0;
+                    if (part.code) host_file_terminal(ctx, op, part.code, &part);
+                    host_file_result_clear(&part);
                 }
             }
         } else if (!write && op->opened) {

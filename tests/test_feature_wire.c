@@ -2,6 +2,7 @@
 #include "session.h"
 #include "md_test.h"
 
+#include <stdio.h>
 #include <string.h>
 
 static void envelope_table(void) {
@@ -165,7 +166,75 @@ static void availability_snapshot(void) {
     MD_CHECK(!md_feature_availability_read(wire, sizeof(wire), grants, &mask));
 }
 
+static void file_credit_accounting(void) {
+    MdFeatureFlow flow = {0};
+    const uint64_t size = MD_FEATURE_BYTE_WINDOW + 5;
+    const uint32_t limit = MD_FEATURE_BYTE_WINDOW;
+    uint32_t window = 0;
+    MD_CHECK(md_feature_file_credit(&flow, 0, size, limit, &window) && window == limit);
+    MD_CHECK(md_feature_credit(&flow, false, 0, window) == MD_FEATURE_OK);
+    MD_CHECK(!md_feature_data(&flow, false, 1, 1));
+    MD_CHECK(!md_feature_data(&flow, false, 0, limit + 1));
+    MD_CHECK(md_feature_credit(&flow, false, 0, limit + 1) == MD_FEATURE_INVALID);
+    MD_CHECK(md_feature_data(&flow, false, 0, MD_FEATURE_DATA_MAX));
+    MD_CHECK(!md_feature_file_credit(&flow, flow.next, size, limit, &window));
+    MD_CHECK(md_feature_data(&flow, false, flow.next, MD_FEATURE_DATA_MAX));
+    MD_CHECK(!md_feature_file_credit(&flow, flow.next + 1, size, limit, &window));
+    MD_CHECK(md_feature_file_credit(&flow, flow.next, size, limit, &window));
+    MD_CHECK(window == limit / 2 + 5);
+    MD_CHECK(md_feature_credit(&flow, false, flow.next, window) == MD_FEATURE_OK);
+    MD_CHECK(flow.cap == size && flow.cap - flow.next <= limit);
+    while (flow.cap - flow.next > MD_FEATURE_DATA_MAX)
+        MD_CHECK(md_feature_data(&flow, false, flow.next, MD_FEATURE_DATA_MAX));
+    MD_CHECK(!md_feature_data(&flow, false, flow.next, flow.cap - flow.next + 1));
+    MD_CHECK(md_feature_data(&flow, false, flow.next, flow.cap - flow.next));
+    MD_CHECK(md_feature_file_credit(&flow, flow.next, size, limit, &window) && window == 0);
+    MD_CHECK(md_feature_credit(&flow, false, flow.next, window) == MD_FEATURE_OK);
+    MD_CHECK(!md_feature_file_credit(&flow, flow.next, size, limit, &window));
+}
+
+/* RTT-only link: queued CREDIT and the resulting DATA take one 50 ms
+ * round trip. No bandwidth shaping, disk or render scheduling in this model. */
+static double file_link_rate(uint32_t limit) {
+    const uint64_t size = 4 * 1024 * 1024;
+    MdFeatureFlow sender = {0}, receiver = {0};
+    unsigned elapsed_ms = 0;
+    while (receiver.next < size && elapsed_ms < 20000) {
+        MD_CHECK(md_feature_credit(&sender, false, receiver.consumed,
+            (uint32_t)(receiver.cap - receiver.consumed)) != MD_FEATURE_INVALID);
+        if (!elapsed_ms) {
+            uint32_t window = 0;
+            MD_CHECK(md_feature_file_credit(&receiver, 0, size, limit, &window));
+            MD_CHECK(md_feature_credit(&receiver, false, 0, window) == MD_FEATURE_OK);
+            MD_CHECK(md_feature_credit(&sender, false, 0, window) == MD_FEATURE_OK);
+        }
+        elapsed_ms += 50;
+        while (sender.next < sender.cap) {
+            uint64_t pos = sender.next;
+            size_t len = sender.cap - pos;
+            if (len > MD_FEATURE_DATA_MAX) len = MD_FEATURE_DATA_MAX;
+            if (!md_feature_data(&sender, false, pos, len) ||
+                !md_feature_data(&receiver, false, pos, len)) return 0;
+            uint32_t window;
+            if (md_feature_file_credit(&receiver, receiver.next, size, limit, &window)) {
+                MD_CHECK(window <= limit);
+                MD_CHECK(md_feature_credit(&receiver, false, receiver.next, window) == MD_FEATURE_OK);
+            }
+        }
+    }
+    return receiver.next == size ? size * 1000.0 / (1024 * elapsed_ms) : 0;
+}
+
+static void file_credit_throughput(void) {
+    double before = file_link_rate(MD_FEATURE_DATA_MAX);
+    double after = file_link_rate(MD_FEATURE_BYTE_WINDOW);
+    printf("File credit at 50 ms RTT: %.0f -> %.0f KiB/s (RTT-only simulation)\n", before, after);
+    MD_CHECK(before == 320 && after >= 3 * before);
+}
+
 int main(void) {
+    file_credit_accounting();
+    file_credit_throughput();
     availability_snapshot();
     envelope_table();
     clipboard_stays_within_feature_envelope();

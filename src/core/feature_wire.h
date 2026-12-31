@@ -69,6 +69,10 @@ typedef struct { uint64_t next, consumed, cap; } MdFeatureFlow;
 typedef enum { MD_FEATURE_INVALID = -1, MD_FEATURE_IGNORED, MD_FEATURE_OK } MdFeatureResult;
 MdFeatureResult md_feature_credit(MdFeatureFlow *flow, bool audio, uint64_t consumed, uint32_t window);
 bool md_feature_data(MdFeatureFlow *flow, bool audio, uint64_t position, size_t len);
+/* Plan a cumulative file grant (or final download acknowledgement), without
+ * changing flow until the frame is queued. consumed is committed file bytes. */
+bool md_feature_file_credit(const MdFeatureFlow *flow, uint64_t consumed, uint64_t size,
+    uint32_t limit, uint32_t *window);
 
 typedef struct {
     uint64_t id;
