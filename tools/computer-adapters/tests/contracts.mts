@@ -12,10 +12,10 @@ for (const c of cases) {
         assert.ok(index < c.replies.length, c.name);
         return replies[c.replies[index]];
     };
-    const settings = "approve" in c ? {approve: (request: unknown) => {
+    const settings = {...("transport" in c ? {transport: c.transport} : {}), ...("approve" in c ? {approve: (request: unknown) => {
         advice.push(request);
         return c.approve;
-    }} : {};
+    }} : {})};
     const shot = {screenshot_id: "seen", width: 800, height: 600};
     const run = async () => {
         switch (c.vendor) {
@@ -26,7 +26,8 @@ for (const c of cases) {
         }
     };
     if ("error" in c)
-        await assert.rejects(run, (e: unknown) => e instanceof AdapterError && e.message === c.error, c.name);
+        await assert.rejects(run, (e: unknown) => e instanceof AdapterError && e.message === c.error &&
+            e.code === c.code && e.injection === c.injection, c.name);
     else {
         const [output, observed] = await run();
         assert.deepEqual(output, c.output, c.name);

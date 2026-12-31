@@ -27,6 +27,8 @@ def check(case, replies):
         return case["approve"]
 
     options = {"approve": approve} if "approve" in case else {}
+    if "transport" in case:
+        options["transport"] = case["transport"]
     adapter = {"anthropic": anthropic, "openai": openai, "gemini": gemini}[case["vendor"]]
     if adapter is gemini:
         options["current_url"] = lambda: "https://example.org/form"
@@ -38,6 +40,7 @@ def check(case, replies):
         assert (observed.screenshot_id if observed else None) == case["observation"], case["name"]
     except AdapterError as exc:
         assert case.get("error") == str(exc), (case["name"], str(exc))
+        assert exc.code == case.get("code") and exc.injection == case.get("injection"), case["name"]
     assert requests == case["requests"], (case["name"], requests)
     assert len(advice) == case.get("prompts", 0), case["name"]
 

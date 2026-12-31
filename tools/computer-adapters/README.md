@@ -65,11 +65,14 @@ screenshot via MCP, parse it with `parse_result(..., expect_image=True)` or
   scrolling, clearing a browser field, missing coordinates for positioned
   actions, modified drags/scrolls, and OpenAI back/forward mouse buttons.
   No substitute keyboard or pointer action is executed for those requests.
-- Item 2's response layout is provisional. Only `result.py` and `result.ts`
-  decode it. They expect inline PNG plus metadata as MCP `structuredContent`
-  or JSON in the first `text` block. They do not fetch resource links.
-  Client-side code must not translate `effect: "unverified"` to proof of
-  the user's desired outcome.
+- The result decoders read metadata JSON from `content[0]` and the optional
+  inline PNG from `content[1]`. Only `coordinate_reference:true` images can
+  replace the grounded frame. Neither decoder fetches resource links.
+- `hold_key` and `left_mouse_down` are host-stdio-only. Set
+  `transport="http"` / `transport: "http"` for Anthropic when using HTTP
+  (including stdio through the NIP-98 proxy). Double/triple click and cursor
+  position require their host follow-up. An unsupported server action is
+  refused, not emulated.
 
 ## Offline contract tests
 

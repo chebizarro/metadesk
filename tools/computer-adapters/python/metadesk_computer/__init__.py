@@ -233,7 +233,8 @@ def _capture(call, commands, shot, final_image, max_long_edge):
             cmd["screenshot_after"] = image
         if image:
             cmd.update(max_long_edge=max_long_edge, image_delivery="inline")
-        meta, new_shot, data = parse_result(call("metadesk_computer", cmd), expect_image=image)
+        meta, new_shot, data = parse_result(call("metadesk_computer", cmd), expect_image=image,
+                                            coordinate_reference=cmd["action"] != "zoom")
         if new_shot and cmd["action"] != "zoom":
             shot = new_shot
     return meta, shot, data
@@ -244,9 +245,11 @@ def _approve(callback, request):
         raise AdapterError("Human confirmation is required")
 
 
-def anthropic(call, blocks, observation=None, *, approve=None, max_long_edge=1280):
+def anthropic(call, blocks, observation=None, *, approve=None, max_long_edge=1280, transport="stdio"):
     """Return (tool_result blocks, observation). Stops at the first failure."""
     edge = _int(max_long_edge, 320, 1568)
+    if transport not in ("stdio", "http"):
+        raise AdapterError("Unknown MCP transport")
     results, failed = [], False
     grounded = observation
     for i, block in enumerate(blocks):
@@ -265,6 +268,8 @@ def anthropic(call, blocks, observation=None, *, approve=None, max_long_edge=128
                 action = args.pop("action", None)
             else:
                 raise AdapterError("Not an Anthropic computer tool")
+            if transport == "http" and action in ("hold_key", "left_mouse_down"):
+                raise AdapterError("Action requires host stdio")
             commands = _anthropic(_string(action), args, grounded, ga)
             if any("screenshot_id" in cmd for cmd in commands) and observation is not grounded:
                 raise AdapterError("Screenshot precedes a grounded action in the same batch")

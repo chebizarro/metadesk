@@ -4,11 +4,10 @@ These integrations connect the harness directly to the `metadesk_computer`
 MCP tool. They do not enable the harness vendor's native computer-use tool;
 for raw vendor SDKs see the [adapter libraries](../tools/computer-adapters/README.md).
 
-> **Pre-release:** `--mcp-computer` is the Item 2 opt-in placeholder throughout
-> these examples and the [bundle manifest](../packaging/mcpb/manifest.json).
-> Replace it with the shipped flag if it changes. Local setup also depends on
-> the Item 3 `--local` profile. The configuration below has not been qualified
-> against a live desktop for this release.
+> The computer tool is opt-in with `--mcp-computer`. The standalone stdio
+> command is `metadesk-host --mcp --mcp-computer`; add `--local` only
+> with a build that includes the local consent and stop profile (Item 3).
+> These snippets have not been qualified against a live desktop.
 
 Use a host build with capture and input, preferably on a dedicated test
 desktop. Make sure OS screen capture and input permissions are granted and
@@ -17,15 +16,14 @@ enabled. Screenshots sent to the harness may also be sent to its model provider.
 
 ## Local desktop
 
-The harness launches `metadesk-host --mcp --local --mcp-computer` over stdio
-on the desktop it will control. This profile is not for HTTP and does not use
-NIP-98. Arm only the intended display. For the CLI snippets below, use a POSIX
+The harness launches `metadesk-host --mcp --mcp-computer` over stdio
+on the desktop it will control. Stdio does not use
+NIP-98. Arm only the intended display before using input. For the CLI snippets below, use a POSIX
 shell with `metadesk-host` on PATH:
 
 ```sh
 MD_HOST="$(command -v metadesk-host)"  # or set an absolute path
-MD_COMPUTER_FLAG=--mcp-computer       # ITEM 2 PLACEHOLDER
-set -- "$MD_HOST" --mcp --local "$MD_COMPUTER_FLAG"
+set -- "$MD_HOST" --mcp --mcp-computer
 MD_SERVER_NAME=metadesk-local
 ```
 
@@ -41,12 +39,11 @@ reaches this MCP endpoint without a redirect. NIP-98 signs requests, not the
 screen data itself; do not expose screenshots over plaintext public HTTP.
 
 ```sh
-MD_COMPUTER_FLAG=--mcp-computer       # ITEM 2 PLACEHOLDER
 MCP_URL=https://desktop.example.org/mcp
 RELAY=wss://relay.example.org
 metadesk-host --mcp-http 7710 --mcp-http-bind 127.0.0.1 \
   --mcp-public-url "$MCP_URL" --mcp-allow-host-list --relay "$RELAY" \
-  "$MD_COMPUTER_FLAG"
+  --mcp-computer
 ```
 
 On the **harness** machine, use the same exact URL. This example uses the saved
@@ -105,7 +102,7 @@ backslashes.
   "mcpServers": {
     "metadesk-local": {
       "command": "/absolute/path/to/metadesk-host",
-      "args": ["--mcp", "--local", "--mcp-computer"]
+      "args": ["--mcp", "--mcp-computer"]
     },
     "metadesk-remote": {
       "command": "/absolute/path/to/metadesk-host",
@@ -128,7 +125,7 @@ Use **MCP: Open User Configuration** or merge **one** entry into
     "metadesk-local": {
       "type": "stdio",
       "command": "/absolute/path/to/metadesk-host",
-      "args": ["--mcp", "--local", "--mcp-computer"]
+      "args": ["--mcp", "--mcp-computer"]
     },
     "metadesk-remote": {
       "type": "stdio",
@@ -151,3 +148,16 @@ client drops or resizes images. Inline image delivery is the only adapter
 mode in this phase. An image-dropping client is not qualified for pixel
 control; use accessibility tools where available rather than sending images
 as base64 text or writing them to an unprotected file.
+
+The first result block is text containing JSON metadata. Only an inline PNG
+with `coordinate_reference:true` can ground the next pointer action. A zoom
+image is for inspection, and `effect:"unverified"` is not proof that the task
+succeeded. Stop on `isError:true`; do not automatically replay input.
+
+`hold_key` and `left_mouse_down` require host stdio (not the HTTP proxy).
+Double-click, triple-click and cursor position depend on the host follow-up;
+hybrid `observe` and `target_id` depend on Item 4. Check your host version and
+do not substitute another action when it returns `unavailable`.
+
+See the [desktop replay eval](testing/computer-use.md) for the isolated
+qualification procedure.
