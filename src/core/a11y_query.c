@@ -102,17 +102,37 @@ const MdA11yNode *md_a11y_find_focused(const MdA11yNode *root,
     return focused(root, NULL, window);
 }
 
+bool md_a11y_visit(const MdA11yNode *root,
+                   bool (*visit)(const MdA11yNode *, void *), void *data)
+{
+    if (!root) return true;
+    if (!visit(root, data)) return false;
+    for (int i = 0; root->children && i < root->child_count; i++)
+        if (!md_a11y_visit(root->children[i], visit, data)) return false;
+    return true;
+}
+
+typedef struct {
+    const char *role, *label, *state;
+    const MdA11yNode **out;
+    int count, limit;
+} FindQuery;
+
+static bool collect_match(const MdA11yNode *node, void *data)
+{
+    FindQuery *q = data;
+    if (md_a11y_matches(node, q->role, q->label, q->state)) q->out[q->count++] = node;
+    return q->count < q->limit;
+}
+
 int md_a11y_find(const MdA11yNode *root, const char *role,
                  const char *label_contains, const char *state,
                  const MdA11yNode **out, int limit)
 {
-    if (!root || limit <= 0) return 0;
-    int count = 0;
-    if (md_a11y_matches(root, role, label_contains, state)) out[count++] = root;
-    for (int i = 0; root->children && i < root->child_count && count < limit; i++)
-        count += md_a11y_find(root->children[i], role, label_contains, state,
-                              out + count, limit - count);
-    return count;
+    if (limit <= 0) return 0;
+    FindQuery query = {role, label_contains, state, out, 0, limit};
+    md_a11y_visit(root, collect_match, &query);
+    return query.count;
 }
 
 static void visit_windows(const MdA11yNode *root, bool in_window,
