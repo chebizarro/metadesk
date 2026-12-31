@@ -35,6 +35,7 @@
 #include <limits.h>
 #include <stdarg.h>
 #include <pthread.h>
+#include <time.h>
 #include "log.h"
 #define MD_LOG_TAG "a11y_axui"
 
@@ -57,6 +58,12 @@
 /* Bound each AX IPC used to register observers, so a launching or hung app
  * costs about a second instead of the default six per notification. */
 #define MD_AX_REGISTER_TIMEOUT_S 1.0f
+
+/* Stop issuing walk IPC after the deadline. An IPC already in flight can
+ * extend it by up to one messaging timeout. */
+#define MD_AX_WALK_TIMEOUT_S 0.5f
+#define MD_AX_WALK_MAX_NODES 4096
+#define MD_AX_WALK_MAX_NS (2 * NSEC_PER_SEC)
 
 /* Older SDKs do not expose the generic AXCreated name, but AX accepts
  * notification names as CFStrings. We still also register AXWindowCreated below
@@ -228,11 +235,14 @@ const char *md_a11y_axui_native_role_at(size_t index) {
 /* Batch-fetch multiple AX attributes in one IPC round-trip.
  * Returns a CFArrayRef of attribute values (caller must CFRelease).
  * Missing/errored attributes appear as kCFNull in the array. */
-static CFArrayRef ax_copy_multi(AXUIElementRef elem, CFArrayRef attrs) {
+static CFArrayRef ax_copy_multi(AXUIElementRef elem, CFArrayRef attrs, AXError *error) {
     CFArrayRef values = NULL;
-    AXError err = AXUIElementCopyMultipleAttributeValues(elem, attrs,
+    *error = AXUIElementCopyMultipleAttributeValues(elem, attrs,
                       0 /* options */, &values);
-    if (err != kAXErrorSuccess) return NULL;
+    if (*error != kAXErrorSuccess) {
+        if (values) CFRelease(values);
+        return NULL;
+    }
     return values;
 }
 
@@ -373,7 +383,25 @@ typedef struct {
     int max_depth;                    /* deepest depth included */
     int max_children;                 /* children read per node */
     CFMutableDictionaryRef registry;  /* full walks record id → element */
+    unsigned nodes_left;
+    uint64_t deadline;
+    bool truncated;
 } WalkLimits;
+
+static uint64_t walk_now(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+static WalkLimits walk_limits(int depth, int children, CFMutableDictionaryRef registry) {
+    return (WalkLimits){ depth, children, registry, MD_AX_WALK_MAX_NODES,
+                         walk_now() + MD_AX_WALK_MAX_NS, false };
+}
+
+static bool walk_exhausted(WalkLimits *lim) {
+    if (lim->nodes_left && walk_now() < lim->deadline) return false;
+    lim->truncated = true;
+    return true;
+}
 
 static void registry_record(CFMutableDictionaryRef registry, const char *id, AXUIElementRef elem) {
     if (!registry || !id) return;
@@ -384,9 +412,12 @@ static void registry_record(CFMutableDictionaryRef registry, const char *id, AXU
 }
 
 static MdA11yNode *walk_element(AXUIState *st, AXUIElementRef elem, int depth,
-                                const WalkLimits *lim) {
-    if (!elem || depth > lim->max_depth)
+                                WalkLimits *lim) {
+    if (!elem || depth > lim->max_depth || walk_exhausted(lim))
         return NULL;
+    --lim->nodes_left;
+    /* Application timeouts do not replace the timeout on other elements. */
+    AXUIElementSetMessagingTimeout(elem, MD_AX_WALK_TIMEOUT_S);
 
     MdA11yNode *node = calloc(1, sizeof(MdA11yNode));
     if (!node) return NULL;
@@ -415,7 +446,8 @@ static MdA11yNode *walk_element(AXUIState *st, AXUIElementRef elem, int depth,
     CFArrayRef attr_names = CFArrayCreate(NULL, (const void **)attr_keys,
                                          AX_ATTR_COUNT,
                                          &kCFTypeArrayCallBacks);
-    CFArrayRef vals = ax_copy_multi(elem, attr_names);
+    AXError scalar_error;
+    CFArrayRef vals = ax_copy_multi(elem, attr_names, &scalar_error);
     CFRelease(attr_names);
     if (vals && CFArrayGetCount(vals) < AX_ATTR_COUNT) {
         CFRelease(vals);
@@ -507,22 +539,29 @@ static MdA11yNode *walk_element(AXUIState *st, AXUIElementRef elem, int depth,
     if (vals) CFRelease(vals);
 
     /* Children, only where they will be included */
-    if (depth >= lim->max_depth) return node;
+    if (scalar_error == kAXErrorCannotComplete) {
+        lim->truncated = true;
+        return node;
+    }
+    if (depth >= lim->max_depth || walk_exhausted(lim)) return node;
     CFTypeRef childrenRef = NULL;
     AXError err = AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute,
                                                  &childrenRef);
+    if (err == kAXErrorCannotComplete) lim->truncated = true;
     if (err == kAXErrorSuccess && childrenRef &&
         CFGetTypeID(childrenRef) == CFArrayGetTypeID()) {
         CFArrayRef children = (CFArrayRef)childrenRef;
         CFIndex count = CFArrayGetCount(children);
-        if (count > lim->max_children)
+        if (count > lim->max_children) {
+            lim->truncated = true;
             count = lim->max_children;
+        }
 
         if (count > 0) {
             node->children = calloc((size_t)count, sizeof(MdA11yNode *));
             if (node->children) {
                 int actual = 0;
-                for (CFIndex i = 0; i < count; i++) {
+                for (CFIndex i = 0; i < count && !walk_exhausted(lim); i++) {
                     AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(children, i);
                     MdA11yNode *child_node = walk_element(st, child, depth + 1, lim);
                     if (child_node)
@@ -612,8 +651,11 @@ static AXUIElementRef axui_search_app(pid_t pid, const char *id, unsigned long h
     CFArrayAppendValue(queue, app);
     CFRelease(app);
     AXUIElementRef found = NULL;
-    for (CFIndex head = 0; head < CFArrayGetCount(queue) && head < MD_AX_SEARCH_BUDGET; head++) {
+    uint64_t deadline = walk_now() + MD_AX_WALK_MAX_NS;
+    for (CFIndex head = 0; head < CFArrayGetCount(queue) && head < MD_AX_SEARCH_BUDGET &&
+         walk_now() < deadline; head++) {
         AXUIElementRef elem = (AXUIElementRef)CFArrayGetValueAtIndex(queue, head);
+        AXUIElementSetMessagingTimeout(elem, MD_AX_WALK_TIMEOUT_S);
         if ((unsigned long)CFHash(elem) == hash && axui_id_matches(elem, id)) {
             found = (AXUIElementRef)CFRetain(elem);
             break;
@@ -667,9 +709,10 @@ static MdA11yNode *axui_resolve(MdA11yCtx *ctx, const char *id, int depth) {
     @autoreleasepool {
         AXUIElementRef elem = axui_copy_element(st, id);
         if (!elem) return NULL;
-        WalkLimits lim = { depth < 0 || depth > MD_AX_MAX_DEPTH ? MD_AX_MAX_DEPTH : depth,
-                           MD_AX_RESOLVE_MAX_CHILDREN, NULL };
+        WalkLimits lim = walk_limits(depth < 0 || depth > MD_AX_MAX_DEPTH ? MD_AX_MAX_DEPTH : depth,
+                                     MD_AX_RESOLVE_MAX_CHILDREN, NULL);
         MdA11yNode *node = walk_element(st, elem, 0, &lim);
+        if (node) node->truncated = lim.truncated;
         CFRelease(elem);
         return node;
     }
@@ -678,10 +721,12 @@ static MdA11yNode *axui_resolve(MdA11yCtx *ctx, const char *id, int depth) {
 static AXUIElementRef axui_copy_focused_element(void) {
     AXUIElementRef desktop = AXUIElementCreateSystemWide();
     if (!desktop) return NULL;
+    AXUIElementSetMessagingTimeout(desktop, MD_AX_WALK_TIMEOUT_S);
     AXUIElementRef focused = axui_copy_element_attr(desktop, kAXFocusedUIElementAttribute);
     if (!focused) {
         AXUIElementRef app = axui_copy_element_attr(desktop, kAXFocusedApplicationAttribute);
         if (app) {
+            AXUIElementSetMessagingTimeout(app, MD_AX_WALK_TIMEOUT_S);
             focused = axui_copy_element_attr(app, kAXFocusedUIElementAttribute);
             CFRelease(app);
         }
@@ -696,8 +741,9 @@ static MdA11yNode *axui_focused(MdA11yCtx *ctx) {
     @autoreleasepool {
         AXUIElementRef focused = axui_copy_focused_element();
         if (!focused) return NULL;
-        WalkLimits lim = { 1, MD_AX_RESOLVE_MAX_CHILDREN, NULL };
+        WalkLimits lim = walk_limits(1, MD_AX_RESOLVE_MAX_CHILDREN, NULL);
         MdA11yNode *node = walk_element(st, focused, 0, &lim);
+        if (node) node->truncated = lim.truncated;
         CFRelease(focused);
         return node;
     }
@@ -1648,9 +1694,7 @@ static void *axui_event_loop_thread(void *data) {
 /* ── Vtable implementation ───────────────────────────────────── */
 
 static int axui_init(MdA11yCtx *ctx) {
-    /* Fail fast when accessibility permission is missing: without trust,
-     * every AX IPC call blocks for its ~6 s timeout, so a walk of the
-     * desktop would grind for minutes instead of failing. */
+    /* Fail fast without accessibility trust instead of waiting on AX IPC. */
     if (!md_macos_accessibility_allowed()) {
         MD_LOG_E("accessibility permission not granted — list this executable in %s",
                  md_macos_accessibility_pane());
@@ -1686,7 +1730,8 @@ static int axui_get_tree_unlocked(MdA11yCtx *ctx, MdA11yNode **out_root,
 
     CFMutableDictionaryRef registry = CFDictionaryCreateMutable(NULL, 0,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    WalkLimits lim = { max_depth, MD_AX_MAX_CHILDREN, registry };
+    WalkLimits lim = walk_limits(max_depth, MD_AX_MAX_CHILDREN, registry);
+    --lim.nodes_left; /* synthetic desktop root */
 
     @autoreleasepool {
         NSWorkspace *ws = NSWorkspace.sharedWorkspace;
@@ -1704,14 +1749,16 @@ static int axui_get_tree_unlocked(MdA11yCtx *ctx, MdA11yNode **out_root,
         }
 
         int app_count = max_depth ? (int)guiApps.count : 0;
-        if (app_count > MD_AX_MAX_CHILDREN)
+        if (app_count > MD_AX_MAX_CHILDREN) {
+            lim.truncated = true;
             app_count = MD_AX_MAX_CHILDREN;
+        }
 
         if (app_count > 0) {
             root->children = calloc((size_t)app_count, sizeof(MdA11yNode *));
             if (root->children) {
                 int actual = 0;
-                for (int i = 0; i < app_count; i++) {
+                for (int i = 0; i < app_count && !walk_exhausted(&lim); i++) {
                     NSRunningApplication *nsApp = guiApps[(NSUInteger)i];
                     pid_t pid = nsApp.processIdentifier;
 
@@ -1749,6 +1796,7 @@ static int axui_get_tree_unlocked(MdA11yCtx *ctx, MdA11yNode **out_root,
         CFRelease(registry);
     }
 
+    root->truncated = lim.truncated;
     *out_root = root;
     return 0;
 }

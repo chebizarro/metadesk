@@ -266,6 +266,7 @@ int md_mcp_register_resources(MdMcpServer *server, MdMcpResourceCtx *res_ctx)
         .mime_type = res_ctx->tree_format == MD_TREE_FORMAT_COMPACT
                          ? "text/plain" : "application/json",
         .read_handler = read_ui_tree,
+        .concurrent = true,
         .userdata = res_ctx,
     };
     if (md_mcp_server_register_resource(server, &ui_tree) != 0)

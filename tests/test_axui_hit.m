@@ -186,7 +186,12 @@ static AXError fake_set(AXUIElementRef elem, CFStringRef attr, CFTypeRef value) 
     }
     return kAXErrorAttributeUnsupported;
 }
-static AXError fake_timeout(AXUIElementRef elem, float seconds) { (void)elem; (void)seconds; return kAXErrorSuccess; }
+static float last_timeout;
+static AXError fake_timeout(AXUIElementRef elem, float seconds) {
+    (void)elem;
+    last_timeout = seconds;
+    return kAXErrorSuccess;
+}
 
 /* Observers: one CFString per pid; creation fails for pids in observer_refuse. */
 static pid_t observer_refuse = -100;
@@ -611,6 +616,24 @@ static void test_tracker_to_event_thread(void) {
     puts("  PASS: app launches reach the event thread as one change hint");
 }
 
+static void test_walk_budgets(void) {
+    CFStringRef app = el("app");
+    WalkLimits lim = walk_limits(MD_AX_MAX_DEPTH, MD_AX_MAX_CHILDREN, NULL);
+    lim.nodes_left = 2;
+    MdA11yNode *root = walk_element(&state, (AXUIElementRef)app, 0, &lim);
+    MD_CHECK(root && root->child_count == 1 && root->children[0]->child_count == 0);
+    MD_CHECK(lim.truncated && lim.nodes_left == 0);
+    MD_CHECK(last_timeout == MD_AX_WALK_TIMEOUT_S);
+    md_a11y_node_free(root);
+
+    lim = walk_limits(MD_AX_MAX_DEPTH, MD_AX_MAX_CHILDREN, NULL);
+    lim.deadline = walk_now();
+    root = walk_element(&state, (AXUIElementRef)app, 0, &lim);
+    MD_CHECK(!root && lim.truncated && lim.nodes_left == MD_AX_WALK_MAX_NODES);
+    md_a11y_node_free(root);
+    CFRelease(app);
+}
+
 int main(void) {
     @autoreleasepool {
         state.connected = 1;
@@ -625,6 +648,7 @@ int main(void) {
         test_focus();
         test_refusals();
         test_registry_lookup();
+        test_walk_budgets();
         test_permission_pane();
         test_reconcile();
         test_tracker_to_event_thread();

@@ -38,6 +38,7 @@ typedef struct MdA11yNode {
     int       x, y, w, h;  /* bounding box (screen coordinates)          */
     struct MdA11yNode **children;
     int       child_count;
+    bool      truncated;  /* walk root: backend limits omitted descendants */
 } MdA11yNode;
 
 /* ── Tree delta ──────────────────────────────────────────────── */

@@ -147,14 +147,27 @@ static void extract_states(AtspiStateSet *state_set, MdA11yNode *node) {
 }
 
 static MdA11yNode *walk_accessible(AtspiState *st, AtspiAccessible *acc,
-                                   int depth) {
+                                   int depth, bool skip_defunct) {
     if (!acc || depth > MD_ATSPI_MAX_DEPTH)
         return NULL;
 
-    GError *error = NULL;
-
+    AtspiStateSet *state_set = atspi_accessible_get_state_set(acc);
+    if (skip_defunct && state_set &&
+        atspi_state_set_contains(state_set, ATSPI_STATE_DEFUNCT)) {
+        g_object_unref(state_set);
+        return NULL;
+    }
     MdA11yNode *node = calloc(1, sizeof(MdA11yNode));
-    if (!node) return NULL;
+    if (!node) {
+        if (state_set) g_object_unref(state_set);
+        return NULL;
+    }
+    if (state_set) {
+        extract_states(state_set, node);
+        g_object_unref(state_set);
+    }
+
+    GError *error = NULL;
 
     node->id = atspi_element_id(acc);
 
@@ -174,13 +187,6 @@ static MdA11yNode *walk_accessible(AtspiState *st, AtspiAccessible *acc,
         node->label = strdup(name);
     if (name) g_free(name);
     if (error) { g_error_free(error); error = NULL; }
-
-    /* States */
-    AtspiStateSet *state_set = atspi_accessible_get_state_set(acc);
-    if (state_set) {
-        extract_states(state_set, node);
-        g_object_unref(state_set);
-    }
 
     /* Bounds (component interface) */
     AtspiComponent *comp = atspi_accessible_get_component_iface(acc);
@@ -215,19 +221,9 @@ static MdA11yNode *walk_accessible(AtspiState *st, AtspiAccessible *acc,
                 if (error) { g_error_free(error); error = NULL; }
                 if (!child) continue;
 
-                /* Skip defunct children */
-                AtspiStateSet *child_states = atspi_accessible_get_state_set(child);
-                bool defunct = false;
-                if (child_states) {
-                    defunct = atspi_state_set_contains(child_states, ATSPI_STATE_DEFUNCT);
-                    g_object_unref(child_states);
-                }
-
-                if (!defunct) {
-                    MdA11yNode *child_node = walk_accessible(st, child, depth + 1);
-                    if (child_node)
-                        node->children[actual++] = child_node;
-                }
+                MdA11yNode *child_node = walk_accessible(st, child, depth + 1, true);
+                if (child_node)
+                    node->children[actual++] = child_node;
                 g_object_unref(child);
             }
             node->child_count = actual;
@@ -603,7 +599,7 @@ static int atspi_get_tree_unlocked(MdA11yCtx *ctx, MdA11yNode **out_root) {
                 if (error) { g_error_free(error); error = NULL; }
                 if (!app) continue;
 
-                MdA11yNode *app_node = walk_accessible(st, app, 1);
+                MdA11yNode *app_node = walk_accessible(st, app, 1, false);
                 if (app_node)
                     root->children[actual++] = app_node;
                 g_object_unref(app);

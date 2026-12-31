@@ -400,7 +400,7 @@ static void append_window(const MdA11yNode *node, void *userdata)
 }
 
 static cJSON *read_tool_handler(const cJSON *args, bool *is_error,
-                                char **error_msg, void *userdata)
+                                char **error_msg, void *userdata, cJSON *result)
 {
     ToolHandlerCtx *hctx = userdata;
     const char *error = NULL;
@@ -495,6 +495,10 @@ static cJSON *read_tool_handler(const cJSON *args, bool *is_error,
         text = cJSON_PrintUnformatted(value);
     if (!text && !error) error = "Failed to serialize accessibility query";
 done:
+    if (root && root->truncated) {
+        cJSON *meta = cJSON_AddObjectToObject(result, "_meta");
+        cJSON_AddBoolToObject(meta, "truncated", true);
+    }
     if (acquired) md_a11y_snapshot_release(hctx->ctx->snapshot);
     md_a11y_node_free(query_root);
     cJSON_Delete(value);
@@ -559,9 +563,11 @@ static void desktop_metadata(cJSON *result, void *userdata) {
     MdMcpToolCtx *tools = ctx->ctx;
     cJSON *status = md_desktop_access_json(tools->desktop_status ?
         tools->desktop_status(tools->desktop_data) : tools->desktop_access);
-    if (status)
-        cJSON_AddItemToObject(cJSON_AddObjectToObject(result, "_meta"),
-                             "metadesk/desktop_accessibility", status);
+    if (status) {
+        cJSON *meta = cJSON_GetObjectItemCaseSensitive(result, "_meta");
+        if (!meta) meta = cJSON_AddObjectToObject(result, "_meta");
+        cJSON_AddItemToObject(meta, "metadesk/desktop_accessibility", status);
+    }
 }
 
 /* ── Registration ────────────────────────────────────────────── */
@@ -682,6 +688,7 @@ int md_mcp_register_screenshot_tools(MdMcpServer *server, MdMcpToolCtx *ctx)
         MdMcpTool tool = {
             .name = tools[i].name, .description = tools[i].description,
             .input_schema = cJSON_Parse(tools[i].schema), .contextual = tools[i].handler,
+            .concurrent = true,
             .required_caps = MD_CAP_AGENT, .required_feature = MD_FEATURE_SCREENSHOT,
             .userdata = ctx, .argument_keys = tools[i].keys,
             .required_arguments = tools[i].required, .argument_count = tools[i].count,
@@ -721,7 +728,10 @@ int md_mcp_register_tools(MdMcpServer *server, MdMcpToolCtx *tool_ctx)
             .input_schema = tool_defs[i].read_kind
                 ? build_read_schema(tool_defs[i].fields, tool_defs[i].field_count)
                 : build_schema(tool_defs[i].fields, tool_defs[i].field_count),
-            .handler = tool_defs[i].read_kind ? read_tool_handler : tool_handler,
+            .handler = tool_defs[i].read_kind ? NULL : tool_handler,
+            .read_handler = tool_defs[i].read_kind ? read_tool_handler : NULL,
+            .concurrent = tool_defs[i].read_kind != 0,
+            .ordered_input = tool_defs[i].read_kind == 0,
             .userdata = &hctxs[i],
             .result_metadata = desktop_metadata,
             /* As for session packets: trees need agent, actions agent+input. */
