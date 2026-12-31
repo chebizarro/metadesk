@@ -456,6 +456,17 @@ static void clear_video_clock(ClientCtx *ctx) {
     memset(ctx->video_clock, 0, sizeof(ctx->video_clock));
 }
 
+static void reset_audio_video_clock(ClientCtx *ctx) {
+    /* With no valid audio timeline, the newest decoded frame is due.
+     * Keep it even when the source goes idle after this frame. */
+    if (ctx->held_count) {
+        unsigned i = --ctx->held_count;
+        ready_video(ctx, ctx->held_video[i].frame, ctx->held_video[i].stamp);
+        ctx->held_video[i].frame = NULL;
+    }
+    clear_video_clock(ctx);
+}
+
 static void remove_held_video(ClientCtx *ctx) {
     av_frame_free(&ctx->held_video[0].frame);
     --ctx->held_count;
@@ -1881,7 +1892,7 @@ static void client_audio_feature(ClientCtx *ctx, const MdFeatureFrame *frame,
             client_audio_stop(ctx, "Audio packet failed", true);
             return;
         }
-        if (revision != md_audio_playback_revision(ctx->audio)) clear_video_clock(ctx);
+        if (revision != md_audio_playback_revision(ctx->audio)) reset_audio_video_clock(ctx);
         ctx->audio_deadline = now + UINT64_C(3000000000);
         ctx->audio_status = NULL;
     }
@@ -2245,7 +2256,7 @@ static void pump_client_audio(ClientCtx *ctx) {
         unsigned revision = md_audio_playback_revision(ctx->audio);
         if (!md_audio_playback_pump(ctx->audio, now) || now >= ctx->audio_deadline)
             client_audio_stop(ctx, "Audio output unavailable or timed out", true);
-        else if (revision != md_audio_playback_revision(ctx->audio)) clear_video_clock(ctx);
+        else if (revision != md_audio_playback_revision(ctx->audio)) reset_audio_video_clock(ctx);
         present_held_video(ctx, now, md_audio_playback_clock(ctx->audio, now));
     }
 #else

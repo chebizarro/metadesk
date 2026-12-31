@@ -970,7 +970,36 @@ static void test_managed_switch_handoff(void) {
 }
 #endif
 
+#ifdef MD_HAVE_CLIENT_AUDIO
+static void test_audio_revision_keeps_latest_video(void) {
+    ClientCtx ctx = {0};
+    AVFrame *due = av_frame_alloc();
+    AVFrame *old = av_frame_alloc();
+    AVFrame *latest = av_frame_alloc();
+    MD_CHECK(due && old && latest);
+    ready_video(&ctx, due, 10);
+    ctx.held_video[0].frame = old;
+    ctx.held_video[0].stamp = 20;
+    ctx.held_video[1].frame = latest;
+    ctx.held_video[1].stamp = 30;
+    ctx.held_count = 2;
+    ctx.incoming_stamp = 40;
+    ctx.video_clock[0].stamp = 40;
+
+    reset_audio_video_clock(&ctx);
+    MD_CHECK(ctx.ready_video == latest && ctx.ready_stamp == 30);
+    MD_CHECK(!ctx.held_count && !ctx.held_video[0].frame && !ctx.held_video[1].frame);
+    MD_CHECK(!ctx.incoming_stamp && !ctx.video_clock[0].stamp);
+    reset_audio_video_clock(&ctx);
+    MD_CHECK(ctx.ready_video == latest && ctx.ready_stamp == 30);
+    av_frame_free(&ctx.ready_video);
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef MD_HAVE_CLIENT_AUDIO
+    test_audio_revision_keeps_latest_video();
+#endif
 #ifdef __linux__
     if (argc == 2 && !strcmp(argv[1], "--managed-switch")) {
         test_managed_switch_handoff();
