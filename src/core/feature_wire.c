@@ -244,6 +244,22 @@ MdFeatureResult md_feature_credit(MdFeatureFlow *flow, bool audio, uint64_t cons
     return MD_FEATURE_OK;
 }
 
+bool md_feature_file_credit(const MdFeatureFlow *flow, uint64_t consumed, uint64_t size,
+    uint32_t limit, uint32_t *window) {
+    if (!limit || limit > MD_FEATURE_BYTE_WINDOW || consumed < flow->consumed ||
+        consumed > flow->next || flow->next > flow->cap || flow->cap > size) return false;
+    if (consumed == size) {
+        *window = 0;
+        return consumed != flow->consumed;
+    }
+    uint64_t outstanding = flow->cap - consumed;
+    if (limit == MD_FEATURE_DATA_MAX ? outstanding != 0 : outstanding > limit / 2)
+        return false;
+    uint64_t left = size - consumed;
+    *window = left < limit ? (uint32_t)left : limit;
+    return *window > outstanding;
+}
+
 bool md_feature_data(MdFeatureFlow *flow, bool audio, uint64_t position, size_t len) {
     size_t advance = audio ? 1 : len;
     if (!len || position < flow->next || (!audio && position != flow->next) ||
