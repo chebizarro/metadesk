@@ -149,9 +149,11 @@ not sent to legacy peers. See [live access policy](access.md#how-policy-changes-
 
 ## Transport limits and recovery
 
-- Negotiated stream writes close on **2 seconds without write progress**. For
-  TLS, progress is bytes accepted by the socket, not just handed to TLS. This
-  is not a two-second limit on a whole media frame. Grant updates and the
+- Application writes close after **2 seconds plus four measured RTTs** without
+  write progress, capped at 6 seconds total. For TLS, progress is bytes accepted
+  by the socket, not just handed to TLS. The host sheds queued video and requests
+  a keyframe 500 ms before this deadline if video is queued; it cannot withdraw an
+  in-flight packet. This is not a limit on a whole media frame's duration. Grant updates and the
   revocation notice use a fixed two-second write deadline. Bind and ACK writes
   are bounded too; the client's bind must also fit its remaining stage budget.
 - The host uses one writer per bound connection, outside the capture/control
@@ -160,14 +162,31 @@ not sent to legacy peers. See [live access policy](access.md#how-policy-changes-
   queue. If control cannot be queued, the stream closes; video overflow drops
   the queued video and waits for a fresh keyframe. For host send backlog, Linux
   uses a 128 KiB `TCP_NOTSENT_LOWAT` where available (fallback: 256 KiB of kernel
-  send-buffer accounting). Darwin caps `SO_SNDBUF` at 128 KiB; other platforms
-  request a cap of 256 KiB. These settings do not make control overtake bytes
-  already handed to TCP.
+  send-buffer accounting). Darwin also sets `TCP_NOTSENT_LOWAT` on TCP and
+  retains the 128 KiB `SO_SNDBUF` cap; other platforms request a cap of 256 KiB.
+  On an embedded FIPS socketpair, only the local send-buffer cap applies; it
+  does not bound the embedded TCP queue. These settings do not make control
+  overtake bytes already handed to TCP.
+- `video_chunks_v1` is an optional boolean in the session request. The host
+  echoes it in the acceptance and bind ACK only for a viewer that offered it
+  and received video. Without both sides opting in, video uses the original
+  unfragmented packet. No protocol-version or binding-proof change is needed.
+  In chunk mode, each `0x26` payload carries little-endian frame length and
+  byte offset (32 bits each), then up to 8184 bytes of video. A zero length
+  and offset with no video aborts an in-progress frame. Control and audio may
+  interleave. The receiver permits one contiguous assembly of at most 16 MiB,
+  with a whole-frame deadline, and exposes only completed frames. The frame
+  uses the final chunk's sequence, with any audio clock stamp immediately
+  preceding that chunk. The writer budgets and paces fragments using the
+  encoder target bitrate and measured RTT; the socket budget is local and
+  cannot constrain downstream queues.
 - The host pings every second. Both updated endpoints close after **6 seconds
   without a complete inbound frame** on a bound stream, or sooner on terminal
-  I/O failure. Partial-frame traffic does not renew the timer
-  (`md-84ok.23`); a frame too slow to finish can therefore trigger this limit
-  even while bytes are arriving. Each peer enforces its own timeout.
+  I/O failure. A complete, valid negotiated video chunk counts as a frame for
+  this timer. An incomplete chunk does not renew it. Recognized unchunked
+  payloads on authenticated TLS streams can renew on progress, but have an
+  absolute per-frame deadline; feature payloads do not replace keepalives.
+  Each peer enforces its own timeout.
 - An eligible remembered request from the same account can be held as one
   successor to a bound remembered session. It cannot evict the live session.
   Once the host has detected loss and torn down the old session, it checks

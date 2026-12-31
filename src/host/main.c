@@ -125,6 +125,8 @@ typedef struct {
     pthread_cond_t ready;
     pthread_t thread;
     bool started, awaiting_idr, close_pending;
+    bool video_fragment_active;
+    uint32_t video_bitrate;
 } HostWriter;
 
 typedef struct {
@@ -305,7 +307,7 @@ static void host_enqueue_packet(HostCtx *ctx, uint8_t type, uint32_t required_ca
     if (q->count == q->capacity || len > MD_STREAM_MAX_PAYLOAD - q->bytes) {
         if (!video) goto fail;
         md_send_queue_clear(q);
-        if (!key && !w->awaiting_idr) host_request_initial_frame(ctx);
+        if (!key && !w->awaiting_idr && !w->video_fragment_active) host_request_initial_frame(ctx);
         w->awaiting_idr = true;
     }
     if (video && w->awaiting_idr && !key) return;
@@ -383,6 +385,10 @@ static void *host_write_packets(void *arg) {
     MdStream *client = w->stream;
     uint64_t sent_revision = 0;
     uint8_t sent_availability[MD_FEATURE_AVAILABILITY_V1_SIZE] = {1};
+    HostSendPacket pending_video = {0};
+    uint32_t video_offset = 0;
+    uint64_t next_video_ns = 0, video_send_started = 0;
+    const bool chunks = ctx->session->video_chunks;
     while (w->started && !w->close_pending && host_running() && md_stream_is_connected(client)) {
         MdHostGrantUpdate update = host_grant_update(ctx);
 #ifdef HAVE_HOST_PTY
@@ -401,7 +407,7 @@ static void *host_write_packets(void *arg) {
             if (rc || update.send_end) {
                 if (update.send_end) md_stream_close_because(client, "host ended the session (access revoked)");
                 else md_stream_close(client);
-                return NULL;
+                goto done_unlocked;
             }
             sent_revision = update.grants.revision;
             pthread_mutex_lock(&ctx->client_mu);
@@ -415,12 +421,30 @@ static void *host_write_packets(void *arg) {
             if (md_stream_send_until(client, MD_PKT_FEATURE_AVAILABILITY, seq, availability,
                 sizeof(availability), (uint64_t)md_now_ms() + MD_STREAM_WRITE_STALL_MS)) {
                 md_stream_close(client);
-                return NULL;
+                goto done_unlocked;
             }
             memcpy(sent_availability, availability, sizeof(availability));
             pthread_mutex_lock(&ctx->client_mu);
             continue;
         }
+        if (video_offset && (!host_send_permitted(ctx, pending_video.required_caps, pending_video.epoch) ||
+            (ctx->output_geometry_floor &&
+             (int32_t)(pending_video.geometry - ctx->output_geometry_floor) < 0))) {
+            uint32_t seq = ctx->pkt_seq++;
+            free(pending_video.data);
+            pending_video = (HostSendPacket){0};
+            video_offset = 0;
+            w->video_fragment_active = false;
+            if (w->awaiting_idr) host_request_initial_frame(ctx);
+            pthread_mutex_unlock(&ctx->client_mu);
+            if (md_stream_send_video_chunk(client, seq, NULL, 0, 0, 0))
+                goto done_unlocked;
+            pthread_mutex_lock(&ctx->client_mu);
+            continue;
+        }
+        uint64_t now_ns = md_monotonic_ns();
+        bool video_queued = video_offset || w->video.count;
+        bool video_ready = video_queued && (!chunks || now_ns >= next_video_ns);
         HostSendPacket pkt;
         uint64_t ready_ns = 0;
         if (w->control.count) pkt = md_send_queue_pop(&w->control);
@@ -430,12 +454,15 @@ static void *host_write_packets(void *arg) {
             if (update.grants.features & MD_FEATURE_SHELL)
                 host_pty_stream_pump(host_ctx_pty(ctx), ctx->control_epoch, &ctx->feature_ops, host_pty_send, ctx);
 #endif
-            if (!md_feature_queue_take(&w->feature, w->video.count != 0, &w->files,
-                                      md_monotonic_ns(), &pkt, &ready_ns)) {
-                if (w->video.count) {
-                    pkt = md_send_queue_pop(&w->video);
-                    MD_PERF_END(video_queue, pkt.perf_enqueued_ns);
+            if (!md_feature_queue_take(&w->feature, video_ready, &w->files, now_ns, &pkt, &ready_ns)) {
+                if (video_ready) {
+                    if (video_offset) pkt = pending_video;
+                    else {
+                        pkt = md_send_queue_pop(&w->video);
+                        MD_PERF_END(video_queue, pkt.perf_enqueued_ns);
+                    }
                 } else {
+                    if (video_queued && (!ready_ns || next_video_ns < ready_ns)) ready_ns = next_video_ns;
                     if (ready_ns) md_cond_timedwait_until(&w->ready, &ctx->client_mu, ready_ns);
                     else pthread_cond_wait(&w->ready, &ctx->client_mu);
                     continue;
@@ -446,7 +473,7 @@ static void *host_write_packets(void *arg) {
         if (!host_send_permitted(ctx, pkt.required_caps, pkt.epoch) ||
             (feature && (!(host_grant_update(ctx).grants.features & feature) ||
              (!pkt.terminal && ctx->services && (atomic_load(&ctx->services->disarmed) & feature))))) {
-            free(pkt.data);
+            if (pkt.type != MD_PKT_VIDEO_FRAME || !video_offset) free(pkt.data);
             continue;
         }
 #ifdef MD_HAVE_SCREENSHOT
@@ -465,6 +492,44 @@ static void *host_write_packets(void *arg) {
             host_pty_stream_terminal_dequeued(host_ctx_pty(ctx), pkt.epoch,
                                               &ctx->feature_ops, pkt.feature.operation_id);
 #endif
+        uint32_t fragment_offset = video_offset, fragment_bytes = 0;
+        uint32_t video_rate = 0, video_rtt = 0, video_budget = 0;
+        bool more_video = false;
+        if (pkt.type == MD_PKT_VIDEO_FRAME && chunks) {
+            video_rate = ctx->quality.bitrate;
+            if (w->video_bitrate && (!video_rate || w->video_bitrate < video_rate)) video_rate = w->video_bitrate;
+            if (!video_rate) video_rate = MD_ENCODER_DEFAULT_BITRATE;
+            MdStreamStats stats;
+            md_stream_get_stats(client, &stats);
+            /* At most 24–30 ms of target bitrate per scheduling turn and
+             * never more than one 8 KiB fragment. Pace committed video
+             * without banking credit while idle or blocked in TCP. */
+            video_rtt = stats.avg_rtt_ms;
+            uint32_t ms = video_rtt / 2;
+            if (ms < 24) ms = 24;
+            if (ms > 30) ms = 30;
+            uint32_t budget = (uint32_t)((uint64_t)video_rate * ms / 8000);
+            if (budget < 256) budget = 256;
+            if (budget > MD_VIDEO_CHUNK_MAX - MD_VIDEO_CHUNK_PREFIX)
+                budget = MD_VIDEO_CHUNK_MAX - MD_VIDEO_CHUNK_PREFIX;
+            video_budget = budget;
+            uint32_t remaining = (uint32_t)pkt.len - video_offset;
+            if (video_offset || remaining > budget) {
+                fragment_bytes = remaining < budget ? remaining : budget;
+                more_video = fragment_bytes < remaining;
+                if (!video_offset) {
+                    video_send_started = MD_PERF_START();
+                    w->video_fragment_active = true;
+                }
+                if (more_video) {
+                    pending_video = pkt;
+                    video_offset += fragment_bytes;
+                } else {
+                    pending_video = (HostSendPacket){0};
+                    video_offset = 0;
+                }
+            }
+        }
         uint8_t stamp[MD_FEATURE_HEADER_SIZE + 128];
         size_t stamp_len = 0;
         uint32_t stamp_seq = 0;
@@ -482,7 +547,7 @@ static void *host_write_packets(void *arg) {
             }
             ctx->audio_live.sent = pkt.feature.position + 1;
         }
-        if (pkt.type == MD_PKT_VIDEO_FRAME && live && pkt.capture_ns &&
+        if (pkt.type == MD_PKT_VIDEO_FRAME && !more_video && live && pkt.capture_ns &&
             audio->flow[MD_FEATURE_HOST].cap) {
             char body[128];
             int n = snprintf(body, sizeof(body),
@@ -500,20 +565,34 @@ static void *host_write_packets(void *arg) {
             /* Commit geometry with the wire sequence, before a fast peer can
              * answer this frame. A later write failure ends the transport;
              * queued/dropped frames never reach this commit point. */
-            host_capture_sync_packet_sent(&ctx->sync, pkt.geometry, seq);
-            ctx->video_seq_end = seq + 1;
+            if (!more_video) {
+                host_capture_sync_packet_sent(&ctx->sync, pkt.geometry, seq);
+                ctx->video_seq_end = seq + 1;
+            }
         }
         pthread_mutex_unlock(&ctx->client_mu);
+        if (video_budget) md_stream_budget_video_backlog(client, video_rate, video_rtt, video_budget);
         int rc = stamp_len ? md_stream_send_progress(client, MD_PKT_FEATURE, stamp_seq,
                                                      stamp, (uint32_t)stamp_len) : 0;
-        if (!rc) rc = md_stream_send_progress(client, pkt.type, seq, pkt.data, (uint32_t)pkt.len);
-        free(pkt.data);
+        if (!rc) rc = fragment_bytes ? md_stream_send_video_chunk(client, seq, pkt.data,
+            (uint32_t)pkt.len, fragment_offset, fragment_bytes) :
+            md_stream_send_progress(client, pkt.type, seq, pkt.data, (uint32_t)pkt.len);
+        if (!more_video) free(pkt.data);
         if (rc) {
             md_stream_close(client);
-            return NULL;
+            goto done_unlocked;
         }
+        if (video_rate) {
+            uint64_t bytes = fragment_bytes ? fragment_bytes + MD_VIDEO_CHUNK_PREFIX : pkt.len;
+            next_video_ns = md_monotonic_ns() + bytes * UINT64_C(8000000000) / video_rate;
+        }
+        if (fragment_bytes && !more_video) MD_PERF_END(video_send, video_send_started);
         pthread_mutex_lock(&ctx->client_mu);
-        if (pkt.type == MD_PKT_VIDEO_FRAME) ctx->frames_sent++;
+        if (pkt.type == MD_PKT_VIDEO_FRAME && !more_video) {
+            ctx->frames_sent++;
+            if (w->video_fragment_active && w->awaiting_idr) host_request_initial_frame(ctx);
+            w->video_fragment_active = false;
+        }
     }
     bool close_pending = w->close_pending;
     uint8_t close_type = w->close_type;
@@ -523,7 +602,21 @@ static void *host_write_packets(void *arg) {
         md_stream_close_because(client, "host could not queue packet type 0x%02x (%s)", close_type,
                                 queue_full ? "control queue full: the viewer is not reading" :
                                 "invalid packet or out of memory");
+done_unlocked:
+    free(pending_video.data);
     return NULL;
+}
+
+static void host_shed_write_backlog(void *data) {
+    HostCtx *ctx = data;
+    pthread_mutex_lock(&ctx->client_mu);
+    HostWriter *w = &ctx->writer;
+    if (w->started && w->video.count) {
+        md_send_queue_clear(&w->video);
+        w->awaiting_idr = true;
+        host_request_initial_frame(ctx);
+    }
+    pthread_mutex_unlock(&ctx->client_mu);
 }
 
 static int host_start_writer(HostCtx *ctx, MdStream *client) {
@@ -543,12 +636,15 @@ static int host_start_writer(HostCtx *ctx, MdStream *client) {
     }
     w->stream = client;
     w->close_pending = false;
+    w->video_bitrate = 0;
+    w->video_fragment_active = false;
     ctx->client = update.grants.granted ? client : NULL;
     ctx->pkt_seq = ctx->video_seq_end = 0;
     host_capture_sync_reset_sequence(&ctx->sync);
     ctx->frames_sent = ctx->frames_encoded = 0;
     ctx->total_encode_us = 0;
     w->awaiting_idr = true;
+    md_stream_set_write_pressure(client, host_shed_write_backlog, ctx);
     int rc = pthread_create(&w->thread, NULL, host_write_packets, ctx);
     if (rc) ctx->client = NULL;
     else {
@@ -556,7 +652,10 @@ static int host_start_writer(HostCtx *ctx, MdStream *client) {
         if (ctx->client) host_request_initial_frame(ctx);
     }
     pthread_mutex_unlock(&ctx->client_mu);
-    if (rc) pthread_cond_destroy(&w->ready);
+    if (rc) {
+        md_stream_set_write_pressure(client, NULL, NULL);
+        pthread_cond_destroy(&w->ready);
+    }
     return rc;
 }
 
@@ -687,6 +786,7 @@ static void host_stop_writer(HostCtx *ctx, MdStream *client) {
     md_stream_close(client);
     if (join) {
         pthread_join(w->thread, NULL);
+        md_stream_set_write_pressure(client, NULL, NULL);
         md_send_queue_clear(&w->control);
         md_send_queue_clear(&w->video);
         md_send_queue_clear(&w->feature);
@@ -1475,6 +1575,8 @@ static int host_publish_session_accept(HostCtx *ctx, MdAccountBinding *owner) {
     acc.input_edges = ctx->input_edges = ctx->pending_req.input_edges &&
         (acc.granted & MD_CAP_INPUT);
     ctx->file_credit_window = ctx->pending_req.file_credit_window;
+    acc.video_chunks = ctx->session->video_chunks = ctx->pending_req.video_chunks &&
+        (acc.granted & MD_CAP_VIDEO);
     acc.clipboard_directions=ctx->session->clipboard_directions;
     acc.quality = ctx->session->quality;
     acc.quality_present = ctx->session->quality_present;
@@ -4832,6 +4934,9 @@ start_listener:
                         uint32_t new_br = md_bitrate_ctrl_update(
                             br_ctrl, st.avg_rtt_ms, now);
                         if (new_br != last_br) {
+                            pthread_mutex_lock(&ctx.client_mu);
+                            ctx.writer.video_bitrate = new_br;
+                            pthread_mutex_unlock(&ctx.client_mu);
                             host_capture_sync_request_bitrate(&ctx.sync,
                                                               new_br);
                             last_br = new_br;

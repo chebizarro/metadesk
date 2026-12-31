@@ -4,6 +4,7 @@
  */
 #include "packet.h"
 #include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Little-endian helpers */
@@ -26,6 +27,36 @@ static uint16_t read_u16(const uint8_t *buf) {
 static uint32_t read_u32(const uint8_t *buf) {
     return (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) |
            ((uint32_t)buf[2] << 16) | ((uint32_t)buf[3] << 24);
+}
+
+void md_video_chunk_prefix(uint8_t *p, uint32_t size, uint32_t offset) {
+    write_u32(p, size);
+    write_u32(p + 4, offset);
+}
+
+void md_video_assembly_clear(MdVideoAssembly *a) {
+    free(a->data);
+    *a = (MdVideoAssembly){0};
+}
+
+int md_video_assembly_add(MdVideoAssembly *a, const uint8_t *p, uint32_t len) {
+    if (!p || len < MD_VIDEO_CHUNK_PREFIX || len > MD_VIDEO_CHUNK_MAX) return -1;
+    uint32_t size = read_u32(p), offset = read_u32(p + 4);
+    uint32_t count = len - MD_VIDEO_CHUNK_PREFIX;
+    if (!size && !offset && !count && a->data) {
+        md_video_assembly_clear(a);
+        return 0;
+    }
+    if (!count || size > MD_VIDEO_CHUNK_FRAME_MAX || offset >= size || count > size - offset ||
+        offset != a->received || (a->data && a->size != size)) return -1;
+    if (!a->data) {
+        a->data = malloc(size);
+        if (!a->data) return -1;
+        a->size = size;
+    }
+    memcpy(a->data + offset, p + MD_VIDEO_CHUNK_PREFIX, count);
+    a->received += count;
+    return a->received == a->size;
 }
 
 int md_packet_header_write(const MdPacketHeader *hdr, uint8_t *buf, size_t buf_len) {

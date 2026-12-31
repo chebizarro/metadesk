@@ -70,6 +70,7 @@ typedef struct {
     uint8_t clipboard_directions;
     MdQuality quality;
     bool quality_present;
+    bool video_chunks;
     MdSessionState state;
     uint32_t features;
     uint32_t       capabilities;   /* bitwise OR of MdCapability   */
@@ -170,6 +171,7 @@ typedef struct {
     uint32_t    capabilities;      /* bitwise OR of MdCapability */
     MdTreeFormat tree_format;
     bool         input_edges;     /* optional raw input down/up */
+    bool         video_chunks;    /* understands v1 video fragments */
     bool         startup_wait;     /* understands session_pending */
     bool         live_grants;      /* optional v1 stream grant updates */
     bool         file_credit_window; /* viewer accepts full-window upload grants */
@@ -187,6 +189,7 @@ typedef struct {
     bool outputs_present;
     int64_t startup_until;        /* echo the signed interim deadline, or zero */
     bool input_edges;             /* echoed only with an INPUT grant */
+    bool video_chunks;            /* echoed only with a VIDEO grant and opt-in */
     bool live_grants;              /* echoed only when requested */
     uint8_t clipboard_directions;
     MdQuality quality;

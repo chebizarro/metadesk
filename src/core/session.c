@@ -3,6 +3,7 @@
  * Session state machine + signaling JSON payloads. See spec §4.
  */
 #include "session.h"
+#include "packet.h"
 #include "fips_addr.h"
 #include <string.h>
 #include <stdio.h>
@@ -418,6 +419,7 @@ bool md_session_accept_matches_request(const MdSessionAccept *acc,
         !(acc->features & ~req->features) &&
         (!acc->features || (req->live_grants && acc->live_grants)) &&
         (!acc->input_edges || (req->input_edges && (acc->granted & MD_CAP_INPUT))) &&
+        (!acc->video_chunks || (req->video_chunks && (acc->granted & MD_CAP_VIDEO))) &&
         acc->granted != 0 && (acc->granted & ~req->capabilities) == 0 &&
         (!acc->quality_present || md_quality_accepts(&req->quality,&acc->quality)) &&
         (acc->clipboard_directions & ~req->clipboard_directions)==0 &&
@@ -467,6 +469,7 @@ char *md_session_request_to_json(const MdSessionRequest *req) {
     char *json = NULL;
     if (req->startup_wait && !cJSON_AddBoolToObject(root, "startup_wait", true)) goto fail;
     if (req->input_edges && !cJSON_AddBoolToObject(root, "input_edges", true)) goto fail;
+    if (req->video_chunks && !cJSON_AddBoolToObject(root, MD_VIDEO_CHUNKS_TOKEN, true)) goto fail;
     if (req->live_grants && !cJSON_AddBoolToObject(root, "live_grants", true)) goto fail;
     if (req->file_credit_window && !cJSON_AddBoolToObject(root, "file_credit_window", true)) goto fail;
     if ((req->features && (!req->live_grants || !req->capabilities)) ||
@@ -547,6 +550,7 @@ int md_session_request_from_json(const char *json, MdSessionRequest *out) {
     if (read_optional_flag(root, "startup_wait", &out->startup_wait) ||
         read_optional_flag(root, "live_grants", &out->live_grants) ||
         read_optional_flag(root, "file_credit_window", &out->file_credit_window) ||
+        read_optional_flag(root, MD_VIDEO_CHUNKS_TOKEN, &out->video_chunks) ||
         read_optional_flag(root, "input_edges", &out->input_edges) || clipboard_read(root,&out->clipboard_directions)) { cJSON_Delete(root); return -1; }
     if (md_quality_read(root, &out->quality, &out->quality_present)) {
         cJSON_Delete(root); return -1;
@@ -628,6 +632,7 @@ char *md_session_accept_to_json(const MdSessionAccept *acc) {
 
     if (acc->startup_until && !cJSON_AddNumberToObject(root, "startup_until", (double)acc->startup_until)) goto fail;
     if (acc->input_edges && !cJSON_AddBoolToObject(root, "input_edges", true)) goto fail;
+    if (acc->video_chunks && !cJSON_AddBoolToObject(root, MD_VIDEO_CHUNKS_TOKEN, true)) goto fail;
     if (acc->live_grants && !cJSON_AddBoolToObject(root, "live_grants", true)) goto fail;
     if ((acc->features && (!acc->live_grants || !acc->granted)) ||
         md_features_write(root, acc->features)) goto fail;
@@ -705,6 +710,7 @@ int md_session_accept_from_json(const char *json, MdSessionAccept *out) {
 
     if (md_session_outputs_read(root,&out->outputs,&out->outputs_present)) { cJSON_Delete(root); return -1; }
     if (read_optional_flag(root, "live_grants", &out->live_grants) ||
+        read_optional_flag(root, MD_VIDEO_CHUNKS_TOKEN, &out->video_chunks) ||
         read_optional_flag(root, "input_edges", &out->input_edges) || clipboard_read(root,&out->clipboard_directions)) { cJSON_Delete(root); return -1; }
     /* tree_format (optional — defaults to JSON for backwards compat) */
     cJSON *tf = cJSON_GetObjectItem(root, "tree_format");
