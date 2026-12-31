@@ -114,7 +114,10 @@ enum { HOST_CONTROL_PACKETS = 32, HOST_VIDEO_PACKETS = 3, HOST_VIDEO_FRAGMENT_PA
 typedef MdSendPacket HostSendPacket;
 typedef MdSendQueue HostSendQueue;
 
+enum { HOST_VIDEO_POOL_CLASSES = 7, HOST_VIDEO_POOL_SLOTS = HOST_VIDEO_PACKETS + 2 };
+
 typedef struct {
+    _Atomic(uint8_t *) video_spare[HOST_VIDEO_POOL_CLASSES][HOST_VIDEO_POOL_SLOTS];
     HostSendPacket control_slots[HOST_CONTROL_PACKETS], video_slots[HOST_VIDEO_FRAGMENT_PACKETS];
     uint8_t close_type;      /* packet whose enqueue set close_pending */
     bool close_queue_full;
@@ -336,6 +339,51 @@ static uint32_t host_update_video_rate(HostCtx *ctx, MdBitrateCtrl *ctrl,
     return target;
 }
 
+/* 4 KiB through 256 KiB; larger or excess buffers are not retained. */
+static unsigned host_video_size_class(size_t len) {
+    unsigned cls = 0;
+    while (cls < HOST_VIDEO_POOL_CLASSES && len > (4096u << cls)) ++cls;
+    return cls;
+}
+
+static uint8_t *host_video_payload_get(HostWriter *w, size_t len) {
+    if (!len) return NULL;
+    if (md_perf_enabled) md_perf_record(MD_PERF_video_payload_acquire, 0);
+    unsigned cls = host_video_size_class(len);
+    if (cls < HOST_VIDEO_POOL_CLASSES) {
+        for (unsigned i = 0; i < HOST_VIDEO_POOL_SLOTS; ++i) {
+            if (!atomic_load_explicit(&w->video_spare[cls][i], memory_order_relaxed)) continue;
+            uint8_t *data = atomic_exchange_explicit(&w->video_spare[cls][i], NULL, memory_order_acquire);
+            if (data) return data;
+        }
+        len = 4096u << cls;
+    }
+    if (md_perf_enabled) md_perf_record(MD_PERF_video_payload_alloc, 0);
+    return malloc(len);
+}
+
+/* client_mu serializes returns and the final drain. The producer can take
+ * a spare and copy outside that mutex; ownership transfers by exchange. */
+static void host_video_payload_put(HostWriter *w, uint8_t *data, size_t len) {
+    if (!data) return;
+    unsigned cls = host_video_size_class(len);
+    if (w->started && cls < HOST_VIDEO_POOL_CLASSES) {
+        for (unsigned i = 0; i < HOST_VIDEO_POOL_SLOTS; ++i) {
+            if (atomic_load_explicit(&w->video_spare[cls][i], memory_order_relaxed)) continue;
+            atomic_store_explicit(&w->video_spare[cls][i], data, memory_order_release);
+            return;
+        }
+    }
+    free(data);
+}
+
+static void host_clear_video_queue(HostWriter *w) {
+    while (w->video.count) {
+        HostSendPacket pkt = md_send_queue_pop(&w->video);
+        host_video_payload_put(w, pkt.data, pkt.len);
+    }
+}
+
 /* client_mu held. Only this short enqueue/permit path borrows the stream
  * from a producer. The writer and serve loop own the actual I/O. */
 static void host_enqueue_packet(HostCtx *ctx, uint8_t type, uint32_t required_caps,
@@ -373,14 +421,15 @@ static void host_enqueue_packet(HostCtx *ctx, uint8_t type, uint32_t required_ca
              * Reject the suffix, not the already-admitted reference chain. */
             return;
         }
-        md_send_queue_clear(q);
+        host_clear_video_queue(w);
         if (!key) {
             host_request_video_recovery(ctx);
             return;
         }
     }
     bool wake = !video || (!q->count && !w->video_fragment_active);
-    uint8_t *owned = video_data ? *video_data : (len ? malloc(len) : NULL);
+    uint8_t *owned = video_data ? *video_data :
+        video ? host_video_payload_get(w, len) : (len ? malloc(len) : NULL);
     if (len && !owned) goto fail;
     if (video_data) *video_data = NULL;
     else if (len) memcpy(owned, data, len);
@@ -510,7 +559,7 @@ static void *host_write_packets(void *arg) {
             (ctx->output_geometry_floor &&
              (int32_t)(pending_video.geometry - ctx->output_geometry_floor) < 0))) {
             uint32_t seq = ctx->pkt_seq++;
-            free(pending_video.data);
+            host_video_payload_put(w, pending_video.data, pending_video.len);
             pending_video = (HostSendPacket){0};
             video_offset = 0;
             w->video_fragment_active = w->video_fragment_key = false;
@@ -557,7 +606,8 @@ static void *host_write_packets(void *arg) {
         if (!host_send_permitted(ctx, pkt.required_caps, pkt.epoch) ||
             (feature && (!(host_grant_update(ctx).grants.features & feature) ||
              (!pkt.terminal && ctx->services && (atomic_load(&ctx->services->disarmed) & feature))))) {
-            if (pkt.type != MD_PKT_VIDEO_FRAME || !video_offset) free(pkt.data);
+            if (pkt.type != MD_PKT_VIDEO_FRAME) free(pkt.data);
+            else if (!video_offset) host_video_payload_put(w, pkt.data, pkt.len);
             continue;
         }
 #ifdef MD_HAVE_SCREENSHOT
@@ -702,8 +752,13 @@ static void *host_write_packets(void *arg) {
                                             fragment_offset + sent, n);
             sent += n;
         }
-        if (!more_video) free(pkt.data);
+        if (!more_video && pkt.type != MD_PKT_VIDEO_FRAME) free(pkt.data);
         if (rc) {
+            if (!more_video && pkt.type == MD_PKT_VIDEO_FRAME) {
+                pthread_mutex_lock(&ctx->client_mu);
+                host_video_payload_put(w, pkt.data, pkt.len);
+                pthread_mutex_unlock(&ctx->client_mu);
+            }
             md_stream_close(client);
             goto done_unlocked;
         }
@@ -729,6 +784,7 @@ static void *host_write_packets(void *arg) {
         if (fragment_bytes && !more_video) MD_PERF_END(video_send, video_send_started);
         pthread_mutex_lock(&ctx->client_mu);
         if (pkt.type == MD_PKT_VIDEO_FRAME && !more_video) {
+            host_video_payload_put(w, pkt.data, pkt.len);
             ctx->frames_sent++;
             w->video_fragment_active = w->video_fragment_key = false;
             if (w->awaiting_idr) {
@@ -751,7 +807,11 @@ static void *host_write_packets(void *arg) {
                                 queue_full ? "control queue full: the viewer is not reading" :
                                 "invalid packet or out of memory");
 done_unlocked:
-    free(pending_video.data);
+    if (pending_video.data) {
+        pthread_mutex_lock(&ctx->client_mu);
+        host_video_payload_put(w, pending_video.data, pending_video.len);
+        pthread_mutex_unlock(&ctx->client_mu);
+    }
     return NULL;
 }
 
@@ -760,7 +820,7 @@ static void host_shed_write_backlog(void *data) {
     pthread_mutex_lock(&ctx->client_mu);
     HostWriter *w = &ctx->writer;
     if (w->started && w->video.count) {
-        md_send_queue_clear(&w->video);
+        host_clear_video_queue(w);
         w->awaiting_idr = true;
         host_request_video_recovery(ctx);
     }
@@ -939,9 +999,14 @@ static void host_stop_writer(HostCtx *ctx, MdStream *client) {
     if (join) {
         pthread_join(w->thread, NULL);
         md_stream_set_write_pressure(client, NULL, NULL);
+        pthread_mutex_lock(&ctx->client_mu);
         md_send_queue_clear(&w->control);
-        md_send_queue_clear(&w->video);
+        host_clear_video_queue(w);
+        for (unsigned cls = 0; cls < HOST_VIDEO_POOL_CLASSES; ++cls)
+            for (unsigned i = 0; i < HOST_VIDEO_POOL_SLOTS; ++i)
+                free(atomic_exchange_explicit(&w->video_spare[cls][i], NULL, memory_order_acquire));
         md_send_queue_clear(&w->feature);
+        pthread_mutex_unlock(&ctx->client_mu);
         pthread_cond_destroy(&w->ready);
     }
 #ifdef MD_HAVE_SCREENSHOT
@@ -956,7 +1021,8 @@ static uint64_t host_frame_tag(uint32_t epoch,uint64_t geometry) {
 static void on_encoded(const MdEncodedPacket *pkt, void *userdata) {
     HostCtx *ctx = userdata;
 
-    uint8_t *owned = pkt->size && pkt->size <= MD_STREAM_MAX_PAYLOAD ? malloc(pkt->size) : NULL;
+    uint8_t *owned = pkt->size <= MD_STREAM_MAX_PAYLOAD ?
+        host_video_payload_get(&ctx->writer, pkt->size) : NULL;
     if (owned) memcpy(owned, pkt->data, pkt->size);
     pthread_mutex_lock(&ctx->client_mu);
     MdStream *client = ctx->client;
@@ -967,15 +1033,15 @@ static void on_encoded(const MdEncodedPacket *pkt, void *userdata) {
         !md_stream_has_capability(client, MD_CAP_VIDEO) ||
         (uint32_t)(pkt->tag>>32)!=ctx->control_epoch ||
         (ctx->access && !md_host_access_valid(ctx->access, ctx->pending_req.request_id))) {
+        host_video_payload_put(&ctx->writer, owned, pkt->size);
         pthread_mutex_unlock(&ctx->client_mu);
-        free(owned);
         return;
     }
 
     if (pkt->is_key) MD_PERF_MARK(first_idr);
     host_enqueue_packet(ctx, MD_PKT_VIDEO_FRAME, MD_CAP_VIDEO, pkt->data, pkt->size, pkt->tag, pkt->capture_ns, pkt->is_key, &owned);
+    host_video_payload_put(&ctx->writer, owned, pkt->size);
     pthread_mutex_unlock(&ctx->client_mu);
-    free(owned);
 }
 
 /* ── Nostr callbacks for session negotiation ──────────────── */
@@ -1444,7 +1510,7 @@ static void host_switch_output(CaptureThread *ct) {
         /* New source identity matters even for identical rects and sizes. */
         host_capture_sync_reset_output(&ctx->sync);
         ctx->output_geometry_floor = (uint32_t)host_capture_sync_frame_tag(&ctx->sync);
-        md_send_queue_clear(&ctx->writer.video);
+        host_clear_video_queue(&ctx->writer);
         if (ctx->writer.started) ctx->writer.awaiting_idr = true;
         host_request_initial_frame(ctx);
     }

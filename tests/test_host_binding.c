@@ -4875,6 +4875,10 @@ static void test_monitor_switch(void) {
     on_encoded(&stale_idr, &ctx);
     pthread_mutex_lock(&ctx.client_mu);
     MD_CHECK(!ctx.writer.video.count && ctx.writer.awaiting_idr && !ctx.frames_sent);
+    uint8_t *returned = atomic_load(&ctx.writer.video_spare[0][0]);
+    uint8_t *reused = host_video_payload_get(&ctx.writer, 1);
+    MD_CHECK(returned && reused == returned);
+    host_video_payload_put(&ctx.writer, reused, 1);
     pthread_mutex_unlock(&ctx.client_mu);
     host_encode_frame(&ct, &frame, true, true);
     MD_CHECK(ctx.sync.rect.x==640);
@@ -4891,6 +4895,9 @@ static void test_monitor_switch(void) {
     MD_CHECK(!md_stream_recv(p.peer,&hdr,&payload,1000) && hdr.type==MD_PKT_SESSION_STATE); free(payload);
     host_capture_owner_destroy(ct.owner); free(ctx.quality_pixels);
     host_stop_writer(&ctx, p.host);
+    for (unsigned cls = 0; cls < HOST_VIDEO_POOL_CLASSES; ++cls)
+        for (unsigned i = 0; i < HOST_VIDEO_POOL_SLOTS; ++i)
+            MD_CHECK(!atomic_load(&ctx.writer.video_spare[cls][i]));
     md_encoder_destroy(e); destroy_pair(p); pthread_cond_destroy(&ctx.capture_control_cv); pthread_mutex_destroy(&ctx.client_mu);
     fail_output_capture=fake_output_capture=false;
 }

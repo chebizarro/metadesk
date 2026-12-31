@@ -10,7 +10,8 @@
     X(video_queue) X(video_send) X(video_receive) X(decode_submit) X(decode) \
     X(decode_convert) X(upload) X(present) X(capture_to_present) \
     X(frame_interval) X(first_frame) X(reconnect_first_frame) \
-    X(audio_playout_estimate) X(audio_missing_block)
+    X(audio_playout_estimate) X(audio_missing_block) \
+    X(video_payload_acquire) X(video_payload_alloc)
 
 #define MD_PERF_ENUM(name) MD_PERF_##name,
 typedef enum { MD_PERF_STAGES(MD_PERF_ENUM) MD_PERF_COUNT } MdPerfStage;
