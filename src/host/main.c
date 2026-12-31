@@ -124,7 +124,7 @@ typedef struct {
     MdStream *stream; /* writer may own a terminal-only stream, not published to producers */
     pthread_cond_t ready;
     pthread_t thread;
-    bool started, awaiting_idr, close_pending;
+    bool started, awaiting_idr, close_pending, waiting;
     bool video_fragment_active, video_fragment_key, video_extended;
     uint32_t video_bitrate, video_pending_bytes;
     uint64_t recovery_after_ns;
@@ -392,7 +392,7 @@ static void host_enqueue_packet(HostCtx *ctx, uint8_t type, uint32_t required_ca
     q->count++;
     q->bytes += len;
     if (video) w->awaiting_idr = false;
-    if (wake) pthread_cond_signal(&w->ready);
+    if (wake && w->waiting) pthread_cond_signal(&w->ready);
     return;
 fail:
     /* The writer owns the stream until joined. Wake it to close outside client_mu. */
@@ -465,6 +465,9 @@ static void *host_write_packets(void *arg) {
     uint32_t video_offset = 0;
     uint64_t next_video_ns = 0, video_send_started = 0;
     const bool chunks = ctx->session->video_chunks;
+    uint32_t pace_rate = 0, pace_ms = 0, pace_budget = 0;
+    uint32_t socket_rate = 0, socket_rtt = 0, socket_chunk = 0;
+    bool socket_bulk = false;
     while (w->started && !w->close_pending && host_running() && md_stream_is_connected(client)) {
         MdHostGrantUpdate update = host_grant_update(ctx);
 #ifdef HAVE_HOST_PTY
@@ -526,12 +529,13 @@ static void *host_write_packets(void *arg) {
         uint64_t ready_ns = 0;
         if (w->control.count) pkt = md_send_queue_pop(&w->control);
         else {
-            md_feature_queue_prune(&w->feature, update.grants.features, ctx->control_epoch);
+            if (w->feature.count)
+                md_feature_queue_prune(&w->feature, update.grants.features, ctx->control_epoch);
 #ifdef HAVE_HOST_PTY
             if (update.grants.features & MD_FEATURE_SHELL)
                 host_pty_stream_pump(host_ctx_pty(ctx), ctx->control_epoch, &ctx->feature_ops, host_pty_send, ctx);
 #endif
-            if (!md_feature_queue_take_scavenger(&w->feature, video_ready,
+            if (!w->feature.count || !md_feature_queue_take_scavenger(&w->feature, video_ready,
                     md_stream_file_room, client, now_ns, &pkt, &ready_ns)) {
                 if (video_ready) {
                     if (video_offset) pkt = pending_video;
@@ -541,8 +545,10 @@ static void *host_write_packets(void *arg) {
                     }
                 } else {
                     if (video_queued && (!ready_ns || next_video_ns < ready_ns)) ready_ns = next_video_ns;
+                    w->waiting = true;
                     if (ready_ns) md_cond_timedwait_until(&w->ready, &ctx->client_mu, ready_ns);
                     else pthread_cond_wait(&w->ready, &ctx->client_mu);
+                    w->waiting = false;
                     continue;
                 }
             }
@@ -576,11 +582,9 @@ static void *host_write_packets(void *arg) {
         bool more_video = false;
         if (pkt.type == MD_PKT_VIDEO_FRAME && chunks) {
             video_rate = host_video_rate(ctx);
-            MdStreamStats stats;
-            md_stream_get_stats(client, &stats);
             /* At most 24–30 ms of target bitrate per scheduling turn and
              * never more than two 8 KiB fragments. */
-            video_rtt = stats.avg_rtt_ms;
+            video_rtt = md_stream_avg_rtt_ms(client);
             uint32_t ms = video_rtt / 2;
             if (ms < 24) ms = 24;
             if (ms > 30) ms = 30;
@@ -589,10 +593,14 @@ static void *host_write_packets(void *arg) {
              * active, without changing the aggregate video pacing rate. */
             if (video_rate <= 2000000 && ctx->audio_live.op) ms = 8;
 #endif
-            uint32_t budget = (uint32_t)((uint64_t)video_rate * ms / 8000);
-            if (budget < 256) budget = 256;
-            if (budget > 2 * chunk_max) budget = 2 * chunk_max;
-            video_budget = budget;
+            if (video_rate != pace_rate || ms != pace_ms) {
+                pace_rate = video_rate;
+                pace_ms = ms;
+                pace_budget = (uint32_t)((uint64_t)video_rate * ms / 8000);
+                if (pace_budget < 256) pace_budget = 256;
+                if (pace_budget > 2 * chunk_max) pace_budget = 2 * chunk_max;
+            }
+            uint32_t budget = video_budget = pace_budget;
             uint32_t remaining = (uint32_t)pkt.len - video_offset;
             if (video_offset || remaining > budget || remaining > chunk_max) {
                 fragment_bytes = remaining < budget ? remaining : budget;
@@ -671,8 +679,18 @@ static void *host_write_packets(void *arg) {
             }
         }
         pthread_mutex_unlock(&ctx->client_mu);
-        if (video_budget || bulk) md_stream_budget_video_backlog(client, video_rate, video_rtt,
-            video_budget < chunk_max ? video_budget : chunk_max, bulk);
+        uint32_t backlog_chunk = video_budget < chunk_max ? video_budget : chunk_max;
+        if ((video_budget || bulk) && (bulk != socket_bulk ||
+            (video_budget && (socket_rate != video_rate || socket_rtt != video_rtt ||
+                              socket_chunk != backlog_chunk)))) {
+            md_stream_budget_video_backlog(client, video_rate, video_rtt, backlog_chunk, bulk);
+            if (video_budget) {
+                socket_rate = video_rate;
+                socket_rtt = video_rtt;
+                socket_chunk = backlog_chunk;
+            }
+            socket_bulk = bulk;
+        }
         int rc = stamp_len ? md_stream_send_progress(client, MD_PKT_FEATURE, stamp_seq,
                                                      stamp, (uint32_t)stamp_len) : 0;
         if (!rc && !fragments)
@@ -1972,7 +1990,7 @@ static bool host_enqueue_feature(HostCtx *ctx, const MdFeatureFrame *frame, uint
     for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i)
         if (ctx->file_ops[i].clipboard && ctx->file_ops[i].id == frame->operation_id)
             md_feature_queue_require(&w->feature, frame->operation_id, MD_CAP_CLIPBOARD);
-    pthread_cond_signal(&w->ready);
+    if (w->waiting) pthread_cond_signal(&w->ready);
     return true;
 }
 

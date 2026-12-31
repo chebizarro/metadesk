@@ -265,6 +265,7 @@ int md_stream_send_ping(MdStream *s);
 void md_stream_handle_pong(MdStream *s, const MdPacketHeader *hdr);
 
 /* Get current stream statistics. */
+uint32_t md_stream_avg_rtt_ms(const MdStream *s);
 void md_stream_get_stats(const MdStream *s, MdStreamStats *stats);
 
 /* Get the file descriptor (for poll/select integration). */

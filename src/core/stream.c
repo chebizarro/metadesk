@@ -1857,6 +1857,10 @@ void md_stream_handle_pong(MdStream *s, const MdPacketHeader *hdr) {
 
 /* ── Stats and utilities ─────────────────────────────────────── */
 
+uint32_t md_stream_avg_rtt_ms(const MdStream *s) {
+    return RLX_LOAD(s->avg_rtt_ms);
+}
+
 void md_stream_get_stats(const MdStream *s, MdStreamStats *stats) {
     if (!s || !stats) return;
     stats->last_rtt_ms  = RLX_LOAD(s->last_rtt_ms);
