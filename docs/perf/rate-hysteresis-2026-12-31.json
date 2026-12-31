@@ -1,0 +1,17 @@
+{
+  "base": "e1e261407b1a38a53fa6a044fcfee99d8fa4d235",
+  "candidate": "fe1ebf0",
+  "machine": "Apple M4 Max",
+  "fixture": "MD_ROUTE_ENCODED=jitter test_host_binding --audio-av-route",
+  "encoder": "FFmpeg h264_videotoolbox (640x360 CPU input)",
+  "measurement": "Interleaved base/candidate, three pairs, concurrent suite and other worktree activity. The base was built from git archive with only the rate-only rebuild log added. Rebuild counts exclude initial creation. IDRs are the fixture\u2019s encoded key-packet counts. The fixture uses simulated video presentation, not the production audio reset handler.",
+  "rejected_variant": "A symmetric 15% deadband skipped the initial audio headroom cut. It reduced each count by one but presented fewer frames (median 300 to 264). The final candidate preserves the cut.",
+  "runs": [
+    {"side": "base", "load_before": [6.8, 6.52, 7.02], "load_after": [6.73, 6.51, 7.01], "idrs": 11, "rebuilds": 8, "frames_shown": 306, "present_jitter_ms": 32.0, "capture_to_present_p95_ms": 222.4, "exit": 0},
+    {"side": "candidate", "load_before": [6.73, 6.51, 7.01], "load_after": [6.54, 6.48, 6.99], "idrs": 11, "rebuilds": 8, "frames_shown": 305, "present_jitter_ms": 21.3, "capture_to_present_p95_ms": 227.1, "exit": 0},
+    {"side": "base", "load_before": [6.54, 6.48, 6.99], "load_after": [6.19, 6.4, 6.96], "idrs": 11, "rebuilds": 8, "frames_shown": 298, "present_jitter_ms": 21.3, "capture_to_present_p95_ms": 227.4, "exit": 0},
+    {"side": "candidate", "load_before": [6.19, 6.4, 6.96], "load_after": [5.93, 6.34, 6.93], "idrs": 11, "rebuilds": 8, "frames_shown": 295, "present_jitter_ms": 10.7, "capture_to_present_p95_ms": 219.0, "exit": 0},
+    {"side": "base", "load_before": [5.93, 6.34, 6.93], "load_after": [6.0, 6.34, 6.92], "idrs": 11, "rebuilds": 8, "frames_shown": 294, "present_jitter_ms": 21.3, "capture_to_present_p95_ms": 226.8, "exit": 0},
+    {"side": "candidate", "load_before": [6.0, 6.34, 6.92], "load_after": [6.09, 6.34, 6.91], "idrs": 11, "rebuilds": 8, "frames_shown": 308, "present_jitter_ms": 32.0, "capture_to_present_p95_ms": 226.6, "exit": 0}
+  ]
+}
