@@ -23,7 +23,10 @@ dummy video and audio drivers, with simulated vsync. Each case holds the
 live audio + terminal session for 13 seconds after setup; the ordinary
 busy-stream guard still runs separately at its original resolution and duration.
 The benchmark checks the decoded resolution and reports wire FPS rather than
-requiring the calibration workload at every resolution to sustain 60 fps.
+requiring the calibration workload at every resolution to sustain 60 fps. The
+720p motion case also requires at least 100 capture-to-present samples and a p95
+no higher than the histogram bucket ending at about 67 ms. To run just that
+latency guard, set `MD_PERF_CASE=720p-motion`.
 
 ## What the numbers mean
 

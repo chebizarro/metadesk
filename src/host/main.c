@@ -130,7 +130,8 @@ typedef struct {
     bool started, awaiting_idr, close_pending, waiting;
     bool video_fragment_active, video_fragment_key, video_extended;
     uint32_t video_bitrate, video_pending_bytes;
-    uint64_t recovery_after_ns;
+    size_t video_idr_allowance;
+    uint64_t recovery_after_ns, video_pressure_until_ns;
 } HostWriter;
 
 typedef struct {
@@ -383,6 +384,7 @@ static void host_clear_video_queue(HostWriter *w) {
         HostSendPacket pkt = md_send_queue_pop(&w->video);
         host_video_payload_put(w, pkt.data, pkt.len);
     }
+    w->video_idr_allowance = 0;
 }
 
 /* client_mu held. Only this short enqueue/permit path borrows the stream
@@ -404,20 +406,24 @@ static void host_enqueue_packet(HostCtx *ctx, uint8_t type, uint32_t required_ca
     unsigned slots = q->capacity;
     size_t budget = MD_STREAM_MAX_PAYLOAD;
     if (video) {
-        if (!w->video_fragment_active && q->count < HOST_VIDEO_PACKETS)
+        if (!w->video_fragment_active && !q->count)
+            w->video_idr_allowance = 0;
+        if (!w->video_fragment_active && q->count < HOST_VIDEO_PACKETS && !w->video_idr_allowance)
             w->video_extended = false;
         if (w->video_extended) {
-            /* Keep at most 250–400 ms of target-rate bytes behind the
-             * fragment train, with a hard slot limit for tiny frames. */
+            /* Allow one IDR's drain time plus 250–400 ms of margin for
+             * its dependent frames, with hard byte and slot limits. Keep
+             * the allowance until the chain drains: shrinking it with
+             * the IDR's remaining bytes would evict the accrued prefix. */
             uint32_t rate = host_video_rate(ctx);
-            size_t burst = rate / (rate <= 2000000 ? 32u : 20u);
+            size_t burst = w->video_idr_allowance + rate / (rate <= 2000000 ? 32u : 20u);
             if (burst < budget) budget = burst;
         } else if (slots > HOST_VIDEO_PACKETS) slots = HOST_VIDEO_PACKETS;
     }
     if (q->count >= slots || ((!key || q->count) && (q->bytes > budget || len > budget - q->bytes))) {
         if (!video) goto fail;
         w->awaiting_idr = true;
-        if (!key && w->video_fragment_key) {
+        if (!key && (w->video_fragment_key || w->video_idr_allowance)) {
             /* The queued prefix still depends on this IDR and is usable.
              * Reject the suffix, not the already-admitted reference chain. */
             return;
@@ -503,6 +509,31 @@ static bool host_bulk_feature(MdWireFeature feature) {
 
 /* Idle credit for fragment-stream video pacing: about one frame at 60 fps. */
 #define HOST_VIDEO_PACE_BURST_NS UINT64_C(20000000)
+#define HOST_VIDEO_PRESSURE_HOLD_NS UINT64_C(1000000000)
+
+/* client_mu held. The encoder target is a congestion fallback, not a
+ * capacity measurement. Credit also sees queues beyond the local socket. */
+static bool host_video_needs_pacing(HostCtx *ctx, MdStream *client, uint64_t now_ns) {
+    uint32_t delay_ms;
+    bool sampled = md_stream_rtt_queue_ms(client, &delay_ms);
+    /* A narrow negotiated ceiling is our only path budget before a probe
+     * returns, including the initial IDR sent before audio START arrives. */
+    bool pressure = delay_ms >= 10 || (!sampled && host_video_rate(ctx) <= 2000000);
+#ifdef MD_HAVE_HOST_AUDIO
+    if (ctx->audio_live.op) {
+        const MdFeatureFlow *flow = &ctx->audio_live.op->flow[MD_FEATURE_HOST];
+        if (flow->cap > flow->consumed && ctx->audio_live.sent > flow->consumed) {
+            uint64_t half = (flow->cap - flow->consumed + 1) / 2;
+            /* A negotiated large credit window prevents drops during
+             * outages, but is not a latency budget. React when a second
+             * 20 ms block has gone out without an acknowledgement. */
+            if (ctx->audio_live.sent - flow->consumed >= (half < 2 ? half : 2)) pressure = true;
+        }
+    }
+#endif
+    if (pressure) ctx->writer.video_pressure_until_ns = now_ns + HOST_VIDEO_PRESSURE_HOLD_NS;
+    return now_ns < ctx->writer.video_pressure_until_ns;
+}
 
 /* A local TCP send window cannot see bottlenecks beyond a relay. Keep a
  * small scavenger quantum on narrow A/V routes instead of feeding a full
@@ -578,6 +609,7 @@ static void *host_write_packets(void *arg) {
             video_offset = 0;
             w->video_fragment_active = w->video_fragment_key = false;
             w->video_pending_bytes = 0;
+            w->video_idr_allowance = 0;
             if (w->awaiting_idr) host_request_video_recovery(ctx);
             pthread_mutex_unlock(&ctx->client_mu);
             if (md_stream_send_video_chunk(client, seq, NULL, 0, 0, 0))
@@ -587,7 +619,9 @@ static void *host_write_packets(void *arg) {
         }
         uint64_t now_ns = md_monotonic_ns();
         bool video_queued = video_offset || w->video.count;
-        bool video_ready = video_queued && (!chunks || now_ns >= next_video_ns);
+        bool paced = chunks && host_video_needs_pacing(ctx, client, now_ns);
+        if (!paced) next_video_ns = 0;
+        bool video_ready = video_queued && now_ns >= next_video_ns;
         HostSendPacket pkt;
         uint64_t ready_ns = 0;
         if (w->control.count) pkt = md_send_queue_pop(&w->control);
@@ -653,9 +687,10 @@ static void *host_write_packets(void *arg) {
             if (ms < 24) ms = 24;
             if (ms > 30) ms = 30;
 #ifdef MD_HAVE_HOST_AUDIO
-            /* At narrow rates, use smaller video turns while audio is
-             * active, without changing the aggregate video pacing rate. */
-            if (video_rate <= 2000000 && ctx->audio_live.op) ms = 8;
+            /* Keep a narrow A/V turn shorter than one 20 ms audio block.
+             * Smaller turns split more P-frames across TLS records and
+             * delay their completion without changing the paced rate. */
+            if (video_rate <= 2000000 && ctx->audio_live.op) ms = 14;
 #endif
             if (video_rate != pace_rate || ms != pace_ms) {
                 pace_rate = video_rate;
@@ -679,6 +714,7 @@ static void *host_write_packets(void *arg) {
                     video_send_started = MD_PERF_START();
                     w->video_fragment_active = w->video_extended = true;
                     w->video_fragment_key = pkt.video_key;
+                    if (pkt.video_key) w->video_idr_allowance = remaining;
                 }
                 if (more_video) {
                     pending_video = pkt;
@@ -763,6 +799,7 @@ static void *host_write_packets(void *arg) {
             }
             socket_bulk = bulk;
         }
+        uint64_t write_start = chunks ? md_monotonic_ns() : 0;
         int rc = stamp_len ? md_stream_send_progress(client, MD_PKT_FEATURE, stamp_seq,
                                                      stamp, (uint32_t)stamp_len) : 0;
         if (!rc && !fragments)
@@ -784,15 +821,11 @@ static void *host_write_packets(void *arg) {
             md_stream_close(client);
             goto done_unlocked;
         }
-        if (video_rate) {
-            /* Schedule from the previous deadline, not from when this write
-             * returned: counting the write's own blocking time as well paced
-             * video below its target (busy stream fell to ~47 fps, md-1ujr.33).
-             * Pacing stays at 1x the target, which keeps video from bloating a
-             * bottleneck queue ahead of audio (md-alwg); idle time banks at
-             * most HOST_VIDEO_PACE_BURST_NS so larger frames still pass. */
+        uint64_t sent_ns = chunks ? md_monotonic_ns() : 0;
+        if (video_rate && paced) {
+            /* Do not count the write's own blocking time twice. Bound idle
+             * credit while pacing so video cannot pile up ahead of audio. */
             uint64_t bytes = fragment_bytes ? fragment_bytes + fragments * MD_VIDEO_CHUNK_PREFIX : pkt.len;
-            uint64_t sent_ns = md_monotonic_ns();
             /* A keyframe on a measured low-RTT path can use one extra
              * 20 ms of accrued idle credit. Never raise the sustained rate
              * or the per-turn fragment budget. */
@@ -805,6 +838,8 @@ static void *host_write_packets(void *arg) {
         }
         if (fragment_bytes && !more_video) MD_PERF_END(video_send, video_send_started);
         pthread_mutex_lock(&ctx->client_mu);
+        if (chunks && sent_ns - write_start >= UINT64_C(8000000))
+            w->video_pressure_until_ns = sent_ns + HOST_VIDEO_PRESSURE_HOLD_NS;
         if (pkt.type == MD_PKT_VIDEO_FRAME && !more_video) {
             host_video_payload_put(w, pkt.data, pkt.len);
             ctx->frames_sent++;
@@ -841,7 +876,7 @@ static void host_shed_write_backlog(void *data) {
     HostCtx *ctx = data;
     pthread_mutex_lock(&ctx->client_mu);
     HostWriter *w = &ctx->writer;
-    if (w->started && w->video.count) {
+    if (w->started && w->video.count && !w->video_fragment_key && !w->video_idr_allowance) {
         host_clear_video_queue(w);
         w->awaiting_idr = true;
         host_request_video_recovery(ctx);
@@ -868,7 +903,8 @@ static int host_start_writer(HostCtx *ctx, MdStream *client) {
     w->stream = client;
     w->close_pending = false;
     w->video_bitrate = w->video_pending_bytes = 0;
-    w->recovery_after_ns = 0;
+    w->recovery_after_ns = w->video_pressure_until_ns = 0;
+    w->video_idr_allowance = 0;
     w->video_fragment_active = w->video_fragment_key = w->video_extended = false;
     ctx->client = update.grants.granted ? client : NULL;
     ctx->pkt_seq = ctx->video_seq_end = 0;

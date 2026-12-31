@@ -266,6 +266,8 @@ void md_stream_handle_pong(MdStream *s, const MdPacketHeader *hdr);
 
 /* Get current stream statistics. */
 uint32_t md_stream_avg_rtt_ms(const MdStream *s);
+/* Smoothed RTT above the session minimum; false before the first sample. */
+bool md_stream_rtt_queue_ms(const MdStream *s, uint32_t *delay_ms);
 void md_stream_get_stats(const MdStream *s, MdStreamStats *stats);
 
 /* Get the file descriptor (for poll/select integration). */

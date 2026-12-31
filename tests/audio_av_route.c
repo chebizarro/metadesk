@@ -373,7 +373,9 @@ static void *route_source(void *arg) {
                 }
                 route_encode_frame(r, next_video, requested);
             } else {
-                bool periodic = r->frames_sent % (r->shape->large_recovery ? 120 : 60) == 0;
+                bool narrow_recovery = r->shape->large_recovery && r->shape->bytes_per_s;
+                bool periodic = r->frames_sent % (narrow_recovery ? 240 :
+                    r->shape->large_recovery ? 120 : 60) == 0;
                 bool key = requested || periodic;
                 r->idrs += key;
                 /* The periodic scene change is large. Recovery IDRs encode the
@@ -382,7 +384,12 @@ static void *route_source(void *arg) {
                     (periodic || r->shape->large_recovery ? r->shape->idr_bytes : 12000) : 30000;
                 pthread_mutex_lock(&r->ctx->client_mu);
                 if (r->frames_sent % 30 == 0) host_enqueue_control(r->ctx, MD_PKT_PING, 0, NULL, 0);
-                unsigned delta_bytes = r->shape->large_recovery ? 10000 : 6000;
+                /* Leave room for TLS framing and audio, which consume a
+                 * larger share at 500 kbit/s. The IDR still takes long
+                 * enough to overrun the old 250 ms chain budget. */
+                unsigned delta_bytes = narrow_recovery ? r->shape->bytes_per_s /
+                    (r->shape->bytes_per_s <= 62500 ? 125 : 100) :
+                    r->shape->large_recovery ? 10000 : 6000;
                 host_enqueue(r->ctx, MD_PKT_VIDEO_FRAME, MD_CAP_VIDEO, video, key ? idr_bytes : delta_bytes,
                              host_frame_tag(r->ctx->control_epoch, 0), next_video, key);
                 pthread_mutex_unlock(&r->ctx->client_mu);
@@ -831,12 +838,15 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
      * video, md-1ujr.39); the synthetic high-RTT credit run asserts below. */
     if (shape->internet_jitter && r->encoder) return (unsigned)atomic_load(&md_test_failures) - failures_before;
     if (shape->large_recovery && !getenv("MD_ROUTE_LEGACY")) {
-        /* At 60 Hz, a 160 KiB IDR spans about ten capture periods. Keep
-         * its deltas and do not request another IDR. The separate clean and
-         * starvation profiles assert the audio latency and skew limits. */
+        /* Keep the dependent frames produced during a large IDR drain,
+         * without triggering a loop of encoder recovery requests. The
+         * separate clean and starvation profiles assert audio latency. */
         MD_CHECK(r->idrs <= 4);
         MD_CHECK(r->video_received * 10 >= r->frames_sent * 9);
-        MD_CHECK(r->nshown * 4 >= r->frames_sent * 3);
+        /* On the shaped links, playout can skip frames that missed their
+         * audio clock during serialization, even with intact references. */
+        if (shape->bytes_per_s) MD_CHECK(r->nshown * 3 >= r->frames_sent * 2);
+        else MD_CHECK(r->nshown * 4 >= r->frames_sent * 3);
         return (unsigned)atomic_load(&md_test_failures) - failures_before;
     }
     /* The product clock covers every played block; the markers sample the
@@ -909,6 +919,12 @@ static int test_audio_av_route(void) {
     static const RouteShape large_idr = {.name = "large recovery IDR at 60 fps",
         .delay_ns = 1 * ROUTE_MS, .buffer = 262144, .duration_ns = 6000 * ROUTE_MS,
         .idr_bytes = 160 * 1024, .large_recovery = true};
+    static const RouteShape large_idr_2m = {.name = "large recovery IDR at 2 Mbit/s",
+        .delay_ns = 10 * ROUTE_MS, .bytes_per_s = 250000, .buffer = 48000,
+        .duration_ns = 8000 * ROUTE_MS, .idr_bytes = 96 * 1024, .large_recovery = true};
+    static const RouteShape large_idr_500k = {.name = "large recovery IDR at 500 kbit/s",
+        .delay_ns = 10 * ROUTE_MS, .bytes_per_s = 62500, .buffer = 16000,
+        .duration_ns = 8000 * ROUTE_MS, .idr_bytes = 32 * 1024, .large_recovery = true};
     /* Stalls: an unlimited link that delivers nothing either way for 100 ms
      * each second, so no kernel backlog builds and only credit can starve
      * the host. Held credits make the host's blackout the outage plus a
@@ -938,6 +954,8 @@ static int test_audio_av_route(void) {
     }
     if (getenv("MD_ROUTE_LARGE_IDR")) {
         route_run(&large_idr, output);
+        route_run(&large_idr_2m, output);
+        route_run(&large_idr_500k, output);
         return md_test_report();
     }
     if (getenv("MD_ROUTE_STARVATION")) {
@@ -958,5 +976,7 @@ static int test_audio_av_route(void) {
     route_run(&congested, output);
     route_run(&starvation, output);
     route_run(&large_idr, output);
+    route_run(&large_idr_2m, output);
+    route_run(&large_idr_500k, output);
     return md_test_report();
 }
