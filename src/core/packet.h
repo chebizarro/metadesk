@@ -23,8 +23,11 @@ extern "C" {
 #define MD_VIDEO_CHUNK_MAX 8192u /* including prefix; fits one TLS record */
 #define MD_VIDEO_CHUNK_FRAME_MAX (16u * 1024u * 1024u)
 
+struct AVBufferRef;
+
 typedef struct {
     uint8_t *data;
+    struct AVBufferRef *buffer;
     uint32_t size, received;
 } MdVideoAssembly;
 
@@ -35,6 +38,10 @@ void md_video_assembly_clear(MdVideoAssembly *a);
 /* Returns 1 for a completed frame (ownership remains in a), 0 for a
  * partial frame or explicit abort, -1 for invalid input. */
 int md_video_assembly_add(MdVideoAssembly *a, const uint8_t *p, uint32_t len);
+
+/* Optional allocator supplies padded, reference-counted frame storage. */
+int md_video_assembly_add_ref(MdVideoAssembly *a, const uint8_t *p, uint32_t len,
+                             struct AVBufferRef *(*alloc)(void *, size_t), void *opaque);
 
 /* Packet types — spec §3.1 */
 typedef enum {

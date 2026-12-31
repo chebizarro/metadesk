@@ -3514,7 +3514,9 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
 #endif
         if (draining) receive_ms = 1; /* only what is already arriving */
         uint64_t recv_start = MD_PERF_START();
-        int ret = md_stream_recv(stream, &hdr, &payload, receive_ms);
+        AVBufferRef *video_ref = NULL;
+        int ret = md_stream_recv_video_ref(stream, &hdr, &payload, &video_ref, receive_ms);
+        bool pooled = video_ref != NULL;
         if (!ret && hdr.type == MD_PKT_VIDEO_FRAME) MD_PERF_END(video_receive, recv_start);
 
         if (ret == 1) {
@@ -3559,7 +3561,8 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
 
             int64_t dec_start = now_us();
 
-            ret = md_decoder_submit(decoder, payload, hdr.payload_len, hdr.sequence);
+            ret = pooled ? md_decoder_submit_ref(decoder, &video_ref, hdr.payload_len, hdr.sequence)
+                         : md_decoder_submit(decoder, payload, hdr.payload_len, hdr.sequence);
             if (ret == 0) {
                 ctx.video_decoder = decoder;
                 md_decoder_poll_native(decoder, on_decoded, &ctx);
@@ -3781,7 +3784,8 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
             break;
         }
 
-        free(payload);
+        if (pooled) av_buffer_unref(&video_ref);
+        else free(payload);
 
         pump_client_audio(&ctx);
         if (!drain_until) drain_until = md_monotonic_ns() + CLIENT_DRAIN_NS;

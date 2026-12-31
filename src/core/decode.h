@@ -41,6 +41,11 @@ typedef void (*MdDecodeCallback)(const MdDecodedFrame *frame, void *userdata);
  * Returns NULL on failure. */
 MdDecoder *md_decoder_create(void);
 
+struct AVBufferRef;
+/* Requires zeroed FFmpeg tail padding. Takes *buffer (sets it to NULL)
+ * after validation, even if the codec rejects the packet. */
+int md_decoder_submit_ref(MdDecoder *dec, struct AVBufferRef **buffer, size_t size, int64_t pts);
+
 /* Submit an encoded packet for decoding.
  * data: H.264 NAL unit(s)
  * size: byte count

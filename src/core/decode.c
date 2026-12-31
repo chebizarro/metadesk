@@ -201,6 +201,8 @@ MdDecoder *md_decoder_create(void) {
     return dec;
 }
 
+static int submit_packet(MdDecoder *dec, int64_t pts);
+
 int md_decoder_submit(MdDecoder *dec, const uint8_t *data,
                       size_t size, int64_t pts) {
     if (!dec || !data || size == 0 || !dec->ctx)
@@ -220,11 +222,27 @@ int md_decoder_submit(MdDecoder *dec, const uint8_t *data,
         return -1;
 
     memcpy(dec->pkt->data, data, size);
+    return submit_packet(dec, pts);
+}
+
+int md_decoder_submit_ref(MdDecoder *dec, AVBufferRef **buffer, size_t size, int64_t pts) {
+    if (!dec || !dec->ctx || !buffer || !*buffer || !size || size > INT_MAX ||
+        (*buffer)->size < size + AV_INPUT_BUFFER_PADDING_SIZE) return -1;
+
+    av_packet_unref(dec->pkt);
+    dec->pkt->buf = *buffer;
+    *buffer = NULL;
+    dec->pkt->data = dec->pkt->buf->data;
+    dec->pkt->size = (int)size;
+    return submit_packet(dec, pts);
+}
+
+static int submit_packet(MdDecoder *dec, int64_t pts) {
     dec->pkt->pts = pts;
     dec->pkt->dts = pts;
 
     uint64_t decode_start = MD_PERF_START();
-    ret = avcodec_send_packet(dec->ctx, dec->pkt);
+    int ret = avcodec_send_packet(dec->ctx, dec->pkt);
     MD_PERF_END(decode_submit, decode_start);
     av_packet_unref(dec->pkt);
 

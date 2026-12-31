@@ -28,6 +28,8 @@
  * Plain streams never take ssl_mu.
  */
 #include "stream.h"
+#include <libavcodec/defs.h>
+#include <libavutil/buffer.h>
 #include "perf.h"
 #include "feature_wire.h"
 #include "md_time.h"
@@ -99,6 +101,10 @@ struct MdStream {
     uint64_t     recv_frame_deadline_ns;
     bool         recv_video_chunks;
     MdVideoAssembly assembly;
+    AVBufferPool *video_pool;
+    size_t video_pool_capacity;
+    AVBufferRef *recv_video_ref;
+    uint8_t *chunk_scratch;
     uint64_t     assembly_deadline_ns;
 
     /* TLS (NULL when plaintext). ssl_mu serialises every call into ssl and
@@ -1535,8 +1541,32 @@ void md_stream_enable_video_chunks(MdStream *s) {
     s->recv_video_chunks = true;
 }
 
-int md_stream_recv(MdStream *s, MdPacketHeader *hdr,
-                   uint8_t **payload_out, uint32_t timeout_ms) {
+static AVBufferRef *receive_video_buffer(void *opaque, size_t size) {
+    MdStream *s = opaque;
+    if (size > s->video_pool_capacity) {
+        size_t capacity = 4096;
+        while (capacity < size) capacity *= 2;
+        AVBufferPool *pool = av_buffer_pool_init(capacity + AV_INPUT_BUFFER_PADDING_SIZE, NULL);
+        if (!pool) return NULL;
+        /* Outstanding decoder refs keep the old pool alive until released. */
+        av_buffer_pool_uninit(&s->video_pool);
+        s->video_pool = pool;
+        s->video_pool_capacity = capacity;
+    }
+    AVBufferRef *ref = av_buffer_pool_get(s->video_pool);
+    if (ref) memset(ref->data + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+    return ref;
+}
+
+static void receive_payload_clear(MdStream *s) {
+    if (s->recv_video_ref) av_buffer_unref(&s->recv_video_ref);
+    else if (s->recv_payload != s->chunk_scratch) free(s->recv_payload);
+    s->recv_payload = NULL;
+}
+
+static int stream_recv(MdStream *s, MdPacketHeader *hdr, uint8_t **payload_out,
+                       AVBufferRef **video_ref, uint32_t timeout_ms) {
+    if (video_ref) *video_ref = NULL;
     if (!s || !RLX_LOAD(s->connected) || !hdr)
         return -1;
 
@@ -1583,7 +1613,13 @@ next_packet:
             goto incomplete;
         }
         if (s->recv_header.payload_len > 0) {
-            s->recv_payload = malloc(s->recv_header.payload_len);
+            if (video_ref && s->recv_header.type == MD_PKT_VIDEO_FRAME) {
+                s->recv_video_ref = receive_video_buffer(s, s->recv_header.payload_len);
+                if (s->recv_video_ref) s->recv_payload = s->recv_video_ref->data;
+            } else if (s->recv_header.type == MD_PKT_VIDEO_CHUNK) {
+                if (!s->chunk_scratch) s->chunk_scratch = malloc(MD_VIDEO_CHUNK_MAX);
+                s->recv_payload = s->chunk_scratch;
+            } else s->recv_payload = malloc(s->recv_header.payload_len);
             if (!s->recv_payload) {
                 stream_note(s, "out of memory receiving %u bytes", s->recv_header.payload_len);
                 ret = -1;
@@ -1622,13 +1658,13 @@ next_packet:
     if (chunk) {
         bool first = !s->assembly.data;
         if (!first && md_monotonic_ns() >= s->assembly_deadline_ns) ret = -1;
-        else ret = md_video_assembly_add(&s->assembly, s->recv_payload, hdr->payload_len);
+        else ret = md_video_assembly_add_ref(&s->assembly, s->recv_payload, hdr->payload_len,
+                                              video_ref ? receive_video_buffer : NULL, s);
         if (ret < 0) {
             stream_note(s, "invalid video fragment");
             goto incomplete;
         }
-        free(s->recv_payload);
-        s->recv_payload = NULL;
+        receive_payload_clear(s);
         if (first) s->assembly_deadline_ns = md_monotonic_ns() + RECEIVE_SILENCE_NS +
             s->assembly.size * RECEIVE_NS_PER_BYTE;
         if (s->liveness && s->assembly.data && record_receive_progress(s, 0, true) < 0) {
@@ -1639,6 +1675,7 @@ next_packet:
             hdr->type = MD_PKT_VIDEO_FRAME;
             hdr->payload_len = s->assembly.size;
             s->recv_payload = s->assembly.data;
+            s->recv_video_ref = s->assembly.buffer;
             s->assembly = (MdVideoAssembly){0};
         }
     }
@@ -1646,9 +1683,12 @@ next_packet:
     s->recv_frame_deadline_ns = 0;
     s->recv_header_ready = false;
     if (chunk && !ret) goto next_packet;
-    if (payload_out) *payload_out = s->recv_payload;
-    else free(s->recv_payload);
-    s->recv_payload = NULL;
+    if (payload_out) {
+        *payload_out = s->recv_payload;
+        if (video_ref) *video_ref = s->recv_video_ref;
+        s->recv_payload = NULL;
+        s->recv_video_ref = NULL;
+    } else receive_payload_clear(s);
     return 0;
 
 incomplete:
@@ -1658,14 +1698,22 @@ incomplete:
     }
     if (ret < 0) {
         md_stream_close(s);
-        free(s->recv_payload);
-        s->recv_payload = NULL;
+        receive_payload_clear(s);
         md_video_assembly_clear(&s->assembly);
         s->recv_payload_bytes = s->recv_header_bytes = 0;
         s->recv_frame_deadline_ns = 0;
         s->recv_header_ready = false;
     }
     return ret;
+}
+
+int md_stream_recv(MdStream *s, MdPacketHeader *hdr, uint8_t **payload_out, uint32_t timeout_ms) {
+    return stream_recv(s, hdr, payload_out, NULL, timeout_ms);
+}
+
+int md_stream_recv_video_ref(MdStream *s, MdPacketHeader *hdr, uint8_t **payload_out,
+                             AVBufferRef **video_ref, uint32_t timeout_ms) {
+    return stream_recv(s, hdr, payload_out, video_ref, timeout_ms);
 }
 
 /* Session binding deadlines share md_session_prepare_binding()'s clock. */
@@ -1832,7 +1880,9 @@ void md_stream_destroy(MdStream *s) {
     md_socket_close(s->wake_write);
 #endif
     pthread_mutex_destroy(&s->ssl_mu);
-    free(s->recv_payload);
+    receive_payload_clear(s);
+    free(s->chunk_scratch);
     md_video_assembly_clear(&s->assembly);
+    av_buffer_pool_uninit(&s->video_pool);
     free(s);
 }

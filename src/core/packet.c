@@ -3,6 +3,7 @@
  * Wire format encode/decode. See spec §3.1.
  */
 #include "packet.h"
+#include <libavutil/buffer.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,11 +36,17 @@ void md_video_chunk_prefix(uint8_t *p, uint32_t size, uint32_t offset) {
 }
 
 void md_video_assembly_clear(MdVideoAssembly *a) {
-    free(a->data);
+    if (a->buffer) av_buffer_unref(&a->buffer);
+    else free(a->data);
     *a = (MdVideoAssembly){0};
 }
 
 int md_video_assembly_add(MdVideoAssembly *a, const uint8_t *p, uint32_t len) {
+    return md_video_assembly_add_ref(a, p, len, NULL, NULL);
+}
+
+int md_video_assembly_add_ref(MdVideoAssembly *a, const uint8_t *p, uint32_t len,
+                             AVBufferRef *(*alloc)(void *, size_t), void *opaque) {
     if (!p || len < MD_VIDEO_CHUNK_PREFIX || len > MD_VIDEO_CHUNK_MAX) return -1;
     uint32_t size = read_u32(p), offset = read_u32(p + 4);
     uint32_t count = len - MD_VIDEO_CHUNK_PREFIX;
@@ -50,7 +57,10 @@ int md_video_assembly_add(MdVideoAssembly *a, const uint8_t *p, uint32_t len) {
     if (!count || size > MD_VIDEO_CHUNK_FRAME_MAX || offset >= size || count > size - offset ||
         offset != a->received || (a->data && a->size != size)) return -1;
     if (!a->data) {
-        a->data = malloc(size);
+        if (alloc) {
+            a->buffer = alloc(opaque, size);
+            if (a->buffer) a->data = a->buffer->data;
+        } else a->data = malloc(size);
         if (!a->data) return -1;
         a->size = size;
     }

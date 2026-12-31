@@ -8,10 +8,10 @@
 #include <stdio.h>
 #include "stream.h"
 #include "ui.h"
-static int fixture_recv(MdStream *, MdPacketHeader *, uint8_t **, uint32_t);
+static int fixture_recv(MdStream *, MdPacketHeader *, uint8_t **, struct AVBufferRef **, uint32_t);
 static MdOverlayAction fixture_take_action(void *ctx, MdStream *stream, MdOverlay *overlay);
 #define main md_client_main_not_run
-#define md_stream_recv fixture_recv
+#define md_stream_recv_video_ref fixture_recv
 /* Only pump_client_ui calls this; ctx and stream are its parameters. */
 #define md_overlay_take_action(overlay) fixture_take_action(ctx, stream, overlay)
 /* terminal_view.h's declaration becomes fixture_terminal_receive's. */
@@ -19,7 +19,7 @@ static MdOverlayAction fixture_take_action(void *ctx, MdStream *stream, MdOverla
 #include "../src/client/main.c"
 #undef md_terminal_receive
 #undef md_overlay_take_action
-#undef md_stream_recv
+#undef md_stream_recv_video_ref
 #undef main
 
 /* Count video packets received from the wire, not frames shown at vsync. */
@@ -29,8 +29,8 @@ static unsigned video_intervals;
 static uint64_t first_video_ns;
 
 static int fixture_recv(MdStream *stream, MdPacketHeader *hdr, uint8_t **payload,
-                        uint32_t timeout_ms) {
-    int rc = md_stream_recv(stream, hdr, payload, timeout_ms);
+                        AVBufferRef **video_ref, uint32_t timeout_ms) {
+    int rc = md_stream_recv_video_ref(stream, hdr, payload, video_ref, timeout_ms);
     if (!rc && hdr->type == MD_PKT_VIDEO_FRAME && sample_video &&
         video_intervals < VIDEO_SAMPLE_INTERVALS) {
         uint64_t now = md_monotonic_ns();

@@ -214,6 +214,12 @@ void md_stream_budget_video_backlog(MdStream *s, uint32_t bitrate, uint32_t rtt_
 int md_stream_recv(MdStream *s, MdPacketHeader *hdr,
                    uint8_t **payload_out, uint32_t timeout_ms);
 
+/* Viewer receive lane. Use consistently from the first streaming receive.
+ * If *video_ref is non-NULL, payload aliases that ref and must not be freed
+ * separately. Otherwise the normal malloc ownership contract applies. */
+int md_stream_recv_video_ref(MdStream *s, MdPacketHeader *hdr, uint8_t **payload_out,
+                             struct AVBufferRef **video_ref, uint32_t timeout_ms);
+
 /* Host candidate gate. First packet must be a bounded SESSION_INFO bind.
  * Consumes the session reservation once, sends a secret-free authoritative
  * acceptance ACK, then attaches the grant to this stream. On failure closes
