@@ -55,6 +55,7 @@ typedef struct {
     uint64_t outage_every_ns, outage_ns;
     uint64_t duration_ns;
     double download_min_mib_s;
+    bool download_progress_only;
     bool internet_jitter;         /* 50–500 ms base RTT, varying reverse delay */
     bool large_recovery;
     enum { ROUTE_CLEAN, ROUTE_STALLS, ROUTE_CONGESTED } kind;
@@ -411,7 +412,8 @@ static void route_download_pump(Route *r) {
     pthread_mutex_lock(&ctx->client_mu);
     if (flow->next < flow->cap) {
         size_t len = flow->cap - flow->next;
-        if (len > sizeof(body)) len = sizeof(body);
+        size_t chunk_limit = host_download_chunk_limit(ctx);
+        if (len > chunk_limit) len = chunk_limit;
         const MdFeatureFrame data = {.feature = MD_WIRE_FILES_READ, .kind = MD_FEATURE_DATA,
             .operation_id = 2, .position = flow->next, .body = body, .body_len = len};
         if (host_enqueue_feature(ctx, &data, ctx->control_epoch, MD_SEND_PROGRESS))
@@ -659,7 +661,7 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     memset(&ctx, 0, sizeof(ctx));
     ctx.session = &s;
     ctx.services = &services;
-    ctx.audio_credit_window = shape->internet_jitter || download;
+    ctx.audio_credit_window = shape->internet_jitter || (download && !shape->download_progress_only);
     ctx.quality.bitrate = shape->bytes_per_s ? (uint32_t)shape->bytes_per_s * 8 : MD_ENCODER_DEFAULT_BITRATE;
     atomic_init(&r->fresh_rtt, 0);
     if (getenv("MD_ROUTE_ENCODED")) {
@@ -800,7 +802,8 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
             download_flow.next * 1e9 / ((stop - download_start) * 1048576.0) : 0;
         printf("  download '%s': %.3f MiB/s, %llu bytes (%s)\n", shape->name, rate,
                (unsigned long long)download_flow.next, download_end ? "complete" : "incomplete");
-        MD_CHECK(download_end && rate >= shape->download_min_mib_s);
+        MD_CHECK((download_end || shape->download_progress_only) && rate >= shape->download_min_mib_s);
+        if (shape->download_progress_only) MD_CHECK(!r->starved && r->resets == 1);
     }
     uint64_t writer_cpu_ns = route_thread_cpu_ns(ctx.writer.thread);
     MdStreamStats writer_sample;
@@ -976,6 +979,14 @@ static int test_audio_av_route(void) {
         md_perf_init();
         route_run(shape, output);
         md_perf_finish();
+        return md_test_report();
+    }
+    if (getenv("MD_ROUTE_DOWNLOAD_NARROW")) {
+        RouteShape files = starvation;
+        files.name = "md-alwg with download";
+        files.download_min_mib_s = 0.015; /* Over twice the old 6.7 KiB/s cap. */
+        files.download_progress_only = true;
+        route_run(&files, output);
         return md_test_report();
     }
     if (getenv("MD_ROUTE_DOWNLOAD")) {

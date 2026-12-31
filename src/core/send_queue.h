@@ -57,9 +57,10 @@ bool md_feature_queue_take(MdSendQueue *queue, bool video_pending,
     MdFeatureFileBucket *files, uint64_t now_ns, MdSendPacket *packet, uint64_t *ready_ns);
 
 /* File DATA follows audio and reliable features, and uses idle video turns
- * with socket room until file_due_ns. A zero deadline disables forced turns. */
+ * with socket room until file_due_ns. file_due_only disables idle bursts;
+ * a zero deadline disables forced turns. */
 bool md_feature_queue_take_scavenger(MdSendQueue *queue, bool video_pending,
-    size_t (*file_room)(void *), void *file_context, uint64_t file_due_ns,
+    size_t (*file_room)(void *), void *file_context, uint64_t file_due_ns, bool file_due_only,
     uint64_t now_ns, MdSendPacket *packet, uint64_t *ready_ns);
 
 #endif

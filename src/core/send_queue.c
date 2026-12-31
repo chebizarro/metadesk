@@ -191,7 +191,7 @@ static bool rr_before(uint64_t a, uint64_t b, uint64_t last) {
 }
 
 static bool feature_queue_take(MdSendQueue *q, bool video, MdFeatureFileBucket *files,
-    size_t (*file_room)(void *), void *file_context, uint64_t file_due_ns,
+    size_t (*file_room)(void *), void *file_context, uint64_t file_due_ns, bool file_due_only,
     uint64_t now_ns, MdSendPacket *packet, uint64_t *ready_ns) {
     /* A capture block is 20 ms. Do not send an entire stale burst after
      * TCP was stuck; packet indices preserve the resulting discontinuity. */
@@ -256,6 +256,10 @@ static bool feature_queue_take(MdSendQueue *q, bool video, MdFeatureFileBucket *
          * the socket backlog heuristic. Audio and control still go first. */
         bool due = file_due_ns && now_ns >= file_due_ns;
         if (!due && video) return false;
+        if (!due && file_due_only) {
+            *ready_ns = file_due_ns;
+            return false;
+        }
         if (!due && slot(q, scavenger)->len > file_room(file_context)) {
             /* Socket drain does not signal the producer condition. Wake on
              * new foreground work immediately, or recheck the blocked file. */
@@ -272,12 +276,12 @@ static bool feature_queue_take(MdSendQueue *q, bool video, MdFeatureFileBucket *
 
 bool md_feature_queue_take(MdSendQueue *q, bool video, MdFeatureFileBucket *files,
     uint64_t now_ns, MdSendPacket *packet, uint64_t *ready_ns) {
-    return feature_queue_take(q, video, files, NULL, NULL, 0, now_ns, packet, ready_ns);
+    return feature_queue_take(q, video, files, NULL, NULL, 0, false, now_ns, packet, ready_ns);
 }
 
 bool md_feature_queue_take_scavenger(MdSendQueue *q, bool video,
-    size_t (*file_room)(void *), void *file_context, uint64_t file_due_ns,
+    size_t (*file_room)(void *), void *file_context, uint64_t file_due_ns, bool file_due_only,
     uint64_t now_ns, MdSendPacket *packet, uint64_t *ready_ns) {
-    return feature_queue_take(q, video, NULL, file_room, file_context, file_due_ns,
+    return feature_queue_take(q, video, NULL, file_room, file_context, file_due_ns, file_due_only,
                               now_ns, packet, ready_ns);
 }
