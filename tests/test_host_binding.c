@@ -3077,14 +3077,59 @@ static void expect_availability(Pair p, uint32_t grants, MdWireFeature feature,
     free(payload);
 }
 
+#include "file_loopback_fixture.inc"
+
+HostFileResult host_files_test_wait(HostFiles *, const HostOperationOwner *, HostFileDirection, const char *);
+
+#ifndef _WIN32
+static bool availability_lease_valid(void *data) { (void)data; return true; }
+static void availability_lease_ref(void *data) { (void)data; }
+
+/* Reuse the files service's on-demand revalidation, as an MCP operation can
+ * do even when the viewer's start controls are hidden. */
+static void probe_file_root(HostServices *services, HostFileDirection direction,
+                            const MdCapabilityRoot *root, bool lost) {
+    HostFiles *files = host_services_files(services);
+    HostOperationOwner owner = {.kind = HOST_OWNER_STDIO, .generation = atomic_load(&services->generation),
+        .id.stdio_connection = 1};
+    const char path[] = "missing/leaf";
+    HostFileSpec spec = {.direction = direction, .root = root->id, .path = path, .path_len = sizeof(path) - 1};
+    HostFileLease lease = {NULL, availability_lease_valid, availability_lease_ref, availability_lease_ref};
+    HostFileResult start = host_files_begin(files, &owner, lease, &spec);
+    if (start.code != MD_MCP_OK) abort();
+    HostFileResult result = host_files_test_wait(files, &owner, direction, start.handle);
+    MD_CHECK(result.code == (lost ? MD_MCP_UNAVAILABLE : MD_MCP_DENIED));
+    host_file_result_clear(&result);
+    host_file_result_clear(&start);
+}
+#endif
+
 static void test_shell_availability_and_late_start(void) {
-    const uint32_t features = MD_FEATURE_SHELL | MD_FEATURE_FILES_READ;
-    const MdCapabilityPolicy config = {.enabled = features};
+    const uint32_t features = MD_FEATURE_SHELL | MD_FEATURE_FILES_READ | MD_FEATURE_FILES_WRITE;
+    MdCapabilityPolicy config = {.enabled = features, .read_count = 2, .write_count = 2,
+        .read_roots = {{.id = "read-a"}, {.id = "read-b"}},
+        .write_roots = {{.id = "write-a"}, {.id = "write-b"}}};
+#ifndef _WIN32
+    char dir[MD_POLICY_PATH_MAX];
+    HostInstanceLock file_lock;
+    fx_tempdir(dir, "file-availability");
+    fx_lock(&file_lock, dir);
+    for (size_t i = 0; i < 2; ++i) {
+        fx_join(config.read_roots[i].path, dir, config.read_roots[i].id);
+        fx_join(config.write_roots[i].path, dir, config.write_roots[i].id);
+        fx_mkdir(config.read_roots[i].path);
+        fx_mkdir(config.write_roots[i].path);
+    }
+#endif
     HostServices services;
     MdHostAccess access;
     MD_CHECK(host_services_init(&services, &config));
     MD_CHECK(!md_host_access_init(&access));
     host_services_bind_status(&services, &access);
+#ifndef _WIN32
+    host_services_start_files(&services, &file_lock);
+    host_services_status_arm(&services, MD_FEATURE_FILES_WRITE);
+#endif
     md_host_access_set_features(&access, features);
 
     FeaturePolicy scope = {MD_CAP_VIDEO, features};
@@ -3127,19 +3172,33 @@ static void test_shell_availability_and_late_start(void) {
 
     /* No media, operation or management traffic should be needed to wake the writer. */
     host_services_status_arm(&services, MD_FEATURE_FILES_READ);
-    host_services_status_set(&services, MD_FEATURE_FILES_READ, HOST_FEATURE_DEGRADED);
-    expect_availability(p, features, MD_WIRE_FILES_READ, MD_FEATURE_DEGRADED, 0);
-    pthread_mutex_lock(&services.status_mu);
-    MD_CHECK(services.armed & MD_FEATURE_FILES_READ);
-    pthread_mutex_unlock(&services.status_mu);
-    host_services_status_set(&services, MD_FEATURE_FILES_READ, HOST_FEATURE_FAILED);
-    expect_availability(p, features, MD_WIRE_FILES_READ, MD_FEATURE_UNAVAILABLE, MD_FEATURE_FILES_READ);
-    host_services_status_arm(&services, MD_FEATURE_FILES_READ);
-    expect_availability(p, features, MD_WIRE_FILES_READ, MD_FEATURE_AVAILABLE, 0);
+#ifndef _WIN32
+    for (unsigned d = 0; d < 2; ++d) {
+        const MdCapabilityRoot *roots = d == HOST_FILE_READ ? config.read_roots : config.write_roots;
+        MdWireFeature wire_feature = d == HOST_FILE_READ ? MD_WIRE_FILES_READ : MD_WIRE_FILES_WRITE;
+        uint32_t bit = md_feature_grant(wire_feature);
+        char moved[2][MD_POLICY_PATH_MAX];
+        for (size_t n = 0; n < 2; ++n) {
+            fx_join(moved[n], dir, n ? "moved-b" : "moved-a");
+            if (rename(roots[n].path, moved[n])) abort();
+            probe_file_root(&services, d, &roots[n], true);
+            expect_availability(p, features, wire_feature,
+                n ? MD_FEATURE_UNAVAILABLE : MD_FEATURE_DEGRADED, n ? bit : 0);
+            MD_CHECK(host_grant_update(&ctx).grants.features == features);
+        }
+        for (size_t n = 0; n < 2; ++n) {
+            if (rename(moved[n], roots[n].path)) abort();
+            probe_file_root(&services, d, &roots[n], false);
+            expect_availability(p, features, wire_feature,
+                n ? MD_FEATURE_AVAILABLE : MD_FEATURE_DEGRADED, 0);
+            MD_CHECK(host_grant_update(&ctx).grants.features == features);
+        }
+    }
+#endif
 
     MD_CHECK(!access.feature_stop(access.feature_data, MD_FEATURE_SHELL, 0));
     expect_availability(p, features, MD_WIRE_SHELL, MD_FEATURE_DISARMED, MD_FEATURE_SHELL);
-    MD_CHECK(md_host_access_features(&access) == MD_FEATURE_FILES_READ);
+    MD_CHECK(md_host_access_features(&access) == (MD_FEATURE_FILES_READ | MD_FEATURE_FILES_WRITE));
     MD_CHECK(host_grant_update(&ctx).grants.features == features);
     const uint8_t body[] = "{}";
     MdFeatureFrame start = {.kind = MD_FEATURE_START, .feature = MD_WIRE_SHELL,
@@ -3169,6 +3228,14 @@ static void test_shell_availability_and_late_start(void) {
     pthread_mutex_destroy(&ctx.client_mu);
     destroy_pair(p);
     host_services_destroy(&services);
+#ifndef _WIN32
+    for (size_t i = 0; i < 2; ++i) {
+        MD_CHECK(!rmdir(config.read_roots[i].path));
+        MD_CHECK(!rmdir(config.write_roots[i].path));
+    }
+    fx_unlock(&file_lock, dir);
+    MD_CHECK(!rmdir(dir));
+#endif
     md_host_access_destroy(&access);
 }
 
@@ -3418,10 +3485,6 @@ done:
     host_capture_owner_destroy(owner);
 }
 #endif
-
-#include "file_loopback_fixture.inc"
-
-HostFileResult host_files_test_wait(HostFiles *, const HostOperationOwner *, HostFileDirection, const char *);
 
 static void send_file_frame(Pair p, HostCtx *ctx, MdFeatureFrame f) {
     uint8_t encoded[MD_FEATURE_PAYLOAD_MAX];

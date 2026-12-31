@@ -402,6 +402,13 @@ static void render_features(MdManagerAccess *self,const cJSON *snapshot,gboolean
         gboolean armed=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(f,"armed"));
         g_autofree char *state=g_strdup_printf("%s%s",md_manager_json_string(f,"state"),armed?" · Armed":"");
         feature_row(self,snapshot,name,name,state,NULL,armed||cJSON_GetArraySize(ops),enabled);
+        const cJSON *roots=cJSON_GetObjectItemCaseSensitive(f,"unavailable_roots"), *root;
+        if (cJSON_IsArray(roots)) cJSON_ArrayForEach(root,roots) {
+            const char *id=cJSON_GetStringValue(root);
+            if (!id || !*id) continue;
+            g_autofree char *detail=g_strdup_printf("Root %.32s unavailable",id);
+            feature_row(self,snapshot,name,name,detail,NULL,FALSE,enabled);
+        }
         if (!cJSON_IsArray(ops)) continue;
         cJSON_ArrayForEach(op,ops) {
             const char *id=md_manager_json_string(op,"operation_id");
