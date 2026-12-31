@@ -2302,6 +2302,11 @@ if enable_nip5f and (host_os == 'linux' or host_os == 'darwin')
   test('managed co-host lifecycle and instance lock', accounts_python,
     args : [files('tests/test_cohost.py'), metadesk_host, test_host_binding, access_signer_fixture] + screenshot_test_args,
     timeout : 90)
+  if host_os == 'darwin' and audio_found and dep_png.found()
+    test('native co-host screenshot then first audio recording', accounts_python,
+      args : [files('tests/live_cohost_audio.py'), metadesk_host, access_signer_fixture],
+      timeout : 60, workdir : meson.current_build_dir(), suite : 'live', is_parallel : false)
+  endif
   test('access feature grants live co-host', accounts_python,
     args : [files('tests/test_access_features_cli.py'), metadesk_host, test_host_binding, access_signer_fixture],
     timeout : 90, is_parallel : false) # one capability-enabled host per desktop session

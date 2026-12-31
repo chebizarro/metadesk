@@ -521,13 +521,6 @@ static void test_fit_and_scale(void)
 }
 
 /* md-6c4f: frame timestamps live on md_capture_clock_ns()'s clock. */
-#ifdef __APPLE__
-static bool within_ns(uint64_t a, uint64_t b, uint64_t tol)
-{
-    return (a > b ? a - b : b - a) <= tol;
-}
-#endif
-
 static void test_frame_clock(void)
 {
     const uint64_t S = 1000000000ull, MS = 1000000ull;
@@ -542,9 +535,8 @@ static void test_frame_clock(void)
     MD_CHECK(md_capture_rebase_ns(0, 6000, 5000) == 0);
     MD_CHECK(md_capture_rebase_ns(0, UINT64_MAX, UINT64_MAX) == 0);
 
-    /* The md-6c4f shape, from a real Mac: host clock (mach_absolute_time)
-     * 907293 s, CLOCK_MONOTONIC 1173717 s after 266424 s asleep. A 5 ms old
-     * PTS must come out 5 ms before monotonic now, not 74 h. */
+    /* When two clocks have different epochs, preserve the frame's age, not
+     * its absolute timestamp. This pair is from a Mac after 266424 s asleep. */
     const uint64_t host_now = 907293 * S, mono_now = 1173717 * S;
     MD_CHECK(md_capture_rebase_ns(host_now - 5 * MS, host_now, mono_now) ==
              mono_now - 5 * MS);
@@ -557,22 +549,14 @@ static void test_frame_clock(void)
     MD_CHECK(a < (uint64_t)time(NULL) / 2 * S);
 
 #ifdef __APPLE__
-    /* SCK's PTS clock (the CoreMedia host clock) is CLOCK_UPTIME_RAW, and
-     * a host-time stamp rebased with it lands on CLOCK_MONOTONIC (read via
-     * the libSystem-only clock_gettime_nsec_np). Generous slack: the bug
-     * is off by the machine's total sleep time or by ~1.8e18 ns. */
-    const uint64_t slack = 250 * MS;
-    const CMTime host = CMClockGetTime(CMClockGetHostTimeClock());
-    const uint64_t uptime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    const uint64_t host_ns = (uint64_t)CMTimeConvertScale(host, (int32_t)S,
-        kCMTimeRoundingMethod_Default).value;
-    MD_CHECK(within_ns(host_ns, uptime, slack));
-
-    const uint64_t mono = md_capture_clock_ns();
-    const uint64_t ref = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    MD_CHECK(within_ns(mono, ref, slack));
-    const uint64_t ts = md_capture_rebase_ns(host_ns - 5 * MS, host_ns, mono);
-    MD_CHECK(ts <= ref && within_ns(ts, ref - 5 * MS, slack));
+    /* Bracket the capture clock with CoreMedia readings rather than assume
+     * the test thread can't be preempted between clock reads. */
+    CMClockRef clock = CMClockGetHostTimeClock();
+    const CMTime first = CMClockGetTime(clock);
+    const uint64_t stamp = md_capture_clock_ns();
+    const CMTime last = CMClockGetTime(clock);
+    const CMTime scaled = CMTimeMake((int64_t)stamp, (int32_t)S);
+    MD_CHECK(CMTimeCompare(first, scaled) <= 0 && CMTimeCompare(scaled, last) <= 0);
 #endif
     PASS("frame clock + host-time rebase");
 }

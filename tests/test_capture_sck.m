@@ -184,6 +184,7 @@ static void test_stale_and_late_stops_ignored(void)
 typedef struct {
     bool wanted;
     unsigned calls, invalid;
+    uint64_t stamp;
     dispatch_semaphore_t ready;
 } AudioProbe;
 
@@ -194,6 +195,7 @@ static void audio_pcm(void *data, unsigned rate, unsigned channels, bool planar,
     AudioProbe *probe = data;
     if (!planes) { ++probe->invalid; return; }
     ++probe->calls;
+    probe->stamp = ns;
     if (probe->ready) { dispatch_semaphore_signal(probe->ready); return; }
     MD_CHECK(rate == 48000 && frames == 2 && ns != 0);
     MD_CHECK(planes[0][0] == 1.0f);
@@ -278,6 +280,9 @@ static void test_audio_lifecycle(void) {
         md_capture_sck_test_audio_enabled(ctx);
         send_audio(delegate, sample);
         MD_CHECK(probe.calls == 1);
+        /* Callback arrival and clock-read latency cannot alter the native
+         * sample time (the fixture's PTS is exactly one second). */
+        MD_CHECK(probe.stamp == UINT64_C(1000000000));
         probe.wanted = false;
         send_audio(delegate, sample);
         MD_CHECK(probe.calls == 1); /* revoked while update is still pending */

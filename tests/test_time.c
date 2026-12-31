@@ -1,7 +1,7 @@
 /*
  * metadesk — tests/test_time.c
- * md-5aua: every metadesk deadline, timeout and frame time reads one
- * monotonic clock, md_monotonic_ns(). On macOS, Homebrew libnsync exports a
+ * md-5aua: metadesk deadlines and timeouts read md_monotonic_ns().
+ * macOS frame time uses the separate CoreMedia clock. Homebrew libnsync exports a
  * clock_gettime that returns gettimeofday() wall time for any clock id and,
  * linked ahead of libSystem, used to shadow it; these checks fail if either
  * the helper or a plain clock_gettime(CLOCK_MONOTONIC) call in a binary
@@ -48,9 +48,14 @@ static void test_helper_is_platform_monotonic(void) {
 
 static void test_derived_clocks_agree(void) {
     md_test_name = "derived_clocks_agree";
-    uint64_t a = md_monotonic_ns();
+#ifdef __APPLE__
+    const clockid_t capture_clock = CLOCK_UPTIME_RAW; /* CoreMedia host time */
+#else
+    const clockid_t capture_clock = CLOCK_MONOTONIC;
+#endif
+    uint64_t a = ref_ns(capture_clock);
     const uint64_t frame = md_capture_clock_ns();
-    uint64_t b = md_monotonic_ns();
+    uint64_t b = ref_ns(capture_clock);
     MD_CHECK(a <= frame && frame <= b);
 
     a = md_monotonic_ns() / 1000000u;
