@@ -18,6 +18,41 @@ static uint64_t p95(uint64_t *values, unsigned n) {
     return values[(95 * n + 99) / 100 - 1];
 }
 
+static void callback_skew(int ppm, const uint8_t *opus, size_t bytes) {
+    MdAudioPlayback *a = md_audio_playback_create(false);
+    MD_CHECK(a != NULL);
+    if (!a) return;
+    const uint64_t base = 1000 * MS, second = 1000 * MS;
+    float out[MD_AUDIO_FIXTURE_FRAMES * 2];
+    unsigned missing = 0, skipped = 0, short_frames = 0, short_callbacks = 0;
+    uint64_t pos = 0;
+    for (uint64_t tick = 0;; ++tick) {
+        /* Compute each deadline from the epoch to avoid cumulative rounding. */
+        uint64_t elapsed = tick * MD_AUDIO_FIXTURE_FRAMES * second /
+            (uint64_t)(48000 + 48000 * ppm / 1000000);
+        if (elapsed >= 120 * second) break;
+        for (; tick && pos * MD_AUDIO_BLOCK_NS <= elapsed; ++pos) {
+            uint64_t stamp = base + pos * MD_AUDIO_BLOCK_NS;
+            MD_CHECK(md_audio_playback_push(a, pos, stamp, false, opus, bytes, stamp));
+        }
+        unsigned written = md_audio_playback_fixture_tick(a, base + elapsed, out, &missing, &skipped);
+        if (elapsed >= second && written < MD_AUDIO_FIXTURE_FRAMES) {
+            ++short_callbacks;
+            short_frames += MD_AUDIO_FIXTURE_FRAMES - written;
+        }
+    }
+    printf("Callback %+d ppm: %llu packets, %u missing blocks, %u overflow skips, "
+           "%u short callbacks (%u zero-fill frames) after startup\n", ppm,
+           (unsigned long long)pos, missing, skipped, short_callbacks, short_frames);
+    MD_CHECK(pos == 6000);
+    /* Characterize (don't require) the losses at the extremes. The nominal
+     * control must deliver continuously without PLC or hard ring overflow. */
+    if (ppm <= 0) MD_CHECK(!missing && !short_callbacks);
+    if (ppm >= 0) MD_CHECK(!skipped);
+    MD_CHECK(short_callbacks <= missing);
+    md_audio_playback_destroy(a);
+}
+
 int main(void) {
     MdAudioPlayback *a = md_audio_playback_create(false);
     OpusEncoder *encoder = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, NULL);
@@ -108,6 +143,9 @@ int main(void) {
     MD_CHECK(first > 2000 * MS && tail_max && tail_max <= 110 * MS && !tail_plc);
     MD_CHECK(md_audio_playback_revision(a) == anchor);
     md_audio_playback_destroy(a);
+    callback_skew(-5000, opus, (size_t)bytes);
+    callback_skew(0, opus, (size_t)bytes);
+    callback_skew(5000, opus, (size_t)bytes);
     opus_encoder_destroy(encoder);
     return md_test_report();
 }

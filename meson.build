@@ -1201,6 +1201,7 @@ if enable_client and not audio_opt.disabled() and dep_opus.found()
   client_audio_args = ['-DMD_HAVE_CLIENT_AUDIO']
   test_audio_playback = executable('test_audio_playback',
     files('tests/test_audio_playback.c') + client_audio_sources,
+    c_args : ['-DMD_AUDIO_CALLBACK_FIXTURE'],
     include_directories : [core_inc, include_directories('src/client'), include_directories('tests')],
     dependencies : [dep_metadesk, dep_sdl2] + client_audio_deps)
   test('client deterministic audio and A/V playout', test_audio_playback)

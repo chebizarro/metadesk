@@ -28,4 +28,10 @@ bool md_audio_playback_pump(MdAudioPlayback *, uint64_t now_ns);
 uint64_t md_audio_playback_clock(const MdAudioPlayback *, uint64_t now_ns);
 MdAudioVideo md_audio_video_schedule(uint64_t audio_ns, uint64_t video_ns,
                                    uint64_t age_ns);
+#ifdef MD_AUDIO_CALLBACK_FIXTURE
+#define MD_AUDIO_FIXTURE_FRAMES 512u
+/* Single-threaded SDL callback driver; returns rendered frames before zero fill. */
+unsigned md_audio_playback_fixture_tick(MdAudioPlayback *, uint64_t now_ns,
+    float *out, unsigned *missing, unsigned *skipped);
+#endif
 #endif
