@@ -205,6 +205,8 @@ int md_stream_limit_send_backlog(MdStream *s);
 /* Writer-only: bound local TCP backlog when sending negotiated fragments. */
 /* bulk restores the baseline send buffer; chunk_bytes is zero when sending
  * a bulk packet rather than video. Called only by the writer. */
+/* Payload room for a scavenger write; called only by the stream writer. */
+size_t md_stream_file_room(void *stream);
 void md_stream_budget_video_backlog(MdStream *s, uint32_t bitrate, uint32_t rtt_ms,
                                    uint32_t chunk_bytes, bool bulk);
 
@@ -263,6 +265,7 @@ int md_stream_send_ping(MdStream *s);
 void md_stream_handle_pong(MdStream *s, const MdPacketHeader *hdr);
 
 /* Get current stream statistics. */
+uint32_t md_stream_avg_rtt_ms(const MdStream *s);
 void md_stream_get_stats(const MdStream *s, MdStreamStats *stats);
 
 /* Get the file descriptor (for poll/select integration). */

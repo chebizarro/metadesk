@@ -740,6 +740,8 @@ static int test_feature_admission(void) {
     return 0;
 }
 
+static size_t test_file_room(void *ctx) { return *(size_t *)ctx; }
+
 static int test_feature_queue(void) {
     MdSendPacket slots[MD_FEATURE_QUEUE_SLOTS];
     MdSendQueue q = {.slots = slots, .capacity = MD_FEATURE_QUEUE_SLOTS};
@@ -813,6 +815,20 @@ static int test_feature_queue(void) {
     REQUIRE(md_feature_queue_take(&q, false, &files, at, &p, &at));
     REQUIRE(p.feature.operation_id == 3); free(p.data);
     REQUIRE(!q.count && !q.bytes);
+    /* Host downloads bypass the exhausted bucket, but not foreground
+     * traffic or a full socket. */
+    size_t room = 0;
+    REQUIRE(md_feature_queue_push(&q, &a, MD_FEATURE_HOST, 0, MD_SEND_PROGRESS, now));
+    REQUIRE(md_feature_queue_push(&q, &b, MD_FEATURE_HOST, 0, MD_SEND_PROGRESS, now));
+    REQUIRE(md_feature_queue_take_scavenger(&q, false, test_file_room, &room, 0, now, &p, &at));
+    REQUIRE(p.feature.operation_id == 4); free(p.data);
+    REQUIRE(!md_feature_queue_take_scavenger(&q, false, test_file_room, &room, 0, now, &p, &at));
+    REQUIRE(at > now && q.count == 1);
+    room = MD_FEATURE_PAYLOAD_MAX;
+    REQUIRE(!md_feature_queue_take_scavenger(&q, true, test_file_room, &room, 0, now, &p, &at));
+    REQUIRE(at == 0);
+    REQUIRE(md_feature_queue_take_scavenger(&q, false, test_file_room, &room, 0, now, &p, &at));
+    REQUIRE(p.feature.operation_id == 3); free(p.data);
     /* The viewer can cancel every admitted START without overtaking it,
      * even if cancelled operations have not drained yet. */
     for (uint64_t id = 1; id <= MD_FEATURE_ACTIVE_MAX; id++) {

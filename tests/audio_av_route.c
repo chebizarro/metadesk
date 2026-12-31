@@ -572,6 +572,17 @@ static uint64_t route_thread_cpu_ns(pthread_t thread) {
 #endif
 }
 
+/* Model a legacy download with one chunk admitted at a time. Replenish
+ * after delivery to keep disk/worker timing out of the route experiment. */
+static void route_queue_download(HostCtx *ctx, uint64_t offset) {
+    static const uint8_t body[MD_FEATURE_DATA_MAX] = {0x5a};
+    pthread_mutex_lock(&ctx->client_mu);
+    const MdFeatureFrame frame = {.feature = MD_WIRE_FILES_READ, .kind = MD_FEATURE_DATA,
+        .operation_id = 2, .position = offset, .body = body, .body_len = host_download_chunk_limit(ctx)};
+    MD_CHECK(host_enqueue_feature(ctx, &frame, ctx->control_epoch, MD_SEND_PROGRESS));
+    pthread_mutex_unlock(&ctx->client_mu);
+}
+
 static unsigned route_run(const RouteShape *shape, const char *output) {
     unsigned failures_before = (unsigned)atomic_load(&md_test_failures);
     static Route route;
@@ -581,7 +592,10 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     r->output = output;
     route_build_markers(r);
 
-    const MdCapabilityPolicy policy = {.enabled = MD_FEATURE_AUDIO_LIVE, .audio_source = "fixture:audio"};
+    bool download = getenv("MD_ROUTE_DOWNLOAD") != NULL;
+    uint64_t download_bytes = 0;
+    uint32_t features = MD_FEATURE_AUDIO_LIVE | (download ? MD_FEATURE_FILES_READ : 0);
+    const MdCapabilityPolicy policy = {.enabled = features, .audio_source = "fixture:audio"};
     HostServices services;
     if (!host_services_init(&services, &policy)) abort();
     fake_output_capture = true;
@@ -596,7 +610,7 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     Pair p = {0};
     MD_CHECK(route_pair(&relay, &p));
     MdSession s;
-    MdSessionAccept a = reserve_features(&s, MD_CAP_VIDEO, MD_FEATURE_AUDIO_LIVE);
+    MdSessionAccept a = reserve_features(&s, MD_CAP_VIDEO, features);
 #ifdef MD_VIDEO_CHUNKS_TOKEN
     if (!getenv("MD_ROUTE_LEGACY")) {
         s.video_chunks = true;
@@ -605,7 +619,7 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
 #endif
     send_proof(p, &a);
     MD_CHECK(!md_stream_accept_binding(p.host, &s));
-    ack_features(p, MD_CAP_VIDEO, MD_FEATURE_AUDIO_LIVE);
+    ack_features(p, MD_CAP_VIDEO, features);
     static HostCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.session = &s;
@@ -662,6 +676,12 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
             } else if (h.type == MD_PKT_PING) {
                 MD_CHECK(!md_stream_send(p.peer, MD_PKT_PONG, seq++, NULL, 0));
             } else if (h.type == MD_PKT_FEATURE && md_feature_decode(&f, payload, h.payload_len) &&
+                       f.feature == MD_WIRE_FILES_READ && download) {
+                MD_CHECK(f.kind == MD_FEATURE_DATA && f.position == download_bytes &&
+                         f.body_len && f.body_len <= MD_FEATURE_DATA_MAX && f.body[0] == 0x5a);
+                download_bytes += f.body_len;
+                route_queue_download(&ctx, download_bytes);
+            } else if (h.type == MD_PKT_FEATURE && md_feature_decode(&f, payload, h.payload_len) &&
                        f.feature == MD_WIRE_AUDIO_LIVE) {
                 if (f.kind == MD_FEATURE_STATE) {
                     cJSON *json = md_feature_parse_json(&f);
@@ -679,6 +699,7 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
                         bool extended = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(json, "audio_credit_window"));
                         MD_CHECK(extended == ctx.audio_credit_window);
                         if (extended) audio_credit = MD_FEATURE_AUDIO_CREDIT_MAX;
+                        if (download) route_queue_download(&ctx, 0);
                         MD_CHECK(route_send(p.peer, &seq, &(MdFeatureFrame){.feature = MD_WIRE_AUDIO_LIVE,
                             .kind = MD_FEATURE_CREDIT, .operation_id = 1, .value = audio_credit}));
                     }
@@ -734,6 +755,10 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     pthread_join(r->source, NULL);
     md_encoder_destroy(r->encoder);
     md_bitrate_ctrl_destroy(r->rate);
+    if (download) {
+        printf("  download bytes: %llu\n", (unsigned long long)download_bytes);
+        MD_CHECK(download_bytes >= 16 * 1024);
+    }
     uint64_t writer_cpu_ns = route_thread_cpu_ns(ctx.writer.thread);
     MdStreamStats writer_sample;
     md_stream_get_stats(p.host, &writer_sample);

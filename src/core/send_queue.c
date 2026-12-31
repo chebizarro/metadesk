@@ -190,7 +190,8 @@ static bool rr_before(uint64_t a, uint64_t b, uint64_t last) {
     return a < b;
 }
 
-bool md_feature_queue_take(MdSendQueue *q, bool video, MdFeatureFileBucket *files,
+static bool feature_queue_take(MdSendQueue *q, bool video, MdFeatureFileBucket *files,
+    size_t (*file_room)(void *), void *file_context, uint64_t file_not_before_ns,
     uint64_t now_ns, MdSendPacket *packet, uint64_t *ready_ns) {
     /* A capture block is 20 ms. Do not send an entire stale burst after
      * TCP was stuck; packet indices preserve the resulting discontinuity. */
@@ -202,7 +203,8 @@ bool md_feature_queue_take(MdSendQueue *q, bool video, MdFeatureFileBucket *file
         else i++;
     }
     unsigned sound = q->count, reliable = q->count, refusal = q->count;
-    MdFeatureFileBucket charged = *files;
+    unsigned scavenger = q->count;
+    MdFeatureFileBucket charged = files ? *files : (MdFeatureFileBucket){0};
     *ready_ns = 0;
     for (unsigned i = 0; i < q->count; i++) {
         const MdFeatureFrame *f = &slot(q, i)->feature;
@@ -210,14 +212,18 @@ bool md_feature_queue_take(MdSendQueue *q, bool video, MdFeatureFileBucket *file
         unsigned j = 0;
         while (j < i && slot(q, j)->feature.operation_id != f->operation_id) j++;
         if (j != i) continue;
-        if (audio(f)) {
+        if (file_room && md_feature_is_file_data(f)) {
+            if (!video && (scavenger == q->count || rr_before(f->operation_id,
+                slot(q, scavenger)->feature.operation_id, q->last_operation))) scavenger = i;
+        } else if (audio(f)) {
             if (sound == q->count && (!video || !q->audio_sent)) sound = i;
         } else if (slot(q, i)->refusal) {
             if (!video || !q->reliable_sent) refusal = i;
         } else if ((!video || !q->reliable_sent) &&
             (reliable == q->count || rr_before(f->operation_id,
                 slot(q, reliable)->feature.operation_id, q->last_operation))) {
-            MdFeatureFileBucket candidate = *files;
+            MdFeatureFileBucket candidate = charged;
+            if (files) candidate = *files;
             uint64_t at = 0;
             if (md_feature_is_file_data(f) && !md_feature_file_take(&candidate, f->body_len, now_ns, &at)) {
                 if (!*ready_ns || at < *ready_ns) *ready_ns = at;
@@ -229,7 +235,7 @@ bool md_feature_queue_take(MdSendQueue *q, bool video, MdFeatureFileBucket *file
     }
     if (refusal < q->count && (!q->refusal_sent || reliable == q->count)) {
         reliable = refusal;
-        charged = *files;
+        if (files) charged = *files;
     }
     if (sound < q->count && (!q->audio_sent || reliable == q->count)) {
         *packet = remove_at(q, sound);
@@ -238,12 +244,39 @@ bool md_feature_queue_take(MdSendQueue *q, bool video, MdFeatureFileBucket *file
     }
     if (reliable < q->count) {
         *packet = remove_at(q, reliable);
-        *files = charged;
+        if (files) *files = charged;
         q->reliable_sent = true;
         if (!video) q->audio_sent = false;
         q->refusal_sent = packet->refusal;
         if (!packet->refusal) q->last_operation = packet->feature.operation_id;
         return true;
     }
+    if (scavenger < q->count) {
+        if (now_ns < file_not_before_ns) {
+            *ready_ns = file_not_before_ns;
+            return false;
+        }
+        if (slot(q, scavenger)->len > file_room(file_context)) {
+            /* Socket drain does not signal the producer condition. Wake on
+             * new foreground work immediately, or recheck the blocked file. */
+            *ready_ns = now_ns + UINT64_C(2000000);
+            return false;
+        }
+        *packet = remove_at(q, scavenger);
+        q->last_operation = packet->feature.operation_id;
+        return true;
+    }
     return false;
+}
+
+bool md_feature_queue_take(MdSendQueue *q, bool video, MdFeatureFileBucket *files,
+    uint64_t now_ns, MdSendPacket *packet, uint64_t *ready_ns) {
+    return feature_queue_take(q, video, files, NULL, NULL, 0, now_ns, packet, ready_ns);
+}
+
+bool md_feature_queue_take_scavenger(MdSendQueue *q, bool video,
+    size_t (*file_room)(void *), void *file_context, uint64_t file_not_before_ns,
+    uint64_t now_ns, MdSendPacket *packet, uint64_t *ready_ns) {
+    return feature_queue_take(q, video, NULL, file_room, file_context, file_not_before_ns,
+                              now_ns, packet, ready_ns);
 }

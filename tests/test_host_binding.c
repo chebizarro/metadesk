@@ -4523,6 +4523,41 @@ static void test_mcp_without_a11y(void) {
 /* MCP stdio file tools and the bound-stream file adapters over real roots.
  * Windows takes the real per-session instance lock (fx_lock), so its suite
  * runs this as a separate serial test (--file-adapters). */
+/* Isolate the scheduler from disk IO. Keep one DATA packet outstanding,
+ * as with legacy single-chunk credit, and verify framed delivery. */
+static void test_file_writer_throughput(void) {
+    Pair p = pair();
+    MdSession s;
+    MdSessionAccept a = reserve_features(&s, MD_CAP_VIDEO, MD_FEATURE_FILES_READ);
+    send_proof(p, &a);
+    MD_CHECK(!md_stream_accept_binding(p.host, &s));
+    ack_features(p, MD_CAP_VIDEO, MD_FEATURE_FILES_READ);
+    HostCtx ctx = {.session = &s};
+    if (pthread_mutex_init(&ctx.client_mu, NULL) || host_start_writer(&ctx, p.host)) abort();
+    static const uint8_t body[MD_FEATURE_DATA_MAX] = {0x5a};
+    unsigned lanes = 0;
+    uint64_t start = md_monotonic_ns();
+    for (unsigned i = 0; i < 128; ++i) {
+        MdFeatureFrame f = {.feature = MD_WIRE_FILES_READ, .kind = MD_FEATURE_DATA,
+            .operation_id = 1, .position = (uint64_t)i * sizeof(body),
+            .body = body, .body_len = sizeof(body)};
+        pthread_mutex_lock(&ctx.client_mu);
+        bool queued = host_enqueue_feature(&ctx, &f, ctx.control_epoch, MD_SEND_PROGRESS);
+        pthread_mutex_unlock(&ctx.client_mu);
+        if (!queued) abort();
+        uint8_t *payload = NULL;
+        MdFeatureFrame received = get_file_frame(p, &payload, &lanes);
+        MD_CHECK(received.kind == f.kind && received.position == f.position &&
+                 received.body_len == sizeof(body) && !memcmp(received.body, body, sizeof(body)));
+        free(payload);
+    }
+    printf("file writer: %zu bytes in %.3f ms\n", 128 * sizeof(body),
+           (md_monotonic_ns() - start) / 1e6);
+    host_stop_writer(&ctx, p.host);
+    pthread_mutex_destroy(&ctx.client_mu);
+    destroy_pair(p);
+}
+
 static void test_file_adapters(void) {
     char dir[MD_POLICY_PATH_MAX], path[MD_POLICY_PATH_MAX];
     fx_tempdir(dir, "file-adapter");
@@ -4875,6 +4910,10 @@ static void test_monitor_switch(void) {
     on_encoded(&stale_idr, &ctx);
     pthread_mutex_lock(&ctx.client_mu);
     MD_CHECK(!ctx.writer.video.count && ctx.writer.awaiting_idr && !ctx.frames_sent);
+    uint8_t *returned = atomic_load(&ctx.writer.video_spare[0][0]);
+    uint8_t *reused = host_video_payload_get(&ctx.writer, 1);
+    MD_CHECK(returned && reused == returned);
+    host_video_payload_put(&ctx.writer, reused, 1);
     pthread_mutex_unlock(&ctx.client_mu);
     host_encode_frame(&ct, &frame, true, true);
     MD_CHECK(ctx.sync.rect.x==640);
@@ -4891,6 +4930,9 @@ static void test_monitor_switch(void) {
     MD_CHECK(!md_stream_recv(p.peer,&hdr,&payload,1000) && hdr.type==MD_PKT_SESSION_STATE); free(payload);
     host_capture_owner_destroy(ct.owner); free(ctx.quality_pixels);
     host_stop_writer(&ctx, p.host);
+    for (unsigned cls = 0; cls < HOST_VIDEO_POOL_CLASSES; ++cls)
+        for (unsigned i = 0; i < HOST_VIDEO_POOL_SLOTS; ++i)
+            MD_CHECK(!atomic_load(&ctx.writer.video_spare[cls][i]));
     md_encoder_destroy(e); destroy_pair(p); pthread_cond_destroy(&ctx.capture_control_cv); pthread_mutex_destroy(&ctx.client_mu);
     fail_output_capture=fake_output_capture=false;
 }
@@ -5089,6 +5131,10 @@ int main(int argc, char **argv) {
     }
     if (argc == 5 && !strcmp(argv[1], "--slow-peer")) {
         test_slow_peer((uint16_t)atoi(argv[2]), argv[3], argv[4]);
+        return md_test_report();
+    }
+    if (argc == 2 && !strcmp(argv[1], "--file-writer-throughput")) {
+        test_file_writer_throughput();
         return md_test_report();
     }
     if (argc == 2 && !strcmp(argv[1], "--file-adapters")) {

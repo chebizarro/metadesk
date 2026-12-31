@@ -43,6 +43,10 @@
 #include <stdatomic.h>
 #ifndef _WIN32
 #include <sys/uio.h>
+#ifdef __linux__
+#include <sys/ioctl.h>
+#include <linux/sockios.h>
+#endif
 #endif
 
 
@@ -1447,6 +1451,26 @@ void md_stream_budget_video_backlog(MdStream *s, uint32_t bitrate, uint32_t rtt_
     }
 }
 
+size_t md_stream_file_room(void *stream) {
+    MdStream *s = stream;
+    /* Leave at most one feature packet committed locally. A full-size
+     * packet can still make progress once the preceding bytes drain. */
+    int queued = 0;
+#ifdef SO_NWRITE
+    socklen_t len = sizeof(queued);
+    if (md_socket_getopt(s->fd, SOL_SOCKET, SO_NWRITE, &queued, &len) == 0)
+        return queued == 0 ? MD_FEATURE_PAYLOAD_MAX : 0;
+#elif defined(SIOCOUTQ)
+    if (ioctl(s->fd, SIOCOUTQ, &queued) == 0)
+        return queued == 0 ? MD_FEATURE_PAYLOAD_MAX : 0;
+#else
+    (void)queued;
+#endif
+    short events = 0;
+    return stream_poll(s, POLLOUT, 0, &events) > 0 && (events & POLLOUT)
+        ? MD_FEATURE_PAYLOAD_MAX : 0;
+}
+
 #define RECEIVE_SILENCE_NS (MD_SESSION_SILENCE_MS * UINT64_C(1000000))
 /* The minimum supported upload is 1 Mbit/s (125,000 bytes/s). */
 #define RECEIVE_NS_PER_BYTE (UINT64_C(1000000000) / 125000)
@@ -1832,6 +1856,10 @@ void md_stream_handle_pong(MdStream *s, const MdPacketHeader *hdr) {
 }
 
 /* ── Stats and utilities ─────────────────────────────────────── */
+
+uint32_t md_stream_avg_rtt_ms(const MdStream *s) {
+    return RLX_LOAD(s->avg_rtt_ms);
+}
 
 void md_stream_get_stats(const MdStream *s, MdStreamStats *stats) {
     if (!s || !stats) return;
