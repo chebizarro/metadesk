@@ -1,0 +1,670 @@
+{
+  "signer-spawn": [
+    {
+      "run": "perf-signer-spawn-1",
+      "load_before": [
+        119.6298828125,
+        77.5341796875,
+        42.642578125
+      ],
+      "load_after": [
+        132.03125,
+        83.10009765625,
+        45.44970703125
+      ],
+      "uptime_before": "1:33  up 12 days, 15:23, 19 users, load averages: 119.63 77.53 42.64",
+      "uptime_after": "1:33  up 12 days, 15:23, 19 users, load averages: 132.03 83.10 45.45",
+      "stages_ms": {
+        "Viewer entry \u2192 REQ registered": 53.497,
+        "Viewer REQ registered \u2192 discovery EOSE": 5.682,
+        "Viewer entry \u2192 request prepare": 102.128,
+        "Request prepare \u2192 publish": 193.499,
+        "Host live DM receive \u2192 validated unwrap": 231.683,
+        "Host validated unwrap \u2192 accept prepare": 28.697,
+        "Accept prepare \u2192 publish": 227.113,
+        "Accept publish \u2192 OK": 2.542,
+        "Accept publish \u2192 viewer validated accept": 217.114,
+        "Viewer TCP connect": 0.178,
+        "Viewer TCP connected \u2192 TLS ready": 2.114,
+        "Host TCP/TLS ready \u2192 bind": 76.199,
+        "Host bind \u2192 first encoded keyframe": 67.908,
+        "Viewer entry \u2192 first present": 1155.728
+      },
+      "rpc_totals": {
+        "client": 12,
+        "host": 23
+      },
+      "audit_service_ms": {
+        "request": 37.342834,
+        "accept": 36.712416,
+        "connect": 37.233417,
+        "disconnect": 44.536333
+      },
+      "audit_within_setup": {},
+      "setup_marks_ms": {}
+    },
+    {
+      "run": "perf-signer-spawn-2",
+      "load_before": [
+        137.7861328125,
+        86.74267578125,
+        47.4052734375
+      ],
+      "load_after": [
+        143.52294921875,
+        91.44775390625,
+        50.01171875
+      ],
+      "uptime_before": "1:34  up 12 days, 15:23, 19 users, load averages: 137.79 86.74 47.41",
+      "uptime_after": "1:34  up 12 days, 15:23, 19 users, load averages: 143.52 91.45 50.01",
+      "stages_ms": {
+        "Viewer entry \u2192 REQ registered": 53.888,
+        "Viewer REQ registered \u2192 discovery EOSE": 5.516,
+        "Viewer entry \u2192 request prepare": 116.07,
+        "Request prepare \u2192 publish": 225.139,
+        "Host live DM receive \u2192 validated unwrap": 249.573,
+        "Host validated unwrap \u2192 accept prepare": 15.356,
+        "Accept prepare \u2192 publish": 290.65,
+        "Accept publish \u2192 OK": 0.964,
+        "Accept publish \u2192 viewer validated accept": 233.445,
+        "Viewer TCP connect": 0.442,
+        "Viewer TCP connected \u2192 TLS ready": 2.071,
+        "Host TCP/TLS ready \u2192 bind": 76.543,
+        "Host bind \u2192 first encoded keyframe": 69.45,
+        "Viewer entry \u2192 first present": 1289.053
+      },
+      "rpc_totals": {
+        "client": 12,
+        "host": 23
+      },
+      "audit_service_ms": {
+        "request": 51.474792,
+        "accept": 39.744542,
+        "connect": 36.664416,
+        "disconnect": 39.548375
+      },
+      "audit_within_setup": {},
+      "setup_marks_ms": {}
+    },
+    {
+      "run": "perf-signer-spawn-3",
+      "load_before": [
+        144.296875,
+        94.1806640625,
+        51.7109375
+      ],
+      "load_after": [
+        152.21923828125,
+        99.20947265625,
+        54.49951171875
+      ],
+      "uptime_before": "1:34  up 12 days, 15:24, 19 users, load averages: 144.30 94.18 51.71",
+      "uptime_after": "1:35  up 12 days, 15:24, 19 users, load averages: 152.22 99.21 54.50",
+      "stages_ms": {
+        "Viewer entry \u2192 REQ registered": 53.662,
+        "Viewer REQ registered \u2192 discovery EOSE": 6.445,
+        "Viewer entry \u2192 request prepare": 116.004,
+        "Request prepare \u2192 publish": 212.489,
+        "Host live DM receive \u2192 validated unwrap": 252.399,
+        "Host validated unwrap \u2192 accept prepare": 7.721,
+        "Accept prepare \u2192 publish": 317.234,
+        "Accept publish \u2192 OK": 3.205,
+        "Accept publish \u2192 viewer validated accept": 388.885,
+        "Viewer TCP connect": 0.191,
+        "Viewer TCP connected \u2192 TLS ready": 3.676,
+        "Host TCP/TLS ready \u2192 bind": 95.236,
+        "Host bind \u2192 first encoded keyframe": 72.379,
+        "Viewer entry \u2192 first present": 1477.485
+      },
+      "rpc_totals": {
+        "client": 12,
+        "host": 23
+      },
+      "audit_service_ms": {
+        "request": 44.942833,
+        "accept": 54.661583,
+        "connect": 46.916042,
+        "disconnect": 41.7255
+      },
+      "audit_within_setup": {},
+      "setup_marks_ms": {}
+    }
+  ],
+  "signer-persistent": [
+    {
+      "run": "perf-signer-persistent-1",
+      "load_before": [
+        132.03125,
+        83.10009765625,
+        45.44970703125
+      ],
+      "load_after": [
+        137.7861328125,
+        86.74267578125,
+        47.4052734375
+      ],
+      "uptime_before": "1:33  up 12 days, 15:23, 19 users, load averages: 132.03 83.10 45.45",
+      "uptime_after": "1:34  up 12 days, 15:23, 19 users, load averages: 137.79 86.74 47.41",
+      "stages_ms": {
+        "Viewer entry \u2192 REQ registered": 45.336,
+        "Viewer REQ registered \u2192 discovery EOSE": 12.984,
+        "Viewer entry \u2192 request prepare": 114.238,
+        "Request prepare \u2192 publish": 6.997,
+        "Host live DM receive \u2192 validated unwrap": 2.678,
+        "Host validated unwrap \u2192 accept prepare": 220.559,
+        "Accept prepare \u2192 publish": 5.402,
+        "Accept publish \u2192 OK": 3.132,
+        "Accept publish \u2192 viewer validated accept": 10.419,
+        "Viewer TCP connect": 0.164,
+        "Viewer TCP connected \u2192 TLS ready": 2.183,
+        "Host TCP/TLS ready \u2192 bind": 2.835,
+        "Host bind \u2192 first encoded keyframe": 76.197,
+        "Viewer entry \u2192 first present": 456.179
+      },
+      "rpc_totals": {
+        "client": 12,
+        "host": 23
+      },
+      "audit_service_ms": {
+        "request": 0.467208,
+        "accept": 0.195042,
+        "connect": 1.497375,
+        "disconnect": 0.57025
+      },
+      "audit_within_setup": {},
+      "setup_marks_ms": {}
+    },
+    {
+      "run": "perf-signer-persistent-2",
+      "load_before": [
+        143.52294921875,
+        91.44775390625,
+        50.01171875
+      ],
+      "load_after": [
+        144.296875,
+        94.1806640625,
+        51.7109375
+      ],
+      "uptime_before": "1:34  up 12 days, 15:23, 19 users, load averages: 143.52 91.45 50.01",
+      "uptime_after": "1:34  up 12 days, 15:24, 19 users, load averages: 144.30 94.18 51.71",
+      "stages_ms": {
+        "Viewer entry \u2192 REQ registered": 51.299,
+        "Viewer REQ registered \u2192 discovery EOSE": 23.321,
+        "Viewer entry \u2192 request prepare": 155.023,
+        "Request prepare \u2192 publish": 11.957,
+        "Host live DM receive \u2192 validated unwrap": 11.323,
+        "Host validated unwrap \u2192 accept prepare": 434.925,
+        "Accept prepare \u2192 publish": 1.548,
+        "Accept publish \u2192 OK": 1.112,
+        "Accept publish \u2192 viewer validated accept": 2.584,
+        "Viewer TCP connect": 0.12,
+        "Viewer TCP connected \u2192 TLS ready": 1.995,
+        "Host TCP/TLS ready \u2192 bind": 1.019,
+        "Host bind \u2192 first encoded keyframe": 82.758,
+        "Viewer entry \u2192 first present": 716.036
+      },
+      "rpc_totals": {
+        "client": 12,
+        "host": 23
+      },
+      "audit_service_ms": {
+        "request": 0.784375,
+        "accept": 0.166375,
+        "connect": 0.438541,
+        "disconnect": 1.525333
+      },
+      "audit_within_setup": {},
+      "setup_marks_ms": {}
+    },
+    {
+      "run": "perf-signer-persistent-3",
+      "load_before": [
+        152.21923828125,
+        99.20947265625,
+        54.49951171875
+      ],
+      "load_after": [
+        149.76611328125,
+        101.2568359375,
+        56.0107421875
+      ],
+      "uptime_before": "1:35  up 12 days, 15:24, 19 users, load averages: 152.22 99.21 54.50",
+      "uptime_after": "1:35  up 12 days, 15:24, 19 users, load averages: 149.77 101.26 56.01",
+      "stages_ms": {
+        "Viewer entry \u2192 REQ registered": 42.195,
+        "Viewer REQ registered \u2192 discovery EOSE": 5.904,
+        "Viewer entry \u2192 request prepare": 100.669,
+        "Request prepare \u2192 publish": 4.725,
+        "Host live DM receive \u2192 validated unwrap": 5.658,
+        "Host validated unwrap \u2192 accept prepare": 230.217,
+        "Accept prepare \u2192 publish": 2.883,
+        "Accept publish \u2192 OK": 2.445,
+        "Accept publish \u2192 viewer validated accept": 8.657,
+        "Viewer TCP connect": 0.431,
+        "Viewer TCP connected \u2192 TLS ready": 2.479,
+        "Host TCP/TLS ready \u2192 bind": 1.347,
+        "Host bind \u2192 first encoded keyframe": 86.819,
+        "Viewer entry \u2192 first present": 457.737
+      },
+      "rpc_totals": {
+        "client": 12,
+        "host": 23
+      },
+      "audit_service_ms": {
+        "request": 0.186666,
+        "accept": 1.579208,
+        "connect": 0.295541,
+        "disconnect": 0.4175
+      },
+      "audit_within_setup": {},
+      "setup_marks_ms": {}
+    }
+  ],
+  "relay-setup-cold": [
+    {
+      "run": "perf-relay-setup-cold-1",
+      "load_before": [
+        126.78125,
+        114.51318359375,
+        68.22900390625
+      ],
+      "load_after": [
+        118.87060546875,
+        113.07666015625,
+        67.9931640625
+      ],
+      "uptime_before": "1:37  up 12 days, 15:27, 19 users, load averages: 126.78 114.51 68.23",
+      "uptime_after": "1:37  up 12 days, 15:27, 19 users, load averages: 118.87 113.08 67.99",
+      "stages_ms": {
+        "Viewer entry \u2192 REQ registered": 56.543,
+        "Viewer REQ registered \u2192 discovery EOSE": 10.371,
+        "Viewer entry \u2192 request prepare": 133.327,
+        "Request prepare \u2192 publish": 3.187,
+        "Host live DM receive \u2192 validated unwrap": 1.946,
+        "Host validated unwrap \u2192 accept prepare": 99.586,
+        "Accept prepare \u2192 publish": 1.96,
+        "Accept publish \u2192 OK": 0.819,
+        "Accept publish \u2192 viewer validated accept": 2.262,
+        "Viewer TCP connect": 0.1,
+        "Viewer TCP connected \u2192 TLS ready": 1.536,
+        "Host TCP/TLS ready \u2192 bind": 0.626,
+        "Host bind \u2192 first encoded keyframe": 76.53,
+        "Viewer entry \u2192 first present": 334.171
+      },
+      "rpc_totals": {
+        "client": 12,
+        "host": 23
+      },
+      "audit_service_ms": {
+        "request": 0.399,
+        "accept": 0.253,
+        "connect": 0.181,
+        "disconnect": 0.204
+      },
+      "audit_within_setup": {
+        "request": 140.17,
+        "accept": 242.622,
+        "connect": 245.716,
+        "disconnect": 2324.391
+      },
+      "setup_marks_ms": {
+        "accept_ok": 242.257,
+        "accept_prepare": 239.478,
+        "accept_publish": 241.438,
+        "capture_ready": -132.942,
+        "capture_start": -134.129,
+        "encoder_ready": 236.067,
+        "encoder_start": -52.526,
+        "eose": -54.27,
+        "first_idr": 322.678,
+        "host_decrypt": 139.892,
+        "host_policy": 236.098,
+        "host_receive": 137.946,
+        "host_tcp_tls_ready": 245.522,
+        "process_start": -230.275,
+        "relay_connect": -61.645,
+        "req_registered": -61.605,
+        "session_bind": 246.148,
+        "signer_pubkey": -68.654
+      }
+    },
+    {
+      "run": "perf-relay-setup-cold-2",
+      "load_before": [
+        110.79296875,
+        111.498046875,
+        67.7001953125
+      ],
+      "load_after": [
+        102.56103515625,
+        109.77978515625,
+        67.35009765625
+      ],
+      "uptime_before": "1:37  up 12 days, 15:27, 19 users, load averages: 110.79 111.50 67.70",
+      "uptime_after": "1:37  up 12 days, 15:27, 19 users, load averages: 102.56 109.78 67.35",
+      "stages_ms": {
+        "Viewer entry \u2192 REQ registered": 40.171,
+        "Viewer REQ registered \u2192 discovery EOSE": 7.235,
+        "Viewer entry \u2192 request prepare": 90.02,
+        "Request prepare \u2192 publish": 5.242,
+        "Host live DM receive \u2192 validated unwrap": 1.545,
+        "Host validated unwrap \u2192 accept prepare": 92.827,
+        "Accept prepare \u2192 publish": 0.992,
+        "Accept publish \u2192 OK": 0.558,
+        "Accept publish \u2192 viewer validated accept": 1.636,
+        "Viewer TCP connect": 0.144,
+        "Viewer TCP connected \u2192 TLS ready": 1.209,
+        "Host TCP/TLS ready \u2192 bind": 0.366,
+        "Host bind \u2192 first encoded keyframe": 67.423,
+        "Viewer entry \u2192 first present": 270.434
+      },
+      "rpc_totals": {
+        "client": 12,
+        "host": 23
+      },
+      "audit_service_ms": {
+        "request": 0.287,
+        "accept": 0.175,
+        "connect": 0.136,
+        "disconnect": 0.187
+      },
+      "audit_within_setup": {
+        "request": 97.992,
+        "accept": 192.295,
+        "connect": 194.846,
+        "disconnect": 2279.854
+      },
+      "setup_marks_ms": {
+        "accept_ok": 192.169,
+        "accept_prepare": 190.619,
+        "accept_publish": 191.611,
+        "capture_ready": -82.222,
+        "capture_start": -82.822,
+        "encoder_ready": 187.68,
+        "encoder_start": -40.042,
+        "eose": -41.196,
+        "first_idr": 262.541,
+        "host_decrypt": 97.792,
+        "host_policy": 187.719,
+        "host_receive": 96.247,
+        "host_tcp_tls_ready": 194.752,
+        "process_start": -139.419,
+        "relay_connect": -43.658,
+        "req_registered": -43.635,
+        "session_bind": 195.118,
+        "signer_pubkey": -46.108
+      }
+    },
+    {
+      "run": "perf-relay-setup-cold-3",
+      "load_before": [
+        95.388671875,
+        108.1728515625,
+        67.03125
+      ],
+      "load_after": [
+        95.388671875,
+        108.1728515625,
+        67.03125
+      ],
+      "uptime_before": "1:37  up 12 days, 15:27, 19 users, load averages: 95.39 108.17 67.03",
+      "uptime_after": "1:37  up 12 days, 15:27, 19 users, load averages: 95.39 108.17 67.03",
+      "stages_ms": {
+        "Viewer entry \u2192 REQ registered": 34.244,
+        "Viewer REQ registered \u2192 discovery EOSE": 5.759,
+        "Viewer entry \u2192 request prepare": 89.845,
+        "Request prepare \u2192 publish": 1.976,
+        "Host live DM receive \u2192 validated unwrap": 0.786,
+        "Host validated unwrap \u2192 accept prepare": 63.582,
+        "Accept prepare \u2192 publish": 0.838,
+        "Accept publish \u2192 OK": 0.527,
+        "Accept publish \u2192 viewer validated accept": 1.175,
+        "Viewer TCP connect": 0.131,
+        "Viewer TCP connected \u2192 TLS ready": 0.968,
+        "Host TCP/TLS ready \u2192 bind": 0.296,
+        "Host bind \u2192 first encoded keyframe": 66.923,
+        "Viewer entry \u2192 first present": 234.356
+      },
+      "rpc_totals": {
+        "client": 12,
+        "host": 23
+      },
+      "audit_service_ms": {
+        "request": 0.172,
+        "accept": 0.129,
+        "connect": 0.114,
+        "disconnect": 0.167
+      },
+      "audit_within_setup": {
+        "request": 93.343,
+        "accept": 158.265,
+        "connect": 160.103,
+        "disconnect": 2226.723
+      },
+      "setup_marks_ms": {
+        "accept_ok": 158.174,
+        "accept_prepare": 156.809,
+        "accept_publish": 157.647,
+        "capture_ready": -80.174,
+        "capture_start": -80.695,
+        "encoder_ready": 154.567,
+        "encoder_start": -36.13,
+        "eose": -37.197,
+        "first_idr": 227.263,
+        "host_decrypt": 93.227,
+        "host_policy": 154.607,
+        "host_receive": 92.441,
+        "host_tcp_tls_ready": 160.044,
+        "process_start": -135.156,
+        "relay_connect": -39.457,
+        "req_registered": -39.436,
+        "session_bind": 160.34,
+        "signer_pubkey": -43.079
+      }
+    }
+  ],
+  "relay-setup-warm": [
+    {
+      "run": "perf-relay-setup-warm-1",
+      "load_before": [
+        118.87060546875,
+        113.07666015625,
+        67.9931640625
+      ],
+      "load_after": [
+        110.79296875,
+        111.498046875,
+        67.7001953125
+      ],
+      "uptime_before": "1:37  up 12 days, 15:27, 19 users, load averages: 118.87 113.08 67.99",
+      "uptime_after": "1:37  up 12 days, 15:27, 19 users, load averages: 110.79 111.50 67.70",
+      "stages_ms": {
+        "Viewer entry \u2192 REQ registered": 48.07,
+        "Viewer REQ registered \u2192 discovery EOSE": 6.613,
+        "Viewer entry \u2192 request prepare": 100.446,
+        "Request prepare \u2192 publish": 3.455,
+        "Host live DM receive \u2192 validated unwrap": 1.949,
+        "Host validated unwrap \u2192 accept prepare": 165.046,
+        "Accept prepare \u2192 publish": 1.818,
+        "Accept publish \u2192 OK": 1.128,
+        "Accept publish \u2192 viewer validated accept": 3.625,
+        "Viewer TCP connect": 0.128,
+        "Viewer TCP connected \u2192 TLS ready": 1.798,
+        "Host TCP/TLS ready \u2192 bind": 0.763,
+        "Host bind \u2192 first encoded keyframe": 80.504,
+        "Viewer entry \u2192 first present": 371.147
+      },
+      "rpc_totals": {
+        "client": 12,
+        "host": 23
+      },
+      "audit_service_ms": {
+        "request": 0.373,
+        "accept": 0.698,
+        "connect": 0.269,
+        "disconnect": 0.368
+      },
+      "audit_within_setup": {
+        "request": 106.835,
+        "accept": 275.135,
+        "connect": 279.449,
+        "disconnect": 2357.273
+      },
+      "setup_marks_ms": {
+        "accept_ok": 274.607,
+        "accept_prepare": 271.661,
+        "accept_publish": 273.479,
+        "capture_ready": -108.19,
+        "capture_start": -108.855,
+        "encoder_ready": 265.433,
+        "encoder_start": -49.459,
+        "eose": -51.077,
+        "first_idr": 360.473,
+        "host_decrypt": 106.615,
+        "host_policy": 265.479,
+        "host_receive": 104.666,
+        "host_tcp_tls_ready": 279.206,
+        "process_start": -193.195,
+        "relay_connect": -54.584,
+        "req_registered": -54.557,
+        "session_bind": 279.969,
+        "signer_pubkey": -58.064
+      }
+    },
+    {
+      "run": "perf-relay-setup-warm-2",
+      "load_before": [
+        102.56103515625,
+        109.77978515625,
+        67.35009765625
+      ],
+      "load_after": [
+        102.56103515625,
+        109.77978515625,
+        67.35009765625
+      ],
+      "uptime_before": "1:37  up 12 days, 15:27, 19 users, load averages: 102.56 109.78 67.35",
+      "uptime_after": "1:37  up 12 days, 15:27, 19 users, load averages: 102.56 109.78 67.35",
+      "stages_ms": {
+        "Viewer entry \u2192 REQ registered": 42.235,
+        "Viewer REQ registered \u2192 discovery EOSE": 5.383,
+        "Viewer entry \u2192 request prepare": 99.364,
+        "Request prepare \u2192 publish": 2.543,
+        "Host live DM receive \u2192 validated unwrap": 0.736,
+        "Host validated unwrap \u2192 accept prepare": 77.182,
+        "Accept prepare \u2192 publish": 1.146,
+        "Accept publish \u2192 OK": 0.523,
+        "Accept publish \u2192 viewer validated accept": 1.515,
+        "Viewer TCP connect": 0.096,
+        "Viewer TCP connected \u2192 TLS ready": 1.204,
+        "Host TCP/TLS ready \u2192 bind": 0.399,
+        "Host bind \u2192 first encoded keyframe": 78.426,
+        "Viewer entry \u2192 first present": 270.601
+      },
+      "rpc_totals": {
+        "client": 12,
+        "host": 23
+      },
+      "audit_service_ms": {
+        "request": 0.166,
+        "accept": 0.193,
+        "connect": 0.126,
+        "disconnect": 0.302
+      },
+      "audit_within_setup": {
+        "request": 103.33,
+        "accept": 182.26,
+        "connect": 184.586,
+        "disconnect": 2269.271
+      },
+      "setup_marks_ms": {
+        "accept_ok": 182.045,
+        "accept_prepare": 180.376,
+        "accept_publish": 181.522,
+        "capture_ready": -82.323,
+        "capture_start": -83.095,
+        "encoder_ready": 177.496,
+        "encoder_start": -41.254,
+        "eose": -42.441,
+        "first_idr": 263.29,
+        "host_decrypt": 103.194,
+        "host_policy": 177.527,
+        "host_receive": 102.458,
+        "host_tcp_tls_ready": 184.465,
+        "process_start": -146.672,
+        "relay_connect": -44.767,
+        "req_registered": -44.745,
+        "session_bind": 184.864,
+        "signer_pubkey": -47.222
+      }
+    },
+    {
+      "run": "perf-relay-setup-warm-3",
+      "load_before": [
+        95.388671875,
+        108.1728515625,
+        67.03125
+      ],
+      "load_after": [
+        88.791015625,
+        106.5927734375,
+        66.71435546875
+      ],
+      "uptime_before": "1:37  up 12 days, 15:27, 19 users, load averages: 95.39 108.17 67.03",
+      "uptime_after": "1:37  up 12 days, 15:27, 19 users, load averages: 88.79 106.59 66.71",
+      "stages_ms": {
+        "Viewer entry \u2192 REQ registered": 34.788,
+        "Viewer REQ registered \u2192 discovery EOSE": 3.189,
+        "Viewer entry \u2192 request prepare": 84.391,
+        "Request prepare \u2192 publish": 2.248,
+        "Host live DM receive \u2192 validated unwrap": 0.782,
+        "Host validated unwrap \u2192 accept prepare": 63.914,
+        "Accept prepare \u2192 publish": 0.781,
+        "Accept publish \u2192 OK": 0.414,
+        "Accept publish \u2192 viewer validated accept": 1.153,
+        "Viewer TCP connect": 0.086,
+        "Viewer TCP connected \u2192 TLS ready": 1.001,
+        "Host TCP/TLS ready \u2192 bind": 0.277,
+        "Host bind \u2192 first encoded keyframe": 63.464,
+        "Viewer entry \u2192 first present": 225.965
+      },
+      "rpc_totals": {
+        "client": 12,
+        "host": 23
+      },
+      "audit_service_ms": {
+        "request": 0.18,
+        "accept": 0.156,
+        "connect": 0.11,
+        "disconnect": 0.233
+      },
+      "audit_within_setup": {
+        "request": 88.182,
+        "accept": 153.248,
+        "connect": 155.1,
+        "disconnect": 2241.872
+      },
+      "setup_marks_ms": {
+        "accept_ok": 153.138,
+        "accept_prepare": 151.943,
+        "accept_publish": 152.724,
+        "capture_ready": -75.384,
+        "capture_start": -75.939,
+        "encoder_ready": 150.018,
+        "encoder_start": -34.268,
+        "eose": -35.561,
+        "first_idr": 218.785,
+        "host_decrypt": 88.029,
+        "host_policy": 150.052,
+        "host_receive": 87.247,
+        "host_tcp_tls_ready": 155.044,
+        "process_start": -127.384,
+        "relay_connect": -37.735,
+        "req_registered": -37.714,
+        "session_bind": 155.321,
+        "signer_pubkey": -40.011
+      }
+    }
+  ]
+}

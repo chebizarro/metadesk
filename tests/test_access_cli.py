@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import socketserver
+import select
 import struct
 import subprocess
 import sys
@@ -21,6 +22,21 @@ CLIENT_NPUB = "npub1ccz8l9zpa47k6vz9gphftsrumpw80rjt3nhnefat4symjhrsnmjs38mnyd"
 
 class Signer(socketserver.StreamRequestHandler):
     def handle(self):
+        if not getattr(self.server, "persistent", False):
+            return self.serve_rpcs(None)
+        with subprocess.Popen([self.server.crypto, self.server.role, "--persistent"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as worker:
+            try:
+                self.serve_rpcs(worker)
+            finally:
+                worker.stdin.close()
+                try:
+                    worker.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    worker.kill()
+                    worker.wait()
+
+    def serve_rpcs(self, worker):
         def send(value):
             data = json.dumps(value).encode()
             self.wfile.write(struct.pack("!I", len(data)) + data)
@@ -35,13 +51,23 @@ class Signer(socketserver.StreamRequestHandler):
             rpc = json.loads(self.rfile.read(length))
             if "name" in rpc:
                 continue
-            result = subprocess.run([self.server.crypto, self.server.role], input=json.dumps(rpc),
-                                    capture_output=True, text=True, timeout=10)
-            if result.returncode:
-                assert result.returncode == 1 and "Sanitizer" not in result.stderr, (result.returncode, result.stderr)
+            start = getattr(self.server, "observe_start", None)
+            if start:
+                start(rpc)
+            if worker:
+                worker.stdin.write(json.dumps(rpc).encode() + b"\n")
+                worker.stdin.flush()
+                assert select.select([worker.stdout], [], [], 10)[0], "fixture crypto worker timed out"
+                value = json.loads(worker.stdout.readline())
+            else:
+                result = subprocess.run([self.server.crypto, self.server.role], input=json.dumps(rpc),
+                                        capture_output=True, text=True, timeout=10)
+                assert result.returncode in (0, 1) and "Sanitizer" not in result.stderr, (
+                    result.returncode, result.stderr)
+                value = json.loads(result.stdout) if result.returncode == 0 else None
+            if value is None:
                 send({"id": rpc["id"], "error": "fixture crypto operation rejected", "result": None})
                 continue
-            value = json.loads(result.stdout)
             observer = getattr(self.server, "observe_result", None)
             if observer:
                 observer(rpc, value)

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Routed bridge against private loopback relays; boundaries are protocol frames."""
 import json
+import os
+from pathlib import Path
+import tempfile
 import socket
 import subprocess
 import sys
@@ -19,12 +22,28 @@ class RoutesPeer(Peer):
     def dispatch(self, msg):
         relay = self.server
         relay.frames.append(msg)
+        if msg[0] == "REQ" and any({10002, 10050}.intersection(f.get("kinds", [])) for f in msg[2:]):
+            if relay.silent_metadata:
+                if relay.role == "bootstrap" and not getattr(self, "authenticated", False):
+                    self.send(["AUTH", "relay-cache-warm"])
+                    self.send(["CLOSED", msg[1], "auth-required: cache fixture"])
+                return
+        if msg[0] == "AUTH" and relay.silent_metadata:
+            assert msg[1]["kind"] == 22242
+            assert ["relay", relay.url] in msg[1]["tags"]
+            assert ["challenge", "relay-cache-warm"] in msg[1]["tags"]
+            self.authenticated = True
+            self.send(["OK", msg[1]["id"], True, ""])
+            relay.auth_done.set()
+            return
         if msg[0] == "REQ" and relay.role == "silent":
             return  # Upgraded socket, but neither EOSE, CLOSED nor a disconnect.
         if msg[0] == "REQ" and relay.role != "out" and any(1059 in f.get("kinds", []) for f in msg[2:]):
             self.send(["CLOSED", msg[1], "restricted: fixture inbox refusal"])
             return
         if msg[0] == "EVENT" and relay.role == "out":
+            if relay.auth_gate:
+                assert relay.auth_gate.wait(5), "cache refresh did not authenticate"
             # Observe physical retirement while the bridge is still alive
             # and awaiting this EVENT's OK, not after process teardown.
             relay.compacted = all(done.wait(5) for done in relay.retired)
@@ -40,6 +59,9 @@ class RoutesRelay(Relay):
         self.disconnected = threading.Event()
         self.retired = []
         self.compacted = False
+        self.silent_metadata = False
+        self.auth_done = threading.Event()
+        self.auth_gate = None
 
     @property
     def url(self):
@@ -118,7 +140,48 @@ def run(binary, silent, fallback=False):
                 relay.server_close()
 
 
+def cache_runs(binary):
+    relays = [RoutesRelay(role) for role in ("bootstrap", "other", "inbox", "out", "store")]
+    threads = [threading.Thread(target=relay.serve_forever) for relay in relays]
+    for thread in threads:
+        thread.start()
+    try:
+        urls = [relay.url for relay in relays]
+        result = subprocess.run([binary, "events", *urls[2:]], check=True,
+                                capture_output=True, text=True, timeout=10)
+        for line in result.stdout.splitlines():
+            event = json.loads(line)
+            relays[0].events[event["id"]] = event
+        with tempfile.TemporaryDirectory(prefix="md-relay-cache-") as state:
+            env = dict(os.environ, XDG_STATE_HOME=state)
+            for warm in (False, True):
+                for relay in relays:
+                    with relay.lock:
+                        relay.frames.clear()
+                        if warm and relay is not relays[0]:
+                            relay.events.clear()
+                        relay.silent_metadata = warm
+                relays[3].auth_gate = relays[0].auth_done if warm else None
+                result = subprocess.run([binary, *urls, "cache"], env=env,
+                                        capture_output=True, text=True, timeout=20)
+                assert result.returncode == 0, (result.stdout, result.stderr)
+                assert "relay-list discovery incomplete" not in result.stderr, result.stderr
+                files = list((Path(state) / "metadesk" / "relay-discovery").iterdir())
+                assert len(files) == 2 and all(f.stat().st_mode & 0o777 == 0o600 for f in files)
+                snapshot = json.loads(next(f for f in files if f.name != "write.lock").read_text())
+                assert sorted(json.loads(e)["kind"] for e in snapshot if e) == [10002, 10050, 10050]
+                events = [frame[1]["kind"] for frame in relays[3].frames if frame[0] == "EVENT"]
+                assert events == [1059, 1059], (warm, events, result.stderr)
+    finally:
+        for relay, thread in zip(relays, threads):
+            relay.shutdown()
+            thread.join()
+            relay.server_close()
+
+
 if __name__ == "__main__":
     run(sys.argv[1], True)
     run(sys.argv[1], False)
     run(sys.argv[1], False, fallback=True)
+    if sys.platform != "win32":
+        cache_runs(sys.argv[1])
