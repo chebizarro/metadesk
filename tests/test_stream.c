@@ -229,12 +229,17 @@ static int test_ping_pong(void) {
     REQUIRE(pthread_join(tid, NULL) == 0);
     REQUIRE(st.client != NULL);
 
+    MdStreamStats stats;
+    MdPacketHeader hdr = {.type = MD_PKT_PONG};
+    md_stream_handle_pong(client, &hdr);
+    md_stream_get_stats(client, &stats);
+    REQUIRE(!stats.last_rtt_ms && !stats.avg_rtt_ms);
+
     /* Client sends ping */
     int ret = md_stream_send_ping(client);
     MD_CHECK(ret == 0);
 
     /* Server receives ping */
-    MdPacketHeader hdr;
     uint8_t *payload = NULL;
     ret = md_stream_recv(st.client, &hdr, &payload, 3000);
     MD_CHECK(ret == 0);
@@ -253,8 +258,6 @@ static int test_ping_pong(void) {
 
     /* Handle pong for RTT */
     md_stream_handle_pong(client, &hdr);
-
-    MdStreamStats stats;
     md_stream_get_stats(client, &stats);
     /* RTT should be very small (localhost) — just verify it's recorded */
     MD_CHECK(stats.last_rtt_ms < 1000);

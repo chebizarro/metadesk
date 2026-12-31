@@ -1774,8 +1774,9 @@ int md_stream_send_ping(MdStream *s) {
 void md_stream_handle_pong(MdStream *s, const MdPacketHeader *hdr) {
     if (!s || !hdr) return;
 
-    uint32_t now = md_stream_now_ms();
-    uint32_t rtt = now - RLX_LOAD(s->ping_send_ms);
+    uint32_t sent = atomic_exchange_explicit(&s->ping_send_ms, 0, memory_order_relaxed);
+    if (!sent) return; /* An unsolicited keepalive does not measure RTT. */
+    uint32_t rtt = md_stream_now_ms() - sent;
     RLX_STORE(s->last_rtt_ms, rtt);
 
     /* Exponential moving average: avg = avg * 7/8 + rtt * 1/8 */
