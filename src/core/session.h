@@ -172,6 +172,7 @@ typedef struct {
     bool         input_edges;     /* optional raw input down/up */
     bool         startup_wait;     /* understands session_pending */
     bool         live_grants;      /* optional v1 stream grant updates */
+    bool         file_credit_window; /* viewer accepts full-window upload grants */
     bool         stream_tls;       /* supports pinned TLS 1.3 */
     char         fips_addr[128];   /* client's npub / FIPS addr  */
     char         fips_node[MD_SESSION_FIPS_NODE_MAX]; /* client's embedded node npub; "" if absent */

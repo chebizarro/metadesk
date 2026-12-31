@@ -362,7 +362,7 @@ static void entry_progress(ClientClipboardFiles *c, Batch *b, bool write, uint64
     MdFeatureFrame f = {.feature = op->feature, .operation_id = op->id, .position = flow->next};
     if (write && flow->next < flow->cap) {
         size_t length = (size_t)(flow->cap - flow->next);
-        if (length > sizeof(e->buffer)) goto fail;
+        if (length > sizeof(e->buffer)) length = sizeof(e->buffer);
         if (!e->buffered) {
             if (!source_read(&c->sources[b->index], e->buffer, length) ||
                 EVP_DigestUpdate(e->hash, e->buffer, length) != 1) goto fail;
@@ -376,11 +376,10 @@ static void entry_progress(ClientClipboardFiles *c, Batch *b, bool write, uint64
             e->buffered = 0;
             e->deadline = md_feature_stall_deadline(op->feature, now);
         }
-    } else if (!write && flow->next == flow->cap) {
-        uint64_t left = e->size - flow->next;
+    } else if (!write && md_feature_file_credit(flow, flow->next, e->size,
+                   MD_FEATURE_BYTE_WINDOW, &f.value)) {
         f.kind = MD_FEATURE_CREDIT;
-        f.value = left < MD_FEATURE_DATA_MAX ? (uint32_t)left : MD_FEATURE_DATA_MAX;
-        if ((f.value || flow->next != flow->consumed) && c->wire.send(c->wire.context, &f, MD_SEND_PROGRESS))
+        if (c->wire.send(c->wire.context, &f, MD_SEND_PROGRESS))
             md_feature_credit(flow, false, f.position, f.value);
     }
     return;

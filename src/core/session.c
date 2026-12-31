@@ -468,6 +468,7 @@ char *md_session_request_to_json(const MdSessionRequest *req) {
     if (req->startup_wait && !cJSON_AddBoolToObject(root, "startup_wait", true)) goto fail;
     if (req->input_edges && !cJSON_AddBoolToObject(root, "input_edges", true)) goto fail;
     if (req->live_grants && !cJSON_AddBoolToObject(root, "live_grants", true)) goto fail;
+    if (req->file_credit_window && !cJSON_AddBoolToObject(root, "file_credit_window", true)) goto fail;
     if ((req->features && (!req->live_grants || !req->capabilities)) ||
         md_features_write(root, req->features)) goto fail;
     if (req->stream_tls && !cJSON_AddStringToObject(root, "stream_tls", "tls13-sha256"))
@@ -545,6 +546,7 @@ int md_session_request_from_json(const char *json, MdSessionRequest *out) {
 
     if (read_optional_flag(root, "startup_wait", &out->startup_wait) ||
         read_optional_flag(root, "live_grants", &out->live_grants) ||
+        read_optional_flag(root, "file_credit_window", &out->file_credit_window) ||
         read_optional_flag(root, "input_edges", &out->input_edges) || clipboard_read(root,&out->clipboard_directions)) { cJSON_Delete(root); return -1; }
     if (md_quality_read(root, &out->quality, &out->quality_present)) {
         cJSON_Delete(root); return -1;

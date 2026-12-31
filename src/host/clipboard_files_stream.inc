@@ -97,6 +97,7 @@ static void host_clipboard_detach(HostCtx *ctx, uint64_t id) {
 static void host_clipboard_cancel_entry(HostCtx *ctx, const MdFeatureFrame *f) {
     for (size_t i = 0; i < MD_FEATURE_ACTIVE_MAX; ++i) {
         if (ctx->file_ops[i].id != f->operation_id || !ctx->file_ops[i].clipboard) continue;
+        free(ctx->file_ops[i].write_pending);
         memset(&ctx->file_ops[i], 0, sizeof(ctx->file_ops[i]));
         if (f->feature == MD_WIRE_FILES_WRITE) {
             MdFeatureOperation *upload = host_clipboard_op(ctx, ctx->clipboard_files.upload);
@@ -198,11 +199,15 @@ static bool host_clipboard_receive(HostCtx *ctx, const MdFeatureFrame *f, MdFeat
     }
     if (op->id == ctx->clipboard_files.watch || ctx->file_ops[slot].clipboard) {
         if (admission == MD_FEATURE_FLOW_ERROR || f->kind == MD_FEATURE_COMMAND) goto invalid;
-        if (ctx->file_ops[slot].clipboard && write && f->kind == MD_FEATURE_DATA) {
-            HostFileResult r = host_clipboard_write(files, &owner, ctx->file_ops[slot].index,
-                f->position, f->body, f->body_len);
-            if (r.code) host_clipboard_entry_error(ctx, op, r.code);
-            host_file_result_clear(&r);
+        if (ctx->file_ops[slot].clipboard && write && f->kind == MD_FEATURE_DATA && !op->service_error) {
+            if (ctx->file_credit_window) {
+                if (!host_file_stage_data(ctx, slot, f)) host_clipboard_entry_error(ctx, op, MD_MCP_IO_ERROR);
+            } else {
+                HostFileResult r = host_clipboard_write(files, &owner, ctx->file_ops[slot].index,
+                    f->position, f->body, f->body_len);
+                if (r.code) host_clipboard_entry_error(ctx, op, r.code);
+                host_file_result_clear(&r);
+            }
         }
         return true;
     }
@@ -280,18 +285,15 @@ static void host_clipboard_entry_pump(HostCtx *ctx, HostFiles *files, const Host
         cJSON_free(body);
         cJSON_Delete(json);
     } else if (r.state == HOST_FILE_OPEN && write) {
-        MdFeatureFlow *flow = &op->flow[MD_FEATURE_VIEWER];
         if (r.eof) host_file_terminal(ctx, op, MD_MCP_OK, &r);
-        else if (flow->cap == r.next_offset) {
-            uint64_t left = r.size - r.next_offset;
-            uint32_t len = left < MD_FEATURE_DATA_MAX ? (uint32_t)left : MD_FEATURE_DATA_MAX;
-            MdFeatureFrame credit = {.feature = op->feature, .kind = MD_FEATURE_CREDIT,
-                .operation_id = op->id, .position = r.next_offset, .value = len};
-            MdFeatureFileBucket budget = ctx->writer.files;
-            if (md_feature_file_take(&budget, len, md_monotonic_ns(), NULL) &&
-                host_enqueue_feature(ctx, &credit, ctx->control_epoch, MD_SEND_PROGRESS)) {
-                ctx->writer.files = budget;
-                md_feature_credit(flow, false, r.next_offset, len);
+        else {
+            host_file_upload_credit(ctx, op, &r);
+            if (ctx->file_ops[i].write_pending_len) {
+                HostFileResult part = host_clipboard_write(files, owner, index, r.next_offset,
+                    ctx->file_ops[i].write_pending, ctx->file_ops[i].write_pending_len);
+                ctx->file_ops[i].write_pending_len = 0;
+                if (part.code) host_clipboard_entry_error(ctx, op, part.code);
+                host_file_result_clear(&part);
             }
         }
     } else if (r.state == HOST_FILE_OPEN) {

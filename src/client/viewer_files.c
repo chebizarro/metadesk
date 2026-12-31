@@ -358,7 +358,7 @@ void md_viewer_file_pump(MdViewerFile *t, bool linked, uint64_t now) {
         MdFeatureFlow *flow = &op->flow[MD_FEATURE_VIEWER];
         if (flow->next == flow->cap) return;
         size_t n = (size_t)(flow->cap - flow->next);
-        if (n > sizeof(t->buffer)) goto fail;
+        if (n > sizeof(t->buffer)) n = sizeof(t->buffer);
         if (!t->buffered) {
             if (!t->source.read(t->source.handle, t->buffer, n) ||
                 EVP_DigestUpdate(t->hash, t->buffer, n) != 1) goto fail;
@@ -374,10 +374,8 @@ void md_viewer_file_pump(MdViewerFile *t, bool linked, uint64_t now) {
         }
     } else {
         MdFeatureFlow *flow = &op->flow[MD_FEATURE_HOST];
-        if (flow->next != flow->cap) return;
-        uint64_t remaining = t->size - flow->next;
-        uint32_t n = remaining < MD_FEATURE_DATA_MAX ? (uint32_t)remaining : MD_FEATURE_DATA_MAX;
-        if (!n && flow->next == flow->consumed) return;
+        uint32_t n;
+        if (!md_feature_file_credit(flow, flow->next, t->size, MD_FEATURE_BYTE_WINDOW, &n)) return;
         f.kind = MD_FEATURE_CREDIT;
         f.position = flow->next;
         f.value = n;
