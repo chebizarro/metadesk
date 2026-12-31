@@ -122,6 +122,7 @@ struct MdStream {
     /* Latency tracking */
     _Atomic uint32_t ping_send_ms; /* written by sender, read by receiver */
     _Atomic uint32_t last_rtt_ms;
+    _Atomic uint32_t min_rtt_ms;
     _Atomic uint32_t avg_rtt_ms;     /* exponential moving average (alpha=1/8) */
 
     /* Counters: each written by one direction, read by md_stream_get_stats */
@@ -584,6 +585,7 @@ static MdStream *stream_from_socket(MdSocket fd, SSL *ssl, bool tcp) {
     atomic_init(&s->ping_send_ms, 0);
     atomic_init(&s->last_rtt_ms, 0);
     atomic_init(&s->avg_rtt_ms, 0);
+    atomic_init(&s->min_rtt_ms, UINT32_MAX);
 #ifdef _WIN32
     if (stream_wake_init(s) < 0) {
         if (ssl) SSL_free(ssl);
@@ -1869,6 +1871,7 @@ void md_stream_handle_pong(MdStream *s, const MdPacketHeader *hdr) {
     if (!sent) return; /* An unsolicited keepalive does not measure RTT. */
     uint32_t rtt = md_stream_now_ms() - sent;
     RLX_STORE(s->last_rtt_ms, rtt);
+    if (rtt < RLX_LOAD(s->min_rtt_ms)) RLX_STORE(s->min_rtt_ms, rtt);
 
     /* Exponential moving average: avg = avg * 7/8 + rtt * 1/8 */
     uint32_t avg = RLX_LOAD(s->avg_rtt_ms);
@@ -1879,6 +1882,12 @@ void md_stream_handle_pong(MdStream *s, const MdPacketHeader *hdr) {
 
 uint32_t md_stream_avg_rtt_ms(const MdStream *s) {
     return RLX_LOAD(s->avg_rtt_ms);
+}
+
+bool md_stream_rtt_queue_ms(const MdStream *s, uint32_t *delay_ms) {
+    uint32_t min = RLX_LOAD(s->min_rtt_ms), avg = RLX_LOAD(s->avg_rtt_ms);
+    *delay_ms = avg > min ? avg - min : 0;
+    return min != UINT32_MAX;
 }
 
 void md_stream_get_stats(const MdStream *s, MdStreamStats *stats) {
