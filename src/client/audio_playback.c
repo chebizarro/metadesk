@@ -37,6 +37,10 @@ struct MdAudioPlayback {
     unsigned misses, revision;
     bool audio_init;
     float volume;
+#ifdef MD_AUDIO_CALLBACK_FIXTURE
+    uint64_t fixture_now;
+    unsigned fixture_missing, fixture_skipped, fixture_written;
+#endif
 };
 
 static void SDLCALL playback_callback(void *arg, Uint8 *out, int len);
@@ -97,19 +101,29 @@ unsigned md_audio_playback_revision(const MdAudioPlayback *a) {
     return revision;
 }
 
+static bool callback_driven(const MdAudioPlayback *a) {
+#ifdef MD_AUDIO_CALLBACK_FIXTURE
+    if (a->fixture_now) return true;
+#endif
+    return a->device != 0;
+}
+
 static void reset_playback(MdAudioPlayback *a) {
     memset(a->ring, 0, sizeof(a->ring));
     a->due = a->played = a->cursor = 0;
     a->primed = false;
     a->misses = 0;
     ++a->revision;
-    if (!a->device) opus_decoder_ctl(a->decoder, OPUS_RESET_STATE);
+    if (!callback_driven(a)) opus_decoder_ctl(a->decoder, OPUS_RESET_STATE);
 }
 
 /* Hard overflow recovery only: reclaim slots before a burst would overwrite
  * unread audio. Ordinary device skew is handled by fractional rate matching. */
 static void skip_blocks(MdAudioPlayback *a, uint64_t n) {
     for (uint64_t i = 0; i < n && i < RING; ++i) a->ring[(a->position + i) % RING].size = 0;
+#ifdef MD_AUDIO_CALLBACK_FIXTURE
+    a->fixture_skipped += (unsigned)n;
+#endif
     a->position += n;
     a->stamp += n * BLOCK;
 }
@@ -128,7 +142,7 @@ bool md_audio_playback_push(MdAudioPlayback *a, uint64_t pos, uint64_t stamp,
         /* Reanchor only if the timeline jumped or playout stalled. */
         uint64_t gap = pos - a->position;
         uint64_t expected = a->stamp + gap * BLOCK;
-        reset = gap >= UINT64_MAX / BLOCK || (!a->device && now >= a->due + JITTER) ||
+        reset = gap >= UINT64_MAX / BLOCK || (!callback_driven(a) && now >= a->due + JITTER) ||
                 (expected > stamp ? expected - stamp : stamp - expected) > 5 * MS;
         /* Early past the ceiling (a late anchor, a faster path or a slow
          * device): shed the oldest audio and keep the newest. */
@@ -197,6 +211,9 @@ static bool next_pcm(MdAudioPlayback *a, uint64_t play_at, unsigned revision) {
         slot->size = 0;
         a->misses = 0;
     } else {
+#ifdef MD_AUDIO_CALLBACK_FIXTURE
+        ++a->fixture_missing;
+#endif
         if (md_perf_enabled) md_perf_record(MD_PERF_audio_missing_block, 0);
         if (++a->misses > 3) {
             reset_playback(a);
@@ -236,7 +253,12 @@ static void SDLCALL playback_callback(void *arg, Uint8 *out, int len) {
     MdAudioPlayback *a = arg;
     /* Compare the startup deadline to estimated output time, not callback
      * time: the device period is part of the target, not an extra queue. */
-    uint64_t play_at = md_monotonic_ns() + period_ns(a);
+    uint64_t now = md_monotonic_ns();
+#ifdef MD_AUDIO_CALLBACK_FIXTURE
+    if (a->fixture_now) now = a->fixture_now;
+    a->fixture_written = 0;
+#endif
+    uint64_t play_at = now + period_ns(a);
     lock(a);
     unsigned revision = a->revision;
     float volume = a->volume;
@@ -263,6 +285,9 @@ static void SDLCALL playback_callback(void *arg, Uint8 *out, int len) {
             float before = frame ? a->pcm[(frame - 1) * 2 + c] : a->previous[c];
             samples[i * 2 + c] = volume * (before + fraction * (a->pcm[frame * 2 + c] - before));
         }
+#ifdef MD_AUDIO_CALLBACK_FIXTURE
+        ++a->fixture_written;
+#endif
         a->phase += a->step;
         if (a->phase >= MD_AUDIO_SAMPLES) {
             a->previous[0] = a->pcm[(MD_AUDIO_SAMPLES - 1) * 2];
@@ -278,6 +303,20 @@ static void SDLCALL playback_callback(void *arg, Uint8 *out, int len) {
     }
     unlock(a);
 }
+
+#ifdef MD_AUDIO_CALLBACK_FIXTURE
+unsigned md_audio_playback_fixture_tick(MdAudioPlayback *a, uint64_t now,
+    float *out, unsigned *missing, unsigned *skipped) {
+    a->format.freq = 48000;
+    a->format.samples = MD_AUDIO_FIXTURE_FRAMES;
+    if (!a->fixture_now) a->phase = MD_AUDIO_SAMPLES;
+    a->fixture_now = now;
+    playback_callback(a, (Uint8 *)out, MD_AUDIO_FIXTURE_FRAMES * 2 * sizeof(*out));
+    *missing = a->fixture_missing;
+    *skipped = a->fixture_skipped;
+    return a->fixture_written;
+}
+#endif
 
 bool md_audio_playback_pump(MdAudioPlayback *a, uint64_t now) {
     (void)now;

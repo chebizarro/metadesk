@@ -124,12 +124,16 @@ def run(binding, viewer, crypto, *, case=None):
         initial_events = dict(relay.events)
         signers = [PrivateUnixServer(str(root / (role + ".sock")), Signer) for role in ("host", "client")]
         rpc_samples = {"host": [], "client": []}
+        audit_delay = int(os.environ.get("MD_PERF_HOST_AUDIT_DELAY_MS", "0")) / 1000 if case else 0
         for server, role in zip(signers, ("host", "client")):
             server.crypto, server.role = crypto, role
             server.persistent = os.environ.get("MD_PERF_SIGNER", "persistent") != "spawn" or not case
             if case:
-                def observe_start(rpc):
+                def observe_start(rpc, role=role):
                     rpc["_fixture_started_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+                    event = (rpc.get("params") or {}).get("event", {})
+                    if audit_delay and role == "host" and ["t", "metadesk-session-log"] in event.get("tags", []):
+                        time.sleep(audit_delay)  # Controlled signer service latency, not test synchronization.
 
                 def observe_result(rpc, value, role=role):
                     params = rpc.get("params") or {}
