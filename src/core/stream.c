@@ -1201,6 +1201,7 @@ static int send_packet(MdStream *s, uint8_t type, uint32_t seq,
         payload_len>MD_STREAM_MAX_PAYLOAD ||
         (type==MD_PKT_CLIPBOARD && payload_len>MD_CLIPBOARD_MAX_UTF8) ||
         (type==MD_PKT_FEATURE && payload_len>MD_FEATURE_PAYLOAD_MAX) ||
+        (type==MD_PKT_FEATURE_AVAILABILITY && payload_len!=MD_FEATURE_AVAILABILITY_V1_SIZE) ||
         ((type==MD_PKT_SESSION_CONTROL || type==MD_PKT_SESSION_STATE) && payload_len>MD_SESSION_JSON_MAX))
         return -1;
 
@@ -1397,6 +1398,8 @@ int md_stream_recv(MdStream *s, MdPacketHeader *hdr,
             s->recv_header.payload_len > MD_STREAM_MAX_PAYLOAD ||
             (s->recv_header.type==MD_PKT_CLIPBOARD && s->recv_header.payload_len>MD_CLIPBOARD_MAX_UTF8) ||
             (s->recv_header.type==MD_PKT_FEATURE && s->recv_header.payload_len>MD_FEATURE_PAYLOAD_MAX) ||
+            (s->recv_header.type==MD_PKT_FEATURE_AVAILABILITY &&
+             s->recv_header.payload_len!=MD_FEATURE_AVAILABILITY_V1_SIZE) ||
             ((s->recv_header.type==MD_PKT_SESSION_CONTROL || s->recv_header.type==MD_PKT_SESSION_STATE) &&
              s->recv_header.payload_len>MD_SESSION_JSON_MAX)) {
             stream_note(s, "invalid packet header from peer (type 0x%02x, %u bytes)",

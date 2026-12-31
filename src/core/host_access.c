@@ -117,6 +117,15 @@ void md_host_access_feature_changed(MdHostAccess *a) {
     if (!a->stopped) changed(a);
     pthread_mutex_unlock(&a->mu);
 }
+void md_host_access_availability_changed(MdHostAccess *a) {
+    if (!a) return;
+    pthread_mutex_lock(&a->mu);
+    if (!a->stopped) {
+        a->availability_revision++;
+        changed(a);
+    }
+    pthread_mutex_unlock(&a->mu);
+}
 static void remove_at(MdHostAccess *a, size_t i) {
     memmove(&a->view.requests[i], &a->view.requests[i+1],
             (--a->view.count - i) * sizeof(a->view.requests[0]));
@@ -571,12 +580,17 @@ MdHostGrantUpdate md_host_access_grant_update(MdHostAccess *a, const char *id) {
 }
 
 bool md_host_access_wait_grants(MdHostAccess *a, const char *id, uint64_t revision,
-                               const bool *done, MdHostGrantUpdate *update) {
+                               uint64_t *availability_revision, const bool *done,
+                               MdHostGrantUpdate *update) {
     pthread_mutex_lock(&a->mu);
-    while (!*done && slot_valid(a, id) && revision == a->grant_revision)
+    while (!*done && slot_valid(a, id) && revision == a->grant_revision &&
+           (!availability_revision || *availability_revision == a->availability_revision))
         pthread_cond_wait(&a->changed, &a->mu);
     bool changed_state = !*done;
-    if (changed_state) *update = grant_update(a, id);
+    if (changed_state) {
+        *update = grant_update(a, id);
+        if (availability_revision) *availability_revision = a->availability_revision;
+    }
     pthread_mutex_unlock(&a->mu);
     return changed_state;
 }

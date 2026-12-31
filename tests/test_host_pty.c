@@ -431,6 +431,8 @@ static void test_mcp(void)
     clear(&f);
 }
 
+static void test_stream(void);
+
 /* Wait for the existing asynchronous stderr sink, not for a timer or a
  * process exit (the audit writer is deliberately detached). */
 static void test_audit(void)
@@ -452,11 +454,16 @@ static void test_audit(void)
     }
 
     test_mcp();
-    char log[8192] = {0};
+    test_stream(); /* includes targeted Stop after exit, before EOF dequeue */
+    char log[16384] = {0};
     size_t used = 0;
     uint64_t deadline = md_monotonic_ns() + 5 * SEC;
-    const char *last;
-    while (!(last = strstr(log, "reason=unconfirmed")) || !strchr(last, '\n')) {
+    const char *last, *local;
+    const char target[] = "stop owner_class=viewer transport=stream generation=2 reason=local_stop ";
+    for (;;) {
+        last = strstr(log, "reason=unconfirmed");
+        local = strstr(log, target);
+        if (last && strchr(last, '\n') && local && strchr(local, '\n')) break;
         uint64_t now = md_monotonic_ns();
         if (now >= deadline || used == sizeof(log) - 1) break;
         struct pollfd ready = {capture[0], POLLIN, 0};
@@ -470,6 +477,7 @@ static void test_audit(void)
     close(capture[0]);
 
     MD_CHECK(last && strchr(last, '\n'));
+    MD_CHECK(local && strchr(local, '\n') && !strstr(local + sizeof(target) - 1, target));
     MD_CHECK(strstr(log, "open owner_class=local transport=stdio"));
     MD_CHECK(strstr(log, "open owner_class=live_nip98 transport=nip98"));
     MD_CHECK(strstr(log, "refusal owner_class=local transport=stdio"));
@@ -833,6 +841,22 @@ static void test_terminal_paste(void)
     WAIT(&f, atomic_load(&f.released) == 1);
     host_pty_stream_pump(f.pty, 3, &t.host, viewer_recv, &t);
     host_pty_stream_terminal_dequeued(f.pty, 3, &t.host, 1);
+    const char *responses[] = {
+        "{\"state\":\"failed\",\"code\":\"cancelled\"}",
+        "{\"state\":\"failed\",\"code\":\"disarmed\"}"
+    };
+    const char *statuses[] = {"Terminal stopped", "Shell access was stopped on the host"};
+    for (unsigned i = 0; i < 2; ++i) {
+        /* Inject the terminal state for a request already started by the viewer. */
+        v->op = &t.client.active[0];
+        *v->op = (MdFeatureOperation){.id = i + 10, .feature = MD_WIRE_SHELL};
+        v->status = "Starting…";
+        const MdFeatureFrame fail = {.feature = MD_WIRE_SHELL, .kind = MD_FEATURE_STATE,
+            .operation_id = v->op->id};
+        cJSON *state = cJSON_Parse(responses[i]);
+        MD_CHECK(md_terminal_receive(v, &fail, state) && !v->op && !strcmp(v->status, statuses[i]));
+        cJSON_Delete(state);
+    }
     md_terminal_clear(v, NULL);
     md_feature_operations_clear(&t.client);
     md_feature_operations_clear(&t.host);

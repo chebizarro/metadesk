@@ -3065,6 +3065,113 @@ static void test_feature_dispatch(void) {
     destroy_pair(p);
 }
 
+static void expect_availability(Pair p, uint32_t grants, MdWireFeature feature,
+                                MdFeatureAvailability state, uint32_t unavailable) {
+    MdPacketHeader h;
+    uint8_t *payload = NULL;
+    uint32_t mask = UINT32_MAX;
+    MD_CHECK(!md_stream_recv(p.peer, &h, &payload, 1000) &&
+        h.type == MD_PKT_FEATURE_AVAILABILITY &&
+        md_feature_availability_read(payload, h.payload_len, grants, &mask) &&
+        payload[feature] == state && mask == unavailable);
+    free(payload);
+}
+
+static void test_shell_availability_and_late_start(void) {
+    const uint32_t features = MD_FEATURE_SHELL | MD_FEATURE_FILES_READ;
+    const MdCapabilityPolicy config = {.enabled = features};
+    HostServices services;
+    MdHostAccess access;
+    MD_CHECK(host_services_init(&services, &config));
+    MD_CHECK(!md_host_access_init(&access));
+    host_services_bind_status(&services, &access);
+    md_host_access_set_features(&access, features);
+
+    FeaturePolicy scope = {MD_CAP_VIDEO, features};
+    MdNostrAclView policy = {.version = 1, .loaded = true, .policy = &scope,
+        .grant = fixture_base_scope, .feature_grant = fixture_feature_scope};
+    md_host_access_project(&policy, &access);
+    Pair p = pair();
+    MdSession s;
+    MdSessionAccept a = reserve_features(&s, scope.caps, features);
+    send_proof(p, &a);
+    MD_CHECK(!md_stream_accept_binding(p.host, &s));
+    ack_features(p, scope.caps, features);
+
+    MdSession binding;
+    md_session_init(&binding);
+    HostCtx ctx = context(&s);
+    ctx.access = &access;
+    ctx.services = &services;
+    ctx.policy_stream = p.host;
+    ctx.pending_req = (MdSessionRequest){.capabilities = scope.caps, .features = features, .live_grants = true};
+    const char *peer = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const int64_t now = time(NULL);
+    MD_CHECK(!md_session_request_prepare(&ctx.pending_req, now, 30));
+    MD_CHECK(md_host_access_auto_features(&access, peer, &ctx.pending_req, scope.caps,
+        features, now) == MD_HOST_ADMISSION_RESERVED);
+    MD_CHECK(!md_session_accept(&binding, "negotiated-id", scope.caps));
+    binding.features = features;
+    MD_CHECK(md_host_access_prepare(&access, ctx.pending_req.request_id, &binding, &a, true));
+    char *proof = md_session_bind_to_json(&a);
+    MD_CHECK(proof && md_host_access_bound(&access, ctx.pending_req.request_id, &binding,
+        (const uint8_t *)proof, strlen(proof), true, UINT64_MAX));
+    free(proof);
+    services.stream_stop = host_stop_stream_feature;
+    services.stream_data = &ctx;
+    MD_CHECK(!pthread_mutex_init(&ctx.client_mu, NULL));
+    MD_CHECK(!pthread_mutex_init(&ctx.input_mu, NULL));
+    ctx.sync.input_mu = &ctx.input_mu;
+    MD_CHECK(!pthread_create(&ctx.policy_thread, NULL, host_watch_connection_policy, &ctx));
+    MD_CHECK(!host_start_writer(&ctx, p.host));
+
+    /* No media, operation or management traffic should be needed to wake the writer. */
+    host_services_status_arm(&services, MD_FEATURE_FILES_READ);
+    host_services_status_set(&services, MD_FEATURE_FILES_READ, HOST_FEATURE_DEGRADED);
+    expect_availability(p, features, MD_WIRE_FILES_READ, MD_FEATURE_DEGRADED, 0);
+    pthread_mutex_lock(&services.status_mu);
+    MD_CHECK(services.armed & MD_FEATURE_FILES_READ);
+    pthread_mutex_unlock(&services.status_mu);
+    host_services_status_set(&services, MD_FEATURE_FILES_READ, HOST_FEATURE_FAILED);
+    expect_availability(p, features, MD_WIRE_FILES_READ, MD_FEATURE_UNAVAILABLE, MD_FEATURE_FILES_READ);
+    host_services_status_arm(&services, MD_FEATURE_FILES_READ);
+    expect_availability(p, features, MD_WIRE_FILES_READ, MD_FEATURE_AVAILABLE, 0);
+
+    MD_CHECK(!access.feature_stop(access.feature_data, MD_FEATURE_SHELL, 0));
+    expect_availability(p, features, MD_WIRE_SHELL, MD_FEATURE_DISARMED, MD_FEATURE_SHELL);
+    MD_CHECK(md_host_access_features(&access) == MD_FEATURE_FILES_READ);
+    MD_CHECK(host_grant_update(&ctx).grants.features == features);
+    const uint8_t body[] = "{}";
+    MdFeatureFrame start = {.kind = MD_FEATURE_START, .feature = MD_WIRE_SHELL,
+        .operation_id = 1, .body = body, .body_len = sizeof(body) - 1};
+    uint8_t wire[MD_FEATURE_HEADER_SIZE + sizeof(body)];
+    size_t n = md_feature_encode(&start, wire, sizeof(wire));
+    MD_CHECK(n);
+    handle_client_packet(&ctx, &(MdPacketHeader){.type = MD_PKT_FEATURE, .payload_len = n}, wire);
+    MdPacketHeader h;
+    uint8_t *payload = NULL;
+    MdFeatureFrame reply;
+    if (!md_stream_recv(p.peer, &h, &payload, 1000) && h.type == MD_PKT_FEATURE &&
+        md_feature_decode(&reply, payload, h.payload_len)) {
+        MD_CHECK(reply.kind == MD_FEATURE_STATE && reply.feature == start.feature &&
+            reply.operation_id == start.operation_id);
+        cJSON *json = md_feature_parse_json(&reply);
+        const char *code = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "code"));
+        MD_CHECK(code && !strcmp(code, "disarmed"));
+        cJSON_Delete(json);
+    } else MD_CHECK(false);
+    free(payload);
+    MD_CHECK(md_stream_is_connected(p.host));
+
+    host_stop_policy_watch(&ctx);
+    host_stop_writer(&ctx, p.host);
+    pthread_mutex_destroy(&ctx.input_mu);
+    pthread_mutex_destroy(&ctx.client_mu);
+    destroy_pair(p);
+    host_services_destroy(&services);
+    md_host_access_destroy(&access);
+}
+
 static void test_shell_stop_reclaims_queued_terminal(void) {
     const MdCapabilityPolicy policy = {.enabled = MD_FEATURE_SHELL};
     HostServices services;
@@ -4539,6 +4646,7 @@ static void test_audio_live_stream(void) {
     services.stream_stop = host_stop_stream_feature;
     MD_CHECK(!access.feature_stop(access.feature_data, MD_FEATURE_AUDIO_LIVE, 0));
     MD_CHECK(!host_audio_demand(audio, gen));
+    expect_availability(p, MD_FEATURE_AUDIO_LIVE, MD_WIRE_AUDIO_LIVE, MD_FEATURE_DISARMED, MD_FEATURE_AUDIO_LIVE);
     MD_CHECK(audio_receive(p, &h, &f, &body) && f.kind == MD_FEATURE_STATE);
     free(body);
     host_stop_writer(&ctx, p.host);
@@ -4908,6 +5016,7 @@ int main(int argc, char **argv) {
     test_feature_projection();
     test_legacy_feature_stream();
     test_feature_dispatch();
+    test_shell_availability_and_late_start();
     test_shell_stop_reclaims_queued_terminal();
 #ifdef MD_HAVE_SCREENSHOT
     test_screenshot_transfer();

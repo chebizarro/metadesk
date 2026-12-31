@@ -461,19 +461,22 @@ void md_overlay_render(MdOverlay *o, const MdOverlayStats *stats) {
         if (stats->audio_status) ImGui::TextUnformatted(stats->audio_status);
     }
 #ifdef MD_HAVE_VIEWER_TERMINAL
-    if (stats->terminal_available) {
+    if (stats->terminal) {
         if (stats->terminal->op) {
             if (ImGui::Button("Stop terminal")) o->action = MD_OVERLAY_TERMINAL_STOP;
-        } else if (ImGui::Button("Open terminal…")) {
+        } else if (stats->terminal_available && ImGui::Button("Open terminal…")) {
             ImGui::OpenPopup("Open host terminal?");
         }
         if (ImGui::BeginPopupModal("Open host terminal?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            ImGui::TextUnformatted("This shell grants command execution as the host desktop user.");
-            if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
-            ImGui::SameLine();
-            if (ImGui::Button("Open terminal")) {
-                o->action = MD_OVERLAY_TERMINAL_OPEN;
-                ImGui::CloseCurrentPopup();
+            if (!stats->terminal_available) ImGui::CloseCurrentPopup();
+            else {
+                ImGui::TextUnformatted("This shell grants command execution as the host desktop user.");
+                if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+                ImGui::SameLine();
+                if (ImGui::Button("Open terminal")) {
+                    o->action = MD_OVERLAY_TERMINAL_OPEN;
+                    ImGui::CloseCurrentPopup();
+                }
             }
             ImGui::EndPopup();
         }

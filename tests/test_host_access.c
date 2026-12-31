@@ -330,7 +330,7 @@ static void live_grant_projections(void) {
         mask &= ~losses[i];
         ++policy.version; md_host_access_project(&policy, &a);
         MdHostGrantUpdate update;
-        MD_CHECK(md_host_access_wait_grants(&a,r.request_id,i,&done,&update));
+        MD_CHECK(md_host_access_wait_grants(&a,r.request_id,i,NULL,&done,&update));
         MD_CHECK(update.grants.granted==mask && update.grants.revision==i+1 && !update.send_end);
         MD_CHECK(md_host_access_permit(&a,r.request_id,mask));
         MD_CHECK(!md_host_access_permit(&a,r.request_id,losses[i]));

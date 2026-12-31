@@ -5,6 +5,7 @@
 #include "capture_owner.h"
 #include "instance_lock.h"
 #include "host_access.h"
+#include "feature_wire.h"
 #include "mcp_context.h"
 
 #include <stdatomic.h>
@@ -23,7 +24,7 @@ typedef struct {
 typedef struct HostFiles HostFiles;
 typedef enum {
     HOST_FEATURE_DISABLED, HOST_FEATURE_NEEDS_INTERACTION,
-    HOST_FEATURE_READY, HOST_FEATURE_FAILED
+    HOST_FEATURE_READY, HOST_FEATURE_FAILED, HOST_FEATURE_DEGRADED
 } HostFeatureState;
 typedef enum { HOST_FEATURE_STREAM, HOST_FEATURE_HTTP, HOST_FEATURE_STDIO } HostFeatureTransport;
 typedef enum { HOST_FEATURE_OUT, HOST_FEATURE_IN, HOST_FEATURE_DUPLEX } HostFeatureDirection;
@@ -108,6 +109,8 @@ void host_services_bind_status(HostServices *, MdHostAccess *);
 void host_services_set_mcp(HostServices *, MdMcpContext *);
 void host_services_status_set(HostServices *, uint32_t feature, HostFeatureState);
 void host_services_status_arm(HostServices *, uint32_t feature);
+void host_services_availability(HostServices *, uint32_t grants,
+                                uint8_t wire[MD_FEATURE_AVAILABILITY_V1_SIZE]);
 void host_services_op_started(HostServices *, uint32_t feature, uint64_t id, uint64_t generation,
                               const HostFeatureOwner *, HostFeatureTransport, HostFeatureDirection);
 void host_services_op_finished(HostServices *, uint32_t feature, uint64_t id, uint64_t generation);

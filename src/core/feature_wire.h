@@ -29,6 +29,17 @@ typedef enum {
 } MdFeatureKind;
 typedef enum { MD_FEATURE_VIEWER, MD_FEATURE_HOST } MdFeatureSender;
 
+/* MD_PKT_FEATURE_AVAILABILITY: byte 0 is version 1; bytes 1..6 are
+ * indexed by MdWireFeature. Only currently granted features may have
+ * nonzero values. This is service availability, not grant authority. */
+typedef enum {
+    MD_FEATURE_AVAILABLE = 0, MD_FEATURE_DEGRADED = 1,
+    MD_FEATURE_UNAVAILABLE = 2, MD_FEATURE_DISARMED = 3
+} MdFeatureAvailability;
+#define MD_FEATURE_AVAILABILITY_V1_SIZE 7u
+bool md_feature_availability_read(const uint8_t *wire, size_t len, uint32_t grants,
+                                  uint32_t *unavailable);
+
 typedef struct {
     MdWireFeature feature;
     MdFeatureKind kind;

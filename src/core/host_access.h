@@ -61,7 +61,7 @@ typedef struct {
     int64_t startup_until; /* armed only on a taken, still-fresh reservation */
     MdHostRequest successor;
     bool live_grants, policy_removed;
-    uint64_t grant_revision;
+    uint64_t grant_revision, availability_revision;
     uint64_t acl_version;
     MdHostPrincipal *remembered[MD_HOST_REMEMBERED_PRINCIPALS];
     struct { char peer[65]; MdHostReplayId replay; } attended[MD_HOST_ATTENDED_IDS];
@@ -84,6 +84,7 @@ uint32_t md_host_access_features(MdHostAccess *a);
 void md_host_access_remove_features(MdHostAccess *a, uint32_t features);
 void md_host_access_lifecycle(MdHostAccess *a, bool managed, const char *state);
 void md_host_access_feature_changed(MdHostAccess *a);
+void md_host_access_availability_changed(MdHostAccess *a);
 void md_host_access_desktop(MdHostAccess *a, MdDesktopAccessStatus status);
 void md_host_access_destroy(MdHostAccess *a);
 /* Fence new work without waking watchers; stop completes the wake phase. */
@@ -145,7 +146,7 @@ typedef struct {
 } MdHostGrantUpdate;
 MdHostGrantUpdate md_host_access_grant_update(MdHostAccess *a, const char *id);
 bool md_host_access_wait_grants(MdHostAccess *a, const char *id, uint64_t revision,
-                               const bool *done, MdHostGrantUpdate *update);
+                               uint64_t *availability_revision, const bool *done, MdHostGrantUpdate *update);
 void md_host_access_cancel_wait(MdHostAccess *a, bool *done);
 void md_host_access_cancel(MdHostAccess *a, const char *peer, const char *id);
 void md_host_access_revoke_peer(MdHostAccess *a, const char *peer);
