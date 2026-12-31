@@ -45,11 +45,9 @@ static void callback_skew(int ppm, const uint8_t *opus, size_t bytes) {
            "%u short callbacks (%u zero-fill frames) after startup\n", ppm,
            (unsigned long long)pos, missing, skipped, short_callbacks, short_frames);
     MD_CHECK(pos == 6000);
-    /* Characterize (don't require) the losses at the extremes. The nominal
-     * control must deliver continuously without PLC or hard ring overflow. */
-    if (ppm <= 0) MD_CHECK(!missing && !short_callbacks);
-    if (ppm >= 0) MD_CHECK(!skipped);
-    MD_CHECK(short_callbacks <= missing);
+    /* No packet loss: the rate matcher must absorb skew without PLC,
+     * hard overflow, or callback starvation after startup. */
+    MD_CHECK(!missing && !skipped && !short_callbacks);
     md_audio_playback_destroy(a);
 }
 
