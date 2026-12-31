@@ -115,3 +115,36 @@ int md_quality_scale(const MdQuality *q, const MdFrame *src, MdFrame *out,
     out->data = *scratch; out->data_size = bytes;
     return 0;
 }
+
+#ifdef __APPLE__
+#include <CoreVideo/CoreVideo.h>
+int md_quality_scale_surface(const MdQuality *q, const MdFrame *src, MdFrame *out,
+                             uint8_t **scratch, size_t *capacity, bool allow_native) {
+    uint32_t w, h;
+    if (md_capture_fit_size(src->width, src->height, q->max_width, q->max_height, &w, &h))
+        return -1;
+    w &= ~1u; h &= ~1u;
+    *out = *src;
+    if (allow_native && w == src->width && h == src->height) return 0;
+    if (w < 2 || h < 2) return -1;
+    size_t bytes = (size_t)w * h * 3 / 2;
+    if (*capacity < bytes) {
+        uint8_t *p = realloc(*scratch, bytes);
+        if (!p) return -1;
+        *scratch = p; *capacity = bytes;
+    }
+    CVPixelBufferRef pb = src->gpu_handle;
+    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
+        return -1;
+    int rc = NV12Scale(CVPixelBufferGetBaseAddressOfPlane(pb, 0),
+        CVPixelBufferGetBytesPerRowOfPlane(pb, 0), CVPixelBufferGetBaseAddressOfPlane(pb, 1),
+        CVPixelBufferGetBytesPerRowOfPlane(pb, 1), src->width, src->height,
+        *scratch, w, *scratch + (size_t)w * h, w, w, h, kFilterBox);
+    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    if (rc) return -1;
+    out->buf_type = MD_BUF_CPU; out->gpu_handle = NULL;
+    out->width = w; out->height = h; out->stride = w;
+    out->data = *scratch; out->data_size = bytes;
+    return 0;
+}
+#endif

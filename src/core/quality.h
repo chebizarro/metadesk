@@ -20,6 +20,10 @@ MdQuality md_quality_clamp(const MdQuality *requested, const MdQuality *policy);
 int md_quality_read(const cJSON *root, MdQuality *q, bool *present);
 int md_quality_write(cJSON *root, const MdQuality *q);
 /* Owned scratch is reused; input remains borrowed and unchanged. */
+#ifdef __APPLE__
+int md_quality_scale_surface(const MdQuality *, const MdFrame *, MdFrame *,
+                             uint8_t **scratch, size_t *capacity, bool allow_native);
+#endif
 int md_quality_scale(const MdQuality *q, const MdFrame *src, MdFrame *out,
                      uint8_t **scratch, size_t *capacity);
 /* Bound-stream quality packets use the same strict object as signaling. */

@@ -45,6 +45,7 @@ typedef struct {
     bool     prefer_nvenc;  /* try NVENC first (see md_encoder_create)  */
     const char *openh264_path; /* optional absolute runtime library filename */
     const char *encoder_name; /* optional exact backend; no fallback if set */
+    bool     vt_native_input; /* open VideoToolbox with hardware frames for native capture */
 } MdEncoderConfig;
 
 /* Default encoder settings */
@@ -103,6 +104,12 @@ int md_encoder_submit_tagged(MdEncoder *enc, const uint8_t *data,
 /* Flush encoder — signal end of stream and retrieve remaining packets. */
 int md_encoder_flush(MdEncoder *enc, MdEncodeCallback cb, void *userdata);
 
+#ifdef __APPLE__
+/* Native 420v input; the caller retains ownership of the pixel buffer. */
+bool md_encoder_accepts_cvpixelbuffer(const MdEncoder *, uint32_t width, uint32_t height);
+int md_encoder_submit_cvpixelbuffer(MdEncoder *, void *pixel, uint64_t tag,
+                                   uint64_t capture_ns, MdEncodeCallback, void *);
+#endif
 int md_encoder_submit_stamped(MdEncoder *, const uint8_t *, uint32_t, MdPixFmt,
                               int64_t pts, uint64_t tag, uint64_t capture_ns,
                               MdEncodeCallback, void *);

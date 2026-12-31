@@ -8,6 +8,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <CoreVideo/CoreVideo.h>
+#include <libyuv.h>
+#endif
 
 typedef struct {
     MdCaptureCtx *capture;
@@ -45,11 +49,21 @@ static void advance_generation(HostCaptureOwner *owner) {
     if (owner->audio) owner->invalidate_audio(owner->audio);
 }
 
+/* Only the worker borrows the cached native view. Snapshot callers use
+ * the same generation fence as the packed cache and never get a handle. */
+static void release_surface(MdFrame *frame) {
+#ifdef __APPLE__
+    if (frame->gpu_handle) CVPixelBufferRelease(frame->gpu_handle);
+#endif
+    frame->gpu_handle = NULL;
+}
+
 static void invalidate(HostCaptureOwner *owner) {
     /* Lifecycle thread: stop authorizing cached bytes as soon as loss is
      * detected, even if a snapshot is still copying under the mutex. */
     atomic_store(&owner->published_generation, 0);
     pthread_mutex_lock(&owner->mu);
+    release_surface(&owner->source.frame);
     if (owner->source.valid) {
         owner->source.valid = false;
         advance_generation(owner);
@@ -115,6 +129,7 @@ void host_capture_owner_stop(HostCaptureOwner *owner) {
 void host_capture_owner_destroy(HostCaptureOwner *owner) {
     if (!owner) return;
     md_capture_destroy(owner->source.capture);
+    release_surface(&owner->source.frame);
     free(owner->source.frame.data);
     free(owner->source.output);
     pthread_cond_destroy(&owner->crop_ready);
@@ -228,9 +243,14 @@ static bool prepare_crop(HostCaptureOwner *owner, const MdFrame *native) {
 static bool cache_frame(HostCaptureOwner *owner, const MdFrame *frame,
                         const MdCaptureRect *rect, HostCaptureFrame *out,
                         bool *crop_prepared) {
-    if (frame->buf_type != MD_BUF_CPU || !frame->data || !frame->data_size)
+    bool native = false;
+#ifdef __APPLE__
+    native = !owner->bounded && frame->buf_type == MD_BUF_GPU &&
+        frame->format == MD_PIX_CAPTURE_NV12 && frame->gpu_handle;
+#endif
+    if (!native && (frame->buf_type != MD_BUF_CPU || !frame->data || !frame->data_size))
         return false;
-    size_t size = frame->data_size;
+    size_t size = native ? 0 : frame->data_size;
     if (owner->bounded) {
         if (!packed(frame)) return false;
         uint64_t pixels = (uint64_t)frame->width * frame->height;
@@ -259,15 +279,19 @@ static bool cache_frame(HostCaptureOwner *owner, const MdFrame *frame,
                          source->frame.height != frame->height ||
                          !rect_equal(&source->rect, rect)))
         advance_generation(owner);
+    release_surface(&source->frame);
     source->frame = *frame;
+#ifdef __APPLE__
+    if (native) CVPixelBufferRetain(frame->gpu_handle);
+#endif
     source->frame.data = data;
     source->frame.data_size = size;
     uint64_t copy_start = MD_PERF_START();
     if (data && owner->bounded) copy_packed(&source->frame, frame, data);
     else if (data) memcpy(data, frame->data, size);
-    MD_PERF_END(owner_copy, copy_start);
+    if (data) MD_PERF_END(owner_copy, copy_start);
     source->frame.dmabuf_fd = -1;
-    source->frame.gpu_handle = NULL;
+    if (!native) source->frame.gpu_handle = NULL;
     source->rect = *rect;
     source->valid = true;
     atomic_store(&owner->published_generation, owner->generation);
@@ -278,7 +302,7 @@ static bool cache_frame(HostCaptureOwner *owner, const MdFrame *frame,
 }
 
 static int acquire_frame(HostCaptureOwner *owner, uint32_t timeout_ms,
-                         bool first, HostCaptureFrame *out) {
+                         bool first, HostCaptureFrame *out, bool (*skip)(void *), void *arg) {
     MdCaptureCtx *cap = owner->source.capture;
     MdFrame native;
     uint64_t acquire_start = MD_PERF_START();
@@ -297,6 +321,12 @@ static int acquire_frame(HostCaptureOwner *owner, uint32_t timeout_ms,
     bool crop_prepared = false;
     MdCaptureRect rect = {0};
     md_capture_get_output_rect(cap, &rect);
+    if (skip && native.buf_type == MD_BUF_CPU && owner->source.valid &&
+        native.width == owner->source.frame.width && native.height == owner->source.frame.height &&
+        rect_equal(&owner->source.rect, &rect) && skip(arg)) {
+        md_capture_release_frame(cap, &native);
+        return HOST_CAPTURE_SKIPPED;
+    }
     if ((first && !owner->bounded && (native.width < MD_INPUT_MIN_SCREEN_DIMENSION ||
                    native.height < MD_INPUT_MIN_SCREEN_DIMENSION)) ||
         !cache_frame(owner, &native, &rect, out, &crop_prepared)) {
@@ -318,14 +348,19 @@ static int acquire_frame(HostCaptureOwner *owner, uint32_t timeout_ms,
 
 int host_capture_owner_acquire(HostCaptureOwner *owner, uint32_t timeout_ms,
                                HostCaptureFrame *out) {
-    return acquire_frame(owner, timeout_ms, false, out);
+    return acquire_frame(owner, timeout_ms, false, out, NULL, NULL);
+}
+
+int host_capture_owner_acquire_paced(HostCaptureOwner *owner, uint32_t timeout_ms,
+                                     bool (*skip)(void *), void *arg, HostCaptureFrame *out) {
+    return acquire_frame(owner, timeout_ms, false, out, skip, arg);
 }
 
 int host_capture_owner_arm(HostCaptureOwner *owner, uint32_t timeout_ms,
                            HostCaptureFrame *first) {
     if (!owner) return MD_CAPTURE_ERROR;
     int rc = md_capture_start(owner->source.capture);
-    if (rc == 0) rc = acquire_frame(owner, timeout_ms, true, first);
+    if (rc == 0) rc = acquire_frame(owner, timeout_ms, true, first, NULL, NULL);
     if (rc != 0) host_capture_owner_stop(owner);
     return rc == HOST_CAPTURE_UNUSABLE_FRAME ? MD_CAPTURE_ERROR : rc;
 }
@@ -347,14 +382,53 @@ bool host_capture_owner_available(HostCaptureOwner *owner) {
     return available;
 }
 
+#ifdef __APPLE__
+/* Align the conversion origin to the chroma grid, then crop the extra
+ * leading pixel/row. Do not materialize an oversized desktop for a crop. */
+static bool surface_bgra(MdFrame *frame, const MdCaptureRegion *region) {
+    CVPixelBufferRef pb = frame->gpu_handle;
+    if (!pb) return false;
+    unsigned x = region ? (unsigned)region->x & ~1u : 0;
+    unsigned y = region ? (unsigned)region->y & ~1u : 0;
+    unsigned w = region ? (unsigned)region->width + ((unsigned)region->x - x) : frame->width;
+    unsigned h = region ? (unsigned)region->height + ((unsigned)region->y - y) : frame->height;
+    size_t size = (size_t)w * h * 4;
+    uint8_t *data = malloc(size);
+    if (!data) return false;
+    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        free(data);
+        return false;
+    }
+    size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    size_t uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    const uint8_t *yp = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+    const uint8_t *uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    int rc = NV12ToARGB(yp + y * ys + x, (int)ys, uv + (y / 2) * uvs + x,
+                       (int)uvs, data, (int)(w * 4), (int)w, (int)h);
+    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    if (rc) { free(data); return false; }
+    frame->gpu_handle = NULL;
+    frame->width = w; frame->height = h; frame->stride = w * 4;
+    frame->data_size = size; frame->data = data;
+    frame->buf_type = MD_BUF_CPU; frame->format = MD_PIX_CAPTURE_BGRA;
+    return true;
+}
+#endif
+
 bool host_capture_owner_snapshot(HostCaptureOwner *owner, uint64_t expected_generation,
                                  HostCaptureFrame *out) {
     bool ok = false;
     pthread_mutex_lock(&owner->mu);
     if (!owner->fenced && (!expected_generation || owner->generation == expected_generation) &&
-        owner->source.valid && owner->source.frame.data && !source_revoked(&owner->source)) {
+        owner->source.valid && !source_revoked(&owner->source)) {
         HostCaptureFrame snapshot = frame_view(owner);
-        uint8_t *data = malloc(snapshot.frame.data_size);
+#ifdef __APPLE__
+        if (snapshot.frame.gpu_handle && !oversized(&snapshot.frame)) {
+            ok = surface_bgra(&snapshot.frame, NULL);
+            if (ok) *out = snapshot;
+        }
+#endif
+        uint8_t *data = snapshot.frame.data && !ok ? malloc(snapshot.frame.data_size) : NULL;
         if (data) {
             memcpy(data, snapshot.frame.data, snapshot.frame.data_size);
             snapshot.frame.data = data;
@@ -408,9 +482,23 @@ HostCaptureSnapshotStatus host_capture_owner_screenshot(HostCaptureOwner *owner,
             status = HOST_CAPTURE_SNAPSHOT_STALE;
         } else if (oversized(&snapshot.frame)) {
             snapshot.frame.data = NULL;
+            snapshot.frame.gpu_handle = NULL;
             *out = snapshot;
             MdCaptureCropResult bounds = region ?
                 md_capture_crop_bounds(&snapshot.frame, region) : MD_CAPTURE_CROP_TOO_LARGE;
+#ifdef __APPLE__
+            if (bounds == MD_CAPTURE_CROP_OK && owner->source.frame.gpu_handle) {
+                MdFrame bgra = owner->source.frame;
+                status = HOST_CAPTURE_SNAPSHOT_UNAVAILABLE;
+                if (surface_bgra(&bgra, region)) {
+                    MdCaptureRegion local = {region->x & 1, region->y & 1,
+                                             region->width, region->height};
+                    if (md_capture_crop_checked(&bgra, &local, rgb) == MD_CAPTURE_CROP_OK)
+                        status = HOST_CAPTURE_SNAPSHOT_OK;
+                    free(bgra.data);
+                }
+            } else
+#endif
             if (bounds == MD_CAPTURE_CROP_OK && owner->source.frame.data)
                 /* The owned cache outlives damage-idle; crop it in place. */
                 status = md_capture_crop_checked(&owner->source.frame, region, rgb) ==
@@ -422,6 +510,12 @@ HostCaptureSnapshotStatus host_capture_owner_screenshot(HostCaptureOwner *owner,
                     HOST_CAPTURE_SNAPSHOT_TOO_LARGE : HOST_CAPTURE_SNAPSHOT_INVALID;
         } else {
             status = HOST_CAPTURE_SNAPSHOT_UNAVAILABLE;
+#ifdef __APPLE__
+            if (snapshot.frame.gpu_handle && surface_bgra(&snapshot.frame, NULL)) {
+                *out = snapshot;
+                status = HOST_CAPTURE_SNAPSHOT_OK;
+            } else
+#endif
             if (packed(&snapshot.frame)) {
                 uint8_t *pixels = malloc((size_t)snapshot.frame.width * snapshot.frame.height * 4);
                 if (pixels) {
