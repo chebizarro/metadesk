@@ -26,7 +26,7 @@ typedef enum {
 
 typedef struct { uint32_t x, y; } MdComputerPoint;
 
-typedef struct {
+typedef struct MdComputerArgs {
     MdComputerAction action;
     /* String members borrow storage from the parsed arguments object. */
     const char *screenshot_id, *target_id, *text;

@@ -8,6 +8,7 @@
  * source of truth, so the two cannot disagree.
  */
 #include "mcp_tools.h"
+#include "mcp_computer_schema.h"
 #include "a11y_query.h"
 #include <limits.h>
 #include <stddef.h>
@@ -654,6 +655,33 @@ int md_mcp_register_media_cancel(MdMcpServer *server, uint32_t features)
         return -1;
     }
     return 0;
+}
+
+static MdMcpOutcome computer_call(const MdMcpCaller *caller, const cJSON *json, void *data)
+{
+    MdMcpToolCtx *ctx = data;
+    MdComputerArgs args;
+    if (!md_mcp_computer_parse(json, &args)) return (MdMcpOutcome){.code = MD_MCP_INVALID_ARGS};
+    if (args.resource_link || args.target_id || args.action == MD_COMPUTER_OBSERVE ||
+        args.action == MD_COMPUTER_CURSOR_POSITION)
+        return (MdMcpOutcome){.code = MD_MCP_UNAVAILABLE};
+    return ctx->host_providers->computer(ctx->host_provider_context, caller, &args);
+}
+
+int md_mcp_register_computer(MdMcpServer *server, MdMcpToolCtx *ctx)
+{
+    if (!ctx->host_providers || !ctx->host_providers->computer) return 0;
+    MdMcpTool tool = {.name = "metadesk_computer",
+        .description = "Capture the opted-in desktop or perform a pixel-addressed input action. "
+                       "Use the latest screenshot_id for pointer coordinates; input effects are unverified.",
+        .required_caps = MD_CAP_AGENT | MD_CAP_INPUT, .required_feature = MD_FEATURE_SCREENSHOT,
+        .concurrent = true, .large_reply = true, .parses_arguments = true,
+        .contextual = computer_call, .userdata = ctx,
+        .input_schema = md_mcp_computer_schema()};
+    if (!tool.input_schema) return -1;
+    if (!md_mcp_server_register_tool(server, &tool)) return 0;
+    cJSON_Delete(tool.input_schema);
+    return -1;
 }
 
 int md_mcp_register_screenshot_tools(MdMcpServer *server, MdMcpToolCtx *ctx)

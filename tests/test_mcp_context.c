@@ -297,8 +297,45 @@ static void test_dispatch_limits(void)
     md_mcp_context_destroy(ctx);
 }
 
+static void test_private_one_call(void)
+{
+    ContextGate gate;
+    context_gate_init(&gate);
+    MdMcpContextConfig cfg = { .enabled = MD_FEATURE_SCREENSHOT, .stdio = MD_FEATURE_SCREENSHOT,
+        .providers = &context_fixture_providers };
+    MdMcpContext *ctx = md_mcp_context_create(&cfg);
+    if (!ctx) abort();
+    MdMcpCaller caller = { .context = ctx, .provenance = MD_MCP_STDIO, .connection = 1,
+        .caps = MD_CAP_AGENT | MD_CAP_INPUT, .required_caps = MD_CAP_AGENT | MD_CAP_INPUT,
+        .required_feature = MD_FEATURE_SCREENSHOT };
+    md_mcp_caller_refresh(&caller);
+    MdMcpReply reply = {.large_build = true};
+    MD_CHECK(md_mcp_reply_reserve(&reply, &caller));
+    MdMcpOutcome out = md_mcp_operation_one_shot(&caller, 2000,
+        context_fixture_work, &gate, context_fixture_free, NULL);
+    MD_CHECK(out.deferred && !out.handle[0] && out.operation);
+    MdJsonRpcId id = {.type = MD_JSONRPC_ID_NUMBER, .value.num = 32};
+    MD_CHECK(md_mcp_reply_init(&reply, &id, out, &caller) == 0);
+    context_gate_wait(&gate, 1);
+    context_gate_release(&gate);
+    bool guarded = false;
+    char *wire = md_mcp_reply_render(&reply, &guarded);
+    MD_CHECK(guarded && wire && strstr(wire, "worker-built") && !strstr(wire, "handle"));
+    free(wire);
+    md_mcp_context_invalidate(ctx, MD_FEATURE_SCREENSHOT);
+    MD_CHECK(!md_mcp_reply_can_deliver(&reply));
+    wire = md_mcp_reply_render(&reply, &guarded);
+    MD_CHECK(!guarded && wire && !strstr(wire, "worker-built"));
+    free(wire);
+    md_mcp_reply_clear(&reply);
+    MD_CHECK(atomic_load(&gate.freed) == 1);
+    md_mcp_context_destroy(ctx);
+    context_gate_destroy(&gate);
+}
+
 int main(void)
 {
+    test_private_one_call();
     test_dispatch();
     test_bounds();
     test_expiry();

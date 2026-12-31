@@ -42,6 +42,7 @@ static int frame(MdCaptureCtx *ctx, MdFrame *out, uint32_t timeout_ms) {
     uint32_t width = near ? 1310 : over ? 1360 : oversized ? 8193 : over_pixels ? 4097 :
         over_cache ? 8192 : 80;
     uint32_t height = near ? 1320 : over ? 1350 : over_pixels ? 4096 : over_cache ? 4097 : 80;
+    ctx->output_rect = (MdCaptureRect){-660, 11, width / 2, height / 2};
     uint32_t stride = width * 4 + 12;
     size_t size = (size_t)stride * height;
     uint8_t *pixels = calloc(1, size);

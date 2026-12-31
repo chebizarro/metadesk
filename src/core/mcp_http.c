@@ -283,8 +283,9 @@ static void send_http_response(MdMcpHttp *h, MdSocket fd, int status, const char
     /* A blocked header must not extend authorization or outrun the host's
      * publication fence. After headers we can only close, not change status. */
     if (body && body_len > 0 && (!guard || md_mcp_reply_can_deliver(guard)) &&
-        (status != 200 || (!atomic_load(&h->fenced) && !atomic_load(&h->shutdown))))
-        md_fd_write_deadline(fd, body, body_len, deadline, true, NULL);
+        (status != 200 || (!atomic_load(&h->fenced) && !atomic_load(&h->shutdown))) &&
+        md_fd_write_deadline(fd, body, body_len, deadline, true, NULL) == 0)
+        md_mcp_reply_delivered(guard);
     /* The handler always closes the fd, including on timeout/partial reply. */
 }
 
@@ -940,6 +941,7 @@ static void handle_client(MdMcpHttp *h, MdSocket client_fd)
             MdMcpReply reply = {0};
             md_mcp_server_handle_caller(h->mcp_server, req.body, req.body_len,
                                         http_capture_write, &capture, caller, &reply);
+            if (reply.prefix) md_mcp_reply_complete(&reply);
             pthread_mutex_lock(&h->sse_mu);
             h->desktop_posts--;
             /* Shutdown ended the grace, and a grant change during dispatch

@@ -3,6 +3,7 @@
 #define HOST_CAPTURE_OWNER_H
 
 #include "capture.h"
+#include <stdatomic.h>
 
 #ifdef MD_HAVE_PORTAL_INPUT
 #include "portal_session.h"
@@ -62,6 +63,10 @@ bool host_capture_owner_snapshot(HostCaptureOwner *owner, uint64_t expected_gene
 
 /* Nonblocking projection: 0 means no healthy frame. */
 uint64_t host_capture_owner_generation(const HostCaptureOwner *owner);
+/* Wait for a cached frame captured after the input boundary (same clock as
+ * md_capture_clock_ns). False permits a same-generation cached fallback. */
+bool host_capture_owner_wait_after(HostCaptureOwner *owner, uint64_t geometry,
+    uint64_t after_ns, uint64_t deadline_ns, const atomic_bool *interrupted);
 
 typedef enum {
     HOST_CAPTURE_SNAPSHOT_OK, HOST_CAPTURE_SNAPSHOT_LOST,
