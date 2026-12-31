@@ -43,8 +43,10 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
-#include <openssl/evp.h>
+#else
+#include "win_private.h"
 #endif
+#include <openssl/evp.h>
 #include <go.h>
 #include <nostr-kinds.h>
 #include "log.h"
@@ -1638,15 +1640,17 @@ struct RelayDiscovery {
     bool inbox_only;
     NostrSimplePool *pool;
     NostrPoolSubscription *base, *hints;
-#ifndef _WIN32
+#ifdef _WIN32
+    MdWinDirectory *cache_dir;
+#else
     int cache_fd;
-    char cache_name[65];
 #endif
+    char cache_name[65];
 };
 
-#ifndef _WIN32
 #define RELAY_CACHE_MAX (256u * 1024u)
 
+#ifndef _WIN32
 static bool cache_private_file(int fd) {
     struct stat st;
     return fd >= 0 && !fstat(fd, &st) && md_private_regular_file(&st, geteuid());
@@ -1680,6 +1684,28 @@ done:
     return fd;
 }
 
+#endif
+
+static bool cache_open(RelayDiscovery *d) {
+#ifdef _WIN32
+    char *path = md_win_default_directory("/metadesk/relay-discovery");
+    d->cache_dir = path ? md_win_directory(path, true) : NULL;
+    free(path);
+    return d->cache_dir != NULL;
+#else
+    d->cache_fd = cache_directory();
+    return d->cache_fd >= 0;
+#endif
+}
+
+static void cache_close(RelayDiscovery *d) {
+#ifdef _WIN32
+    if (d->cache_dir) md_win_directory_close(d->cache_dir);
+#else
+    if (d->cache_fd >= 0) close(d->cache_fd);
+#endif
+}
+
 static bool cache_context(RelayDiscovery *d, const MdRelayPlan *bootstrap, const MdIdentity *peer) {
     json_t *scope = json_pack("[sss]", "relay-discovery-v1", d->own, d->peer);
     if (!scope) return false;
@@ -1705,6 +1731,17 @@ fail:
 }
 
 static void cache_read(RelayDiscovery *d, MdRelayMetadata *local, MdRelayMetadata *remote) {
+#ifdef _WIN32
+    HANDLE file = md_win_file(d->cache_dir, d->cache_name, GENERIC_READ, OPEN_EXISTING,
+                              FILE_SHARE_READ | FILE_SHARE_DELETE);
+    if (file == INVALID_HANDLE_VALUE) return;
+    unsigned char *data = NULL;
+    size_t size = 0;
+    bool ok = md_win_read(file, &data, &size, RELAY_CACHE_MAX);
+    CloseHandle(file);
+    json_t *cache = ok ? json_loadb((const char *)data, size, JSON_REJECT_DUPLICATES, NULL) : NULL;
+    free(data);
+#else
     int fd = openat(d->cache_fd, d->cache_name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     struct stat st;
     if (!cache_private_file(fd) || fstat(fd, &st) || st.st_size > RELAY_CACHE_MAX) {
@@ -1713,6 +1750,7 @@ static void cache_read(RelayDiscovery *d, MdRelayMetadata *local, MdRelayMetadat
     }
     json_t *cache = json_loadfd(fd, JSON_REJECT_DUPLICATES, NULL);
     close(fd);
+#endif
     for (size_t i = 0; i < 4; ++i) {
         NostrEvent *event = event_from_json(json_string_value(json_array_get(cache, i)));
         if (event && nostr_event_get_created_at(event) <= (int64_t)time(NULL) + 30)
@@ -1725,8 +1763,17 @@ static void cache_read(RelayDiscovery *d, MdRelayMetadata *local, MdRelayMetadat
 static void cache_save(RelayDiscovery *d) {
     /* Re-read under the writer lock so two viewers cannot downgrade the file.
      * Readers see a complete old or new snapshot and need no lock. */
+#ifdef _WIN32
+    HANDLE lock = md_win_file(d->cache_dir, "write.lock", GENERIC_READ | GENERIC_WRITE,
+                              OPEN_ALWAYS, FILE_SHARE_READ | FILE_SHARE_WRITE);
+    OVERLAPPED region = {0};
+    const bool locked = lock != INVALID_HANDLE_VALUE && LockFileEx(lock, LOCKFILE_EXCLUSIVE_LOCK,
+                                                                   0, 1, 0, &region);
+    bool ok = locked;
+#else
     int lock = openat(d->cache_fd, "write.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
     bool ok = cache_private_file(lock) && flock(lock, LOCK_EX) == 0;
+#endif
     MdRelayMetadata local = {0}, remote = {0};
     if (ok) {
         cache_read(d, &local, &remote);
@@ -1745,6 +1792,10 @@ static void cache_save(RelayDiscovery *d) {
         }
         char *text = ok ? json_dumps(cache, JSON_COMPACT) : NULL;
         json_decref(cache);
+#ifdef _WIN32
+        ok = text && strlen(text) <= RELAY_CACHE_MAX &&
+            md_win_replace_snapshot(d->cache_dir, d->cache_name, text, strlen(text));
+#else
         unlinkat(d->cache_fd, "pending", 0);
 
         int fd = text && strlen(text) <= RELAY_CACHE_MAX ? openat(d->cache_fd, "pending",
@@ -1757,14 +1808,21 @@ static void cache_save(RelayDiscovery *d) {
             close(fd);
             if (!ok) unlinkat(d->cache_fd, "pending", 0);
         }
+#endif
         free(text);
     }
     if (!ok) MD_LOG_W("could not persist relay discovery metadata");
+#ifdef _WIN32
+    if (lock != INVALID_HANDLE_VALUE) {
+        if (locked) UnlockFileEx(lock, 0, 1, 0, &region);
+        CloseHandle(lock);
+    }
+#else
     if (lock >= 0) close(lock);
+#endif
     md_relay_metadata_clear(&local);
     md_relay_metadata_clear(&remote);
 }
-#endif
 
 static void discovery_event(NostrPoolSubscription *sub, NostrIncomingEvent *in, void *data) {
     (void)sub;
@@ -1784,11 +1842,7 @@ static void discovery_event(NostrPoolSubscription *sub, NostrIncomingEvent *in, 
                 changed |= md_relay_metadata_offer(&d->remote, d->peer, in->event);
                 break;
             }
-#ifndef _WIN32
         if (changed && d->pool) cache_save(d);
-#else
-        (void)changed;
-#endif
         pthread_mutex_unlock(&d->mu);
     }
     nostr_event_free(in->event);
@@ -1910,9 +1964,7 @@ static void discovery_cleanup(RelayDiscovery *d) {
     pthread_mutex_destroy(&d->mu);
     md_relay_metadata_clear(&d->local);
     md_relay_metadata_clear(&d->remote);
-#ifndef _WIN32
-    if (d->pool) close(d->cache_fd);
-#endif
+    if (d->pool) cache_close(d);
 }
 
 static bool discover_routes(MdNostr *n, const MdRelayPlan *bootstrap, const MdIdentity *peer) {
@@ -1923,25 +1975,23 @@ static bool discover_routes(MdNostr *n, const MdRelayPlan *bootstrap, const MdId
     md_relay_plan_build(&discovery, MD_RELAY_DISCOVERY, bootstrap, peer, NULL);
     RelayDiscovery *d = &stack;
     bool warm = false;
-#ifndef _WIN32
     if (stack.foreground_routes) {
         RelayDiscovery *live = calloc(1, sizeof(*live));
         if (live) {
             *live = stack;
-            live->cache_fd = cache_context(live, bootstrap, peer) ? cache_directory() : -1;
-            if (live->cache_fd >= 0) live->pool = nostr_simple_pool_new();
+            bool cache_ready = cache_context(live, bootstrap, peer) && cache_open(live);
+            if (cache_ready) live->pool = nostr_simple_pool_new();
             if (live->pool) {
                 d = n->viewer_discovery = live;
                 nostr_simple_pool_set_auto_unsub_on_eose(d->pool, false);
                 cache_read(d, &d->local, &d->remote);
                 warm = d->local.dm || d->local.nip65 || d->remote.dm || d->remote.nip65;
             } else {
-                if (live->cache_fd >= 0) close(live->cache_fd);
+                if (cache_ready) cache_close(live);
                 free(live);
             }
         }
     }
-#endif
     NostrSimplePool *pool = d->pool ? d->pool : n->pool;
     /* The pool is new and empty. Suspend its background dial until every
      * scoped filter, AUTH decision and failure observer is installed. */

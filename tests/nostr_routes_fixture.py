@@ -153,7 +153,8 @@ def cache_runs(binary):
             event = json.loads(line)
             relays[0].events[event["id"]] = event
         with tempfile.TemporaryDirectory(prefix="md-relay-cache-") as state:
-            env = dict(os.environ, XDG_STATE_HOME=state)
+            windows = sys.platform == "win32"
+            env = dict(os.environ, XDG_STATE_HOME=state, LOCALAPPDATA=state)
             for warm in (False, True):
                 for relay in relays:
                     with relay.lock:
@@ -167,7 +168,9 @@ def cache_runs(binary):
                 assert result.returncode == 0, (result.stdout, result.stderr)
                 assert "relay-list discovery incomplete" not in result.stderr, result.stderr
                 files = list((Path(state) / "metadesk" / "relay-discovery").iterdir())
-                assert len(files) == 2 and all(f.stat().st_mode & 0o777 == 0o600 for f in files)
+                assert len(files) == 2
+                if not windows:
+                    assert all(f.stat().st_mode & 0o777 == 0o600 for f in files)
                 snapshot = json.loads(next(f for f in files if f.name != "write.lock").read_text())
                 assert sorted(json.loads(e)["kind"] for e in snapshot if e) == [10002, 10050, 10050]
                 events = [frame[1]["kind"] for frame in relays[3].frames if frame[0] == "EVENT"]
@@ -183,5 +186,4 @@ if __name__ == "__main__":
     run(sys.argv[1], True)
     run(sys.argv[1], False)
     run(sys.argv[1], False, fallback=True)
-    if sys.platform != "win32":
-        cache_runs(sys.argv[1])
+    cache_runs(sys.argv[1])
