@@ -18,3 +18,23 @@ The slow arm rendered continuously but reclaimed unread slots. The existing
 rate matcher is unchanged; md-1ujr.54 tracks these sustained-skew failures.
 Zero fill in the application callback is not a native device xrun. This fixture
 has no hardware clock or backend xrun counter; native underruns were not measured.
+
+## Sustained clock correction (md-1ujr.54)
+
+The matcher now integrates occupancy error on successfully decoded blocks,
+resets its estimate on a playout revision, and bounds the rate correction to
+±1%. All three 120-second simulated runs now finish with zero missing blocks,
+overflow skips, and short callbacks. The deterministic playout and viewer
+video-hold tests passed. This still does not measure native xruns.
+
+Three interleaved runs per arm on macOS: `MD_ROUTE_ENCODED=clean
+build/test_host_binding --audio-av-route`. A used the pre-change host-binding
+binary and B the rebuilt one. All six passed the clean-route assertions. One-minute
+load at the start ranged 14.04–17.58 for A and 13.31–17.05 for B.
+
+| Metric (ms), median [min–max] | A | B |
+|---|---:|---:|
+| Capture → SDL output p95 | 114.2 [112.6–117.5] | 112.4 [111.6–116.1] |
+| Absolute A/V skew at presentation p95 | 42.4 [37.9–45.2] | 40.9 [40.9–43.1] |
+
+Neither p95 median regressed; the spreads overlap.

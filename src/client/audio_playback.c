@@ -33,7 +33,7 @@ struct MdAudioPlayback {
     unsigned decoded_revision;
     uint64_t decoded_stamp;
     float pcm[MD_AUDIO_SAMPLES * 2], previous[2];
-    double phase, step;
+    double phase, step, drift;
     unsigned misses, revision;
     bool audio_init;
     float volume;
@@ -236,10 +236,19 @@ static bool next_pcm(MdAudioPlayback *a, uint64_t play_at, unsigned revision) {
         unlock(a);
         return false;
     }
-    /* Smooth the occupancy feedback; bound the source rate to ±0.5%.
-     * Fractional phase and the previous stereo frame survive block boundaries. */
-    double target = 1.0 + ((double)buffered - 1.5) * 0.0025;
-    a->step += (target - a->step) * 0.125;
+    /* Integrate sustained occupancy error so a constant clock skew does
+     * not require the queue to sit at an edge. Ignore PLC in the estimator:
+     * a packet gap is not evidence of a different device clock. */
+    double error = (double)buffered - 1.5;
+    if (found) {
+        a->drift += error * 0.00015;
+        if (a->drift > 0.008) a->drift = 0.008;
+        if (a->drift < -0.008) a->drift = -0.008;
+    }
+    double correction = a->drift + error * 0.0025;
+    if (correction > 0.01) correction = 0.01;
+    if (correction < -0.01) correction = -0.01;
+    a->step += (1.0 + correction - a->step) * 0.125;
     a->decoded_stamp = b.stamp;
     if (md_perf_enabled && found) {
         uint64_t now = md_monotonic_ns();
@@ -268,6 +277,7 @@ static void SDLCALL playback_callback(void *arg, Uint8 *out, int len) {
         a->decoded_revision = revision;
         a->phase = MD_AUDIO_SAMPLES;
         a->step = 1.0;
+        a->drift = 0.0;
         a->previous[0] = a->previous[1] = 0;
     }
     memset(out, 0, (size_t)len);
