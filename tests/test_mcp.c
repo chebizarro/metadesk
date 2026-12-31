@@ -5,6 +5,7 @@
 #include "mcp_server.h"
 #include "md_mcp_fixture.h"
 #include "mcp_tools.h"
+#include "mcp_computer_schema.h"
 #include "mcp_resources.h"
 #include "mcp_bridge.h"
 #include "jsonrpc.h"
@@ -3303,6 +3304,129 @@ static void test_live_host_lifecycle(const char *host)
 
 /* ── Main ────────────────────────────────────────────────────── */
 
+/* Independently match the emitted variant by its required/allowed keys and
+ * constants. The value vectors below also exercise numeric/semantic limits. */
+static unsigned computer_schema_shapes(const cJSON *schema, const cJSON *args)
+{
+    unsigned matches = 0;
+    const cJSON *variant;
+    cJSON_ArrayForEach(variant, cJSON_GetObjectItemCaseSensitive(schema, "oneOf")) {
+        const cJSON *props = cJSON_GetObjectItemCaseSensitive(variant, "properties");
+        const cJSON *required = cJSON_GetObjectItemCaseSensitive(variant, "required");
+        const cJSON *n;
+        bool ok = true;
+        cJSON_ArrayForEach(n, required) {
+            if (!cJSON_GetObjectItemCaseSensitive(args, n->valuestring)) ok = false;
+        }
+        cJSON_ArrayForEach(n, args) {
+            const cJSON *p = cJSON_GetObjectItemCaseSensitive(props, n->string);
+            const cJSON *constant = cJSON_GetObjectItemCaseSensitive(p, "const");
+            if (!p || (constant && !cJSON_Compare(constant, n, true))) ok = false;
+        }
+        matches += ok;
+    }
+    return matches;
+}
+
+static void test_computer_schema(void)
+{
+#define REQ(a, args) "{\"action\":\"" a "\"" args "}"
+#define ID ",\"screenshot_id\":\"obs\""
+#define XY ",\"coordinate\":[1,2]"
+#define TARGET ",\"target_id\":\"mark\""
+#define START ",\"start_coordinate\":[2,3]"
+#define PATH ",\"path\":[[1,2],[3,4]]"
+#define MODS ",\"key_modifiers\":"
+    static const struct { const char *json; bool valid; int shapes; } cases[] = {
+        {REQ("screenshot", ""), true, 1},
+        {REQ("observe", ",\"max_long_edge\":1568,\"image_delivery\":\"resource_link\""), true, 1},
+        {REQ("zoom", ID ",\"region\":[0,1,2,3]"), true, 1},
+        {REQ("cursor_position", ""), true, 1},
+        {REQ("mouse_move", ID TARGET), true, 1},
+        {REQ("left_click", ID XY ",\"coordinate_space\":\"normalized_1000\"" MODS "[\"Shift\",\"ctrl\",\"alt\",\"super\"]"), true, 1},
+        {REQ("right_click", ID XY ",\"coordinate_space\":\"screenshot\""), true, 1},
+        {REQ("middle_click", ID XY), true, 1},
+        {REQ("double_click", ID TARGET), true, 1}, {REQ("triple_click", ID TARGET), true, 1},
+        {REQ("left_click_drag", ID START XY), true, 1},
+        {REQ("left_click_drag", ID START TARGET), true, 1},
+        {REQ("left_click_drag", ID PATH), true, 1},
+        {REQ("left_mouse_down", ID XY), true, 1}, {REQ("left_mouse_up", ""), true, 1},
+        {REQ("scroll", ID XY ",\"dx\":120,\"dy\":-120"), true, 1},
+        {REQ("scroll", ID TARGET ",\"scroll_direction\":\"down\",\"scroll_amount\":120"), true, 1},
+        {REQ("type", ",\"text\":\"caf\\u00e9\""), true, 1},
+        {REQ("key", ",\"keys\":[\"CTRL\",\"a\"],\"repeat\":10,\"screenshot_after\":false"), true, 1},
+        {REQ("hold_key", ",\"key\":\"enter\",\"duration_ms\":5000"), true, 1},
+        {REQ("wait", ",\"duration_ms\":10000,\"max_long_edge\":320"), true, 1},
+        {REQ("unknown", ""), false, 0}, {REQ("screenshot", ",\"repeat\":1"), false, 0},
+        {REQ("zoom", ",\"region\":[0,0,1,1]"), false, 0},
+        {REQ("left_click", XY), false, 0}, {REQ("left_click", ID XY TARGET), false, 0},
+        {REQ("left_click_drag", ID XY), false, 0}, {REQ("left_click_drag", ID START PATH), false, 0},
+        {REQ("left_mouse_up", XY), false, 0}, {REQ("scroll", ID XY ",\"dx\":1"), false, 0},
+        {REQ("scroll", ID XY ",\"dx\":1,\"dy\":0,\"scroll_direction\":\"up\",\"scroll_amount\":1"), false, 0},
+        {REQ("wait", ",\"duration_ms\":10001"), false, 1}, {REQ("wait", ",\"duration_ms\":0"), false, 1},
+        {REQ("wait", ",\"duration_ms\":1.5"), false, 1}, {REQ("wait", ",\"duration_ms\":true"), false, 1},
+        {REQ("wait", ",\"duration_ms\":1,\"duration_ms\":2"), false, -1},
+        {REQ("screenshot", ",\"action\":\"screenshot\""), false, -1},
+        {REQ("screenshot", ",\"max_long_edge\":319"), false, 1}, {REQ("observe", ",\"max_long_edge\":1569"), false, 1},
+        {REQ("hold_key", ",\"key\":\"enter\",\"duration_ms\":5001"), false, 1},
+        {REQ("key", ",\"keys\":[\"not-a-key\"]"), false, 1}, {REQ("key", ",\"keys\":[]"), false, 1},
+        {REQ("key", ",\"keys\":[\"enter\"],\"repeat\":11"), false, 1},
+        {REQ("type", ",\"text\":\"\""), false, 1}, {REQ("type", ",\"text\":\"\xc0\xaf\""), false, 1},
+        {REQ("zoom", ID ",\"region\":[1,0,1,2]"), false, 1},
+        {REQ("left_click", ID ",\"coordinate\":[1000,1],\"coordinate_space\":\"normalized_1000\""), false, 1},
+        {REQ("left_click", ID XY MODS "[\"ctrl\",\"CONTROL\"]"), false, 1},
+        {REQ("left_click", ID XY MODS "[\"enter\"]"), false, 1},
+        {REQ("left_click_drag", ID ",\"path\":[[1,2]]"), false, 1},
+        {REQ("scroll", ID XY ",\"dx\":0,\"dy\":0"), false, 1},
+        {REQ("scroll", ID XY ",\"scroll_direction\":\"down\",\"scroll_amount\":121"), false, 1},
+    };
+    cJSON *schema = md_mcp_computer_schema();
+    MD_CHECK(schema != NULL);
+    MdComputerArgs a;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cJSON *n = cJSON_Parse(cases[i].json);
+        MD_CHECK_MSG(n && md_mcp_computer_parse(n, &a) == cases[i].valid, cases[i].json);
+        if (cases[i].shapes >= 0)
+            MD_CHECK_MSG(computer_schema_shapes(schema, n) == (unsigned)cases[i].shapes, cases[i].json);
+        cJSON_Delete(n);
+    }
+    const cJSON *variant;
+    cJSON_ArrayForEach(variant, cJSON_GetObjectItemCaseSensitive(schema, "oneOf")) {
+        const cJSON *props = cJSON_GetObjectItemCaseSensitive(variant, "properties");
+        MD_CHECK(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(variant, "additionalProperties")));
+        const cJSON *duration = cJSON_GetObjectItemCaseSensitive(props, "duration_ms");
+        const cJSON *edge = cJSON_GetObjectItemCaseSensitive(props, "max_long_edge");
+        if (duration) {
+            const cJSON *action = cJSON_GetObjectItemCaseSensitive(props, "action");
+            bool wait = !strcmp(cJSON_GetObjectItemCaseSensitive(action, "const")->valuestring, "wait");
+            MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(duration, "maximum")) == (wait ? 10000 : 5000));
+        }
+        if (edge) {
+            MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(edge, "minimum")) == 320);
+            MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(edge, "maximum")) == 1568);
+            MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(edge, "default")) == 1280);
+        }
+    }
+    cJSON_Delete(schema);
+    cJSON *n = cJSON_Parse(REQ("scroll", ID XY ",\"scroll_direction\":\"down\",\"scroll_amount\":120"));
+    MD_CHECK(md_mcp_computer_parse(n, &a) && a.dx == 0 && a.dy == -120 &&
+        a.screenshot_after && a.max_long_edge == 1280 && !a.resource_link);
+    cJSON_Delete(n);
+    uint32_t p;
+    MD_CHECK(md_mcp_computer_normalized_pixel(0, 320, &p) && p == 0);
+    MD_CHECK(md_mcp_computer_normalized_pixel(500, 320, &p) && p == 160);
+    MD_CHECK(md_mcp_computer_normalized_pixel(999, 320, &p) && p == 319);
+    MD_CHECK(md_mcp_computer_normalized_pixel(999, 1, &p) && p == 0);
+    MD_CHECK(!md_mcp_computer_normalized_pixel(1000, 320, &p));
+#undef REQ
+#undef ID
+#undef XY
+#undef TARGET
+#undef START
+#undef PATH
+#undef MODS
+}
+
 int main(int argc, char **argv)
 {
 #ifndef _WIN32
@@ -3347,6 +3471,7 @@ int main(int argc, char **argv)
         return md_test_report();
     }
     printf("MCP server core tests:\n");
+    test_computer_schema();
 
     test_initialize();
     test_reject_before_init();

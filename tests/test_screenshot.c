@@ -167,7 +167,111 @@ static void test_caps(void) {
     MD_CHECK(!result.png && !result.png_size && !snapshot.frame.data);
 }
 
+static HostCaptureFrame striped_frame(uint32_t w, uint32_t h) {
+    HostCaptureFrame f = {.rect = {-819, 325, 321, 163}, .generation = 17,
+        .frame = {.width = w, .height = h, .stride = w * 4, .data_size = (size_t)w * h * 4,
+            .format = MD_PIX_CAPTURE_BGRA, .timestamp_ns = 67, .seq = 142}};
+    f.frame.data = malloc(f.frame.data_size);
+    if (!f.frame.data) return f;
+    for (uint32_t y = 0; y < h; y++) {
+        for (uint32_t x = 0; x < w; x++) {
+            uint8_t *p = f.frame.data + ((size_t)y * w + x) * 4;
+            p[0] = (y & 1) ? 255 : 0;
+            p[1] = 31;
+            p[2] = (x & 1) ? 255 : 0;
+            p[3] = 255;
+        }
+    }
+    return f;
+}
+
+static void test_scaled(void) {
+    const MdCaptureRegion crop = {3,2,640,321};
+    HostCaptureFrame snapshot = striped_frame(645, 325);
+    HostScreenshot result;
+    char id[] = "observation-17";
+    MD_CHECK(host_screenshot_encode_scaled(&snapshot, &crop, NULL, id, 320, NULL, NULL,
+        &result) == HOST_SCREENSHOT_OK);
+    id[0] = 'X';
+    MD_CHECK(!snapshot.frame.data && strcmp(result.screenshot_id, "observation-17") == 0);
+    MD_CHECK(result.source_width == 645 && result.source_height == 325 &&
+        result.width == 320 && result.height == 160);
+    MD_CHECK(result.scale_x == 0.5 && result.scale_y == 160.0 / 321.0);
+    MD_CHECK(result.rect.x == -819 && result.rect.y == 325 && result.rect.width == 321 &&
+        result.generation == 17 && result.capture_ns == 67 && result.frame_seq == 142);
+    png_image png = { .version = PNG_IMAGE_VERSION };
+    bool read = png_image_begin_read_from_memory(&png, result.png, result.png_size) != 0;
+    MD_CHECK(read);
+    if (read) {
+        MD_CHECK(png.width == 320 && png.height == 160);
+        png.format = PNG_FORMAT_RGB;
+        uint8_t *rgb = malloc(PNG_IMAGE_SIZE(png));
+        read = rgb && png_image_finish_read(&png, NULL, rgb, 0, NULL);
+        MD_CHECK(read);
+        if (read) {
+            /* Alternating red columns average to 128; the first blue row's
+             * footprint covers one white row out of 321/160 source rows. */
+            const uint8_t expected[] = {128,31,127, 128,31,127};
+            MD_CHECK(memcmp(rgb, expected, sizeof(expected)) == 0);
+        }
+        free(rgb);
+    }
+    png_image_free(&png);
+    free(result.png);
+
+    /* Every output pixel maps inside its source footprint, independently
+     * of the non-zero desktop origin and the platform display DPI. */
+    bool mapped = result.width && result.height;
+    for (uint32_t y = 0; y < result.height; y++) {
+        for (uint32_t x = 0; x < result.width; x++) {
+            uint32_t fx, fy;
+            mapped &= host_screenshot_to_frame(&result, x, y, &fx, &fy) &&
+                fx == 3 + (2 * x + 1) && fy == 2 + ((2 * y + 1) * 321) / 320;
+        }
+    }
+    MD_CHECK(mapped);
+    uint32_t x = 123, y = 456;
+    MD_CHECK(!host_screenshot_to_frame(&result, 320, 0, &x, &y));
+    MD_CHECK(!host_screenshot_to_frame(&result, 0, 160, &x, &y));
+    MD_CHECK(x == 123 && y == 456);
+
+    snapshot = striped_frame(1, 321);
+    MD_CHECK(host_screenshot_encode_scaled(&snapshot, NULL, NULL, id, 320,
+        NULL, NULL, &result) == HOST_SCREENSHOT_OK);
+    MD_CHECK(result.width == 1 && result.height == 320);
+    free(result.png);
+
+    snapshot = striped_frame(1281, 2);
+    MD_CHECK(host_screenshot_encode_scaled(&snapshot, NULL, NULL, id, 0,
+        NULL, NULL, &result) == HOST_SCREENSHOT_OK);
+    MD_CHECK(result.width == 1280 && result.height == 1);
+    free(result.png);
+
+    snapshot = striped_frame(3, 2);
+    MD_CHECK(host_screenshot_encode_scaled(&snapshot, NULL, NULL, id, 1568,
+        NULL, NULL, &result) == HOST_SCREENSHOT_OK);
+    MD_CHECK(result.width == 3 && result.height == 2 && result.scale_x == 1 && result.scale_y == 1);
+    free(result.png);
+
+    snapshot = striped_frame(640, 320);
+    unsigned checks = 0;
+    MD_CHECK(host_screenshot_encode_scaled(&snapshot, NULL, NULL, id, 320,
+        cancel_during_write, &checks, &result) == HOST_SCREENSHOT_CANCELLED);
+    MD_CHECK(checks == 3 && !result.png && !result.screenshot_id[0] && !snapshot.frame.data);
+
+    snapshot = striped_frame(10, 10);
+    MD_CHECK(host_screenshot_encode_scaled(&snapshot, NULL, NULL, id, 1569,
+        NULL, NULL, &result) == HOST_SCREENSHOT_INVALID);
+    MD_CHECK(!result.png && !snapshot.frame.data);
+
+    snapshot = striped_frame(8193, 1);
+    MD_CHECK(host_screenshot_encode_scaled(&snapshot, NULL, NULL, id, 320,
+        NULL, NULL, &result) == HOST_SCREENSHOT_TOO_LARGE);
+    MD_CHECK(result.source_width == 8193 && !result.png && !snapshot.frame.data);
+}
+
 int main(void) {
+    test_scaled();
     test_crop();
     test_snapshot();
     test_caps();

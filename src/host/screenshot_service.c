@@ -7,6 +7,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 _Static_assert(HOST_SCREENSHOT_PNG_MAX == MD_MCP_PNG_MAX, "PNG cap mismatch");
 
@@ -150,16 +151,20 @@ fail:
     return NULL;
 }
 
-MdMcpCode host_screenshot_service_capture(HostScreenshotService *service,
-    const MdCaptureRegion *region, uint64_t geometry, bool (*cancel)(void *),
+static MdMcpCode capture(HostScreenshotService *service, const MdCaptureRegion *region,
+    uint64_t geometry, const char *id, uint32_t edge, bool (*cancel)(void *),
     void *cancel_data, HostScreenshot *out)
 {
+    if (!out) return MD_MCP_INVALID_ARGS;
+    *out = (HostScreenshot){0};
+    if (!service || (edge && (edge < MD_COMPUTER_LONG_EDGE_MIN ||
+        edge > MD_COMPUTER_LONG_EDGE_MAX || !id || !id[0] || strlen(id) > MD_COMPUTER_ID_MAX)))
+        return MD_MCP_INVALID_ARGS;
     HostCaptureOwner *owner = service->owner;
     HostCaptureFrame snapshot;
     uint8_t *rgb;
     HostScreenshot image = {0};
     MdMcpCode code = MD_MCP_OK;
-    *out = image;
     if (cancel && cancel(cancel_data)) return MD_MCP_CANCELLED;
     switch (host_capture_owner_screenshot(owner, geometry, region, &snapshot, &rgb)) {
     case HOST_CAPTURE_SNAPSHOT_LOST: code = MD_MCP_SOURCE_LOST; break;
@@ -173,8 +178,9 @@ MdMcpCode host_screenshot_service_capture(HostScreenshotService *service,
         break;
     case HOST_CAPTURE_SNAPSHOT_OK: {
         ScreenshotFence fence = { owner, snapshot.generation, cancel, cancel_data };
-        HostScreenshotStatus status = host_screenshot_encode(&snapshot,
-            region, rgb, cancelled, &fence, &image);
+        HostScreenshotStatus status = edge ?
+            host_screenshot_encode_scaled(&snapshot, region, rgb, id, edge, cancelled, &fence, &image) :
+            host_screenshot_encode(&snapshot, region, rgb, cancelled, &fence, &image);
         switch (status) {
         case HOST_SCREENSHOT_OK: break;
         case HOST_SCREENSHOT_INVALID: code = MD_MCP_INVALID_ARGS; break;
@@ -194,9 +200,27 @@ MdMcpCode host_screenshot_service_capture(HostScreenshotService *service,
         free(image.png);
         image.png = NULL;
         image.png_size = 0;
+        image.screenshot_id[0] = '\0';
+        image.width = image.height = 0;
+        image.scale_x = image.scale_y = 0;
     }
     *out = image;
     return code;
+}
+
+MdMcpCode host_screenshot_service_capture(HostScreenshotService *service,
+    const MdCaptureRegion *region, uint64_t geometry, bool (*cancel)(void *),
+    void *cancel_data, HostScreenshot *out)
+{
+    return capture(service, region, geometry, NULL, 0, cancel, cancel_data, out);
+}
+
+MdMcpCode host_screenshot_service_capture_scaled(HostScreenshotService *service,
+    const MdCaptureRegion *region, uint64_t geometry, const char *screenshot_id,
+    uint32_t max_long_edge, bool (*cancel)(void *), void *cancel_data, HostScreenshot *out)
+{
+    return capture(service, region, geometry, screenshot_id,
+        max_long_edge ? max_long_edge : MD_COMPUTER_LONG_EDGE_DEFAULT, cancel, cancel_data, out);
 }
 
 static bool mcp_cancelled(void *data)
