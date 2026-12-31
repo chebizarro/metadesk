@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 sys.dont_write_bytecode = True
 from account_startup_fixture import Peer, Relay
@@ -16,6 +17,8 @@ class ObservedPeer(Peer):
         with relay.lock:
             relay.frames.append(msg)
             relay.commands.setdefault(self.client_address, set()).add(msg[0])
+            if relay.measure and msg[0] == "EVENT" and msg[1]["kind"] == 1059:
+                relay.wrap_received.setdefault(msg[1]["id"], time.monotonic_ns())
             client = next((e["pubkey"] for e in relay.events.values() if e["kind"] == 10050
                            and e["tags"] == [["relay", relay.client_inbox]]), None)
         if relay.role == "ingress":
@@ -47,6 +50,8 @@ class ObservedRelay(Relay):
         self.connections = 0
         self.frames = []
         self.commands = {}
+        self.measure = os.environ.get("MD_PERF_INBOX_TIMING") == "1"
+        self.wrap_received = {}
         self.RequestHandlerClass = ObservedPeer
 
     def get_request(self):
@@ -97,6 +102,12 @@ def run(binary):
             # publishing connections must be outbound-only.
             publishers = [commands for commands in inbox.commands.values() if "EVENT" in commands]
             assert publishers and all("REQ" not in commands for commands in publishers), publishers
+            if inbox.measure:
+                cold = next(e["id"] for e in wraps if e["id"] in ingress.events)
+                warm = ingress.rejected[0]["id"]
+                for label, event_id in (("cold", cold), ("plan cached", warm)):
+                    gap = (inbox.wrap_received[event_id] - ingress.wrap_received[event_id]) / 1e6
+                    print(f"Inbox arrival relative to configured arrival ({label}): {gap:.3f} ms")
         print(f"PASS: host inbox publishers were outbound-only; {inbox.connections} TCP connections, "
               "no stranger lookup or dial")
     finally:
