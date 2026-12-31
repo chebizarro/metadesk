@@ -21,7 +21,13 @@ void host_screenshot_service_release(HostScreenshotService *service);
 MdMcpCode host_screenshot_service_capture(HostScreenshotService *service,
     const MdCaptureRegion *region, uint64_t geometry, bool (*cancel)(void *),
     void *cancel_data, HostScreenshot *out);
-/* Caller owns the metadata object. Full includes region and capture time. */
+/* Synchronous worker only, with the same reservation/geometry rules as
+ * capture. Zero geometry selects the current generation; zero max_long_edge
+ * selects the default. A successful result owns its PNG. */
+MdMcpCode host_screenshot_service_capture_scaled(HostScreenshotService *service,
+    const MdCaptureRegion *region, uint64_t geometry, const char *screenshot_id,
+    uint32_t max_long_edge, bool (*cancel)(void *), void *cancel_data, HostScreenshot *out);
+/* Native screenshot metadata. Caller owns it. Full includes region and capture time. */
 cJSON *host_screenshot_metadata(const HostScreenshot *frame, bool full);
 extern const MdMcpHostProviders host_screenshot_providers;
 

@@ -783,6 +783,7 @@ core_sources = files(
   'src/core/mcp_server.c',
   'src/core/mcp_context.c',
   'src/core/mcp_tools.c',
+  'src/core/mcp_computer_schema.c',
   'src/core/mcp_stdio.c',
   'src/core/mcp_resources.c',
   'src/core/mcp_bridge.c',
