@@ -4,10 +4,9 @@ These integrations connect the harness directly to the `metadesk_computer`
 MCP tool. They do not enable the harness vendor's native computer-use tool;
 for raw vendor SDKs see the [adapter libraries](../tools/computer-adapters/README.md).
 
-> The computer tool is opt-in with `--mcp-computer`. The standalone stdio
-> command is `metadesk-host --mcp --mcp-computer`; add `--local` only
-> with a build that includes the local consent and stop profile (Item 3).
-> These snippets have not been qualified against a live desktop.
+> **Pre-release:** The local profile is implemented for macOS. Linux and
+> Windows reject `--local`; they do not fall back to unguarded input.
+> Interactive qualification is separate from the offline safety suite.
 
 Use a host build with capture and input, preferably on a dedicated test
 desktop. Make sure OS screen capture and input permissions are granted and
@@ -16,16 +15,43 @@ enabled. Screenshots sent to the harness may also be sent to its model provider.
 
 ## Local desktop
 
-The harness launches `metadesk-host --mcp --mcp-computer` over stdio
-on the desktop it will control. Stdio does not use
-NIP-98. Arm only the intended display before using input. For the CLI snippets below, use a POSIX
-shell with `metadesk-host` on PATH:
+The harness launches `metadesk-host --mcp --local --mcp-computer` over stdio
+on the desktop it will control. This profile is not for HTTP and does not use
+NIP-98. The host asks for local consent, then arms the primary display (or
+`--capture-output SEL`). Add exact bundle IDs with `--local-allow-app`; without
+one, input is denied. For the CLI snippets, use a POSIX shell with
+`metadesk-host` on PATH:
 
 ```sh
 MD_HOST="$(command -v metadesk-host)"  # or set an absolute path
-set -- "$MD_HOST" --mcp --mcp-computer
+set -- "$MD_HOST" --mcp --local --mcp-computer --local-allow-app com.apple.TextEdit
 MD_SERVER_NAME=metadesk-local
 ```
+
+### Opt-in native safety checks (macOS)
+
+Use a separate interactive desktop with a disposable TextEdit document. These
+checks send real input; don't run them against a working desktop.
+
+1. Start with Accessibility, Screen Recording or Input Monitoring withheld.
+   Verify the host diagnoses the missing permission and does not serve MCP.
+   Grant each permission to the host or its responsible launcher and restart.
+2. Deny the host consent prompt and verify no MCP connection. Restart and
+   allow consent. Verify the screenshot shows the selected display and the
+   status panel remains visible over normal and fullscreen apps. Before
+   resuming, try a harmless input action and check that the host denies it.
+3. After focusing the fixture, press **Control–Option–Command–K** and release
+   the chord. Send `type` with a harmless string. Check that nothing is typed
+   until **Control–Option–Command–L** is pressed and released. Repeat without
+   approving, then against an app not in the allowlist; neither should type.
+4. Confirm `hold_key` on a harmless modifier. Move the physical mouse during
+   the hold and verify key-up and the paused indicator. A new action must fail
+   until explicitly resumed. Repeat with **Control–Option–Command–J**, then
+   try to resume; input must stay revoked. Restart, repeat the hold and close
+   stdin; verify the modifier is released and the indicator disappears.
+
+See [attended local profile](AGENT_API.md#attended-local-profile) for the
+host's authority and OS limits.
 
 ## Remote host
 
@@ -102,7 +128,7 @@ backslashes.
   "mcpServers": {
     "metadesk-local": {
       "command": "/absolute/path/to/metadesk-host",
-      "args": ["--mcp", "--mcp-computer"]
+      "args": ["--mcp", "--local", "--mcp-computer", "--local-allow-app", "com.apple.TextEdit"]
     },
     "metadesk-remote": {
       "command": "/absolute/path/to/metadesk-host",
@@ -125,7 +151,7 @@ Use **MCP: Open User Configuration** or merge **one** entry into
     "metadesk-local": {
       "type": "stdio",
       "command": "/absolute/path/to/metadesk-host",
-      "args": ["--mcp", "--mcp-computer"]
+      "args": ["--mcp", "--local", "--mcp-computer", "--local-allow-app", "com.apple.TextEdit"]
     },
     "metadesk-remote": {
       "type": "stdio",
@@ -155,12 +181,15 @@ image is for inspection, and `effect:"unverified"` is not proof that the task
 succeeded. Stop on `isError:true`; do not automatically replay input.
 
 `hold_key` and `left_mouse_down` require host stdio (not the HTTP proxy).
-Use `observe` to return a screenshot together with up to 50 accessibility
-marks. Pass a mark's `target_id` and the exact `screenshot_id` from that
-observation to a pointer action. If a mark moves or the reference expires,
-the host refuses the action. Do not fall back to the box or another pixel
-coordinate. Native vendor calls still use pixel or normalized coordinates,
-not mark IDs.
+The host supports double-click, triple-click, cursor position, and hybrid
+`observe`. Use `observe` to return a screenshot together with up to 50
+accessibility marks. Pass a mark's `target_id` and the exact `screenshot_id`
+from that observation to a pointer action. If a mark moves or the reference
+expires, the host refuses the action. Do not fall back to the box or another
+pixel coordinate. Native vendor calls still use pixel or normalized
+coordinates, not mark IDs. In `--local` mode, both coordinate and target
+actions are subject to the same allowlist and local confirmation rules. Do not
+substitute another action when an action returns `unavailable`.
 
 See the [desktop replay eval](testing/computer-use.md) for the isolated
 qualification procedure.

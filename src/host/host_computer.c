@@ -1,4 +1,5 @@
 #include "host_computer.h"
+#include "local_computer.h"
 #include "mcp_computer_observe.h"
 #include "md_time.h"
 
@@ -37,6 +38,7 @@ struct HostComputer {
     HostScreenshotService *screenshots;
     HostCaptureOwner *capture;
     MdInput *input;
+    LocalComputer *local;
     pthread_mutex_t mu, standalone_mu, *native_mu;
     pthread_cond_t cv;
     pthread_t cleanup;
@@ -186,6 +188,24 @@ fail:
     return NULL;
 }
 
+static void local_input_lost(void *data)
+{
+    HostComputer *c = data;
+    pthread_mutex_lock(&c->mu);
+    /* Also interrupt a concurrent read so cleanup can release a prior hold. */
+    if (c->active) atomic_store(&c->active->interrupted, true);
+    c->release_pending = true;
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+}
+
+void host_computer_set_local(HostComputer *c, LocalComputer *local)
+{
+    if (!c || !local) return;
+    c->local = local;
+    local_computer_attach(local, c->input, local_input_lost, c);
+}
+
 void host_computer_destroy(HostComputer *c)
 {
     if (!c) return;
@@ -194,6 +214,7 @@ void host_computer_destroy(HostComputer *c)
     pthread_cond_broadcast(&c->cv);
     pthread_mutex_unlock(&c->mu);
     pthread_join(c->cleanup, NULL);
+    local_computer_detach(c->local);
     pthread_cond_destroy(&c->cv);
     pthread_mutex_destroy(&c->standalone_mu);
     pthread_mutex_destroy(&c->mu);
@@ -367,11 +388,25 @@ static bool operation_current(ComputerJob *job, const MdMcpLease *lease, uint64_
         md_input_is_ready(job->computer->input);
 }
 
+typedef struct {
+    ComputerJob *job;
+    const MdMcpLease *lease;
+    uint64_t geometry;
+} LocalInjection;
+
+static bool local_injection_valid(void *data)
+{
+    LocalInjection *l = data;
+    return operation_current(l->job, l->lease, l->geometry);
+}
+
 /* Single admission point for computer side effects, including native
  * semantic activation. Called with native_mu held, before each submission. */
-static bool can_inject(ComputerJob *job, const MdMcpLease *lease, uint64_t geometry)
+static bool can_inject(ComputerJob *job, const MdMcpLease *lease, uint64_t geometry,
+                       bool semantic, int x, int y)
 {
-    return operation_current(job, lease, geometry);
+    return operation_current(job, lease, geometry) &&
+        local_computer_can_submit(job->computer->local, semantic, x, y);
 }
 
 static MdInputBounds observation_frame(const HostScreenshot *image)
@@ -436,13 +471,38 @@ static MdMcpCode inject(ComputerJob *job, const MdMcpLease *lease, const HostScr
         code = MD_MCP_UNAVAILABLE;
         goto unlock;
     }
+    /* Resolve the marked destination before presenting the local prompt.
+     * The prompt must name the app at the verified hit, not the foreground
+     * app or an untrusted label from the original observation. */
+    int local_gx = 0, local_gy = 0;
+    if (c->local && a->target_id &&
+        (!md_mcp_computer_target_center(&job->target, &frame, &local_gx, &local_gy) ||
+         !md_mcp_computer_target_point(a11y, &job->target, &frame, local_gx, local_gy,
+                                       &x[count - 1], &y[count - 1]))) {
+        input->config = old;
+        code = MD_MCP_STALE_TARGET;
+        goto unlock;
+    }
+    LocalInjection local = {job, lease, geometry};
+    code = local_computer_begin(c->local, &job->caller, a, x, y, count, local_injection_valid, &local);
+    if (!code && c->local && count) {
+        pthread_mutex_lock(&c->mu);
+        bool current = current_image_locked(job, NULL);
+        pthread_mutex_unlock(&c->mu);
+        if (!current) code = MD_MCP_STALE_GEOMETRY;
+    }
+    if (code) {
+        local_computer_end(c->local);
+        if (count) input->config = old;
+        goto unlock;
+    }
     swap_edges(input, &c->edges);
     int rc = 0;
-#define REQUIRE_INJECTION() do { \
-    if (!can_inject(job, lease, geometry)) { code = MD_MCP_CANCELLED; goto finish; } \
+#define REQUIRE_INJECTION(semantic, x, y) do { \
+    if (!can_inject(job, lease, geometry, semantic, x, y)) { code = MD_MCP_CANCELLED; goto finish; } \
 } while (0)
 #define EDGE(expr) do { \
-    REQUIRE_INJECTION(); \
+    REQUIRE_INJECTION(false, 0, 0); \
     *injection = MAY_BE_PARTIAL; \
     if ((rc = (expr)) < 0) { code = MD_MCP_IO_ERROR; goto finish; } \
 } while (0)
@@ -452,11 +512,22 @@ static MdMcpCode inject(ComputerJob *job, const MdMcpLease *lease, const HostScr
 } while (0)
     if (a->target_id) {
         int gx, gy;
+        if (c->local) {
+            code = md_mcp_computer_target_check(job->snapshot, &job->target);
+            if (code) goto finish;
+            if (!md_mcp_computer_target_point(a11y, &job->target, &frame, local_gx, local_gy,
+                                              &x[count - 1], &y[count - 1])) {
+                code = MD_MCP_STALE_TARGET;
+                goto finish;
+            }
+        }
         if (a->action == MD_COMPUTER_LEFT_CLICK && !a->modifier_count && a11y->vtable->act) {
             /* Same exact-element semantic handler as metadesk_click. Keep it
              * inside the computer lease and native-input fence. */
             MdA11yActResult result = {0};
-            REQUIRE_INJECTION();
+            int fx = c->local ? x[count - 1] : 0;
+            int fy = c->local ? y[count - 1] : 0;
+            REQUIRE_INJECTION(true, fx, fy);
             MdA11yActOutcome outcome = a11y->vtable->act(a11y, job->target.node_id,
                                                         MD_A11Y_VERB_CLICK, &result);
             md_a11y_snapshot_invalidate(job->snapshot);
@@ -491,7 +562,7 @@ static MdMcpCode inject(ComputerJob *job, const MdMcpLease *lease, const HostScr
             (a->action == MD_COMPUTER_MIDDLE_CLICK ? MD_MOUSE_MIDDLE : MD_MOUSE_LEFT);
         unsigned clicks = a->action == MD_COMPUTER_TRIPLE_CLICK ? 3 : (a->action == MD_COMPUTER_DOUBLE_CLICK ? 2 : 1);
         if (clicks > 1 && v->begin_click_series) {
-            REQUIRE_INJECTION();
+            REQUIRE_INJECTION(false, 0, 0);
             v->begin_click_series(input, button);
         }
         for (unsigned i = 0; i < clicks; i++) {
@@ -540,6 +611,7 @@ static MdMcpCode inject(ComputerJob *job, const MdMcpLease *lease, const HostScr
 finish:
 #undef POSITION
 #undef EDGE
+    local_computer_end(c->local);
 #undef REQUIRE_INJECTION
     swap_edges(input, &c->edges);
     if (count) input->config = old;
@@ -576,6 +648,7 @@ static void interrupt(void *data)
     if (same_owner(&job->caller, &c->button_owner)) c->release_pending = true;
     pthread_cond_broadcast(&c->cv);
     pthread_mutex_unlock(&c->mu);
+    local_computer_cancel_confirmation(c->local);
 }
 
 static void destroy_job(void *data)
@@ -815,6 +888,8 @@ MdMcpOutcome host_computer_call(HostComputer *c, const MdMcpCaller *caller, cons
         return (MdMcpOutcome){.code = release_failed ? MD_MCP_UNAVAILABLE : MD_MCP_BUSY};
     }
     unsigned fresh_budget = args->screenshot_after ? FRESH_MS : 0;
+    if (c->local && args->action >= MD_COMPUTER_MOUSE_MOVE && args->action < MD_COMPUTER_WAIT)
+        fresh_budget += LOCAL_COMPUTER_CONFIRM_MS;
     return md_mcp_operation_one_shot(caller, CAPTURE_MS + fresh_budget + args->duration_ms,
         work, job, destroy_job, interrupt);
 }

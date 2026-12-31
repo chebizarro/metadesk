@@ -52,6 +52,7 @@ typedef struct {
     HostCaptureOwner *capture;
     HostServiceSlot computer, screenshot, audio, files, pty;
     bool computer_opt_in;
+    struct LocalComputerPlatform *local_computer; /* borrowed; standalone stdio only */
     atomic_uint_fast64_t generation;
     atomic_bool fenced;
     atomic_uint disarmed;

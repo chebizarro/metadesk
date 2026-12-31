@@ -1,4 +1,5 @@
 #include "host_computer.h"
+#include "local_computer.h"
 #include "mcp_context_fixture.h"
 #include "mcp_tools.h"
 #include "mcp_stdio.h"
@@ -488,6 +489,105 @@ static cJSON *observe(Fixture *f, const char *status, char id[64])
     return meta;
 }
 
+typedef struct {
+    Recorder *recorder;
+    uint64_t ticket;
+    bool allowed;
+} LocalDesktop;
+
+static bool local_ready(void *data) { (void)data; return true; }
+
+static bool local_inspect(void *data, bool pointer, double x, double y, LocalComputerApp *app)
+{
+    LocalDesktop *local = data;
+    if (!pointer || x != -650 || y != 21) return false;
+    *app = (LocalComputerApp){.pid = 42};
+    snprintf(app->app, sizeof(app->app), "%s", local->allowed ? "org.test.Allowed" : "org.test.Denied");
+    return true;
+}
+
+static void local_display(void *data, LocalComputerState state, MdComputerAction action,
+                          const char *app, uint64_t ticket)
+{
+    LocalDesktop *local = data;
+    if (state != LOCAL_CONFIRMING) return;
+    MD_CHECK(action == MD_COMPUTER_LEFT_CLICK && !strcmp(app, "org.test.Allowed"));
+    pthread_mutex_lock(&local->recorder->mu);
+    local->ticket = ticket;
+    pthread_cond_signal(&local->recorder->cv);
+    pthread_mutex_unlock(&local->recorder->mu);
+}
+
+static uint64_t confirmation_ticket(LocalDesktop *local)
+{
+    pthread_mutex_lock(&local->recorder->mu);
+    uint64_t deadline = md_monotonic_ns() + UINT64_C(2000000000);
+    while (!local->ticket && md_cond_timedwait_until(&local->recorder->cv, &local->recorder->mu, deadline) != ETIMEDOUT) {}
+    uint64_t ticket = local->ticket;
+    local->ticket = 0;
+    pthread_mutex_unlock(&local->recorder->mu);
+    if (!ticket) abort();
+    return ticket;
+}
+
+static void test_local_target(MdA11ySnapshot *snapshot, Desktop *d)
+{
+    Fixture f;
+    init_with_snapshot(&f, snapshot);
+    LocalDesktop local = {.recorder = &f.recorder};
+    const LocalComputerCallbacks callbacks = {local_ready, local_ready, local_inspect, local_display};
+    LocalComputer *policy = local_computer_create(&(LocalComputerApps){1, {"org.test.Allowed"}}, &callbacks, &local);
+    if (!policy) abort();
+    host_computer_set_local(f.computer, policy);
+    local_computer_resume(policy);
+    unsigned before = d->activations;
+    char id[64], args[256];
+    cJSON_Delete(observe(&f, "ok", id));
+    snprintf(args, sizeof(args), "{\"action\":\"left_click\",\"screenshot_id\":\"%s\","
+        "\"target_id\":\"1\",\"screenshot_after\":false}", id);
+    expect_code(call(&f, stdio, args), "denied");
+    MD_CHECK(!local.ticket && d->activations == before);
+
+    local.allowed = true;
+    MdMcpReply pending = queue(&f, stdio, args);
+    uint64_t ticket = confirmation_ticket(&local);
+    MD_CHECK(d->activations == before);
+    d->covered = true; /* target stops being the hit while the user decides */
+    local_computer_approve(policy, ticket);
+    expect_code(finish(&pending, true), "stale_target");
+    MD_CHECK(d->activations == before);
+    d->covered = false;
+
+    pending = queue(&f, stdio, args);
+    ticket = confirmation_ticket(&local);
+    local.allowed = false; /* inspect again at the semantic submission fence */
+    local_computer_approve(policy, ticket);
+    expect_code(finish(&pending, true), "cancelled");
+    MD_CHECK(d->activations == before);
+    fini(&f);
+    local_computer_destroy(policy);
+
+    init_with_snapshot(&f, snapshot);
+    local = (LocalDesktop){.recorder = &f.recorder, .allowed = true};
+    policy = local_computer_create(&(LocalComputerApps){1, {"org.test.Allowed"}}, &callbacks, &local);
+    if (!policy) abort();
+    host_computer_set_local(f.computer, policy);
+    local_computer_resume(policy);
+    cJSON_Delete(observe(&f, "ok", id));
+    snprintf(args, sizeof(args), "{\"action\":\"left_click\",\"screenshot_id\":\"%s\","
+        "\"target_id\":\"1\",\"screenshot_after\":false}", id);
+    pending = queue(&f, stdio, args);
+    local_computer_approve(policy, confirmation_ticket(&local));
+    cJSON *result = finish(&pending, true);
+    cJSON *meta = context_fixture_meta(result);
+    MD_CHECK(context_meta_is(meta, "injection", "submitted"));
+    MD_CHECK(d->activations == before + 1 && !f.recorder.n);
+    cJSON_Delete(meta);
+    cJSON_Delete(result);
+    fini(&f);
+    local_computer_destroy(policy);
+}
+
 static void test_observe(void)
 {
     MdA11yNode items[54], *children[54];
@@ -572,6 +672,7 @@ static void test_observe(void)
     }
     check_cursor(&f, stdio, id, "last_injected", 4, 4);
 
+    test_local_target(snapshot, &d);
     d.root = NULL; /* backend goes away; do not serve the old snapshot */
     meta = observe(&f, "unavailable", id);
     MD_CHECK(cJSON_IsArray(cJSON_GetObjectItem(meta, "marks")) && cJSON_GetArraySize(cJSON_GetObjectItem(meta, "marks")) == 0);
