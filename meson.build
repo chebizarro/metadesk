@@ -1726,6 +1726,14 @@ test_mcp = executable('test_mcp',
   dependencies : [dep_metadesk],
 )
 test('MCP server core', test_mcp)
+# Fixture checks need no desktop, model API, or npm downloads. Node 22.18+
+# runs the TypeScript sources directly; Python coverage always runs.
+computer_adapter_node = find_program('node', version : '>=22.18', required : false)
+computer_adapter_args = [files('tools/computer-adapters/tests/run_contracts.py')]
+if computer_adapter_node.found()
+  computer_adapter_args += ['--node', computer_adapter_node.full_path()]
+endif
+test('Computer adapter contracts', find_program('python3'), args : computer_adapter_args)
 test('MCP accessibility queries', test_mcp, args : ['--a11y-queries'])
 test_mcp_context = executable('test_mcp_context',
   files('tests/test_mcp_context.c'),

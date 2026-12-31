@@ -1,0 +1,84 @@
+# Native computer-use adapters
+
+These are SDK-loop libraries, not MCP servers. They translate completed vendor
+calls into `metadesk_computer` tool calls on a caller-supplied MCP session.
+No SDKs, network client, or credentials are included. For regular MCP clients
+see [Harness setup](../../docs/computer-use.md).
+
+- Python (3.10+): put `tools/computer-adapters/python` on `PYTHONPATH` and
+  import `anthropic`, `openai`, `gemini`, or `parse_result` from
+  `metadesk_computer`. Supply a synchronous `call(name, args)` returning
+  the MCP **CallToolResult**, not the JSON-RPC envelope.
+- TypeScript: import the corresponding async functions from
+  `typescript/index.ts`; use Node 22.18+ (native type stripping) or a TypeScript
+  build supporting `.ts` imports. The call callback can return a promise.
+  The decoder is `parseResult`.
+
+Example (Python; `call_tool` and `confirm_with_user` are application callbacks):
+
+```python
+from metadesk_computer import openai
+
+# 'observation' came from the previous tool output sent to the model (None
+# before the first screenshot). 'item' is the completed GA computer_call.
+output, observation = openai(call_tool, item, observation, approve=confirm_with_user)
+# Send output as a Responses API input item on the next turn.
+```
+
+TypeScript uses the same arguments except options are a final settings object,
+e.g. `await openai(callTool, item, observation, {approve: confirmWithUser})`.
+Both return a pair of vendor JSON and the current full-image observation.
+Do not share an observation across connections, users, or runs. Serialize
+each session and never rebind pre-planned coordinates to an image the model
+has not seen. Keep images at their delivered dimensions; the host owns
+capture scaling. For Anthropic beta, advertise the dimensions of the
+full-image screenshot actually given to the model. For Gemini, obtain an initial
+screenshot via MCP, parse it with `parse_result(..., expect_image=True)` or
+`parseResult(result, true)`, and send that PNG as initial model context.
+
+| Protocol | Entry point / contract |
+|---|---|
+| [Anthropic](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) | Pass the ordered computer-only `tool_use` blocks for one response (beta `computer` or GA `toolset_name: "computer"`). Returns ordered `tool_result` blocks; failure marks remaining blocks unexecuted. GA screenshot and zoom return images; zoom never replaces the full-frame observation. Beta also gets an image after the final input action. |
+| [OpenAI GA](https://developers.openai.com/api/docs/guides/tools-computer-use) | Pass one completed `computer_call` with `actions[]`; returns a single `computer_call_output` with the final PNG. A screenshot followed by a grounded action in the same batch is rejected rather than binding the action to an unseen frame. |
+| [Gemini](https://docs.cloud.google.com/gemini/platform/models/tools/computer-use#supported_actions) | Pass a single browser-style function call (`click_at`, `hover_at`, `type_text_at`, `scroll_at`, `drag_and_drop`, `key_combination`, `wait_5_seconds`). Returns a GenerateContent JSON `functionResponse` part with PNG and an actual URL supplied by `current_url` / `currentUrl`. Reject multi-call turns before dispatch; do not feed one call's new frame into another call from that same turn. For Python SDKs, convert REST field casing and decode the blob as required by the SDK. |
+
+- Handle vendor blocks/stop reasons and any response-level safety signals
+  **before** calling these libraries. Gate Anthropic actions in the application's
+  approval flow (`approve` can also check each block). For positive OpenAI
+  pending safety checks and Gemini `require_confirmation`, the callback must
+  obtain explicit human consent for the supplied call and return exactly
+  `true`/`True`. Decline or missing approval never sends an MCP action. Unknown
+  Gemini decisions are not treated as approval. Host consent/grants still
+  apply independently.
+- OpenAI and Gemini stop with `AdapterError` on refusal; do not fabricate a
+  success result or proceed with the rest of the turn. A transport error also
+  aborts the turn. Prior inputs may already have taken effect. Discard the
+  old observation on failure and never replay automatically.
+- Pixel coordinates for Anthropic/OpenAI are bounded against the delivered
+  screenshot. Gemini points stay on the host's `normalized_1000` grid.
+  Pixel scroll deltas are quantized to host detents (default 100 px per
+  detent, configurable via `pixels_per_detent` / `pixelsPerDetent`). This
+  is not a promise of exact page displacement. Gemini legacy scroll
+  magnitudes are viewport-relative. Waits are split at 10,000 ms; a
+  duration exceeding the 5,000 ms hold-key limit is rejected, not split.
+- Unsupported semantics are errors: e.g. browser navigation or document
+  scrolling, clearing a browser field, missing coordinates for positioned
+  actions, modified drags/scrolls, and OpenAI back/forward mouse buttons.
+  No substitute keyboard or pointer action is executed for those requests.
+- Item 2's response layout is provisional. Only `result.py` and `result.ts`
+  decode it. They expect inline PNG plus metadata as MCP `structuredContent`
+  or JSON in the first `text` block. They do not fetch resource links.
+  Client-side code must not translate `effect: "unverified"` to proof of
+  the user's desired outcome.
+
+## Offline contract tests
+
+```sh
+python3 tools/computer-adapters/tests/run_contracts.py --node "$(command -v node)"
+meson test -C build 'Computer adapter contracts'
+```
+
+The shared fixture file records synthetic request/result pairs in the
+documented wire shapes; no live vendor responses or host capture are implied.
+Meson always runs the Python cases and also runs the TypeScript cases when
+Node >=22.18 is available (no npm download).

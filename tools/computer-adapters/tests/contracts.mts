@@ -1,0 +1,38 @@
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import {AdapterError, anthropic, gemini, openai} from "../typescript/index.ts";
+
+const {cases, replies} = JSON.parse(readFileSync(new URL("./contracts.json", import.meta.url), "utf8"));
+for (const c of cases) {
+    const requests: unknown[] = [];
+    const advice: unknown[] = [];
+    const call = (name: string, args: unknown) => {
+        assert.equal(name, "metadesk_computer", c.name);
+        const index = requests.push(structuredClone(args)) - 1;
+        assert.ok(index < c.replies.length, c.name);
+        return replies[c.replies[index]];
+    };
+    const settings = "approve" in c ? {approve: (request: unknown) => {
+        advice.push(request);
+        return c.approve;
+    }} : {};
+    const shot = {screenshot_id: "seen", width: 800, height: 600};
+    const run = async () => {
+        switch (c.vendor) {
+            case "anthropic": return anthropic(call, c.input, shot, settings);
+            case "openai": return openai(call, c.input, shot, settings);
+            case "gemini": return gemini(call, c.input, shot, {...settings, currentUrl: () => "https://example.org/form"});
+            default: throw Error("Unknown fixture vendor");
+        }
+    };
+    if ("error" in c)
+        await assert.rejects(run, (e: unknown) => e instanceof AdapterError && e.message === c.error, c.name);
+    else {
+        const [output, observed] = await run();
+        assert.deepEqual(output, c.output, c.name);
+        assert.equal(observed?.screenshot_id ?? null, c.observation, c.name);
+    }
+    assert.deepEqual(requests, c.requests, c.name);
+    assert.equal(advice.length, c.prompts ?? 0, c.name);
+}
+console.log(`TypeScript: ${cases.length} fixture cases passed`);

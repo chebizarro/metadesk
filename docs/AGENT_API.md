@@ -43,6 +43,11 @@ my-agent | metadesk-host --mcp
 
 The host reads JSON-RPC 2.0 messages from stdin and writes responses to stdout, one JSON object per line.
 
+## Harness setup
+
+See [Harness setup](computer-use.md) for local stdio and signed remote
+configuration in Claude Code, Codex CLI, Gemini CLI, Cursor, and VS Code.
+
 ## MCP Handshake
 
 ```json
