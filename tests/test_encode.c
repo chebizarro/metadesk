@@ -559,7 +559,11 @@ static int test_encoder_set_bitrate(void) {
         MD_CHECK(md_encoder_set_bitrate(enc, 7200000) == 0);
         MD_CHECK(md_encoder_get_bitrate(enc) == 7200000);
         MD_CHECK(md_encoder_set_bitrate(enc, 8000000) == 0);
-        MD_CHECK(md_encoder_get_bitrate(enc) == 7200000);
+        uint32_t restored = md_encoder_get_bitrate(enc);
+        if (!strcmp(name, "h264_mf") && getenv("MD_TEST_MF_LIVE"))
+            MD_CHECK(restored == 8000000);
+        else
+            MD_CHECK(restored == 7200000 || (!strcmp(name, "h264_mf") && restored == 8000000));
     }
 
     /* Set a new bitrate */
@@ -616,6 +620,18 @@ static int test_encoder_set_bitrate_clamp(void) {
 
 /* ── Test: encode frames after bitrate change ────────────────── */
 
+static void on_rate_change_packet(const MdEncodedPacket *pkt, void *userdata) {
+    unsigned *idr_packets = userdata;
+    for (size_t i = 3; i < pkt->size; ++i) {
+        if (!pkt->data[i - 3] && !pkt->data[i - 2] && pkt->data[i - 1] == 1 &&
+            (pkt->data[i] & 31) == 5) {
+            ++*idr_packets;
+            break;
+        }
+    }
+    on_encode(pkt, NULL);
+}
+
 static int test_encode_after_bitrate_change(void) {
     printf("  test_encode_after_bitrate_change... ");
 
@@ -636,12 +652,13 @@ static int test_encode_after_bitrate_change(void) {
     g_encoded_count = 0;
     g_key_count = 0;
 
+    unsigned idr_packets = 0;
     /* Keep the scene fixed to isolate rate changes from scene-cut IDRs. */
     fill_solid(buf, TEST_W, TEST_H, stride, 200, 100, 50);
     /* Encode 5 frames at 8 Mbps */
     for (int i = 0; i < 5; i++) {
         MD_CHECK(md_encoder_submit(enc, buf, stride, MD_PIX_FMT_BGRX,
-                                 (int64_t)i, on_encode, NULL) == 0);
+                                 (int64_t)i, on_rate_change_packet, &idr_packets) == 0);
     }
     int before = g_encoded_count;
 
@@ -652,7 +669,7 @@ static int test_encode_after_bitrate_change(void) {
     /* Encode 5 more frames at 2 Mbps */
     for (int i = 5; i < 10; i++) {
         MD_CHECK(md_encoder_submit(enc, buf, stride, MD_PIX_FMT_BGRX,
-                                 (int64_t)i, on_encode, NULL) == 0);
+                                 (int64_t)i, on_rate_change_packet, &idr_packets) == 0);
     }
 
     /* Change bitrate to 16 Mbps */
@@ -662,15 +679,21 @@ static int test_encode_after_bitrate_change(void) {
     /* Encode 5 more frames at 16 Mbps */
     for (int i = 10; i < 15; i++) {
         MD_CHECK(md_encoder_submit(enc, buf, stride, MD_PIX_FMT_BGRX,
-                                 (int64_t)i, on_encode, NULL) == 0);
+                                 (int64_t)i, on_rate_change_packet, &idr_packets) == 0);
     }
 
-    md_encoder_flush(enc, on_encode, NULL);
+    md_encoder_flush(enc, on_rate_change_packet, &idr_packets);
 
     /* Live software reconfiguration must not create extra keyframes. */
     const char *name = md_encoder_get_name(enc);
     if (!strcmp(name, "libx264") || !strcmp(name, "openh264"))
         MD_CHECK(g_key_count == 1);
+    if (getenv("MD_TEST_MF_LIVE")) {
+        MD_CHECK(!strcmp(name, "h264_mf"));
+        MD_CHECK(g_key_count == 1);
+        MD_CHECK(g_encoded_count == 15);
+        MD_CHECK(idr_packets == 1);
+    }
     MD_CHECK(g_encoded_count > before);
 
     printf("OK (%d packets from 15 frames, 3 bitrate levels)\n", g_encoded_count);

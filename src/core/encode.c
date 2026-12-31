@@ -9,6 +9,10 @@
 #endif
 
 #include <libavcodec/avcodec.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <libavutil/macros.h>
+#endif
 #include <libavutil/opt.h>
 #include <libavutil/dict.h>
 #include <libavutil/imgutils.h>
@@ -670,6 +674,28 @@ int md_encoder_set_bitrate(MdEncoder *enc, uint32_t new_bitrate) {
         return 0;
     }
     if (!enc->ctx) return -1;
+#ifdef _WIN32
+    if (strcmp(enc->ctx->codec->name, "h264_mf") == 0) {
+        /* Resolve only from the already linked DLL; stock FFmpeg does not
+         * carry this private entry point, so retain the existing fallback. */
+        HMODULE codec = GetModuleHandleA("avcodec-" AV_STRINGIFY(LIBAVCODEC_VERSION_MAJOR) ".dll");
+        typedef int (*MfSetBitrate)(AVCodecContext *, unsigned int);
+        MfSetBitrate set_live = codec ? (MfSetBitrate)GetProcAddress(codec, "avpriv_md_mf_set_bitrate") : NULL;
+        if (set_live) {
+            int ret = set_live(enc->ctx, br);
+            if (ret == 0) {
+                enc->ctx->bit_rate = br;
+                enc->config.bitrate = br;
+                return 0;
+            }
+            if (ret != AVERROR(ENOSYS)) {
+                MD_LOG_W("MF live bitrate rejected (%d); reopening encoder", ret);
+                return encoder_reconfigure(enc, enc->config.width, enc->config.height,
+                                           enc->config.fps, br, false, true);
+            }
+        }
+    }
+#endif
     /* The bundled FFmpeg wrappers set VT and MF rates at open time.
      * Honor a 10% decrease to leave room for audio on narrow links, but
      * don't reopen just to undo it when audio stops. A new session starts

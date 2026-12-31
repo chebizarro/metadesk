@@ -23,12 +23,19 @@ class PatchWiring(unittest.TestCase):
             "        if (avctx->flags & AV_CODEC_FLAG_LOW_DELAY)\n"
             "            ICodecAPI_SetValue(c->codec_api, &ff_CODECAPI_AVLowLatencyMode, FF_VAL_VT_UI4(1));\n"
             "    }\n"
+            "    return 0;\n"
+            "}\n"
+            "\n"
+            "static int mf_init_encoder(AVCodecContext *avctx)\n"
+            "{\n"
+            "    MFContext *c = avctx->priv_data;\n"
         )
         self.encoder.write_text(self.original)
         (self.source / "COPYING.LGPLv2.1").write_text("fixture license\n")
         configure = self.source / "configure"
         configure.write_text('''#!/bin/sh
 set -eu
+mediafoundation_extralibs="-lmfuuid -lole32 -lstrmiids"
 for arg; do
     case "$arg" in
         --prefix=*) printf '%s\\n' "${arg#*=}" > .prefix ;;
@@ -100,6 +107,9 @@ echo 'License: LGPL version 2.1 or later'
         self.assertEqual(self.encoder.read_text(), self.original)
         self.assertIn("FF_VAL_VT_BOOL(VARIANT_TRUE)", (out / "source/libavcodec/mfenc.c").read_text())
         self.assertTrue((out / "patches/0001-mf-low-latency-vt-bool.patch").is_file())
+        self.assertTrue((out / "patches/0002-mf-live-mean-bitrate.patch").is_file())
+        self.assertIn("avpriv_md_mf_set_bitrate", (out / "source/libavcodec/mfenc.c").read_text())
+        self.assertIn("-loleaut32", (out / "source/configure").read_text())
         args = (out / "configure-args.txt").read_text().splitlines()
         self.assertEqual(args[0], str(out / "source/configure"))
         self.assertIn("--enable-d3d11va", args)
@@ -112,6 +122,13 @@ echo 'License: LGPL version 2.1 or later'
         self.assertIn("MF low-latency patch failed", result.stdout)
         self.assertFalse((self.root / "output/configure-args.txt").exists())
         self.assertEqual(self.encoder.read_text(), "unrecognized upstream source\n")
+
+    def test_windows_rejects_live_bitrate_patch_drift(self):
+        self.encoder.write_text(self.original.replace("static int mf_init_encoder", "static int moved_init"))
+        result = self.run_profile("windows")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("MF live bitrate patch failed", result.stdout)
+        self.assertFalse((self.root / "output/configure-args.txt").exists())
 
     def test_windows_does_not_reverse_an_already_applied_fix(self):
         fixed = self.original.replace("FF_VAL_VT_UI4(1)", "FF_VAL_VT_BOOL(VARIANT_TRUE)")

@@ -7,19 +7,20 @@ No GPL-only codec DLL or OpenH264 binary is included.
 
 FFmpeg is LGPL-2.1-or-later, dynamically linked. The installed
 `ffmpeg-corresponding-source.tar.gz` contains the exact patched source, the
-Windows profile, patch, configure arguments and configuration receipts used to
+Windows profile, patches, configure arguments and configuration receipts used to
 build it. Rebuild in a native MSYS2 CLANGARM64 shell with Clang, make, patch,
 diffutils, pkgconf, the Windows SDK and oneVPL 2.17 development files installed.
 Extract the archive into a new directory and run the following there. The recipe
 expects its original project-relative layout, recreated below. The archive
-contains patched source, so reverse the patch before the recipe applies it to
-its own private copy. `build-headers` includes the exact AMF/NVIDIA headers;
+contains patched source, so reverse both patches before the recipe applies them
+to its own private copy. `build-headers` includes the exact AMF/NVIDIA headers;
 explicit include paths relocate this header-only dependency without needing
 the original build receipt's absolute install prefix to exist.
 
 ```sh
 mkdir -p producer/packaging
 mv metadesk-recipe producer/packaging/ffmpeg
+patch -R -p1 -d ffmpeg < producer/packaging/ffmpeg/patches/0002-mf-live-mean-bitrate.patch
 patch -R -p1 -d ffmpeg < producer/packaging/ffmpeg/patches/0001-mf-low-latency-vt-bool.patch
 root=$(pwd -P)
 CC=cc AR=llvm-ar MD_FFMPEG_JOBS=2 \

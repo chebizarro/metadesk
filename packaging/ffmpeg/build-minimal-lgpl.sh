@@ -39,6 +39,12 @@ if [ "$profile" = windows ]; then
         cat "$out/patches.txt" >&2
         fail "MF low-latency patch failed; use the vetted FFmpeg revision or review the patch"
     fi
+    cp "$repo/packaging/ffmpeg/patches/0002-mf-live-mean-bitrate.patch" "$out/patches/"
+    if ! patch --batch --forward --fuzz=0 -p1 -d "$out/source" \
+        < "$out/patches/0002-mf-live-mean-bitrate.patch" >> "$out/patches.txt" 2>&1; then
+        cat "$out/patches.txt" >&2
+        fail "MF live bitrate patch failed; use the vetted FFmpeg revision or review the patch"
+    fi
     build_source=$out/source
 fi
 prefix=$out/install
