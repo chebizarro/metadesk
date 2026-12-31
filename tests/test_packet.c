@@ -136,9 +136,39 @@ static void test_feature_envelope_table(void) {
     }
 }
 
+static void test_video_chunk_limits(void) {
+    MdVideoAssembly a = {0};
+    uint8_t wire[MD_VIDEO_CHUNK_MAX + 1] = {0};
+    md_video_chunk_prefix(wire, 4, 0);
+    wire[8] = 0x12;
+    wire[9] = 0x34;
+    for (unsigned len = 0; len <= MD_VIDEO_CHUNK_PREFIX; ++len)
+        MD_CHECK(md_video_assembly_add(&a, wire, len) < 0 && !a.data);
+    MD_CHECK(md_video_assembly_add(&a, wire, sizeof(wire)) < 0 && !a.data);
+    MD_CHECK(md_video_assembly_add(&a, wire, 10) == 0 && a.received == 2);
+    MD_CHECK(md_video_assembly_add(&a, wire, 10) < 0 && a.received == 2); /* duplicate start */
+    uint32_t seed = 1;
+    for (unsigned i = 0; i < 4096; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        md_video_chunk_prefix(wire, i & 1 ? 4 : MD_VIDEO_CHUNK_FRAME_MAX + 1, seed | 4u);
+        MD_CHECK(md_video_assembly_add(&a, wire, 10) < 0 && a.received == 2);
+    }
+    md_video_chunk_prefix(wire, 5, 2); /* interleaved frame with another size */
+    MD_CHECK(md_video_assembly_add(&a, wire, 10) < 0);
+    md_video_chunk_prefix(wire, 4, 2);
+    wire[8] = 0x56;
+    wire[9] = 0x78;
+    MD_CHECK(md_video_assembly_add(&a, wire, 10) == 1);
+    MD_CHECK(a.received == 4 && !memcmp(a.data, "\x12\x34\x56\x78", 4));
+    md_video_assembly_clear(&a);
+    md_video_chunk_prefix(wire, MD_VIDEO_CHUNK_FRAME_MAX + 1, 0);
+    MD_CHECK(md_video_assembly_add(&a, wire, 10) < 0 && !a.data);
+}
+
 int main(void) {
     printf("test_packet:\n");
     test_header_round_trip();
+    test_video_chunk_limits();
     test_feature_le();
     test_feature_envelope_table();
     test_packet_encode_decode();

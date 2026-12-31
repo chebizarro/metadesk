@@ -962,7 +962,36 @@ static void test_input_edge_negotiation(void) {
                                          "\"input_edges\":false}", &acc) < 0);
 }
 
+static void test_video_chunk_negotiation(void) {
+    for (unsigned pair = 0; pair < 4; ++pair) {
+        bool offer = pair & 1, supports = pair & 2;
+        MdSessionRequest req = {.capabilities = MD_CAP_VIDEO, .video_chunks = offer};
+        MD_CHECK(!md_session_request_prepare(&req, 100, 10));
+        char *json = md_session_request_to_json(&req);
+        MdSessionRequest parsed = {0};
+        MD_CHECK(json && !md_session_request_from_json(json, &parsed));
+        MD_CHECK(parsed.video_chunks == offer);
+        free(json);
+        MdSessionAccept acc = {.session_id = "test", .granted = MD_CAP_VIDEO,
+                               .video_chunks = supports && parsed.video_chunks};
+        strcpy(acc.request_id, parsed.request_id);
+        memset(acc.stream_token, 'a', 64);
+        json = md_session_accept_to_json(&acc);
+        MdSessionAccept answer = {0};
+        MD_CHECK(json && !md_session_accept_from_json(json, &answer));
+        free(json);
+        MD_CHECK(answer.video_chunks == (offer && supports));
+        MD_CHECK(md_session_accept_matches_request(&answer, &req, 100));
+        answer.video_chunks = true;
+        MD_CHECK(md_session_accept_matches_request(&answer, &req, 100) == offer);
+        req.capabilities |= MD_CAP_AGENT;
+        answer.granted = MD_CAP_AGENT;
+        MD_CHECK(!md_session_accept_matches_request(&answer, &req, 100));
+    }
+}
+
 int main(void) {
+    test_video_chunk_negotiation();
     test_input_edge_negotiation();
     test_repeat_wire_extension();
     test_live_grants();

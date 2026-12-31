@@ -18,6 +18,23 @@ extern "C" {
 
 /* Packet header size in bytes (little-endian on wire) */
 #define MD_PACKET_HEADER_SIZE 16
+#define MD_VIDEO_CHUNKS_TOKEN "video_chunks_v1"
+#define MD_VIDEO_CHUNK_PREFIX 8u
+#define MD_VIDEO_CHUNK_MAX 8192u /* including prefix; fits one TLS record */
+#define MD_VIDEO_CHUNK_FRAME_MAX (16u * 1024u * 1024u)
+
+typedef struct {
+    uint8_t *data;
+    uint32_t size, received;
+} MdVideoAssembly;
+
+/* Prefix is frame size and byte offset. An all-zero prefix aborts an
+ * in-progress frame. Accept only one strictly contiguous partial frame. */
+void md_video_chunk_prefix(uint8_t *p, uint32_t size, uint32_t offset);
+void md_video_assembly_clear(MdVideoAssembly *a);
+/* Returns 1 for a completed frame (ownership remains in a), 0 for a
+ * partial frame or explicit abort, -1 for invalid input. */
+int md_video_assembly_add(MdVideoAssembly *a, const uint8_t *p, uint32_t len);
 
 /* Packet types — spec §3.1 */
 typedef enum {
@@ -29,6 +46,7 @@ typedef enum {
     MD_PKT_INPUT         = 0x06,  /* raw human mouse/keyboard (client→host);
                                    * payload: input_event.h, frame-tagged */
     MD_PKT_CLIPBOARD = 0x23, /* bound stream, <=64 KiB valid UTF-8, no NUL */
+    MD_PKT_VIDEO_CHUNK = 0x26, /* host → viewer, only with video_chunks_v1 */
     MD_PKT_FEATURE_AVAILABILITY = 0x25, /* host → viewer, feature_wire.h snapshot */
     MD_PKT_FEATURE = 0x24,   /* negotiated feature_wire.h envelope */
     MD_PKT_SESSION_CONTROL = 0x21, /* bound client control, <=8 KiB JSON */
