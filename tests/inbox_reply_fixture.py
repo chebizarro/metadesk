@@ -15,6 +15,7 @@ class ObservedPeer(Peer):
         relay = self.server
         with relay.lock:
             relay.frames.append(msg)
+            relay.commands.setdefault(self.client_address, set()).add(msg[0])
             client = next((e["pubkey"] for e in relay.events.values() if e["kind"] == 10050
                            and e["tags"] == [["relay", relay.client_inbox]]), None)
         if relay.role == "ingress":
@@ -45,6 +46,7 @@ class ObservedRelay(Relay):
         self.rejected = []
         self.connections = 0
         self.frames = []
+        self.commands = {}
         self.RequestHandlerClass = ObservedPeer
 
     def get_request(self):
@@ -91,7 +93,12 @@ def run(binary):
                 "reply fan-out changed wrap ID")
             assert len([e for e in ingress.events.values() if e["kind"] == 1059]) == 4
             assert not any(msg[0] == "AUTH" for msg in inbox.frames)
-        print("PASS: correlated answer reached the disjoint inbox; no stranger lookup or dial")
+            # The viewer subscribes to its own inbox. Only the host's
+            # publishing connections must be outbound-only.
+            publishers = [commands for commands in inbox.commands.values() if "EVENT" in commands]
+            assert publishers and all("REQ" not in commands for commands in publishers), publishers
+        print(f"PASS: host inbox publishers were outbound-only; {inbox.connections} TCP connections, "
+              "no stranger lookup or dial")
     finally:
         for relay, thread in zip(relays, threads):
             relay.shutdown()

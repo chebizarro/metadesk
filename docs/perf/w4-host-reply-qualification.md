@@ -1,0 +1,9 @@
+# Host reply-route baseline (md-1ujr.23)
+
+`meson test -C build -j1 'host disjoint NIP-17 inbox reply' -v` exercises a private ingress and separate inbox with no replication. Configured publication must proceed before the metadata EOSE; a later configured reply receives a negative OK. The fixture checks correlated delivery to the disjoint inbox, rejects AUTH responses and any REQ on a publishing socket, and checks that the stranger's canary is never dialed. The viewer's own inbox subscription is expected. The corrected assertion passed against `build/test_host_inbox` (36 host checks, five TCP accepts at the inbox). That count includes the viewer and any probes; it is not a count of successful WebSocket publishes.
+
+Production still creates and frees a dedicated transport per extra publish in `src/core/nostr.c:publish_one_thread`. No initial ACL/winner prefetch, NIP-11 observation cache, or socket reuse was implemented. A reuse implementation must validate the current allowlist and relay winner before reuse, retain URL/address admission, and fence in-flight ownership and shutdown without promoting peer inboxes to a subscription/AUTH pool. Encoder initialization was not moved; no capture-worker ownership/failure handoff was evaluated in a running session.
+
+The 720p-motion A/B from the audit bead is direct TCP and does not measure disjoint-inbox latency. Embedded rendezvous overlap and daemon peer readiness were not measured. The W4 build does not have embedded FIPS enabled; qualify with the embedded rendezvous and mixed embedded/daemon fixtures in a feature-enabled two-peer environment before drawing startup conclusions.
+
+Nostr protocol review (fixture diff): only outbound frame assertions and accept-count reporting changed. No new polling, timed close, subscription, publish, retry, filter or production relay behavior; the negative OK, EOSE ordering and surprise AUTH checks are retained.
