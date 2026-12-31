@@ -49,6 +49,7 @@ static const double route_tones[8] = {600, 900, 1350, 2025, 3038, 4556, 6834, 10
 typedef struct {
     const char *name;
     uint64_t delay_ns, jitter_ns; /* one-way base delay and uniform extra delay */
+    uint64_t delay_step_ns;       /* add 25 ms each way after this time */
     uint64_t bytes_per_s;         /* host→viewer bottleneck rate; 0 is unlimited */
     size_t buffer;                /* bottleneck buffer before TCP backpressure */
     unsigned idr_bytes;           /* zero uses the ordinary 30 KiB keyframe */
@@ -93,6 +94,7 @@ static uint64_t route_due(RouteRelay *r, unsigned lane, size_t n, uint64_t now) 
     uint64_t start = now > l->link_free ? now : l->link_free;
     l->link_free = start + (lane == 0 && s->bytes_per_s ? n * UINT64_C(1000000000) / s->bytes_per_s : 0);
     uint64_t due = l->link_free + s->delay_ns + (s->jitter_ns ? r->rng % (s->jitter_ns + 1) : 0);
+    if (s->delay_step_ns && now - r->start >= s->delay_step_ns) due += 25 * ROUTE_MS;
     /* Keep the media direction steady and vary the return path delay in
      * repeatable 600 ms epochs. The FIFO models TCP head-of-line blocking. */
     if (s->internet_jitter && lane == 1) {
@@ -249,6 +251,7 @@ typedef struct {
     MdEncoder *encoder;
     MdBitrateCtrl *rate;
     atomic_uint fresh_rtt;
+    uint32_t peak_queue_ms; /* reader-owned; read after join */
     uint32_t target, rate_samples, rtt_min, rtt_max;
     double target_sum, target_sq_sum;
     MdFeatureFlow download_send; /* protected by the host's client_mu */
@@ -462,6 +465,11 @@ static void *route_host_reader(void *arg) {
             MdStreamStats st;
             md_stream_get_stats(r->host_stream, &st);
             atomic_store(&r->fresh_rtt, st.last_rtt_ms);
+            if (r->shape->delay_step_ns) {
+                uint32_t queue_ms;
+                if (md_stream_rtt_queue_ms(r->host_stream, &queue_ms) && queue_ms > r->peak_queue_ms)
+                    r->peak_queue_ms = queue_ms;
+            }
         }
         free(payload);
     }
@@ -830,6 +838,12 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     route_relay_stop(&relay); /* both ends see EOF */
     pthread_join(r->reader, NULL);
     host_stop_writer(&ctx, p.host);
+    if (shape->delay_step_ns) {
+        uint32_t queue_ms;
+        bool sampled = md_stream_rtt_queue_ms(p.host, &queue_ms);
+        printf("  RTT queue estimate: peak %u ms, final %u ms\n", r->peak_queue_ms, queue_ms);
+        MD_CHECK(sampled && r->peak_queue_ms >= 10 && queue_ms < 10);
+    }
     MdStreamStats transport;
     md_stream_get_stats(p.host, &transport);
     printf("  host wire bytes: %llu, mean RTT: %u ms\n",
@@ -1037,6 +1051,12 @@ static int test_audio_av_route(void) {
                 .download_min_mib_s = floors[i]};
             route_run(&files, output);
         }
+        return md_test_report();
+    }
+    if (getenv("MD_ROUTE_DELAY_STEP")) {
+        RouteShape step = {.name = "permanent RTT step", .delay_ns = 2 * ROUTE_MS,
+            .delay_step_ns = 2500 * ROUTE_MS, .buffer = 262144, .duration_ns = 17000 * ROUTE_MS};
+        route_run(&step, output);
         return md_test_report();
     }
     if (getenv("MD_ROUTE_LARGE_IDR")) {

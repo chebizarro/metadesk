@@ -1908,6 +1908,8 @@ test('host_binding', test_host_binding, timeout : 30)
 if host_binding_av_route
   test('live audio and A/V playout over a shaped real route', test_host_binding,
     args : ['--audio-av-route'], timeout : 90)
+  test('stream RTT baseline recovers after a permanent route delay step', test_host_binding,
+    args : ['--audio-av-route'], env : ['MD_ROUTE_DELAY_STEP=1'], timeout : 45)
   test('live audio credit over a high RTT route', test_host_binding,
     args : ['--audio-av-route'], env : ['MD_ROUTE_AUDIO_HIGH_RTT=1'], timeout : 45)
   test('file downloads alongside A/V over shaped routes', test_host_binding,
