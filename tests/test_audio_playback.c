@@ -76,6 +76,8 @@ int main(void) {
     MD_CHECK(!md_audio_playback_pull(a, 9640 * MS, pcm, &plc));
     MD_CHECK(!md_audio_playback_clock(a, 9640 * MS));
     MD_CHECK(md_audio_video_schedule(1000 * MS, 800 * MS, 0) == MD_AUDIO_VIDEO_DROP);
+    MD_CHECK(md_audio_video_schedule(1000 * MS, 925 * MS, 0) == MD_AUDIO_VIDEO_SHOW);
+    MD_CHECK(md_audio_video_schedule(1000 * MS, 924 * MS, 0) == MD_AUDIO_VIDEO_DROP);
     MD_CHECK(md_audio_video_schedule(1000 * MS, 1200 * MS, 60 * MS) == MD_AUDIO_VIDEO_SHOW);
     md_audio_playback_destroy(a);
 

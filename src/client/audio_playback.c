@@ -302,7 +302,10 @@ uint64_t md_audio_playback_clock(const MdAudioPlayback *a, uint64_t now) {
 
 MdAudioVideo md_audio_video_schedule(uint64_t audio, uint64_t video, uint64_t age) {
     if (!audio || !video) return MD_AUDIO_VIDEO_SHOW;
-    if (audio > video && audio - video > 100 * MS) return MD_AUDIO_VIDEO_DROP;
+    /* Budget against 100 ms at presentation, not at decode. The audio
+     * cursor estimates the device playhead, and a selected frame can
+     * still wait for the next present. Leave 25 ms for those two gaps. */
+    if (audio > video && audio - video > 75 * MS) return MD_AUDIO_VIDEO_DROP;
     if (video > audio && age < JITTER) return MD_AUDIO_VIDEO_HOLD;
     return MD_AUDIO_VIDEO_SHOW;
 }

@@ -555,7 +555,15 @@ static bool host_video_needs_pacing(HostCtx *ctx, MdStream *client, uint64_t now
 #define HOST_DOWNLOAD_FLOOR_MAX (512u * 1024u)
 
 static bool host_download_narrow(const HostCtx *ctx) {
-    return host_video_rate(ctx) <= 2000000;
+#ifdef MD_HAVE_HOST_AUDIO
+    /* The shared-socket restriction protects live audio from competing
+     * with paced video and file data. A video setting alone is not A/V. */
+    return ctx->session->video_chunks && ctx->audio_live.op &&
+        (host_grant_update(ctx).grants.granted & MD_CAP_VIDEO) && host_video_rate(ctx) <= 2000000;
+#else
+    (void)ctx;
+    return false;
+#endif
 }
 
 static size_t host_download_chunk_limit(const HostCtx *ctx) {
@@ -729,10 +737,12 @@ static void *host_write_packets(void *arg) {
             if (ms < 24) ms = 24;
             if (ms > 30) ms = 30;
 #ifdef MD_HAVE_HOST_AUDIO
-            /* Keep a narrow A/V turn shorter than one 20 ms audio block.
-             * Smaller turns split more P-frames across TLS records and
-             * delay their completion without changing the paced rate. */
-            if (video_rate <= 2000000 && ctx->audio_live.op) ms = 14;
+            if (video_rate <= 2000000 && ctx->audio_live.op) {
+                /* Finish a small delta in one turn instead of delaying its
+                 * tail by a pacing interval. Keep long frames interruptible
+                 * and leave the aggregate pacing rate unchanged. */
+                ms = !pkt.video_key && pkt.len <= (uint64_t)video_rate * 25 / 8000 ? 25 : 14;
+            }
 #endif
             if (video_rate != pace_rate || ms != pace_ms) {
                 pace_rate = video_rate;
