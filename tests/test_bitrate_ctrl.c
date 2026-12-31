@@ -423,13 +423,19 @@ static void test_route_jitter_and_pressure(void) {
     MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 50, 90, 31400) == 1400000);
     MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 0, 90, 31600) == 1400000);
 
-    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 500, 0, 34200) == 1400000);
-    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 50, 0, 34400) == 1400000);
-    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 500, 0, 34600) == 1460000);
+    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 50, 0, 34200) == 1400000);
+    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 0, 0, 34400) == 1400000);
+    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 50, 0, 34600) == 1460000);
 
     /* Old propagation minima expire, including after a sample gap. */
     MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 500, 45, 60000) == 1460000);
     MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 500, 45, 60200) == 1460000);
+    md_bitrate_ctrl_reset(ctrl);
+    /* The local writer drained, but a downstream queue persists. */
+    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 30, 0, 1000) == 2000000);
+    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 210, 0, 2000) == 2000000);
+    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 0, 0, 2200) == 2000000);
+    MD_CHECK(md_bitrate_ctrl_update_route(ctrl, 230, 0, 3000) == 1400000);
     md_bitrate_ctrl_destroy(ctrl);
 }
 
