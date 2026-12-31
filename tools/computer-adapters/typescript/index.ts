@@ -131,12 +131,13 @@ function anthropicCommands(action: string, a: JsonObject, shot: Shot, ga: boolea
         case "left_click_drag":
             fields(a, "coordinate start_coordinate");
             return [{...ground(action, shot, a.coordinate), start_coordinate: point(a.start_coordinate, shot)}];
-        case "scroll":
+        case "scroll": {
             fields(a, "coordinate scroll_direction scroll_amount text");
-            if (a.text != null && a.text !== "")
-                throw new AdapterError("Modified Anthropic scroll is unsupported by Metadesk");
-            return [{...ground(action, shot, a.coordinate), scroll_direction: direction(a.scroll_direction),
+            const cmd = ground(action, shot, a.coordinate);
+            if (a.text != null && a.text !== "") cmd.key_modifiers = modifiers(string(a.text).split("+"));
+            return [{...cmd, scroll_direction: direction(a.scroll_direction),
                 scroll_amount: integer(a.scroll_amount, 1, 120)}];
+        }
         case "zoom": {
             fields(a, "region");
             if (!Array.isArray(a.region) || a.region.length !== 4) throw new AdapterError("Expected a zoom region");
@@ -199,10 +200,11 @@ function openaiCommands(value: unknown, shot: Shot, ratio: number): Command[] {
         }
         case "scroll": {
             fields(a, "x y scroll_x scroll_y keys");
-            if ("keys" in a && !emptyKeys(a.keys)) throw new AdapterError("Modified scroll is unsupported");
+            const cmd = ground(type, shot, xy(a));
+            if (!emptyKeys(a.keys)) cmd.key_modifiers = modifiers(a.keys);
             const dx = detents(a.scroll_x, ratio), dy = -detents(a.scroll_y, ratio) || 0;
             if (!(dx || dy)) throw new AdapterError("Empty scroll");
-            return [{...ground(type, shot, xy(a)), dx, dy}];
+            return [{...cmd, dx, dy}];
         }
         case "keypress":
             fields(a, "keys");

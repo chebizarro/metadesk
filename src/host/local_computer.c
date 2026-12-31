@@ -3,6 +3,7 @@
 
 #include <math.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -67,7 +68,7 @@ LocalComputer *local_computer_create(const LocalComputerApps *apps, const LocalC
     l->platform = platform;
     l->state = LOCAL_PAUSED;
     l->epoch = 1;
-    l->ops.display(platform, l->state, 0, NULL, 0);
+    l->ops.display(platform, l->state, NULL, NULL, 0);
     return l;
 }
 
@@ -85,7 +86,7 @@ static void transition(LocalComputer *l, LocalComputerState state, bool lost)
 {
     l->state = state;
     if (lost) ++l->epoch;
-    l->ops.display(l->platform, state, 0, NULL, 0);
+    l->ops.display(l->platform, state, NULL, NULL, 0);
     if (lost && l->on_loss) l->on_loss(l->loss_data);
     pthread_cond_broadcast(&l->changed);
 }
@@ -149,12 +150,66 @@ static bool inspect(LocalComputer *l, bool pointer, double x, double y, LocalCom
     return false;
 }
 
+/* Approvals do not bypass the local keyboard policy. Whitelist ordinary
+ * keys by HAL identity (including aliases), not by a shortcut denylist. */
+static bool ordinary_key(const char *name)
+{
+    const char *allowed = "abcdefghijklmnopqrstuvwxyz0123456789";
+    uint32_t sym = md_input_keysym_from_name(name);
+    if (!sym) return false;
+    for (const char *p = allowed; *p; p++)
+        if (sym == md_input_keysym_from_name((char[]){*p, 0})) return true;
+    const char *editing[] = {"space", "enter", "backspace", "delete", "left", "right", "up", "down"};
+    for (size_t i = 0; i < sizeof(editing) / sizeof(editing[0]); i++)
+        if (sym == md_input_keysym_from_name(editing[i])) return true;
+    return false;
+}
+
+#define PREVIEW_BYTES 32
+#define SUMMARY_SIZE (PREVIEW_BYTES * 4 + 64)
+static void approval_summary(const MdComputerArgs *a, char summary[SUMMARY_SIZE])
+{
+    const char *label;
+    switch (a->action) {
+    case MD_COMPUTER_TYPE: {
+        const unsigned char *text = (const unsigned char *)a->text;
+        size_t bytes = strlen(a->text), shown = bytes < PREVIEW_BYTES ? bytes : PREVIEW_BYTES;
+        char preview[PREVIEW_BYTES * 4 + 1], *p = preview;
+        for (size_t i = 0; i < shown; i++) {
+            unsigned char ch = text[i];
+            if (ch >= 0x20 && ch <= 0x7e && ch != '"' && ch != '\\') *p++ = (char)ch;
+            else { snprintf(p, 5, "\\x%02X", (unsigned)ch); p += 4; }
+        }
+        *p = 0;
+        snprintf(summary, SUMMARY_SIZE, "Type %zu bytes: \"%s\"%s", bytes, preview, shown < bytes ? "..." : "");
+        return;
+    }
+    case MD_COMPUTER_KEY:
+        snprintf(summary, SUMMARY_SIZE, "Key: %s (repeat %u)", a->keys[0], a->repeat);
+        return;
+    case MD_COMPUTER_HOLD_KEY:
+        snprintf(summary, SUMMARY_SIZE, "Hold key: %s (%u ms)", a->keys[0], a->duration_ms);
+        return;
+    case MD_COMPUTER_SCROLL: label = "Scroll"; break;
+    case MD_COMPUTER_LEFT_CLICK_DRAG: label = "Drag with left button"; break;
+    case MD_COMPUTER_LEFT_MOUSE_DOWN: label = "Hold left button (allows dragging within this app)"; break;
+    case MD_COMPUTER_RIGHT_CLICK: label = "Right click"; break;
+    case MD_COMPUTER_MIDDLE_CLICK: label = "Middle click"; break;
+    case MD_COMPUTER_DOUBLE_CLICK: label = "Double click"; break;
+    case MD_COMPUTER_TRIPLE_CLICK: label = "Triple click"; break;
+    default: label = "Left click"; break;
+    }
+    snprintf(summary, SUMMARY_SIZE, "%s", label);
+}
+
 MdMcpCode local_computer_begin(LocalComputer *l, const MdMcpCaller *caller, const MdComputerArgs *a,
                               const int *x, const int *y, size_t count, bool (*valid)(void *), void *data)
 {
     if (!l) return MD_MCP_OK;
     if (caller->provenance != MD_MCP_STDIO || !caller->connection || (a->target_id && !count))
         return MD_MCP_DENIED;
+    if (a->modifier_count || ((a->action == MD_COMPUTER_KEY || a->action == MD_COMPUTER_HOLD_KEY) &&
+        (a->key_count != 1 || !ordinary_key(a->keys[0])))) return MD_MCP_DENIED;
     if (!l->ops.ready(l->platform)) { local_computer_stop(l); return MD_MCP_UNAVAILABLE; }
     pthread_mutex_lock(&l->mu);
     uint64_t epoch = l->state == LOCAL_DRIVING ? l->epoch : 0;
@@ -177,10 +232,15 @@ MdMcpCode local_computer_begin(LocalComputer *l, const MdMcpCaller *caller, cons
                 return MD_MCP_DENIED;
             }
         }
-        if ((!count || a->modifier_count) && !inspect(l, false, 0, 0, &target)) return MD_MCP_DENIED;
+        if (!count) {
+            bool current_pointer = a->action == MD_COMPUTER_LEFT_MOUSE_DOWN;
+            if (!inspect(l, current_pointer, NAN, NAN, &target)) return MD_MCP_DENIED;
+        }
     }
-    bool sensitive = !release && (a->action != MD_COMPUTER_MOUSE_MOVE || a->modifier_count);
+    bool sensitive = !release && a->action != MD_COMPUTER_MOUSE_MOVE;
     if (sensitive) {
+        char summary[SUMMARY_SIZE];
+        approval_summary(a, summary);
         uint64_t deadline = md_monotonic_ns() + LOCAL_COMPUTER_CONFIRM_MS * UINT64_C(1000000);
         pthread_mutex_lock(&l->mu);
         if (l->state != LOCAL_DRIVING || l->epoch != epoch || !valid(data)) {
@@ -189,7 +249,7 @@ MdMcpCode local_computer_begin(LocalComputer *l, const MdMcpCaller *caller, cons
         }
         epoch = ++l->epoch;
         l->state = LOCAL_CONFIRMING;
-        l->ops.display(l->platform, LOCAL_CONFIRMING, a->action, target.app, epoch);
+        l->ops.display(l->platform, LOCAL_CONFIRMING, target.app, summary, epoch);
         while (l->state == LOCAL_CONFIRMING && l->epoch == epoch && valid(data) &&
                md_monotonic_ns() < deadline)
             md_cond_timedwait_until(&l->changed, &l->mu, deadline);
@@ -279,6 +339,16 @@ static int guarded_button(MdInput *input, int button, int down)
     return rc;
 }
 
+static int guarded_button_down_at(MdInput *input, int button, double x, double y)
+{
+    LocalComputer *l = policy_for(input);
+    if (button < 0 || button >= 3 || !l->confirmed || !l->native->button_down_at ||
+        !permits(l, true, x, y)) return -1;
+    l->buttons[button] = true;
+    l->button_target[button] = l->target;
+    return l->native->button_down_at(input, button, x, y);
+}
+
 static int guarded_scroll(MdInput *input, int dx, int dy)
 {
     LocalComputer *l = policy_for(input);
@@ -308,12 +378,16 @@ static int guarded_type(MdInput *input, const char *text)
     LocalComputer *l = policy_for(input);
     /* The schema already validates UTF-8. Bound the in-flight native call
      * to one scalar (its matching key-ups are part of that call). */
+    if (!l->confirmed) return -1;
+    unsigned scalars = 0;
     for (const unsigned char *p = (const unsigned char *)text; *p;) {
         size_t n = 1;
         while (n < 4 && (p[n] & 0xc0) == 0x80) ++n;
         char scalar[5] = {0};
         memcpy(scalar, p, n);
-        if (!l->confirmed || !permits(l, false, 0, 0) || l->native->type_text(input, scalar) < 0) return -1;
+        if ((scalars++ % 32 == 0 && !permits(l, false, 0, 0)) ||
+            !l->valid(l->valid_data) || !admitted(l, l->permit) ||
+            l->native->type_text(input, scalar) < 0) return -1;
         p += n;
     }
     return 0;
@@ -333,6 +407,7 @@ void local_computer_attach(LocalComputer *l, MdInput *input, void (*on_loss)(voi
         .is_ready = guarded_ready,
         .mouse_move = l->native->mouse_move ? guarded_move : NULL,
         .mouse_button = l->native->mouse_button ? guarded_button : NULL,
+        .button_down_at = guarded_button_down_at,
         .mouse_scroll = l->native->mouse_scroll ? guarded_scroll : NULL,
         .key_event = l->native->key_event ? guarded_key : NULL,
         .type_text = l->native->type_text ? guarded_type : NULL,

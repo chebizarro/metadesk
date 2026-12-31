@@ -317,7 +317,10 @@ permissions by itself. The tool requires a screenshot-enabled build, an armed
 capture source, ready input, and the caller's `agent`, `input`, and `screenshot`
 grants. HTTP requires live NIP-98 authorization for all three; a bearer token
 or a static signer alone is insufficient. The tool does not require an
-accessibility tree. The same rules apply in `--with-stream` mode.
+accessibility tree. In `--with-stream` mode, permitted viewer input releases
+agent-held input and starts a three-second takeover lease, refreshed on each
+input packet. New agent injections return `human_active` during the lease or
+while the viewer still holds a key or button; screenshots remain available.
 
 ### Attended local profile
 
@@ -338,8 +341,9 @@ host rechecks the element and app after confirmation before activation.
 On macOS, grant Accessibility, Screen Recording, and Input Monitoring to the
 host or responsible launcher in System Settings and restart. The indicator
 starts **paused**. With the indicator visible, press **Control–Option–Command–K**
-and release the chord to enable or resume input. Physical pointer or keyboard
-activity pauses injection and releases buttons/keys held by the agent. Use
+and release the chord to enable or resume input. Physical pointer, keyboard,
+and trackpad gesture events exposed to the macOS session event tap pause
+injection and release buttons/keys held by the agent. Use
 **Control–Option–Command–J** to stop input for the remainder of the process;
 resume cannot undo Stop. Stdio EOF releases holds and ends the profile. Stop
 and pause do not stop screenshots; close the harness connection to end capture.
@@ -347,11 +351,19 @@ and pause do not stop screenshots; close the harness connection to end capture.
 Repeat `--local-allow-app` for each exact macOS bundle ID. No entries means
 no input. The host checks the app under the pointer or the focused app, and
 checks the same process again before native submission. Clicking, dragging,
-scrolling, typing, key chords/holds, and movement with modifiers require a
-fresh local confirmation. The indicator names the action and app; press
+scrolling, typing, and single-key presses or holds require a fresh local
+confirmation. The indicator shows the app and action, the requested key and
+repeat or hold duration, or the first 32 UTF-8 bytes of text (with nonprinting,
+non-ASCII, quote and backslash bytes escaped) and the total byte count. Press
 **Control–Option–Command–L** and release the chord within five seconds to
-approve that request. Plain pointer movement and releasing an agent-held
-button do not require confirmation. Missing app inspection, permission loss,
+approve that request. A left-button hold also permits dragging within the
+same process. Plain pointer movement and releasing an agent-held button do
+not require confirmation. Local input denies all chords and pointer modifiers,
+even for allowlisted apps. Modifier-plus-scroll counts as a chord: macOS can
+consume it for system Accessibility Zoom instead of sending it to the app. Only single letters, digits, Space, Enter, Backspace,
+Delete and arrow keys are allowed through `key` and `hold_key`; use `type`
+for other text. Function/media keys and system shortcuts such as Spotlight,
+Force Quit, Lock Screen, and app switching cannot be approved. Missing app inspection, permission loss,
 Secure Keyboard Entry, or missing confirmation fails closed. This is not an
 OS sandbox or a guarantee that an app will perform only the intended effect;
 use a dedicated desktop and keep harness approvals enabled.
@@ -399,10 +411,16 @@ original coordinate reference (`coordinate_reference:false` on the zoom).
   destination, or a `path` of 2–64 points. Scroll
   accepts signed `dx` and `dy` detents (−120…120, not both zero), or
   `scroll_direction:"up"|"down"|"left"|"right"` plus `scroll_amount:1…120`.
-- `left_mouse_up` has no coordinate. `left_mouse_down` and `hold_key` require
-  stdio, where connection teardown can release held edges. A retained button
-  also expires after 30 seconds. Do not use screenshot expiry as a release;
-  issue `left_mouse_up` when finished.
+  Scroll also accepts up to four distinct `key_modifiers` outside `--local`.
+  The host moves to the destination first, then holds the modifiers during
+  wheel injection and releases them before any post-action capture.
+- `left_mouse_up` has no coordinate. `left_mouse_down` may omit both its
+  destination and `screenshot_id` to press without moving the pointer, at the
+  current or backend's last-injected position. The local profile checks the
+  app at the live pointer before confirmation and again before submission.
+  `left_mouse_down` and `hold_key` require stdio, where connection teardown
+  can release held edges. A retained button also expires after 30 seconds.
+  Do not use screenshot expiry as a release; issue `left_mouse_up` when finished.
 - `type` takes nonempty UTF-8 `text` up to 1,023 bytes, subject to native input
   support. `key` takes 1–8 HAL key names in `keys`, with optional `repeat`
   (1–10). `hold_key` takes one `key` for `duration_ms` 1–5,000. `wait` takes
@@ -420,7 +438,9 @@ original coordinate reference (`coordinate_reference:false` on the zoom).
   outside the image gives `coordinate:null` and `in_bounds:false`. Take a
   screenshot or observe first: without a current reference it returns
   `stale_geometry`; with a reference but neither position source, it returns
-  `unavailable`.
+  `unavailable`. The uinput backend refuses declared Wayland sessions even
+  if `DISPLAY` points at XWayland; the Wayland backends do not use X11
+  pointer queries as live readback.
 - `image_delivery` defaults to `inline`. Set it to `"resource_link"` to
   receive the same metadata and a link instead of the inline image block.
   This applies only when a screenshot is returned.
@@ -480,7 +500,15 @@ retrieve a missing image; ask for a new observation if needed.
 An input result with `injection:"submitted"` has `effect:"unverified"`.
 `injection:"possibly_partial"` means some input may have reached the desktop
 before failure. If injection succeeded but observation failed, the error
-retains `injection:"submitted"` and includes `observation_code`. Errors use
+retains `injection:"submitted"` and includes `observation_code`. For
+`left_mouse_down`, this combination means the host cancels the hold and
+attempts release: do not continue a drag. For independent capture, send
+`left_mouse_down` with `screenshot_after:false` and then request a screenshot.
+If cleanup cannot release a held edge, new input stays blocked. Each later
+input request that reaches recovery tries release once and does not inject
+that request. It returns `input_release_failed` if still blocked, or
+`input_recovered` if release succeeded. Observe the desktop before attempting
+new input. Errors use
 `isError:true` and include `code` and `message` in the first block. Admission
 errors may omit injection metadata. A transport disconnect or a timeout
 without injection metadata does not prove that no input occurred. Never

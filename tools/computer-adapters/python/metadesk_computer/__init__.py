@@ -142,9 +142,9 @@ def _anthropic(action, args, shot, ga):
         cmd["start_coordinate"] = _point(args.get("start_coordinate"), shot)
     elif action == "scroll":
         _fields(args, "coordinate scroll_direction scroll_amount text")
-        if args.get("text") not in (None, ""):
-            raise AdapterError("Modified Anthropic scroll is unsupported by Metadesk")
         cmd = _ground(action, shot, args.get("coordinate"))
+        if args.get("text") not in (None, ""):
+            cmd["key_modifiers"] = _modifiers(_string(args["text"]).split("+"))
         direction = args.get("scroll_direction")
         if direction not in _DIRECTIONS:
             raise AdapterError("Invalid scroll direction")
@@ -203,9 +203,9 @@ def _openai(args, shot, ratio):
         cmd = dict(action="left_click_drag", path=points, screenshot_id=shot.screenshot_id)
     elif action == "scroll":
         _fields(args, "x y scroll_x scroll_y keys")
-        if not _empty_keys(args.get("keys")):
-            raise AdapterError("Modified scroll is unsupported")
         cmd = _ground(action, shot, _xy(args))
+        if not _empty_keys(args.get("keys")):
+            cmd["key_modifiers"] = _modifiers(args["keys"])
         dx, dy = _detents(args.get("scroll_x"), ratio), -_detents(args.get("scroll_y"), ratio)
         if not (dx or dy):
             raise AdapterError("Empty scroll")

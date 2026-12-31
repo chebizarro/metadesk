@@ -540,12 +540,21 @@
     "observation": null
   },
   {
-    "name": "Anthropic scroll modifiers get an explicit refusal",
+    "name": "Anthropic GA and beta scroll forward held modifiers",
     "vendor": "anthropic",
-    "input": [{"type": "tool_use", "id": "s", "toolset_name": "computer", "name": "scroll", "input": {"coordinate": [80, 80], "scroll_direction": "down", "scroll_amount": 3, "text": "ctrl+shift"}}],
+    "input": [{"type": "tool_use", "id": "s", "toolset_name": "computer", "name": "scroll", "input": {"coordinate": [80, 80], "scroll_direction": "down", "scroll_amount": 3, "text": "ctrl+shift"}}, {"type": "tool_use", "id": "z", "name": "computer", "input": {"action": "scroll", "coordinate": [81, 82], "scroll_direction": "up", "scroll_amount": 1, "text": "cmd"}}],
+    "requests": [{"action": "scroll", "screenshot_after": false, "coordinate": [80, 80], "screenshot_id": "seen", "scroll_direction": "down", "scroll_amount": 3, "key_modifiers": ["lctrl", "lshift"]}, {"action": "scroll", "screenshot_after": true, "coordinate": [81, 82], "screenshot_id": "seen", "scroll_direction": "up", "scroll_amount": 1, "key_modifiers": ["lsuper"], "max_long_edge": 1280, "image_delivery": "inline"}],
+    "replies": ["ok", "submitted_image"],
+    "output": [{"type": "tool_result", "tool_use_id": "s", "content": "OK"}, {"type": "tool_result", "tool_use_id": "z", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}}]}],
+    "observation": "next"
+  },
+  {
+    "name": "Anthropic scroll rejects a non-modifier in text",
+    "vendor": "anthropic",
+    "input": [{"type": "tool_use", "id": "s", "toolset_name": "computer", "name": "scroll", "input": {"coordinate": [80, 80], "scroll_direction": "up", "scroll_amount": 1, "text": "shift+a"}}],
     "requests": [],
     "replies": [],
-    "output": [{"type": "tool_result", "tool_use_id": "s", "content": "Modified Anthropic scroll is unsupported by Metadesk", "is_error": true}],
+    "output": [{"type": "tool_result", "tool_use_id": "s", "content": "Unsupported held modifier", "is_error": true}],
     "observation": null
   },
   {
@@ -565,6 +574,15 @@
     "replies": ["ok", "refused"],
     "error": "Metadesk refused or failed the call",
     "code": "stale_geometry"
+  },
+  {
+    "name": "OpenAI scroll forwards keys without changing wheel direction",
+    "vendor": "openai",
+    "input": {"type": "computer_call", "call_id": "call_1", "actions": [{"type": "scroll", "x": 5, "y": 6, "keys": ["shift"], "scroll_x": 0, "scroll_y": 100}]},
+    "requests": [{"action": "scroll", "screenshot_after": true, "screenshot_id": "seen", "coordinate": [5, 6], "key_modifiers": ["lshift"], "dx": 0, "dy": -1, "max_long_edge": 1280, "image_delivery": "inline"}],
+    "replies": ["submitted_image"],
+    "output": {"type": "computer_call_output", "call_id": "call_1", "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN6kAAAAASUVORK5CYII="}},
+    "observation": "next"
   },
   {
     "name": "OpenAI null pointer keys are unmodified on every exposed pointer action",

@@ -10,6 +10,7 @@
 #include "input.h"
 #include "action.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -345,6 +346,18 @@ int md_input_button_down(MdInput *inp, int x, int y, int button) {
     if (inp->held_buttons[button]) return 0;
     if (md_input_mouse_move(inp, x, y) < 0) return -1;
     inp->held_buttons[button] = true;
+    return inp->vtable->mouse_button(inp, button, 1);
+}
+
+int md_input_button_down_current(MdInput *inp, int button) {
+    if (!inp || !inp->vtable || !inp->vtable->mouse_button || button < 0 || button > 2)
+        return -1;
+    if (inp->held_buttons[button]) return 0;
+    double x, y;
+    if (inp->vtable->button_down_at && (!inp->vtable->cursor_position ||
+        !inp->vtable->cursor_position(inp, &x, &y) || !isfinite(x) || !isfinite(y))) return -1;
+    inp->held_buttons[button] = true;
+    if (inp->vtable->button_down_at) return inp->vtable->button_down_at(inp, button, x, y);
     return inp->vtable->mouse_button(inp, button, 1);
 }
 

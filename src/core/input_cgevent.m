@@ -309,6 +309,13 @@ static int cg_mouse_button(MdInputCtx *ctx, int button, int pressed) {
     return 0;
 }
 
+static int cg_button_down_at(MdInputCtx *ctx, int button, double x, double y) {
+    CGEventState *st = ctx->backend_data;
+    if (!st) return -1;
+    st->last_mouse = CGPointMake(x, y);
+    return cg_mouse_button(ctx, button, 1);
+}
+
 static int cg_mouse_scroll(MdInputCtx *ctx, int dx, int dy) {
     CGEventState *st = ctx->backend_data;
     if (!st) return -1;
@@ -408,6 +415,7 @@ static const MdInputBackend cgevent_backend = {
     .init         = cg_init,
     .mouse_move   = cg_mouse_move,
     .mouse_button = cg_mouse_button,
+    .button_down_at = cg_button_down_at,
     .mouse_scroll = cg_mouse_scroll,
     .key_event    = cg_key_event,
     .type_text    = cg_type_text,

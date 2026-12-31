@@ -13,6 +13,11 @@
 #define OBSERVATION_MS 30000
 #define FRESH_MS 400
 #define CAPTURE_MS 2000
+#define REFERENCE_WAIT_MS 500
+#define VIEWER_LEASE_MS 3000
+#define INJECTION_MS 2000
+#define HOLD_OVERHEAD_MS 500
+#define LOCAL_TYPE_MS 5500
 
 /* Private agent state, swapped into the existing HAL convenience layer only
  * under the host's native lock. The viewer's held state is never released by
@@ -45,7 +50,7 @@ struct HostComputer {
     bool stopping, release_pending, release_failed;
     ComputerJob *active;
     MdMcpCaller button_owner;
-    int64_t button_expires;
+    int64_t button_expires, viewer_until;
     char button_tag[33];
     Edges edges; /* native_mu */
     Observation observations[OBSERVATION_LIMIT];
@@ -62,8 +67,8 @@ struct ComputerJob {
     MdComputerTarget target;
     char keys[MD_COMPUTER_KEYS_MAX][32], modifiers[MD_COMPUTER_MODIFIERS_MAX][32];
     atomic_bool interrupted;
-    bool reserved;
-    uint64_t capture_deadline_ns;
+    bool reserved, recover_release;
+    uint64_t capture_deadline_ns, input_deadline_ns;
 };
 
 struct Published {
@@ -76,6 +81,18 @@ struct Published {
     bool delivered;
 };
 typedef enum { NO_INPUT, SUBMITTED, MAY_BE_PARTIAL } Injection;
+
+static bool is_injection(MdComputerAction action)
+{
+    return action >= MD_COMPUTER_MOUSE_MOVE && action < MD_COMPUTER_WAIT;
+}
+
+static unsigned input_budget(const HostComputer *c, const MdComputerArgs *a)
+{
+    if (a->action == MD_COMPUTER_HOLD_KEY) return a->duration_ms + HOLD_OVERHEAD_MS;
+    if (a->action == MD_COMPUTER_TYPE && c->local) return LOCAL_TYPE_MS;
+    return INJECTION_MS;
+}
 
 static bool same_owner(const MdMcpCaller *a, const MdMcpCaller *b)
 {
@@ -129,6 +146,19 @@ static int release_edges(HostComputer *c)
     return rc;
 }
 
+/* c->mu is held. Drop ownership, but keep unreleased native edges so
+ * the next input request can perform one bounded recovery attempt. */
+static void record_release(HostComputer *c, bool failed)
+{
+    c->button_owner = (MdMcpCaller){0};
+    c->button_tag[0] = '\0';
+    c->release_pending = false;
+    if (failed && !c->release_failed)
+        fprintf(stderr, "host[computer]: input release failed; new input is blocked pending recovery\n");
+    c->release_failed = failed;
+    pthread_cond_broadcast(&c->cv);
+}
+
 static void *cleanup_thread(void *ptr)
 {
     HostComputer *c = ptr;
@@ -143,14 +173,13 @@ static void *cleanup_thread(void *ptr)
         if (c->release_pending && (!c->active || atomic_load(&c->active->interrupted))) {
             pthread_mutex_unlock(&c->mu);
             pthread_mutex_lock(c->native_mu);
-            bool failed = release_edges(c) < 0;
-            pthread_mutex_unlock(c->native_mu);
             pthread_mutex_lock(&c->mu);
-            c->button_owner = (MdMcpCaller){0};
-            c->button_tag[0] = '\0';
-            c->release_pending = false;
-            c->release_failed = failed;
-            pthread_cond_broadcast(&c->cv);
+            bool pending = c->release_pending;
+            pthread_mutex_unlock(&c->mu);
+            bool failed = pending && release_edges(c) < 0;
+            pthread_mutex_lock(&c->mu);
+            if (pending) record_release(c, failed);
+            pthread_mutex_unlock(c->native_mu);
         } else if (c->button_owner.context && !c->release_pending) {
             md_cond_timedwait_until(&c->cv, &c->mu, (uint64_t)c->button_expires * 1000000u);
         } else pthread_cond_wait(&c->cv, &c->mu);
@@ -244,10 +273,13 @@ void host_computer_revoke(HostComputer *c, const MdMcpCaller *caller, MdMcpLiveF
 
 void host_computer_yield_input(HostComputer *c)
 {
-    if (!c || !have_edges(&c->edges)) return;
+    if (!c) return;
     pthread_mutex_lock(&c->mu);
-    if (c->active) atomic_store(&c->active->interrupted, true);
+    c->viewer_until = md_now_ms() + VIEWER_LEASE_MS;
+    if (!have_edges(&c->edges)) { pthread_mutex_unlock(&c->mu); return; }
+    if (c->active && is_injection(c->active->args.action)) atomic_store(&c->active->interrupted, true);
     c->button_owner = (MdMcpCaller){0};
+    c->button_tag[0] = '\0';
     pthread_cond_broadcast(&c->cv);
     pthread_mutex_unlock(&c->mu);
     if (release_edges(c) < 0) {
@@ -324,7 +356,7 @@ static bool current_image_locked(ComputerJob *job, HostScreenshot *image)
 static bool find_image(ComputerJob *job, HostScreenshot *image)
 {
     HostComputer *c = job->computer;
-    uint64_t until = md_monotonic_ns() + CAPTURE_MS * UINT64_C(1000000);
+    uint64_t until = md_monotonic_ns() + REFERENCE_WAIT_MS * UINT64_C(1000000);
     pthread_mutex_lock(&c->mu);
     bool found = false;
     while (!atomic_load(&job->interrupted)) {
@@ -384,6 +416,7 @@ static bool wait_ms(ComputerJob *job, unsigned duration)
 static bool operation_current(ComputerJob *job, const MdMcpLease *lease, uint64_t geometry)
 {
     return !atomic_load(&job->interrupted) && md_mcp_lease_before_deadline(lease) &&
+        (!job->input_deadline_ns || md_monotonic_ns() < job->input_deadline_ns) &&
         host_screenshot_service_generation(job->computer->screenshots) == geometry &&
         md_input_is_ready(job->computer->input);
 }
@@ -444,7 +477,10 @@ static MdMcpCode inject(ComputerJob *job, const MdMcpLease *lease, const HostScr
     }
     if (!md_mcp_lease_valid(lease)) return MD_MCP_CANCELLED;
     pthread_mutex_lock(c->native_mu);
-    MdMcpCode code = MD_MCP_OK;
+    pthread_mutex_lock(&c->mu);
+    MdMcpCode code = md_now_ms() < c->viewer_until ? MD_MCP_HUMAN_ACTIVE : MD_MCP_OK;
+    pthread_mutex_unlock(&c->mu);
+    if (code) goto unlock;
     if (!operation_current(job, lease, geometry)) { code = MD_MCP_CANCELLED; goto unlock; }
     if (count) {
         pthread_mutex_lock(&c->mu);
@@ -462,9 +498,12 @@ static MdMcpCode inject(ComputerJob *job, const MdMcpLease *lease, const HostScr
         goto unlock;
     }
     if (a->action == MD_COMPUTER_LEFT_MOUSE_UP && !c->edges.buttons[MD_MOUSE_LEFT]) goto unlock;
-    if (input->held_key_count || input->held_buttons[0] || input->held_buttons[1] || input->held_buttons[2] ||
-        (c->edges.buttons[MD_MOUSE_LEFT] && a->action != MD_COMPUTER_LEFT_MOUSE_UP &&
-            a->action != MD_COMPUTER_MOUSE_MOVE)) { code = MD_MCP_BUSY; goto unlock; }
+    if (input->held_key_count || input->held_buttons[0] || input->held_buttons[1] || input->held_buttons[2]) {
+        code = MD_MCP_HUMAN_ACTIVE;
+        goto unlock;
+    }
+    if (c->edges.buttons[MD_MOUSE_LEFT] && a->action != MD_COMPUTER_LEFT_MOUSE_UP &&
+        a->action != MD_COMPUTER_MOUSE_MOVE) { code = MD_MCP_BUSY; goto unlock; }
     MdInputConfig old = input->config;
     MdInputBounds frame = observation_frame(image);
     if (count && (!frame.output_width || !frame.output_height || md_input_set_bounds(input, &frame))) {
@@ -496,6 +535,7 @@ static MdMcpCode inject(ComputerJob *job, const MdMcpLease *lease, const HostScr
         if (count) input->config = old;
         goto unlock;
     }
+    job->input_deadline_ns = md_monotonic_ns() + input_budget(c, a) * UINT64_C(1000000);
     swap_edges(input, &c->edges);
     int rc = 0;
 #define REQUIRE_INJECTION(semantic, x, y) do { \
@@ -553,6 +593,8 @@ static MdMcpCode inject(ComputerJob *job, const MdMcpLease *lease, const HostScr
             goto finish;
         }
     }
+    /* Scroll modifiers apply only to the wheel event, not the cursor move. */
+    if (a->action == MD_COMPUTER_SCROLL) POSITION(md_input_mouse_move(input, x[0], y[0]), 0);
     for (size_t i = 0; i < a->modifier_count; i++) EDGE(md_input_key_edge(input, a->modifiers[i], true));
     switch (a->action) {
     case MD_COMPUTER_MOUSE_MOVE: POSITION(md_input_mouse_move(input, x[0], y[0]), 0); break;
@@ -580,13 +622,11 @@ static MdMcpCode inject(ComputerJob *job, const MdMcpLease *lease, const HostScr
         EDGE(md_input_button_up(input, MD_MOUSE_LEFT, false, 0, 0));
         break;
     case MD_COMPUTER_LEFT_MOUSE_DOWN:
-        POSITION(md_input_button_down(input, x[0], y[0], MD_MOUSE_LEFT), 0);
+        if (count) POSITION(md_input_button_down(input, x[0], y[0], MD_MOUSE_LEFT), 0);
+        else EDGE(md_input_button_down_current(input, MD_MOUSE_LEFT));
         break;
     case MD_COMPUTER_LEFT_MOUSE_UP: EDGE(md_input_button_up(input, MD_MOUSE_LEFT, false, 0, 0)); break;
-    case MD_COMPUTER_SCROLL:
-        POSITION(md_input_mouse_move(input, x[0], y[0]), 0);
-        EDGE(md_input_scroll(input, a->dx, a->dy));
-        break;
+    case MD_COMPUTER_SCROLL: EDGE(md_input_scroll(input, a->dx, a->dy)); break;
     case MD_COMPUTER_TYPE: EDGE(md_input_type_text(input, a->text)); break;
     case MD_COMPUTER_KEY:
         for (unsigned r = 0; r < a->repeat; r++) {
@@ -615,9 +655,11 @@ finish:
 #undef REQUIRE_INJECTION
     swap_edges(input, &c->edges);
     if (count) input->config = old;
-    if (code && *injection != NO_INPUT) (void)release_edges(c);
+    bool released = code && *injection != NO_INPUT;
+    bool release_failed = released && release_edges(c) < 0;
     pthread_mutex_lock(&c->mu);
-    if (!code && a->action == MD_COMPUTER_LEFT_MOUSE_DOWN && c->edges.buttons[MD_MOUSE_LEFT]) {
+    if (released) record_release(c, release_failed);
+    else if (!code && a->action == MD_COMPUTER_LEFT_MOUSE_DOWN && c->edges.buttons[MD_MOUSE_LEFT]) {
         c->button_owner = job->caller;
         c->button_expires = md_now_ms() + OBSERVATION_MS;
         memcpy(c->button_tag, md_mcp_lease_handle(lease), sizeof(c->button_tag));
@@ -625,7 +667,7 @@ finish:
         c->button_owner = (MdMcpCaller){0};
         c->button_tag[0] = '\0';
     }
-    if ((code || atomic_load(&job->interrupted)) && have_edges(&c->edges)) c->release_pending = true;
+    if (!released && (code || atomic_load(&job->interrupted)) && have_edges(&c->edges)) c->release_pending = true;
     pthread_cond_broadcast(&c->cv);
     pthread_mutex_unlock(&c->mu);
 unlock:
@@ -840,6 +882,21 @@ result:
     return blob;
 }
 
+static MdMcpBlob *recover_release(const MdMcpLease *lease, void *data)
+{
+    ComputerJob *job = data;
+    HostComputer *c = job->computer;
+    pthread_mutex_lock(c->native_mu);
+    bool failed = release_edges(c) < 0;
+    pthread_mutex_lock(&c->mu);
+    record_release(c, failed);
+    pthread_mutex_unlock(&c->mu);
+    pthread_mutex_unlock(c->native_mu);
+    /* Recovery never replays the request that triggered it. */
+    return md_mcp_lease_result(lease, NULL, failed ? MD_MCP_INPUT_RELEASE_FAILED : MD_MCP_INPUT_RECOVERED,
+        NULL, NULL, NULL, 0);
+}
+
 MdMcpOutcome host_computer_call(HostComputer *c, const MdMcpCaller *caller, const MdComputerArgs *args,
     MdA11ySnapshot *snapshot)
 {
@@ -880,18 +937,30 @@ MdMcpOutcome host_computer_call(HostComputer *c, const MdMcpCaller *caller, cons
         if (c->active) atomic_store(&c->active->interrupted, true);
         pthread_cond_broadcast(&c->cv);
     }
-    bool release_failed = c->release_failed;
-    bool available = !c->stopping && !c->active && !c->release_pending && !release_failed &&
-        (!c->button_owner.context || same_owner(&c->button_owner, caller));
-    if (available) c->active = job;
-    pthread_mutex_unlock(&c->mu);
-    if (!available) {
-        free(job);
-        return (MdMcpOutcome){.code = release_failed ? MD_MCP_UNAVAILABLE : MD_MCP_BUSY};
+    bool injecting = is_injection(args->action);
+    MdMcpCode admission = MD_MCP_OK;
+    if (c->stopping) admission = MD_MCP_UNAVAILABLE;
+    else if (injecting && !c->release_failed && md_now_ms() < c->viewer_until) admission = MD_MCP_HUMAN_ACTIVE;
+    else if (c->active || c->release_pending ||
+             (c->button_owner.context && !same_owner(&c->button_owner, caller))) admission = MD_MCP_BUSY;
+    else {
+        job->recover_release = injecting && c->release_failed;
+        c->active = job;
     }
-    unsigned fresh_budget = args->screenshot_after ? FRESH_MS : 0;
-    if (c->local && args->action >= MD_COMPUTER_MOUSE_MOVE && args->action < MD_COMPUTER_WAIT)
-        fresh_budget += LOCAL_COMPUTER_CONFIRM_MS;
-    return md_mcp_operation_one_shot(caller, CAPTURE_MS + fresh_budget + args->duration_ms,
-        work, job, destroy_job, interrupt);
+    pthread_mutex_unlock(&c->mu);
+    if (admission) {
+        free(job);
+        return (MdMcpOutcome){.code = admission};
+    }
+    if (job->recover_release)
+        return md_mcp_operation_one_shot(caller, INJECTION_MS, recover_release, job, destroy_job, interrupt);
+    /* Reserve separate reference, confirmation, injection and capture windows
+     * in the outer lease. The inner input clock starts only after confirmation. */
+    unsigned budget = args->screenshot_id ? REFERENCE_WAIT_MS : 0;
+    if (injecting) budget += input_budget(c, args) + (c->local ? LOCAL_COMPUTER_CONFIRM_MS : 0);
+    if (args->action == MD_COMPUTER_WAIT) budget += args->duration_ms;
+    budget += CAPTURE_MS + (args->screenshot_after ? FRESH_MS : 0);
+    /* Local type/hold reserve 5.5 s for injection; their largest total is
+     * 5 s confirmation + 5.5 s injection + 2.4 s capture = 12.9 s. */
+    return md_mcp_operation_one_shot(caller, budget, work, job, destroy_job, interrupt);
 }

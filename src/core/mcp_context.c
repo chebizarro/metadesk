@@ -787,6 +787,9 @@ static const struct { const char *code, *message; } errors[] = {
     [MD_MCP_ROOT_NOT_WRITABLE] = {"root_not_writable", "The host root is not writable"},
     [MD_MCP_STOPPED_BY_OWNER] = {"stopped_by_owner", "File transfer stopped by the host owner"},
     [MD_MCP_STALE_TARGET] = {"stale_target", "Target is absent, moved, or no longer verifiable; observe again"},
+    [MD_MCP_HUMAN_ACTIVE] = {"human_active", "Agent input is paused while the viewer is active"},
+    [MD_MCP_INPUT_RELEASE_FAILED] = {"input_release_failed", "Agent input is blocked until held input can be released"},
+    [MD_MCP_INPUT_RECOVERED] = {"input_recovered", "Held input was released; this request did not inject"},
 };
 
 const char *md_mcp_code_name(MdMcpCode code)

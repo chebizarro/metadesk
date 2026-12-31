@@ -88,6 +88,9 @@ typedef struct MdInputBackend {
     bool  (*cursor_position)(MdInputCtx *ctx, double *x, double *y);
     /* Optional reset of backend-generated click counts for an explicit series. */
     void  (*begin_click_series)(MdInputCtx *ctx, int button);
+    /* Optional down at a sampled live position in global desktop space.
+     * Backends that already press at the current pointer can omit this. */
+    int   (*button_down_at)(MdInputCtx *ctx, int button, double x, double y);
 } MdInputBackend;
 
 /* ── Input context ───────────────────────────────────────────── */
@@ -143,6 +146,7 @@ int md_input_mouse_move(MdInput *inp, int x, int y);
 /* Wire edge operations. A release must not depend on coordinates. */
 int md_input_button_down(MdInput *inp, int x, int y, int button);
 int md_input_button_up(MdInput *inp, int button, bool move, int x, int y);
+int md_input_button_down_current(MdInput *inp, int button);
 int md_input_key_edge(MdInput *inp, const char *key, bool down);
 /* Inject one repeat only for a repeatable key already held by this input. */
 int md_input_key_repeat(MdInput *inp, const char *key);
