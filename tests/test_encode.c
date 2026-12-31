@@ -879,12 +879,28 @@ static int test_encoder_reuse_after_client_leaves(void) {
 #ifdef __APPLE__
 #include <CoreVideo/CoreVideo.h>
 
+typedef struct {
+    MdDecoder *decoder;
+    unsigned packets, decoded;
+} NativeRoundtrip;
+
+static void native_decoded(const MdDecodedFrame *frame, void *arg) {
+    NativeRoundtrip *state = arg;
+    MD_CHECK(frame->width == TEST_W && frame->height == TEST_H);
+    MD_CHECK(frame->pts == state->decoded);
+    state->decoded++;
+}
+
 static void native_packet(const MdEncodedPacket *pkt, void *arg) {
-    unsigned *packets = arg;
-    MD_CHECK(pkt->tag == UINT64_C(42) + *packets);
-    MD_CHECK(pkt->capture_ns == UINT64_C(100) + *packets);
-    MD_CHECK(pkt->size > 0);
-    (*packets)++;
+    NativeRoundtrip *state = arg;
+    MD_CHECK(pkt->tag == UINT64_C(42) + state->packets);
+    MD_CHECK(pkt->capture_ns == UINT64_C(100) + state->packets);
+    MD_CHECK(pkt->pts == state->packets && pkt->dts == pkt->pts);
+    if (state->packets == 0 || state->packets == 2) MD_CHECK(pkt->is_key);
+    MD_CHECK(pkt->size > 4 && memcmp(pkt->data, "\0\0\0\1", 4) == 0);
+    MD_CHECK(md_decoder_submit(state->decoder, pkt->data, pkt->size, pkt->pts) == 0);
+    MD_CHECK(md_decoder_poll(state->decoder, native_decoded, state) >= 0);
+    state->packets++;
 }
 
 static void test_native_vt(void) {
@@ -899,9 +915,16 @@ static void test_native_vt(void) {
     }
     MD_CHECK(enc != NULL);
     if (!enc) return;
-    MD_CHECK(md_encoder_accepts_cvpixelbuffer(enc, TEST_W, TEST_H));
-    MD_CHECK(!md_encoder_accepts_cvpixelbuffer(enc, TEST_W / 2, TEST_H));
-    unsigned packets = 0, submitted = 0;
+    if (!only && !md_encoder_accepts_cvpixelbuffer(enc, cfg.width, cfg.height)) {
+        puts("native VideoToolbox test skipped: direct session unavailable");
+        md_encoder_destroy(enc);
+        return;
+    }
+    MD_CHECK(md_encoder_accepts_cvpixelbuffer(enc, cfg.width, cfg.height));
+    MD_CHECK(!md_encoder_accepts_cvpixelbuffer(enc, cfg.width / 2, cfg.height));
+    NativeRoundtrip state = {.decoder = md_decoder_create()};
+    MD_CHECK(state.decoder != NULL);
+    if (!state.decoder) { md_encoder_destroy(enc); return; }
     CFDictionaryRef surface = CFDictionaryCreate(NULL, NULL, NULL, 0,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     const void *keys[] = {kCVPixelBufferIOSurfacePropertiesKey};
@@ -910,7 +933,24 @@ static void test_native_vt(void) {
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     for (unsigned i = 0; i < 4; i++) {
         CVPixelBufferRef pb = NULL;
-        CVReturn rc = CVPixelBufferCreate(NULL, TEST_W, TEST_H,
+        if (i == 2) {
+            MD_CHECK(md_encoder_set_bitrate(enc, 3000000) == 0);
+            MD_CHECK(md_encoder_get_bitrate(enc) == 3000000);
+            md_encoder_force_keyframe(enc);
+        }
+        if (i == 3) {
+            /* A CPU frame (e.g. the scaler) must use the same session. */
+            uint8_t *bgra = malloc((size_t)cfg.width * cfg.height * 4);
+            MD_CHECK(bgra != NULL);
+            if (!bgra) break;
+            fill_solid(bgra, cfg.width, cfg.height, cfg.width * 4, 52, 52, 52);
+            int rc = md_encoder_submit_stamped(enc, bgra, cfg.width * 4, MD_PIX_FMT_BGRA,
+                -1, 42 + i, 100 + i, native_packet, &state);
+            free(bgra);
+            MD_CHECK(rc == 0 && state.packets == i + 1);
+            continue;
+        }
+        CVReturn rc = CVPixelBufferCreate(NULL, cfg.width, cfg.height,
             kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs, &pb);
         MD_CHECK(rc == kCVReturnSuccess);
         if (rc) break;
@@ -923,14 +963,15 @@ static void test_native_vt(void) {
                 CVPixelBufferGetHeightOfPlane(pb, plane));
         CVPixelBufferUnlockBaseAddress(pb, 0);
         int result = md_encoder_submit_cvpixelbuffer(enc, pb, 42 + i, 100 + i,
-                                                    native_packet, &packets);
+                                                    native_packet, &state);
         CVPixelBufferRelease(pb);
-        MD_CHECK(result == 0);
+        MD_CHECK(result == 0 && state.packets == i + 1);
         if (result) break;
-        submitted++;
     }
-    MD_CHECK(md_encoder_flush(enc, native_packet, &packets) >= 0);
-    MD_CHECK(submitted == 4 && packets == submitted);
+    MD_CHECK(md_encoder_flush(enc, native_packet, &state) == 0);
+    MD_CHECK(md_decoder_flush(state.decoder, native_decoded, &state) >= 0);
+    MD_CHECK(state.packets == 4 && state.decoded == 4);
+    md_decoder_destroy(state.decoder);
     CFRelease(attrs);
     CFRelease(surface);
     md_encoder_destroy(enc);
