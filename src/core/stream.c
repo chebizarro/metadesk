@@ -1616,7 +1616,7 @@ next_packet:
             if (video_ref && s->recv_header.type == MD_PKT_VIDEO_FRAME) {
                 s->recv_video_ref = receive_video_buffer(s, s->recv_header.payload_len);
                 if (s->recv_video_ref) s->recv_payload = s->recv_video_ref->data;
-            } else if (s->recv_header.type == MD_PKT_VIDEO_CHUNK) {
+            } else if (video_ref && s->recv_header.type == MD_PKT_VIDEO_CHUNK) {
                 if (!s->chunk_scratch) s->chunk_scratch = malloc(MD_VIDEO_CHUNK_MAX);
                 s->recv_payload = s->chunk_scratch;
             } else s->recv_payload = malloc(s->recv_header.payload_len);
