@@ -498,6 +498,7 @@ static void schedule_decoded_video(ClientCtx *ctx, const AVFrame *frame,
 
 static void on_decoded(const AVFrame *frame, void *userdata) {
     ClientCtx *ctx = userdata;
+    if (!ctx->frames_decoded) MD_PERF_MARK(first_decode);
     ctx->frames_decoded++;
     if (!ctx->renderer) return;
 #ifdef MD_HAVE_CLIENT_AUDIO
@@ -624,6 +625,7 @@ static void on_session_dm(const char *sender_pubkey_hex, const char *content,
         ctx->session_accepted = -1; ctx->request_pending = 0;
         ctx->connection_status = "host does not support requested quality; upgrade host";
     } else if (matched) {
+        MD_PERF_MARK(viewer_accept_receive);
         ctx->clipboard_directions=acc.clipboard_directions;
         if (ctx->clipboard_requested && !(acc.granted&MD_CAP_CLIPBOARD))
             fprintf(stderr,"client: clipboard not granted; no clipboard reads or writes\n");
@@ -894,6 +896,7 @@ static int negotiate_session(MdNostr *nostr, ClientCtx *ctx,
      * validity window is this client's own wait for the answer. */
     uint32_t wait_ms = md_client_answer_budget(timeout_ms);
     uint32_t lifetime_s = (wait_ms + 999) / 1000;
+    MD_PERF_MARK(request_prepare);
     if (md_session_request_prepare(&req, (int64_t)time(NULL), (uint32_t)lifetime_s) != 0) {
         fprintf(stderr, "ERROR: failed to generate session request id\n");
         return -1;
@@ -1074,12 +1077,13 @@ static int bind_client_stream(MdStream *stream, ClientCtx *ctx, const MdStreamTl
         if (!budget || md_stream_start_tls(stream, budget, tls) != 0) {
             fprintf(stderr, "ERROR: pinned TLS 1.3 failed; no token sent, no plaintext fallback\n");
             rc = -1;
-        }
+        } else MD_PERF_MARK(tls_ready);
     }
     if (!rc) {
         ctx->phase = MD_CLIENT_BINDING;
         launch_status(MD_LAUNCH_BIND);
         rc = send_session_info(stream, ctx);
+        if (!rc) MD_PERF_MARK(session_bind);
     }
     pthread_mutex_lock(&g_connect_mu);
     /* Cancellation publishes its flag before it takes this mutex. A failed
@@ -1224,8 +1228,10 @@ static void *direct_dial_worker(void *data) {
     DirectDial *dial = data;
     uint32_t left = md_client_budget_left(dial->deadline, md_now_ms(), MD_CLIENT_DIAL_MS);
     MdStream *stream = NULL;
+    MD_PERF_MARK(tcp_start);
     if (left) stream = dial->fips ? md_stream_connect_fips(dial->host, dial->port, left) :
         md_stream_connect(dial->host, dial->port, left);
+    if (stream) MD_PERF_MARK(tcp_connected);
     pthread_mutex_lock(&g_connect_mu);
     dial->stream = stream;
     pthread_mutex_unlock(&g_connect_mu);
@@ -2359,6 +2365,7 @@ static void render_client_overlay(ClientCtx *ctx, MdStream *stream) {
         uint64_t now = md_monotonic_ns();
         MD_PERF_SINCE(present, present_start, now);
         MD_PERF_SINCE(frame_interval, ctx->perf_previous, now);
+        if (ctx->perf_first) MD_PERF_MARK(first_present);
         MD_PERF_SINCE(first_frame, ctx->perf_first, now);
         MD_PERF_SINCE(reconnect_first_frame, ctx->perf_reconnect, now);
         if (ctx->perf_stamp) {
@@ -3243,6 +3250,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
 
     /* Create renderer (SDL2 window) and overlay */
     if (do_display) {
+        MD_PERF_MARK(sdl_start);
         ctx.renderer = md_renderer_create(1920, 1080, "metadesk");
         if (!ctx.renderer) {
             fprintf(stderr, "ERROR: cannot open the GUI window; "
@@ -3270,6 +3278,7 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
         }
     }
 
+    if (ctx.renderer) MD_PERF_MARK(sdl_ready);
     stream = connect_with_ui(host, npub, fips_control_socket,
                                    port, timeout_ms, nostr,
                                    identity->pubkey, &ctx, &session, NULL);
@@ -3515,7 +3524,10 @@ static int client_run(int argc, char **argv, MdIdentity *identity, MdRelayPlan *
         if (draining) receive_ms = 1; /* only what is already arriving */
         uint64_t recv_start = MD_PERF_START();
         int ret = md_stream_recv(stream, &hdr, &payload, receive_ms);
-        if (!ret && hdr.type == MD_PKT_VIDEO_FRAME) MD_PERF_END(video_receive, recv_start);
+        if (!ret && hdr.type == MD_PKT_VIDEO_FRAME) {
+            if (!ctx.frames_decoded) MD_PERF_MARK(first_packet);
+            MD_PERF_END(video_receive, recv_start);
+        }
 
         if (ret == 1) {
             drain_until = 0; /* nothing ready: the next pass renders */

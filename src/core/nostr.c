@@ -42,6 +42,7 @@
 #include <nostr-kinds.h>
 #include "log.h"
 #include "md_time.h"
+#include "perf.h"
 #define MD_LOG_TAG "nostr"
 
 /* Forward declaration — defined after DM helpers, used by auth handler */
@@ -341,9 +342,12 @@ static void *publish_one_thread(void *arg) {
     } else ms = publish_ms_left(batch->deadline);
     Error *error = NULL;
     GoContext *cancel = batch->request_cancel.context ? batch->request_cancel.context : n->publish_cancel.context;
+    bool request = batch->client && batch->request_id[0];
+    if (request && relay && ms) MD_PERF_MARK(request_publish);
     bool accepted = relay && (!batch->deadline || ms) &&
         nostr_relay_publish_and_wait_with_context(relay, batch->event, ms, cancel,
                                                   (extra || batch->client) ? &error : NULL);
+    if (request && accepted) MD_PERF_MARK(request_ok);
     if (batch->client && !is_stopped(n)) {
         if (accepted) MD_LOG_I("session DM acknowledged by %s", nostr_relay_get_url_const(relay));
         else MD_LOG_W("session DM not acknowledged by %s: %s", nostr_relay_get_url_const(relay),
@@ -616,6 +620,7 @@ static void md_nostr_subscription_handler(NostrRelay *relay, const char *state,
         rs->connection_state = NOSTR_RELAY_STATE_CONNECTED;
         rs->history_done = true;
         rs->history_ok = !strcmp(state, "EOSE");
+        if (rs->history_ok) MD_PERF_MARK(eose);
         /* Repeated reasons on this connection need only one operator log. */
         report = closed && (rs->closed != kind || strcmp(rs->closed_reason, text));
         rs->closed = kind;
@@ -642,6 +647,7 @@ static void md_nostr_relay_state_handler(NostrRelay *relay,
     pthread_mutex_lock(&n->allowlist_mu);
     /* Read the current state, not a possibly superseded notification. */
     NostrRelayConnectionState current = nostr_relay_get_connection_state(relay);
+    if (current == NOSTR_RELAY_STATE_CONNECTED) MD_PERF_MARK(relay_connect);
     uint64_t generation = nostr_relay_get_connection_generation(relay);
     if (current == rs->connection_state && generation == rs->connection_generation) {
         pthread_mutex_unlock(&n->allowlist_mu);
@@ -892,6 +898,7 @@ static MdNostrDmResult unwrap_dm(MdNostr *n, NostrEvent *wrap, bool live, uint64
         .rumor_created_at = nostr_event_get_created_at(rumor),
         .live = live,
     };
+    if (live && !n->cbs.on_client_request_result) MD_PERF_MARK(host_decrypt);
     n->cbs.on_dm(nostr_event_get_pubkey(rumor), nostr_event_get_content(rumor),
                  &info, n->cbs.dm_userdata);
     result = MD_NOSTR_DM_OK;
@@ -1046,6 +1053,7 @@ MdNostrDmResult md_nostr_receive_dm(MdNostr *n, NostrEvent *wrap) {
     else {
         n->dm_reserved--;
         reserved = false;
+        if (live && !n->cbs.on_client_request_result) MD_PERF_MARK(host_receive);
         enqueue_dm(n, json, live);
         json = NULL;
         result = MD_NOSTR_DM_OK;
@@ -1654,6 +1662,7 @@ static void discovery_finish(RelayDiscovery *d, NostrRelay *relay) {
 
 static void discovery_connection(NostrRelay *relay, NostrRelayConnectionState old,
     NostrRelayConnectionState state, void *data) {
+    if (state == NOSTR_RELAY_STATE_CONNECTED) MD_PERF_MARK(relay_connect);
     if (state == NOSTR_RELAY_STATE_BACKOFF ||
         (state == NOSTR_RELAY_STATE_DISCONNECTED && old != NOSTR_RELAY_STATE_DISCONNECTED))
         discovery_finish(data, relay);
@@ -1684,6 +1693,7 @@ static void discovery_state(NostrPoolSubscription *sub, NostrRelay *relay, const
                     if (d->relays[i] == relay) return;
         }
     } else if (strcmp(state, "EOSE")) return;
+    else MD_PERF_MARK(eose);
     discovery_finish(data, relay);
 }
 
@@ -1731,6 +1741,7 @@ static NostrPoolSubscription *discover_subscribe(NostrSimplePool *pool, RelayDis
             if (f) { nostr_filters_add(filters, f); nostr_filter_free(f); }
         }
     }
+    if (filters) MD_PERF_MARK(req_registered);
     NostrPoolSubscription *sub = filters ? nostr_simple_pool_subscription_open(
         pool, d->urls + offset, count, filters, true, discovery_event, discovery_state, d) : NULL;
     nostr_filters_free(filters);
@@ -2175,6 +2186,7 @@ MdDocumentSendResult md_nostr_document_send(MdNostr *n, const char *url, const c
  * subscriptions borrow it, so all filters must go out in a single REQ
  * batch — see md_nostr_refresh_allowlist(). */
 static int md_nostr_subscribe(MdNostr *n) {
+    MD_PERF_MARK(req_registered);
     NostrFilters *filters = nostr_filters_new();
     if (!filters) return -1;
 
@@ -2749,6 +2761,7 @@ MdNostr *md_nostr_create(const MdNostrConfig *cfg, const MdNostrCallbacks *cbs) 
         md_nostr_destroy(n);
         return NULL;
     }
+    MD_PERF_MARK(signer_pubkey);
     n->pk_hex = pk;
     if (n->managed_documents && strcmp(pk, n->route_peer)) { md_nostr_destroy(n); return NULL; }
 
@@ -2835,6 +2848,7 @@ MdNostr *md_nostr_create(const MdNostrConfig *cfg, const MdNostrCallbacks *cbs) 
             nostr_relay_set_state_callback(n->relays[i], md_nostr_relay_state_handler,
                                           &n->relay_states[i]);
             NostrRelayConnectionState state = nostr_relay_get_connection_state(n->relays[i]);
+            if (state == NOSTR_RELAY_STATE_CONNECTED) MD_PERF_MARK(relay_connect);
             n->relay_states[i].connection_state = state;
             n->relay_states[i].history_done = state == NOSTR_RELAY_STATE_DISCONNECTED ||
                                             state == NOSTR_RELAY_STATE_BACKOFF;
@@ -3305,6 +3319,13 @@ static int md_nostr_send_dm(MdNostr *n, const char *recipient_pubkey_hex,
     if (!gift_wrap) return -1;
 
     /* Sign once: the same wrap ID reaches compatibility and inbox routes. */
+    if (md_perf_enabled && deadline && !request_id) {
+        cJSON *reply = cJSON_Parse(content);
+        const cJSON *type = cJSON_GetObjectItemCaseSensitive(reply, "type");
+        if (cJSON_IsString(type) && !strcmp(type->valuestring, "session_accept"))
+            MD_PERF_MARK(accept_publish);
+        cJSON_Delete(reply);
+    }
     ret = md_signer_cancelled(cancel) ? -1 : publish_fanout(n, gift_wrap,
         deadline && !request_id ? recipient_pubkey_hex : NULL, deadline, request_id, cancel);
     nostr_event_free(gift_wrap);

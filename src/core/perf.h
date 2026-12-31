@@ -16,6 +16,21 @@
 typedef enum { MD_PERF_STAGES(MD_PERF_ENUM) MD_PERF_COUNT } MdPerfStage;
 #undef MD_PERF_ENUM
 
+/* First observed setup milestones on the local monotonic clock. */
+#define MD_PERF_MILESTONES(X) \
+    X(process_start) X(signer_pubkey) X(relay_connect) X(req_registered) X(eose) \
+    X(sdl_start) X(sdl_ready) X(request_prepare) X(request_publish) X(request_ok) \
+    X(host_receive) X(host_decrypt) X(host_policy) X(pending_start) X(pending_ok) \
+    X(capture_start) X(capture_ready) X(encoder_start) X(encoder_ready) \
+    X(accept_prepare) X(accept_publish) X(accept_ok) X(viewer_accept_receive) \
+    X(tcp_start) X(tcp_connected) X(tls_ready) X(host_tcp_tls_ready) X(session_bind) \
+    X(first_idr) X(first_packet) X(first_decode) X(first_present)
+#define MD_PERF_MARK_ENUM(name) MD_PERF_MARK_##name,
+typedef enum { MD_PERF_MILESTONES(MD_PERF_MARK_ENUM) MD_PERF_MARK_COUNT } MdPerfMark;
+#undef MD_PERF_MARK_ENUM
+void md_perf_mark(MdPerfMark mark);
+#define MD_PERF_MARK(name) do { if (md_perf_enabled) md_perf_mark(MD_PERF_MARK_##name); } while (0)
+
 /* Written before worker threads start; never changed by a worker. */
 extern bool md_perf_enabled;
 void md_perf_init(void);

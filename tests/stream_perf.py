@@ -29,7 +29,12 @@ def main():
         raise ValueError("MD_PERF_RUNS must be positive")
     report = {"platform": platform.platform(), "processor": platform.machine(),
               "uptime_before": subprocess.check_output(["uptime"], text=True).strip(), "cases": {}}
+    only_case = os.environ.get("MD_PERF_CASE")
+    if only_case is not None and only_case not in CASES:
+        raise ValueError(f"MD_PERF_CASE must be one of: {', '.join(CASES)}")
     for name, case in CASES.items():
+        if only_case is not None and name != only_case:
+            continue
         samples = report["cases"][name] = []
         for i in range(repeats):
             print(f"=== {name} ({i + 1}/{repeats}) ===", flush=True)
