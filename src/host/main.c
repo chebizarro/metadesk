@@ -1327,6 +1327,7 @@ static bool host_skip_copy(void *arg) {
     MdQuality q = md_quality_clamp(&ctx->quality, &ctx->quality_policy);
     uint64_t slot = ctx->quality_frame_slot_ns;
     bool skip = ctx->client && !ctx->quality_pending &&
+        !atomic_load(&ctx->initial_frame_requested) &&
         ctx->control_epoch == ctx->applied_quality_epoch &&
         !md_quality_pace_frame(q.fps, md_monotonic_ns(), &slot);
     pthread_mutex_unlock(&ctx->client_mu);
@@ -1372,7 +1373,9 @@ static void *capture_thread_func(void *arg) {
             pthread_mutex_lock(&ctx->client_mu);
             bool quality_pending=ctx->quality_pending;
             pthread_mutex_unlock(&ctx->client_mu);
-            if (capture_result == MD_CAPTURE_IDLE && host_capture_owner_cached(owner, &frame)) {
+            if (capture_result == MD_CAPTURE_IDLE &&
+                (quality_pending || (has_client && atomic_load(&ctx->initial_frame_requested))) &&
+                host_capture_owner_cached(owner, &frame)) {
                 if (quality_pending) host_encode_frame(ct, &frame, false, false);
                 if (has_client && atomic_exchange(&ctx->initial_frame_requested, false))
                     host_encode_frame(ct, &frame, true, true);

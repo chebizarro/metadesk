@@ -17,6 +17,7 @@ typedef struct {
     MdCaptureCtx *capture;
     char *output; /* lifetime of capture->config.output */
     MdFrame frame;
+    MdFrame deferred; /* latest paced BGRA surface, retained but not mapped */
     MdCaptureRect rect;
     size_t capacity;
     bool valid;
@@ -63,6 +64,7 @@ static void invalidate(HostCaptureOwner *owner) {
      * detected, even if a snapshot is still copying under the mutex. */
     atomic_store(&owner->published_generation, 0);
     pthread_mutex_lock(&owner->mu);
+    release_surface(&owner->source.deferred);
     release_surface(&owner->source.frame);
     if (owner->source.valid) {
         owner->source.valid = false;
@@ -114,6 +116,7 @@ void host_capture_owner_fence(HostCaptureOwner *owner) {
     if (!owner) return;
     pthread_mutex_lock(&owner->mu);
     owner->fenced = true;
+    release_surface(&owner->source.deferred);
     atomic_store(&owner->published_generation, 0);
     advance_generation(owner);
     pthread_cond_broadcast(&owner->crop_ready);
@@ -129,6 +132,7 @@ void host_capture_owner_stop(HostCaptureOwner *owner) {
 void host_capture_owner_destroy(HostCaptureOwner *owner) {
     if (!owner) return;
     md_capture_destroy(owner->source.capture);
+    release_surface(&owner->source.deferred);
     release_surface(&owner->source.frame);
     free(owner->source.frame.data);
     free(owner->source.output);
@@ -240,9 +244,9 @@ static bool prepare_crop(HostCaptureOwner *owner, const MdFrame *native) {
     return true;
 }
 
+/* Called with mu held. */
 static bool cache_frame(HostCaptureOwner *owner, const MdFrame *frame,
-                        const MdCaptureRect *rect, HostCaptureFrame *out,
-                        bool *crop_prepared) {
+                        const MdCaptureRect *rect, HostCaptureFrame *out) {
     bool native = false;
 #ifdef __APPLE__
     native = !owner->bounded && frame->buf_type == MD_BUF_GPU &&
@@ -256,11 +260,7 @@ static bool cache_frame(HostCaptureOwner *owner, const MdFrame *frame,
         uint64_t pixels = (uint64_t)frame->width * frame->height;
         size = pixels > HOST_CAPTURE_BOUNDED_CACHE_MAX_PIXELS ? 0 : (size_t)pixels * 4;
     }
-    pthread_mutex_lock(&owner->mu);
-    if (owner->fenced) {
-        pthread_mutex_unlock(&owner->mu);
-        return false;
-    }
+    if (owner->fenced) return false;
     CaptureSource *source = &owner->source;
     uint8_t *data = source->frame.data;
     if (!size) {
@@ -269,10 +269,7 @@ static bool cache_frame(HostCaptureOwner *owner, const MdFrame *frame,
         source->capacity = 0;
     } else if (size > source->capacity) {
         data = realloc(data, size);
-        if (!data) {
-            pthread_mutex_unlock(&owner->mu);
-            return false;
-        }
+        if (!data) return false;
         source->capacity = size;
     }
     if (source->valid && (source->frame.width != frame->width ||
@@ -296,8 +293,6 @@ static bool cache_frame(HostCaptureOwner *owner, const MdFrame *frame,
     source->valid = true;
     atomic_store(&owner->published_generation, owner->generation);
     *out = frame_view(owner);
-    *crop_prepared = prepare_crop(owner, frame);
-    pthread_mutex_unlock(&owner->mu);
     return true;
 }
 
@@ -324,12 +319,28 @@ static int acquire_frame(HostCaptureOwner *owner, uint32_t timeout_ms,
     if (skip && native.buf_type == MD_BUF_CPU && owner->source.valid &&
         native.width == owner->source.frame.width && native.height == owner->source.frame.height &&
         rect_equal(&owner->source.rect, &rect) && skip(arg)) {
+#ifdef __APPLE__
+        pthread_mutex_lock(&owner->mu);
+        release_surface(&owner->source.deferred);
+        if (!owner->fenced && !owner->bounded && native.gpu_handle &&
+            (native.format == MD_PIX_CAPTURE_BGRA || native.format == MD_PIX_CAPTURE_RGBA)) {
+            CVPixelBufferRetain(native.gpu_handle);
+            owner->source.deferred = native;
+            owner->source.deferred.data = NULL;
+        }
+        pthread_mutex_unlock(&owner->mu);
+#endif
         md_capture_release_frame(cap, &native);
         return HOST_CAPTURE_SKIPPED;
     }
-    if ((first && !owner->bounded && (native.width < MD_INPUT_MIN_SCREEN_DIMENSION ||
-                   native.height < MD_INPUT_MIN_SCREEN_DIMENSION)) ||
-        !cache_frame(owner, &native, &rect, out, &crop_prepared)) {
+    pthread_mutex_lock(&owner->mu);
+    release_surface(&owner->source.deferred);
+    bool cached = !(first && !owner->bounded && (native.width < MD_INPUT_MIN_SCREEN_DIMENSION ||
+                   native.height < MD_INPUT_MIN_SCREEN_DIMENSION)) &&
+        cache_frame(owner, &native, &rect, out);
+    if (cached) crop_prepared = prepare_crop(owner, &native);
+    pthread_mutex_unlock(&owner->mu);
+    if (!cached) {
         invalidate(owner);
         rc = HOST_CAPTURE_UNUSABLE_FRAME;
     }
@@ -369,6 +380,20 @@ bool host_capture_owner_cached(HostCaptureOwner *owner, HostCaptureFrame *out) {
     /* Owner thread only; snapshot readers never mutate the cache. */
     pthread_mutex_lock(&owner->mu);
     bool ok = !owner->fenced && owner->source.valid && !source_revoked(&owner->source);
+#ifdef __APPLE__
+    MdFrame deferred = owner->source.deferred;
+    CVPixelBufferRef pb = deferred.gpu_handle;
+    if (ok && pb) {
+        /* Do not fall back to stale pixels if remapping or allocating fails. */
+        ok = false;
+        if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+            deferred.data = CVPixelBufferGetBaseAddress(pb);
+            ok = cache_frame(owner, &deferred, &owner->source.rect, out);
+            CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+            if (ok) release_surface(&owner->source.deferred);
+        }
+    }
+#endif
     if (ok) *out = frame_view(owner);
     pthread_mutex_unlock(&owner->mu);
     return ok;

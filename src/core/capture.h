@@ -57,7 +57,7 @@ typedef struct {
     MdBufferType      buf_type;
     int               dmabuf_fd;     /* valid when buf_type == MD_BUF_DMABUF         */
     uint8_t          *data;          /* valid when buf_type == MD_BUF_CPU             */
-    void             *gpu_handle;    /* valid when buf_type == MD_BUF_GPU             */
+    void             *gpu_handle;    /* GPU handle; SCK also lends its pixel buffer on CPU frames */
     size_t            data_size;     /* total mapped / accessible buffer size         */
     uint64_t          timestamp_ns;  /* capture time on md_capture_clock_ns()'s clock;
                                         non-decreasing, never after delivery      */

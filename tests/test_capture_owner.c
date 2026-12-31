@@ -7,6 +7,7 @@
 #include <string.h>
 #ifdef __APPLE__
 #include <CoreVideo/CoreVideo.h>
+static bool fixture_bgra_surface;
 #endif
 
 static int next_result;
@@ -49,6 +50,23 @@ static int fixture_get_frame(MdCaptureCtx *ctx, MdFrame *out, uint32_t timeout_m
     if (next_result) return next_result;
     ctx->output_rect = (MdCaptureRect){ .x = origin, .width = 80, .height = 80 };
 #ifdef __APPLE__
+    if (fixture_bgra_surface) {
+        CVPixelBufferRef pb = NULL;
+        if (CVPixelBufferCreate(NULL, width, 80, kCVPixelFormatType_32BGRA, NULL, &pb))
+            return MD_CAPTURE_ERROR;
+        if (CVPixelBufferLockBaseAddress(pb, 0)) {
+            CVPixelBufferRelease(pb);
+            return MD_CAPTURE_ERROR;
+        }
+        size_t stride = CVPixelBufferGetBytesPerRow(pb);
+        uint8_t *data = CVPixelBufferGetBaseAddress(pb);
+        memset(data, pixel, stride * 80);
+        *out = (MdFrame){.width = width, .height = 80, .stride = stride,
+                         .format = MD_PIX_CAPTURE_BGRA, .buf_type = MD_BUF_CPU,
+                         .data = data, .data_size = stride * 80, .gpu_handle = pb,
+                         .timestamp_ns = pixel};
+        return 0;
+    }
     if (ctx->config.sck_native_nv12) {
         CVPixelBufferRef pb = NULL;
         if (CVPixelBufferCreate(NULL, width, 80, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
@@ -77,7 +95,12 @@ static int fixture_get_frame(MdCaptureCtx *ctx, MdFrame *out, uint32_t timeout_m
 static void fixture_release_frame(MdCaptureCtx *ctx, MdFrame *frame) {
     (void)ctx;
 #ifdef __APPLE__
-    if (frame->gpu_handle) { CVPixelBufferRelease(frame->gpu_handle); return; }
+    if (frame->gpu_handle) {
+        if (frame->buf_type == MD_BUF_CPU)
+            CVPixelBufferUnlockBaseAddress(frame->gpu_handle, 0);
+        CVPixelBufferRelease(frame->gpu_handle);
+        return;
+    }
 #endif
     memset(frame->data, 0xff, frame->data_size);
 }
@@ -152,6 +175,30 @@ static bool reject_same_geometry(void *arg) {
 }
 
 #ifdef __APPLE__
+static void test_paced_surface_on_idle(void) {
+    fixture_bgra_surface = true;
+    HostCaptureOwner *owner = host_capture_owner_create(&(MdCaptureConfig){.output = "id:1"});
+    HostCaptureFrame first, frame;
+    unsigned skips = 0;
+    uint8_t old_pixel = pixel;
+    MD_CHECK(host_capture_owner_arm(owner, 0, &first) == 0);
+    MD_CHECK(first.frame.data[0] == old_pixel);
+    ++pixel;
+    MD_CHECK(host_capture_owner_acquire_paced(owner, 0, reject_same_geometry, &skips, &frame)
+             == HOST_CAPTURE_SKIPPED);
+    MD_CHECK(skips == 1 && first.frame.data[0] == old_pixel);
+    next_result = MD_CAPTURE_IDLE;
+    MD_CHECK(host_capture_owner_acquire(owner, 0, &frame) == MD_CAPTURE_IDLE);
+    /* A keyframe request arriving after the skip uses this idle cache view. */
+    MD_CHECK(host_capture_owner_cached(owner, &frame));
+    MD_CHECK(frame.frame.data[0] == pixel && frame.frame.timestamp_ns == pixel);
+    MD_CHECK(!frame.frame.gpu_handle && frame.generation == first.generation);
+    host_capture_owner_destroy(owner);
+    next_result = 0;
+    pixel = old_pixel;
+    fixture_bgra_surface = false;
+}
+
 static void test_surface_snapshot(void) {
     HostCaptureOwner *owner = host_capture_owner_create(
         &(MdCaptureConfig){.output = "id:1", .sck_native_nv12 = true});
@@ -255,6 +302,7 @@ int main(void) {
     test_mcp_capture();
 #ifdef __APPLE__
     test_surface_snapshot();
+    test_paced_surface_on_idle();
 #endif
     return md_test_report();
 }
