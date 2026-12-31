@@ -614,6 +614,7 @@ static void *serve_peer(void *data) {
     cJSON *reply = dispatch_reply(s,j,error);
     uint64_t sent_revision = 0, sent_discovery = 0;
     bool first = true;
+    const char *end_reason = "could not build snapshot";
     while (reply) {
         if (!item(reply,"supported")) cJSON_AddNumberToObject(reply,"supported",s->supported);
         uint64_t revision = (uint64_t)item(reply,"revision")->valuedouble;
@@ -623,7 +624,8 @@ static void *serve_peer(void *data) {
         sent_discovery = discovery;
         cJSON_Delete(reply); reply = NULL;
         sent_revision = revision;
-        if (!sent || !subscribe) break;
+        if (!sent) { end_reason = "snapshot send failed or timed out"; break; }
+        if (!subscribe) break;
         MdHostAccessSnapshot v;
         md_host_access_snapshot(s->access,(int64_t)time(NULL),&v);
         if (v.revision != sent_revision) { reply=management_snapshot(s,NULL); continue; }
@@ -637,15 +639,27 @@ static void *serve_peer(void *data) {
         int rc;
         do { rc=poll(fds,2,timeout); } while (rc < 0 && errno == EINTR);
         /* EOF or extra client input ends a server-output-only subscription. */
-        if (rc < 0 || fds[0].revents) break;
+        if (rc < 0) { end_reason = "socket poll failed"; break; }
+        if (fds[0].revents) {
+            char extra;
+            ssize_t n = recv(p->fd,&extra,1,MSG_PEEK);
+            end_reason = n > 0 ? "unexpected subscriber input" :
+                n == 0 ? "subscriber closed its stream" : "subscriber socket error";
+            break;
+        }
+        if (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            end_reason = "subscription wake pipe failed"; break;
+        }
         char bytes[128]; while (read(wake[0],bytes,sizeof(bytes)) > 0) {}
         pthread_mutex_lock(&s->mu); bool stop=s->stopping; pthread_mutex_unlock(&s->mu);
-        if (stop) break;
+        if (stop) { end_reason = "host stopping"; break; }
         reply=management_snapshot(s,NULL);
     }
     pthread_mutex_lock(&s->mu);
     p->discovery_wake = NULL;
+    if (s->stopping) end_reason = "host stopping";
     pthread_mutex_unlock(&s->mu);
+    if (watched) fprintf(stderr,"host: management subscription ended: %s\n",end_reason);
     if (watched) md_host_access_unwatch(s->access,&wake[1]);
     for (int i=0;i<2;++i) if (wake[i]>=0) close(wake[i]);
     cJSON_Delete(j);

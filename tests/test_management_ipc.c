@@ -728,6 +728,25 @@ int main(void) {
     cJSON *approved=cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(v,"requests"),0);
     MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(approved,"features"))==MD_FEATURE_SCREENSHOT);
     cJSON_Delete(v);
+    /* A viewer publishes a reserved slot before session binding.
+     * That projection and the subsequent release use the same stream. */
+    MdManagementSubscription *reservation = md_management_subscribe(path);
+    MD_CHECK(reservation);
+    v = md_management_subscription_next(reservation);
+    MD_CHECK(cJSON_IsNull(cJSON_GetObjectItemCaseSensitive(v,"session")));
+    cJSON_Delete(v);
+    MdHostRequest viewer;
+    MD_CHECK(md_host_access_take(&a,time(NULL),NULL,&viewer));
+    v = md_management_subscription_next(reservation);
+    const cJSON *reserved = cJSON_GetObjectItemCaseSensitive(v,"session");
+    const char *sid = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(reserved,"session_id"));
+    MD_CHECK(sid && !*sid && !strcmp(op_string(reserved,"request_id"),request.request_id));
+    cJSON_Delete(v);
+    md_host_access_release(&a,request.request_id);
+    v = md_management_subscription_next(reservation);
+    MD_CHECK(cJSON_IsNull(cJSON_GetObjectItemCaseSensitive(v,"session")));
+    cJSON_Delete(v);
+    md_management_subscription_close(reservation);
     // Symlink and unsafe parent rejection, also on client.
     char link[108];snprintf(link,sizeof(link),"%s/link",dir);MD_CHECK(!symlink(path,link));
     MD_CHECK(!call(link,"management.snapshot"));unlink(link);

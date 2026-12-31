@@ -36,6 +36,20 @@ static void AccessFeatureFrames(void) {
     MD_CHECK([MDMergeHostSnapshot(snapshot,HostFrame(status))[@"feature_status"] isEqual:rows]);
     status[@"revision"]=@22;
     MD_CHECK([MDMergeHostSnapshot(snapshot,HostFrame(status))[@"feature_status"] isEqual:@[]]);
+    NSMutableDictionary *session = [@{@"peer":@KEY, @"request_id":@"abcdabcdabcdabcdabcdabcdabcdabcd",
+        @"requested":@1, @"granted":@1, @"expires_at":@123, @"state":@"approved",
+        @"revoked":@NO, @"session_id":@""} mutableCopy];
+    status[@"session"] = session;
+    NSDictionary *reserved = HostFrame(status);
+    MD_CHECK(reserved && [reserved[@"session"][@"session_id"] isEqual:@""]);
+    MD_CHECK(!MDKickCommand(reserved, reserved[@"session"]));
+    MD_CHECK(!MDPolicyCommand(reserved, HostFrame(policy), client, 0, YES, @""));
+    session[@"session_id"] = @"bound-session";
+    NSDictionary *bound = HostFrame(status);
+    MD_CHECK([MDKickCommand(bound, bound[@"session"])[@"session_id"] isEqual:@"bound-session"]);
+    session[@"session_id"] = @1;
+    MD_CHECK(!HostFrame(status));
+    status[@"session"] = NSNull.null;
     status[@"generation"]=@"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
     MD_CHECK(!MDMergeHostSnapshot(snapshot,HostFrame(status)));
 }

@@ -46,8 +46,9 @@ NSDictionary *MDParseHostFrame(NSData *data) {
         if (!Request(request) || [ids containsObject:request[@"request_id"]]) return nil;
         [ids addObject:request[@"request_id"]];
     }
+    /* The host publishes a reserved slot before it has a bound session ID. */
     id s = j[@"session"];
-    if (s != NSNull.null && !(Request(s) && Bool(s[@"revoked"]) && Str(s[@"session_id"], 63) && [s[@"session_id"] length])) return nil;
+    if (s != NSNull.null && !(Request(s) && Bool(s[@"revoked"]) && Str(s[@"session_id"], 63))) return nil;
     if (j[@"clients"] || j[@"policy_version"] || j[@"policy_available"]) {
         if (![j[@"clients"] isKindOfClass:NSArray.class] || !Uint(j[@"policy_version"], 9007199254740991.0) || !Bool(j[@"policy_available"])) return nil;
         [ids removeAllObjects];
@@ -195,7 +196,7 @@ NSDictionary *MDPolicyWithFeatures(NSDictionary *s, NSDictionary *p, NSDictionar
     if (denied ? (remove || !(caps || features)) : (![p[@"clients"] containsObject:c] ||
         (!remove && ([c[@"review_required"] boolValue] || !MDPolicyCaps(c[@"caps"], &old))))) return nil;
     NSDictionary *session = Dict(s[@"session"]) ? s[@"session"] : nil;
-    if (sessionID && (!remove || ![session[@"session_id"] isEqual:sessionID] || ![session[@"peer"] isEqual:c[@"peer"]])) return nil;
+    if (sessionID && (!sessionID.length || !remove || ![session[@"session_id"] isEqual:sessionID] || ![session[@"peer"] isEqual:c[@"peer"]])) return nil;
     NSMutableDictionary *j = Mutation(s, remove ? @"access.remove" : @"access.set");
     j[@"peer"] = c[@"peer"]; j[@"policy_version"] = p[@"policy_version"];
     if (MDRecognizesFeatures(s)) j[@"features_v1"] = FeatureVocabulary();
@@ -226,7 +227,8 @@ NSDictionary *MDPrivatePresenceCommand(NSDictionary *s, BOOL enabled) {
     return j;
 }
 NSDictionary *MDKickCommand(NSDictionary *s, NSDictionary *session) {
-    if (!Dict(session) || ![s[@"session"] isEqual:session] || [session[@"revoked"] boolValue]) return nil;
+    if (!Dict(session) || ![s[@"session"] isEqual:session] || [session[@"revoked"] boolValue] ||
+        ![session[@"session_id"] length]) return nil;
     NSMutableDictionary *j = Mutation(s, @"session.kick"); j[@"session_id"] = session[@"session_id"]; return j;
 }
 
@@ -302,7 +304,8 @@ NSDictionary *MDMergeHostSnapshot(NSDictionary *snapshot, NSDictionary *j) {
     BOOL _closed, _busy;
     atomic_uint_fast64_t _requestedEpoch;
     uint64_t _activeEpoch;
-    NSString *_path, *_status;
+    NSString *_path, *_status, *_reconnectGeneration;
+    BOOL _reconnectUsed;
     NSDictionary *_snapshot, *_policy, *_permissions;
     NSMutableData *_line;
 }
@@ -346,7 +349,12 @@ NSDictionary *MDMergeHostSnapshot(NSDictionary *snapshot, NSDictionary *j) {
     _policy = p[@"clients"] && [p[@"ok"] boolValue] ? p : nil;
 }
 - (BOOL)accept:(NSDictionary *)j {
-    if (![j[@"ok"] boolValue]) { [self fail:@"Invalid or refused subscription snapshot."]; return NO; }
+    if (!j) { [self fail:@"The host sent an invalid management snapshot."]; return NO; }
+    if (![j[@"ok"] boolValue]) { [self fail:@"The host refused the management subscription."]; return NO; }
+    if (_reconnectGeneration && ![j[@"generation"] isEqual:_reconnectGeneration]) {
+        [self fail:@"Host generation changed. Reconnect to review the new host."]; return NO;
+    }
+    _reconnectGeneration = nil;
     BOOL first = !_snapshot;
     if (!first && ![j[@"generation"] isEqual:_snapshot[@"generation"]]) {
         [self fail:@"Host generation changed. Reconnect to review the new host."]; return NO;
@@ -374,7 +382,22 @@ NSDictionary *MDMergeHostSnapshot(NSDictionary *snapshot, NSDictionary *j) {
         char buffer[1024]; ssize_t n = recv(_fd, buffer, sizeof(buffer), MSG_DONTWAIT);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-        if (n <= 0) { [self fail:@"Host disconnected — no approval authority is available."]; return; }
+        if (n <= 0) {
+            if (_snapshot && !_reconnectUsed && _activeEpoch == atomic_load(&_requestedEpoch)) {
+                /* One fresh subscription, never a replay of a command. */
+                _reconnectGeneration = _snapshot[@"generation"];
+                _reconnectUsed = YES;
+                [self stop];
+                _busy = YES;
+                _status = @"Host connection closed. Reconnecting to the same host…";
+                [self emit];
+                [self startSubscription];
+            } else {
+                [self fail:n == 0 ? @"The host closed the management connection." :
+                    @"Could not read the host management connection."];
+            }
+            return;
+        }
         for (ssize_t i = 0; i < n; ++i) {
             char c = buffer[i];
             if (!c || (c != '\n' && _line.length >= MD_MANAGEMENT_REPLY_MAX)) { [self fail:@"Invalid or oversized host management frame."]; return; }
@@ -386,42 +409,46 @@ NSDictionary *MDMergeHostSnapshot(NSDictionary *snapshot, NSDictionary *j) {
     }
     if (changed) [self emit];
 }
+- (void)startSubscription {
+    int fd = _path.isAbsolutePath ? md_management_connect(_path.fileSystemRepresentation) : -1;
+    if (fd < 0) { [self fail:@"Host unreachable or socket not trusted. Agent process state is unknown."]; return; }
+    _fd = fd;
+    static const char request[] = "{\"v\":1,\"method\":\"management.subscribe\"}\n";
+    int noPipe = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noPipe, sizeof(noPipe))) {
+        [self fail:@"Could not prepare the verified host socket."]; return;
+    }
+    uint64_t deadline = md_now_ms() + 5000;
+    size_t sent = 0;
+    while (sent < sizeof(request)-1) {
+        ssize_t n = send(fd, request + sent, sizeof(request)-1-sent, MSG_DONTWAIT);
+        if (n > 0) { sent += (size_t)n; continue; }
+        uint64_t now = md_now_ms();
+        struct pollfd p = {.fd=fd,.events=POLLOUT};
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) &&
+            now < deadline && poll(&p, 1, (int)(deadline-now)) > 0) continue;
+        [self fail:@"Could not subscribe to the host."]; return;
+    }
+    _source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, _queue);
+    if (!_source) { [self fail:@"Could not watch the verified host socket."]; return; }
+    dispatch_group_t drain = _drain;
+    dispatch_group_enter(drain);
+    dispatch_source_set_cancel_handler(_source, ^{ close(fd); dispatch_group_leave(drain); });
+    dispatch_source_set_event_handler(_source, ^{ @autoreleasepool { if (_fd == fd) [self readReady]; } });
+    dispatch_activate(_source);
+    _initial = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
+    dispatch_source_set_timer(_initial, dispatch_time(DISPATCH_TIME_NOW, 5000000000LL), DISPATCH_TIME_FOREVER, 0);
+    dispatch_source_set_event_handler(_initial, ^{ if (!_snapshot) [self fail:@"The host did not supply an initial subscription snapshot."]; });
+    dispatch_activate(_initial);
+}
 - (void)connect:(NSString *)path {
     uint64_t epoch=atomic_fetch_add(&_requestedEpoch,1)+1;
     dispatch_async(_queue, ^{ @autoreleasepool {
         if (self->_closed || epoch != atomic_load(&self->_requestedEpoch)) return;
         [self stop]; self->_path = path; self->_activeEpoch=epoch;
         self->_status = @"Connecting to the local host…"; [self emit];
-        int fd = path.isAbsolutePath ? md_management_connect(path.fileSystemRepresentation) : -1;
-        if (fd < 0) { [self fail:@"Host unreachable or socket not trusted. Agent process state is unknown."]; return; }
-        self->_fd = fd;
-        static const char request[] = "{\"v\":1,\"method\":\"management.subscribe\"}\n";
-        int noPipe = 1;
-        if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noPipe, sizeof(noPipe))) {
-            [self fail:@"Could not prepare the verified host socket."]; return;
-        }
-        uint64_t deadline = md_now_ms() + 5000;
-        size_t sent = 0;
-        while (sent < sizeof(request)-1) {
-            ssize_t n = send(fd, request + sent, sizeof(request)-1-sent, MSG_DONTWAIT);
-            if (n > 0) { sent += (size_t)n; continue; }
-            uint64_t now = md_now_ms();
-            struct pollfd p = {.fd=fd,.events=POLLOUT};
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) &&
-                now < deadline && poll(&p, 1, (int)(deadline-now)) > 0) continue;
-            [self fail:@"Could not subscribe to the host."]; return;
-        }
-        self->_source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, self->_queue);
-        if (!self->_source) { [self fail:@"Could not watch the verified host socket."]; return; }
-        dispatch_group_t drain = self->_drain;
-        dispatch_group_enter(drain);
-        dispatch_source_set_cancel_handler(self->_source, ^{ close(fd); dispatch_group_leave(drain); });
-        dispatch_source_set_event_handler(self->_source, ^{ @autoreleasepool { if (self->_fd == fd) [self readReady]; } });
-        dispatch_activate(self->_source);
-        self->_initial = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self->_queue);
-        dispatch_source_set_timer(self->_initial, dispatch_time(DISPATCH_TIME_NOW, 5000000000LL), DISPATCH_TIME_FOREVER, 0);
-        dispatch_source_set_event_handler(self->_initial, ^{ if (!self->_snapshot) [self fail:@"The host did not supply an initial subscription snapshot."]; });
-        dispatch_activate(self->_initial);
+        self->_reconnectGeneration = nil; self->_reconnectUsed = NO;
+        [self startSubscription];
     } });
 }
 - (void)command:(NSDictionary *)command { [self command:command policyVersion:nil]; }

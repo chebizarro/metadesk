@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import socket
 import socketserver
 import subprocess
 import sys
@@ -48,7 +49,7 @@ class Handler(socketserver.StreamRequestHandler):
             method = req['method']
             if method == 'management.subscribe':
                 with host.lock:
-                    assert not host.methods
+                    assert not host.methods or host.methods.count(method) == 1
                     host.methods.append(method)
                     wire = json.dumps(host.snapshot).encode() + b'\n'
                     self.wfile.write(wire[:19])
@@ -69,6 +70,9 @@ class Handler(socketserver.StreamRequestHandler):
                     if host.snapshot['revision'] == 1:
                         host.snapshot['revision'] = 3  # A coalesced revision gap.
                         host.subscription.frame(host.snapshot)
+                    elif host.snapshot['revision'] == 3 and not host.dropped:
+                        host.dropped = True
+                        host.subscription.connection.shutdown(socket.SHUT_WR)
                     elif host.snapshot['revision'] == 8:
                         host.subscription.frame(dict(host.snapshot, generation='00' * 16))
                 else:
@@ -133,6 +137,7 @@ with tempfile.TemporaryDirectory(prefix='md-local-', dir='/private/tmp') as root
             host.methods, host.errors = [], []
             host.lock = threading.Lock()
             host.closed = threading.Event()
+            host.dropped = False
             host.snapshot = dict(features_v1=FEATURES, supported_features=63,
                                  feature_status=[dict(feature=name, armed=True, state='ready', operations=[])
                                                  for name in FEATURES],
@@ -147,6 +152,7 @@ with tempfile.TemporaryDirectory(prefix='md-local-', dir='/private/tmp') as root
                 assert host.closed.wait(3)
                 assert not host.errors, host.errors
                 assert host.methods.count('management.snapshot') == 1
+                assert host.methods.count('management.subscribe') == 2
                 assert [m for m in host.methods if m in ('requests.decide', 'session.kick', 'access.set', 'access.remove')] == [
                     'requests.decide', 'requests.decide', 'session.kick', 'access.set', 'access.set', 'access.remove']
             finally:
