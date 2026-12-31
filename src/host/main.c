@@ -120,7 +120,7 @@ typedef struct {
     bool close_queue_full;
     HostSendPacket feature_slots[MD_FEATURE_QUEUE_SLOTS];
     HostSendQueue control, video, feature;
-    MdFeatureFileBucket files; /* both directions, client_mu */
+    MdFeatureFileBucket files; /* upload credit, client_mu */
     MdStream *stream; /* writer may own a terminal-only stream, not published to producers */
     pthread_cond_t ready;
     pthread_t thread;
@@ -531,7 +531,8 @@ static void *host_write_packets(void *arg) {
             if (update.grants.features & MD_FEATURE_SHELL)
                 host_pty_stream_pump(host_ctx_pty(ctx), ctx->control_epoch, &ctx->feature_ops, host_pty_send, ctx);
 #endif
-            if (!md_feature_queue_take(&w->feature, video_ready, &w->files, now_ns, &pkt, &ready_ns)) {
+            if (!md_feature_queue_take_scavenger(&w->feature, video_ready,
+                    md_stream_file_room, client, now_ns, &pkt, &ready_ns)) {
                 if (video_ready) {
                     if (video_offset) pkt = pending_video;
                     else {
