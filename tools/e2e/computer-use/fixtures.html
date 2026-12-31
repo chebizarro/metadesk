@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Metadesk desktop eval</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; overflow: hidden; background: #172336; color: #fff;
+         font: 24px system-ui, sans-serif; }
+  h1 { text-align: center; font-size: min(4vh, 36px); }
+  button, input, .card { font: inherit; text-align: center; border: 3px solid #a3cded;
+                         border-radius: 12px; background: #eef7ff; color: #111c2b; padding: 12px; }
+  button { cursor: pointer; }
+  .position { position: absolute; transform: translate(-50%, -50%); }
+  .status { position: absolute; top: 83%; width: 100%; text-align: center; }
+  .catalog { position: absolute; inset: 20% 18%; overflow: auto; background: #314561;
+             border: 3px solid #a3cded; border-radius: 12px; }
+  .page { height: 100%; display: grid; place-items: center; }
+  .drop { min-width: 25vw; min-height: 26vh; display: grid; place-items: center; }
+  .marker { position: fixed; top: 0; width: 6vw; height: 6vh; pointer-events: none; z-index: 10; }
+  [draggable=true] { cursor: grab; }
+</style>
+<main>
+  <h1 id="title"></h1>
+  <div id="scene"></div>
+  <p id="status" class="status" role="status"></p>
+</main>
+<script>
+"use strict";
+const [, nonce, task] = location.pathname.split("/");
+for (const [index, edge] of ["left", "right"].entries()) {
+  const marker = document.createElement("div");
+  marker.className = "marker";
+  marker.style[edge] = 0;
+  marker.style.backgroundColor = "#" + nonce.slice(index * 6, index * 6 + 6);
+  document.body.append(marker);
+}
+const scene = document.querySelector("#scene");
+const status = document.querySelector("#status");
+const title = document.querySelector("#title");
+let pending = Promise.resolve();
+const report = (event, value = {}) => {
+  const sent = pending.then(() => fetch("event", {
+  method: "POST", headers: {"Content-Type": "application/json"},
+  body: JSON.stringify({event, ...value}),
+  })).then(r => {
+    if (!r.ok) throw new Error("Fixture event refused");
+  });
+  pending = sent.catch(() => {});
+  return sent;
+};
+function focusState() {
+  report("focus", {target: document.hasFocus() ? (document.activeElement.dataset.field || "fixture") : "away"});
+}
+window.addEventListener("focus", focusState);
+window.addEventListener("blur", () => report("focus", {target: "away"}));
+document.addEventListener("focusin", focusState);
+function position(el, x, y) {
+  el.classList.add("position");
+  el.style.left = x + "%";
+  el.style.top = y + "%";
+  scene.append(el);
+  return el;
+}
+function button(text, x, y, onClick) {
+  const el = document.createElement("button");
+  el.textContent = text;
+  if (onClick) el.onclick = onClick;
+  return position(el, x, y);
+}
+function field(label, x, y) {
+  const el = document.createElement("input");
+  el.type = "text";
+  el.placeholder = label;
+  el.dataset.field = label.toLowerCase();
+  el.setAttribute("aria-label", label);
+  el.autocomplete = "off";
+  return position(el, x, y);
+}
+switch (task) {
+  case "open-app":
+    title.textContent = "Fixture desktop";
+    button("Open Notes", 50, 50, () => {
+      scene.replaceChildren();
+      title.textContent = "Notes";
+      const el = document.createElement("textarea");
+      el.setAttribute("aria-label", "Note editor");
+      el.value = "Welcome to the Notes app";
+      position(el, 50, 50).focus();
+      report("notes-opened");
+    });
+    break;
+  case "fill-form": {
+    title.textContent = "Intake";
+    const name = field("Name", 50, 30);
+    const ref = field("Reference", 50, 48);
+    button("Submit", 50, 67, () => {
+      report("form-submitted", {name: name.value, reference: ref.value}).then(() => {
+        status.textContent = "Intake accepted";
+      }).catch(() => { status.textContent = "Check intake values"; });
+    });
+    break;
+  }
+  case "drag-file": {
+    title.textContent = "Fixture file manager";
+    const file = button("Inbox: note.txt", 24, 50);
+    file.draggable = true;
+    file.ondragstart = e => {
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", "note.txt");
+    };
+    const folder = document.createElement("div");
+    folder.className = "card drop";
+    folder.textContent = "Archive";
+    folder.setAttribute("aria-label", "Archive folder");
+    folder.ondragover = e => {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+    };
+    folder.ondrop = e => {
+      e.preventDefault();
+      report("file-archived", {file: e.dataTransfer.getData("text/plain")}).then(() => {
+        folder.textContent = "Archive: note.txt";
+        file.remove();
+      });
+    };
+    position(folder, 76, 50);
+    break;
+  }
+  case "navigate-menu":
+    title.textContent = "Display preferences";
+    button("Actions", 25, 28, () => {
+      const view = button("View", 43, 41.5, () => {
+        button("Compact", 62, 55, () => {
+          status.textContent = "Current layout: Compact";
+          report("compact-selected");
+        });
+        report("view-opened");
+      });
+      view.focus();
+      report("actions-opened");
+    });
+    break;
+  case "scroll-and-click": {
+    title.textContent = "Catalog";
+    const catalog = document.createElement("div");
+    catalog.className = "catalog";
+    catalog.tabIndex = 0;
+    catalog.setAttribute("aria-label", "Scrollable catalog");
+    const first = document.createElement("div");
+    first.className = "page";
+    first.textContent = "Page one · use the wheel to see more";
+    const second = document.createElement("div");
+    second.className = "page";
+    const item = document.createElement("button");
+    item.textContent = "Activate hidden item";
+    item.onclick = () => {
+      status.textContent = "Item activated";
+      report("item-activated");
+    };
+    second.append(item);
+    catalog.append(first, second);
+    scene.append(catalog);
+    // A discrete two-page catalog makes the result independent of device
+    // scroll acceleration while still requiring an actual wheel event.
+    catalog.addEventListener("wheel", e => {
+      e.preventDefault();
+      if (e.deltaY > 0) catalog.scrollTop = catalog.clientHeight;
+    }, {passive: false});
+    catalog.addEventListener("scroll", () => {
+      if (catalog.scrollTop >= catalog.clientHeight - 1) report("item-visible");
+    }, {once: true});
+    break;
+  }
+  default: throw new Error("Unknown fixture task");
+}
+requestAnimationFrame(() => requestAnimationFrame(() => report("ready", {
+  width: innerWidth, height: innerHeight, scale: devicePixelRatio,
+}).then(focusState)));
+</script>
+</html>

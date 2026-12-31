@@ -1740,6 +1740,14 @@ if computer_adapter_node.found()
   computer_adapter_args += ['--node', computer_adapter_node.full_path()]
 endif
 test('Computer adapter contracts', find_program('python3'), args : computer_adapter_args)
+computer_desktop_eval = files('tools/e2e/computer-use/eval.py')
+test('Computer use desktop eval self-test', find_program('python3'),
+  args : computer_desktop_eval + ['--self-test'])
+if get_option('computer_use_eval')
+  test('Computer use desktop eval', find_program('python3'),
+    args : computer_desktop_eval + ['--host', metadesk_host],
+    timeout : 600, is_parallel : false)
+endif
 test('MCP accessibility queries', test_mcp, args : ['--a11y-queries'])
 test_mcp_context = executable('test_mcp_context',
   files('tests/test_mcp_context.c'),

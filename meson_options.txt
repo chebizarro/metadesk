@@ -52,3 +52,6 @@ option('shell', type : 'feature', value : 'auto',
 
 option('linux_package_rpath', type : 'boolean', value : false,
        description : 'Native Linux packages: executable-relative private lib/metadesk lookup')
+
+option('computer_use_eval', type : 'boolean', value : false,
+       description : 'Enable opt-in Metadesk computer-use desktop replay on an isolated desktop')
