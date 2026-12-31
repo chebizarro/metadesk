@@ -246,8 +246,8 @@ static void rotation_unit_tests() {
         CHECK(st.out[0].image_w == 1920 && st.out[0].image_h == 1080);
         CHECK(ctx.width == (portrait ? 1080u : 1920u) && ctx.height == (portrait ? 1920u : 1080u));
         CHECK(st.width == ctx.width && st.height == ctx.height);
-        CHECK(r == DXGI_MODE_ROTATION_IDENTITY ? !st.canvas_mode
-              : st.canvas_mode && st.canvas_cap >= 1920u * 1080 * 4);
+        CHECK(st.canvas_mode == (r != DXGI_MODE_ROTATION_IDENTITY));
+        CHECK(st.canvas_cap >= 1920u * 1080 * 4);
     }
     free(st.canvas);
     puts("PASS rotation: all four rotations match Microsoft's sample mapping (tiles, padding, "
@@ -335,7 +335,18 @@ static void all_outputs_unit_tests() {
         p.y = 0;
         CHECK(pointer_composite(&p, st.canvas, 11 * 4, st.scale) && p.under_rect.w == 2);
         CHECK(memcmp(st.canvas, expect.data(), expect.size() * 4) != 0);
-        output_blit(&st, st.out[0], first.data(), iw[0] * 4 + 8);
+        const RECT patch = { 1, 1, 3, 2 };
+        Damage damage = {};
+        CHECK(!damage.add({ -1, 0, 1, 1 }, 4, 3));
+        CHECK(!damage.add({ 0, 0, 5, 1 }, 4, 3));
+        CHECK(damage.add(patch, 4, 3));
+        CHECK(!damage.add({ 0, 0, 4, 3 }, 4, 3));
+        CHECK(damage.count == 1);
+        const uint32_t pitch = iw[0] * 4 + 8;
+        memset(first.data(), 0x5A, first.size()); /* Only the patch is valid staging data. */
+        for (LONG x = patch.left; x < patch.right; x++)
+            expect[(st.out[0].dst_y + patch.top) * 11 + st.out[0].dst_x + x] = 0x5A5A5A5Au;
+        output_blit(&st, st.out[0], first.data(), pitch, &damage.rects[0]);
         CHECK(p.under_rect.w == 0 && memcmp(st.canvas, expect.data(), expect.size() * 4) == 0);
         free(p.under);
         p.shape = nullptr;

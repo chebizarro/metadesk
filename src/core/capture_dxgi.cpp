@@ -13,13 +13,11 @@
  *   2. D3D11CreateDevice on each output's adapter (DuplicateOutput needs it)
  *   3. DuplicateOutput → IDXGIOutputDuplication per output
  *   4. AcquireNextFrame → ID3D11Texture2D (GPU), pointer position and shape
- *   5. CopyResource to staging texture (with a size cap, first scaled on
- *      the GPU: see below) → Map for CPU access → ReleaseFrame;
- *      in canvas mode ("all" or a rotated output) the mapped copy is
- *      copied, rotated as needed, into the CPU frame and unmapped
+ *   5. Copy changed regions to staging → Map → patch the persistent CPU
+ *      canvas → Unmap → ReleaseFrame. A single unrotated output with
+ *      dense damage (or GPU scaling) is delivered directly from staging.
  *   6. With config.show_cursor, composite the pointer into the frame
- *   7. Deliver the frame (zero-copy: the mapped staging texture) until
- *      release_frame
+ *   7. Deliver the frame until release_frame
  *
  * HAL contract (capture.h): get_frame waits at most timeout_ms and returns
  * 0, MD_CAPTURE_IDLE (no damage) or MD_CAPTURE_ERROR (stopped, or
@@ -95,8 +93,8 @@
  * are all in desktop orientation and input maps onto them linearly. The
  * pointer needs no transform: DXGI reports its position in desktop
  * coordinates and its shape upright (the sample draws it unrotated at that
- * position). Unrotated outputs keep the zero-copy path (the frame is the
- * mapped staging texture). A desktop image whose size does not match the
+ * position). Unrotated, unscaled outputs can patch the CPU canvas using DXGI
+ * damage metadata. A desktop image whose size does not match the
  * mode is handled like a mode change: duplication is lost and restart
  * re-reads the mode.
  *
@@ -123,8 +121,8 @@
  * (premultiplied alpha averages linearly), monochrome and masked-colour
  * shapes are point sampled since their AND/XOR operations cannot be
  * averaged. A cap the frame already fits changes nothing (no scaler), and an
- * unrotated single output stays zero-copy either way: the frame is the
- * mapped staging texture, scaled or not. The shaders are compiled at init
+ * unrotated single output with a size cap can use mapped staging directly
+ * when scaled. The shaders are compiled at init
  * by d3dcompiler_47.dll (in System32 since Windows 8.1) and need feature
  * level 10_0. ctx->output_rect stays the physical rectangle, so input maps
  * onto the smaller frame unchanged (md_input_map_to_output scales).
@@ -225,6 +223,7 @@ struct OutputDup {
     uint32_t                 dst_y;
     Scaler                   scaler;      /* used while copy and image sizes differ */
 
+    bool                     overlap;     /* canvas region overlaps another output */
     bool                     mapped;      /* staging is mapped */
     bool                     delivered;   /* its image reached the frame since (re)duplicating */
 };
@@ -237,9 +236,8 @@ struct DxgiState {
     uint32_t                 width;       /* delivered frame size (scale.to_w/h) */
     uint32_t                 height;
     FrameScale               scale;
-    /* Canvas mode ("all", or a rotated output): the frame is a CPU buffer
-     * each output's image is copied into. Otherwise it is out[0]'s mapped
-     * staging texture (zero-copy), at map_data/map_pitch. */
+    /* The CPU canvas retains unchanged pixels between sparse updates.
+     * A single unrotated output can also use mapped staging directly. */
     bool                     canvas_mode;
     uint8_t                 *canvas;
     size_t                   canvas_cap;
@@ -819,8 +817,22 @@ static HRESULT frame_layout(MdCaptureCtx *ctx, DxgiState *st) {
     st->pointer.under_rect.w = 0;
     st->pointer.drawn_valid = false;
     st->canvas_mode = st->all || st->out[0].turns != 0;
+    for (UINT i = 0; i < st->count; i++) {
+        OutputDup &o = st->out[i];
+        o.overlap = false;
+        uint32_t w, h;
+        rotated_size(o.turns, o.copy_w, o.copy_h, &w, &h);
+        for (UINT j = 0; j < st->count; j++) {
+            if (i == j) continue;
+            const OutputDup &p = st->out[j];
+            uint32_t pw, ph;
+            rotated_size(p.turns, p.copy_w, p.copy_h, &pw, &ph);
+            if (o.dst_x < p.dst_x + pw && p.dst_x < o.dst_x + w &&
+                o.dst_y < p.dst_y + ph && p.dst_y < o.dst_y + h) o.overlap = true;
+        }
+    }
     st->pending = false;
-    if (st->canvas_mode) {
+    if (st->canvas_mode || !output_scaled(st->out[0])) {
         if (st->height && st->width > SIZE_MAX / 4 / st->height) return E_OUTOFMEMORY;
         const size_t pixels = (size_t)st->width * st->height;
         if (pixels * 4 > st->canvas_cap) {
@@ -846,11 +858,62 @@ static HRESULT frame_layout(MdCaptureCtx *ctx, DxgiState *st) {
 /* Copy output o's mapped (scaled) desktop image into its frame region (canvas mode),
  * first taking the pointer off the frame: the copy replaces the pixels its
  * save-under describes. */
-static void output_blit(DxgiState *st, const OutputDup &o, const uint8_t *image, uint32_t pitch) {
+static void output_blit(DxgiState *st, const OutputDup &o, const uint8_t *image, uint32_t pitch,
+                        const RECT *rect = nullptr) {
     const uint32_t stride = st->width * 4;
     if (st->pointer.under_rect.w) pointer_restore_under(&st->pointer, st->canvas, stride);
-    rotate_image(image, pitch, o.copy_w, o.copy_h, o.turns,
-                 st->canvas + (size_t)o.dst_y * stride + (size_t)o.dst_x * 4, stride);
+    uint8_t *dst = st->canvas + (size_t)o.dst_y * stride + (size_t)o.dst_x * 4;
+    if (!rect) {
+        rotate_image(image, pitch, o.copy_w, o.copy_h, o.turns, dst, stride);
+        return;
+    }
+    const size_t x = (size_t)rect->left * 4;
+    const size_t bytes = (size_t)(rect->right - rect->left) * 4;
+    for (LONG y = rect->top; y < rect->bottom; y++)
+        memcpy(dst + (size_t)y * stride + x, image + (size_t)y * pitch + x, bytes);
+}
+
+/* Bound command count and fall back to a full copy for large updates. DXGI's
+ * acquired texture already contains the final pixels at move destinations,
+ * including any overlapping dirty rects; the old move sources are not read. */
+struct Damage {
+    RECT rects[32];
+    UINT count;
+    uint64_t area;
+
+    bool add(const RECT &r, UINT w, UINT h) {
+        if (count == ARRAYSIZE(rects) || r.left < 0 || r.top < 0 ||
+            r.right <= r.left || r.bottom <= r.top ||
+            (UINT)r.right > w || (UINT)r.bottom > h) return false;
+        area += (uint64_t)(r.right - r.left) * (r.bottom - r.top);
+        if (area >= (uint64_t)w * h / 2) return false;
+        rects[count++] = r;
+        return true;
+    }
+};
+
+static HRESULT frame_damage(const OutputDup &o, const DXGI_OUTDUPL_FRAME_INFO &info,
+                            Damage *damage) {
+    /* Keep full blits for rotation, filter footprints and overlapping
+     * canvas regions (which retain the previous last-writer behavior). */
+    if (!o.delivered || o.turns || o.overlap || output_scaled(o) || !info.TotalMetadataBufferSize)
+        return S_FALSE;
+    DXGI_OUTDUPL_MOVE_RECT moves[32];
+    RECT dirty[32];
+    UINT move_bytes = 0, dirty_bytes = 0;
+    HRESULT hr = o.duplication->GetFrameMoveRects(sizeof(moves), moves, &move_bytes);
+    if (hr == DXGI_ERROR_MORE_DATA) return S_FALSE;
+    if (FAILED(hr)) return hr;
+    hr = o.duplication->GetFrameDirtyRects(sizeof(dirty), dirty, &dirty_bytes);
+    if (hr == DXGI_ERROR_MORE_DATA) return S_FALSE;
+    if (FAILED(hr)) return hr;
+    if (move_bytes > sizeof(moves) || move_bytes % sizeof(moves[0]) ||
+        dirty_bytes > sizeof(dirty) || dirty_bytes % sizeof(dirty[0])) return S_FALSE;
+    for (UINT i = 0; i < move_bytes / sizeof(moves[0]); i++)
+        if (!damage->add(moves[i].DestinationRect, o.image_w, o.image_h)) return S_FALSE;
+    for (UINT i = 0; i < dirty_bytes / sizeof(dirty[0]); i++)
+        if (!damage->add(dirty[i], o.image_w, o.image_h)) return S_FALSE;
+    return damage->count ? S_OK : S_FALSE;
 }
 
 /* ── GPU downscale (md-jie5) ─────────────────────────────────── */
@@ -1295,6 +1358,8 @@ static int take_update(MdCaptureCtx *ctx, DxgiState *st, UINT i, UINT wait, Swee
     /* A pointer-only update reuses the previous copy in the staging texture
      * (zero-copy) or the frame (canvas mode). */
     D3D11_TEXTURE2D_DESC image = {};
+    Damage damage = {};
+    bool partial = false;
     if (desktop) {
         ID3D11Texture2D *texture = nullptr;
         hr = resource
@@ -1307,7 +1372,24 @@ static int take_update(MdCaptureCtx *ctx, DxgiState *st, UINT i, UINT wait, Swee
                     hr = scaler_run(&o.scaler, o.device, o.context, texture);
                     if (SUCCEEDED(hr)) o.context->CopyResource(o.staging, o.scaler.target);
                 } else {
-                    o.context->CopyResource(o.staging, texture);
+                    hr = frame_damage(o, info, &damage);
+                    const bool sparse = hr == S_OK;
+                    partial = sparse && st->canvas_mode;
+                    /* When moving from mapped staging to the canvas, seed it
+                     * with this complete frame before accepting deltas. For
+                     * dense single-output updates, avoid the extra CPU copy. */
+                    st->canvas_mode = st->all || o.turns || sparse;
+                    if (partial) {
+                        for (UINT n = 0; n < damage.count; n++) {
+                            const RECT &r = damage.rects[n];
+                            const D3D11_BOX box = { (UINT)r.left, (UINT)r.top, 0,
+                                                    (UINT)r.right, (UINT)r.bottom, 1 };
+                            o.context->CopySubresourceRegion(o.staging, 0, box.left, box.top, 0,
+                                                             texture, 0, &box);
+                        }
+                    } else if (SUCCEEDED(hr)) {
+                        o.context->CopyResource(o.staging, texture);
+                    }
                 }
                 /* The copy replaced the pixels the save-under describes. */
                 if (SUCCEEDED(hr) && !st->canvas_mode) st->pointer.under_rect.w = 0;
@@ -1330,7 +1412,14 @@ static int take_update(MdCaptureCtx *ctx, DxgiState *st, UINT i, UINT wait, Swee
                             0, &mapped);
     if (SUCCEEDED(hr) && st->canvas_mode) {
         if (desktop) {
-            output_blit(st, o, (const uint8_t *)mapped.pData, (uint32_t)mapped.RowPitch);
+            const auto *pixels = static_cast<const uint8_t *>(mapped.pData);
+            // Map is subresource-wide; read only the pixels copied this update.
+            if (partial) {
+                for (UINT n = 0; n < damage.count; n++)
+                    output_blit(st, o, pixels, mapped.RowPitch, &damage.rects[n]);
+            } else {
+                output_blit(st, o, pixels, mapped.RowPitch);
+            }
             o.context->Unmap(o.staging, 0);
             o.delivered = true;
             st->pending = true; /* delivered by this call or, if it fails, the next */
@@ -1342,12 +1431,16 @@ static int take_update(MdCaptureCtx *ctx, DxgiState *st, UINT i, UINT wait, Swee
     }
     /* Map waited for the copy, so the desktop image can go back to DWM now
      * rather than being held while the caller encodes. */
-    o.duplication->ReleaseFrame();
+    const HRESULT released = o.duplication->ReleaseFrame();
+    if (FAILED(released) && (SUCCEEDED(hr) || released == DXGI_ERROR_ACCESS_LOST)) {
+        output_unmap(&o);
+        hr = released;
+    }
     if (FAILED(hr)) {
         /* The copy may be stale: the next update copies the desktop. */
         o.delivered = false;
-        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
-            return frame_failed(ctx, st, hr);
+        if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_DEVICE_REMOVED ||
+            hr == DXGI_ERROR_DEVICE_RESET) return frame_failed(ctx, st, hr);
         MD_LOG_I("staging copy failed: 0x%08lx", hr);
         return MD_CAPTURE_ERROR;
     }
