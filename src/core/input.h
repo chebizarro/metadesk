@@ -84,6 +84,10 @@ typedef struct MdInputBackend {
     bool  (*is_ready)(const MdInputCtx *ctx);
     /* Optional one-shot repeat; NULL leaves repeat to the OS/compositor. */
     int   (*key_repeat)(MdInputCtx *ctx, uint32_t keysym);
+    /* Optional live position in the capture rect's global desktop space. */
+    bool  (*cursor_position)(MdInputCtx *ctx, double *x, double *y);
+    /* Optional reset of backend-generated click counts for an explicit series. */
+    void  (*begin_click_series)(MdInputCtx *ctx, int button);
 } MdInputBackend;
 
 /* ── Input context ───────────────────────────────────────────── */

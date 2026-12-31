@@ -662,8 +662,7 @@ static MdMcpOutcome computer_call(const MdMcpCaller *caller, const cJSON *json, 
     MdMcpToolCtx *ctx = data;
     MdComputerArgs args;
     if (!md_mcp_computer_parse(json, &args)) return (MdMcpOutcome){.code = MD_MCP_INVALID_ARGS};
-    if (args.resource_link || args.target_id || args.action == MD_COMPUTER_OBSERVE ||
-        args.action == MD_COMPUTER_CURSOR_POSITION)
+    if (args.resource_link || args.target_id || args.action == MD_COMPUTER_OBSERVE)
         return (MdMcpOutcome){.code = MD_MCP_UNAVAILABLE};
     return ctx->host_providers->computer(ctx->host_provider_context, caller, &args);
 }

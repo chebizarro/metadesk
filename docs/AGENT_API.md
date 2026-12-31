@@ -344,9 +344,12 @@ integer `[x,y]` pixels in the delivered image, with `[0,0]` at top left;
 accepts a half-open `region:[x1,y1,x2,y2]` in full-image pixels and keeps the
 original coordinate reference (`coordinate_reference:false` on the zoom).
 
-- `mouse_move`, `left_click`, `right_click`, `middle_click`, `left_mouse_down`,
-  and `scroll` take `coordinate` plus `screenshot_id`. Clicks optionally take
-  up to four distinct `key_modifiers`. `left_click_drag` takes either
+- `mouse_move`, `left_click`, `right_click`, `middle_click`, `double_click`,
+  `triple_click`, `left_mouse_down`, and `scroll` take `coordinate` plus
+  `screenshot_id`. Clicks optionally take up to four distinct `key_modifiers`.
+  Double and triple clicks send two or three native left-button press/release
+  pairs at the same point, nominally 10 ms between presses; application
+  recognition is not verified. `left_click_drag` takes either
   `start_coordinate` plus `coordinate`, or a `path` of 2–64 points. Scroll
   accepts signed `dx` and `dy` detents (−120…120, not both zero), or
   `scroll_direction:"up"|"down"|"left"|"right"` plus `scroll_amount:1…120`.
@@ -363,9 +366,17 @@ original coordinate reference (`coordinate_reference:false` on the zoom).
   marked `fresh:false`; `fresh:true` means the image was captured after the
   action, not that the desktop completed it. `screenshot_after:false`
   returns only the text block.
-- `observe`, `target_id` destinations, `cursor_position`, `double_click`,
-  `triple_click`, and `image_delivery:"resource_link"` return `unavailable`
-  rather than falling back silently. `image_delivery` defaults to `inline`.
+- `cursor_position` takes no extra arguments and returns a text result with
+  `screenshot_id`, `coordinate:[x,y]`, `in_bounds:true`, and `source:"native"`
+  (macOS, Windows, or X11) or `source:"last_injected"` (for example on
+  Wayland). The fallback is the caller's last successful pointer injection
+  in the same capture geometry, not a live pointer reading. A native cursor
+  outside the image gives `coordinate:null` and `in_bounds:false`. Take a
+  screenshot first: without a current reference it returns `stale_geometry`;
+  with a reference but neither position source, it returns `unavailable`.
+- `observe`, `target_id` destinations, and `image_delivery:"resource_link"`
+  return `unavailable` rather than falling back silently. `image_delivery`
+  defaults to `inline`.
 
 An input result with `injection:"submitted"` has `effect:"unverified"`.
 `injection:"possibly_partial"` means some input may have reached the desktop
