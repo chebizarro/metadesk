@@ -1,9 +1,9 @@
 # Metadesk MCPB staging manifest
 
-This is the manifest template, not a redistributable bundle. The
-`--mcp-computer` argument in `manifest.json` is the **Item 2 opt-in
-placeholder**. Replace it with the shipped flag before packaging.
-The local profile also requires the Item 3 consent and stop controls.
+This is the manifest template, not a redistributable bundle. It launches the host over
+stdio with `--mcp --mcp-computer`. Opting in does not arm capture or grant
+input permission. The manifest does not assume the separate `--local` profile
+is present.
 
 Make one staging directory per supported OS/architecture. Copy the manifest
 into it and narrow `compatibility.platforms` to the staged OS. Place the
