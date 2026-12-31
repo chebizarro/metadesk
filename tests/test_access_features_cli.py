@@ -45,6 +45,7 @@ def main():
                k not in ('DBUS_SESSION_BUS_ADDRESS', 'DISPLAY', 'WAYLAND_DISPLAY')}
         env.update(HOME=str(home), XDG_CONFIG_HOME=str(home/'config'),
                    XDG_RUNTIME_DIR=str(runtime), XDG_SESSION_ID='md-lyku-fixture',
+                   MD_TEST_INSTANCE_LOCK_DIR=str(root),
                    XDG_STATE_HOME=str(home/'state'),
                    NOSTR_SIGNER_SOCK=str(root/'signer.sock'),
                    DBUS_SESSION_BUS_ADDRESS='unix:path='+str(root/'no-bus'))

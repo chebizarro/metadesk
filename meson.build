@@ -988,8 +988,8 @@ if host_files_sources.length() > 0
     c_args : ['-DHOST_FILES_TEST'], dependencies : [dep_metadesk, dep_crypto, dep_threads] + host_files_deps),
     timeout : 30, workdir : meson.current_build_dir())
 endif
-# Second capability-host refusal on every platform with an isolatable lock
-# directory. macOS uses the fixed per-user temp dir; test_cohost.py covers it.
+# This unit test isolates the production lock via its normal runtime settings.
+# On macOS, test_cohost.py covers contention using the fixture-only override.
 if host_os == 'windows' or host_os == 'linux'
   test('capability host instance lock', executable('test_instance_lock',
     files('tests/test_instance_lock.c', 'src/host/instance_lock.c'),
@@ -1135,6 +1135,9 @@ metadesk_host = executable('metadesk-host', host_sources,
 )
 
 if host_os == 'linux' or host_os == 'darwin'
+  test('shipped host excludes fixture lock override', accounts_python,
+    args : ['-c', 'import pathlib, sys; assert b"MD_TEST_INSTANCE_LOCK_DIR" not in pathlib.Path(sys.argv[1]).read_bytes()',
+            metadesk_host])
   test('account_cli', accounts_python,
     args : [files('tests/test_account_cli.py'), metadesk_host], timeout : 30)
 endif
@@ -1899,21 +1902,20 @@ if vterm_dep.found() and host_os != 'windows'
   host_binding_args += pty_posix_args + ['-DHAVE_HOST_PTY']
 endif
 test_host_binding = executable('test_host_binding', host_binding_sources,
-  c_args : host_binding_args + ['-DHOST_FILES_TEST'], dependencies : host_binding_deps)
+  c_args : host_binding_args + ['-DHOST_FILES_TEST', '-DMD_TEST_INSTANCE_LOCK'], dependencies : host_binding_deps)
 test('host_binding', test_host_binding, timeout : 30)
 if host_binding_av_route
   test('live audio and A/V playout over a shaped real route', test_host_binding,
     args : ['--audio-av-route'], timeout : 90)
 endif
-# These take the real per-session host instance lock on Windows: not parallel.
 test('clipboard files real stream loopback', test_host_binding, args : ['--clipboard-files'],
-  timeout : 30, is_parallel : host_os != 'windows')
+  timeout : 30)
 test('viewer file transfer real stream loopback', test_host_binding, args : ['--viewer-files'],
-  timeout : 30, is_parallel : host_os != 'windows')
+  timeout : 30)
 if host_os == 'windows'
   # POSIX runs the file adapters inside 'host_binding'.
   test('host file adapters (MCP stdio and stream)', test_host_binding, args : ['--file-adapters'],
-    timeout : 30, is_parallel : false)
+    timeout : 30)
 endif
 if host_os != 'windows'
   test_host_announcement = executable('test_host_announcement', 'tests/test_host_announcement.c',
@@ -2316,13 +2318,17 @@ if enable_nip5f and (host_os == 'linux' or host_os == 'darwin')
     args : [files('tests/test_cohost.py'), metadesk_host, test_host_binding, access_signer_fixture] + screenshot_test_args,
     timeout : 90)
   if host_os == 'darwin' and audio_found and dep_png.found()
+    # Native capture needs the real host sources, not the synthetic stream fixture.
+    native_cohost_fixture = executable('native_cohost_fixture', host_sources,
+      include_directories : host_includes, dependencies : host_deps,
+      c_args : host_c_args + ['-DMD_TEST_INSTANCE_LOCK'], install : false)
     test('native co-host screenshot then first audio recording', accounts_python,
-      args : [files('tests/live_cohost_audio.py'), metadesk_host, access_signer_fixture],
+      args : [files('tests/live_cohost_audio.py'), native_cohost_fixture, access_signer_fixture],
       timeout : 60, workdir : meson.current_build_dir(), suite : 'live', is_parallel : false)
   endif
   test('access feature grants live co-host', accounts_python,
     args : [files('tests/test_access_features_cli.py'), metadesk_host, test_host_binding, access_signer_fixture],
-    timeout : 90, is_parallel : false) # one capability-enabled host per desktop session
+    timeout : 90)
   test('managed host signals exits and IPC', accounts_python,
     args : [files('tests/test_managed_mode.py'), metadesk_host, access_signer_fixture, test_host_lifecycle],
     timeout : 60)
