@@ -269,6 +269,22 @@ static int cg_mouse_move(MdInputCtx *ctx, int x, int y) {
     return 0;
 }
 
+static bool cg_cursor_position(MdInputCtx *ctx, double *x, double *y) {
+    (void)ctx;
+    CGEventRef event = CGEventCreate(NULL);
+    if (!event) return false;
+    CGPoint point = CGEventGetLocation(event);
+    CFRelease(event);
+    *x = point.x;
+    *y = point.y;
+    return true;
+}
+
+static void cg_begin_click_series(MdInputCtx *ctx, int button) {
+    CGEventState *st = ctx->backend_data;
+    if (st && button >= 0 && button < 3) st->last_click[button] = 0;
+}
+
 static int cg_mouse_button(MdInputCtx *ctx, int button, int pressed) {
     CGEventState *st = ctx->backend_data;
     if (!st || button < 0 || button > 2) return -1;
@@ -397,6 +413,8 @@ static const MdInputBackend cgevent_backend = {
     .type_text    = cg_type_text,
     .destroy      = cg_destroy,
     .key_repeat   = cg_key_repeat,
+    .cursor_position = cg_cursor_position,
+    .begin_click_series = cg_begin_click_series,
 };
 
 const MdInputBackend *md_input_backend_create(void) {
