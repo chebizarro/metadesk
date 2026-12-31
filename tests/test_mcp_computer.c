@@ -21,7 +21,7 @@ typedef struct {
     pthread_cond_t cv;
     size_t n;
     Edge edges[80];
-    bool fail_down;
+    bool fail_down, fail_scroll;
     atomic_bool fail_up;
     bool native_cursor;
     unsigned click_series;
@@ -56,7 +56,11 @@ static int record(MdInput *input, char type, int a, int b)
 static int move(MdInput *i, int x, int y) { return record(i, 'm', x, y); }
 static int button(MdInput *i, int b, int down) { return record(i, 'b', b, down); }
 static int key(MdInput *i, uint32_t k, int down) { return record(i, 'k', (int)k, down); }
-static int wheel(MdInput *i, int x, int y) { return record(i, 's', x, y); }
+static int wheel(MdInput *i, int x, int y)
+{
+    record(i, 's', x, y);
+    return ((Recorder *)i->backend_data)->fail_scroll ? -1 : 0;
+}
 static void begin_click_series(MdInput *i, int button_id)
 {
     Recorder *r = i->backend_data;
@@ -383,6 +387,51 @@ static void test_click_series_and_cursor(void)
     picture(call(&f, other, shot), id);
     expect_code(call(&f, other, cursor), "unavailable");
     MD_CHECK(f.recorder.n == offset);
+    fini(&f);
+}
+
+static void test_modified_scroll(void)
+{
+    Fixture f;
+    init(&f);
+    char id[64], args[320];
+    picture(call(&f, stdio, "{\"action\":\"screenshot\",\"max_long_edge\":320}"), id);
+    const char *invalid[] = {"\"ctrl\",\"lctrl\"", "\"shift\",\"a\"",
+        "\"ctrl\",\"shift\",\"alt\",\"super\",\"rshift\""};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        snprintf(args, sizeof(args), "{\"action\":\"scroll\",\"screenshot_id\":\"%s\","
+            "\"coordinate\":[0,0],\"dx\":1,\"dy\":-2,\"key_modifiers\":[%s]}", id, invalid[i]);
+        expect_code(call(&f, stdio, args), "invalid_args");
+    }
+    MD_CHECK(f.recorder.n == 0);
+    snprintf(args, sizeof(args), "{\"action\":\"scroll\",\"screenshot_id\":\"%s\","
+        "\"coordinate\":[0,0],\"dx\":1,\"dy\":-2,\"screenshot_after\":false,"
+        "\"key_modifiers\":[\"ctrl\",\"rshift\",\"lalt\",\"rsuper\"]}", id);
+    cJSON *res = call(&f, stdio, args), *meta = context_fixture_meta(res);
+    MD_CHECK(context_meta_is(meta, "injection", "submitted"));
+    cJSON_Delete(meta);
+    cJSON_Delete(res);
+    const char *keys[] = {"ctrl", "rshift", "lalt", "rsuper"};
+    expect_edge(&f.recorder, 0, 'm', 2, 2);
+    expect_edge(&f.recorder, 5, 's', 1, -2);
+    for (size_t i = 0; i < 4; i++) {
+        int key_id = (int)md_input_keysym_from_name(keys[i]);
+        expect_edge(&f.recorder, 1 + i, 'k', key_id, 1);
+        expect_edge(&f.recorder, 9 - i, 'k', key_id, 0);
+    }
+    MD_CHECK(f.recorder.n == 10);
+
+    f.recorder.fail_scroll = true;
+    snprintf(args, sizeof(args), "{\"action\":\"scroll\",\"screenshot_id\":\"%s\","
+        "\"coordinate\":[0,0],\"scroll_direction\":\"left\",\"scroll_amount\":3,"
+        "\"screenshot_after\":false,\"key_modifiers\":[\"shift\"]}", id);
+    expect_code(call(&f, stdio, args), "io_error");
+    int shift = (int)md_input_keysym_from_name("shift");
+    expect_edge(&f.recorder, 10, 'm', 2, 2);
+    expect_edge(&f.recorder, 11, 'k', shift, 1);
+    expect_edge(&f.recorder, 12, 's', -3, 0);
+    expect_edge(&f.recorder, 13, 'k', shift, 0);
+    MD_CHECK(f.recorder.n == 14);
     fini(&f);
 }
 
@@ -916,5 +965,6 @@ int main(int argc, char **argv)
     test_hold_observation_failure_releases();
     test_computer();
     test_key_interrupt();
+    test_modified_scroll();
     return md_test_report();
 }

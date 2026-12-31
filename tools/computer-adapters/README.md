@@ -65,10 +65,12 @@ screenshot via MCP, parse it with `parse_result(..., expect_image=True)` or
   per call. Each chunk passes the host safety gate separately and may
   require its own approval. On failure, earlier chunks may have been typed;
   there is no rollback or replay.
+- Anthropic scroll forwards held modifiers from its `text` chord; OpenAI
+  scroll forwards its optional `keys` list. Both use `key_modifiers` (up to
+  four distinct modifiers). The host denies modified scroll in `--local`.
 - Unsupported semantics are errors: e.g. browser navigation or document
-  scrolling, missing coordinates for positioned actions, modified drags
-  and scrolls, and OpenAI back/forward mouse buttons. Anthropic modifier-held
-  scroll returns a specific error rather than dropping its modifiers.
+  scrolling, missing coordinates for positioned actions, modified drags,
+  and OpenAI back/forward mouse buttons.
   No substitute keyboard or pointer action is executed for those requests.
 - The result decoders read metadata JSON from `content[0]` and the optional
   inline PNG from `content[1]`. Only `coordinate_reference:true` images can

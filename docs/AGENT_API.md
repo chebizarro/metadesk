@@ -359,7 +359,8 @@ non-ASCII, quote and backslash bytes escaped) and the total byte count. Press
 approve that request. A left-button hold also permits dragging within the
 same process. Plain pointer movement and releasing an agent-held button do
 not require confirmation. Local input denies all chords and pointer modifiers,
-even for allowlisted apps. Only single letters, digits, Space, Enter, Backspace,
+even for allowlisted apps. Modifier-plus-scroll counts as a chord: macOS can
+consume it for system Accessibility Zoom instead of sending it to the app. Only single letters, digits, Space, Enter, Backspace,
 Delete and arrow keys are allowed through `key` and `hold_key`; use `type`
 for other text. Function/media keys and system shortcuts such as Spotlight,
 Force Quit, Lock Screen, and app switching cannot be approved. Missing app inspection, permission loss,
@@ -410,6 +411,9 @@ original coordinate reference (`coordinate_reference:false` on the zoom).
   destination, or a `path` of 2–64 points. Scroll
   accepts signed `dx` and `dy` detents (−120…120, not both zero), or
   `scroll_direction:"up"|"down"|"left"|"right"` plus `scroll_amount:1…120`.
+  Scroll also accepts up to four distinct `key_modifiers` outside `--local`.
+  The host moves to the destination first, then holds the modifiers during
+  wheel injection and releases them before any post-action capture.
 - `left_mouse_up` has no coordinate. `left_mouse_down` may omit both its
   destination and `screenshot_id` to press without moving the pointer, at the
   current or backend's last-injected position. The local profile checks the

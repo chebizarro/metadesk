@@ -289,6 +289,9 @@ static void approval_details_and_chunked_typing(void)
     }
     const MdComputerArgs modified = {.action = MD_COMPUTER_LEFT_CLICK, .modifier_count = 1, .modifiers = {"lsuper"}};
     MD_CHECK(begin(&f, &stdio_caller, &modified) == MD_MCP_DENIED && f.ticket == 0);
+    const MdComputerArgs zoom_scroll = {.action = MD_COMPUTER_SCROLL, .dy = 1,
+        .modifier_count = 1, .modifiers = {"lctrl"}};
+    MD_CHECK(begin(&f, &stdio_caller, &zoom_scroll) == MD_MCP_DENIED && f.ticket == 0);
 
     pthread_t worker;
     const MdComputerArgs safe = {.action = MD_COMPUTER_KEY, .keys = {"a"}, .key_count = 1, .repeat = 4};

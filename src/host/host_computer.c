@@ -593,6 +593,8 @@ static MdMcpCode inject(ComputerJob *job, const MdMcpLease *lease, const HostScr
             goto finish;
         }
     }
+    /* Scroll modifiers apply only to the wheel event, not the cursor move. */
+    if (a->action == MD_COMPUTER_SCROLL) POSITION(md_input_mouse_move(input, x[0], y[0]), 0);
     for (size_t i = 0; i < a->modifier_count; i++) EDGE(md_input_key_edge(input, a->modifiers[i], true));
     switch (a->action) {
     case MD_COMPUTER_MOUSE_MOVE: POSITION(md_input_mouse_move(input, x[0], y[0]), 0); break;
@@ -624,10 +626,7 @@ static MdMcpCode inject(ComputerJob *job, const MdMcpLease *lease, const HostScr
         else EDGE(md_input_button_down_current(input, MD_MOUSE_LEFT));
         break;
     case MD_COMPUTER_LEFT_MOUSE_UP: EDGE(md_input_button_up(input, MD_MOUSE_LEFT, false, 0, 0)); break;
-    case MD_COMPUTER_SCROLL:
-        POSITION(md_input_mouse_move(input, x[0], y[0]), 0);
-        EDGE(md_input_scroll(input, a->dx, a->dy));
-        break;
+    case MD_COMPUTER_SCROLL: EDGE(md_input_scroll(input, a->dx, a->dy)); break;
     case MD_COMPUTER_TYPE: EDGE(md_input_type_text(input, a->text)); break;
     case MD_COMPUTER_KEY:
         for (unsigned r = 0; r < a->repeat; r++) {
