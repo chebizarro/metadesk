@@ -11,7 +11,8 @@ typedef struct HostComputer HostComputer;
 HostComputer *host_computer_create(HostScreenshotService *, HostCaptureOwner *,
     MdInput *, pthread_mutex_t *native_mu);
 void host_computer_destroy(HostComputer *);
-MdMcpOutcome host_computer_call(HostComputer *, const MdMcpCaller *, const MdComputerArgs *);
+MdMcpOutcome host_computer_call(HostComputer *, const MdMcpCaller *, const MdComputerArgs *,
+    struct MdA11ySnapshot *snapshot);
 void host_computer_revoke(HostComputer *, const MdMcpCaller *, MdMcpLiveFeatures, void *);
 /* Viewer input path, with the same native lock already held. */
 void host_computer_yield_input(HostComputer *);

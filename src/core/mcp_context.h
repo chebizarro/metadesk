@@ -12,6 +12,7 @@ typedef struct MdMcpContext MdMcpContext;
 typedef struct MdMcpLease MdMcpLease;
 typedef struct MdMcpBlob MdMcpBlob;
 struct MdComputerArgs;
+struct MdA11ySnapshot;
 
 typedef enum {
     MD_MCP_LOOPBACK, MD_MCP_BEARER, MD_MCP_STATIC_NPUB,
@@ -60,7 +61,7 @@ typedef struct {
                                     const uint32_t region[4], uint64_t geometry);
     /* Optional opt-in synchronous-completion tool, called without registry locks. */
     MdMcpOutcome (*computer)(void *host, const MdMcpCaller *caller,
-                            const struct MdComputerArgs *args);
+                            const struct MdComputerArgs *args, struct MdA11ySnapshot *snapshot);
 } MdMcpHostProviders;
 
 typedef struct {
@@ -80,7 +81,7 @@ typedef enum {
     MD_MCP_TOO_LARGE, MD_MCP_OFFSET_CONFLICT, MD_MCP_TIMEOUT,
     MD_MCP_CANCELLED, MD_MCP_SOURCE_LOST, MD_MCP_IO_ERROR,
     MD_MCP_NAME_EXISTS, MD_MCP_PROCESS_FAILED,
-    MD_MCP_ROOT_NOT_WRITABLE, MD_MCP_STOPPED_BY_OWNER,
+    MD_MCP_ROOT_NOT_WRITABLE, MD_MCP_STOPPED_BY_OWNER, MD_MCP_STALE_TARGET,
 } MdMcpCode;
 
 struct MdMcpOutcome {

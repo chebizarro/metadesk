@@ -12,6 +12,8 @@ typedef struct MdA11ySnapshot MdA11ySnapshot;
 
 /* Borrows a11y, which must outlive the snapshot. */
 MdA11ySnapshot *md_a11y_snapshot_create(MdA11yCtx *a11y);
+/* The same native context used by the shared read snapshot. Borrowed. */
+MdA11yCtx *md_a11y_snapshot_backend(const MdA11ySnapshot *snapshot);
 /* Holds the snapshot lock until release, even when returning NULL.
  * The returned tree is borrowed and must not be modified or freed. */
 const MdA11yNode *md_a11y_snapshot_acquire(MdA11ySnapshot *snapshot);

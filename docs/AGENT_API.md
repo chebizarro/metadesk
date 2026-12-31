@@ -345,12 +345,13 @@ accepts a half-open `region:[x1,y1,x2,y2]` in full-image pixels and keeps the
 original coordinate reference (`coordinate_reference:false` on the zoom).
 
 - `mouse_move`, `left_click`, `right_click`, `middle_click`, `double_click`,
-  `triple_click`, `left_mouse_down`, and `scroll` take `coordinate` plus
-  `screenshot_id`. Clicks optionally take up to four distinct `key_modifiers`.
-  Double and triple clicks send two or three native left-button press/release
-  pairs at the same point, nominally 10 ms between presses; application
-  recognition is not verified. `left_click_drag` takes either
-  `start_coordinate` plus `coordinate`, or a `path` of 2–64 points. Scroll
+  `triple_click`, `left_mouse_down`, and `scroll` take `coordinate` or
+  `target_id`, plus `screenshot_id`. Clicks optionally take up to four distinct
+  `key_modifiers`. Double and triple clicks send two or three native
+  left-button press/release pairs at the same point, nominally 10 ms between
+  presses; application recognition is not verified. `left_click_drag` takes
+  `start_coordinate` plus either `coordinate` or `target_id` as its
+  destination, or a `path` of 2–64 points. Scroll
   accepts signed `dx` and `dy` detents (−120…120, not both zero), or
   `scroll_direction:"up"|"down"|"left"|"right"` plus `scroll_amount:1…120`.
 - `left_mouse_up` has no coordinate. `left_mouse_down` and `hold_key` require
@@ -372,11 +373,39 @@ original coordinate reference (`coordinate_reference:false` on the zoom).
   Wayland). The fallback is the caller's last successful pointer injection
   in the same capture geometry, not a live pointer reading. A native cursor
   outside the image gives `coordinate:null` and `in_bounds:false`. Take a
-  screenshot first: without a current reference it returns `stale_geometry`;
-  with a reference but neither position source, it returns `unavailable`.
-- `observe`, `target_id` destinations, and `image_delivery:"resource_link"`
-  return `unavailable` rather than falling back silently. `image_delivery`
-  defaults to `inline`.
+  screenshot or observe first: without a current reference it returns
+  `stale_geometry`; with a reference but neither position source, it returns
+  `unavailable`.
+- `image_delivery:"resource_link"` returns `unavailable` rather than falling
+  back silently. `image_delivery` defaults to `inline`.
+
+Call `{"action":"observe"}` for the same scaled PNG plus accessibility marks
+in the text metadata, for example:
+
+```json
+{
+  "a11y_status": "ok",
+  "marks_truncated": false,
+  "marks": [{"id":"1","role":"button","name":"Save","bbox":[44,19,124,52]}]
+}
+```
+
+Marks are numbered strings in tree order, up to 50. Boxes are half-open
+`[left,top,right,bottom]` in delivered screenshot pixels, clipped to the
+image. On macOS the marks come from the frontmost application's accessibility
+query, even though the screenshot covers the armed output. `marks_truncated`
+means the mark cap or accessibility walker omitted nodes. If accessibility
+cannot be read, the PNG is still returned with
+`a11y_status:"unavailable"` and `marks:[]`. The PNG has no drawn overlay.
+
+Pass a mark's string ID as `target_id` with **that observe result's**
+`screenshot_id`; for example `{"action":"left_click","target_id":"1",
+"screenshot_id":"s-example"}`. The host re-resolves the original node and
+checks its unscaled bounds. Unknown, missing, moved, or unverifiable marks
+return `stale_target`; expired, replaced, or foreign references return
+`stale_geometry`. No fallback to the recorded box or a supplied coordinate
+occurs. Unmodified primary clicks use the exact-element accessibility action
+when supported; pointer gestures require a fresh native hit on the target.
 
 An input result with `injection:"submitted"` has `effect:"unverified"`.
 `injection:"possibly_partial"` means some input may have reached the desktop

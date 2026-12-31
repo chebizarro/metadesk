@@ -15,6 +15,9 @@ bool md_a11y_is_window(const MdA11yNode *node);
 /* First focused node and its nearest frame/window/dialog/alert ancestor. */
 const MdA11yNode *md_a11y_find_focused(const MdA11yNode *root,
                                       const MdA11yNode **window);
+/* Visit nodes in tree order. A false callback stops the query. */
+bool md_a11y_visit(const MdA11yNode *root,
+                   bool (*visit)(const MdA11yNode *, void *), void *data);
 /* Collect matches in tree order, up to limit. Output pointers are borrowed. */
 int md_a11y_find(const MdA11yNode *root, const char *role,
                  const char *label_contains, const char *state,

@@ -784,6 +784,7 @@ core_sources = files(
   'src/core/mcp_context.c',
   'src/core/mcp_tools.c',
   'src/core/mcp_computer_schema.c',
+  'src/core/mcp_computer_observe.c',
   'src/core/mcp_stdio.c',
   'src/core/mcp_resources.c',
   'src/core/mcp_bridge.c',
@@ -1658,6 +1659,7 @@ if dep_png.found()
     c_args : ['-UMD_HAVE_PORTAL_INPUT'],
     dependencies : [dep_metadesk, dep_png] + capture_surface_deps)
   test('MCP computer input', test_mcp_computer, timeout : 15)
+  test('MCP computer observe', test_mcp_computer, args : ['--observe'], timeout : 15)
 endif
 
 test_stream = executable('test_stream',
