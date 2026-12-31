@@ -34,7 +34,7 @@ static bool json_kind(MdFeatureKind kind) {
 }
 
 static uint32_t window_max(MdWireFeature feature) {
-    return feature == MD_WIRE_AUDIO_LIVE ? MD_FEATURE_AUDIO_WINDOW : MD_FEATURE_BYTE_WINDOW;
+    return feature == MD_WIRE_AUDIO_LIVE ? MD_FEATURE_AUDIO_CREDIT_MAX : MD_FEATURE_BYTE_WINDOW;
 }
 
 /* ── Envelope ─────────────────────────────────────────────────── */

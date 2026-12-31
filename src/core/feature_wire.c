@@ -79,7 +79,7 @@ static bool envelope_valid(const MdFeatureFrame *f) {
             : f->body_len && f->body_len <= MD_FEATURE_DATA_MAX;
     case MD_FEATURE_CREDIT:
         return !f->body_len && f->value <= (f->feature == MD_WIRE_AUDIO_LIVE
-            ? MD_FEATURE_AUDIO_WINDOW : MD_FEATURE_BYTE_WINDOW);
+            ? MD_FEATURE_AUDIO_CREDIT_MAX : MD_FEATURE_BYTE_WINDOW);
     case MD_FEATURE_CANCEL:
         return !f->body_len && !f->position && !f->value;
     }
@@ -232,8 +232,9 @@ bool md_feature_json_fields(const cJSON *object, const char *const *keys, size_t
     return true;
 }
 
-MdFeatureResult md_feature_credit(MdFeatureFlow *flow, bool audio, uint64_t consumed, uint32_t window) {
-    if (window > (audio ? MD_FEATURE_AUDIO_WINDOW : MD_FEATURE_BYTE_WINDOW) ||
+static MdFeatureResult feature_credit(MdFeatureFlow *flow, uint64_t consumed,
+    uint32_t window, uint32_t limit) {
+    if (window > limit ||
         consumed > flow->next || consumed > UINT64_MAX - window) return MD_FEATURE_INVALID;
     if (consumed < flow->consumed) return MD_FEATURE_IGNORED;
     uint64_t cap = consumed + window;
@@ -242,6 +243,17 @@ MdFeatureResult md_feature_credit(MdFeatureFlow *flow, bool audio, uint64_t cons
     flow->consumed = consumed;
     flow->cap = cap;
     return MD_FEATURE_OK;
+}
+
+MdFeatureResult md_feature_audio_credit(MdFeatureFlow *flow, bool extended,
+    uint64_t consumed, uint32_t window) {
+    return feature_credit(flow, consumed, window,
+        extended ? MD_FEATURE_AUDIO_CREDIT_MAX : MD_FEATURE_AUDIO_WINDOW);
+}
+
+MdFeatureResult md_feature_credit(MdFeatureFlow *flow, bool audio, uint64_t consumed, uint32_t window) {
+    return feature_credit(flow, consumed, window,
+        audio ? MD_FEATURE_AUDIO_WINDOW : MD_FEATURE_BYTE_WINDOW);
 }
 
 bool md_feature_file_credit(const MdFeatureFlow *flow, uint64_t consumed, uint64_t size,
@@ -343,7 +355,10 @@ MdFeatureAdmission md_feature_admit(MdFeatureOperations *ops, const MdFeatureFra
             !md_feature_data(&op->flow[sender], audio, f->position, f->body_len)))
             return MD_FEATURE_FLOW_ERROR;
         if (f->kind == MD_FEATURE_CREDIT) {
-            MdFeatureResult result = md_feature_credit(&op->flow[sender ^ 1], audio, f->position, f->value);
+            MdFeatureFlow *flow = &op->flow[sender ^ 1];
+            MdFeatureResult result = audio
+                ? md_feature_audio_credit(flow, op->audio_credit_window, f->position, f->value)
+                : md_feature_credit(flow, false, f->position, f->value);
             if (result == MD_FEATURE_INVALID) return MD_FEATURE_FLOW_ERROR;
             if (result == MD_FEATURE_IGNORED) return MD_FEATURE_DROP;
         }

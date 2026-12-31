@@ -12,7 +12,8 @@
 #define MD_FEATURE_DATA_MAX 16384u
 #define MD_FEATURE_PAYLOAD_MAX (MD_FEATURE_HEADER_SIZE + MD_FEATURE_DATA_MAX)
 #define MD_FEATURE_BYTE_WINDOW 65536u
-#define MD_FEATURE_AUDIO_WINDOW 8u
+#define MD_FEATURE_AUDIO_WINDOW 8u /* legacy credit and local send queue bound */
+#define MD_FEATURE_AUDIO_CREDIT_MAX 50u /* negotiated credit only: 1 s of 20 ms packets */
 #define MD_FEATURE_AUDIO_HEADER 8u
 /* High bit in the little-endian capture timestamp signals a codec reset. */
 #define MD_FEATURE_AUDIO_RESET (UINT64_C(1) << 63)
@@ -67,6 +68,8 @@ bool md_feature_json_fields(const cJSON *object, const char *const *keys, size_t
 /* One flow per DATA sender. Issue CREDIT only after bounded consumption. */
 typedef struct { uint64_t next, consumed, cap; } MdFeatureFlow;
 typedef enum { MD_FEATURE_INVALID = -1, MD_FEATURE_IGNORED, MD_FEATURE_OK } MdFeatureResult;
+MdFeatureResult md_feature_audio_credit(MdFeatureFlow *flow, bool extended,
+    uint64_t consumed, uint32_t window);
 MdFeatureResult md_feature_credit(MdFeatureFlow *flow, bool audio, uint64_t consumed, uint32_t window);
 bool md_feature_data(MdFeatureFlow *flow, bool audio, uint64_t position, size_t len);
 /* Plan a cumulative file grant (or final download acknowledgement), without
@@ -78,6 +81,7 @@ typedef struct {
     uint64_t id;
     MdWireFeature feature;
     bool opened, terminal_queued;
+    bool audio_credit_window; /* extended audio credit negotiated in ready STATE */
     unsigned service_error; /* adapter's pending terminal error, if any */
     uint64_t local_activity; /* host-local status ID, not a wire field */
     MdFeatureFlow flow[2];

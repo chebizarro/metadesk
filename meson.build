@@ -1908,6 +1908,8 @@ test('host_binding', test_host_binding, timeout : 30)
 if host_binding_av_route
   test('live audio and A/V playout over a shaped real route', test_host_binding,
     args : ['--audio-av-route'], timeout : 90)
+  test('live audio credit over a high RTT route', test_host_binding,
+    args : ['--audio-av-route'], env : ['MD_ROUTE_AUDIO_HIGH_RTT=1'], timeout : 45)
 endif
 test('clipboard files real stream loopback', test_host_binding, args : ['--clipboard-files'],
   timeout : 30)

@@ -22,7 +22,8 @@ static void envelope_table(void) {
         {4, 4, 2, 0, 0, 0, false}, {4, 4, 2, 0, 1, 1, false},
         {2, 4, 3, 7, 0, 1283, true}, {2, 4, 3, 7, 0, 1284, false},
         {2, 4, 3, 7, 0, 8, false}, {2, 4, 3, 7, 0, 9, true},
-        {2, 5, 3, 7, 8, 0, true}, {2, 5, 3, 7, 9, 0, false},
+        {2, 5, 3, 7, MD_FEATURE_AUDIO_CREDIT_MAX, 0, true},
+        {2, 5, 3, 7, MD_FEATURE_AUDIO_CREDIT_MAX + 1, 0, false},
         {4, 5, 2, 0, 65536, 0, true}, {4, 5, 2, 0, 65537, 0, false},
         {4, 5, 2, 0, 65536, 1, false}, {6, 6, 4, 0, 0, 1, false},
         {6, 6, 4, 1, 0, 0, false}, {6, 6, UINT64_MAX, 0, 0, 0, true},
@@ -93,6 +94,34 @@ static void command_table(void) {
         MD_CHECK(md_feature_json_fields(obj, keys, sizeof(keys) / sizeof(*keys)) == cases[i].fields);
         cJSON_Delete(obj);
     }
+}
+
+static void audio_credit_accounting(void) {
+    MdFeatureOperations ops = {0};
+    MdFeatureOperation *op = NULL;
+    uint32_t grant = MD_FEATURE_AUDIO_LIVE;
+    MdFeatureFrame frame = {.feature = MD_WIRE_AUDIO_LIVE, .kind = MD_FEATURE_START,
+        .operation_id = 1, .body = (const uint8_t *)"{}", .body_len = 2};
+    MD_CHECK(md_feature_admit(&ops, &frame, MD_FEATURE_VIEWER, grant, grant, &op) == MD_FEATURE_DISPATCH);
+    frame = (MdFeatureFrame){.feature = MD_WIRE_AUDIO_LIVE, .kind = MD_FEATURE_CREDIT,
+        .operation_id = 1, .value = MD_FEATURE_AUDIO_CREDIT_MAX};
+    uint8_t wire[MD_FEATURE_HEADER_SIZE];
+    MD_CHECK(md_feature_encode(&frame, wire, sizeof(wire)) == sizeof(wire));
+    MD_CHECK(md_feature_decode(&frame, wire, sizeof(wire)));
+    MD_CHECK(md_feature_admit(&ops, &frame, MD_FEATURE_VIEWER, grant, grant, &op) == MD_FEATURE_FLOW_ERROR);
+    MdFeatureFlow *flow = &op->flow[MD_FEATURE_HOST];
+    MD_CHECK(!flow->cap);
+    op->audio_credit_window = true;
+    MD_CHECK(md_feature_admit(&ops, &frame, MD_FEATURE_VIEWER, grant, grant, &op) == MD_FEATURE_DISPATCH);
+    MD_CHECK(md_feature_admit(&ops, &frame, MD_FEATURE_VIEWER, grant, grant, &op) == MD_FEATURE_DROP);
+    MD_CHECK(!md_feature_data(flow, true, flow->cap, 9));
+    MD_CHECK(md_feature_data(flow, true, 0, 9));
+    MD_CHECK(md_feature_audio_credit(flow, true, 2, frame.value) == MD_FEATURE_INVALID);
+    MD_CHECK(md_feature_audio_credit(flow, true, 1, frame.value + 1) == MD_FEATURE_INVALID);
+    MD_CHECK(md_feature_audio_credit(flow, true, 1, frame.value) == MD_FEATURE_OK);
+    MD_CHECK(md_feature_audio_credit(flow, true, 0, frame.value) == MD_FEATURE_IGNORED);
+    MD_CHECK(flow->consumed == 1 && flow->cap == 1 + MD_FEATURE_AUDIO_CREDIT_MAX);
+    md_feature_operations_clear(&ops);
 }
 
 static void offset_transitions(void) {
@@ -240,5 +269,6 @@ int main(void) {
     clipboard_stays_within_feature_envelope();
     command_table();
     offset_transitions();
+    audio_credit_accounting();
     return md_test_report();
 }
