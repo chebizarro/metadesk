@@ -27,6 +27,7 @@
 #include "md_time.h"
 #ifdef MD_HAVE_SCREENSHOT
 #include "mcp_tools.h"
+#include "host_computer.h"
 #include "screenshot_service.h"
 #endif
 
@@ -121,6 +122,35 @@ static bool files_start(HostServices *services, MdCapabilityPolicy *policy, Host
     return host_files_ready(host_services_files(services)) == policy->enabled;
 }
 
+#ifdef MD_HAVE_SCREENSHOT
+typedef struct {
+    HostScreenshotService *screenshots;
+    HostComputer *computer;
+} ComputerFixture;
+
+static uint64_t computer_geometry(void *ud)
+{
+    return host_screenshot_service_generation(((ComputerFixture *)ud)->screenshots);
+}
+
+static uint32_t computer_ready(void *ud)
+{
+    return computer_geometry(ud) ? MD_FEATURE_SCREENSHOT : 0;
+}
+
+static MdMcpOutcome computer_call(void *ud, const MdMcpCaller *caller, const MdComputerArgs *args,
+    MdA11ySnapshot *snapshot)
+{
+    /* This fixture proves signed retrieval, never desktop input. */
+    if (args->action != MD_COMPUTER_SCREENSHOT) return (MdMcpOutcome){.code = MD_MCP_UNAVAILABLE};
+    return host_computer_call(((ComputerFixture *)ud)->computer, caller, args, snapshot);
+}
+
+static const MdMcpHostProviders computer_providers = {
+    .ready = computer_ready, .screenshot_geometry = computer_geometry, .computer = computer_call,
+};
+#endif
+
 static cJSON *schema(void) {
     return cJSON_Parse("{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}");
 }
@@ -128,16 +158,21 @@ static cJSON *schema(void) {
 int main(int argc, char **argv) {
     const char *npub = NULL, *files_dir = NULL;
     int relay_count = 0;
+    bool computer = false;
     for (int i = 1; i < argc; ++i) {
         bool option = !strcmp(argv[i], "--allow-npub") || !strcmp(argv[i], "--files");
-        if (!option) {
+        if (!strcmp(argv[i], "--computer") && i + 1 == argc) computer = true;
+        else if (!option) {
             if (npub || files_dir) return 2; /* relays come first */
             ++relay_count;
         } else if (i + 1 == argc) return 2;
         else if (argv[i][2] == 'a') npub = argv[++i];
         else files_dir = argv[++i];
     }
-    if (!relay_count) return 2;
+    if (!relay_count || (files_dir && computer)) return 2;
+#ifndef MD_HAVE_SCREENSHOT
+    if (computer) return 2;
+#endif
     sigset_t term;
     sigemptyset(&term);
     sigaddset(&term, SIGINT);
@@ -170,8 +205,16 @@ int main(int argc, char **argv) {
     if (!service) return 1;
     MdMcpToolCtx tools = { .host_providers = &host_screenshot_providers,
                           .host_provider_context = service };
+    MdInput input = {.ready = true};
+    ComputerFixture desktop = {.screenshots = service};
+    if (computer) {
+        desktop.computer = host_computer_create(service, owner, &input, NULL);
+        if (!desktop.computer) return 1;
+        tools.host_providers = &computer_providers;
+        tools.host_provider_context = &desktop;
+    }
     MdMcpContextConfig context = { .enabled = MD_FEATURE_SCREENSHOT, .providers = tools.host_providers,
-        .provider_context = service, .live_features = host_mcp_acl_features, .live_data = acl };
+        .provider_context = tools.host_provider_context, .live_features = host_mcp_acl_features, .live_data = acl };
     if (!files_dir) scfg.contextual = &context;
 #endif
     MdMcpServer *server = md_mcp_server_create(&scfg);
@@ -195,7 +238,8 @@ int main(int argc, char **argv) {
         md_mcp_server_register_tool(server, &notify) ||
         md_mcp_server_register_tool(server, &act) ||
 #ifdef MD_HAVE_SCREENSHOT
-        (!files_dir && (md_mcp_register_screenshot_tools(server, &tools) ||
+        (computer && md_mcp_register_computer(server, &tools)) ||
+        (!files_dir && !computer && (md_mcp_register_screenshot_tools(server, &tools) ||
                         md_mcp_register_media_cancel(server, MD_FEATURE_SCREENSHOT))) ||
 #endif
         (files_dir && host_files_register_tools(server, &files)) ||
@@ -241,6 +285,7 @@ int main(int argc, char **argv) {
         close(lock.dir_fd);
     }
 #ifdef MD_HAVE_SCREENSHOT
+    host_computer_destroy(desktop.computer);
     host_screenshot_service_destroy(service);
     host_capture_owner_destroy(owner);
 #endif

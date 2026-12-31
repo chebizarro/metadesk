@@ -24,6 +24,30 @@ static cJSON *resource_text_contents(const char *uri, const char *mime,
     return contents;
 }
 
+
+char *md_mcp_computer_image_contents(const char *uri, const char *base64)
+{
+    cJSON *result = cJSON_CreateObject();
+    cJSON *contents = cJSON_AddArrayToObject(result, "contents");
+    cJSON *item = contents ? cJSON_CreateObject() : NULL;
+    if (item && !cJSON_AddItemToArray(contents, item)) { cJSON_Delete(item); item = NULL; }
+    bool ok = item && cJSON_AddStringToObject(item, "uri", uri) &&
+        cJSON_AddStringToObject(item, "mimeType", "image/png") &&
+        cJSON_AddStringToObject(item, "blob", base64);
+    char *json = ok ? cJSON_PrintUnformatted(result) : NULL;
+    cJSON_Delete(result);
+    return json;
+}
+
+int md_mcp_read_computer_image(MdMcpReply *reply, const MdJsonRpcId *id,
+    const MdMcpCaller *caller, const char *uri)
+{
+    const char *token = uri + sizeof(MD_MCP_URI_COMPUTER_IMAGE) - 1;
+    if (strlen(token) != 32 || strspn(token, "0123456789abcdef") != 32)
+        token = NULL;
+    return md_mcp_resource_reply(reply, id, caller, token);
+}
+
 /* ── UI tree resource ───────────────────────────── */
 
 static cJSON *read_ui_tree(void *userdata)

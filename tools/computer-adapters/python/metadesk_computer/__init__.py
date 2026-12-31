@@ -224,7 +224,15 @@ def _gemini(name, args, shot, ratio):
     return [cmd]
 
 
-def _capture(call, commands, shot, final_image, max_long_edge):
+def _delivery(mode, read_resource):
+    if mode not in ("inline", "resource_link"):
+        raise AdapterError("Unsupported image delivery")
+    if mode == "resource_link" and not callable(read_resource):
+        raise AdapterError("Image resource link requires MCP resources/read")
+    return mode
+
+
+def _capture(call, commands, shot, final_image, max_long_edge, image_delivery, read_resource):
     """Run serially; intermediate writes must not replace the grounded frame."""
     for i, cmd in enumerate(commands):
         image = cmd["action"] in ("screenshot", "zoom") or (
@@ -232,9 +240,9 @@ def _capture(call, commands, shot, final_image, max_long_edge):
         if cmd["action"] not in ("screenshot", "zoom", "cursor_position"):
             cmd["screenshot_after"] = image
         if image:
-            cmd.update(max_long_edge=max_long_edge, image_delivery="inline")
+            cmd.update(max_long_edge=max_long_edge, image_delivery=image_delivery)
         meta, new_shot, data = parse_result(call("metadesk_computer", cmd), expect_image=image,
-                                            coordinate_reference=cmd["action"] != "zoom")
+                                            coordinate_reference=cmd["action"] != "zoom", read_resource=read_resource)
         if new_shot and cmd["action"] != "zoom":
             shot = new_shot
     return meta, shot, data
@@ -245,9 +253,11 @@ def _approve(callback, request):
         raise AdapterError("Human confirmation is required")
 
 
-def anthropic(call, blocks, observation=None, *, approve=None, max_long_edge=1280, transport="stdio"):
+def anthropic(call, blocks, observation=None, *, approve=None, max_long_edge=1280, transport="stdio",
+              image_delivery="inline", read_resource=None):
     """Return (tool_result blocks, observation). Stops at the first failure."""
     edge = _int(max_long_edge, 320, 1568)
+    _delivery(image_delivery, read_resource)
     if transport not in ("stdio", "http"):
         raise AdapterError("Unknown MCP transport")
     results, failed = [], False
@@ -276,7 +286,8 @@ def anthropic(call, blocks, observation=None, *, approve=None, max_long_edge=128
             if approve is not None:
                 _approve(approve, block)
             meta, observation, data = _capture(call, commands, observation,
-                                               not ga and action != "cursor_position" and i == len(blocks) - 1, edge)
+                                               not ga and action != "cursor_position" and i == len(blocks) - 1, edge,
+                                               image_delivery, read_resource)
             if data:
                 result["content"] = [dict(type="image", source=dict(type="base64", media_type="image/png", data=data))]
             elif action == "cursor_position":
@@ -291,9 +302,11 @@ def anthropic(call, blocks, observation=None, *, approve=None, max_long_edge=128
     return results, observation
 
 
-def openai(call, item, observation=None, *, approve=None, max_long_edge=1280, pixels_per_detent=100):
+def openai(call, item, observation=None, *, approve=None, max_long_edge=1280, pixels_per_detent=100,
+           image_delivery="inline", read_resource=None):
     """Return (computer_call_output, observation). A refusal raises AdapterError."""
     edge = _int(max_long_edge, 320, 1568)
+    _delivery(image_delivery, read_resource)
     item = _object(item)
     if item.get("type") != "computer_call" or item.get("status", "completed") != "completed":
         raise AdapterError("Expected a completed OpenAI computer_call")
@@ -322,7 +335,7 @@ def openai(call, item, observation=None, *, approve=None, max_long_edge=1280, pi
         ids.add(check_id)
     if checks:
         _approve(approve, item)
-    _, observation, data = _capture(call, commands, observation, True, edge)
+    _, observation, data = _capture(call, commands, observation, True, edge, image_delivery, read_resource)
     result = dict(type="computer_call_output", call_id=call_id,
                   output=dict(type="computer_screenshot", image_url="data:image/png;base64," + data))
     if checks:
@@ -331,9 +344,10 @@ def openai(call, item, observation=None, *, approve=None, max_long_edge=1280, pi
 
 
 def gemini(call, function_call, observation, *, current_url, approve=None,
-           max_long_edge=1280, pixels_per_detent=100):
+           max_long_edge=1280, pixels_per_detent=100, image_delivery="inline", read_resource=None):
     """Return (GenerateContent functionResponse part, observation); stop on error."""
     edge = _int(max_long_edge, 320, 1568)
+    _delivery(image_delivery, read_resource)
     name = _string(_object(function_call).get("name"))
     if not callable(current_url):
         raise AdapterError("Gemini requires a current URL provider")
@@ -346,7 +360,7 @@ def gemini(call, function_call, observation, *, current_url, approve=None,
     commands = _gemini(name, args, observation, pixels_per_detent)
     if decision == "require_confirmation":
         _approve(approve, function_call)
-    _, observation, data = _capture(call, commands, observation, True, edge)
+    _, observation, data = _capture(call, commands, observation, True, edge, image_delivery, read_resource)
     response = dict(url=_string(current_url(), 8192))
     if decision == "require_confirmation":
         response["safety_acknowledgement"] = "true"
@@ -356,7 +370,7 @@ def gemini(call, function_call, observation, *, current_url, approve=None,
     return dict(functionResponse=result), observation
 
 
-def observe(call, *, max_long_edge=1280) -> HybridObservation:
+def observe(call, *, max_long_edge=1280, image_delivery="inline", read_resource=None) -> HybridObservation:
     """Optional MCP observation; vendor-native input remains pixel-based.
 
     Marks and pixels share this result's reference. Another full observation
@@ -364,5 +378,5 @@ def observe(call, *, max_long_edge=1280) -> HybridObservation:
     """
     return parse_observe_result(call("metadesk_computer", {
         "action": "observe", "max_long_edge": _int(max_long_edge, 320, 1568),
-        "image_delivery": "inline",
-    }))
+        "image_delivery": _delivery(image_delivery, read_resource),
+    }), read_resource=read_resource)

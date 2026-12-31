@@ -170,13 +170,16 @@ Confirm the harness lists `metadesk_computer`, then request
 `{"action":"screenshot"}` on a harmless test desktop. Check that the model
 receives an image, not only metadata. For a coordinate action, use pixels
 in that delivered screenshot and its `screenshot_id`; do not guess when the
-client drops or resizes images. Inline image delivery is the only adapter
-mode in this phase. An image-dropping client is not qualified for pixel
-control; use accessibility tools where available rather than sending images
-as base64 text or writing them to an unprotected file.
+client drops or resizes images. For clients that drop inline images,
+including Cline Next/SDK and Continue variants, try `"image_delivery":"resource_link"` and read the returned URI
+using MCP `resources/read`. The client must support tool-result links and
+binary resource contents; support varies by client and version. If that path
+also drops the image, use accessibility tools where available rather than
+guessing coordinates or writing an unprotected screenshot to disk.
 
-The first result block is text containing JSON metadata. Only an inline PNG
-with `coordinate_reference:true` can ground the next pointer action. A zoom
+The first result block is text containing JSON metadata. Only a full PNG
+(inline or retrieved) with `coordinate_reference:true` can ground the next
+pointer action. A zoom
 image is for inspection, and `effect:"unverified"` is not proof that the task
 succeeded. Stop on `isError:true`; do not automatically replay input.
 

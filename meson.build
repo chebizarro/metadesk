@@ -1668,6 +1668,7 @@ if dep_png.found()
     c_args : ['-UMD_HAVE_PORTAL_INPUT'],
     dependencies : [dep_metadesk, dep_png] + capture_surface_deps)
   test('MCP computer input', test_mcp_computer, timeout : 15)
+  test('MCP computer image resources', test_mcp_computer, args : ['--resources'], timeout : 15)
   test_local_computer = executable('test_local_computer',
     files('tests/test_local_computer.c') + screenshot_fixture_sources,
     include_directories : [core_inc, include_directories('src/host')],

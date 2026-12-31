@@ -3,6 +3,7 @@
 #include "mcp_context_fixture.h"
 #include "mcp_tools.h"
 #include "mcp_stdio.h"
+#include "mcp_resources.h"
 #include "md_mcp_fixture.h"
 
 #include <stdio.h>
@@ -36,6 +37,9 @@ typedef struct {
     MdMcpToolCtx tools;
     MdInput input;
     atomic_uint live;
+    atomic_int elapsed_ms;
+    atomic_bool freeze_clock;
+    int64_t pinned_ms;
 } Fixture;
 
 static int record(MdInput *input, char type, int a, int b)
@@ -68,12 +72,17 @@ static bool cursor_position(MdInput *i, double *x, double *y)
     *y = r->cursor_y;
     return true;
 }
+static int64_t clock_ms(void *p)
+{
+    Fixture *f = p;
+    return atomic_load(&f->freeze_clock) ? f->pinned_ms : md_now_ms() + atomic_load(&f->elapsed_ms);
+}
 static uint64_t geometry(void *p) { return host_screenshot_service_generation(((Fixture *)p)->screenshots); }
 static uint32_t ready(void *p) { return geometry(p) ? MD_FEATURE_SCREENSHOT : 0; }
 static uint32_t grants(const char *key_id, uint32_t caps, void *p)
 {
     (void)key_id;
-    return (caps & MD_CAP_INPUT) ? atomic_load(&((Fixture *)p)->live) : 0;
+    return (caps & MD_CAP_AGENT) ? atomic_load(&((Fixture *)p)->live) : 0;
 }
 static void revoke_computer(void *p, MdMcpContext *context, const MdMcpCaller *owner,
     uint32_t features, MdMcpLiveFeatures lookup, void *data)
@@ -100,6 +109,8 @@ static void init_with_snapshot(Fixture *f, MdA11ySnapshot *snapshot)
 {
     memset(f, 0, sizeof(*f));
     atomic_init(&f->live, MD_FEATURE_SCREENSHOT);
+    atomic_init(&f->elapsed_ms, 0);
+    atomic_init(&f->freeze_clock, false);
     atomic_init(&f->recorder.fail_up, false);
     if (pthread_mutex_init(&f->recorder.mu, NULL) || md_cond_init_monotonic(&f->recorder.cv)) abort();
     static const MdInputBackend backend = {.mouse_move = move, .mouse_button = button,
@@ -112,7 +123,8 @@ static void init_with_snapshot(Fixture *f, MdA11ySnapshot *snapshot)
     f->screenshots = host_screenshot_service_create(f->capture);
     f->computer = host_computer_create(f->screenshots, f->capture, &f->input, NULL);
     MdMcpContextConfig c = {.enabled = MD_FEATURE_SCREENSHOT, .stdio = MD_FEATURE_SCREENSHOT,
-        .providers = &providers, .provider_context = f, .live_features = grants, .live_data = f};
+        .providers = &providers, .provider_context = f, .live_features = grants, .live_data = f,
+        .now_ms = clock_ms, .clock_data = f};
     f->server = md_mcp_server_create(&(MdMcpServerConfig){.contextual = &c,
         .write_fn = context_fixture_discard});
     if (!f->computer || !f->server) abort();
@@ -225,7 +237,6 @@ static void test_computer(void)
     expect_code(call(&f, untrusted, screenshot), "denied");
     atomic_store(&f.live, 0);
     expect_code(call(&f, live, screenshot), "denied");
-    expect_code(call(&f, stdio, "{\"action\":\"screenshot\",\"image_delivery\":\"resource_link\"}"), "unavailable");
 
     char id[64], args[400], replaced[64];
     MdMcpReply not_sent = queue(&f, stdio, screenshot);
@@ -694,8 +705,142 @@ static void test_observe(void)
     fini(&f);
 }
 
+static MdMcpReply queue_resource(Fixture *f, MdMcpCaller caller, const char *uri)
+{
+    char wire[256];
+    snprintf(wire, sizeof(wire), "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\","
+        "\"params\":{\"uri\":\"%s\"}}", uri);
+    MdMcpReply reply = {0};
+    MD_CHECK(md_mcp_server_handle_caller(f->server, wire, strlen(wire), NULL, NULL, caller, &reply) == 0);
+    MD_CHECK(reply.prefix);
+    return reply;
+}
+
+static void expect_resource_denied(Fixture *f, MdMcpCaller caller, const char *uri)
+{
+    MdMcpReply read = queue_resource(f, caller, uri);
+    cJSON *json = finish(&read, true);
+    MD_CHECK(!cJSON_GetObjectItem(json, "result"));
+    MD_CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(cJSON_GetObjectItem(json, "error"), "code")) == -32002);
+    cJSON_Delete(json);
+}
+
+static void expect_resource_png(Fixture *f, MdMcpCaller caller, const char *uri)
+{
+    MdMcpReply read = queue_resource(f, caller, uri);
+    cJSON *json = finish(&read, true);
+    const cJSON *contents = cJSON_GetObjectItem(cJSON_GetObjectItem(json, "result"), "contents");
+    const cJSON *blob = cJSON_GetArrayItem(contents, 0);
+    const char *data = cJSON_GetStringValue(cJSON_GetObjectItem(blob, "blob"));
+    MD_CHECK(cJSON_GetArraySize(contents) == 1);
+    MD_CHECK(context_meta_is(blob, "uri", uri) && context_meta_is(blob, "mimeType", "image/png"));
+    MD_CHECK(data && !strncmp(data, "iVBORw0KGgo", 11));
+    cJSON_Delete(json);
+}
+
+static void link_fields(cJSON *json, char uri[100], char *id)
+{
+    const cJSON *content = cJSON_GetObjectItem(cJSON_GetObjectItem(json, "result"), "content");
+    const cJSON *link = cJSON_GetArrayItem(content, 1);
+    MD_CHECK(cJSON_GetArraySize(content) == 2 && context_meta_is(link, "type", "resource_link"));
+    MD_CHECK(context_meta_is(link, "mimeType", "image/png") && !cJSON_GetObjectItem(link, "data"));
+    const char *text = cJSON_GetStringValue(cJSON_GetObjectItem(link, "uri"));
+    MD_CHECK(text && strlen(text) == sizeof(MD_MCP_URI_COMPUTER_IMAGE) - 1 + 32);
+    if (!text || strlen(text) >= 100) {
+        char *debug = cJSON_PrintUnformatted(json);
+        fprintf(stderr, "Missing resource link: %.512s\n", debug ? debug : "(allocation failed)");
+        cJSON_free(debug);
+        abort();
+    }
+    strcpy(uri, text);
+    cJSON *meta = context_fixture_meta(json);
+    MD_CHECK(context_meta_is(meta, "state", "ready"));
+    if (id) strcpy(id, cJSON_GetStringValue(cJSON_GetObjectItem(meta, "screenshot_id")));
+    cJSON_Delete(meta);
+    cJSON_Delete(json);
+}
+
+static void test_resource_links(void)
+{
+    Fixture f;
+    init(&f);
+    MdMcpContext *context = md_mcp_server_context(f.server);
+    const char *capture = "{\"action\":\"screenshot\",\"max_long_edge\":320,\"image_delivery\":\"resource_link\"}";
+    char first[100], second[100], third[100], fourth[100], id[64], args[512];
+    f.pinned_ms = md_now_ms();
+    atomic_store(&f.freeze_clock, true);
+    MdMcpReply unsent = queue(&f, stdio, capture);
+    link_fields(finish(&unsent, false), first, NULL);
+    expect_resource_denied(&f, stdio, first); /* failed publication */
+    link_fields(call(&f, stdio, capture), first, id);
+    expect_resource_png(&f, stdio, first);
+    MdMcpCaller other = stdio;
+    other.connection++;
+    expect_resource_denied(&f, other, first);
+    expect_resource_denied(&f, live, first);
+    snprintf(args, sizeof(args), "{\"action\":\"zoom\",\"screenshot_id\":\"%s\","
+        "\"region\":[0,0,20,20],\"image_delivery\":\"resource_link\"}", id);
+    link_fields(call(&f, stdio, args), second, NULL);
+    expect_resource_png(&f, stdio, second);
+    link_fields(call(&f, stdio, capture), third, NULL);
+    expect_resource_denied(&f, stdio, first); /* bounded eviction */
+    expect_resource_png(&f, stdio, second);
+    link_fields(call(&f, stdio, capture), fourth, NULL);
+    expect_resource_denied(&f, stdio, second); /* same clock tick still evicts oldest */
+    expect_resource_png(&f, stdio, third);
+    expect_resource_png(&f, stdio, fourth);
+    atomic_store(&f.freeze_clock, false);
+    atomic_store(&f.elapsed_ms, 30001);
+    expect_resource_denied(&f, stdio, third); /* expiry is not renewed by reads */
+
+    MdMcpCaller owner = stdio;
+    owner.context = context;
+    link_fields(call(&f, owner, capture), first, NULL);
+    MdMcpReply staged = queue_resource(&f, owner, first);
+    bool guarded = false;
+    char *body = md_mcp_reply_render(&staged, &guarded);
+    MD_CHECK(guarded && body && strstr(body, "iVBORw0KGgo"));
+    free(body);
+    md_mcp_caller_disconnect(&owner);
+    MD_CHECK(!md_mcp_reply_can_deliver(&staged));
+    cJSON *error = finish(&staged, false);
+    MD_CHECK(cJSON_GetObjectItem(error, "error"));
+    cJSON_Delete(error);
+    expect_resource_denied(&f, owner, first);
+
+    link_fields(call(&f, live, capture), first, NULL);
+    expect_resource_png(&f, live, first);
+    other = live;
+    other.pubkey[0] = 'b';
+    expect_resource_denied(&f, other, first);
+    other = live;
+    other.provenance = MD_MCP_STATIC_NPUB;
+    expect_resource_denied(&f, other, first);
+    atomic_store(&f.live, 0);
+    md_mcp_context_project(context, grants, &f);
+    expect_resource_denied(&f, live, first);
+    atomic_store(&f.live, MD_FEATURE_SCREENSHOT);
+    md_mcp_context_project(context, grants, &f);
+    expect_resource_denied(&f, live, first); /* regrant cannot resurrect */
+    owner = live;
+    owner.context = context;
+    link_fields(call(&f, live, capture), second, NULL);
+    expect_resource_png(&f, live, second);
+    md_mcp_caller_revoke_resources(&owner); /* logical HTTP disconnect */
+    expect_resource_denied(&f, live, second);
+    link_fields(call(&f, live, capture), third, NULL);
+    md_mcp_context_invalidate(context, MD_FEATURE_SCREENSHOT);
+    expect_resource_denied(&f, live, third);
+    MD_CHECK(f.recorder.n == 0);
+    fini(&f);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--resources")) {
+        test_resource_links();
+        return md_test_report();
+    }
     if (argc == 2 && !strcmp(argv[1], "--observe")) {
         test_observe();
         return md_test_report();

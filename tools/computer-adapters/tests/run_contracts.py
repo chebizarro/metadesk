@@ -14,7 +14,7 @@ from metadesk_computer import AdapterError, Observation, anthropic, gemini, obse
 
 def check(case, replies):
     advice = []
-    requests = []
+    requests, reads = [], []
 
     def call(name, args):
         assert name == "metadesk_computer"
@@ -30,6 +30,15 @@ def check(case, replies):
     options = {"approve": approve} if "approve" in case else {}
     if "transport" in case:
         options["transport"] = case["transport"]
+    if "image_delivery" in case:
+        options["image_delivery"] = case["image_delivery"]
+    if "resource_reply" in case:
+        def read_resource(uri):
+            reads.append(uri)
+            if case["resource_reply"] == "throw":
+                raise OSError("MCP read failed")
+            return replies[case["resource_reply"]]
+        options["read_resource"] = read_resource
     adapter = {"anthropic": anthropic, "openai": openai, "gemini": gemini,
                "observe": observe}[case["vendor"]]
     if adapter is gemini:
@@ -40,7 +49,7 @@ def check(case, replies):
             from metadesk_computer import parse_observe_result
             shot = parse_observe_result(replies[case["observed_reply"]]).observation
         if adapter is observe:
-            view = observe(call)
+            view = observe(call, **options)
             output, observed = json.loads(json.dumps(asdict(view))), view.observation
         else:
             output, observed = adapter(call, case["input"], shot, **options)
@@ -51,6 +60,7 @@ def check(case, replies):
         assert case.get("error") == str(exc), (case["name"], str(exc))
         assert exc.code == case.get("code") and exc.injection == case.get("injection"), case["name"]
     assert requests == case["requests"], (case["name"], requests)
+    assert reads == case.get("reads", []), (case["name"], reads)
     assert len(advice) == case.get("prompts", 0), case["name"]
 
 

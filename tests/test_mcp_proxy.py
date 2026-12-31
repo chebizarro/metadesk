@@ -385,6 +385,80 @@ def files_over_proxy(host, fixture, crypto, env, root, relay, url_relay, keys, n
         assert rc == 0, proc.log
 
 
+
+def computer_images_over_proxy(host, fixture, crypto, env, relay, url_relay, keys, now, procs):
+    features = [["metadesk-features", pk, "v1:screenshot"] for pk in (CLIENT_PK, PEER_PK)]
+
+    def update(client_caps, offset):
+        publish(relay, sign(crypto, env, grants(client_caps, "v1:agent,input") + features,
+                            now + offset, feature_writer=True))
+
+    update("v1:agent,input", 30)
+    server = Proc([fixture, url_relay, "--allow-npub", HOST_NPUB, "--computer"], env, "computer-fixture")
+    procs.append(server)
+    url = f"http://[::1]:{int(server.line().split()[1])}/mcp"
+    server.expect_err("host allowlist loaded (v1)")
+
+    def proxy(name, *, sse=False):
+        args = [] if sse else ["--no-sse"]
+        proc = Proc([host, "mcp-proxy", "--key-file", keys[name], *args, url], env, name + "-computer")
+        procs.append(proc)
+        proc.send(INIT)
+        assert json.loads(proc.line())["result"]
+        proc.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        if sse:
+            proc.expect_err("notification stream open")
+        return proc
+
+    def link(agent, rid):
+        result = call_result(agent, rid, "metadesk_computer",
+                             {"action": "screenshot", "image_delivery": "resource_link"})
+        assert not result.get("isError"), result
+        assert len(result["content"]) == 2
+        linked = result["content"][1]
+        assert linked["type"] == "resource_link" and "data" not in linked, linked
+        return linked["uri"]
+
+    def read(agent, rid, uri, *, denied=False):
+        agent.send({"jsonrpc": "2.0", "id": rid, "method": "resources/read", "params": {"uri": uri}})
+        reply = json.loads(agent.line())
+        assert reply.get("id") == rid, reply
+        if denied:
+            assert reply.get("error", {}).get("code") == -32002 and "result" not in reply, reply
+            return
+        item, = reply["result"]["contents"]
+        assert item["uri"] == uri and item["mimeType"] == "image/png"
+        png = base64.b64decode(item["blob"], validate=True)
+        assert png.startswith(b"\x89PNG\r\n\x1a\n") and png.endswith(b"IEND\xaeB`\x82")
+        assert len(png) <= 5 * 1024 * 1024
+
+    owner = proxy("client", sse=True)
+    barrier(owner, 31)
+    peer = proxy("peer")
+    static = proxy("video")
+    uri = link(owner, 32)
+    read(owner, 33, uri)
+    read(peer, 34, uri, denied=True)
+    read(static, 35, uri, denied=True)
+    update("v1:agent", 31)
+    server.expect_err("host allowlist updated (v2)")
+    expect_list_changed(owner)
+    read(owner, 36, uri, denied=True)
+    update("v1:agent,input", 32)
+    server.expect_err("host allowlist updated (v3)")
+    expect_list_changed(owner)
+    read(owner, 37, uri, denied=True)
+    uri = link(owner, 38)
+    read(owner, 39, uri)
+    assert owner.close()[0] == 0
+    # The existing SSE EOF removal logs after invalidating the link.
+    server.expect_err("live MCP notification principal disconnected")
+    owner = proxy("client")
+    read(owner, 40, uri, denied=True)
+    for proc in (owner, peer, static, server):
+        assert proc.close()[0] == 0, proc.log
+    print("PASS: signed image link read, other signer/static denial, grant-loss and SSE-disconnect revocation")
+
 def main():
     host, fixture, crypto = map(os.path.abspath, sys.argv[1:4])
     screenshot = "--screenshot" in sys.argv[4:]
@@ -817,6 +891,8 @@ def main():
             print("PASS: one refusing relay beside a live one stays live; beside a dropped one the stream is held")
 
             files_over_proxy(host, fixture, crypto, env, root, relay, url_relay, keys, now, procs)
+            if screenshot:
+                computer_images_over_proxy(host, fixture, crypto, env, relay, url_relay, keys, now, procs)
         finally:
             relay.history_release.set()
             for proc in procs:

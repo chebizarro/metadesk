@@ -67,11 +67,24 @@ screenshot via MCP, parse it with `parse_result(..., expect_image=True)` or
   No substitute keyboard or pointer action is executed for those requests.
 - The result decoders read metadata JSON from `content[0]` and the optional
   inline PNG from `content[1]`. Only `coordinate_reference:true` images can
-  replace the grounded frame. Neither decoder fetches resource links.
+  replace the grounded frame. See below for explicit resource delivery.
 - `hold_key` and `left_mouse_down` are host-stdio-only. Set
   `transport="http"` / `transport: "http"` for Anthropic when using HTTP
   (including stdio through the NIP-98 proxy). An unsupported server action
   is refused, not emulated.
+
+## Optional MCP resource delivery
+
+Adapters request inline PNGs by default. To use linked resources, pass
+`image_delivery="resource_link", read_resource=read_resource` in Python or
+`{imageDelivery: "resource_link", readResource}` in TypeScript. Provide a
+callback that runs MCP `resources/read` with `{"uri": uri}` on the **same**
+initialized transport and authenticated principal, returning the protocol
+result's `contents`, not its JSON-RPC envelope. The callback can be async in
+TypeScript. The adapters accept only Metadesk computer-image URIs and
+validate the returned URI, PNG, and dimensions. They still send ordinary
+PNG results to the vendor API, not a local MCP reference. A refusal or
+expired link aborts the turn; do not replay input automatically.
 
 ## Optional hybrid observation
 
