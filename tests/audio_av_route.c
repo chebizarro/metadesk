@@ -30,6 +30,9 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 
 #define ROUTE_MS UINT64_C(1000000)
 #define ROUTE_BLOCK_NS (20 * ROUTE_MS)
@@ -443,6 +446,22 @@ static void route_measure(const Route *r, const float *pcm, uint64_t frames, Rou
     }
 }
 
+static uint64_t route_thread_cpu_ns(pthread_t thread) {
+#ifdef __APPLE__
+    thread_basic_info_data_t info;
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(pthread_mach_thread_np(thread), THREAD_BASIC_INFO, (thread_info_t)&info, &count) != KERN_SUCCESS)
+        return 0;
+    return ((uint64_t)info.user_time.seconds + info.system_time.seconds) * UINT64_C(1000000000) +
+        ((uint64_t)info.user_time.microseconds + info.system_time.microseconds) * 1000u;
+#else
+    clockid_t id;
+    struct timespec ts;
+    if (pthread_getcpuclockid(thread, &id) || clock_gettime(id, &ts)) return 0;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+#endif
+}
+
 static unsigned route_run(const RouteShape *shape, const char *output) {
     unsigned failures_before = (unsigned)atomic_load(&md_test_failures);
     static Route route;
@@ -583,6 +602,11 @@ static unsigned route_run(const RouteShape *shape, const char *output) {
     pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
     pthread_join(r->source, NULL);
+    uint64_t writer_cpu_ns = route_thread_cpu_ns(ctx.writer.thread);
+    MdStreamStats writer_sample;
+    md_stream_get_stats(p.host, &writer_sample);
+    printf("  writer CPU ns: %llu over %llu framed bytes\n", (unsigned long long)writer_cpu_ns,
+           (unsigned long long)writer_sample.bytes_sent);
     route_relay_stop(&relay); /* both ends see EOF */
     pthread_join(r->reader, NULL);
     host_stop_writer(&ctx, p.host);
