@@ -24,6 +24,29 @@ All times are ms. Interval jitter is the present-interval p95 minus p50. Load is
 - **Reader:** median CPU/frame 5.59→5.43; median jitter 18.87→18.87; capture→present medians p50 18.87→20.97 and p95 29.36→29.36. Small CPU savings did not translate to latency or jitter gains. Do not ship the reader. Inline decode submit was ≤2.62 ms at p95 in this comparison, vs a 16.67 ms frame budget. The fixture did not establish decode as the pacing bottleneck, so no decode worker was tested.
 - **Pooling + colour:** median CPU/frame 5.00→4.84; median jitter 18.87→18.87 with the same 14.68–18.87 spread. Capture→present medians p50 16.78→20.97 and p95 25.17→75.50. The p95 ranges overlap (18.87–80.37 and 27.26–75.50), and paired results vary in direction. All six runs held audio/PTY, without reconnects, at 59.78–59.95 wire fps; this does not establish unchanged capture-to-present timing. Follow-up: `md-1ujr.37`.
 
+## W2 follow-up (md-1ujr.37)
+
+A quiet interleave isolating pooling from colour metadata was not available on
+this shared Mac. No new capture-to-present sample is comparable to the P/Q
+series above. The headless stream fixture is not a Metal timing substitute.
+
+The visible Cocoa preflight selected the accelerated Metal renderer at
+1920×1080. The standalone `--check-video-colors` probe passed its first IYUV
+BT.601 limited case (maximum RGB difference 1) but exited 1 at the following
+full-range case (first black bar: CPU/reference 0, GPU 16). The failure also
+occurred with stock FFmpeg in the same viewer executable. This preflight uses
+synthetic frames and does not exercise compressed pooling or encoder rate
+updates; it neither explains the historical timing variance nor verifies all
+colour paths on this runtime.
+
+On a quiet Mac, use a normal renderer build and pool-only A/B with identical
+colour metadata, audio, and workload. Correlate each capture timestamp across
+`src/client/main.c`'s `schedule_decoded_video`, `present_held_video`, ready-frame
+replacement, and the SDL present metric. Record hold duration and decisions
+(show/drop/replace) so a long tail can be attributed to A/V scheduling, a
+missed presentation opportunity, or an earlier stage. Do not treat SDL present
+as display scanout. No production viewer code was changed in this lane.
+
 ## Compressed receive storage
 
 A separate allocation-count probe instrumented the stream allocation sites and the FFmpeg pool backing allocator, not the whole heap. The baseline counted 2,396 fragment mallocs and 888 assembly mallocs for 888 completed frames. There was additionally one `av_new_packet` payload allocation and copy per decode submission: 14,987,887 bytes. The pooled run counted one fragment scratch allocation and two pool backing allocations for 887 completed frames, with no second compressed copy (14,971,738 bytes avoided). FFmpeg still allocates reference metadata; this is not a claim of zero allocations or zero reassembly copies. The three uninstrumented Q timings delivered 14.95–14.97 MB of compressed video each. The transport test covers old-peer frames, reused tail padding, an assembly surviving a receive timeout, and a retained frame surviving a disconnect and stream destruction.
