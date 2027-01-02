@@ -1,5 +1,12 @@
 # Investigation: Beyond the accessibility tree — can agents take screenshots, record audio, transfer files, or open a TTY via metadesk?
 
+> **Out of date.** This describes the product on 2026-12-23. Screenshots, audio,
+> file transfer (`files-read`, `files-write`) and an interactive shell (`shell`)
+> have since shipped as granted features: see [AGENT_API.md](../AGENT_API.md),
+> [access.md](../access.md) and [host-pty.md](../host-pty.md). Arbitrary host
+> control, including running commands and moving files, is the purpose of the
+> app, not something it rules out.
+
 ## Summary
 **No to all four.** Over MCP, metadesk gives agents the accessibility tree (five read tools, two text resources) and input actions (nine action tools) — nothing else that works. There is no audio capture, no file transfer in either direction, and no TTY/PTY/shell/exec, on MCP or anywhere else in the product. Screenshots are the one misleading case: `metadesk_screenshot` is advertised and callable, but it captures nothing — `src/core/input.c:593-594` is a success no-op, and a successful call returns accessibility tree/delta **text** with no `isError`. The docs (`docs/AGENT_API.md:55,172,236-237`, `docs/metadesk-spec.md:955`) promise a vision fallback that does not exist.
 
@@ -21,7 +28,7 @@ Four capabilities to classify, each on two axes:
 | Audio recording / audio capture | No | No — spec §1.3 defers audio streaming | **Absent** |
 | File send (agent → host) | No | No — clipboard is UTF-8 text only; spec Phase 3 milestone 3.4 | **Planned only** |
 | File receive (host → agent) | No | No — same; artifact retrieval `md-186e` is an open research spike | **Planned only** |
-| TTY / PTY / shell / command exec | No | No — `md-uf86` app-launch design is unimplemented and rejects arbitrary command lines | **Absent** |
+| TTY / PTY / shell / command exec | No | No — `md-uf86` app-launch design is unimplemented | **Absent** |
 
 ## Symptoms / Initial Observations (Phase 1)
 - Prior investigation `docs/investigations/a11y-xml-ingestion-claim-2026-11-13.md` established the a11y path: native backends → `MdA11yNode` → JSON/compact → delivered as `MD_PKT_UI_TREE`/`MD_PKT_UI_TREE_DELTA` stream packets and as MCP JSON-RPC content (`metadesk://ui-tree` resource, text tool results).
@@ -47,7 +54,7 @@ _Not needed — question is answerable from the workspace. No external facts gat
 | Audio record/capture | No tool, resource, or grant. | **Specified or planned only** for future audio streaming; audio recording/capture is absent in first-party runtime code. |
 | File send (agent → host) | No tool, resource, or grant. | **Specified or planned only** as generic Phase 3 file transfer. The existing wire clipboard sends text, not files. |
 | File receive (host → agent) | No tool, resource, or grant. | **Specified or planned only** as generic Phase 3 file transfer, with agent artifact retrieval separately an open research spike. |
-| TTY / PTY / shell / command exec | No dedicated surface. | **Absent.** The planned catalogue-based app launcher is distinct and expressly rejects arbitrary command lines. Local lifecycle and test tools can start their own processes; ordinary UI input can interact with a terminal already available on the desktop, not open a PTY channel or provide command output/exit status. |
+| TTY / PTY / shell / command exec | No dedicated surface. | **Absent.** The planned catalogue-based app launcher is distinct. Local lifecycle and test tools can start their own processes; ordinary UI input can interact with a terminal already available on the desktop, not open a PTY channel or provide command output/exit status. |
 
 **Surface checked.** The bridge registers tools and resources in `src/core/mcp_bridge.c:103–145`. The complete tool table is five accessibility reads and nine actions when input is ready (`src/core/mcp_tools.c:539–568,595–616`). The only resources are `metadesk://ui-tree` and `metadesk://session-info` (`src/core/mcp_resources.h:21–22`, `src/core/mcp_resources.c:242–272`). The session grants are `video`, `agent`, `input`, `monitor`, and `clipboard` (`src/core/session.h:28–35`). The host packet switch (`src/host/main.c:1339–1579`) handles clipboard, session control (monitor and quality), ping/pong, action, and raw input; the client receive switch (`src/client/main.c:2413–2601`) handles video, ping/pong, full/delta tree, clipboard, session state and session info. Neither has an audio, files, terminal or still-image case.
 
@@ -77,7 +84,7 @@ _Not needed — question is answerable from the workspace. No external facts gat
 
 - No remote terminal channel, PTY allocator exposed to peers, process execution action, or stdin/stdout/exit-status API was found in the action, packet, MCP, or management dispatchers. Local credential entry uses `termios`/console echo controls on **existing stdin** (`src/host/account_cli.c:58–95`). POSIX `pty.openpty`/`pty.fork` are test harnesses (`tests/access_private_session.py:78–79`, `tests/test_account_cli.py:70`). `CreateProcess` is fixture startup in `tests/test_management_win32.c:43,66–67` and `tools/e2e/windows-fixture.cpp:124`; `execv` is a host lifecycle fixture in `tests/test_mcp.c:2717`; `Popen` is harness supervision (`tools/e2e/observe.py:82`, `tools/e2e/matrix.py:72`); `tools/win/run-interactive.ps1:34–46` is an out-of-band VM helper, not a remote feature of Metadesk.
 - Manager launch means **start the local Metadesk video client**, not arbitrary process execution on its host: GTK selects `metadesk-client` (`src/manager/hosts-page.c:725–730`); AppKit starts that client with `--managed-session-fd` via `posix_spawn` and redirects standard descriptors to `/dev/null` (`src/macos_manager/hosts_launch.m:157–178`; `src/core/managed_launch_spawn_macos.c:64–83`). The FD is a private manager/client control channel, not a terminal (`src/client/main.c:2671–2683`). No screenshot, audio, file transfer or terminal facility found in `src/manager_shared` either.
-- `bd --readonly show md-uf86` returned **OPEN/P1** (consented app launch/unattended host startup; implementation children also open). The proposed “host-local catalogue with typed parameter slots” does not accept executable paths or shell strings, and expressly marks “Arbitrary command lines” rejected (`docs/designs/agent-app-launch-2026-12-22.md:70–84,259–263`). Its owner decisions postdate the issue’s note about awaiting decisions (`:683–694`). Neither the planned `launch` grant nor the proposed tools are in the current registries. Exact `bd --readonly search` queries `screenshot`, `audio`, `file transfer`, `terminal`, `pty` each returned “No issues found matching”; those are query results, not proof that no related issue exists (the two IDs above were checked directly).
+- `bd --readonly show md-uf86` returned **OPEN/P1** (consented app launch/unattended host startup; implementation children also open). The proposed “host-local catalogue with typed parameter slots” is a separate, unimplemented design (`docs/designs/agent-app-launch-2026-12-22.md`). Its owner decisions postdate the issue’s note about awaiting decisions (`:683–694`). Neither the planned `launch` grant nor the proposed tools are in the current registries. Exact `bd --readonly search` queries `screenshot`, `audio`, `file transfer`, `terminal`, `pty` each returned “No issues found matching”; those are query results, not proof that no related issue exists (the two IDs above were checked directly).
 
 ### Host and client CLI inventory
 

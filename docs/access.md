@@ -565,8 +565,8 @@ macOS uses NSPasteboard; Windows uses CF_UNICODETEXT with strict UTF-8 conversio
 and bounded native allocation. A busy/unavailable Windows clipboard reports an
 error rather than claiming delivery. Linux Wayland/X11 clipboard is **not
 implemented in this build**: client opt-in fails explicitly and the host removes
-clipboard from supported/granted capabilities. There is no shell-command,
-`wl-paste`, XWayland or portal-consent fallback. Linux screen capture still works;
+clipboard from supported/granted capabilities. It does not fall back to
+running `wl-paste`, to XWayland or to a portal consent prompt. Linux screen capture still works;
 monitor changes require a new local portal selection, not a remote consent bypass.
 
 On macOS and Windows, copying files also requires the corresponding files grant.
